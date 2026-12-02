@@ -1202,6 +1202,7 @@ dependencies = [
  "anyhow",
  "argon2",
  "axum",
+ "base64",
  "blake3",
  "clap",
  "data-encoding",
@@ -1213,13 +1214,16 @@ dependencies = [
  "qlink-net",
  "qlink-proto",
  "rand 0.8.8",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-rustls",
  "tower_governor",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

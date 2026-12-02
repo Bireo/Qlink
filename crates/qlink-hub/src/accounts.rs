@@ -142,6 +142,10 @@ pub struct BoundDevice {
     #[serde(default)]
     pub is_favorite: bool,
     #[serde(default)]
+    pub wallpaper_b64: String,
+    #[serde(default)]
+    pub hardware: Option<serde_json::Value>,
+    #[serde(default)]
     pub installed_apps: Vec<InstalledAppInfo>,
     pub bound_at_ms: u64,
     pub last_seen_ms: u64,
@@ -229,6 +233,17 @@ impl AccountStore {
         password: &str,
         display_name: Option<&str>,
     ) -> Result<(String, AccountPublic)> {
+        self.register_with_verified(raw_username, password, display_name, false, false)
+    }
+
+    pub fn register_with_verified(
+        &self,
+        raw_username: &str,
+        password: &str,
+        display_name: Option<&str>,
+        email_verified: bool,
+        phone_verified: bool,
+    ) -> Result<(String, AccountPublic)> {
         let username = normalize_username(raw_username)?;
         if password.len() < 6 || password.len() > 128 {
             return Err(anyhow!("密码长度需为 6~128 位字符"));
@@ -239,11 +254,18 @@ impl AccountStore {
         let mut uid_bytes = [0u8; 8];
         rand::rngs::OsRng.fill_bytes(&mut uid_bytes);
         let id = format!("u_{}", hex::encode(uid_bytes));
+        let default_display = if let Some((prefix, _)) = username.split_once('@') {
+            prefix
+        } else {
+            &username
+        };
         let display = display_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(&username)
-            .to_string();
+            .unwrap_or(default_display)
+            .chars()
+            .take(32)
+            .collect::<String>();
 
         let email = if username.contains('@') {
             username.clone()
@@ -265,10 +287,10 @@ impl AccountStore {
             password_salt_hex: String::new(),
             password_hash_hex: String::new(),
             password_phc: Some(pw_phc),
-            email,
-            email_verified: false,
-            phone,
-            phone_verified: false,
+            email: email.clone(),
+            email_verified: email_verified && !email.is_empty(),
+            phone: phone.clone(),
+            phone_verified: phone_verified && !phone.is_empty(),
             bio: String::new(),
             avatar: String::new(),
             token_version: 1,
@@ -277,7 +299,12 @@ impl AccountStore {
 
         let (token, public) = {
             let mut guard = self.state.write().unwrap();
-            if guard.accounts.values().any(|a| a.username == username) {
+            let dup = guard.accounts.values().any(|a| {
+                a.username == username
+                    || (!email.is_empty() && a.email == email)
+                    || (!phone.is_empty() && a.phone == phone)
+            });
+            if dup {
                 return Err(anyhow!("该账号已被注册，请直接登录"));
             }
             let secret = decode_secret(&guard.server_secret_hex);
@@ -288,6 +315,192 @@ impl AccountStore {
         };
         self.flush_if_needed()?;
         Ok((token, public))
+    }
+
+    pub fn ensure_account_for_otp(
+        &self,
+        normalized_target: &str,
+        is_email: bool,
+        plain_phone: Option<&str>,
+    ) -> Result<(String, AccountPublic)> {
+        let mut changed = false;
+        let result = {
+            let mut guard = self.state.write().unwrap();
+            let secret = decode_secret(&guard.server_secret_hex);
+            let existing_id = guard
+                .accounts
+                .values()
+                .find(|a| {
+                    a.username == normalized_target
+                        || (!a.email.is_empty() && a.email == normalized_target)
+                        || (!a.phone.is_empty() && a.phone == normalized_target)
+                        || plain_phone.is_some_and(|p| a.username == p || a.phone == format!("+86{p}"))
+                })
+                .map(|a| a.id.clone());
+
+            if let Some(uid) = existing_id {
+                let rec = guard.accounts.get_mut(&uid).unwrap();
+                if is_email {
+                    if rec.email.is_empty() {
+                        rec.email = normalized_target.to_string();
+                        changed = true;
+                    }
+                    if !rec.email_verified {
+                        rec.email_verified = true;
+                        changed = true;
+                    }
+                } else {
+                    if rec.phone.is_empty() {
+                        rec.phone = normalized_target.to_string();
+                        changed = true;
+                    }
+                    if !rec.phone_verified {
+                        rec.phone_verified = true;
+                        changed = true;
+                    }
+                }
+                let token = sign_token(&secret, &rec.id, &rec.username, rec.token_version.max(1));
+                (token, rec.to_public())
+            } else {
+                let mut uid_bytes = [0u8; 8];
+                let mut rand_pw = [0u8; 16];
+                rand::rngs::OsRng.fill_bytes(&mut uid_bytes);
+                rand::rngs::OsRng.fill_bytes(&mut rand_pw);
+                let id = format!("u_{}", hex::encode(uid_bytes));
+                let username = plain_phone.unwrap_or(normalized_target).to_string();
+                let display = if is_email {
+                    normalized_target
+                        .split('@')
+                        .next()
+                        .unwrap_or("Qlink用户")
+                        .to_string()
+                } else {
+                    let digits: String = normalized_target
+                        .chars()
+                        .filter(|c| c.is_ascii_digit())
+                        .collect();
+                    let tail = if digits.len() >= 4 {
+                        &digits[digits.len() - 4..]
+                    } else {
+                        &digits
+                    };
+                    format!("用户{tail}")
+                };
+                let pw_phc = hash_password_argon2id(&hex::encode(rand_pw))?;
+                let rec = AccountRecord {
+                    id: id.clone(),
+                    username: username.clone(),
+                    display_name: display,
+                    password_salt_hex: String::new(),
+                    password_hash_hex: String::new(),
+                    password_phc: Some(pw_phc),
+                    email: if is_email {
+                        normalized_target.to_string()
+                    } else {
+                        String::new()
+                    },
+                    email_verified: is_email,
+                    phone: if !is_email {
+                        normalized_target.to_string()
+                    } else {
+                        String::new()
+                    },
+                    phone_verified: !is_email,
+                    bio: String::new(),
+                    avatar: String::new(),
+                    token_version: 1,
+                    created_at_ms: now_ms(),
+                };
+                let public = rec.to_public();
+                guard.accounts.insert(id.clone(), rec);
+                changed = true;
+                let token = sign_token(&secret, &id, &username, 1);
+                (token, public)
+            }
+        };
+        if changed {
+            self.flush_if_needed()?;
+        }
+        Ok(result)
+    }
+
+    pub fn reset_password_by_identifier(
+        &self,
+        normalized_target: &str,
+        plain_phone: Option<&str>,
+        new_password: &str,
+    ) -> Result<(String, AccountPublic)> {
+        if new_password.len() < 6 || new_password.len() > 128 {
+            return Err(anyhow!("新密码长度需为 6~128 位字符"));
+        }
+        let pw_phc = hash_password_argon2id(new_password)?;
+        let (username_key, token, public) = {
+            let mut guard = self.state.write().unwrap();
+            let secret = decode_secret(&guard.server_secret_hex);
+            let existing_id = guard
+                .accounts
+                .values()
+                .find(|a| {
+                    a.username == normalized_target
+                        || (!a.email.is_empty() && a.email == normalized_target)
+                        || (!a.phone.is_empty() && a.phone == normalized_target)
+                        || plain_phone.is_some_and(|p| a.username == p || a.phone == format!("+86{p}"))
+                })
+                .map(|a| a.id.clone())
+                .ok_or_else(|| anyhow!("账号不存在"))?;
+            let rec = guard.accounts.get_mut(&existing_id).unwrap();
+            rec.password_phc = Some(pw_phc);
+            rec.password_salt_hex.clear();
+            rec.password_hash_hex.clear();
+            rec.token_version = rec.token_version.max(1) + 1;
+            let token = sign_token(&secret, &rec.id, &rec.username, rec.token_version);
+            (rec.username.clone(), token, rec.to_public())
+        };
+        self.login_failures.lock().unwrap().remove(&username_key);
+        self.flush_if_needed()?;
+        Ok((token, public))
+    }
+
+    pub fn bind_verified_contact(
+        &self,
+        account_id: &str,
+        normalized_target: &str,
+        is_email: bool,
+    ) -> Result<AccountPublic> {
+        let public = {
+            let mut guard = self.state.write().unwrap();
+            let conflict = guard.accounts.values().any(|a| {
+                a.id != account_id
+                    && (a.username == normalized_target
+                        || (!a.email.is_empty() && a.email == normalized_target)
+                        || (!a.phone.is_empty() && a.phone == normalized_target))
+            });
+            if conflict {
+                return Err(anyhow!("该邮箱或手机号已绑定到其他账号"));
+            }
+            let rec = guard
+                .accounts
+                .get_mut(account_id)
+                .ok_or_else(|| anyhow!("账号不存在"))?;
+            if is_email {
+                rec.email = normalized_target.to_string();
+                rec.email_verified = true;
+            } else {
+                rec.phone = normalized_target.to_string();
+                rec.phone_verified = true;
+            }
+            rec.to_public()
+        };
+        self.flush_if_needed()?;
+        Ok(public)
+    }
+
+    pub fn issue_token_for_account_id(&self, account_id: &str) -> Option<(String, AccountPublic)> {
+        let guard = self.state.read().unwrap();
+        let rec = guard.accounts.get(account_id)?;
+        let secret = decode_secret(&guard.server_secret_hex);
+        let token = sign_token(&secret, &rec.id, &rec.username, rec.token_version.max(1));
+        Some((token, rec.to_public()))
     }
 
     pub fn login(&self, raw_username: &str, password: &str) -> Result<(String, AccountPublic)> {
@@ -470,6 +683,7 @@ impl AccountStore {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn bind_device(
         &self,
         account_id: &str,
@@ -481,11 +695,49 @@ impl AccountStore {
         mac_address: Option<&str>,
         installed_apps: Option<Vec<InstalledAppInfo>>,
     ) -> Result<BoundDevice> {
+        self.bind_device_full(
+            account_id,
+            device_id,
+            hostname,
+            os_name,
+            alias,
+            allow_control,
+            mac_address,
+            None,
+            None,
+            installed_apps,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_device_full(
+        &self,
+        account_id: &str,
+        device_id: &str,
+        hostname: &str,
+        os_name: &str,
+        alias: Option<&str>,
+        allow_control: Option<bool>,
+        mac_address: Option<&str>,
+        wallpaper_b64: Option<&str>,
+        hardware: Option<serde_json::Value>,
+        installed_apps: Option<Vec<InstalledAppInfo>>,
+    ) -> Result<BoundDevice> {
         let device_id = device_id.trim();
         if device_id.is_empty() {
             return Err(anyhow!("device_id 不能为空"));
         }
         let now = now_ms();
+        let clean_wallpaper = wallpaper_b64
+            .map(str::trim)
+            .filter(|s| {
+                s.len() <= 400_000
+                    && (s.starts_with("data:image/jpeg;base64,")
+                        || s.starts_with("data:image/jpg;base64,")
+                        || s.starts_with("data:image/png;base64,")
+                        || s.starts_with("data:image/webp;base64,"))
+            })
+            .map(ToString::to_string);
         let bound = {
             let mut guard = self.state.write().unwrap();
             let existing = guard.devices.get(device_id).cloned();
@@ -534,6 +786,10 @@ impl AccountStore {
                     .or_else(|| existing.as_ref().map(|d| d.allow_control))
                     .unwrap_or(true),
                 is_favorite: existing.as_ref().map(|d| d.is_favorite).unwrap_or(false),
+                wallpaper_b64: clean_wallpaper
+                    .or_else(|| existing.as_ref().map(|d| d.wallpaper_b64.clone()))
+                    .unwrap_or_default(),
+                hardware: hardware.or_else(|| existing.as_ref().and_then(|d| d.hardware.clone())),
                 installed_apps: installed_apps
                     .map(|v| v.into_iter().take(120).collect())
                     .or_else(|| existing.as_ref().map(|d| d.installed_apps.clone()))
@@ -548,20 +804,37 @@ impl AccountStore {
         Ok(bound)
     }
 
+    /// Resolves either a permanent `QL-...` device ID OR a 9-digit `short_id` into canonical `device_id`.
+    pub fn resolve_device_id(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+        let guard = self.state.read().unwrap();
+        if guard.devices.contains_key(trimmed) {
+            return trimmed.to_string();
+        }
+        if digits.len() == 9 {
+            if let Some(d) = guard.devices.values().find(|d| d.short_id == digits) {
+                return d.device_id.clone();
+            }
+        }
+        trimmed.to_string()
+    }
+
     pub fn update_device(
         &self,
         account_id: &str,
-        device_id: &str,
+        raw_device_id: &str,
         alias: Option<String>,
         allow_control: Option<bool>,
         mac_address: Option<String>,
         is_favorite: Option<bool>,
     ) -> Result<BoundDevice> {
+        let device_id = self.resolve_device_id(raw_device_id);
         let updated = {
             let mut guard = self.state.write().unwrap();
             let dev = guard
                 .devices
-                .get_mut(device_id)
+                .get_mut(&device_id)
                 .ok_or_else(|| anyhow!("设备不存在"))?;
             if dev.owner_account_id != account_id {
                 return Err(anyhow!("无权修改其他账号下的设备"));
@@ -584,12 +857,13 @@ impl AccountStore {
         Ok(updated)
     }
 
-    pub fn unbind_device(&self, account_id: &str, device_id: &str) -> Result<bool> {
+    pub fn unbind_device(&self, account_id: &str, raw_device_id: &str) -> Result<(bool, String)> {
+        let device_id = self.resolve_device_id(raw_device_id);
         let removed = {
             let mut guard = self.state.write().unwrap();
-            match guard.devices.get(device_id) {
+            match guard.devices.get(&device_id) {
                 Some(d) if d.owner_account_id == account_id => {
-                    guard.devices.remove(device_id);
+                    guard.devices.remove(&device_id);
                     true
                 }
                 Some(_) => return Err(anyhow!("无权解绑其他账号下的设备")),
@@ -599,7 +873,7 @@ impl AccountStore {
         if removed {
             self.flush_if_needed()?;
         }
-        Ok(removed)
+        Ok((removed, device_id))
     }
 
     pub fn touch_device_online(&self, device_id: &str, hostname: &str, os_name: &str) {

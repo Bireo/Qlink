@@ -8,25 +8,48 @@ services:
       QLINK_HUB_WS_BIND: "0.0.0.0:9000"
       QLINK_HUB_STUN_BIND: "0.0.0.0:3478"
       QLINK_HUB_RELAY_BIND: "0.0.0.0:3479"
-      # Replace with your VPS public IP or domain name!
       QLINK_HUB_PUBLIC_HOST: "${QLINK_PUBLIC_HOST:-127.0.0.1}"
-      QLINK_RELAY_MAX_MBPS: "${QLINK_RELAY_MAX_MBPS:-25}"
-      # Security hardening controls
+      QLINK_RELAY_MAX_MBPS: "${QLINK_RELAY_MAX_MBPS:-50}"
       QLINK_TRUSTED_PROXIES: "${QLINK_TRUSTED_PROXIES:-127.0.0.1,::1}"
       QLINK_ALLOWED_ORIGINS: "${QLINK_ALLOWED_ORIGINS:-tauri://localhost,http://tauri.localhost,https://tauri.localhost,https://typeflow.l.cd}"
-      QLINK_REQUIRE_SIGNATURE: "${QLINK_REQUIRE_SIGNATURE:-true}"
-      QLINK_REQUIRE_CAPTCHA_REGISTER: "${QLINK_REQUIRE_CAPTCHA_REGISTER:-true}"
+      QLINK_REQUIRE_SIGNATURE: "${QLINK_REQUIRE_SIGNATURE:-false}"
+      QLINK_REQUIRE_CAPTCHA_REGISTER: "${QLINK_REQUIRE_CAPTCHA_REGISTER:-false}"
       QLINK_POW_DIFFICULTY: "${QLINK_POW_DIFFICULTY:-14}"
       QLINK_ADMIN_EMAILS: "${QLINK_ADMIN_EMAILS:-}"
       QLINK_HUB_DATA_FILE: "/data/accounts.json"
+      # Email OTP Gateways (SMTP / Resend / Brevo / Webhook)
+      SMTP_HOST: "${SMTP_HOST:-}"
+      SMTP_PORT: "${SMTP_PORT:-465}"
+      SMTP_USER: "${SMTP_USER:-}"
+      SMTP_PASS: "${SMTP_PASS:-}"
+      SMTP_FROM: "${SMTP_FROM:-}"
+      SMTP_FROM_NAME: "${SMTP_FROM_NAME:-Qlink}"
+      RESEND_API_KEY: "${RESEND_API_KEY:-}"
+      RESEND_FROM: "${RESEND_FROM:-}"
+      BREVO_API_KEY: "${BREVO_API_KEY:-}"
+      BREVO_FROM_EMAIL: "${BREVO_FROM_EMAIL:-}"
+      BREVO_FROM_NAME: "${BREVO_FROM_NAME:-Qlink}"
+      EMAIL_WEBHOOK_URL: "${EMAIL_WEBHOOK_URL:-}"
+      EMAIL_WEBHOOK_TOKEN: "${EMAIL_WEBHOOK_TOKEN:-}"
+      # SMS OTP Gateways (Aliyun / Tencent / Webhook)
+      ALIYUN_ACCESS_KEY_ID: "${ALIYUN_ACCESS_KEY_ID:-}"
+      ALIYUN_ACCESS_KEY_SECRET: "${ALIYUN_ACCESS_KEY_SECRET:-}"
+      ALIYUN_SMS_SIGN_NAME: "${ALIYUN_SMS_SIGN_NAME:-}"
+      ALIYUN_SMS_TEMPLATE_CODE: "${ALIYUN_SMS_TEMPLATE_CODE:-}"
+      TENCENT_SECRET_ID: "${TENCENT_SECRET_ID:-}"
+      TENCENT_SECRET_KEY: "${TENCENT_SECRET_KEY:-}"
+      TENCENT_SMS_APP_ID: "${TENCENT_SMS_APP_ID:-}"
+      TENCENT_SMS_SIGN_NAME: "${TENCENT_SMS_SIGN_NAME:-}"
+      TENCENT_SMS_TEMPLATE_ID: "${TENCENT_SMS_TEMPLATE_ID:-}"
+      SMS_WEBHOOK_URL: "${SMS_WEBHOOK_URL:-}"
+      SMS_WEBHOOK_TOKEN: "${SMS_WEBHOOK_TOKEN:-}"
       RUST_LOG: "qlink_hub=info,qlink_net=info,qlink_security_audit=warn"
     volumes:
       - qlink_hub_data:/data
     ports:
-      # Bind HTTP/WS to loopback only; terminate HTTPS/WSS TLS 1.3 via Caddy/Nginx (see deploy/Caddyfile)
       - "127.0.0.1:9000:9000/tcp"
-      - "3478:3478/udp"   # Embedded STUN server (IPv4 & IPv6 NAT discovery)
-      - "3479:3479/udp"   # Backup UDP Relay (protected by IP blacklist & bandwidth cap)
+      - "3478:3478/udp"
+      - "3479:3479/udp"
 
 volumes:
   qlink_hub_data:
