@@ -27,8 +27,8 @@ import {
   concatBytes,
 } from "./proto";
 
-export const HUB_VERSION = "1.1.2";
-export const LATEST_CLIENT_VERSION = "1.1.2";
+export const HUB_VERSION = "1.1.3";
+export const LATEST_CLIENT_VERSION = "1.1.3";
 
 export interface Env extends GatewayEnv {
   QLINK_HUB: DurableObjectNamespace<QlinkHubDO>;
@@ -1022,15 +1022,58 @@ export class QlinkHubDO extends DurableObject<Env> {
           username?: string;
           password?: string;
           display_name?: string;
+          code?: string;
+          channel?: "sms" | "email";
         };
-        const username = normalizeAccount(body.username || "");
+        const rawAccount = (body.username || "").trim();
+        const username = normalizeAccount(rawAccount);
         const password = body.password || "";
+        const otpCode = (body.code || "").trim();
         if (password.length < 6 || password.length > 128) {
           return jsonResp({ error: "密码长度需为 6~128 位字符" }, 400);
         }
 
         if (this.lookupAccountByIdentifier(username)) {
           return jsonResp({ error: "该账号已被注册，请直接登录" }, 400);
+        }
+
+        let emailVerified = 0;
+        let phoneVerified = 0;
+        if (otpCode) {
+          if (!/^\d{6}$/.test(otpCode)) {
+            return jsonResp({ error: "请输入 6 位数字验证码" }, 400);
+          }
+          const target = classifyOtpTarget(rawAccount, body.channel);
+          const otpKey = `login:${target.normalized}`;
+          const row = this.sql
+            .exec(`SELECT * FROM otp_codes WHERE account = ?`, otpKey)
+            .toArray()[0] as
+            | {
+                code_hash_hex: string;
+                salt_hex: string;
+                attempts: number;
+                expires_at_ms: number;
+                purpose: string;
+              }
+            | undefined;
+          if (!row || Date.now() > row.expires_at_ms || row.purpose !== "login") {
+            return jsonResp({ error: "验证码已过期，请重新获取" }, 400);
+          }
+          if (row.attempts >= OTP_MAX_ATTEMPTS) {
+            this.sql.exec(`DELETE FROM otp_codes WHERE account = ?`, otpKey);
+            return jsonResp({ error: "验证码错误次数过多，请重新获取" }, 429);
+          }
+          const actual = await sha256(concatBytes(fromHex(row.salt_hex), te.encode(`:login:${otpCode}`)));
+          if (!ctEqual(actual, fromHex(row.code_hash_hex))) {
+            this.sql.exec(
+              `UPDATE otp_codes SET attempts = attempts + 1 WHERE account = ?`,
+              otpKey
+            );
+            return jsonResp({ error: "验证码错误" }, 401);
+          }
+          this.sql.exec(`DELETE FROM otp_codes WHERE account = ?`, otpKey);
+          if (target.channel === "email") emailVerified = 1;
+          else phoneVerified = 1;
         }
 
         const id = `u_${toHex(crypto.getRandomValues(new Uint8Array(8)))}`;
@@ -1051,14 +1094,16 @@ export class QlinkHubDO extends DurableObject<Env> {
         this.sql.exec(
           `INSERT INTO accounts
            (id, username, display_name, salt_hex, hash_hex, email, email_verified, phone, phone_verified, token_version, created_at_ms)
-           VALUES (?, ?, ?, ?, ?, ?, 0, ?, 0, 1, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
           id,
           username,
           display,
           toHex(salt),
           toHex(hash),
           email,
+          emailVerified,
           phone,
+          phoneVerified,
           now
         );
         const token = await this.signToken(id, username, 1);
@@ -1069,9 +1114,9 @@ export class QlinkHubDO extends DurableObject<Env> {
             username,
             display_name: display,
             email,
-            email_verified: false,
+            email_verified: emailVerified === 1,
             phone,
-            phone_verified: false,
+            phone_verified: phoneVerified === 1,
             created_at_ms: now,
           },
         });
@@ -2164,7 +2209,12 @@ export class QlinkHubDO extends DurableObject<Env> {
         });
       }
 
-      const deviceId = decodeURIComponent(subPath);
+      // POST /api/devices/:id/unbind  (HTTP-method-safe alias for DELETE /api/devices/:id)
+      const isPostUnbind = subPath.endsWith("/unbind") && request.method === "POST";
+      const rawDeviceId = decodeURIComponent(
+        isPostUnbind ? subPath.slice(0, -"/unbind".length) : subPath
+      );
+      const deviceId = this.resolveTargetDeviceId(rawDeviceId) || rawDeviceId;
 
       const row = this.sql
         .exec(`SELECT * FROM devices WHERE device_id = ?`, deviceId)
@@ -2204,9 +2254,19 @@ export class QlinkHubDO extends DurableObject<Env> {
         return jsonResp({ ok: true });
       }
 
-      if (request.method === "DELETE") {
+      if (request.method === "DELETE" || isPostUnbind) {
         this.sql.exec(`DELETE FROM devices WHERE device_id = ?`, deviceId);
-        return jsonResp({ removed: true });
+        this.sql.exec(
+          `DELETE FROM device_controls WHERE target_device_id = ? OR controller_device_id = ?`,
+          deviceId,
+          deviceId
+        );
+        this.sql.exec(
+          `DELETE FROM control_nudges WHERE target_device_id = ? OR from_device_id = ?`,
+          deviceId,
+          deviceId
+        );
+        return jsonResp({ ok: true, removed: true });
       }
     }
 

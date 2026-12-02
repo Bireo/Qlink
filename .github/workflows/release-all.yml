@@ -1,4 +1,4 @@
-name: Qlink Mobile Release 1.1.2 (Android APK + iOS IPA)
+name: Qlink Mobile Release 1.1.3 (Android APK + iOS IPA)
 
 on:
   workflow_dispatch:
@@ -14,7 +14,7 @@ on:
           - android
 
 env:
-  RELEASE_VER: "1.1.2"
+  RELEASE_VER: "1.1.3"
 
 jobs:
   android-apk:
@@ -43,7 +43,7 @@ jobs:
           cargo install cargo-ndk --locked
       - name: Compile Rust Static Core for Android (arm64-v8a & x86_64)
         run: bash mobile/android/build-rust-android.sh
-      - name: Build Signed Installable Android APK v1.1.2
+      - name: Build Signed Installable Android APK v1.1.3
         working-directory: mobile/android
         run: |
           gradle testReleaseUnitTest assembleRelease --no-daemon
@@ -83,8 +83,8 @@ jobs:
         with:
           name: Qlink-Android-APK
           path: |
-            Qlink-Android-1.1.2.apk
-            Qlink-Android-1.1.2.apk.sha256
+            Qlink-Android-1.1.3.apk
+            Qlink-Android-1.1.3.apk.sha256
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -111,7 +111,7 @@ jobs:
           mkdir -p mobile/ios/libs
           cp target/aarch64-apple-ios/release/libqlink_mobile_ffi.a mobile/ios/libs/
           cp crates/qlink-mobile-ffi/include/qlink_mobile.h mobile/ios/QlinkCore/qlink_mobile.h
-      - name: Generate Xcode Project & Build UNSIGNED iOS IPA v1.1.2
+      - name: Generate Xcode Project & Build UNSIGNED iOS IPA v1.1.3
         working-directory: mobile/ios
         run: |
           xcodegen generate
@@ -139,5 +139,5 @@ jobs:
         with:
           name: Qlink-iOS-IPA
           path: |
-            Qlink-iOS-1.1.2.ipa
-            Qlink-iOS-1.1.2.ipa.sha256
+            Qlink-iOS-1.1.3.ipa
+            Qlink-iOS-1.1.3.ipa.sha256

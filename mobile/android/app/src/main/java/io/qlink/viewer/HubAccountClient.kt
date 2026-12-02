@@ -156,12 +156,12 @@ object HubAccountClient {
             conn.requestMethod = method
             conn.connectTimeout = 10_000
             conn.readTimeout = 12_000
-            conn.setRequestProperty("Content-Type", "application/json")
             conn.setRequestProperty("Accept", "application/json")
             if (!token.isNullOrBlank()) {
                 conn.setRequestProperty("Authorization", "Bearer $token")
             }
             if (body != null) {
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 conn.doOutput = true
                 OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
             }
@@ -394,6 +394,9 @@ object HubAccountClient {
         )
     }
 
+    private fun encodePathSegment(raw: String): String =
+        java.net.URLEncoder.encode(raw, "UTF-8").replace("+", "%20")
+
     suspend fun updateDevice(
         hubHttp: String,
         token: String,
@@ -404,11 +407,18 @@ object HubAccountClient {
         val body = JSONObject()
         if (alias != null) body.put("alias", alias)
         if (isFavorite != null) body.put("is_favorite", isFavorite)
-        request(hubHttp, "PATCH", "/api/devices/$deviceId", body, token)
+        val encoded = encodePathSegment(deviceId)
+        request(hubHttp, "PATCH", "/api/devices/$encoded", body, token)
     }
 
     suspend fun unbindDevice(hubHttp: String, token: String, deviceId: String) {
-        request(hubHttp, "DELETE", "/api/devices/$deviceId", null, token)
+        val encoded = encodePathSegment(deviceId)
+        try {
+            request(hubHttp, "DELETE", "/api/devices/$encoded", null, token)
+        } catch (_: Throwable) {
+            // Fallback to POST /api/devices/:id/unbind when an intermediary/proxy rejects HTTP DELETE
+            request(hubHttp, "POST", "/api/devices/$encoded/unbind", JSONObject(), token)
+        }
     }
 
     suspend fun listMyDevices(hubHttp: String, token: String): List<AccountDevice> {

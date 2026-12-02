@@ -1217,7 +1217,17 @@ export default function App() {
           variant={resolvedTheme}
           label="正在启动 Qlink"
         />
-      ) : !user || (isClientLocked && prefs.clientLockPinHash) ? (
+      ) : !user ? (
+        <LoginView
+          hubHttp={prefs.hubHttp}
+          hostname={localInfo?.hostname || "Windows"}
+          resolvedTheme={resolvedTheme}
+          windowControls={renderWindowControls()}
+          onChangeHub={(url) => void updatePrefs({ hubHttp: url })}
+          onSuccess={handleAuthSuccess}
+          onToast={showToast}
+        />
+      ) : isClientLocked && prefs.clientLockPinHash ? (
         <>
           <header className="qdesk-titlebar minimal" data-tauri-drag-region>
             <div className="titlebar-brand">
@@ -1231,22 +1241,11 @@ export default function App() {
             {renderWindowControls()}
           </header>
 
-          {!user ? (
-            <LoginView
-              hubHttp={prefs.hubHttp}
-              hostname={localInfo?.hostname || "Windows"}
-              resolvedTheme={resolvedTheme}
-              onChangeHub={(url) => void updatePrefs({ hubHttp: url })}
-              onSuccess={handleAuthSuccess}
-              onToast={showToast}
-            />
-          ) : (
-            <ClientLockScreen
-              pinHash={prefs.clientLockPinHash!}
-              resolvedTheme={resolvedTheme}
-              onUnlocked={() => setIsClientLocked(false)}
-            />
-          )}
+          <ClientLockScreen
+            pinHash={prefs.clientLockPinHash}
+            resolvedTheme={resolvedTheme}
+            onUnlocked={() => setIsClientLocked(false)}
+          />
         </>
       ) : (
         /* Integrated Apple macOS-style Full-Height Split Shell (920 x 680) */

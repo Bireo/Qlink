@@ -14,40 +14,57 @@ import {
 } from "../api/hub";
 import {
   AnimatedCheckSvg,
-  AnimatedCountdownRing,
   ArcSpinnerSvg,
-  ArrowLeft,
   Eye,
   EyeOff,
-  Mail,
   QlinkBrandSvg,
-  Server,
-  Smartphone,
+  X,
 } from "./AnimatedIcons";
 import { validateHubHttpUrl } from "../utils/security";
+
+type AuthMode = "otp" | "register" | "password" | "reset";
+type LegalDoc = "terms" | "privacy" | null;
 
 interface LoginViewProps {
   hubHttp: string;
   hostname: string;
   resolvedTheme: "light" | "dark";
+  windowControls?: React.ReactNode;
   onChangeHub: (url: string) => void;
   onSuccess: (token: string, user: AccountUser) => void;
   onToast: (msg: string) => void;
+}
+
+function detectChannel(raw: string): "email" | "sms" {
+  return raw.includes("@") ? "email" : "sms";
+}
+
+function validatePhoneOrEmail(raw: string): string | null {
+  const v = raw.trim();
+  if (!v) return "请输入手机号或邮箱";
+  if (v.includes("@")) {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) {
+      return "请输入有效的邮箱地址";
+    }
+    return null;
+  }
+  const digits = v.replace(/[\s-]/g, "");
+  if (!/^(1[3-9]\d{9}|\+[1-9]\d{7,14})$/.test(digits)) {
+    return "请输入有效的手机号或邮箱";
+  }
+  return null;
 }
 
 export const LoginView: React.FC<LoginViewProps> = ({
   hubHttp,
   hostname,
   resolvedTheme,
+  windowControls,
   onChangeHub,
   onSuccess,
   onToast,
 }) => {
-  const [tab, setTab] = useState<"otp" | "password">("otp");
-  const [otpChannel, setOtpChannel] = useState<"sms" | "email">("sms");
-  const [isRegister, setIsRegister] = useState(false);
-  const [resetMode, setResetMode] = useState(false);
-
+  const [mode, setMode] = useState<AuthMode>("otp");
   const [account, setAccount] = useState("");
   const [code, setCode] = useState("");
   const [password, setPassword] = useState("");
@@ -58,8 +75,9 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const [sendingOtp, setSendingOtp] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sentHint, setSentHint] = useState<string | null>(null);
+  const [legalDoc, setLegalDoc] = useState<LegalDoc>(null);
 
-  const [showServerPop, setShowServerPop] = useState(false);
+  const [showServerModal, setShowServerModal] = useState(false);
   const [serverDraft, setServerDraft] = useState(hubHttp);
 
   const [qrId, setQrId] = useState<string | null>(null);
@@ -72,6 +90,20 @@ export const LoginView: React.FC<LoginViewProps> = ({
   }, [hubHttp]);
 
   useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        setShowServerModal((v) => !v);
+      } else if (e.key === "Escape") {
+        setLegalDoc(null);
+        setShowServerModal(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  useEffect(() => {
     if (cooldown <= 0) return;
     const t = setTimeout(() => setCooldown((c) => Math.max(0, c - 1)), 1000);
     return () => clearTimeout(t);
@@ -82,9 +114,9 @@ export const LoginView: React.FC<LoginViewProps> = ({
     try {
       const created = await hubQrCreate(hubHttp, hostname || "Windows", "Windows");
       const dataUrl = await QRCode.toDataURL(created.qr_uri, {
-        width: 152,
+        width: 176,
         margin: 1,
-        color: { dark: "#13161B", light: "#FFFFFF" },
+        color: { dark: "#111318", light: "#FFFFFF" },
       });
       setQrId(created.qr_id);
       setQrSecret(created.poll_secret);
@@ -118,31 +150,41 @@ export const LoginView: React.FC<LoginViewProps> = ({
     return () => clearInterval(timer);
   }, [hubHttp, qrId, qrSecret, qrState, onSuccess]);
 
+  const switchMode = (next: AuthMode) => {
+    setMode(next);
+    setError(null);
+    setSentHint(null);
+    setCode("");
+    setPassword("");
+    setShowPw(false);
+  };
+
   const handleSendCode = async () => {
     const trimmed = account.trim();
-    if (!trimmed) {
-      setError(otpChannel === "sms" && !resetMode ? "请输入手机号" : "请输入手机号或邮箱");
+    const invalid = validatePhoneOrEmail(trimmed);
+    if (invalid) {
+      setError(invalid);
       return;
     }
+    const channel = detectChannel(trimmed);
     setError(null);
     setSentHint(null);
     setSendingOtp(true);
     try {
-      const channel = resetMode ? (trimmed.includes("@") ? "email" : "sms") : otpChannel;
       const res = await hubSendCode(hubHttp, trimmed, {
         channel,
-        purpose: resetMode ? "reset" : "login",
+        purpose: mode === "reset" ? "reset" : "login",
       });
       setCooldown(60);
-      const targetLabel = res.masked_target || trimmed;
-      setSentHint(
-        res.channel === "sms"
-          ? `验证码已发送至 ${targetLabel}`
-          : `验证码已发送至 ${targetLabel}`
-      );
-      onToast("验证码已发送");
-    } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : "发送失败");
+      const targetText = res.masked_target || trimmed;
+      const msg =
+        res.channel === "email"
+          ? `验证码已发送至邮箱 ${targetText}`
+          : `短信验证码已发送至 ${targetText}`;
+      setSentHint(msg);
+      onToast(msg);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "验证码发送失败");
     } finally {
       setSendingOtp(false);
     }
@@ -150,311 +192,551 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!agreed && !resetMode) {
-      setError("请先同意服务条款与隐私政策");
+    setError(null);
+    if (!agreed) {
+      setError("请先阅读并同意《用户协议》与《隐私政策》");
       return;
     }
-    setError(null);
+
+    const base = normalizeHttpBase(hubHttp);
+    const trimmed = account.trim();
+
+    if (mode === "otp") {
+      const invalid = validatePhoneOrEmail(trimmed);
+      if (invalid) {
+        setError(invalid);
+        return;
+      }
+      if (!/^\d{6}$/.test(code.trim())) {
+        setError("请输入 6 位数字验证码");
+        return;
+      }
+      setBusy(true);
+      try {
+        const res = await hubLoginCode(base, trimmed, code.trim(), detectChannel(trimmed));
+        onSuccess(res.token, res.user);
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : "登录失败，请检查验证码");
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
+    if (mode === "register") {
+      const invalid = validatePhoneOrEmail(trimmed);
+      if (invalid) {
+        setError(invalid);
+        return;
+      }
+      if (!/^\d{6}$/.test(code.trim())) {
+        setError("请输入 6 位数字验证码");
+        return;
+      }
+      if (password.length < 8) {
+        setError("请设置至少 8 位密码");
+        return;
+      }
+      setBusy(true);
+      try {
+        const res = await hubRegister(base, trimmed, password, undefined, {
+          code: code.trim(),
+          channel: detectChannel(trimmed),
+        });
+        onToast("账号创建成功，欢迎使用 Qlink");
+        onSuccess(res.token, res.user);
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : "注册失败，请重试");
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
+    if (mode === "password") {
+      if (!trimmed) {
+        setError("请输入手机号、邮箱或用户名");
+        return;
+      }
+      if (!password) {
+        setError("请输入密码");
+        return;
+      }
+      setBusy(true);
+      try {
+        const res = await hubLogin(base, trimmed, password);
+        onSuccess(res.token, res.user);
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : "账号或密码错误");
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
+    // mode === "reset"
+    const invalid = validatePhoneOrEmail(trimmed);
+    if (invalid) {
+      setError(invalid);
+      return;
+    }
+    if (!/^\d{6}$/.test(code.trim())) {
+      setError("请输入 6 位数字验证码");
+      return;
+    }
+    if (password.length < 8) {
+      setError("请设置至少 8 位新密码");
+      return;
+    }
     setBusy(true);
     try {
-      const base = normalizeHttpBase(hubHttp);
-      let res: { token: string; user: AccountUser };
-      if (resetMode) {
-        res = await hubResetPassword(base, account.trim(), code.trim(), password);
-        onToast("密码已重置");
-      } else if (tab === "otp") {
-        res = await hubLoginCode(base, account.trim(), code.trim(), otpChannel);
-      } else if (isRegister) {
-        res = await hubRegister(base, account.trim(), password);
-      } else {
-        res = await hubLogin(base, account.trim(), password);
-      }
+      const res = await hubResetPassword(base, trimmed, code.trim(), password);
+      onToast("密码已重置并自动登录");
       onSuccess(res.token, res.user);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setError(msg.includes("Failed to fetch") ? "无法连接服务器，请检查网络" : msg);
+      setError(err instanceof Error ? err.message : "重置密码失败");
     } finally {
       setBusy(false);
     }
   };
 
+  const saveServer = () => {
+    const check = validateHubHttpUrl(serverDraft);
+    if (!check.ok) {
+      onToast(check.error);
+      return;
+    }
+    onChangeHub(check.value);
+    setShowServerModal(false);
+    onToast("已切换中继服务器");
+  };
+
+  const heading =
+    mode === "register"
+      ? "创建账号"
+      : mode === "reset"
+        ? "重置密码"
+        : "登录";
+
+  const subheading =
+    mode === "register"
+      ? "使用手机号或邮箱注册 Qlink"
+      : mode === "password"
+        ? "使用账号密码继续"
+        : mode === "reset"
+          ? "验证手机号或邮箱后设置新密码"
+          : "使用手机号或邮箱继续";
+
+  const primaryLabel =
+    mode === "register"
+      ? "注册"
+      : mode === "reset"
+        ? "确认重置"
+        : "登录";
+
   return (
     <div className="login-stage">
-      {/* Left QR Pane */}
-      <div className="login-left">
+      {/* Full-width invisible top drag bar */}
+      <div className="login-drag-strip" data-tauri-drag-region />
+
+      {/* Top-right floating window controls (- and x) */}
+      {windowControls && <div className="login-win-controls">{windowControls}</div>}
+
+      {/* Left Pane: Soft Frosted Ice-Blue QR Login */}
+      <aside className="login-left" data-tauri-drag-region>
         <div className="login-left-glow" />
-        <div className="login-brand-lockup">
-          <QlinkBrandSvg size={38} variant={resolvedTheme} />
-          <h1>Qlink</h1>
+
+        <div className="login-left-inner">
+          <div
+            className="login-brand-lockup"
+            onDoubleClick={() => setShowServerModal(true)}
+            title="Qlink"
+          >
+            <QlinkBrandSvg size={40} variant={resolvedTheme} animated={false} />
+            <h1>Qlink</h1>
+          </div>
+
+          <div
+            className="qr-card"
+            onClick={() => {
+              if (qrState === "expired") void loadFreshQr();
+            }}
+            style={{ cursor: qrState === "expired" ? "pointer" : "default" }}
+          >
+            {qrDataUrl ? (
+              <img src={qrDataUrl} alt="Qlink 扫码登录二维码" draggable={false} />
+            ) : (
+              <div className="qr-placeholder">
+                <ArcSpinnerSvg size={22} color="#007AFF" />
+              </div>
+            )}
+
+            {qrState === "loading" && qrDataUrl && (
+              <div className="qr-overlay">
+                <ArcSpinnerSvg size={22} color="#007AFF" />
+                <span>生成二维码...</span>
+              </div>
+            )}
+
+            {qrState === "scanned" && (
+              <div className="qr-overlay">
+                <AnimatedCheckSvg size={32} color="#34C759" />
+                <span style={{ color: "#1d1d1f" }}>已扫描</span>
+                <span style={{ fontSize: 12, color: "#6e6e73", fontWeight: 400 }}>
+                  请在手机端确认登录
+                </span>
+              </div>
+            )}
+
+            {qrState === "expired" && (
+              <div className="qr-overlay">
+                <span style={{ fontSize: 13 }}>二维码已失效</span>
+                <button
+                  type="button"
+                  className="qr-refresh-pill"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void loadFreshQr();
+                  }}
+                >
+                  点击刷新
+                </button>
+              </div>
+            )}
+          </div>
+
+          <p className="qr-caption">使用手机端 Qlink 扫码登录</p>
         </div>
+      </aside>
 
-        <div className="qr-card">
-          {qrDataUrl && <img src={qrDataUrl} alt="QR" />}
-          {qrState === "loading" && (
-            <div className="qr-overlay">
-              <ArcSpinnerSvg size={22} color="#007aff" />
-            </div>
-          )}
-          {qrState === "scanned" && (
-            <div className="qr-overlay">
-              <AnimatedCheckSvg size={28} color="#30d158" />
-              <span>请在手机确认</span>
-            </div>
-          )}
-          {qrState === "expired" && (
-            <div className="qr-overlay">
-              <span style={{ color: "#6e6e73" }}>二维码已失效</span>
-              <button className="btn btn-primary btn-sm" onClick={() => void loadFreshQr()}>
-                刷新
-              </button>
-            </div>
-          )}
-        </div>
-
-        <div className="qr-caption">使用手机端 Qlink 扫码登录</div>
-      </div>
-
-      {/* Right Auth Form Pane */}
-      <div className="login-right">
-        {/* Server node configuration is strictly restricted to administrator accounts after sign-in (Req 9) */}
-
-        <div className="login-form-wrap" key={resetMode ? "reset" : tab}>
-          {resetMode ? (
-            <>
-              <button
-                type="button"
-                className="btn btn-sm"
-                style={{ marginBottom: 14, border: "none", padding: "0 4px", background: "transparent" }}
-                onClick={() => {
-                  setResetMode(false);
-                  setError(null);
-                  setSentHint(null);
-                }}
-              >
-                <ArrowLeft size={14} /> 返回登录
-              </button>
-              <div style={{ fontSize: 18, fontWeight: 600, marginBottom: 14 }}>重置密码</div>
-            </>
-          ) : (
-            <div className="seg-control" style={{ gridTemplateColumns: "1fr 1fr" }}>
-              <div
-                className="seg-thumb"
-                style={{
-                  width: "calc(50% - 3px)",
-                  transform: tab === "otp" ? "translateX(0%)" : "translateX(100%)",
-                }}
-              />
-              <button
-                type="button"
-                className={`seg-btn ${tab === "otp" ? "active" : ""}`}
-                onClick={() => {
-                  setTab("otp");
-                  setError(null);
-                  setSentHint(null);
-                }}
-              >
-                验证码登录
-              </button>
-              <button
-                type="button"
-                className={`seg-btn ${tab === "password" ? "active" : ""}`}
-                onClick={() => {
-                  setTab("password");
-                  setError(null);
-                  setSentHint(null);
-                }}
-              >
-                密码登录
-              </button>
-            </div>
-          )}
-
-          {!resetMode && tab === "otp" && (
-            <div className="channel-pills">
-              <button
-                type="button"
-                className={`chip-btn ${otpChannel === "sms" ? "active" : ""}`}
-                onClick={() => {
-                  setOtpChannel("sms");
-                  setError(null);
-                  setSentHint(null);
-                }}
-              >
-                <Smartphone size={13} /> 短信验证
-              </button>
-              <button
-                type="button"
-                className={`chip-btn ${otpChannel === "email" ? "active" : ""}`}
-                onClick={() => {
-                  setOtpChannel("email");
-                  setError(null);
-                  setSentHint(null);
-                }}
-              >
-                <Mail size={13} /> 邮箱验证
-              </button>
-            </div>
-          )}
-
-          {error && <div className="form-error">{error}</div>}
-
-          <form onSubmit={handleSubmit} className="field-group">
-            <div className="apple-input-box">
-              <input
-                value={account}
-                onChange={(e) => setAccount(e.target.value)}
-                placeholder={
-                  resetMode
-                    ? "手机号或邮箱"
-                    : tab === "otp"
-                      ? otpChannel === "sms"
-                        ? "手机号"
-                        : "邮箱地址"
-                      : "手机号、邮箱或账号"
-                }
-                autoFocus
-                required
-              />
+      {/* Right Pane: Pure Minimal Apple Auth Form */}
+      <main className="login-right">
+        <div className="login-form-area">
+          <div className="login-form-wrap" key={mode}>
+            <div className="login-header">
+              <h2>{heading}</h2>
+              <p>{subheading}</p>
             </div>
 
-            {(tab === "otp" || resetMode) && (
-              <>
-                <div className="apple-input-box">
+            <form className="login-form" onSubmit={handleSubmit} noValidate>
+              {/* Unified Apple Grouped Rounded Input Card */}
+              <div className="login-grouped-card">
+                <div className="login-grouped-row">
                   <input
-                    value={code}
-                    onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                    placeholder="6 位验证码"
-                    maxLength={6}
-                    required
+                    type="text"
+                    autoComplete="username"
+                    placeholder={
+                      mode === "password" ? "手机号、邮箱或用户名" : "手机号或邮箱"
+                    }
+                    value={account}
+                    onChange={(e) => {
+                      setAccount(e.target.value);
+                      if (error) setError(null);
+                    }}
                   />
+                </div>
+
+                {(mode === "otp" || mode === "register" || mode === "reset") && (
+                  <div className="login-grouped-row">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      maxLength={6}
+                      placeholder="验证码"
+                      value={code}
+                      onChange={(e) => {
+                        setCode(e.target.value.replace(/\D/g, "").slice(0, 6));
+                        if (error) setError(null);
+                      }}
+                    />
+                    <span className="login-row-vdivider" aria-hidden="true" />
+                    <button
+                      type="button"
+                      className="login-otp-action"
+                      disabled={cooldown > 0 || sendingOtp}
+                      onClick={() => void handleSendCode()}
+                    >
+                      {sendingOtp ? (
+                        <ArcSpinnerSvg size={14} color="currentColor" />
+                      ) : cooldown > 0 ? (
+                        `${cooldown}s`
+                      ) : (
+                        "获取验证码"
+                      )}
+                    </button>
+                  </div>
+                )}
+
+                {(mode === "register" || mode === "password" || mode === "reset") && (
+                  <div className="login-grouped-row">
+                    <input
+                      type={showPw ? "text" : "password"}
+                      autoComplete={
+                        mode === "password" ? "current-password" : "new-password"
+                      }
+                      placeholder={
+                        mode === "password"
+                          ? "密码"
+                          : mode === "reset"
+                            ? "设置新密码（至少 8 位）"
+                            : "设置密码（至少 8 位）"
+                      }
+                      value={password}
+                      onChange={(e) => {
+                        setPassword(e.target.value);
+                        if (error) setError(null);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="login-eye-btn"
+                      aria-label={showPw ? "隐藏密码" : "显示密码"}
+                      onClick={() => setShowPw((v) => !v)}
+                    >
+                      {showPw ? <Eye size={17} /> : <EyeOff size={17} />}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {(error || sentHint) && (
+                <div className={`login-feedback ${error ? "error" : "info"}`}>
+                  {error || sentHint}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                className="login-primary-btn"
+                disabled={busy}
+              >
+                {busy && <ArcSpinnerSvg size={15} color="#ffffff" />}
+                <span>{primaryLabel}</span>
+              </button>
+
+              {/* Mode Switch Links */}
+              <div className="login-links-row">
+                {mode === "otp" && (
+                  <>
+                    <button
+                      type="button"
+                      className="login-link-btn"
+                      onClick={() => switchMode("password")}
+                    >
+                      使用密码登录
+                    </button>
+                    <span className="login-link-sep" aria-hidden="true" />
+                    <button
+                      type="button"
+                      className="login-link-btn"
+                      onClick={() => switchMode("register")}
+                    >
+                      创建账号
+                    </button>
+                  </>
+                )}
+
+                {mode === "register" && (
+                  <span className="login-link-muted">
+                    已有账号？
+                    <button
+                      type="button"
+                      className="login-link-btn"
+                      onClick={() => switchMode("otp")}
+                    >
+                      返回登录
+                    </button>
+                  </span>
+                )}
+
+                {mode === "password" && (
+                  <>
+                    <button
+                      type="button"
+                      className="login-link-btn"
+                      onClick={() => switchMode("otp")}
+                    >
+                      使用验证码登录
+                    </button>
+                    <span className="login-link-sep" aria-hidden="true" />
+                    <button
+                      type="button"
+                      className="login-link-btn"
+                      onClick={() => switchMode("register")}
+                    >
+                      创建账号
+                    </button>
+                    <span className="login-link-sep" aria-hidden="true" />
+                    <button
+                      type="button"
+                      className="login-link-btn"
+                      onClick={() => switchMode("reset")}
+                    >
+                      忘记密码
+                    </button>
+                  </>
+                )}
+
+                {mode === "reset" && (
                   <button
                     type="button"
-                    className="otp-send-btn"
-                    disabled={cooldown > 0 || sendingOtp}
-                    onClick={() => void handleSendCode()}
+                    className="login-link-btn"
+                    onClick={() => switchMode("password")}
                   >
-                    {cooldown > 0 ? (
-                      <AnimatedCountdownRing seconds={cooldown} />
-                    ) : sendingOtp ? (
-                      <span className="inline-row" style={{ gap: 5 }}>
-                        <ArcSpinnerSvg size={12} /> 发送中
-                      </span>
-                    ) : (
-                      "获取验证码"
-                    )}
+                    返回登录
                   </button>
-                </div>
-                {sentHint && <div className="form-hint">{sentHint}</div>}
-              </>
-            )}
+                )}
+              </div>
+            </form>
+          </div>
+        </div>
 
-            {(tab === "password" || resetMode) && (
-              <div className="apple-input-box">
-                <input
-                  type={showPw ? "text" : "password"}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder={resetMode ? "新密码（至少 6 位）" : isRegister ? "设置密码（至少 6 位）" : "密码"}
-                  required
+        {/* Bottom-Anchored Agreement Bar */}
+        <footer className="login-agreement">
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={agreed}
+            className={`login-checkbox ${agreed ? "checked" : ""}`}
+            onClick={() => {
+              setAgreed((v) => !v);
+              if (error) setError(null);
+            }}
+          >
+            {agreed && (
+              <svg width="10" height="10" viewBox="0 0 12 12" fill="none">
+                <path
+                  d="M2.2 6.3L4.8 8.9L9.8 3.3"
+                  stroke="#FFFFFF"
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
                 />
-                <button
-                  type="button"
-                  className="tb-icon-btn"
-                  style={{ width: 26, height: 26 }}
-                  onClick={() => setShowPw((v) => !v)}
-                  tabIndex={-1}
-                >
-                  {showPw ? <EyeOff size={14} /> : <Eye size={14} />}
-                </button>
-              </div>
+              </svg>
             )}
-
+          </button>
+          <span className="login-agreement-text">
+            同意
             <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={busy}
-              style={{ width: "100%", height: 42, fontSize: 14.5, fontWeight: 600, marginTop: 4 }}
+              type="button"
+              className="login-legal-link"
+              onClick={() => setLegalDoc("terms")}
             >
-              {busy ? (
-                <span className="inline-row" style={{ gap: 7 }}>
-                  <ArcSpinnerSvg size={15} color="#ffffff" /> 请稍候
-                </span>
-              ) : resetMode ? (
-                "确认重置"
-              ) : tab === "otp" ? (
-                "登录"
-              ) : isRegister ? (
-                "注册并登录"
-              ) : (
-                "登录"
-              )}
+              《用户协议》
             </button>
+            与
+            <button
+              type="button"
+              className="login-legal-link"
+              onClick={() => setLegalDoc("privacy")}
+            >
+              《隐私政策》
+            </button>
+          </span>
+        </footer>
+      </main>
 
-            {!resetMode && tab === "password" && (
-              <div
-                className="inline-row"
-                style={{ justifyContent: "space-between", marginTop: 4 }}
+      {/* Lightweight Legal Document Modal */}
+      {legalDoc && (
+        <div className="login-modal-backdrop" onClick={() => setLegalDoc(null)}>
+          <div className="login-modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="login-modal-head">
+              <h3>{legalDoc === "terms" ? "Qlink 用户协议" : "Qlink 隐私政策"}</h3>
+              <button
+                type="button"
+                className="tb-icon-btn"
+                aria-label="关闭"
+                onClick={() => setLegalDoc(null)}
               >
-                <button
-                  type="button"
-                  style={{
-                    border: "none",
-                    background: "transparent",
-                    color: "var(--text-secondary)",
-                    fontSize: 13,
-                    cursor: "pointer",
-                  }}
-                  onClick={() => {
-                    setResetMode(true);
-                    setError(null);
-                    setSentHint(null);
-                  }}
-                >
-                  忘记密码
-                </button>
-                <button
-                  type="button"
-                  style={{
-                    border: "none",
-                    background: "transparent",
-                    color: "var(--accent)",
-                    fontSize: 13,
-                    fontWeight: 600,
-                    cursor: "pointer",
-                  }}
-                  onClick={() => {
-                    setIsRegister((v) => !v);
-                    setError(null);
-                  }}
-                >
-                  {isRegister ? "已有账号" : "创建账号"}
-                </button>
-              </div>
-            )}
-
-            {!resetMode && (
-              <label
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 8,
-                  fontSize: 12.5,
-                  color: "var(--text-secondary)",
-                  marginTop: 6,
-                  cursor: "pointer",
+                <X size={15} />
+              </button>
+            </div>
+            <div className="login-modal-body">
+              {legalDoc === "terms" ? (
+                <>
+                  <p>欢迎使用 Qlink 跨平台低延迟远程桌面控制服务。在注册、登录或使用本服务前，请您仔细阅读本协议。</p>
+                  <p><strong>1. 账号与安全</strong>：您应妥善保管账号、密码及验证码，并仅在您拥有合法控制权限的设备上登录和启用远程受控服务。</p>
+                  <p><strong>2. 合规使用</strong>：严禁将 Qlink 用于未经授权的远程访问、入侵或任何违反法律法规的行为。</p>
+                  <p><strong>3. 服务保障</strong>：我们将持续优化点对点直连与中继传输体验，但不对不可抗力导致的网络波动承担连带责任。</p>
+                </>
+              ) : (
+                <>
+                  <p>Qlink 高度重视您的数据安全与个人隐私，坚持最小化收集原则。</p>
+                  <p><strong>1. 账号信息</strong>：仅在您登录与验证身份时收集手机号或邮箱及加密后的密码摘要，用于账号鉴权与设备绑定。</p>
+                  <p><strong>2. 远程会话数据</strong>：屏幕画面、音频、键鼠指令与文件传输均采用端到端安全通道传输，服务器不留存任何屏幕画面或剪贴板明文。</p>
+                  <p><strong>3. 权限控制</strong>：您可随时在「安全设置」中解绑设备、关闭被控服务或注销会话。</p>
+                </>
+              )}
+            </div>
+            <div className="login-modal-foot">
+              <button
+                type="button"
+                className="login-primary-btn compact"
+                onClick={() => {
+                  setAgreed(true);
+                  setLegalDoc(null);
                 }}
               >
-                <input
-                  type="checkbox"
-                  checked={agreed}
-                  onChange={(e) => setAgreed(e.target.checked)}
-                />
-                <span>同意《用户协议》与《隐私政策》</span>
-              </label>
-            )}
-          </form>
+                我已阅读并同意
+              </button>
+            </div>
+          </div>
         </div>
-      </div>
+      )}
+
+      {/* Hidden Advanced Server Switcher (Double-click "Qlink" or Ctrl+Shift+S) */}
+      {showServerModal && (
+        <div
+          className="login-modal-backdrop"
+          onClick={() => setShowServerModal(false)}
+        >
+          <div
+            className="login-modal-card server-modal"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="login-modal-head">
+              <h3>中继服务器地址</h3>
+              <button
+                type="button"
+                className="tb-icon-btn"
+                aria-label="关闭"
+                onClick={() => setShowServerModal(false)}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <div className="login-modal-body">
+              <div className="login-grouped-card">
+                <div className="login-grouped-row">
+                  <input
+                    type="text"
+                    value={serverDraft}
+                    onChange={(e) => setServerDraft(e.target.value)}
+                    placeholder={DEFAULT_HUB_HTTP}
+                  />
+                </div>
+              </div>
+            </div>
+            <div className="login-modal-foot row">
+              <button
+                type="button"
+                className="login-secondary-btn"
+                onClick={() => setServerDraft(DEFAULT_HUB_HTTP)}
+              >
+                恢复默认
+              </button>
+              <button
+                type="button"
+                className="login-primary-btn compact"
+                onClick={saveServer}
+              >
+                应用
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

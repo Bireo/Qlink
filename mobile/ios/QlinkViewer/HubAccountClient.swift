@@ -166,12 +166,12 @@ enum HubAccountClient {
         }
         var req = URLRequest(url: url, timeoutInterval: 15)
         req.httpMethod = method
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if let token, !token.isEmpty {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
         if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
         do {
@@ -377,24 +377,44 @@ enum HubAccountClient {
         )
     }
 
+    private static func encodePathSegment(_ raw: String) -> String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#&=%+")
+        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
+    }
+
     static func updateDevice(hubHttp: String, token: String, deviceId: String, isFavorite: Bool? = nil, alias: String? = nil) async throws {
         struct Empty: Decodable {}
         var body: [String: Any] = [:]
         if let isFavorite { body["is_favorite"] = isFavorite }
         if let alias { body["alias"] = alias }
+        let encoded = encodePathSegment(deviceId)
         let _: Empty = try await request(
-            hubHttp: hubHttp, method: "PATCH", path: "/api/devices/\(deviceId)",
+            hubHttp: hubHttp, method: "PATCH", path: "/api/devices/\(encoded)",
             body: body,
             token: token
         )
     }
 
     static func unbindDevice(hubHttp: String, token: String, deviceId: String) async throws {
-        struct Empty: Decodable {}
-        let _: Empty = try await request(
-            hubHttp: hubHttp, method: "DELETE", path: "/api/devices/\(deviceId)",
-            token: token
-        )
+        struct UnbindResp: Decodable {
+            let ok: Bool?
+            let removed: Bool?
+        }
+        let encoded = encodePathSegment(deviceId)
+        do {
+            let _: UnbindResp = try await request(
+                hubHttp: hubHttp, method: "DELETE", path: "/api/devices/\(encoded)",
+                token: token
+            )
+        } catch {
+            // Fallback to POST /api/devices/:id/unbind when an intermediary/proxy rejects HTTP DELETE
+            let _: UnbindResp = try await request(
+                hubHttp: hubHttp, method: "POST", path: "/api/devices/\(encoded)/unbind",
+                body: [:],
+                token: token
+            )
+        }
     }
 
     static func listMyDevices(hubHttp: String, token: String) async throws -> [AccountDevice] {

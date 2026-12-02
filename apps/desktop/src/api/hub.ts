@@ -396,11 +396,18 @@ export async function hubRegister(
   hubHttp: string,
   username: string,
   password: string,
-  displayName?: string
+  displayName?: string,
+  opts?: { code?: string; channel?: "sms" | "email" }
 ): Promise<{ token: string; user: AccountUser }> {
   return apiFetch(hubHttp, "/api/auth/register", {
     method: "POST",
-    body: JSON.stringify({ username, password, display_name: displayName }),
+    body: JSON.stringify({
+      username,
+      password,
+      display_name: displayName,
+      code: opts?.code || undefined,
+      channel: opts?.channel || undefined,
+    }),
   });
 }
 
@@ -609,12 +616,17 @@ export async function hubUnbindDevice(
   token: string,
   deviceId: string
 ): Promise<{ removed: boolean }> {
-  return apiFetch(
-    hubHttp,
-    `/api/devices/${encodeURIComponent(deviceId)}`,
-    { method: "DELETE" },
-    token
-  );
+  const encoded = encodeURIComponent(deviceId);
+  try {
+    return await apiFetch(hubHttp, `/api/devices/${encoded}`, { method: "DELETE" }, token);
+  } catch {
+    return apiFetch(
+      hubHttp,
+      `/api/devices/${encoded}/unbind`,
+      { method: "POST", body: JSON.stringify({}) },
+      token
+    );
+  }
 }
 
 export async function hubControlSession(

@@ -395,6 +395,9 @@ private fun QlinkAndroidRoot(
             .apply()
     }
 
+    var boundSessionKey by remember { mutableStateOf("") }
+    val recentlyRemovedIds = remember { mutableMapOf<String, Long>() }
+
     fun logout() {
         nativeClient.disconnect()
         activeRemoteTargetId = null
@@ -405,6 +408,8 @@ private fun QlinkAndroidRoot(
         currentUser = null
         devices = emptyList()
         hasLoadedOnce = false
+        boundSessionKey = ""
+        recentlyRemovedIds.clear()
         prefs.edit().remove("auth_token").remove("user_id").remove("user_name").remove("display_name").apply()
     }
 
@@ -413,15 +418,25 @@ private fun QlinkAndroidRoot(
         scope.launch {
             if (!silent) refreshing = true
             runCatching {
-                if (localDeviceId.startsWith("QL-")) {
+                val bindKey = "$authToken|$localDeviceId"
+                if (localDeviceId.startsWith("QL-") && boundSessionKey != bindKey) {
                     runCatching { HubAccountClient.bindDevice(hubHttp, authToken, localDeviceId, deviceModelName) }
+                        .onSuccess { boundSessionKey = bindKey }
                 }
                 HubAccountClient.listMyDevices(hubHttp, authToken)
-            }.onSuccess { list ->
+            }.onSuccess { rawList ->
+                val nowMs = System.currentTimeMillis()
+                recentlyRemovedIds.entries.removeAll { it.value <= nowMs }
+                val list = rawList.filterNot { recentlyRemovedIds.containsKey(it.deviceId) }
                 devices = list
                 hasLoadedOnce = true
                 selectedDevice?.let { cur ->
-                    selectedDevice = list.firstOrNull { it.deviceId == cur.deviceId } ?: cur
+                    val updated = list.firstOrNull { it.deviceId == cur.deviceId }
+                    if (updated != null) {
+                        selectedDevice = updated
+                    } else if (recentlyRemovedIds.containsKey(cur.deviceId)) {
+                        selectedDevice = null
+                    }
                 }
             }.onFailure { err ->
                 hasLoadedOnce = true
@@ -915,14 +930,20 @@ private fun QlinkAndroidRoot(
                                 }
                             },
                             onRemove = {
+                                val targetId = dev.deviceId
+                                showToast("正在移除设备...")
                                 scope.launch {
                                     runCatching {
-                                        HubAccountClient.unbindDevice(hubHttp, authToken, dev.deviceId)
+                                        HubAccountClient.unbindDevice(hubHttp, authToken, targetId)
                                     }.onSuccess {
+                                        recentlyRemovedIds[targetId] = System.currentTimeMillis() + 15_000L
+                                        devices = devices.filterNot { it.deviceId == targetId }
                                         selectedDevice = null
-                                        showToast("已移除设备")
+                                        showToast("已从账号中移除设备")
                                         refreshDevices(silent = true)
-                                    }.onFailure { showToast(it.message ?: "移除失败") }
+                                    }.onFailure {
+                                        showToast("移除失败：${it.message ?: "请稍后重试"}")
+                                    }
                                 }
                             },
                             onQuickAction = { msg ->
@@ -1614,22 +1635,6 @@ private fun ControllableDevicesTab(
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         QlinkScanQrIcon(tint = TextPrimary, size = 17.dp)
-                    }
-                }
-                Surface(
-                    onClick = onRefresh,
-                    shape = CircleShape,
-                    color = CardWhite,
-                    shadowElevation = 2.dp,
-                    border = BorderStroke(0.8.dp, Color(0xFFE5E9F2)),
-                    modifier = Modifier.size(38.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        if (refreshing) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = BrandBlue)
-                        } else {
-                            QlinkRefreshIcon(tint = TextPrimary, size = 17.dp)
-                        }
                     }
                 }
             }

@@ -49,6 +49,8 @@ struct RemoteDesktopView: View {
     @State private var controlLeaseTask: Task<Void, Never>? = nil
     @State private var devicePollTask: Task<Void, Never>? = nil
     @State private var nudgingDeviceId: String? = nil
+    @State private var boundSessionKey: String = ""
+    @State private var recentlyRemovedDeviceIds: [String: Date] = [:]
 
     var body: some View {
         ZStack {
@@ -105,6 +107,11 @@ struct RemoteDesktopView: View {
                         }
                     }
                 )
+                .edgeSwipeBack {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                        showQrScanner = false
+                    }
+                }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             } else if let qr = pendingQrAuth {
                 IOSQrAuthConfirmView(
@@ -132,6 +139,13 @@ struct RemoteDesktopView: View {
                         Task { await HubAccountClient.qrCancel(hubHttp: hubHttp, token: authToken, qrId: qid) }
                     }
                 )
+                .edgeSwipeBack {
+                    let qid = qr.qr_id
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                        pendingQrAuth = nil
+                    }
+                    Task { await HubAccountClient.qrCancel(hubHttp: hubHttp, token: authToken, qrId: qid) }
+                }
                 .transition(.asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity), removal: .move(edge: .trailing).combined(with: .opacity)))
             } else if let dev = selectedDevice {
                 IOSDeviceDetailView(
@@ -177,18 +191,22 @@ struct RemoteDesktopView: View {
                             }
                         }
                     },
-                    onRemove: {
-                        Task {
-                            do {
-                                try await HubAccountClient.unbindDevice(hubHttp: hubHttp, token: authToken, deviceId: dev.device_id)
-                                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                                    selectedDevice = nil
-                                }
-                                showToast("已移除设备")
-                                await refreshDevices(silent: true)
-                            } catch {
-                                showToast(error.localizedDescription)
+                    onRemove: { @MainActor in
+                        let targetId = dev.device_id
+                        do {
+                            try await HubAccountClient.unbindDevice(hubHttp: hubHttp, token: authToken, deviceId: targetId)
+                            recentlyRemovedDeviceIds[targetId] = Date().addingTimeInterval(15)
+                            devices.removeAll { $0.device_id == targetId }
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                selectedDevice = nil
                             }
+                            showToast("已从账号中移除设备")
+                            Task { await refreshDevices(silent: true) }
+                            return nil
+                        } catch {
+                            let msg = error.localizedDescription
+                            showToast("移除失败：\(msg)")
+                            return msg
                         }
                     },
                     onToast: { msg in
@@ -200,6 +218,11 @@ struct RemoteDesktopView: View {
                         }
                     }
                 )
+                .edgeSwipeBack(enabled: detailFileTarget == nil && detailTerminalTarget == nil && detailMoreToolsTarget == nil) {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                        selectedDevice = nil
+                    }
+                }
                 .fullScreenCover(item: $detailFileTarget) { ftDev in
                     IOSLightFileTransferSheet(
                         deviceName: ftDev.displayLabel,
@@ -209,6 +232,7 @@ struct RemoteDesktopView: View {
                         bridge: bridge,
                         onDismiss: { detailFileTarget = nil }
                     )
+                    .edgeSwipeBack { detailFileTarget = nil }
                 }
                 .fullScreenCover(item: $detailTerminalTarget) { tDev in
                     IOSRemoteTerminalSheet(
@@ -218,6 +242,7 @@ struct RemoteDesktopView: View {
                         bridge: bridge,
                         onDismiss: { detailTerminalTarget = nil }
                     )
+                    .edgeSwipeBack { detailTerminalTarget = nil }
                 }
                 .fullScreenCover(item: $detailMoreToolsTarget) { mDev in
                     IOSLightMoreToolsSheet(
@@ -254,6 +279,10 @@ struct RemoteDesktopView: View {
                             detailMoreToolsTarget = nil
                         }
                     )
+                    .edgeSwipeBack {
+                        remoteStore.persist()
+                        detailMoreToolsTarget = nil
+                    }
                 }
                 .transition(.asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity), removal: .move(edge: .trailing).combined(with: .opacity)))
             } else {
@@ -342,24 +371,31 @@ struct RemoteDesktopView: View {
     private func refreshDevices(silent: Bool) async {
         guard !authToken.isEmpty else { return }
         if !silent { refreshing = true }
-        if bridge.localDeviceId.hasPrefix("QL-") {
+        let bindKey = "\(authToken)|\(bridge.localDeviceId)"
+        if bridge.localDeviceId.hasPrefix("QL-"), boundSessionKey != bindKey {
             await HubAccountClient.bindDevice(
                 hubHttp: hubHttp,
                 token: authToken,
                 deviceId: bridge.localDeviceId,
                 hostname: UIDevice.current.name
             )
+            boundSessionKey = bindKey
         }
         do {
-            let list = try await HubAccountClient.listMyDevices(hubHttp: hubHttp, token: authToken)
+            let now = Date()
+            recentlyRemovedDeviceIds = recentlyRemovedDeviceIds.filter { $0.value > now }
+            let rawList = try await HubAccountClient.listMyDevices(hubHttp: hubHttp, token: authToken)
+            let list = rawList.filter { recentlyRemovedDeviceIds[$0.device_id] == nil }
             if devices != list {
                 devices = list
             }
             hasLoadedOnce = true
-            if let cur = selectedDevice,
-               let updated = list.first(where: { $0.device_id == cur.device_id }),
-               updated != cur {
-                selectedDevice = updated
+            if let cur = selectedDevice {
+                if let updated = list.first(where: { $0.device_id == cur.device_id }) {
+                    if updated != cur { selectedDevice = updated }
+                } else if recentlyRemovedDeviceIds[cur.device_id] != nil {
+                    selectedDevice = nil
+                }
             }
         } catch {
             hasLoadedOnce = true
@@ -749,6 +785,8 @@ struct RemoteDesktopView: View {
             savedDisplayName = ""
             devices = []
             hasLoadedOnce = false
+            boundSessionKey = ""
+            recentlyRemovedDeviceIds = [:]
         }
     }
 }
@@ -1070,7 +1108,7 @@ private struct IOSControllableDevicesTab: View {
     var body: some View {
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 14) {
-                HStack {
+                HStack(spacing: 10) {
                     Text("可控设备")
                         .font(.system(size: 28, weight: .bold))
                         .foregroundStyle(qTextPrimary)
@@ -1093,21 +1131,6 @@ private struct IOSControllableDevicesTab: View {
                             .foregroundStyle(qTextPrimary)
                             .frame(width: 34, height: 34)
                             .liquidGlassCircle()
-                    }
-                    .buttonStyle(.plain)
-
-                    Button(action: onRefresh) {
-                        Group {
-                            if refreshing {
-                                ProgressView().scaleEffect(0.75)
-                            } else {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(qTextPrimary)
-                            }
-                        }
-                        .frame(width: 34, height: 34)
-                        .liquidGlassCircle()
                     }
                     .buttonStyle(.plain)
                 }
@@ -1464,7 +1487,7 @@ private struct IOSDeviceDetailView: View {
     let onEnterDesktop: (_ viewOnly: Bool, _ muteOverride: Bool?, _ relayOverride: Bool?) -> Void
     let onToggleFavorite: () -> Void
     let onRename: (String) -> Void
-    let onRemove: () -> Void
+    let onRemove: () async -> String?
     let onToast: (String) -> Void
 
     private var busyByOther: Bool {
@@ -1839,12 +1862,17 @@ private struct IOSDeviceDetailView: View {
                     onEnterDesktop(false, nil, true)
                 },
                 onRemove: {
-                    showMoreSheet = false
-                    onRemove()
+                    let err = await onRemove()
+                    if err == nil {
+                        await MainActor.run {
+                            showMoreSheet = false
+                        }
+                    }
+                    return err
                 },
                 onClose: { showMoreSheet = false }
             )
-            .presentationDetents([.height(isSelf ? 360 : 420)])
+            .presentationDetents([.height(isSelf ? 360 : 464)])
             .presentationDragIndicator(.visible)
             .applyRoundedFont()
         }
@@ -2093,10 +2121,12 @@ private struct DeviceInfoActionSheet: View {
     let onCopyId: () -> Void
     let onToggleFavorite: () -> Void
     let onForceRelayConnect: () -> Void
-    let onRemove: () -> Void
+    let onRemove: () async -> String?
     let onClose: () -> Void
 
     @State private var aliasDraft: String
+    @State private var isRemoving = false
+    @State private var removeError: String? = nil
 
     init(
         device: AccountDevice,
@@ -2105,7 +2135,7 @@ private struct DeviceInfoActionSheet: View {
         onCopyId: @escaping () -> Void,
         onToggleFavorite: @escaping () -> Void,
         onForceRelayConnect: @escaping () -> Void,
-        onRemove: @escaping () -> Void,
+        onRemove: @escaping () async -> String?,
         onClose: @escaping () -> Void
     ) {
         self.device = device
@@ -2186,19 +2216,50 @@ private struct DeviceInfoActionSheet: View {
             .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
             if !isSelf {
-                Button(action: onRemove) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "trash")
-                            .font(.system(size: 14, weight: .semibold))
-                        Text("从账号中移除设备")
-                            .font(.subheadline.weight(.semibold))
+                VStack(spacing: 6) {
+                    Button {
+                        guard !isRemoving else { return }
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        isRemoving = true
+                        removeError = nil
+                        Task { @MainActor in
+                            let err = await onRemove()
+                            isRemoving = false
+                            if let err {
+                                removeError = err
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            if isRemoving {
+                                ProgressView()
+                                    .tint(.red)
+                                    .scaleEffect(0.85)
+                                Text("正在移除设备...")
+                                    .font(.subheadline.weight(.semibold))
+                            } else {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 14, weight: .semibold))
+                                Text("从账号中移除设备")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                        }
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .background(Color.red.opacity(0.1), in: Capsule())
+                        .contentShape(Capsule())
                     }
-                    .foregroundStyle(.red)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 44)
-                    .background(Color.red.opacity(0.1), in: Capsule())
+                    .buttonStyle(.plain)
+                    .disabled(isRemoving)
+
+                    if let removeError {
+                        Text(removeError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .multilineTextAlignment(.center)
+                    }
                 }
-                .buttonStyle(.plain)
             }
 
             Spacer(minLength: 0)

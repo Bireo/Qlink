@@ -879,3 +879,75 @@ struct DeviceCardSkeletonView: View {
         }
     }
 }
+
+/// Interactive iOS left-edge swipe-right-to-go-back modifier.
+/// ONLY attach to non-remote-control screens (Device Detail, QR Auth, Scanner, Tool Sheets).
+/// Strictly never attach to `IOSRemoteWorkspaceShell`.
+struct EdgeSwipeBackModifier: ViewModifier {
+    var enabled: Bool = true
+    let onBack: () -> Void
+
+    @State private var dragOffset: CGFloat = 0
+    @State private var isEdgeTracking = false
+    @State private var didHaptic = false
+
+    func body(content: Content) -> some View {
+        content
+            .offset(x: dragOffset)
+            .shadow(
+                color: dragOffset > 1 ? Color.black.opacity(0.14) : Color.clear,
+                radius: 14,
+                x: -6,
+                y: 0
+            )
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 12, coordinateSpace: .global)
+                    .onChanged { value in
+                        guard enabled else { return }
+                        let startX = value.startLocation.x
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+
+                        if !isEdgeTracking {
+                            // Activate only when swipe begins near the left screen edge and moves horizontally right
+                            guard startX <= 36, dx > 10, abs(dx) > abs(dy) * 1.35 else { return }
+                            isEdgeTracking = true
+                            didHaptic = false
+                        }
+
+                        let clamped = max(0, dx)
+                        dragOffset = clamped
+
+                        if clamped >= 88 && !didHaptic {
+                            didHaptic = true
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        } else if clamped < 72 && didHaptic {
+                            didHaptic = false
+                        }
+                    }
+                    .onEnded { value in
+                        guard isEdgeTracking else { return }
+                        let shouldPop =
+                            value.translation.width >= 88 ||
+                            value.predictedEndTranslation.width >= 150
+                        isEdgeTracking = false
+                        didHaptic = false
+
+                        if shouldPop {
+                            dragOffset = 0
+                            onBack()
+                        } else {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                dragOffset = 0
+                            }
+                        }
+                    }
+            )
+    }
+}
+
+extension View {
+    func edgeSwipeBack(enabled: Bool = true, onBack: @escaping () -> Void) -> some View {
+        modifier(EdgeSwipeBackModifier(enabled: enabled, onBack: onBack))
+    }
+}
