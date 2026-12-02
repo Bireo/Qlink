@@ -1,0 +1,362 @@
+import Foundation
+import QlinkCore
+import SwiftUI
+import UIKit
+
+enum IOSControlInputMode: String { case touch, mousePointer }
+
+enum IOSQualityPreset: Int, CaseIterable, Identifiable {
+    case auto = 0
+    case hd = 1
+    case uhd = 2
+    case original = 3
+
+    var id: Int { rawValue }
+    var label: String {
+        switch self {
+        case .auto: return "自动"
+        case .hd: return "高清"
+        case .uhd: return "超清"
+        case .original: return "原画"
+        }
+    }
+    var subLabel: String {
+        switch self {
+        case .auto: return "--"
+        case .hd: return "8M"
+        case .uhd: return "14M"
+        case .original: return "30M"
+        }
+    }
+    var bitrateKbps: Int {
+        switch self {
+        case .auto: return 8000
+        case .hd: return 8000
+        case .uhd: return 14000
+        case .original: return 30000
+        }
+    }
+    var isAuto: Bool { self == .auto }
+}
+
+enum IOSPrivacyMode: UInt32, CaseIterable, Identifiable {
+    case off = 0
+    case monitorOff = 1
+    case privacyScreen = 2
+
+    var id: UInt32 { rawValue }
+    var label: String {
+        switch self {
+        case .off: return "不启用"
+        case .monitorOff: return "关闭显示屏"
+        case .privacyScreen: return "隐私屏保"
+        }
+    }
+}
+
+enum IOSAutoHideToolbarMode: Int, CaseIterable {
+    case never = 0
+    case fullscreen = 1
+    case always = 2
+
+    var label: String {
+        switch self {
+        case .never: return "不隐藏"
+        case .fullscreen: return "全屏隐藏"
+        case .always: return "始终隐藏"
+        }
+    }
+}
+
+struct IOSQuickLaunchApp: Codable, Identifiable, Equatable {
+    let id: String
+    var name: String
+    var command: String
+}
+
+/// Single source of truth for iOS Remote Desktop session state, preferences, and Host dispatch.
+@MainActor
+final class RemoteSessionStore: ObservableObject {
+    private let defaults = UserDefaults.standard
+
+    // UI overlays & navigation
+    @Published var showDrawer = false
+    @Published var showKeyboard = false
+    @Published var showKeymapEditor = false
+    @Published var showFileTransferModal = false
+    @Published var showTerminalModal = false
+    @Published var showPortForwardModal = false
+    @Published var showGuideOverlay = false
+    @Published var guideStep = 0
+    @Published var isPipMode = false
+    @Published var isLandscape = false
+    @Published var fullscreenWindowGuideActive = false
+    @Published var toolbarCollapsed = false
+    @Published var inlineToast: String? = nil
+    @Published var controlNudgeBanner: String? = nil
+
+    // Quick toggles
+    @Published var soundEnabled = true
+    @Published var viewOnly = false
+
+    // Input & Keymap
+    @Published var keymapEnabled: Bool
+    @Published var inputMode: IOSControlInputMode
+    @Published var showMouseButtons: Bool
+    @Published var tabletTouchMode: Bool
+    @Published var virtualMouseInTouch: Bool
+
+    // Quality
+    @Published var targetFps: Int
+    @Published var customBitrateMode: Bool
+    @Published var qualityPreset: IOSQualityPreset
+    @Published var customBitrateKbps: Double
+    @Published var trueColor444: Bool
+    @Published var forceRelayBoost = false
+
+    // Screen
+    @Published var selectedResolution = "FOLLOW_HOST"
+    @Published var selectedScalePct = 100
+    @Published var quickSwitchScreenInTopBar: Bool
+    @Published var adaptiveNotchAvoidance: Bool
+
+    // Peripherals
+    @Published var micQuickBarVisible: Bool
+    @Published var micActive = false
+    @Published var connectedGamepadCount = 0
+    @Published var connectedKeyboardName = "无"
+    @Published var connectedMouseName = "无"
+
+    // Security
+    @Published var autoUnlockEnabled: Bool
+    @Published var autoUnlockPassword: String
+    @Published var lockOnDisconnect: Bool
+    @Published var hostMuted: Bool
+    @Published var restoreHostSoundOnExit: Bool
+    @Published var privacyMode: IOSPrivacyMode
+    @Published var clipboardSyncEnabled: Bool
+
+    // More
+    @Published var showDesktopNetworkHud: Bool
+    @Published var autoHideToolbar: IOSAutoHideToolbarMode
+    @Published var smartMouseEnabled: Bool
+    @Published var pointerSpeed: Double
+
+    // Keymap appearance & haptics
+    @Published var keymapOpacity: Double
+    @Published var keymapScale: Double
+    @Published var cameraSensitivity: Double
+    @Published var pinchZoomEnabled: Bool
+    @Published var keyClickHaptic: Bool
+    @Published var gamepadRumbleHaptic: Bool
+
+    // Quick launch apps & tool order
+    @Published var quickApps: [IOSQuickLaunchApp] = []
+    @Published var toolOrder: [String] = ["files", "viewOnly", "terminal", "wol", "reboot", "shutdown"]
+
+    init() {
+        keymapEnabled = defaults.bool(forKey: "qlink.km.enabled")
+        inputMode = defaults.string(forKey: "qlink.input.mode") == "touch" ? .touch : .mousePointer
+        showMouseButtons = defaults.object(forKey: "qlink.mouse.btns") as? Bool ?? true
+        tabletTouchMode = defaults.bool(forKey: "qlink.tablet.touch")
+        virtualMouseInTouch = defaults.bool(forKey: "qlink.virtual.mouse")
+
+        let savedFps = defaults.integer(forKey: "qlink.fps")
+        targetFps = savedFps > 0 ? savedFps : 60
+        customBitrateMode = defaults.bool(forKey: "qlink.custom.br.mode")
+        qualityPreset = IOSQualityPreset(rawValue: defaults.integer(forKey: "qlink.quality.preset")) ?? .auto
+        let savedBr = defaults.double(forKey: "qlink.custom.br.kbps")
+        customBitrateKbps = savedBr >= 1000 ? savedBr : 8000
+        trueColor444 = defaults.bool(forKey: "qlink.truecolor")
+
+        quickSwitchScreenInTopBar = defaults.bool(forKey: "qlink.screen.quick")
+        adaptiveNotchAvoidance = defaults.object(forKey: "qlink.screen.notch") as? Bool ?? true
+        micQuickBarVisible = defaults.bool(forKey: "qlink.mic.bar")
+
+        autoUnlockEnabled = defaults.bool(forKey: "qlink.sec.autounlock")
+        autoUnlockPassword = defaults.string(forKey: "qlink.sec.autounlock.pwd") ?? ""
+        lockOnDisconnect = defaults.bool(forKey: "qlink.sec.lockexit")
+        hostMuted = defaults.bool(forKey: "qlink.sec.mutehost")
+        restoreHostSoundOnExit = defaults.object(forKey: "qlink.sec.restoremute") as? Bool ?? true
+        privacyMode = IOSPrivacyMode(rawValue: UInt32(defaults.integer(forKey: "qlink.sec.privacy"))) ?? .off
+        clipboardSyncEnabled = defaults.object(forKey: "qlink.sec.clip") as? Bool ?? true
+
+        showDesktopNetworkHud = defaults.object(forKey: "qlink.hud.show") as? Bool ?? true
+        autoHideToolbar = IOSAutoHideToolbarMode(rawValue: defaults.object(forKey: "qlink.toolbar.autohide") as? Int ?? 1) ?? .fullscreen
+        smartMouseEnabled = defaults.object(forKey: "qlink.smartmouse") as? Bool ?? true
+        let ps = defaults.double(forKey: "qlink.mouse.speed")
+        pointerSpeed = ps >= 0.3 ? ps : 1.0
+        let savedScale = defaults.integer(forKey: "qlink.screen.scale")
+        selectedScalePct = savedScale > 0 ? savedScale : 100
+
+        let op = defaults.double(forKey: "qlink.km.opacity")
+        keymapOpacity = op > 0.1 ? op : 0.78
+        let sc = defaults.double(forKey: "qlink.km.scale")
+        keymapScale = sc > 0.3 ? sc : 1.0
+        let cs = defaults.double(forKey: "qlink.km.camsens")
+        cameraSensitivity = cs > 0.1 ? cs : 1.0
+        pinchZoomEnabled = defaults.object(forKey: "qlink.km.pinch") as? Bool ?? true
+        keyClickHaptic = defaults.object(forKey: "qlink.km.haptic") as? Bool ?? true
+        gamepadRumbleHaptic = defaults.object(forKey: "qlink.km.rumble") as? Bool ?? true
+
+        if autoHideToolbar == .always {
+            toolbarCollapsed = true
+        }
+
+        if let data = defaults.data(forKey: "qlink.quickapps"),
+           let parsed = try? JSONDecoder().decode([IOSQuickLaunchApp].self, from: data) {
+            quickApps = parsed
+        }
+        if let savedOrder = defaults.stringArray(forKey: "qlink.toolorder"), savedOrder.count >= 6 {
+            toolOrder = savedOrder
+        }
+    }
+
+    var effectiveBitrateKbps: Int {
+        customBitrateMode ? Int(customBitrateKbps) : qualityPreset.bitrateKbps
+    }
+
+    var estimatedMbPerMin: Int {
+        max(8, Int((Double(effectiveBitrateKbps) * 60.0) / 8000.0 * 0.95))
+    }
+
+    var privacyAttentionNeeded: Bool {
+        privacyMode == .off && !lockOnDisconnect
+    }
+
+    func formattedSessionDataMb(_ bytes: UInt64) -> String {
+        String(format: "%.2f MB", Double(bytes) / (1024.0 * 1024.0))
+    }
+
+    func formattedDuration(_ secs: UInt64) -> String {
+        String(format: "%02d:%02d:%02d", secs / 3600, (secs % 3600) / 60, secs % 60)
+    }
+
+    func persist() {
+        defaults.set(keymapEnabled, forKey: "qlink.km.enabled")
+        defaults.set(inputMode.rawValue, forKey: "qlink.input.mode")
+        defaults.set(showMouseButtons, forKey: "qlink.mouse.btns")
+        defaults.set(tabletTouchMode, forKey: "qlink.tablet.touch")
+        defaults.set(virtualMouseInTouch, forKey: "qlink.virtual.mouse")
+        defaults.set(targetFps, forKey: "qlink.fps")
+        defaults.set(customBitrateMode, forKey: "qlink.custom.br.mode")
+        defaults.set(qualityPreset.rawValue, forKey: "qlink.quality.preset")
+        defaults.set(customBitrateKbps, forKey: "qlink.custom.br.kbps")
+        defaults.set(trueColor444, forKey: "qlink.truecolor")
+        defaults.set(quickSwitchScreenInTopBar, forKey: "qlink.screen.quick")
+        defaults.set(adaptiveNotchAvoidance, forKey: "qlink.screen.notch")
+        defaults.set(micQuickBarVisible, forKey: "qlink.mic.bar")
+        defaults.set(autoUnlockEnabled, forKey: "qlink.sec.autounlock")
+        defaults.set(autoUnlockPassword, forKey: "qlink.sec.autounlock.pwd")
+        defaults.set(lockOnDisconnect, forKey: "qlink.sec.lockexit")
+        defaults.set(hostMuted, forKey: "qlink.sec.mutehost")
+        defaults.set(restoreHostSoundOnExit, forKey: "qlink.sec.restoremute")
+        defaults.set(Int(privacyMode.rawValue), forKey: "qlink.sec.privacy")
+        defaults.set(clipboardSyncEnabled, forKey: "qlink.sec.clip")
+        defaults.set(showDesktopNetworkHud, forKey: "qlink.hud.show")
+        defaults.set(autoHideToolbar.rawValue, forKey: "qlink.toolbar.autohide")
+        defaults.set(smartMouseEnabled, forKey: "qlink.smartmouse")
+        defaults.set(pointerSpeed, forKey: "qlink.mouse.speed")
+        defaults.set(selectedScalePct, forKey: "qlink.screen.scale")
+        defaults.set(keymapOpacity, forKey: "qlink.km.opacity")
+        defaults.set(keymapScale, forKey: "qlink.km.scale")
+        defaults.set(cameraSensitivity, forKey: "qlink.km.camsens")
+        defaults.set(pinchZoomEnabled, forKey: "qlink.km.pinch")
+        defaults.set(keyClickHaptic, forKey: "qlink.km.haptic")
+        defaults.set(gamepadRumbleHaptic, forKey: "qlink.km.rumble")
+        if let data = try? JSONEncoder().encode(quickApps) {
+            defaults.set(data, forKey: "qlink.quickapps")
+        }
+        defaults.set(toolOrder, forKey: "qlink.toolorder")
+    }
+
+    func pushQuality(to bridge: QlinkBridge) {
+        persist()
+        let isAuto = !customBitrateMode && qualityPreset.isAuto
+        let br = max(1000, min(50_000, effectiveBitrateKbps))
+        let chroma = trueColor444 ? "444" : "420"
+        let hostScale = min(100, max(50, selectedScalePct))
+        let arg = "quality:auto=\(isAuto ? 1 : 0),fps=\(targetFps),bitrate=\(br),chroma=\(chroma),scale=\(hostScale)"
+        bridge.sendHostCommand(action: QLINK_HOST_ACTION_QUALITY, enabled: true, arg: arg)
+    }
+
+    func applyPrivacy(_ mode: IOSPrivacyMode, bridge: QlinkBridge) {
+        privacyMode = mode
+        persist()
+        switch mode {
+        case .off:
+            bridge.sendHostCommand(action: QLINK_HOST_ACTION_PRIVACY_SCREEN, enabled: false)
+            bridge.sendHostCommand(action: QLINK_HOST_ACTION_TURN_OFF_MONITOR, enabled: false)
+        case .monitorOff:
+            bridge.sendHostCommand(action: QLINK_HOST_ACTION_TURN_OFF_MONITOR, enabled: true)
+        case .privacyScreen:
+            bridge.sendHostCommand(action: QLINK_HOST_ACTION_PRIVACY_SCREEN, enabled: true)
+        }
+    }
+
+    func applyHostMute(_ muted: Bool, bridge: QlinkBridge) {
+        hostMuted = muted
+        persist()
+        bridge.sendHostCommand(action: QLINK_HOST_ACTION_MUTE_HOST, enabled: muted)
+    }
+
+    func applyRestoreMute(_ restore: Bool, bridge: QlinkBridge) {
+        restoreHostSoundOnExit = restore
+        persist()
+        bridge.sendHostCommand(action: QLINK_HOST_ACTION_RESTORE_MUTE_EXIT, enabled: restore)
+    }
+
+    func applyLockOnDisconnect(_ lock: Bool, bridge: QlinkBridge) {
+        lockOnDisconnect = lock
+        persist()
+        bridge.sendHostCommand(action: QLINK_HOST_ACTION_LOCK_ON_EXIT, enabled: lock)
+    }
+
+    func switchDisplay(_ idx: UInt32, bridge: QlinkBridge) {
+        bridge.activeDisplayIndex = idx
+        bridge.sendHostCommand(action: QLINK_HOST_ACTION_SWITCH_DISPLAY, enabled: true, arg: "\(idx)")
+    }
+
+    func applyResolution(spec: String, width: Int, height: Int, bridge: QlinkBridge) {
+        selectedResolution = spec
+        if spec == "FOLLOW_HOST" {
+            bridge.sendHostCommand(
+                action: QLINK_HOST_ACTION_SET_RESOLUTION,
+                enabled: true,
+                arg: "\(bridge.activeDisplayIndex):restore"
+            )
+        } else {
+            bridge.sendHostCommand(
+                action: QLINK_HOST_ACTION_SET_RESOLUTION,
+                enabled: true,
+                arg: "\(bridge.activeDisplayIndex):\(width)x\(height)"
+            )
+        }
+    }
+
+    func showTransientToast(_ msg: String) {
+        inlineToast = msg
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.6) { [weak self] in
+            if self?.inlineToast == msg {
+                self?.inlineToast = nil
+            }
+        }
+    }
+
+    func showControlNudge(_ fromName: String) {
+        let clean = fromName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = "\(clean.isEmpty ? "另一台设备" : clean) 想控制此设备"
+        controlNudgeBanner = label
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
+            if self?.controlNudgeBanner == label {
+                self?.controlNudgeBanner = nil
+            }
+        }
+    }
+
+    func triggerHapticClick() {
+        guard keyClickHaptic else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "qlink-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+qlink-proto.workspace = true
+reed-solomon-simd.workspace = true
+tokio.workspace = true
+tracing.workspace = true

@@ -1,0 +1,406 @@
+//! Windows Host Input Injection (`SendInput`) with anti-stuck key tracking.
+
+use qlink_proto::control::{InputEvent, InputKind};
+use std::collections::HashSet;
+
+#[derive(Default)]
+pub struct WinInputInjector {
+    held_vks: HashSet<u16>,
+    held_mouse_buttons: HashSet<u32>,
+    target_monitor_rect: Option<(i32, i32, u32, u32)>,
+}
+
+impl WinInputInjector {
+    pub fn set_target_monitor(&mut self, rect: (i32, i32, u32, u32)) {
+        if rect.2 > 0 && rect.3 > 0 {
+            self.target_monitor_rect = Some(rect);
+        }
+    }
+
+    pub fn inject(&mut self, ev: &InputEvent) {
+        let Some(kind) = &ev.event else {
+            return;
+        };
+        #[cfg(windows)]
+        self.inject_windows(kind);
+        #[cfg(not(windows))]
+        let _ = kind;
+    }
+
+    /// Releases every held key and mouse button when a Viewer disconnects abruptly.
+    pub fn release_all(&mut self) {
+        let vks: Vec<u16> = self.held_vks.drain().collect();
+        let btns: Vec<u32> = self.held_mouse_buttons.drain().collect();
+        #[cfg(windows)]
+        {
+            for vk in vks {
+                send_vk(vk, 0, false);
+            }
+            for btn in btns {
+                send_mouse_button(btn, false);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (vks, btns);
+    }
+
+    #[cfg(windows)]
+    fn inject_windows(&mut self, kind: &InputKind) {
+        match kind {
+            InputKind::Key(k) => {
+                let vk = k.vk_code as u16;
+                if k.pressed {
+                    self.held_vks.insert(vk);
+                } else {
+                    self.held_vks.remove(&vk);
+                }
+                send_vk(vk, k.scan_code as u16, k.pressed);
+            }
+            InputKind::MouseAbs(m) => {
+                send_mouse_abs_on_monitor(
+                    m.x.clamp(0.0, 1.0),
+                    m.y.clamp(0.0, 1.0),
+                    self.target_monitor_rect,
+                );
+            }
+            InputKind::MouseRel(m) => send_mouse_rel(m.dx, m.dy),
+            InputKind::MouseButton(b) => {
+                if b.pressed {
+                    self.held_mouse_buttons.insert(b.button);
+                } else {
+                    self.held_mouse_buttons.remove(&b.button);
+                }
+                send_mouse_button(b.button, b.pressed);
+            }
+            InputKind::MouseWheel(w) => send_mouse_wheel(w.dx, w.dy),
+            InputKind::TextInput(t) => send_unicode_text(&t.content),
+            InputKind::Gamepad(_) => {
+                // Phase 4: ViGEmBus XUSB virtual Xbox 360 gamepad injection
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn is_extended_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x21..=0x28 // PageUp, PageDown, End, Home, Left, Up, Right, Down
+        | 0x2C      // PrintScreen
+        | 0x2D      // Insert
+        | 0x2E      // Delete
+        | 0x5B      // Left Win
+        | 0x5C      // Right Win
+        | 0x5D      // Apps / Menu
+        | 0x6F      // Numpad Divide
+        | 0x90      // NumLock
+        | 0xA3      // Right Ctrl
+        | 0xA5      // Right Alt
+    )
+}
+
+#[cfg(windows)]
+fn send_vk(vk: u16, scan: u16, pressed: bool) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let resolved_scan = if scan != 0 {
+        scan
+    } else {
+        unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 }
+    };
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if is_extended_vk(vk) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !pressed {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    let input = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: resolved_scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    unsafe {
+        let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Maps normalized `[0.0..1.0]` coordinates onto the EXACT physical pixel rectangle of the
+/// currently captured monitor, then converts into Win32 Virtual Desktop `[0..65535]` space
+/// using pixel-center rounding `(offset * 65536 + 32768) / span` (zero off-by-one or multi-monitor skew!).
+#[cfg(windows)]
+pub fn compute_virtual_desk_abs(
+    nx: f32,
+    ny: f32,
+    mon_rect: (i32, i32, u32, u32),
+    virt_rect: (i32, i32, i32, i32),
+) -> (i32, i32, i32, i32) {
+    let (mx, my, mw, mh) = mon_rect;
+    let (vx, vy, vw, vh) = virt_rect;
+    let px = mx + (nx.clamp(0.0, 1.0) * (mw.saturating_sub(1) as f32)).round() as i32;
+    let py = my + (ny.clamp(0.0, 1.0) * (mh.saturating_sub(1) as f32)).round() as i32;
+    let vw64 = (vw.max(1)) as i64;
+    let vh64 = (vh.max(1)) as i64;
+    let off_x = (px - vx).clamp(0, vw.max(1) - 1) as i64;
+    let off_y = (py - vy).clamp(0, vh.max(1) - 1) as i64;
+    let abs_x = (((off_x * 65536) + 32768) / vw64).clamp(0, 65535) as i32;
+    let abs_y = (((off_y * 65536) + 32768) / vh64).clamp(0, 65535) as i32;
+    (px, py, abs_x, abs_y)
+}
+
+#[cfg(windows)]
+fn send_mouse_abs_on_monitor(nx: f32, ny: f32, target_rect: Option<(i32, i32, u32, u32)>) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SetCursorPos, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+        let mon = target_rect.unwrap_or_else(|| {
+            let pw = GetSystemMetrics(SM_CXSCREEN).max(1) as u32;
+            let ph = GetSystemMetrics(SM_CYSCREEN).max(1) as u32;
+            (0, 0, pw, ph)
+        });
+        let (px, py, abs_x, abs_y) = compute_virtual_desk_abs(nx, ny, mon, (vx, vy, vw, vh));
+        let _ = SetCursorPos(px, py);
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: abs_x,
+                    dy: abs_y,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+#[cfg(windows)]
+fn send_mouse_rel(dx: i32, dy: i32) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    unsafe {
+        let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+#[cfg(windows)]
+fn send_mouse_button(button: u32, pressed: bool) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let (flags, data) = match (button, pressed) {
+        (1, true) => (MOUSEEVENTF_LEFTDOWN, 0),
+        (1, false) => (MOUSEEVENTF_LEFTUP, 0),
+        (2, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
+        (2, false) => (MOUSEEVENTF_RIGHTUP, 0),
+        (3, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+        (3, false) => (MOUSEEVENTF_MIDDLEUP, 0),
+        (4, true) => (MOUSEEVENTF_XDOWN, 1),
+        (4, false) => (MOUSEEVENTF_XUP, 1),
+        (5, true) => (MOUSEEVENTF_XDOWN, 2),
+        (5, false) => (MOUSEEVENTF_XUP, 2),
+        _ => return,
+    };
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: data,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    unsafe {
+        let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+#[cfg(windows)]
+fn send_mouse_wheel(dx: i32, dy: i32) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    if dy != 0 {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: dy as u32,
+                    dwFlags: MOUSEEVENTF_WHEEL,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        unsafe {
+            let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+    if dx != 0 {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: dx as u32,
+                    dwFlags: MOUSEEVENTF_HWHEEL,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        unsafe {
+            let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn flush_unicode_units(units: &mut Vec<u16>) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    if units.is_empty() {
+        return;
+    }
+    let mut inputs = Vec::with_capacity(units.len() * 2);
+    for &unit in units.iter() {
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+    units.clear();
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+#[cfg(windows)]
+fn send_unicode_text(text: &str) {
+    let mut units = Vec::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                flush_unicode_units(&mut units);
+                send_vk(0x0D, 0, true);
+                send_vk(0x0D, 0, false);
+            }
+            '\n' => {
+                flush_unicode_units(&mut units);
+                send_vk(0x0D, 0, true);
+                send_vk(0x0D, 0, false);
+            }
+            '\t' => {
+                flush_unicode_units(&mut units);
+                send_vk(0x09, 0, true);
+                send_vk(0x09, 0, false);
+            }
+            '\x08' => {
+                flush_unicode_units(&mut units);
+                send_vk(0x08, 0, true);
+                send_vk(0x08, 0, false);
+            }
+            _ => {
+                let mut buf = [0u16; 2];
+                for &u in ch.encode_utf16(&mut buf).iter() {
+                    units.push(u);
+                }
+            }
+        }
+    }
+    flush_unicode_units(&mut units);
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::compute_virtual_desk_abs;
+
+    #[test]
+    fn red_team_zero_pixel_mouse_mapping_across_single_and_multi_monitor_layouts() {
+        // Test 1: Single 1080p, 1440p, 4K monitors
+        for (w, h) in [(1920u32, 1080u32), (2560, 1440), (3840, 2160)] {
+            let mon = (0i32, 0i32, w, h);
+            let virt = (0i32, 0i32, w as i32, h as i32);
+            for nx in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                for ny in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                    let (px, py, abs_x, abs_y) = compute_virtual_desk_abs(nx, ny, mon, virt);
+                    let exp_px = (nx * (w - 1) as f32).round() as i32;
+                    let exp_py = (ny * (h - 1) as f32).round() as i32;
+                    assert_eq!((px, py), (exp_px, exp_py));
+                    // Verify Win32 virtual desktop inverse `vx + floor(abs * vw / 65536)` lands on EXACT same pixel (0px error!)
+                    let win_px = virt.0 + ((abs_x as i64 * virt.2 as i64) / 65536) as i32;
+                    let win_py = virt.1 + ((abs_y as i64 * virt.3 as i64) / 65536) as i32;
+                    assert_eq!((win_px, win_py), (exp_px, exp_py), "0px offset violation at ({nx},{ny}) on {w}x{h}");
+                }
+            }
+        }
+
+        // Test 2: Secondary monitor positioned to the LEFT with negative origin (-1920, 0) + Primary (2560x1440)
+        // Virtual desktop spans x in [-1920..2560) (vw=4480), y in [0..1440) (vh=1440)
+        let left_mon = (-1920i32, 0i32, 1920u32, 1080u32);
+        let virt = (-1920i32, 0i32, 4480i32, 1440i32);
+        for (nx, ny) in [(0.0f32, 0.0f32), (0.5, 0.5), (1.0, 1.0)] {
+            let (px, py, abs_x, abs_y) = compute_virtual_desk_abs(nx, ny, left_mon, virt);
+            let exp_px = -1920 + (nx * 1919.0).round() as i32;
+            let exp_py = (ny * 1079.0).round() as i32;
+            assert_eq!((px, py), (exp_px, exp_py));
+            let win_px = virt.0 + ((abs_x as i64 * virt.2 as i64) / 65536) as i32;
+            let win_py = virt.1 + ((abs_y as i64 * virt.3 as i64) / 65536) as i32;
+            assert_eq!((win_px, win_py), (exp_px, exp_py), "negative-origin multi-monitor 0px mismatch");
+        }
+    }
+}

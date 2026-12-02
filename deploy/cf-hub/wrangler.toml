@@ -1,0 +1,21 @@
+name = "qlink-hub"
+main = "src/index.ts"
+compatibility_date = "2026-10-24"
+workers_dev = true
+
+[[durable_objects.bindings]]
+name = "QLINK_HUB"
+class_name = "QlinkHubDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["QlinkHubDO"]
+
+[vars]
+PUBLIC_STUN_ADDR = "stun.miwifi.com:3478"
+QLINK_ALLOWED_ORIGINS = "tauri://localhost,http://tauri.localhost,https://tauri.localhost,https://typeflow.l.cd"
+QLINK_POW_DIFFICULTY = "14"
+# Hybrid mode ("false") verifies all Ed25519-signed Desktop requests & blocks tampering/replays
+# without breaking older mobile builds; flip to "true" after all Android/iOS clients upgrade.
+QLINK_REQUIRE_SIGNATURE = "false"
+QLINK_REQUIRE_CAPTCHA_REGISTER = "false"

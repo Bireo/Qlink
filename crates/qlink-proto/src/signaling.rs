@@ -1,0 +1,197 @@
+use prost::Message;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration, Serialize, Deserialize)]
+#[repr(i32)]
+pub enum CandidateKind {
+    Unknown = 0,
+    /// Tier 0: Physical NIC LAN IPv4 (<1ms free direct)
+    LanV4 = 1,
+    /// Tier 0: Physical NIC LAN IPv6
+    LanV6 = 2,
+    /// Tier 1: Public IPv6 (free direct across CGNAT/5G/broadband)
+    PublicV6 = 3,
+    /// Tier 2: STUN-mapped IPv4 (UDP hole-punching)
+    SrflxV4 = 4,
+    /// Tier 2: UPnP/PCP-mapped IPv4
+    UpnpV4 = 5,
+    /// Tier 3: Backup relay node (only used if Tier 0..2 fail)
+    Relay = 6,
+}
+
+impl CandidateKind {
+    /// Higher priority means tried earlier / preferred over lower tiers.
+    pub fn default_priority(self) -> u32 {
+        match self {
+            Self::LanV4 => 1000,
+            Self::LanV6 => 950,
+            Self::PublicV6 => 800,
+            Self::UpnpV4 => 700,
+            Self::SrflxV4 => 600,
+            Self::Relay => 100,
+            Self::Unknown => 0,
+        }
+    }
+
+    pub fn is_free_direct_or_p2p(self) -> bool {
+        matches!(
+            self,
+            Self::LanV4 | Self::LanV6 | Self::PublicV6 | Self::UpnpV4 | Self::SrflxV4
+        )
+    }
+}
+
+#[derive(Clone, PartialEq, Message, Serialize, Deserialize)]
+pub struct Candidate {
+    #[prost(enumeration = "CandidateKind", tag = "1")]
+    pub kind: i32,
+    #[prost(string, tag = "2")]
+    pub addr: String,
+    #[prost(uint32, tag = "3")]
+    pub priority: u32,
+}
+
+impl Candidate {
+    pub fn new(kind: CandidateKind, addr: impl Into<String>) -> Self {
+        Self {
+            kind: kind as i32,
+            addr: addr.into(),
+            priority: kind.default_priority(),
+        }
+    }
+
+    pub fn kind_enum(&self) -> CandidateKind {
+        CandidateKind::try_from(self.kind).unwrap_or(CandidateKind::Unknown)
+    }
+}
+
+#[derive(Clone, PartialEq, Message, Serialize, Deserialize)]
+pub struct RelayGrant {
+    #[prost(string, tag = "1")]
+    pub relay_udp_addr: String,
+    #[prost(string, tag = "2")]
+    pub relay_tls_addr: String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub session_token: Vec<u8>,
+    #[prost(uint64, tag = "4")]
+    pub expires_at_unix: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct RegisterHost {
+    #[prost(string, tag = "1")]
+    pub device_id: String,
+    #[prost(bytes = "vec", tag = "2")]
+    pub public_key: Vec<u8>,
+    #[prost(string, tag = "3")]
+    pub hostname: String,
+    #[prost(string, tag = "4")]
+    pub os_name: String,
+    #[prost(uint64, tag = "5")]
+    pub timestamp_unix: u64,
+    #[prost(bytes = "vec", tag = "6")]
+    pub signature: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct RegisterAck {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub error: String,
+    #[prost(uint32, tag = "3")]
+    pub heartbeat_interval_sec: u32,
+    #[prost(string, tag = "4")]
+    pub stun_addr: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ConnectRequest {
+    #[prost(string, tag = "1")]
+    pub session_id: String,
+    #[prost(string, tag = "2")]
+    pub target_device_id: String,
+    #[prost(string, tag = "3")]
+    pub viewer_device_id: String,
+    #[prost(bytes = "vec", tag = "4")]
+    pub viewer_public_key: Vec<u8>,
+    #[prost(string, tag = "5")]
+    pub assist_code_hash: String,
+    #[prost(message, repeated, tag = "6")]
+    pub candidates: Vec<Candidate>,
+    #[prost(bytes = "vec", tag = "7")]
+    pub probe_key: Vec<u8>,
+    #[prost(bool, tag = "8")]
+    pub force_relay: bool,
+    /// Set authoritatively by `qlink-hub` when Viewer and Host are bound to the same logged-in account.
+    #[prost(bool, tag = "9")]
+    pub same_account: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ConnectResponse {
+    #[prost(string, tag = "1")]
+    pub session_id: String,
+    #[prost(bool, tag = "2")]
+    pub accepted: bool,
+    #[prost(string, tag = "3")]
+    pub error: String,
+    #[prost(bytes = "vec", tag = "4")]
+    pub host_public_key: Vec<u8>,
+    #[prost(message, repeated, tag = "5")]
+    pub candidates: Vec<Candidate>,
+    #[prost(message, optional, tag = "6")]
+    pub relay_grant: Option<RelayGrant>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct CandidateTrickle {
+    #[prost(string, tag = "1")]
+    pub session_id: String,
+    #[prost(string, tag = "2")]
+    pub to_device_id: String,
+    #[prost(message, optional, tag = "3")]
+    pub candidate: Option<Candidate>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Ping {
+    #[prost(uint64, tag = "1")]
+    pub ts_ms: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Pong {
+    #[prost(uint64, tag = "1")]
+    pub ts_ms: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+pub enum SignalBody {
+    #[prost(message, tag = "1")]
+    RegisterHost(RegisterHost),
+    #[prost(message, tag = "2")]
+    RegisterAck(RegisterAck),
+    #[prost(message, tag = "3")]
+    ConnectRequest(ConnectRequest),
+    #[prost(message, tag = "4")]
+    ConnectResponse(ConnectResponse),
+    #[prost(message, tag = "5")]
+    CandidateTrickle(CandidateTrickle),
+    #[prost(message, tag = "6")]
+    Ping(Ping),
+    #[prost(message, tag = "7")]
+    Pong(Pong),
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SignalEnvelope {
+    #[prost(oneof = "SignalBody", tags = "1, 2, 3, 4, 5, 6, 7")]
+    pub body: Option<SignalBody>,
+}
+
+impl SignalEnvelope {
+    pub fn wrap(body: SignalBody) -> Self {
+        Self { body: Some(body) }
+    }
+}

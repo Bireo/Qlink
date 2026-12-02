@@ -1,0 +1,240 @@
+package io.qlink.viewer
+
+import android.util.Log
+
+interface QlinkListener {
+    fun onState(stateCode: Int, route: String, detail: String)
+    fun onVideoFrame(codec: Int, keyframe: Boolean, frameId: Int, rtpTs90k: Int, data: ByteArray)
+    fun onAudioPcm(sampleRate: Int, channels: Int, pcm: ShortArray)
+    fun onTelemetry(rttMs: Float, fps: Float, kbps: Float, fecRecovered: Int, routeCode: Int)
+    fun onEventJson(eventJson: String) {}
+}
+
+class QlinkNative(identityPath: String?) {
+    companion object {
+        private const val TAG = "QlinkNative"
+        @Volatile
+        var nativeLoaded: Boolean = false
+            private set
+        @Volatile
+        var loadError: String? = null
+            private set
+
+        init {
+            try {
+                // Rust `qlink-mobile-ffi` is statically linked inside `libqlink_jni.so` —
+                // single self-contained shared library with zero external DT_NEEDED paths!
+                System.loadLibrary("qlink_jni")
+                nativeLoaded = true
+            } catch (t: Throwable) {
+                nativeLoaded = false
+                loadError = t.message ?: t.javaClass.simpleName
+                Log.e(TAG, "Failed to load libqlink_jni.so", t)
+            }
+        }
+
+        const val STATE_CONNECTING = 0
+        const val STATE_CONNECTED = 1
+        const val STATE_DISCONNECTED = 2
+        const val STATE_ERROR = 3
+
+        const val HOST_ACTION_QUALITY = 0
+        const val HOST_ACTION_LOCK = 1
+        const val HOST_ACTION_PRIVACY_SCREEN = 2
+        const val HOST_ACTION_MUTE_HOST = 3
+        const val HOST_ACTION_SEND_WOL = 4
+        const val HOST_ACTION_REBOOT = 5
+        const val HOST_ACTION_SHUTDOWN = 6
+        const val HOST_ACTION_TURN_OFF_MONITOR = 7
+        const val HOST_ACTION_OPEN_TASK_MANAGER = 8
+        const val HOST_ACTION_RESTORE_MUTE_EXIT = 9
+        const val HOST_ACTION_LOCK_ON_EXIT = 10
+        const val HOST_ACTION_SWITCH_DISPLAY = 11
+        const val HOST_ACTION_SET_RESOLUTION = 12
+        const val HOST_ACTION_LAUNCH_APP = 13
+        const val HOST_ACTION_SET_CURSOR_VISIBLE = 14
+    }
+
+    private var handle: Long = if (nativeLoaded) {
+        runCatching { nativeCreate(identityPath) }.getOrDefault(0L)
+    } else 0L
+    private var cbCtx: Long = 0L
+
+    fun isReady(): Boolean = nativeLoaded && handle != 0L
+
+    fun deviceId(): String = if (isReady()) runCatching { nativeDeviceId(handle) }.getOrDefault("") else ""
+
+    fun setAssistCode(code: String?) {
+        if (isReady()) runCatching { nativeSetAssistCode(handle, code?.trim()?.takeIf { it.isNotEmpty() }) }
+    }
+
+    fun submitAssistCode(code: String): Int {
+        if (!isReady()) return -1
+        return runCatching { nativeSubmitAssistCode(handle, code.trim()) }.getOrDefault(-1)
+    }
+
+    fun connect(hubUrl: String, targetId: String, stunAddr: String?, forceRelay: Boolean, listener: QlinkListener) {
+        disconnect()
+        if (!isReady()) {
+            listener.onState(STATE_ERROR, "", "底层通信引擎初始化失败: ${loadError ?: "unknown"}")
+            return
+        }
+        cbCtx = nativeConnect(handle, hubUrl, targetId, stunAddr, forceRelay, listener)
+    }
+
+    fun sendMouseAbs(x: Float, y: Float) { if (isReady()) nativeSendMouseAbs(handle, x, y) }
+    fun sendMouseRel(dx: Int, dy: Int) { if (isReady()) nativeSendMouseRel(handle, dx, dy) }
+    fun sendMouseButton(button: Int, pressed: Boolean) { if (isReady()) nativeSendMouseButton(handle, button, pressed) }
+    fun sendMouseWheel(dx: Int, dy: Int) { if (isReady()) nativeSendMouseWheel(handle, dx, dy) }
+    fun sendKey(vk: Int, scan: Int, pressed: Boolean) { if (isReady()) nativeSendKey(handle, vk, scan, pressed) }
+    fun sendText(text: String) { if (isReady()) nativeSendText(handle, text) }
+    fun sendGamepad(
+        slot: Int,
+        buttons: Int,
+        leftTrigger: Int,
+        rightTrigger: Int,
+        leftX: Int,
+        leftY: Int,
+        rightX: Int,
+        rightY: Int,
+    ) {
+        if (isReady()) nativeSendGamepad(handle, slot, buttons, leftTrigger, rightTrigger, leftX, leftY, rightX, rightY)
+    }
+    fun sendClipboard(text: String) { if (isReady()) nativeSendClipboard(handle, text) }
+    fun sendMicPcm(pcm: ShortArray) { if (isReady()) nativeSendMicPcm(handle, pcm) }
+    fun requestIdr() { if (isReady()) nativeRequestIdr(handle) }
+    fun sendHostCommand(action: Int, enabled: Boolean, arg: String = "") {
+        if (isReady()) nativeSendHostCommand(handle, action, enabled, arg)
+    }
+
+    fun fileList(hubUrl: String, targetId: String, remotePath: String, forceRelay: Boolean = false): String {
+        if (!isReady()) return "{\"error\":\"底层通信引擎未就绪\"}"
+        return runCatching { nativeFileList(handle, hubUrl, targetId, remotePath, forceRelay) }
+            .getOrElse { "{\"error\":\"${it.message ?: "列表读取失败"}\"}" }
+    }
+
+    fun fileDownload(
+        hubUrl: String,
+        targetId: String,
+        remotePath: String,
+        localPath: String,
+        forceRelay: Boolean = false,
+    ): Result<Long> {
+        if (!isReady()) return Result.failure(IllegalStateException("底层通信引擎未就绪"))
+        val res = runCatching { nativeFileDownload(handle, hubUrl, targetId, remotePath, localPath, forceRelay) }
+            .getOrElse { return Result.failure(it) }
+        return if (res.startsWith("OK:")) {
+            Result.success(res.removePrefix("OK:").toLongOrNull() ?: 0L)
+        } else {
+            Result.failure(IllegalStateException(res.removePrefix("ERR:")))
+        }
+    }
+
+    fun fileUpload(
+        hubUrl: String,
+        targetId: String,
+        localPath: String,
+        remotePath: String,
+        forceRelay: Boolean = false,
+    ): Result<Long> {
+        if (!isReady()) return Result.failure(IllegalStateException("底层通信引擎未就绪"))
+        val res = runCatching { nativeFileUpload(handle, hubUrl, targetId, localPath, remotePath, forceRelay) }
+            .getOrElse { return Result.failure(it) }
+        return if (res.startsWith("OK:")) {
+            Result.success(res.removePrefix("OK:").toLongOrNull() ?: 0L)
+        } else {
+            Result.failure(IllegalStateException(res.removePrefix("ERR:")))
+        }
+    }
+
+    fun ptyOpen(
+        hubUrl: String,
+        targetId: String,
+        sessionId: String = "mobile-main",
+        cols: Int = 80,
+        rows: Int = 24,
+        forceRelay: Boolean = false,
+    ): Int {
+        if (!isReady()) return -1
+        return runCatching { nativePtyOpen(handle, hubUrl, targetId, sessionId, cols, rows, forceRelay) }
+            .getOrDefault(-1)
+    }
+
+    fun ptyWrite(data: String): Int = if (isReady()) runCatching { nativePtyWrite(handle, data) }.getOrDefault(-1) else -1
+    fun ptyResize(cols: Int, rows: Int): Int = if (isReady()) runCatching { nativePtyResize(handle, cols, rows) }.getOrDefault(-1) else -1
+    fun ptyClose() { if (isReady()) runCatching { nativePtyClose(handle) } }
+
+    fun portForwardStart(
+        hubUrl: String,
+        targetId: String,
+        localPort: Int,
+        remoteHost: String,
+        remotePort: Int,
+        forceRelay: Boolean = false,
+    ): Result<Pair<Int, String>> {
+        if (!isReady()) return Result.failure(IllegalStateException("底层通信引擎未就绪"))
+        val res = runCatching {
+            nativePortForwardStart(handle, hubUrl, targetId, localPort, remoteHost, remotePort, forceRelay)
+        }.getOrElse { return Result.failure(it) }
+        return if (res.startsWith("OK:")) {
+            val rest = res.removePrefix("OK:")
+            val sep = rest.indexOf(':')
+            if (sep > 0) {
+                val p = rest.substring(0, sep).toIntOrNull() ?: localPort
+                Result.success(p to rest.substring(sep + 1))
+            } else {
+                Result.success(localPort to rest)
+            }
+        } else {
+            Result.failure(IllegalStateException(res.removePrefix("ERR:")))
+        }
+    }
+
+    fun portForwardStop(localPort: Int): Boolean {
+        if (!isReady()) return false
+        return runCatching { nativePortForwardStop(handle, localPort) == 0 }.getOrDefault(false)
+    }
+
+    fun disconnect() {
+        if (isReady() && cbCtx != 0L) {
+            runCatching { nativeDisconnect(handle, cbCtx) }
+            cbCtx = 0L
+        }
+    }
+
+    fun destroy() {
+        disconnect()
+        if (isReady()) {
+            runCatching { nativeDestroy(handle) }
+            handle = 0L
+        }
+    }
+
+    private external fun nativeCreate(idPath: String?): Long
+    private external fun nativeDeviceId(handle: Long): String
+    private external fun nativeSetAssistCode(handle: Long, code: String?)
+    private external fun nativeSubmitAssistCode(handle: Long, code: String): Int
+    private external fun nativeConnect(handle: Long, hubUrl: String, targetId: String, stunAddr: String?, forceRelay: Boolean, listener: QlinkListener): Long
+    private external fun nativeSendMouseAbs(handle: Long, x: Float, y: Float)
+    private external fun nativeSendMouseRel(handle: Long, dx: Int, dy: Int)
+    private external fun nativeSendMouseButton(handle: Long, button: Int, pressed: Boolean)
+    private external fun nativeSendMouseWheel(handle: Long, dx: Int, dy: Int)
+    private external fun nativeSendKey(handle: Long, vk: Int, scan: Int, pressed: Boolean)
+    private external fun nativeSendText(handle: Long, text: String)
+    private external fun nativeSendGamepad(handle: Long, slot: Int, buttons: Int, lt: Int, rt: Int, lx: Int, ly: Int, rx: Int, ry: Int)
+    private external fun nativeSendClipboard(handle: Long, text: String)
+    private external fun nativeSendMicPcm(handle: Long, pcm: ShortArray)
+    private external fun nativeRequestIdr(handle: Long)
+    private external fun nativeSendHostCommand(handle: Long, action: Int, enabled: Boolean, arg: String)
+    private external fun nativeFileList(handle: Long, hubUrl: String, targetId: String, remotePath: String, forceRelay: Boolean): String
+    private external fun nativeFileDownload(handle: Long, hubUrl: String, targetId: String, remotePath: String, localPath: String, forceRelay: Boolean): String
+    private external fun nativeFileUpload(handle: Long, hubUrl: String, targetId: String, localPath: String, remotePath: String, forceRelay: Boolean): String
+    private external fun nativePtyOpen(handle: Long, hubUrl: String, targetId: String, sessionId: String, cols: Int, rows: Int, forceRelay: Boolean): Int
+    private external fun nativePtyWrite(handle: Long, data: String): Int
+    private external fun nativePtyResize(handle: Long, cols: Int, rows: Int): Int
+    private external fun nativePtyClose(handle: Long)
+    private external fun nativePortForwardStart(handle: Long, hubUrl: String, targetId: String, localPort: Int, remoteHost: String, remotePort: Int, forceRelay: Boolean): String
+    private external fun nativePortForwardStop(handle: Long, localPort: Int): Int
+    private external fun nativeDisconnect(handle: Long, ctx: Long)
+    private external fun nativeDestroy(handle: Long)
+}

@@ -1,0 +1,699 @@
+import AVFoundation
+import Foundation
+import QlinkCore
+import UIKit
+
+struct RemoteDirEntry: Codable, Identifiable, Equatable {
+    let name: String
+    let is_dir: Bool
+    let size: UInt64
+    let modified_unix_s: UInt64
+    var id: String { "\(is_dir ? "D" : "F"):\(name)" }
+}
+
+struct RemoteDirListing: Codable {
+    let path: String
+    let entries: [RemoteDirEntry]
+}
+
+struct RemoteDisplayInfo: Codable, Identifiable, Equatable {
+    let index: UInt32
+    let device_name: String
+    let friendly_name: String
+    let width: UInt32
+    let height: UInt32
+    let refresh_hz: UInt32
+    let scale_pct: UInt32
+    let is_primary: Bool
+    let is_virtual: Bool
+    var id: UInt32 { index }
+}
+
+struct RemoteTelemetry: Equatable {
+    var routeName: String = "智能选路中"
+    var fps: Float = 0
+    var kbps: Float = 0
+    var rttMs: Float = 0
+    var frameDelayMs: Float = 0
+    var lossPct: Float = 0
+    var fecRecovered: UInt32 = 0
+    var bytesRxTotal: UInt64 = 0
+    var connectedSecs: UInt64 = 0
+    var hostIp: String = "-"
+    var clientIp: String = "-"
+    var codecName: String = "H264"
+    var captureMode: String = "DXGI"
+}
+
+struct PortForwardEntry: Identifiable, Equatable {
+    let localPort: UInt16
+    let remoteHost: String
+    let remotePort: UInt16
+    let summary: String
+    var id: UInt16 { localPort }
+}
+
+/// Thread-safe holder for high-frequency media callbacks invoked directly from Rust Tokio threads.
+private final class MediaCallbackBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _onVideoFrame: ((_ codec: UInt8, _ keyframe: Bool, _ rtpTs90k: UInt32, _ data: Data) -> Void)?
+    private var _onAudioPcm: ((_ sampleRate: UInt32, _ channels: UInt16, _ pcm: [Int16]) -> Void)?
+    private var _audioOutputMuted: Bool = false
+
+    var onVideoFrame: ((_ codec: UInt8, _ keyframe: Bool, _ rtpTs90k: UInt32, _ data: Data) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onVideoFrame }
+        set { lock.lock(); defer { lock.unlock() }; _onVideoFrame = newValue }
+    }
+
+    var onAudioPcm: ((_ sampleRate: UInt32, _ channels: UInt16, _ pcm: [Int16]) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onAudioPcm }
+        set { lock.lock(); defer { lock.unlock() }; _onAudioPcm = newValue }
+    }
+
+    var audioOutputMuted: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _audioOutputMuted }
+        set { lock.lock(); defer { lock.unlock() }; _audioOutputMuted = newValue }
+    }
+}
+
+/// Swift bridge wrapping the Rust `qlink-mobile-ffi` C ABI.
+@MainActor
+final class QlinkBridge: ObservableObject {
+    @Published var isConnected = false
+    @Published var hasFirstVideoFrame = false
+    @Published var statusText = "未连接"
+    @Published var lastVideoFrameAt: Date = .distantPast
+    @Published var telemetry = RemoteTelemetry()
+    @Published var localDeviceId = ""
+    @Published var displays: [RemoteDisplayInfo] = []
+    @Published var activeDisplayIndex: UInt32 = 0
+    @Published var hostPrivacyMode: UInt32 = 0
+    @Published var hostMuted = false
+    @Published var gamepadDriverReady = false
+    @Published var ptyOutput = ""
+    @Published var ptyConnected = false
+    @Published var portForwards: [PortForwardEntry] = []
+    @Published var authChallengeRequired = false
+    @Published var authRejectedMessage: String? = nil
+    @Published var cursorShapeId: Int = 0
+    @Published var remoteCursorVisible: Bool = true
+
+    /// Persistent single-instance video & audio pipelines bound to the bridge's lifetime
+    /// (immune to SwiftUI struct View re-instantiation!).
+    let videoController = H264DisplayLayerController()
+    let audioEngine = LowLatencyAudioEngine()
+    private var micCaptureEngine: AVAudioEngine? = nil
+
+    private var handle: OpaquePointer?
+    private nonisolated let mediaCallbacks = MediaCallbackBox()
+    private var lastTelemetryExAt: Date = .distantPast
+    private let ffiControlQueue = DispatchQueue(label: "io.qlink.ios.ffi.lifecycle", qos: .userInitiated)
+
+    nonisolated var onVideoFrame: ((_ codec: UInt8, _ keyframe: Bool, _ rtpTs90k: UInt32, _ data: Data) -> Void)? {
+        get { mediaCallbacks.onVideoFrame }
+        set { mediaCallbacks.onVideoFrame = newValue }
+    }
+    nonisolated var onAudioPcm: ((_ sampleRate: UInt32, _ channels: UInt16, _ pcm: [Int16]) -> Void)? {
+        get { mediaCallbacks.onAudioPcm }
+        set { mediaCallbacks.onAudioPcm = newValue }
+    }
+    nonisolated var audioOutputMuted: Bool {
+        get { mediaCallbacks.audioOutputMuted }
+        set { mediaCallbacks.audioOutputMuted = newValue }
+    }
+    var onRemoteClipboard: ((String) -> Void)?
+    var onGamepadRumble: ((_ slot: Int, _ largeMotor: Int, _ smallMotor: Int) -> Void)?
+
+    func markFirstVideoFrame() {
+        if !hasFirstVideoFrame {
+            hasFirstVideoFrame = true
+        }
+    }
+
+    init() {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        if let dir {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let path = dir.appendingPathComponent("qlink-ios-identity.json").path
+            self.handle = path.withCString { qlink_client_create($0) }
+        } else {
+            self.handle = qlink_client_create(nil)
+        }
+        if let h = self.handle {
+            var buf = [CChar](repeating: 0, count: 64)
+            let len = qlink_client_device_id(h, &buf, buf.count)
+            if len > 0 {
+                self.localDeviceId = String(cString: buf)
+                self.statusText = "本机就绪"
+            }
+            registerEventCallback(h)
+        }
+    }
+
+    private func registerEventCallback(_ h: OpaquePointer) {
+        let ud = Unmanaged.passUnretained(self).toOpaque()
+        qlink_client_set_event_callback(h, ud) { ud, jsonPtr in
+            guard let ud, let jsonPtr else { return }
+            let bridge = Unmanaged<QlinkBridge>.fromOpaque(ud).takeUnretainedValue()
+            let raw = String(cString: jsonPtr)
+            Task { @MainActor in
+                bridge.handleEventJson(raw)
+            }
+        }
+    }
+
+    private func handleEventJson(_ raw: String) {
+        guard let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let kind = obj["type"] as? String else { return }
+
+        switch kind {
+        case "telemetry_ex":
+            lastTelemetryExAt = Date()
+            var t = telemetry
+            if let v = obj["rtt_ms"] as? NSNumber { t.rttMs = v.floatValue }
+            if let v = obj["frame_delay_ms"] as? NSNumber { t.frameDelayMs = v.floatValue }
+            if let v = obj["fps"] as? NSNumber { t.fps = v.floatValue }
+            if let v = obj["kbps"] as? NSNumber { t.kbps = v.floatValue }
+            if let v = obj["loss_pct"] as? NSNumber { t.lossPct = v.floatValue }
+            if let v = obj["fec_recovered"] as? NSNumber { t.fecRecovered = v.uint32Value }
+            if let v = obj["bytes_rx_total"] as? NSNumber { t.bytesRxTotal = v.uint64Value }
+            if let v = obj["connected_secs"] as? NSNumber { t.connectedSecs = v.uint64Value }
+            if let s = obj["route"] as? String, !s.isEmpty { t.routeName = s }
+            if let s = obj["host_ip"] as? String { t.hostIp = s }
+            if let s = obj["client_ip"] as? String { t.clientIp = s }
+            if let s = obj["codec"] as? String { t.codecName = s }
+            if let s = obj["capture_mode"] as? String { t.captureMode = s }
+            if telemetry != t {
+                telemetry = t
+            }
+
+        case "host_status":
+            if let accepted = obj["auth_accepted"] as? Bool, accepted {
+                authChallengeRequired = false
+                authRejectedMessage = nil
+            }
+            if let m = obj["privacy_mode"] as? NSNumber { hostPrivacyMode = m.uint32Value }
+            if let m = obj["host_muted"] as? Bool { hostMuted = m }
+            if let g = obj["gamepad_driver_ready"] as? Bool { gamepadDriverReady = g }
+            if let d = obj["active_display"] as? NSNumber { activeDisplayIndex = d.uint32Value }
+            if let cap = obj["capture_mode"] as? String, !cap.isEmpty { telemetry.captureMode = cap }
+            if let cod = obj["codec_name"] as? String, !cod.isEmpty { telemetry.codecName = cod }
+            if let dispArr = obj["displays"],
+               let dispData = try? JSONSerialization.data(withJSONObject: dispArr),
+               let parsed = try? JSONDecoder().decode([RemoteDisplayInfo].self, from: dispData) {
+                displays = parsed
+            }
+
+        case "auth_challenge":
+            authChallengeRequired = true
+
+        case "auth_rejected":
+            let msg = (obj["message"] as? String) ?? "验证码校验失败"
+            authRejectedMessage = msg
+            if !msg.lowercased().contains("locked") {
+                authChallengeRequired = true
+            }
+
+        case "clipboard":
+            if let text = obj["text"] as? String, !text.isEmpty {
+                onRemoteClipboard?(text)
+            }
+
+        case "rumble":
+            let slot = (obj["slot"] as? NSNumber)?.intValue ?? 0
+            let large = (obj["large_motor"] as? NSNumber)?.intValue ?? 0
+            let small = (obj["small_motor"] as? NSNumber)?.intValue ?? 0
+            onGamepadRumble?(slot, large, small)
+
+        case "cursor_shape":
+            if let sid = (obj["shape_id"] as? NSNumber)?.intValue {
+                if cursorShapeId != sid { cursorShapeId = sid }
+            }
+            if let vis = obj["visible"] as? Bool {
+                if remoteCursorVisible != vis { remoteCursorVisible = vis }
+            }
+
+        case "pty_ready":
+            ptyConnected = true
+
+        case "pty_output":
+            if let chunk = obj["data"] as? String {
+                ptyOutput.append(chunk)
+                if ptyOutput.count > 64_000 {
+                    ptyOutput = String(ptyOutput.suffix(48_000))
+                }
+            }
+
+        case "pty_error":
+            ptyConnected = false
+            if let err = obj["error"] as? String {
+                ptyOutput.append("\n[错误] \(err)\n")
+            }
+
+        case "pty_exit":
+            ptyConnected = false
+            let code = (obj["code"] as? NSNumber)?.intValue ?? 0
+            ptyOutput.append("\n[终端已退出，返回码 \(code)]\n")
+
+        default:
+            break
+        }
+    }
+
+    private static func localizeStatusDetail(_ raw: String) -> String {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return "优化连接路径..." }
+        let low = t.lowercased()
+        if low.contains("connecting") { return "正在连接服务器..." }
+        if low.contains("timeout") || low.contains("timed out") { return "连接超时，正在重试..." }
+        if low.contains("offline") || low.contains("not found") { return "目标设备当前不在线" }
+        if low.contains("closed") || low.contains("disconnect") || low.contains("reset") { return "连接已断开" }
+        if low.contains("auth") || low.contains("code") { return "等待协助验证码验证..." }
+        if low.contains("relay") { return "正在建立加密中转通道..." }
+        // If already Chinese, show concisely
+        if t.unicodeScalars.contains(where: { $0.value >= 0x4E00 && $0.value <= 0x9FFF }) {
+            return t
+        }
+        return "正在优化连接路径..."
+    }
+
+    func connect(hubUrl: String, targetId: String, forceRelay: Bool) {
+        guard let h = handle else { return }
+        isConnected = false
+        hasFirstVideoFrame = false
+        lastVideoFrameAt = .distantPast
+        lastTelemetryExAt = .distantPast
+        telemetry = RemoteTelemetry(routeName: "智能选路")
+        statusText = "正在连接服务器..."
+        videoController.resetForNewSession()
+        let ud = Unmanaged.passUnretained(self).toOpaque()
+        let cbs = QlinkCallbacks(
+            user_data: ud,
+            on_state: { ud, code, routePtr, detailPtr in
+                guard let ud else { return }
+                let bridge = Unmanaged<QlinkBridge>.fromOpaque(ud).takeUnretainedValue()
+                let route = routePtr.map { String(cString: $0) } ?? ""
+                let detail = detailPtr.map { String(cString: $0) } ?? ""
+                Task { @MainActor in
+                    switch code {
+                    case QLINK_STATE_CONNECTED:
+                        bridge.isConnected = true
+                        if !route.isEmpty { bridge.telemetry.routeName = route }
+                        bridge.statusText = "正在加载桌面画面..."
+                        bridge.requestIdr()
+                    case QLINK_STATE_ERROR:
+                        bridge.isConnected = false
+                        bridge.hasFirstVideoFrame = false
+                        bridge.statusText = Self.localizeStatusDetail(detail)
+                    case QLINK_STATE_DISCONNECTED:
+                        bridge.isConnected = false
+                        bridge.hasFirstVideoFrame = false
+                        bridge.statusText = "连接已断开"
+                    default:
+                        bridge.statusText = Self.localizeStatusDetail(detail)
+                    }
+                }
+            },
+            on_video_frame: { ud, codec, keyframe, _fid, ts90k, ptr, len in
+                guard let ud, let ptr, len > 0 else { return }
+                let bridge = Unmanaged<QlinkBridge>.fromOpaque(ud).takeUnretainedValue()
+                let data = Data(bytes: ptr, count: len)
+                Task { @MainActor in bridge.lastVideoFrameAt = Date() }
+                bridge.mediaCallbacks.onVideoFrame?(codec, keyframe, ts90k, data)
+            },
+            on_audio_pcm: { ud, sr, ch, ptr, count in
+                guard let ud, let ptr, count > 0 else { return }
+                let bridge = Unmanaged<QlinkBridge>.fromOpaque(ud).takeUnretainedValue()
+                let samples = Array(UnsafeBufferPointer(start: ptr, count: count))
+                bridge.mediaCallbacks.onAudioPcm?(sr, ch, samples)
+            },
+            on_telemetry: { ud, rtt, fps, kbps, fec, routeCode in
+                guard let ud else { return }
+                let bridge = Unmanaged<QlinkBridge>.fromOpaque(ud).takeUnretainedValue()
+                let r: String
+                switch routeCode {
+                case QLINK_ROUTE_LAN_DIRECT: r = "LAN 直连"
+                case QLINK_ROUTE_IPV6_DIRECT: r = "IPv6 直连"
+                case QLINK_ROUTE_IPV4_P2P: r = "UDP P2P"
+                default: r = "安全中转"
+                }
+                Task { @MainActor in
+                    // Coalesce into a single struct assignment (and yield to telemetry_ex when fresh)
+                    // so SwiftUI never re-renders 6x per 500ms tick!
+                    guard Date().timeIntervalSince(bridge.lastTelemetryExAt) > 1.2 else { return }
+                    var t = bridge.telemetry
+                    t.routeName = r
+                    t.fps = fps
+                    t.kbps = kbps
+                    t.rttMs = rtt
+                    t.fecRecovered = fec
+                    if bridge.telemetry != t {
+                        bridge.telemetry = t
+                    }
+                }
+            }
+        )
+        ffiControlQueue.async { [weak self] in
+            guard let self else { return }
+            let evtUd = Unmanaged.passUnretained(self).toOpaque()
+            qlink_client_set_event_callback(h, evtUd) { ud, jsonPtr in
+                guard let ud, let jsonPtr else { return }
+                let bridge = Unmanaged<QlinkBridge>.fromOpaque(ud).takeUnretainedValue()
+                let raw = String(cString: jsonPtr)
+                Task { @MainActor in
+                    bridge.handleEventJson(raw)
+                }
+            }
+            hubUrl.withCString { cHub in
+                targetId.withCString { cTarget in
+                    "stun.miwifi.com:3478".withCString { cStun in
+                        _ = qlink_client_connect(h, cHub, cTarget, cStun, forceRelay, cbs)
+                    }
+                }
+            }
+        }
+    }
+
+    func setAssistCode(_ code: String) {
+        guard let h = handle else { return }
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            qlink_client_set_assist_code(h, nil)
+        } else {
+            trimmed.withCString { qlink_client_set_assist_code(h, $0) }
+        }
+    }
+
+    func submitAssistCode(_ code: String) {
+        guard let h = handle else { return }
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        authRejectedMessage = nil
+        authChallengeRequired = false
+        trimmed.withCString { _ = qlink_client_submit_assist_code(h, $0) }
+    }
+
+    func setMicCaptureEnabled(_ enabled: Bool) {
+        if !enabled {
+            if let eng = micCaptureEngine {
+                eng.inputNode.removeTap(onBus: 0)
+                eng.stop()
+                micCaptureEngine = nil
+            }
+            return
+        }
+        guard micCaptureEngine == nil else { return }
+        AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
+            guard granted else { return }
+            Task { @MainActor in
+                self?.startMicEngineInternal()
+            }
+        }
+    }
+
+    private func startMicEngineInternal() {
+        guard micCaptureEngine == nil else { return }
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers])
+        try? session.setActive(true)
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        let hwFormat = input.inputFormat(forBus: 0)
+        guard hwFormat.sampleRate > 0 else { return }
+        guard let dstFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000, channels: 2, interleaved: true),
+              let converter = AVAudioConverter(from: hwFormat, to: dstFormat) else { return }
+
+        input.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
+            guard let self else { return }
+            let outFrames = AVAudioFrameCount(Double(buffer.frameLength) * (48_000.0 / hwFormat.sampleRate) + 32)
+            guard let outBuf = AVAudioPCMBuffer(pcmFormat: dstFormat, frameCapacity: max(960, outFrames)) else { return }
+            var provided = false
+            var convErr: NSError?
+            converter.convert(to: outBuf, error: &convErr) { _, outStatus in
+                if provided {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                provided = true
+                outStatus.pointee = .haveData
+                return buffer
+            }
+            let frames = Int(outBuf.frameLength)
+            if frames > 0, let ptr = outBuf.int16ChannelData?[0] {
+                let samples = Array(UnsafeBufferPointer(start: ptr, count: frames * 2))
+                Task { @MainActor in
+                    self.sendMicPcm(samples)
+                }
+            }
+        }
+        do {
+            try engine.start()
+            micCaptureEngine = engine
+        } catch {
+            input.removeTap(onBus: 0)
+        }
+    }
+
+    func sendMouseAbs(x: Float, y: Float) { if let h = handle { qlink_client_send_mouse_abs(h, x, y) } }
+    func sendMouseRel(dx: Int32, dy: Int32) { if let h = handle { qlink_client_send_mouse_rel(h, dx, dy) } }
+    func sendMouseButton(_ btn: UInt32, pressed: Bool) { if let h = handle { qlink_client_send_mouse_button(h, btn, pressed) } }
+    func sendMouseWheel(dx: Int32, dy: Int32) { if let h = handle { qlink_client_send_mouse_wheel(h, dx, dy) } }
+    func sendKey(vk: UInt32, scan: UInt32 = 0, pressed: Bool) {
+        if let h = handle { qlink_client_send_key(h, vk, scan, pressed) }
+    }
+    func sendChord(modVk: UInt32, keyVk: UInt32) {
+        sendKey(vk: modVk, pressed: true)
+        sendKey(vk: keyVk, pressed: true)
+        sendKey(vk: keyVk, pressed: false)
+        sendKey(vk: modVk, pressed: false)
+    }
+    func sendMultiChord(_ vks: [UInt32]) {
+        for vk in vks { sendKey(vk: vk, pressed: true) }
+        for vk in vks.reversed() { sendKey(vk: vk, pressed: false) }
+    }
+    func sendText(_ text: String) {
+        guard let h = handle else { return }
+        text.withCString { qlink_client_send_text(h, $0) }
+    }
+    func sendGamepad(
+        slot: UInt32,
+        buttons: UInt32,
+        leftTrigger: UInt32,
+        rightTrigger: UInt32,
+        leftX: Int32,
+        leftY: Int32,
+        rightX: Int32,
+        rightY: Int32
+    ) {
+        guard let h = handle else { return }
+        qlink_client_send_gamepad(h, slot, buttons, leftTrigger, rightTrigger, leftX, leftY, rightX, rightY)
+    }
+    func sendClipboard(_ text: String) {
+        guard let h = handle else { return }
+        text.withCString { qlink_client_send_clipboard(h, $0) }
+    }
+    func sendMicPcm(_ pcm: [Int16]) {
+        guard let h = handle, !pcm.isEmpty else { return }
+        pcm.withUnsafeBufferPointer { buf in
+            if let ptr = buf.baseAddress {
+                qlink_client_send_mic_pcm(h, ptr, buf.count)
+            }
+        }
+    }
+    func requestIdr() { if let h = handle { qlink_client_request_idr(h) } }
+
+    func sendHostCommand(action: Int32, enabled: Bool, arg: String = "") {
+        guard let h = handle else { return }
+        arg.withCString { qlink_client_send_host_command(h, action, enabled, $0) }
+    }
+
+    /// Tells the Windows Host whether to burn the native Windows cursor into video frames.
+    /// Virtual mouse mode sets `false` (only local Windows-styled virtual cursor is shown);
+    /// Watch-only & direct-touch modes set `true` (native Windows cursor shown).
+    func setHostCursorVisible(_ visible: Bool) {
+        sendHostCommand(action: 14, enabled: visible)
+    }
+
+    func openPty(hubUrl: String, targetId: String, sessionId: String = "ios-main", cols: UInt16 = 80, rows: UInt16 = 24, forceRelay: Bool = false) async -> Bool {
+        guard let h = handle else { return false }
+        return await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let rc: Int32 = hubUrl.withCString { cHub in
+                    targetId.withCString { cTarget in
+                        sessionId.withCString { cSid in
+                            qlink_client_pty_open(h, cHub, cTarget, cSid, cols, rows, forceRelay)
+                        }
+                    }
+                }
+                cont.resume(returning: rc == 0)
+            }
+        }
+    }
+
+    func writePty(_ data: String) {
+        guard let h = handle else { return }
+        data.withCString { _ = qlink_client_pty_write(h, $0) }
+    }
+
+    func resizePty(cols: UInt16, rows: UInt16) {
+        guard let h = handle else { return }
+        _ = qlink_client_pty_resize(h, cols, rows)
+    }
+
+    func closePty() {
+        guard let h = handle else { return }
+        qlink_client_pty_close(h)
+        ptyConnected = false
+    }
+
+    func startPortForward(hubUrl: String, targetId: String, localPort: UInt16, remoteHost: String, remotePort: UInt16, forceRelay: Bool = false) async throws -> PortForwardEntry {
+        guard let h = handle else { throw NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: "通信引擎未就绪"]) }
+        let entry: PortForwardEntry = try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                var buf = [CChar](repeating: 0, count: 512)
+                let rc: Int32 = hubUrl.withCString { cHub in
+                    targetId.withCString { cTarget in
+                        remoteHost.withCString { cRHost in
+                            qlink_client_port_forward_start(h, cHub, cTarget, localPort, cRHost, remotePort, forceRelay, &buf, buf.count)
+                        }
+                    }
+                }
+                let text = String(cString: buf)
+                if rc > 0 {
+                    cont.resume(returning: PortForwardEntry(localPort: UInt16(rc), remoteHost: remoteHost, remotePort: remotePort, summary: text))
+                } else {
+                    cont.resume(throwing: NSError(domain: "Qlink", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: text.isEmpty ? "端口映射启动失败" : text]))
+                }
+            }
+        }
+        if !portForwards.contains(where: { $0.localPort == entry.localPort }) {
+            portForwards.append(entry)
+        }
+        return entry
+    }
+
+    func stopPortForward(localPort: UInt16) {
+        if let h = handle {
+            _ = qlink_client_port_forward_stop(h, localPort)
+        }
+        portForwards.removeAll { $0.localPort == localPort }
+    }
+
+    func listRemoteDir(
+        hubUrl: String,
+        targetId: String,
+        remotePath: String,
+        forceRelay: Bool = false
+    ) async throws -> RemoteDirListing {
+        guard let h = handle else { throw NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: "通信引擎未就绪"]) }
+        return try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let cap = 512 * 1024
+                var buf = [CChar](repeating: 0, count: cap)
+                let rc: Int32 = hubUrl.withCString { cHub in
+                    targetId.withCString { cTarget in
+                        remotePath.withCString { cPath in
+                            qlink_client_file_list(h, cHub, cTarget, cPath, forceRelay, &buf, cap)
+                        }
+                    }
+                }
+                let text = String(cString: buf)
+                if rc < 0 {
+                    cont.resume(throwing: NSError(domain: "Qlink", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: text.isEmpty ? "目录读取失败" : text]))
+                    return
+                }
+                guard let data = text.data(using: .utf8),
+                      let parsed = try? JSONDecoder().decode(RemoteDirListing.self, from: data) else {
+                    cont.resume(throwing: NSError(domain: "Qlink", code: -5, userInfo: [NSLocalizedDescriptionKey: "目录数据解析失败"]))
+                    return
+                }
+                cont.resume(returning: parsed)
+            }
+        }
+    }
+
+    func downloadRemoteFile(
+        hubUrl: String,
+        targetId: String,
+        remotePath: String,
+        localPath: String,
+        forceRelay: Bool = false
+    ) async throws -> Int64 {
+        guard let h = handle else { throw NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: "通信引擎未就绪"]) }
+        return try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                var err = [CChar](repeating: 0, count: 1024)
+                let bytes: Int64 = hubUrl.withCString { cHub in
+                    targetId.withCString { cTarget in
+                        remotePath.withCString { cRemote in
+                            localPath.withCString { cLocal in
+                                qlink_client_file_download(h, cHub, cTarget, cRemote, cLocal, forceRelay, &err, err.count)
+                            }
+                        }
+                    }
+                }
+                if bytes < 0 {
+                    let msg = String(cString: err)
+                    cont.resume(throwing: NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "下载失败" : msg]))
+                } else {
+                    cont.resume(returning: bytes)
+                }
+            }
+        }
+    }
+
+    func uploadLocalFile(
+        hubUrl: String,
+        targetId: String,
+        localPath: String,
+        remotePath: String,
+        forceRelay: Bool = false
+    ) async throws -> Int64 {
+        guard let h = handle else { throw NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: "通信引擎未就绪"]) }
+        return try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                var err = [CChar](repeating: 0, count: 1024)
+                let bytes: Int64 = hubUrl.withCString { cHub in
+                    targetId.withCString { cTarget in
+                        localPath.withCString { cLocal in
+                            remotePath.withCString { cRemote in
+                                qlink_client_file_upload(h, cHub, cTarget, cLocal, cRemote, forceRelay, &err, err.count)
+                            }
+                        }
+                    }
+                }
+                if bytes < 0 {
+                    let msg = String(cString: err)
+                    cont.resume(throwing: NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "上传失败" : msg]))
+                } else {
+                    cont.resume(returning: bytes)
+                }
+            }
+        }
+    }
+
+    func disconnect() {
+        setMicCaptureEnabled(false)
+        isConnected = false
+        hasFirstVideoFrame = false
+        ptyConnected = false
+        authChallengeRequired = false
+        authRejectedMessage = nil
+        if let h = handle {
+            ffiControlQueue.async {
+                qlink_client_set_event_callback(h, nil, nil)
+                qlink_client_disconnect(h)
+            }
+        }
+    }
+
+    deinit {
+        if let h = handle {
+            ffiControlQueue.sync {
+                qlink_client_set_event_callback(h, nil, nil)
+                qlink_client_destroy(h)
+            }
+        }
+    }
+}

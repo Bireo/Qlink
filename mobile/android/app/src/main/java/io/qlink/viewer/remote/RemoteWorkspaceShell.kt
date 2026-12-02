@@ -1,0 +1,1797 @@
+package io.qlink.viewer.remote
+
+import android.Manifest
+import android.app.PictureInPictureParams
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.hardware.input.InputManager
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.graphics.SurfaceTexture
+import android.util.Rational
+import android.view.InputDevice
+import android.view.Surface as AndroidSurface
+import android.view.TextureView
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.PictureInPictureAlt
+import androidx.compose.material.icons.rounded.ScreenRotation
+import androidx.compose.material3.*
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import io.qlink.viewer.H264SurfaceDecoder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * Complete Modular Android Compact Standard Remote Desktop Workspace Shell.
+ * 1:1 Parity with iOS (Zero Liquid Glass, Compact Controls, Aspect-Fitted Video Stage,
+ * Zero-Offset Inverse Zoom/Pan Mouse Mapping, Live Mic Streaming, Hardware Peripherals, & Assist Auth).
+ */
+@Composable
+fun RemoteWorkspaceShell(
+    activity: ComponentActivity,
+    hubWsUrl: String,
+    targetId: String,
+    targetName: String,
+    isConnected: Boolean,
+    hasFirstVideoFrame: Boolean = false,
+    statusText: String,
+    controller: RemoteSessionController,
+    onSurfaceReady: (H264SurfaceDecoder) -> Unit,
+    onSurfaceDestroyed: () -> Unit,
+    onFirstFrameRendered: () -> Unit = {},
+    onToggleAudioOutput: (enabled: Boolean) -> Unit,
+    onToggleRelayReconnect: (forceRelay: Boolean) -> Unit,
+    onExit: () -> Unit,
+) {
+    val context = LocalContext.current
+    val keymapStore = remember(context) { KeymapProfileStore(context) }
+
+    var cursorX by remember { mutableFloatStateOf(0.5f) }
+    var cursorY by remember { mutableFloatStateOf(0.5f) }
+    var zoomScale by remember { mutableFloatStateOf(1f) }
+    var panOffset by remember { mutableStateOf(Offset.Zero) }
+    var decoderAspect by remember { mutableFloatStateOf(16f / 9f) }
+    var hasDecoderAspect by remember { mutableStateOf(false) }
+    var uiActivityTick by remember { mutableIntStateOf(0) }
+    var showExitConfirm by remember { mutableStateOf(false) }
+    var assistCodeDraft by remember { mutableStateOf("") }
+    var middleButtonHeld by remember { mutableStateOf(false) }
+    var connectHapticPlayed by remember { mutableStateOf(false) }
+    var wasBackgrounded by remember { mutableStateOf(false) }
+    var drawerExpanded by remember { mutableStateOf(false) }
+    var drawerDragDeltaPx by remember { mutableFloatStateOf(0f) }
+    var portraitStageHeightPx by remember { mutableIntStateOf(1600) }
+    val shellScope = rememberCoroutineScope()
+    var resumeWatchdogJob by remember { mutableStateOf<Job?>(null) }
+    var micPermissionGranted by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    val micPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        micPermissionGranted = granted
+        if (!granted) {
+            controller.micActive = false
+            controller.inlineToast = "未授予麦克风权限，无法开启语音传声"
+        }
+    }
+
+    fun bumpUiActivity() {
+        uiActivityTick++
+    }
+
+    // Layered Android BackHandler: never traps or abruptly kills session
+    BackHandler {
+        when {
+            controller.showGuideOverlay -> controller.showGuideOverlay = false
+            controller.showKeymapEditor -> controller.showKeymapEditor = false
+            controller.showKeyboard -> controller.showKeyboard = false
+            controller.showDrawer -> controller.showDrawer = false
+            else -> showExitConfirm = true
+        }
+    }
+
+    // Detect cellular vs Wi-Fi once on session entry
+    LaunchedEffect(Unit) {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+        val isCell = caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
+        val isWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        controller.telemetry = controller.telemetry.copy(
+            networkTypeLabel = if (isWifi) "Wi-Fi" else if (isCell) "Mobile data" else "Network",
+        )
+        if (isCell && !isWifi) {
+            controller.inlineToast = "当前为移动网络，请注意流量消耗"
+        }
+    }
+
+    // Live Hardware Peripherals Detection (`InputManager` Gamepad / Keyboard / Mouse)
+    DisposableEffect(context) {
+        val im = context.getSystemService(Context.INPUT_SERVICE) as? InputManager
+        fun scanInputDevices() {
+            var pads = 0
+            var kbName: String? = null
+            var mouseName: String? = null
+            for (id in InputDevice.getDeviceIds()) {
+                val dev = InputDevice.getDevice(id) ?: continue
+                if (dev.isVirtual) continue
+                val src = dev.sources
+                if ((src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+                    (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+                ) {
+                    pads++
+                }
+                if ((src and InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD &&
+                    dev.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC && kbName == null
+                ) {
+                    kbName = dev.name
+                }
+                if (((src and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ||
+                        (src and InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD) && mouseName == null
+                ) {
+                    mouseName = dev.name
+                }
+            }
+            controller.connectedGamepadCount = pads
+            controller.connectedKeyboardName = kbName ?: "无"
+            controller.connectedMouseName = mouseName ?: "无"
+        }
+        scanInputDevices()
+        val listener = object : InputManager.InputDeviceListener {
+            override fun onInputDeviceAdded(deviceId: Int) = scanInputDevices()
+            override fun onInputDeviceRemoved(deviceId: Int) = scanInputDevices()
+            override fun onInputDeviceChanged(deviceId: Int) = scanInputDevices()
+        }
+        im?.registerInputDeviceListener(listener, null)
+        onDispose {
+            im?.unregisterInputDeviceListener(listener)
+        }
+    }
+
+    // Real 48kHz Stereo (with Mono-HAL auto-upmix fallback) Microphone Streaming -> `sendMicPcm`
+    LaunchedEffect(isConnected, controller.micActive, controller.viewOnly, micPermissionGranted) {
+        if (!isConnected || !controller.micActive || controller.viewOnly) return@LaunchedEffect
+        if (!micPermissionGranted) {
+            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return@LaunchedEffect
+        }
+        withContext(Dispatchers.IO) {
+            val sampleRate = 48_000
+            var isStereo = true
+            var minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT)
+            var record: AudioRecord? = if (minBuf > 0) {
+                runCatching {
+                    AudioRecord(
+                        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                        sampleRate,
+                        AudioFormat.CHANNEL_IN_STEREO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        maxOf(minBuf * 2, 7680),
+                    )
+                }.getOrNull()?.takeIf { it.state == AudioRecord.STATE_INITIALIZED }
+            } else null
+
+            if (record == null) {
+                isStereo = false
+                minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                if (minBuf > 0) {
+                    record = runCatching {
+                        AudioRecord(
+                            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                            sampleRate,
+                            AudioFormat.CHANNEL_IN_MONO,
+                            AudioFormat.ENCODING_PCM_16BIT,
+                            maxOf(minBuf * 2, 3840),
+                        )
+                    }.getOrNull()?.takeIf { it.state == AudioRecord.STATE_INITIALIZED }
+                }
+            }
+
+            val rec = record ?: return@withContext
+            try {
+                rec.startRecording()
+                if (isStereo) {
+                    val buf = ShortArray(1920) // 20ms @ 48kHz stereo
+                    while (isActive) {
+                        val n = rec.read(buf, 0, buf.size)
+                        if (n > 0) {
+                            controller.nativeClient.sendMicPcm(if (n == buf.size) buf else buf.copyOf(n))
+                        }
+                    }
+                } else {
+                    val mono = ShortArray(960)
+                    val stereo = ShortArray(1920)
+                    while (isActive) {
+                        val n = rec.read(mono, 0, mono.size)
+                        if (n > 0) {
+                            for (i in 0 until n) {
+                                stereo[i * 2] = mono[i]
+                                stereo[i * 2 + 1] = mono[i]
+                            }
+                            controller.nativeClient.sendMicPcm(if (n == mono.size) stereo else stereo.copyOf(n * 2))
+                        }
+                    }
+                }
+            } finally {
+                runCatching { rec.stop() }
+                runCatching { rec.release() }
+            }
+        }
+    }
+
+    // Auto-hide toolbar timer (`NEVER` / `FULLSCREEN` / `ALWAYS`)
+    LaunchedEffect(
+        controller.autoHideToolbar,
+        controller.isLandscape,
+        controller.toolbarCollapsed,
+        controller.showDrawer,
+        controller.showKeyboard,
+        controller.showKeymapEditor,
+        uiActivityTick,
+    ) {
+        if (controller.toolbarCollapsed || controller.showDrawer || controller.showKeyboard || controller.showKeymapEditor) {
+            return@LaunchedEffect
+        }
+        val shouldHide = controller.autoHideToolbar == AutoHideToolbarMode.ALWAYS ||
+            (controller.autoHideToolbar == AutoHideToolbarMode.FULLSCREEN && controller.isLandscape)
+        if (!shouldHide) return@LaunchedEffect
+        delay(if (controller.autoHideToolbar == AutoHideToolbarMode.ALWAYS) 2000L else 2400L)
+        if (!controller.showDrawer && !controller.showKeyboard && !controller.showKeymapEditor) {
+            controller.toolbarCollapsed = true
+        }
+    }
+
+    LaunchedEffect(controller.showDrawer) {
+        if (!controller.showDrawer) {
+            drawerExpanded = false
+            drawerDragDeltaPx = 0f
+        }
+    }
+
+    // Auto-clear transient inlineToast after 2.6s
+    LaunchedEffect(controller.inlineToast) {
+        if (controller.inlineToast != null) {
+            delay(2600)
+            controller.inlineToast = null
+        }
+    }
+
+    // Auto-clear compact control-request nudge capsule after 6s
+    LaunchedEffect(controller.controlNudgeBanner) {
+        val current = controller.controlNudgeBanner
+        if (current != null) {
+            delay(6000)
+            if (controller.controlNudgeBanner == current) {
+                controller.controlNudgeBanner = null
+            }
+        }
+    }
+
+    // Push initial quality/security policies once connected
+    LaunchedEffect(isConnected) {
+        if (isConnected) {
+            controller.pushQualityToHost()
+            if (controller.hostMuted) controller.applyHostMute(true)
+            if (controller.privacyMode != PrivacyMode.OFF) controller.applyPrivacyMode(controller.privacyMode)
+            if (controller.lockOnDisconnect) controller.applyLockOnDisconnect(true)
+            controller.triggerAutoUnlockIfConfigured()
+        }
+    }
+
+    // Active first-frame IDR watchdog (paused while waiting for assist-code prompt)
+    LaunchedEffect(isConnected, hasFirstVideoFrame, controller.authChallengeRequired) {
+        if (!isConnected || hasFirstVideoFrame) return@LaunchedEffect
+        while (isConnected && !hasFirstVideoFrame) {
+            if (!controller.authChallengeRequired) {
+                controller.nativeClient.requestIdr()
+            }
+            delay(400)
+        }
+    }
+
+    // Bidirectional local clipboard -> Host sync
+    LaunchedEffect(isConnected, controller.clipboardSyncEnabled, controller.viewOnly) {
+        if (!isConnected || !controller.clipboardSyncEnabled || controller.viewOnly) return@LaunchedEffect
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@LaunchedEffect
+        val listener = ClipboardManager.OnPrimaryClipChangedListener {
+            val txt = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString() ?: return@OnPrimaryClipChangedListener
+            if (txt.isNotEmpty() && txt != controller.lastSyncedClipboard) {
+                controller.lastSyncedClipboard = txt
+                controller.nativeClient.sendClipboard(txt)
+            }
+        }
+        cm.addPrimaryClipChangedListener(listener)
+        try {
+            kotlinx.coroutines.awaitCancellation()
+        } finally {
+            cm.removePrimaryClipChangedListener(listener)
+        }
+    }
+
+    fun toggleOrientation() {
+        val nextLand = !controller.isLandscape
+        controller.isLandscape = nextLand
+        activity.requestedOrientation = if (nextLand) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        bumpUiActivity()
+    }
+
+    // Req 8b & 14: Automatically sync host native cursor visibility (hidden in virtual mouse mode, visible in watch-only/touch mode)
+    LaunchedEffect(isConnected, controller.viewOnly, controller.inputMode, controller.virtualMouseInTouch) {
+        if (isConnected) {
+            controller.syncHostCursorVisibility()
+        } else {
+            connectHapticPlayed = false
+        }
+    }
+
+    // Issue 6: Subtle gentle haptic feedback once when connection succeeds & first desktop frame displays
+    LaunchedEffect(hasFirstVideoFrame) {
+        if (hasFirstVideoFrame && !connectHapticPlayed) {
+            connectHapticPlayed = true
+            val vib = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vib?.vibrate(VibrationEffect.createOneShot(18L, 55))
+            } else {
+                @Suppress("DEPRECATION")
+                vib?.vibrate(18L)
+            }
+        }
+    }
+
+    // Issue 6: Seamless background -> foreground recovery (prevents black screen & stuck disconnect after switching apps)
+    val curConnected by rememberUpdatedState(isConnected)
+    val curInPip by rememberUpdatedState(controller.isPipMode)
+    val curReconnect by rememberUpdatedState(onToggleRelayReconnect)
+    DisposableEffect(activity) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    if (!curInPip) {
+                        wasBackgrounded = true
+                        middleButtonHeld = false
+                        resumeWatchdogJob?.cancel()
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    if (wasBackgrounded && !curInPip) {
+                        wasBackgrounded = false
+                        if (!curConnected) {
+                            curReconnect(controller.forceRelayBoost)
+                        } else {
+                            val beforeTs = controller.lastVideoFrameAtMs
+                            controller.nativeClient.requestIdr()
+                            resumeWatchdogJob?.cancel()
+                            resumeWatchdogJob = shellScope.launch {
+                                delay(1500L)
+                                if (!curConnected || controller.lastVideoFrameAtMs <= beforeTs) {
+                                    curReconnect(controller.forceRelayBoost)
+                                }
+                            }
+                        }
+                    }
+                }
+                else -> {}
+            }
+        }
+        activity.lifecycle.addObserver(observer)
+        onDispose {
+            resumeWatchdogJob?.cancel()
+            activity.lifecycle.removeObserver(observer)
+        }
+    }
+
+    // Req 13: Track Android native PiP state reactively via MainActivity.onPictureInPictureModeChanged so video fills PiP cleanly and never crashes on restore
+    val mainActivityPip = (activity as? io.qlink.viewer.MainActivity)?.isInPipModeState ?: false
+    val isInAndroidPip = mainActivityPip || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity.isInPictureInPictureMode)
+    LaunchedEffect(isInAndroidPip) {
+        controller.isPipMode = isInAndroidPip
+    }
+
+    fun triggerPip() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val entered = runCatching {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(16, 9))
+                    .build()
+                activity.enterPictureInPictureMode(params)
+            }.getOrDefault(false)
+            if (entered) {
+                controller.showDrawer = false
+                controller.showKeyboard = false
+                controller.isPipMode = true
+            } else {
+                controller.isPipMode = false
+                controller.inlineToast = "当前系统不支持或已禁用画中画权限"
+            }
+        } else {
+            controller.inlineToast = "当前系统版本不支持画中画小窗模式"
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            controller.micActive = false
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            controller.isLandscape = false
+        }
+    }
+
+    val safeMod = if (controller.adaptiveNotchAvoidance) Modifier.safeDrawingPadding() else Modifier
+    val activeDisp = controller.displays.firstOrNull { it.index == controller.activeDisplayIndex }
+    val fallbackAspect = activeDisp?.let {
+        it.width.coerceAtLeast(1).toFloat() / it.height.coerceAtLeast(1).toFloat()
+    } ?: (16f / 9f)
+    val effectiveAspect = if (hasDecoderAspect) decoderAspect else fallbackAspect
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RemoteColors.CanvasBlack),
+    ) {
+        if (!controller.isLandscape) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .onSizeChanged { portraitStageHeightPx = it.height.coerceAtLeast(1) }
+                        .then(safeMod),
+                ) {
+                    RemoteVideoTouchStage(
+                        controller = controller,
+                        isConnected = isConnected,
+                        hasFirstVideoFrame = hasFirstVideoFrame,
+                        statusText = statusText,
+                        videoAspect = effectiveAspect,
+                        zoomScale = zoomScale,
+                        panOffset = panOffset,
+                        cursorX = cursorX,
+                        cursorY = cursorY,
+                        onCursorMoved = { nx, ny -> cursorX = nx; cursorY = ny },
+                        onZoomPanChanged = { z, p -> zoomScale = z; panOffset = p },
+                        onDecoderAspectChanged = {
+                            decoderAspect = it
+                            hasDecoderAspect = true
+                        },
+                        onSurfaceReady = onSurfaceReady,
+                        onSurfaceDestroyed = onSurfaceDestroyed,
+                        onFirstFrameRendered = onFirstFrameRendered,
+                        middleButtonHeld = middleButtonHeld,
+                        onReconnect = { onToggleRelayReconnect(controller.forceRelayBoost) },
+                        onExit = onExit,
+                        keymapStore = keymapStore,
+                    )
+
+                    if (!isInAndroidPip &&
+                        !controller.viewOnly &&
+                        isConnected &&
+                        hasFirstVideoFrame &&
+                        controller.inputMode == ControlInputMode.MOUSE_POINTER &&
+                        controller.showMouseButtons &&
+                        !controller.showDrawer &&
+                        !controller.showKeyboard &&
+                        !controller.showKeymapEditor
+                    ) {
+                        FloatingMouseOrbsBar(
+                            isLandscape = false,
+                            onButton = { btn, pressed ->
+                                if (btn == 3) middleButtonHeld = pressed
+                                if (!controller.viewOnly) controller.nativeClient.sendMouseButton(btn, pressed)
+                            },
+                            onScroll = { dy ->
+                                if (!controller.viewOnly) controller.nativeClient.sendMouseWheel(0, dy)
+                            },
+                        )
+                    }
+
+                    // Req 14: Watch-Only Mode minimal controls ONLY — Exit, Rotate Screen, and Toolbar
+                    if (!isInAndroidPip && controller.viewOnly && !controller.showDrawer && !controller.showKeymapEditor && isConnected && hasFirstVideoFrame) {
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 10.dp, end = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Surface(
+                                onClick = ::toggleOrientation,
+                                shape = CircleShape,
+                                color = Color(0xDC24262B),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(Icons.Rounded.ScreenRotation, contentDescription = "旋转屏幕", tint = Color.White, modifier = Modifier.size(14.dp))
+                                    Text("旋转屏幕", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                            Surface(
+                                onClick = onExit,
+                                shape = CircleShape,
+                                color = RemoteColors.DangerRed,
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "退出", tint = Color.White, modifier = Modifier.size(14.dp))
+                                    Text("退出", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+
+                    if (!isInAndroidPip && (controller.toolbarCollapsed || controller.showKeyboard || controller.viewOnly) && !controller.showDrawer && !controller.showKeymapEditor && isConnected && hasFirstVideoFrame) {
+                        FloatingControlOrb(
+                            isLandscape = false,
+                            avoidKeyboardBottom = controller.showKeyboard,
+                            onExpandToolbar = {
+                                if (controller.showKeyboard) {
+                                    controller.showKeyboard = false
+                                    controller.toolbarCollapsed = false
+                                } else if (controller.viewOnly) {
+                                    controller.showDrawer = true
+                                } else {
+                                    controller.toolbarCollapsed = false
+                                }
+                                bumpUiActivity()
+                            },
+                            onQuickExit = onExit,
+                        )
+                    }
+
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = controller.showDrawer,
+                        enter = fadeIn(tween(220)),
+                        exit = fadeOut(tween(180)),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0x52000000))
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                ) {
+                                    controller.showDrawer = false
+                                    bumpUiActivity()
+                                }
+                        )
+                    }
+
+                    val targetDrawerFrac = ((if (drawerExpanded) 0.64f else 0.35f) - drawerDragDeltaPx / portraitStageHeightPx.toFloat()).coerceIn(0.24f, 0.72f)
+                    val animatedDrawerFrac by animateFloatAsState(
+                        targetValue = targetDrawerFrac,
+                        animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
+                        label = "portrait_drawer_fraction",
+                    )
+
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = controller.showDrawer,
+                        enter = slideInVertically(
+                            animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
+                            initialOffsetY = { it },
+                        ) + fadeIn(tween(200)),
+                        exit = slideOutVertically(
+                            animationSpec = tween(220),
+                            targetOffsetY = { it },
+                        ) + fadeOut(tween(180)),
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                    ) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .fillMaxHeight(animatedDrawerFrac),
+                            shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
+                            color = RemoteColors.SheetBg,
+                            border = BorderStroke(0.6.dp, RemoteColors.BorderGlass),
+                        ) {
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                // Apple-style inertial drag grabber: ~1/3 initial -> upward drag/interaction expands to ~2/3
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .pointerInput(Unit) {
+                                            detectVerticalDragGestures(
+                                                onDragEnd = {
+                                                    when {
+                                                        drawerDragDeltaPx < -42f -> drawerExpanded = true
+                                                        drawerDragDeltaPx > 56f -> {
+                                                            if (drawerExpanded) {
+                                                                drawerExpanded = false
+                                                            } else {
+                                                                controller.showDrawer = false
+                                                                bumpUiActivity()
+                                                            }
+                                                        }
+                                                    }
+                                                    drawerDragDeltaPx = 0f
+                                                },
+                                                onDragCancel = { drawerDragDeltaPx = 0f },
+                                            ) { _, dragAmount ->
+                                                drawerDragDeltaPx = (drawerDragDeltaPx + dragAmount).coerceIn(-380f, 380f)
+                                            }
+                                        }
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null,
+                                        ) { drawerExpanded = !drawerExpanded }
+                                        .padding(top = 8.dp, bottom = 6.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(38.dp)
+                                            .height(4.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0x55FFFFFF))
+                                    )
+                                }
+
+                                RemoteActionDrawerHost(
+                                    controller = controller,
+                                    keymapStore = keymapStore,
+                                    onRotateScreen = ::toggleOrientation,
+                                    onToggleSound = {
+                                        controller.soundEnabled = !controller.soundEnabled
+                                        onToggleAudioOutput(controller.soundEnabled)
+                                    },
+                                    onToggleRelayReconnect = onToggleRelayReconnect,
+                                    onEnterPip = ::triggerPip,
+                                    onExitRemote = onExit,
+                                    onCloseDrawer = {
+                                        controller.showDrawer = false
+                                        bumpUiActivity()
+                                    },
+                                    onRequestExpand = { drawerExpanded = true },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(1f),
+                                )
+                            }
+                        }
+                    }
+
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = !isInAndroidPip && !controller.viewOnly && controller.showKeyboard,
+                        enter = slideInVertically(
+                            animationSpec = spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow),
+                            initialOffsetY = { it },
+                        ) + fadeIn(tween(180)),
+                        exit = slideOutVertically(
+                            animationSpec = tween(200),
+                            targetOffsetY = { it },
+                        ) + fadeOut(tween(150)),
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                    ) {
+                        TriModalKeyboardPanel(
+                            controller = controller,
+                            onClose = {
+                                controller.showKeyboard = false
+                                bumpUiActivity()
+                            },
+                        )
+                    }
+                }
+
+                if (!isInAndroidPip && !controller.viewOnly && !controller.toolbarCollapsed && !controller.showKeyboard && !controller.showKeymapEditor && isConnected && hasFirstVideoFrame) {
+                    PortraitBottomActionBar(
+                        drawerOpen = controller.showDrawer,
+                        keyboardOpen = controller.showKeyboard,
+                        onExit = onExit,
+                        onExpandWindows = {
+                            controller.triggerExpandAllWindows()
+                            bumpUiActivity()
+                        },
+                        onShowDesktop = {
+                            controller.triggerShowDesktop()
+                            bumpUiActivity()
+                        },
+                        onToggleKeyboard = {
+                            controller.showDrawer = false
+                            controller.showKeyboard = !controller.showKeyboard
+                            bumpUiActivity()
+                        },
+                        onToggleDrawer = {
+                            controller.showKeyboard = false
+                            controller.showDrawer = !controller.showDrawer
+                            bumpUiActivity()
+                        },
+                        onCollapse = {
+                            controller.showDrawer = false
+                            controller.showKeyboard = false
+                            controller.toolbarCollapsed = true
+                        },
+                    )
+                }
+            }
+        } else {
+            // LANDSCAPE LAYOUT: Aspect-Fit Video Stage + Compact 284dp Drawer + 48dp Vertical Rail
+            Row(modifier = Modifier.fillMaxSize()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .then(safeMod),
+                ) {
+                    RemoteVideoTouchStage(
+                        controller = controller,
+                        isConnected = isConnected,
+                        hasFirstVideoFrame = hasFirstVideoFrame,
+                        statusText = statusText,
+                        videoAspect = effectiveAspect,
+                        zoomScale = zoomScale,
+                        panOffset = panOffset,
+                        cursorX = cursorX,
+                        cursorY = cursorY,
+                        onCursorMoved = { nx, ny -> cursorX = nx; cursorY = ny },
+                        onZoomPanChanged = { z, p -> zoomScale = z; panOffset = p },
+                        onDecoderAspectChanged = {
+                            decoderAspect = it
+                            hasDecoderAspect = true
+                        },
+                        onSurfaceReady = onSurfaceReady,
+                        onSurfaceDestroyed = onSurfaceDestroyed,
+                        onFirstFrameRendered = onFirstFrameRendered,
+                        middleButtonHeld = middleButtonHeld,
+                        onReconnect = { onToggleRelayReconnect(controller.forceRelayBoost) },
+                        onExit = onExit,
+                        keymapStore = keymapStore,
+                    )
+
+                    if (!isInAndroidPip &&
+                        !controller.viewOnly &&
+                        isConnected &&
+                        hasFirstVideoFrame &&
+                        controller.inputMode == ControlInputMode.MOUSE_POINTER &&
+                        controller.showMouseButtons &&
+                        !controller.showDrawer &&
+                        !controller.showKeyboard &&
+                        !controller.showKeymapEditor
+                    ) {
+                        FloatingMouseOrbsBar(
+                            isLandscape = true,
+                            onButton = { btn, pressed ->
+                                if (btn == 3) middleButtonHeld = pressed
+                                if (!controller.viewOnly) controller.nativeClient.sendMouseButton(btn, pressed)
+                            },
+                            onScroll = { dy ->
+                                if (!controller.viewOnly) controller.nativeClient.sendMouseWheel(0, dy)
+                            },
+                        )
+                    }
+
+                    // Req 14: Watch-Only Mode minimal controls ONLY in Landscape too
+                    if (!isInAndroidPip && controller.viewOnly && !controller.showDrawer && !controller.showKeymapEditor && isConnected && hasFirstVideoFrame) {
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 10.dp, end = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Surface(
+                                onClick = ::toggleOrientation,
+                                shape = CircleShape,
+                                color = Color(0xDC24262B),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(Icons.Rounded.ScreenRotation, contentDescription = "旋转屏幕", tint = Color.White, modifier = Modifier.size(14.dp))
+                                    Text("旋转屏幕", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                            Surface(
+                                onClick = onExit,
+                                shape = CircleShape,
+                                color = RemoteColors.DangerRed,
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "退出", tint = Color.White, modifier = Modifier.size(14.dp))
+                                    Text("退出", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+
+                    // Req 6: Pure Circular Draggable Floating Control Orb in Landscape too!
+                    if (!isInAndroidPip && (controller.toolbarCollapsed || controller.showKeyboard || controller.viewOnly) && !controller.showDrawer && !controller.showKeymapEditor && isConnected && hasFirstVideoFrame) {
+                        FloatingControlOrb(
+                            isLandscape = true,
+                            avoidKeyboardBottom = controller.showKeyboard,
+                            onExpandToolbar = {
+                                if (controller.showKeyboard) {
+                                    controller.showKeyboard = false
+                                    controller.toolbarCollapsed = false
+                                } else if (controller.viewOnly) {
+                                    controller.showDrawer = true
+                                } else {
+                                    controller.toolbarCollapsed = false
+                                }
+                                bumpUiActivity()
+                            },
+                            onQuickExit = onExit,
+                        )
+                    }
+
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = controller.showDrawer,
+                        enter = fadeIn(tween(200)),
+                        exit = fadeOut(tween(180)),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0x4A000000))
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                ) {
+                                    controller.showDrawer = false
+                                    bumpUiActivity()
+                                }
+                        )
+                    }
+
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = controller.showDrawer,
+                        enter = slideInHorizontally(
+                            animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
+                            initialOffsetX = { it },
+                        ) + fadeIn(tween(200)),
+                        exit = slideOutHorizontally(
+                            animationSpec = tween(220),
+                            targetOffsetX = { it },
+                        ) + fadeOut(tween(180)),
+                        modifier = Modifier.align(Alignment.CenterEnd),
+                    ) {
+                        RemoteActionDrawerHost(
+                            controller = controller,
+                            keymapStore = keymapStore,
+                            onRotateScreen = ::toggleOrientation,
+                            onToggleSound = {
+                                controller.soundEnabled = !controller.soundEnabled
+                                onToggleAudioOutput(controller.soundEnabled)
+                            },
+                            onToggleRelayReconnect = onToggleRelayReconnect,
+                            onEnterPip = ::triggerPip,
+                            onExitRemote = onExit,
+                            onCloseDrawer = {
+                                controller.showDrawer = false
+                                bumpUiActivity()
+                            },
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .width(292.dp),
+                        )
+                    }
+
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = !isInAndroidPip && !controller.viewOnly && controller.showKeyboard,
+                        enter = slideInVertically(
+                            animationSpec = spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow),
+                            initialOffsetY = { it },
+                        ) + fadeIn(tween(180)),
+                        exit = slideOutVertically(
+                            animationSpec = tween(200),
+                            targetOffsetY = { it },
+                        ) + fadeOut(tween(150)),
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                    ) {
+                        TriModalKeyboardPanel(
+                            controller = controller,
+                            onClose = {
+                                controller.showKeyboard = false
+                                bumpUiActivity()
+                            },
+                        )
+                    }
+                }
+
+                if (!isInAndroidPip && !controller.viewOnly && !controller.toolbarCollapsed && !controller.showKeyboard && !controller.showKeymapEditor && isConnected && hasFirstVideoFrame) {
+                    LandscapeRightActionRail(
+                        drawerOpen = controller.showDrawer,
+                        keyboardOpen = controller.showKeyboard,
+                        onExit = onExit,
+                        onToggleDrawer = {
+                            controller.showKeyboard = false
+                            controller.showDrawer = !controller.showDrawer
+                            bumpUiActivity()
+                        },
+                        onToggleKeyboard = {
+                            controller.showDrawer = false
+                            controller.showKeyboard = !controller.showKeyboard
+                            bumpUiActivity()
+                        },
+                        onShowDesktop = {
+                            controller.triggerShowDesktop()
+                            bumpUiActivity()
+                        },
+                        onExpandWindows = {
+                            controller.triggerExpandAllWindows()
+                            bumpUiActivity()
+                        },
+                        onCollapse = {
+                            controller.showDrawer = false
+                            controller.showKeyboard = false
+                            controller.toolbarCollapsed = true
+                        },
+                    )
+                }
+            }
+        }
+
+        // Note (Req 13): In Android PiP mode, the Activity itself IS the PiP window;
+        // hiding all overlays lets the live H.264 video fill 100% of the PiP window cleanly!
+
+        // Compact Top-Center Control Request Capsule ("C 想控制此设备")
+        androidx.compose.animation.AnimatedVisibility(
+            visible = controller.controlNudgeBanner != null,
+            enter = slideInVertically(
+                animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow),
+                initialOffsetY = { -it },
+            ) + fadeIn(tween(180)),
+            exit = slideOutVertically(tween(180), targetOffsetY = { -it }) + fadeOut(tween(150)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 10.dp, start = 20.dp, end = 20.dp),
+        ) {
+            controller.controlNudgeBanner?.let { nudgeText ->
+                Surface(
+                    shape = CircleShape,
+                    color = Color(0xEB161820),
+                    border = BorderStroke(0.8.dp, Color(0x73FF9F0A)),
+                    shadowElevation = 10.dp,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 11.dp, end = 7.dp, top = 5.5.dp, bottom = 5.5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.5.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFFFF9F0A))
+                        )
+                        Text(
+                            text = nudgeText,
+                            color = Color.White,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(18.dp)
+                                .clip(CircleShape)
+                                .clickable { controller.controlNudgeBanner = null },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Rounded.Close,
+                                contentDescription = "关闭提示",
+                                tint = Color(0xAAFFFFFF),
+                                modifier = Modifier.size(11.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        controller.inlineToast?.let { msg ->
+            Surface(
+                shape = CircleShape,
+                color = Color(0xE016181D),
+                border = BorderStroke(0.6.dp, RemoteColors.Divider),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 12.dp, start = 20.dp, end = 20.dp),
+            ) {
+                Text(
+                    text = msg,
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                )
+            }
+        }
+
+        if (controller.showKeymapEditor) {
+            KeymapEditorScreen(
+                store = keymapStore,
+                onDismiss = { controller.showKeymapEditor = false },
+            )
+        }
+
+        if (controller.showGuideOverlay) {
+            OnboardingGuideOverlay(
+                step = controller.guideStep,
+                onStepChange = { controller.guideStep = it },
+                onDismiss = { controller.showGuideOverlay = false },
+            )
+        }
+
+        if (controller.showFileTransferModal) {
+            LightFileTransferModal(
+                deviceName = targetName,
+                hubWsUrl = hubWsUrl,
+                targetId = targetId,
+                forceRelay = controller.forceRelayBoost,
+                controller = controller,
+                onDismiss = { controller.showFileTransferModal = false },
+            )
+        }
+
+        if (controller.showTerminalModal) {
+            RemoteTerminalModal(
+                hubWsUrl = hubWsUrl,
+                targetId = targetId,
+                forceRelay = controller.forceRelayBoost,
+                controller = controller,
+                onDismiss = { controller.showTerminalModal = false },
+            )
+        }
+
+        if (controller.showPortForwardModal) {
+            PortForwardModal(
+                hubWsUrl = hubWsUrl,
+                targetId = targetId,
+                forceRelay = controller.forceRelayBoost,
+                controller = controller,
+                onDismiss = { controller.showPortForwardModal = false },
+            )
+        }
+    }
+
+    if (showExitConfirm) {
+        AppleModalSheetDialog(
+            onDismiss = { showExitConfirm = false },
+            title = "退出远程控制？",
+            subtitle = "将断开与「$targetName」的远程桌面连接。",
+            darkTheme = true,
+            primaryLabel = "退出远控",
+            primaryDestructive = true,
+            onPrimary = {
+                showExitConfirm = false
+                onExit()
+            },
+            secondaryLabel = "继续操控",
+            onSecondary = { showExitConfirm = false },
+        )
+    }
+
+    if (controller.authChallengeRequired) {
+        AppleModalSheetDialog(
+            onDismiss = {
+                controller.authChallengeRequired = false
+                onExit()
+            },
+            title = "需要远程协助验证码",
+            subtitle = controller.authRejectedMessage ?: "被控电脑已开启协助验证码保护，请输入 6 位验证码完成加密鉴权。",
+            darkTheme = true,
+            dismissOnClickOutside = false,
+            primaryLabel = "连接验证",
+            primaryEnabled = assistCodeDraft.trim().isNotEmpty(),
+            onPrimary = {
+                val cleaned = assistCodeDraft.trim()
+                if (cleaned.isNotEmpty()) {
+                    controller.authRejectedMessage = null
+                    controller.authChallengeRequired = false
+                    controller.nativeClient.submitAssistCode(cleaned)
+                }
+            },
+            secondaryLabel = "退出",
+            onSecondary = {
+                controller.authChallengeRequired = false
+                onExit()
+            },
+        ) {
+            AppleTextField(
+                value = assistCodeDraft,
+                onValueChange = { assistCodeDraft = it },
+                placeholder = "输入被控电脑协助验证码",
+                darkTheme = true,
+            )
+        }
+    }
+}
+
+private fun triggerClickVibration(context: Context, enabled: Boolean) {
+    if (!enabled) return
+    val vib = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        vib.vibrate(VibrationEffect.createOneShot(14L, 90))
+    } else {
+        @Suppress("DEPRECATION")
+        vib.vibrate(14L)
+    }
+}
+
+@Composable
+private fun RemoteVideoTouchStage(
+    controller: RemoteSessionController,
+    isConnected: Boolean,
+    hasFirstVideoFrame: Boolean,
+    statusText: String,
+    videoAspect: Float,
+    zoomScale: Float,
+    panOffset: Offset,
+    cursorX: Float,
+    cursorY: Float,
+    onCursorMoved: (Float, Float) -> Unit,
+    onZoomPanChanged: (Float, Offset) -> Unit,
+    onDecoderAspectChanged: (Float) -> Unit,
+    onSurfaceReady: (H264SurfaceDecoder) -> Unit,
+    onSurfaceDestroyed: () -> Unit,
+    onFirstFrameRendered: () -> Unit,
+    middleButtonHeld: Boolean = false,
+    onReconnect: () -> Unit = {},
+    onExit: () -> Unit,
+    keymapStore: KeymapProfileStore,
+) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    var localSize by remember { mutableStateOf(IntSize(1, 1)) }
+    var activeDragSelect by remember { mutableStateOf(false) }
+    val showVirtualArrow = !controller.viewOnly && !controller.isPipMode &&
+        ((controller.inputMode == ControlInputMode.MOUSE_POINTER) || controller.virtualMouseInTouch)
+
+    val curCursorX by rememberUpdatedState(cursorX)
+    val curCursorY by rememberUpdatedState(cursorY)
+    val curZoom by rememberUpdatedState(zoomScale)
+    val curPan by rememberUpdatedState(panOffset)
+    val curAspect by rememberUpdatedState(videoAspect.coerceIn(0.3f, 4.0f))
+
+    fun computeFittedVideoRect(size: IntSize, aspect: Float): FloatArray {
+        val bw = size.width.coerceAtLeast(1).toFloat()
+        val bh = size.height.coerceAtLeast(1).toFloat()
+        val vidW: Float
+        val vidH: Float
+        if (bw / bh > aspect) {
+            vidH = bh
+            vidW = bh * aspect
+        } else {
+            vidW = bw
+            vidH = bw / aspect
+        }
+        val vx0 = (bw - vidW) * 0.5f
+        val vy0 = (bh - vidH) * 0.5f
+        return floatArrayOf(vx0, vy0, vidW.coerceAtLeast(1f), vidH.coerceAtLeast(1f))
+    }
+
+    fun mapTouchToDesktop(pt: Offset): Pair<Float, Float> {
+        val bw = localSize.width.coerceAtLeast(1).toFloat()
+        val bh = localSize.height.coerceAtLeast(1).toFloat()
+        val z = curZoom.coerceAtLeast(1f)
+        val unzoomedX = (pt.x - bw * 0.5f - curPan.x) / z + bw * 0.5f
+        val unzoomedY = (pt.y - bh * 0.5f - curPan.y) / z + bh * 0.5f
+        val rect = computeFittedVideoRect(localSize, curAspect)
+        val nx = ((unzoomedX - rect[0]) / rect[2]).coerceIn(0f, 1f)
+        val ny = ((unzoomedY - rect[1]) / rect[3]).coerceIn(0f, 1f)
+        return nx to ny
+    }
+
+    fun clampPanOffset(pan: Offset, z: Float): Offset {
+        if (z <= 1.01f) return Offset.Zero
+        val maxX = (localSize.width * (z - 1f) * 0.5f).coerceAtLeast(0f)
+        val maxY = (localSize.height * (z - 1f) * 0.5f).coerceAtLeast(0f)
+        return Offset(pan.x.coerceIn(-maxX, maxX), pan.y.coerceIn(-maxY, maxY))
+    }
+
+    // Req 8a: Smoothly auto-pan the zoomed viewport whenever virtual cursor reaches visible screen edges!
+    fun autoPanForCursor(nx: Float, ny: Float) {
+        if (curZoom <= 1.01f) return
+        val bw = localSize.width.coerceAtLeast(1).toFloat()
+        val bh = localSize.height.coerceAtLeast(1).toFloat()
+        val rect = computeFittedVideoRect(localSize, curAspect)
+        val baseX = rect[0] + nx * rect[2]
+        val baseY = rect[1] + ny * rect[3]
+        val sx = (baseX - bw * 0.5f) * curZoom + bw * 0.5f + curPan.x
+        val sy = (baseY - bh * 0.5f) * curZoom + bh * 0.5f + curPan.y
+        val marginX = maxOf(28f, bw * 0.11f)
+        val marginY = maxOf(28f, bh * 0.11f)
+        var nextX = curPan.x
+        var nextY = curPan.y
+        if (sx < marginX) nextX += (marginX - sx)
+        else if (sx > bw - marginX) nextX -= (sx - (bw - marginX))
+        if (sy < marginY) nextY += (marginY - sy)
+        else if (sy > bh - marginY) nextY -= (sy - (bh - marginY))
+        val clamped = clampPanOffset(Offset(nextX, nextY), curZoom)
+        if (hypot(clamped.x - curPan.x, clamped.y - curPan.y) > 0.5f) {
+            onZoomPanChanged(curZoom, clamped)
+        }
+    }
+
+    val fitted = computeFittedVideoRect(localSize, videoAspect.coerceIn(0.3f, 4.0f))
+    val vidWDp = with(density) { fitted[2].toDp() }
+    val vidHDp = with(density) { fitted[3].toDp() }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onSizeChanged { localSize = it }
+            .pointerInput(
+                controller.inputMode,
+                controller.viewOnly,
+                controller.pinchZoomEnabled,
+                controller.tabletTouchMode,
+                controller.fullscreenWindowGuideActive,
+            ) {
+                var lastTapUpMs = 0L
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val downPos = down.position
+                    val downTime = System.currentTimeMillis()
+                    var prevPos = downPos
+                    var movedTotalPx = 0f
+                    var multiTouch = false
+                    var maxTouchCount = 1
+                    var twoFingerMovedPx = 0f
+                    var scrollAccumX = 0f
+                    var scrollAccumY = 0f
+                    var longPressFired = false
+                    var dragButtonHeld = false
+                    val isPotentialDoubleTapDrag =
+                        (controller.inputMode == ControlInputMode.MOUSE_POINTER) && (downTime - lastTapUpMs < 320L)
+
+                    if (!controller.viewOnly && controller.inputMode == ControlInputMode.TOUCH) {
+                        val (nx, ny) = mapTouchToDesktop(downPos)
+                        onCursorMoved(nx, ny)
+                        controller.nativeClient.sendMouseAbs(nx, ny)
+                        if (controller.tabletTouchMode) {
+                            dragButtonHeld = true
+                            controller.nativeClient.sendMouseButton(1, true)
+                        }
+                    }
+
+                    // Req 8c: 320ms stationary long-press enters Left-Button Drag Selection mode!
+                    var longPressJob: Job? = null
+                    if (!controller.viewOnly && !(controller.inputMode == ControlInputMode.TOUCH && controller.tabletTouchMode)) {
+                        longPressJob = scope.launch {
+                            delay(320L)
+                            if (!multiTouch && !dragButtonHeld && movedTotalPx < 22f) {
+                                longPressFired = true
+                                dragButtonHeld = true
+                                activeDragSelect = true
+                                triggerClickVibration(context, controller.keyClickHaptic)
+                                controller.nativeClient.sendMouseButton(1, true)
+                            }
+                        }
+                    }
+
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val active = event.changes.filter { it.pressed }
+                            if (active.isEmpty()) break
+
+                            if (active.size >= 2) {
+                                multiTouch = true
+                                maxTouchCount = maxOf(maxTouchCount, active.size)
+                                longPressJob?.cancel()
+                                if (dragButtonHeld) {
+                                    dragButtonHeld = false
+                                    controller.nativeClient.sendMouseButton(1, false)
+                                }
+
+                                val zoomChange = event.calculateZoom()
+                                val panChange = event.calculatePan()
+                                twoFingerMovedPx += hypot(panChange.x, panChange.y)
+
+                                if (controller.pinchZoomEnabled && abs(zoomChange - 1f) > 0.012f) {
+                                    val rawZ = (curZoom * zoomChange).coerceIn(1f, 4f)
+                                    val clampedZ = if (rawZ < 1.02f) 1f else rawZ
+                                    val nextPan = if (clampedZ <= 1f) Offset.Zero else clampPanOffset(curPan + panChange, clampedZ)
+                                    onZoomPanChanged(clampedZ, nextPan)
+                                } else if (controller.pinchZoomEnabled && curZoom > 1.02f) {
+                                    val nextPan = clampPanOffset(curPan + panChange, curZoom)
+                                    onZoomPanChanged(curZoom, nextPan)
+                                } else if (!controller.viewOnly) {
+                                    scrollAccumX += panChange.x
+                                    scrollAccumY += panChange.y
+                                    val stepPx = 18f
+                                    var wx = 0
+                                    var wy = 0
+                                    if (abs(scrollAccumY) >= stepPx) {
+                                        val ticks = (scrollAccumY / stepPx).toInt()
+                                        wy = ticks * 60
+                                        scrollAccumY -= ticks * stepPx
+                                    }
+                                    if (abs(scrollAccumX) >= stepPx) {
+                                        val ticks = (scrollAccumX / stepPx).toInt()
+                                        wx = -ticks * 60
+                                        scrollAccumX -= ticks * stepPx
+                                    }
+                                    if (wx != 0 || wy != 0) {
+                                        controller.nativeClient.sendMouseWheel(wx, wy)
+                                    }
+                                }
+                                active.forEach { it.consume() }
+                            } else if (!multiTouch && !controller.viewOnly) {
+                                val cur = active[0].position
+                                val dx = cur.x - prevPos.x
+                                val dy = cur.y - prevPos.y
+                                movedTotalPx += hypot(dx, dy)
+                                prevPos = cur
+                                if (movedTotalPx >= 22f) {
+                                    longPressJob?.cancel()
+                                }
+
+                                if (controller.inputMode == ControlInputMode.MOUSE_POINTER) {
+                                    if (isPotentialDoubleTapDrag && !dragButtonHeld && movedTotalPx >= 12f) {
+                                        dragButtonHeld = true
+                                        triggerClickVibration(context, controller.keyClickHaptic)
+                                        controller.nativeClient.sendMouseButton(1, true)
+                                    }
+                                    val rect = computeFittedVideoRect(localSize, curAspect)
+                                    val denomW = (rect[2] * curZoom).coerceAtLeast(180f)
+                                    val denomH = (rect[3] * curZoom).coerceAtLeast(180f)
+                                    val relDx = dx / denomW
+                                    val relDy = dy / denomH
+                                    val stepMag = hypot(relDx, relDy)
+                                    val accel = if (controller.smartMouseEnabled) (1f + min(1.35f, stepMag * 15f)) else 1f
+                                    val gain = controller.pointerSpeed * accel
+                                    val nx = (curCursorX + relDx * gain).coerceIn(0f, 1f)
+                                    val ny = (curCursorY + relDy * gain).coerceIn(0f, 1f)
+                                    onCursorMoved(nx, ny)
+                                    autoPanForCursor(nx, ny)
+                                    controller.nativeClient.sendMouseAbs(nx, ny)
+                                } else {
+                                    val (nx, ny) = mapTouchToDesktop(cur)
+                                    onCursorMoved(nx, ny)
+                                    autoPanForCursor(nx, ny)
+                                    controller.nativeClient.sendMouseAbs(nx, ny)
+                                }
+                                active[0].consume()
+                            }
+                        }
+
+                        longPressJob?.cancel()
+                        val totalDur = System.currentTimeMillis() - downTime
+                        if (dragButtonHeld) {
+                            dragButtonHeld = false
+                            activeDragSelect = false
+                            controller.nativeClient.sendMouseButton(1, false)
+                        } else if (multiTouch && maxTouchCount == 2 && twoFingerMovedPx < 24f && totalDur < 320L && !controller.viewOnly) {
+                            // 2-finger tap -> Right Click!
+                            triggerClickVibration(context, controller.keyClickHaptic)
+                            controller.nativeClient.sendMouseButton(2, true)
+                            controller.nativeClient.sendMouseButton(2, false)
+                        } else if (!multiTouch && !longPressFired && movedTotalPx < 22f && !controller.viewOnly) {
+                            if (controller.inputMode == ControlInputMode.TOUCH) {
+                                val (nx, ny) = mapTouchToDesktop(downPos)
+                                onCursorMoved(nx, ny)
+                                controller.nativeClient.sendMouseAbs(nx, ny)
+                            }
+                            controller.nativeClient.sendMouseButton(1, true)
+                            controller.nativeClient.sendMouseButton(1, false)
+                            lastTapUpMs = System.currentTimeMillis()
+                            if (controller.fullscreenWindowGuideActive) {
+                                controller.sendChord(0x12, 0x0D)
+                                controller.fullscreenWindowGuideActive = false
+                            }
+                        }
+                    } finally {
+                        longPressJob?.cancel()
+                        activeDragSelect = false
+                        if (dragButtonHeld) {
+                            controller.nativeClient.sendMouseButton(1, false)
+                        }
+                    }
+                }
+            },
+    ) {
+        // Aspect-ratio-fitted H.264 MediaCodec TextureView:
+        // Renders directly inside the Compose GPU texture tree (zero SurfaceFlinger hole-punching black screen
+        // under Compose graphicsLayer/AnimatedContent, zero 1x1 initial layout stall, seamless PiP & rotation!).
+        val latestOnSurfaceReady by rememberUpdatedState(onSurfaceReady)
+        val latestOnSurfaceDestroyed by rememberUpdatedState(onSurfaceDestroyed)
+        val latestOnFirstFrameRendered by rememberUpdatedState(onFirstFrameRendered)
+        val latestOnDecoderAspectChanged by rememberUpdatedState(onDecoderAspectChanged)
+
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = zoomScale
+                    scaleY = zoomScale
+                    translationX = panOffset.x
+                    translationY = panOffset.y
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            val availW = maxWidth.value.coerceAtLeast(1f)
+            val availH = maxHeight.value.coerceAtLeast(1f)
+            val fitW = if (availW / availH > curAspect) (availH * curAspect).dp else maxWidth
+            val fitH = if (availW / availH > curAspect) maxHeight else (availW / curAspect).dp
+
+            AndroidView(
+                factory = { ctx ->
+                    TextureView(ctx).apply {
+                        isOpaque = true
+                        var boundSurface: AndroidSurface? = null
+                        var boundTexture: SurfaceTexture? = null
+
+                        fun attachTexture(st: SurfaceTexture) {
+                            if (boundTexture === st && boundSurface?.isValid == true) return
+                            latestOnSurfaceDestroyed()
+                            runCatching { boundSurface?.release() }
+                            val surface = AndroidSurface(st)
+                            boundTexture = st
+                            boundSurface = surface
+                            val dec = H264SurfaceDecoder(
+                                surface = surface,
+                                onNeedIdr = { controller.nativeClient.requestIdr() },
+                                onFirstFrameRendered = { latestOnFirstFrameRendered() },
+                                onVideoAspectChanged = { aspect ->
+                                    activityRunMain(ctx) { latestOnDecoderAspectChanged(aspect) }
+                                },
+                            )
+                            dec.start()
+                            latestOnSurfaceReady(dec)
+                        }
+
+                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                                attachTexture(st)
+                            }
+
+                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                                if (boundSurface == null || boundSurface?.isValid != true) {
+                                    attachTexture(st)
+                                }
+                            }
+
+                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                latestOnSurfaceDestroyed()
+                                runCatching { boundSurface?.release() }
+                                boundSurface = null
+                                boundTexture = null
+                                return true
+                            }
+
+                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                        }
+
+                        val existing = surfaceTexture
+                        if (isAvailable && existing != null) {
+                            attachTexture(existing)
+                        }
+                    }
+                },
+                modifier = Modifier.size(width = fitW, height = fitH),
+            )
+        }
+
+        // Issue 5: Native Windows 11 scale dynamic virtual cursor (compact, animated Wait/AppStarting, Middle-Scroll compass, zero obstruction)
+        if (showVirtualArrow && isConnected && hasFirstVideoFrame) {
+            val bw = localSize.width.coerceAtLeast(1).toFloat()
+            val bh = localSize.height.coerceAtLeast(1).toFloat()
+            val baseX = fitted[0] + cursorX * fitted[2]
+            val baseY = fitted[1] + cursorY * fitted[3]
+            val screenX = ((baseX - bw * 0.5f) * zoomScale + bw * 0.5f + panOffset.x).coerceIn(2f, bw - 2f)
+            val screenY = ((baseY - bh * 0.5f) * zoomScale + bh * 0.5f + panOffset.y).coerceIn(2f, bh - 2f)
+            val shapeId = if (middleButtonHeld) 12 else controller.cursorShapeId
+            val centeredCursor = shapeId != 0 && shapeId != 2 && shapeId != 11
+            val cursorDp = if (shapeId == 11) 21.dp else 17.dp
+            val halfPx = with(density) { (cursorDp * 0.5f).toPx() }
+            val drawOffX = if (centeredCursor) (screenX - halfPx) else screenX
+            val drawOffY = if (centeredCursor) (screenY - halfPx) else screenY
+            val busySpin = if (shapeId == 3 || shapeId == 11) {
+                val inf = rememberInfiniteTransition(label = "cursor_busy_spin")
+                inf.animateFloat(
+                    initialValue = 0f,
+                    targetValue = 360f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(durationMillis = 850, easing = LinearEasing),
+                        repeatMode = RepeatMode.Restart,
+                    ),
+                    label = "cursor_busy_angle",
+                ).value
+            } else {
+                0f
+            }
+
+            Canvas(
+                modifier = Modifier
+                    .offset { IntOffset(drawOffX.roundToInt(), drawOffY.roundToInt()) }
+                    .size(cursorDp),
+            ) {
+                val w = size.width
+                val h = size.height
+                val cx = w * 0.5f
+                val cy = h * 0.5f
+                when (shapeId) {
+                    1 -> { // Slim Windows 11 I-Beam
+                        val top = h * 0.12f
+                        val bot = h * 0.88f
+                        val cap = w * 0.18f
+                        for ((col, sw) in listOf(Color(0xEBFFFFFF) to 2.8f, Color(0xEB000000) to 1.25f)) {
+                            drawLine(col, Offset(cx - cap, top), Offset(cx + cap, top), sw, StrokeCap.Round)
+                            drawLine(col, Offset(cx, top), Offset(cx, bot), sw, StrokeCap.Round)
+                            drawLine(col, Offset(cx - cap, bot), Offset(cx + cap, bot), sw, StrokeCap.Round)
+                        }
+                    }
+                    2 -> { // Refined compact pointing hand
+                        val p = Path().apply {
+                            moveTo(w * 0.30f, h * 0.06f)
+                            lineTo(w * 0.30f, h * 0.50f)
+                            lineTo(w * 0.14f, h * 0.42f)
+                            lineTo(w * 0.08f, h * 0.52f)
+                            lineTo(w * 0.30f, h * 0.88f)
+                            lineTo(w * 0.68f, h * 0.88f)
+                            lineTo(w * 0.74f, h * 0.48f)
+                            lineTo(w * 0.43f, h * 0.41f)
+                            lineTo(w * 0.43f, h * 0.06f)
+                            close()
+                        }
+                        drawPath(p, Color.White)
+                        drawPath(p, Color(0xEB000000), style = Stroke(1.3f))
+                    }
+                    3 -> { // Smoothly animated Windows 11 Busy / Wait spinner
+                        val r = w * 0.34f
+                        drawCircle(Color(0x48FFFFFF), radius = r, center = Offset(cx, cy), style = Stroke(2.2f))
+                        drawArc(
+                            color = Color(0xFF1A8CFF),
+                            startAngle = busySpin - 90f,
+                            sweepAngle = 250f,
+                            useCenter = false,
+                            topLeft = Offset(cx - r, cy - r),
+                            size = androidx.compose.ui.geometry.Size(r * 2f, r * 2f),
+                            style = Stroke(2.2f, cap = StrokeCap.Round),
+                        )
+                    }
+                    4 -> { // Fine Crosshair
+                        for ((col, sw) in listOf(Color(0xEBFFFFFF) to 2.4f, Color(0xEB000000) to 1.1f)) {
+                            drawLine(col, Offset(cx, h * 0.10f), Offset(cx, h * 0.90f), sw)
+                            drawLine(col, Offset(w * 0.10f, cy), Offset(w * 0.90f, cy), sw)
+                        }
+                    }
+                    5, 6, 7, 8, 9 -> { // Slim Resize & Move arrows with crisp arrowheads
+                        for ((col, sw) in listOf(Color(0xEBFFFFFF) to 2.8f, Color(0xEB000000) to 1.25f)) {
+                            if (shapeId == 5 || shapeId == 9) {
+                                drawLine(col, Offset(cx, h * 0.14f), Offset(cx, h * 0.86f), sw, StrokeCap.Round)
+                                drawLine(col, Offset(cx - w * 0.13f, h * 0.27f), Offset(cx, h * 0.14f), sw, StrokeCap.Round)
+                                drawLine(col, Offset(cx + w * 0.13f, h * 0.27f), Offset(cx, h * 0.14f), sw, StrokeCap.Round)
+                                drawLine(col, Offset(cx - w * 0.13f, h * 0.73f), Offset(cx, h * 0.86f), sw, StrokeCap.Round)
+                                drawLine(col, Offset(cx + w * 0.13f, h * 0.73f), Offset(cx, h * 0.86f), sw, StrokeCap.Round)
+                            }
+                            if (shapeId == 6 || shapeId == 9) {
+                                drawLine(col, Offset(w * 0.14f, cy), Offset(w * 0.86f, cy), sw, StrokeCap.Round)
+                                drawLine(col, Offset(w * 0.27f, cy - h * 0.13f), Offset(w * 0.14f, cy), sw, StrokeCap.Round)
+                                drawLine(col, Offset(w * 0.27f, cy + h * 0.13f), Offset(w * 0.14f, cy), sw, StrokeCap.Round)
+                                drawLine(col, Offset(w * 0.73f, cy - h * 0.13f), Offset(w * 0.86f, cy), sw, StrokeCap.Round)
+                                drawLine(col, Offset(w * 0.73f, cy + h * 0.13f), Offset(w * 0.86f, cy), sw, StrokeCap.Round)
+                            }
+                            if (shapeId == 7) {
+                                drawLine(col, Offset(w * 0.18f, h * 0.18f), Offset(w * 0.82f, h * 0.82f), sw, StrokeCap.Round)
+                            }
+                            if (shapeId == 8) {
+                                drawLine(col, Offset(w * 0.82f, h * 0.18f), Offset(w * 0.18f, h * 0.82f), sw, StrokeCap.Round)
+                            }
+                        }
+                    }
+                    10 -> { // Compact Forbidden / No
+                        val r = w * 0.34f
+                        drawCircle(Color(0xF0FFFFFF), radius = r, center = Offset(cx, cy))
+                        drawCircle(Color(0xFFEA3323), radius = r, center = Offset(cx, cy), style = Stroke(2.0f))
+                        drawLine(Color(0xFFEA3323), Offset(cx - r * 0.65f, cy - r * 0.65f), Offset(cx + r * 0.65f, cy + r * 0.65f), 2.0f)
+                    }
+                    11 -> { // AppStarting: compact arrow + animated mini blue spinner
+                        val aw = w * 0.62f
+                        val ah = h * 0.78f
+                        val p = Path().apply {
+                            moveTo(1f, 1f)
+                            lineTo(1f, ah * 0.78f)
+                            lineTo(aw * 0.28f, ah * 0.60f)
+                            lineTo(aw * 0.45f, ah * 0.90f)
+                            lineTo(aw * 0.58f, ah * 0.84f)
+                            lineTo(aw * 0.41f, ah * 0.55f)
+                            lineTo(aw * 0.70f, ah * 0.55f)
+                            close()
+                        }
+                        drawPath(p, Color.White)
+                        drawPath(p, Color(0xEB000000), style = Stroke(1.25f))
+                        val r = w * 0.19f
+                        val sc = Offset(w * 0.74f, h * 0.28f)
+                        drawCircle(Color(0x44FFFFFF), radius = r, center = sc, style = Stroke(1.8f))
+                        drawArc(
+                            color = Color(0xFF1A8CFF),
+                            startAngle = busySpin - 90f,
+                            sweepAngle = 240f,
+                            useCenter = false,
+                            topLeft = Offset(sc.x - r, sc.y - r),
+                            size = androidx.compose.ui.geometry.Size(r * 2f, r * 2f),
+                            style = Stroke(1.8f, cap = StrokeCap.Round),
+                        )
+                    }
+                    12 -> { // Middle-Click Auto-Scroll Compass (native Windows middle-button icon)
+                        val r = w * 0.44f
+                        drawCircle(Color(0xDCFFFFFF), radius = r, center = Offset(cx, cy))
+                        drawCircle(Color(0xB0000000), radius = r, center = Offset(cx, cy), style = Stroke(1.1f))
+                        drawCircle(Color(0xDD000000), radius = w * 0.085f, center = Offset(cx, cy))
+                        val d = r * 0.66f
+                        val a = w * 0.10f
+                        // Up, Down, Left, Right mini arrows
+                        drawPath(Path().apply { moveTo(cx, cy - d - a); lineTo(cx - a, cy - d + a * 0.4f); lineTo(cx + a, cy - d + a * 0.4f); close() }, Color(0xDD000000))
+                        drawPath(Path().apply { moveTo(cx, cy + d + a); lineTo(cx - a, cy + d - a * 0.4f); lineTo(cx + a, cy + d - a * 0.4f); close() }, Color(0xDD000000))
+                        drawPath(Path().apply { moveTo(cx - d - a, cy); lineTo(cx - d + a * 0.4f, cy - a); lineTo(cx - d + a * 0.4f, cy + a); close() }, Color(0xDD000000))
+                        drawPath(Path().apply { moveTo(cx + d + a, cy); lineTo(cx + d - a * 0.4f, cy - a); lineTo(cx + d - a * 0.4f, cy + a); close() }, Color(0xDD000000))
+                    }
+                    else -> { // Compact native Windows 11 crisp arrow
+                        val p = Path().apply {
+                            moveTo(1f, 1f)
+                            lineTo(1f, h * 0.78f)
+                            lineTo(w * 0.25f, h * 0.60f)
+                            lineTo(w * 0.40f, h * 0.90f)
+                            lineTo(w * 0.51f, h * 0.85f)
+                            lineTo(w * 0.36f, h * 0.55f)
+                            lineTo(w * 0.64f, h * 0.55f)
+                            close()
+                        }
+                        drawPath(p, Color.White)
+                        drawPath(
+                            p,
+                            color = if (activeDragSelect) Color(0xFF007AFF) else Color(0xEB000000),
+                            style = Stroke(if (activeDragSelect) 1.55f else 1.25f),
+                        )
+                    }
+                }
+            }
+        }
+
+        // Virtual Keymap Runtime Overlay (completely hidden & disabled in Watch-Only Mode & PiP Mode — Req 13 & 14)
+        if (!controller.viewOnly && !controller.isPipMode && controller.keymapEnabled && !controller.showKeymapEditor && isConnected && hasFirstVideoFrame) {
+            KeymapRuntimeOverlay(
+                controller = controller,
+                profile = keymapStore.activeProfile,
+                onOpenKeyboard = {
+                    controller.showDrawer = false
+                    controller.showKeyboard = true
+                },
+            )
+        }
+
+        // Top-left Compact Expandable Network HUD + Zoom Reset Pill (hidden in PiP & before first frame)
+        if (!controller.isPipMode && isConnected && hasFirstVideoFrame) {
+            Row(
+                modifier = Modifier.align(Alignment.TopStart),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (controller.showDesktopNetworkHud) {
+                    RemoteNetworkHudOverlay(controller = controller)
+                }
+                if (zoomScale > 1.03f) {
+                    Surface(
+                        onClick = { onZoomPanChanged(1f, Offset.Zero) },
+                        shape = CircleShape,
+                        color = Color(0xB8007AFF),
+                        modifier = Modifier.padding(top = 6.dp),
+                    ) {
+                        Text(
+                            text = String.format("%.1fx 复位", zoomScale),
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        // Req 2 & Issue 6: Pure-Black Connecting Screen with concise Chinese status & instant reconnect button
+        if (!isConnected || !hasFirstVideoFrame) {
+            val isDisconnectedOrFailed = !isConnected && (statusText.contains("断开") || statusText.contains("失败") || statusText.contains("超时") || statusText.contains("不在线"))
+            BlackConnectingOverlay(
+                statusText = when {
+                    controller.authChallengeRequired -> "等待输入协助验证码"
+                    isConnected -> "正在加载桌面画面..."
+                    else -> statusText.ifBlank { "正在连接服务器..." }
+                },
+                showReconnect = isDisconnectedOrFailed,
+                onReconnect = onReconnect,
+                onExit = onExit,
+            )
+        }
+    }
+}
+
+private fun activityRunMain(ctx: Context, block: () -> Unit) {
+    android.os.Handler(android.os.Looper.getMainLooper()).post(block)
+}

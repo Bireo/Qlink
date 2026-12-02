@@ -1,0 +1,1248 @@
+import AVFoundation
+import AVKit
+import GameController
+import Network
+import QlinkCore
+import SwiftUI
+import UIKit
+
+/// Isolated cursor coordinate model so 120Hz touch moves ONLY redraw the tiny cursor arrow view.
+@MainActor
+private final class IOSCursorPositionModel: ObservableObject {
+    @Published var norm = CGPoint(x: 0.5, y: 0.5)
+}
+
+private struct IOSVirtualCursorOverlay: View {
+    @ObservedObject var cursor: IOSCursorPositionModel
+    let shapeId: Int
+    let isDragging: Bool
+    let size: CGSize
+    let videoAspect: CGFloat
+    let zoomScale: CGFloat
+    let panOffset: CGPoint
+
+    var body: some View {
+        let bw = max(1, size.width)
+        let bh = max(1, size.height)
+        let aspect = max(0.3, min(4.0, videoAspect))
+        let vidW = (bw / bh > aspect) ? bh * aspect : bw
+        let vidH = (bw / bh > aspect) ? bh : bw / aspect
+        let vx0 = (bw - vidW) * 0.5
+        let vy0 = (bh - vidH) * 0.5
+
+        let baseX = vx0 + cursor.norm.x * vidW
+        let baseY = vy0 + cursor.norm.y * vidH
+        let screenX = (baseX - bw * 0.5) * max(1.0, zoomScale) + bw * 0.5 + panOffset.x
+        let screenY = (baseY - bh * 0.5) * max(1.0, zoomScale) + bh * 0.5 + panOffset.y
+        let arrow = RemoteCursorArrowView(shapeId: shapeId, isDragging: isDragging)
+        let hs = arrow.hotspotOffset
+
+        arrow
+            .position(
+                x: min(bw - 4, max(4, screenX + hs.width)),
+                y: min(bh - 4, max(4, screenY + hs.height))
+            )
+    }
+}
+
+/// Safe, crash-free iOS Picture-in-Picture Coordinator (Req 13):
+/// - Activates `.playback` AVAudioSession BEFORE starting PiP (required by iOS AVKit)
+/// - Holds a single strong AVPictureInPictureController with proper Delegate & PlaybackDelegate
+/// - Safely invokes `restoreUserInterfaceForPictureInPictureStopWithCompletionHandler` on MainActor
+@MainActor
+final class IOSLivePiPManager: NSObject, ObservableObject, AVPictureInPictureControllerDelegate, AVPictureInPictureSampleBufferPlaybackDelegate {
+    @Published var isActive: Bool = false
+    private var controller: AVPictureInPictureController?
+    private weak var boundLayer: AVSampleBufferDisplayLayer?
+    var onError: ((String) -> Void)?
+    var onStateChanged: ((Bool) -> Void)?
+
+    func prepare(displayLayer: AVSampleBufferDisplayLayer) {
+        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        if boundLayer === displayLayer, controller != nil { return }
+        boundLayer = displayLayer
+        let source = AVPictureInPictureController.ContentSource(
+            sampleBufferDisplayLayer: displayLayer,
+            playbackDelegate: self
+        )
+        let pip = AVPictureInPictureController(contentSource: source)
+        pip.delegate = self
+        pip.canStartPictureInPictureAutomaticallyFromInline = false
+        controller = pip
+    }
+
+    func start(displayLayer: AVSampleBufferDisplayLayer) {
+        guard AVPictureInPictureController.isPictureInPictureSupported() else {
+            onError?("当前设备暂不支持系统画中画")
+            return
+        }
+        // iOS strictly requires an active `.playback` audio session for PiP to appear!
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
+        try? session.setActive(true)
+
+        prepare(displayLayer: displayLayer)
+        guard let pip = controller else {
+            onError?("小窗控制器初始化失败")
+            return
+        }
+        if pip.isPictureInPictureActive {
+            isActive = true
+            onStateChanged?(true)
+            return
+        }
+        // Allow AVKit one runloop tick to evaluate `isPictureInPicturePossible` after audio session activation
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self, weak pip] in
+            guard let self, let pip else { return }
+            if pip.isPictureInPicturePossible {
+                pip.startPictureInPicture()
+            } else {
+                // Retry once more after 250ms in case sampleBufferDisplayLayer just received its first frame
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self, weak pip] in
+                    guard let self, let pip else { return }
+                    if pip.isPictureInPicturePossible {
+                        pip.startPictureInPicture()
+                    } else {
+                        self.isActive = false
+                        self.onStateChanged?(false)
+                        self.onError?("系统画中画暂未就绪，请等待画面渲染后重试")
+                    }
+                }
+            }
+        }
+    }
+
+    func stop() {
+        isActive = false
+        onStateChanged?(false)
+        guard let pip = controller else { return }
+        if pip.isPictureInPictureActive {
+            pip.stopPictureInPicture()
+        }
+    }
+
+    func teardown() {
+        if let pip = controller {
+            if pip.isPictureInPictureActive {
+                pip.stopPictureInPicture()
+            }
+            pip.delegate = nil
+        }
+        controller = nil
+        boundLayer = nil
+        isActive = false
+    }
+
+    // MARK: AVPictureInPictureControllerDelegate
+    nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor in
+            self.isActive = true
+            self.onStateChanged?(true)
+        }
+    }
+
+    nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor in
+            self.isActive = true
+            self.onStateChanged?(true)
+        }
+    }
+
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        Task { @MainActor in
+            self.isActive = false
+            self.onStateChanged?(false)
+            self.onError?("开启小窗失败: \(error.localizedDescription)")
+        }
+    }
+
+    nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor in
+            self.isActive = false
+            self.onStateChanged?(false)
+        }
+    }
+
+    nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+    ) {
+        DispatchQueue.main.async { [weak self] in
+            self?.isActive = false
+            self?.onStateChanged?(false)
+            completionHandler(true)
+        }
+    }
+
+    // MARK: AVPictureInPictureSampleBufferPlaybackDelegate
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {}
+
+    nonisolated func pictureInPictureControllerTimeRangeForPlayback(_ pictureInPictureController: AVPictureInPictureController) -> CMTimeRange {
+        CMTimeRange(start: .zero, duration: .positiveInfinity)
+    }
+
+    nonisolated func pictureInPictureControllerIsPlaybackPaused(_ pictureInPictureController: AVPictureInPictureController) -> Bool {
+        false
+    }
+
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
+
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, skipByInterval skipInterval: CMTime, completion completionHandler: @escaping () -> Void) {
+        completionHandler()
+    }
+}
+
+/// Complete Modular iOS Compact Standard Remote Desktop Workspace Shell (Zero Liquid Glass).
+struct IOSRemoteWorkspaceShell: View {
+    @ObservedObject var bridge: QlinkBridge
+    let videoController: H264DisplayLayerController
+    let hubWsUrl: String
+    let targetId: String
+    let targetName: String
+    @ObservedObject var store: RemoteSessionStore
+    @StateObject private var keymapStore = IOSKeymapStore()
+    @StateObject private var cursorModel = IOSCursorPositionModel()
+    @StateObject private var pipManager = IOSLivePiPManager()
+
+    let onToggleAudioOutput: (_ enabled: Bool) -> Void
+    let onToggleRelayReconnect: (_ forceRelay: Bool) -> Void
+    let onExit: () -> Void
+
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var panOffset: CGPoint = .zero
+    @State private var liveAspect: CGFloat = 16.0 / 9.0
+    @State private var stageSize: CGSize = UIScreen.main.bounds.size
+    @State private var resetZoomTick: Int = 0
+    @State private var middleButtonHeld = false
+    @State private var wasBackgrounded = false
+    @State private var resumeWatchdogTask: Task<Void, Never>? = nil
+    @State private var connectHapticPlayed = false
+
+    @State private var touchStartTime: Date = .distantPast
+    @State private var touchMovedDist: CGFloat = 0
+    @State private var lastTapEndedAt: Date = .distantPast
+    @State private var isPotentialDoubleTapDrag = false
+    @State private var dragButtonHeld = false
+    @State private var longPressFired = false
+    @State private var longPressTask: Task<Void, Never>? = nil
+
+    @State private var lastUiInteractionTick: Int = 0
+    @State private var assistCodeDraft: String = ""
+    @State private var lastLocalClipboard: String = ""
+    @State private var drawerExpanded: Bool = false
+    @State private var drawerDragOffset: CGFloat = 0
+
+    private func toggleOrientation() {
+        store.isLandscape.toggle()
+        QlinkOrientationManager.setLandscape(store.isLandscape)
+        bumpUiActivity()
+    }
+
+    private func bumpUiActivity() {
+        lastUiInteractionTick &+= 1
+    }
+
+    private func syncHostCursorVisibility() {
+        guard bridge.isConnected else { return }
+        // Req 8b & 14: Hide Windows native cursor when using virtual mouse; show native cursor in Watch-Only or Touch mode
+        let useVirtualCursor = !store.viewOnly && (store.inputMode == .mousePointer || store.virtualMouseInTouch)
+        bridge.setHostCursorVisible(!useVirtualCursor)
+    }
+
+    private func syncHostSettingsIfConnected() {
+        guard bridge.isConnected else { return }
+        store.pushQuality(to: bridge)
+        syncHostCursorVisibility()
+        if store.hostMuted { store.applyHostMute(true, bridge: bridge) }
+        if store.privacyMode != .off { store.applyPrivacy(store.privacyMode, bridge: bridge) }
+        if store.lockOnDisconnect { store.applyLockOnDisconnect(true, bridge: bridge) }
+        bridge.setMicCaptureEnabled(store.micActive && !store.viewOnly)
+    }
+
+    /// Req 8a: When zoomed in (`zoomScale > 1.01`), automatically pan viewport when virtual cursor approaches screen edges.
+    private func autoPanViewportForCursor(_ norm: CGPoint) {
+        guard zoomScale > 1.01 else { return }
+        let bw = max(1, stageSize.width)
+        let bh = max(1, stageSize.height)
+        let aspect = max(0.3, min(4.0, liveAspect))
+        let vidW = (bw / bh > aspect) ? bh * aspect : bw
+        let vidH = (bw / bh > aspect) ? bh : bw / aspect
+        let vx0 = (bw - vidW) * 0.5
+        let vy0 = (bh - vidH) * 0.5
+
+        let baseX = vx0 + norm.x * vidW
+        let baseY = vy0 + norm.y * vidH
+        let screenX = (baseX - bw * 0.5) * zoomScale + bw * 0.5 + panOffset.x
+        let screenY = (baseY - bh * 0.5) * zoomScale + bh * 0.5 + panOffset.y
+
+        let marginX = max(24, bw * 0.11)
+        let marginY = max(24, bh * 0.11)
+        var nextPan = panOffset
+
+        if screenX < marginX {
+            nextPan.x += (marginX - screenX)
+        } else if screenX > bw - marginX {
+            nextPan.x -= (screenX - (bw - marginX))
+        }
+        if screenY < marginY {
+            nextPan.y += (marginY - screenY)
+        } else if screenY > bh - marginY {
+            nextPan.y -= (screenY - (bh - marginY))
+        }
+
+        let maxPanX = max(0, (bw * zoomScale - bw) * 0.5)
+        let maxPanY = max(0, (bh * zoomScale - bh) * 0.5)
+        nextPan.x = min(maxPanX, max(-maxPanX, nextPan.x))
+        nextPan.y = min(maxPanY, max(-maxPanY, nextPan.y))
+
+        if hypot(nextPan.x - panOffset.x, nextPan.y - panOffset.y) > 0.5 {
+            panOffset = nextPan
+        }
+    }
+
+    private func startPiP() {
+        pipManager.onStateChanged = { active in
+            store.isPipMode = active
+        }
+        pipManager.onError = { msg in
+            store.showTransientToast(msg)
+        }
+        pipManager.start(displayLayer: videoController.displayLayer)
+    }
+
+    private func stopPiP() {
+        pipManager.stop()
+        videoController.recoverAfterInterruption()
+        bridge.requestIdr()
+    }
+
+    private func releaseHeldDragIfNeeded() {
+        longPressTask?.cancel()
+        longPressTask = nil
+        if dragButtonHeld {
+            dragButtonHeld = false
+            bridge.sendMouseButton(1, pressed: false)
+        }
+    }
+
+    private func setupHardwarePeripherals() {
+        let controllers = GCController.controllers()
+        store.connectedGamepadCount = controllers.count
+        store.connectedKeyboardName = GCKeyboard.coalesced != nil ? "外接实体键盘" : "无"
+        store.connectedMouseName = GCMouse.current != nil ? "外接蓝牙鼠标" : "无"
+
+        for (idx, gc) in controllers.prefix(4).enumerated() {
+            guard let gp = gc.extendedGamepad else { continue }
+            let slot = UInt32(idx)
+            gp.valueChangedHandler = { [weak bridge, weak store] pad, _ in
+                guard let bridge, let store, !store.viewOnly else { return }
+                var btns: UInt32 = 0
+                if pad.dpad.up.isPressed { btns |= 0x0001 }
+                if pad.dpad.down.isPressed { btns |= 0x0002 }
+                if pad.dpad.left.isPressed { btns |= 0x0004 }
+                if pad.dpad.right.isPressed { btns |= 0x0008 }
+                if pad.buttonMenu.isPressed { btns |= 0x0010 }
+                if pad.buttonOptions?.isPressed == true { btns |= 0x0020 }
+                if pad.leftThumbstickButton?.isPressed == true { btns |= 0x0040 }
+                if pad.rightThumbstickButton?.isPressed == true { btns |= 0x0080 }
+                if pad.leftShoulder.isPressed { btns |= 0x0100 }
+                if pad.rightShoulder.isPressed { btns |= 0x0200 }
+                if pad.buttonA.isPressed { btns |= 0x1000 }
+                if pad.buttonB.isPressed { btns |= 0x2000 }
+                if pad.buttonX.isPressed { btns |= 0x4000 }
+                if pad.buttonY.isPressed { btns |= 0x8000 }
+                let lt = UInt32(pad.leftTrigger.value * 255.0)
+                let rt = UInt32(pad.rightTrigger.value * 255.0)
+                let lx = Int32(pad.leftThumbstick.xAxis.value * 32767.0)
+                let ly = Int32(pad.leftThumbstick.yAxis.value * 32767.0)
+                let rx = Int32(pad.rightThumbstick.xAxis.value * 32767.0)
+                let ry = Int32(pad.rightThumbstick.yAxis.value * 32767.0)
+                Task { @MainActor in
+                    bridge.sendGamepad(slot: slot, buttons: btns, leftTrigger: lt, rightTrigger: rt, leftX: lx, leftY: ly, rightX: rx, rightY: ry)
+                }
+            }
+        }
+
+        if let kb = GCKeyboard.coalesced?.keyboardInput {
+            kb.keyChangedHandler = { [weak bridge, weak store] _, _, keyCode, pressed in
+                guard let bridge, let store, !store.viewOnly else { return }
+                if let vk = Self.hidUsageToWinVk(keyCode.rawValue) {
+                    Task { @MainActor in
+                        bridge.sendKey(vk: vk, pressed: pressed)
+                    }
+                }
+            }
+        }
+
+        if let mouse = GCMouse.current?.mouseInput {
+            mouse.mouseMovedHandler = { [weak bridge, weak store] _, dx, dy in
+                guard let bridge, let store, !store.viewOnly else { return }
+                Task { @MainActor in
+                    bridge.sendMouseRel(dx: Int32(dx * 1.6), dy: Int32(-dy * 1.6))
+                }
+            }
+            mouse.leftButton.pressedChangedHandler = { [weak bridge, weak store] _, _, pressed in
+                guard let bridge, let store, !store.viewOnly else { return }
+                Task { @MainActor in bridge.sendMouseButton(1, pressed: pressed) }
+            }
+            mouse.rightButton?.pressedChangedHandler = { [weak bridge, weak store] _, _, pressed in
+                guard let bridge, let store, !store.viewOnly else { return }
+                Task { @MainActor in bridge.sendMouseButton(2, pressed: pressed) }
+            }
+            mouse.middleButton?.pressedChangedHandler = { [weak bridge, weak store] _, _, pressed in
+                guard let bridge, let store, !store.viewOnly else { return }
+                Task { @MainActor in bridge.sendMouseButton(3, pressed: pressed) }
+            }
+        }
+    }
+
+    private static func hidUsageToWinVk(_ usage: CFIndex) -> UInt32? {
+        switch usage {
+        case 0x04...0x1D: return UInt32(0x41 + (usage - 0x04)) // A..Z
+        case 0x1E...0x26: return UInt32(0x31 + (usage - 0x1E)) // 1..9
+        case 0x27: return 0x30 // 0
+        case 0x28: return 0x0D // Enter
+        case 0x29: return 0x1B // Esc
+        case 0x2A: return 0x08 // Backspace
+        case 0x2B: return 0x09 // Tab
+        case 0x2C: return 0x20 // Space
+        case 0x2D: return 0xBD // -
+        case 0x2E: return 0xBB // =
+        case 0x2F: return 0xDB // [
+        case 0x30: return 0xDD // ]
+        case 0x31: return 0xDC // \
+        case 0x33: return 0xBA // ;
+        case 0x34: return 0xDE // '
+        case 0x35: return 0xC0 // `
+        case 0x36: return 0xBC // ,
+        case 0x37: return 0xBE // .
+        case 0x38: return 0xBF // /
+        case 0x39: return 0x14 // Caps
+        case 0x3A...0x45: return UInt32(0x70 + (usage - 0x3A)) // F1..F12
+        case 0x49: return 0x2D // Ins
+        case 0x4A: return 0x24 // Home
+        case 0x4B: return 0x21 // PgUp
+        case 0x4C: return 0x2E // Del
+        case 0x4D: return 0x23 // End
+        case 0x4E: return 0x22 // PgDn
+        case 0x4F: return 0x27 // Right
+        case 0x50: return 0x25 // Left
+        case 0x51: return 0x28 // Down
+        case 0x52: return 0x26 // Up
+        case 0xE0, 0xE4: return 0x11 // Ctrl
+        case 0xE1, 0xE5: return 0x10 // Shift
+        case 0xE2, 0xE6: return 0x12 // Alt
+        case 0xE3, 0xE7: return 0x5B // Win/Cmd
+        default: return nil
+        }
+    }
+
+    private func handleCanvasTouch(x: Float, y: Float, relDx: Float, relDy: Float, phase: UITouch.Phase) {
+        guard !store.viewOnly else { return }
+        let pt = CGPoint(x: CGFloat(x), y: CGFloat(y))
+
+        switch phase {
+        case .began:
+            let now = Date()
+            touchStartTime = now
+            touchMovedDist = 0
+            longPressFired = false
+            longPressTask?.cancel()
+
+            if store.inputMode == .touch {
+                cursorModel.norm = pt
+                bridge.sendMouseAbs(x: x, y: y)
+                if store.tabletTouchMode {
+                    isPotentialDoubleTapDrag = false
+                    dragButtonHeld = true
+                    bridge.sendMouseButton(1, pressed: true)
+                } else {
+                    // Support double-tap-and-drag in direct touch mode (drag windows / select text)
+                    isPotentialDoubleTapDrag = now.timeIntervalSince(lastTapEndedAt) < 0.32
+                }
+            } else {
+                isPotentialDoubleTapDrag = now.timeIntervalSince(lastTapEndedAt) < 0.32
+            }
+
+            // Req 8c: 320ms stationary long-press activates Left-Button Drag Selection mode!
+            // User can hold & drag to select text, drag files, or resize windows; lifting releases left click.
+            if !(store.inputMode == .touch && store.tabletTouchMode) {
+                longPressTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 320_000_000)
+                    guard !Task.isCancelled, !longPressFired, !dragButtonHeld, touchMovedDist < 0.016 else { return }
+                    longPressFired = true
+                    dragButtonHeld = true
+                    store.triggerHapticClick()
+                    bridge.sendMouseButton(1, pressed: true)
+                }
+            }
+
+        case .moved:
+            let stepMag = CGFloat(hypot(relDx, relDy))
+            touchMovedDist += stepMag
+            if touchMovedDist >= 0.016 {
+                longPressTask?.cancel()
+            }
+
+            if store.inputMode == .mousePointer {
+                if isPotentialDoubleTapDrag && !dragButtonHeld && touchMovedDist >= 0.008 {
+                    dragButtonHeld = true
+                    store.triggerHapticClick()
+                    bridge.sendMouseButton(1, pressed: true)
+                }
+                let baseGain = CGFloat(store.pointerSpeed)
+                let accel: CGFloat = store.smartMouseEnabled ? (1.0 + min(1.35, stepMag * 15.0)) : 1.0
+                let gain = baseGain * accel
+                let next = CGPoint(
+                    x: min(1, max(0, cursorModel.norm.x + CGFloat(relDx) * gain)),
+                    y: min(1, max(0, cursorModel.norm.y + CGFloat(relDy) * gain))
+                )
+                cursorModel.norm = next
+                autoPanViewportForCursor(next)
+                bridge.sendMouseAbs(x: Float(next.x), y: Float(next.y))
+            } else {
+                if isPotentialDoubleTapDrag && !dragButtonHeld && touchMovedDist >= 0.008 {
+                    dragButtonHeld = true
+                    store.triggerHapticClick()
+                    bridge.sendMouseButton(1, pressed: true)
+                }
+                cursorModel.norm = pt
+                autoPanViewportForCursor(pt)
+                bridge.sendMouseAbs(x: x, y: y)
+            }
+
+        case .ended:
+            longPressTask?.cancel()
+            longPressTask = nil
+            if dragButtonHeld {
+                dragButtonHeld = false
+                isPotentialDoubleTapDrag = false
+                bridge.sendMouseButton(1, pressed: false)
+            } else if !longPressFired && touchMovedDist < 0.016 {
+                bridge.sendMouseButton(1, pressed: true)
+                bridge.sendMouseButton(1, pressed: false)
+                lastTapEndedAt = Date()
+                if store.fullscreenWindowGuideActive {
+                    bridge.sendChord(modVk: 0x12, keyVk: 0x0D)
+                    store.fullscreenWindowGuideActive = false
+                }
+            }
+            isPotentialDoubleTapDrag = false
+
+        default:
+            releaseHeldDragIfNeeded()
+            isPotentialDoubleTapDrag = false
+        }
+    }
+
+    var body: some View {
+        let showControlBars = !store.viewOnly && !store.toolbarCollapsed && !store.showKeyboard && !store.showKeymapEditor
+        let bottomReserve: CGFloat = (!store.isLandscape && showControlBars) ? 44 : 0
+        let rightReserve: CGFloat = (store.isLandscape && showControlBars) ? 48 : 0
+
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            ZStack {
+                videoAndOverlaysStage
+                    .padding(.bottom, bottomReserve)
+                    .padding(.trailing, rightReserve)
+
+                // Fixed Mouse Buttons + Visual Scroll Slider (hidden in Watch-Only Mode — Req 6 & 14)
+                if !store.viewOnly &&
+                    store.inputMode == .mousePointer &&
+                    store.showMouseButtons &&
+                    !store.showDrawer &&
+                    !store.showKeyboard &&
+                    !store.showKeymapEditor &&
+                    bridge.isConnected &&
+                    bridge.hasFirstVideoFrame {
+                    IOSFloatingMouseOrbsView(
+                        isLandscape: store.isLandscape,
+                        onButton: { btn, pressed in
+                            if btn == 3 { middleButtonHeld = pressed }
+                            if !store.viewOnly { bridge.sendMouseButton(btn, pressed: pressed) }
+                        },
+                        onScroll: { dy in
+                            if !store.viewOnly { bridge.sendMouseWheel(dx: 0, dy: dy) }
+                        }
+                    )
+                    .padding(.bottom, bottomReserve)
+                    .padding(.trailing, rightReserve)
+                }
+
+                // Compact Action Drawer (Portrait Expandable 1/3 -> 2/3 BottomSheet / Landscape RightDrawer)
+                if store.showDrawer {
+                    Color.black.opacity(0.28)
+                        .ignoresSafeArea()
+                        .transition(.opacity)
+                        .onTapGesture {
+                            withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                                store.showDrawer = false
+                                drawerExpanded = false
+                                drawerDragOffset = 0
+                            }
+                            bumpUiActivity()
+                        }
+
+                    if !store.isLandscape {
+                        let screenH = max(480, UIScreen.main.bounds.height)
+                        let compactH = screenH * 0.35
+                        let expandedH = screenH * 0.64
+                        let baseH = drawerExpanded ? expandedH : compactH
+                        let liveH = max(screenH * 0.24, min(screenH * 0.72, baseH - drawerDragOffset))
+
+                        VStack(spacing: 0) {
+                            Spacer()
+                            VStack(spacing: 0) {
+                                // Apple Sheet Drag Grabber Handle (supports inertia expand 1/3 <-> 2/3 & dismiss)
+                                ZStack {
+                                    Color.clear.frame(height: 22)
+                                    Capsule()
+                                        .fill(Color.white.opacity(0.28))
+                                        .frame(width: 38, height: 4)
+                                }
+                                .contentShape(Rectangle())
+                                .gesture(
+                                    DragGesture(minimumDistance: 4)
+                                        .onChanged { value in
+                                            drawerDragOffset = value.translation.height
+                                        }
+                                        .onEnded { value in
+                                            let dy = value.translation.height
+                                            let predicted = value.predictedEndTranslation.height
+                                            withAnimation(.spring(response: 0.34, dampingFraction: 0.85)) {
+                                                if dy < -40 || predicted < -90 {
+                                                    drawerExpanded = true
+                                                } else if dy > 65 || predicted > 130 {
+                                                    if drawerExpanded {
+                                                        drawerExpanded = false
+                                                    } else {
+                                                        store.showDrawer = false
+                                                        drawerExpanded = false
+                                                    }
+                                                }
+                                                drawerDragOffset = 0
+                                            }
+                                            bumpUiActivity()
+                                        }
+                                )
+                                .onTapGesture {
+                                    withAnimation(.spring(response: 0.34, dampingFraction: 0.85)) {
+                                        drawerExpanded.toggle()
+                                    }
+                                    bumpUiActivity()
+                                }
+
+                                IOSRemoteActionDrawerHost(
+                                    bridge: bridge,
+                                    store: store,
+                                    keymapStore: keymapStore,
+                                    onRotateScreen: toggleOrientation,
+                                    onToggleSound: {
+                                        store.soundEnabled.toggle()
+                                        onToggleAudioOutput(store.soundEnabled)
+                                    },
+                                    onToggleRelayReconnect: onToggleRelayReconnect,
+                                    onEnterPip: startPiP,
+                                    onExitPip: stopPiP,
+                                    onExitRemote: onExit,
+                                    onCloseDrawer: {
+                                        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                                            store.showDrawer = false
+                                            drawerExpanded = false
+                                            drawerDragOffset = 0
+                                        }
+                                        bumpUiActivity()
+                                    },
+                                    onRequestExpand: {
+                                        if !drawerExpanded {
+                                            withAnimation(.spring(response: 0.34, dampingFraction: 0.85)) {
+                                                drawerExpanded = true
+                                            }
+                                        }
+                                    },
+                                    embeddedInSheet: true
+                                )
+                            }
+                            .frame(height: liveH)
+                            .remoteFlatSurface(
+                                in: RoundedRectangle(cornerRadius: 18, style: .continuous),
+                                fill: RemotePalette.drawerBg.opacity(0.97)
+                            )
+                            .padding(.horizontal, 8)
+                            .padding(.bottom, (!store.toolbarCollapsed && !store.viewOnly) ? 52 : 6)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                    } else {
+                        HStack {
+                            Spacer()
+                            IOSRemoteActionDrawerHost(
+                                bridge: bridge,
+                                store: store,
+                                keymapStore: keymapStore,
+                                onRotateScreen: toggleOrientation,
+                                onToggleSound: {
+                                    store.soundEnabled.toggle()
+                                    onToggleAudioOutput(store.soundEnabled)
+                                },
+                                onToggleRelayReconnect: onToggleRelayReconnect,
+                                onEnterPip: startPiP,
+                                onExitPip: stopPiP,
+                                onExitRemote: onExit,
+                                onCloseDrawer: {
+                                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                                        store.showDrawer = false
+                                        drawerExpanded = false
+                                    }
+                                    bumpUiActivity()
+                                }
+                            )
+                            .frame(width: 284)
+                            .padding(.vertical, 6)
+                            .padding(.trailing, (!store.toolbarCollapsed && !store.viewOnly) ? 56 : 6)
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                        }
+                    }
+                }
+
+                // Compact Tri-Modal Keyboard (Portrait + Landscape ergonomic layout; toolbar hides into floating orb!)
+                if store.showKeyboard && !store.viewOnly {
+                    VStack {
+                        Spacer()
+                        IOSTriModalKeyboardPanel(
+                            bridge: bridge,
+                            store: store,
+                            isLandscape: store.isLandscape
+                        ) {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                store.showKeyboard = false
+                            }
+                            bumpUiActivity()
+                        }
+                        .padding(.horizontal, store.isLandscape ? 16 : 6)
+                        .padding(.bottom, store.isLandscape ? 4 : 6)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+
+                // Portrait Bottom Action Bar (hidden when Keyboard/IME is active, Watch-Only, collapsed, or Keymap Editor)
+                if !store.viewOnly && !store.isLandscape && !store.toolbarCollapsed && !store.showKeyboard && !store.showKeymapEditor {
+                    VStack {
+                        Spacer()
+                        IOSPortraitBottomActionBar(
+                            drawerOpen: store.showDrawer,
+                            keyboardOpen: store.showKeyboard,
+                            onExit: onExit,
+                            onExpandWindows: {
+                                if !store.viewOnly { bridge.sendChord(modVk: 0x5B, keyVk: 0x09) }
+                                bumpUiActivity()
+                            },
+                            onShowDesktop: {
+                                if !store.viewOnly { bridge.sendChord(modVk: 0x5B, keyVk: 0x44) }
+                                bumpUiActivity()
+                            },
+                            onToggleKeyboard: {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                    store.showDrawer = false
+                                    drawerExpanded = false
+                                    store.showKeyboard.toggle()
+                                }
+                                bumpUiActivity()
+                            },
+                            onToggleDrawer: {
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                    store.showKeyboard = false
+                                    if store.showDrawer {
+                                        store.showDrawer = false
+                                        drawerExpanded = false
+                                    } else {
+                                        drawerExpanded = false
+                                        drawerDragOffset = 0
+                                        store.showDrawer = true
+                                    }
+                                }
+                                bumpUiActivity()
+                            },
+                            onCollapse: {
+                                withAnimation(.easeOut(duration: 0.18)) {
+                                    store.showDrawer = false
+                                    drawerExpanded = false
+                                    store.showKeyboard = false
+                                    store.toolbarCollapsed = true
+                                }
+                            }
+                        )
+                    }
+                }
+
+                // Landscape Right Action Rail (hidden when Keyboard/IME is active)
+                if !store.viewOnly && store.isLandscape && !store.toolbarCollapsed && !store.showKeyboard && !store.showKeymapEditor {
+                    HStack {
+                        Spacer()
+                        IOSLandscapeRightActionRail(
+                            drawerOpen: store.showDrawer,
+                            keyboardOpen: store.showKeyboard,
+                            onExit: onExit,
+                            onToggleDrawer: {
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                    store.showKeyboard = false
+                                    store.showDrawer.toggle()
+                                }
+                                bumpUiActivity()
+                            },
+                            onToggleKeyboard: {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                    store.showDrawer = false
+                                    store.showKeyboard.toggle()
+                                }
+                                bumpUiActivity()
+                            },
+                            onShowDesktop: {
+                                if !store.viewOnly { bridge.sendChord(modVk: 0x5B, keyVk: 0x44) }
+                                bumpUiActivity()
+                            },
+                            onExpandWindows: {
+                                if !store.viewOnly { bridge.sendChord(modVk: 0x5B, keyVk: 0x09) }
+                                bumpUiActivity()
+                            },
+                            onCollapse: {
+                                withAnimation(.easeOut(duration: 0.18)) {
+                                    store.showDrawer = false
+                                    store.showKeyboard = false
+                                    store.toolbarCollapsed = true
+                                }
+                            }
+                        )
+                        .padding(.vertical, 6)
+                        .padding(.trailing, 4)
+                    }
+                }
+
+                // Req 14: Watch-Only Mode minimal controls ONLY — Exit, Rotate Screen, and Toolbar!
+                if store.viewOnly && !store.showDrawer && !store.showKeymapEditor && bridge.isConnected && bridge.hasFirstVideoFrame {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            HStack(spacing: 8) {
+                                Button(action: toggleOrientation) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "rotate.right")
+                                            .font(.system(size: 13, weight: .semibold))
+                                        Text("旋转屏幕")
+                                            .font(.system(size: 12, weight: .semibold))
+                                    }
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 11)
+                                    .frame(height: 34)
+                                    .background(Color(white: 0.16).opacity(0.86), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button(action: onExit) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 12, weight: .bold))
+                                        Text("退出")
+                                            .font(.system(size: 12, weight: .semibold))
+                                    }
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 11)
+                                    .frame(height: 34)
+                                    .background(RemotePalette.dangerRed.opacity(0.88), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.trailing, 12)
+                            .padding(.top, 10)
+                        }
+                        Spacer()
+                    }
+                }
+
+                // Req 6 & Item 3: Pure Circular Draggable Floating Toolbar Button
+                // Shown whenever toolbar is collapsed, Keyboard/IME is open, OR in Watch-Only Mode so user can always restore toolbar.
+                if (store.toolbarCollapsed || store.showKeyboard || store.viewOnly) && !store.showKeymapEditor && !store.showDrawer && bridge.isConnected && bridge.hasFirstVideoFrame {
+                    GeometryReader { orbGeo in
+                        IOSFloatingControlOrb(
+                            canvasSize: orbGeo.size,
+                            isLandscape: store.isLandscape,
+                            avoidKeyboardBottom: store.showKeyboard,
+                            onExpandToolbar: {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                    if store.viewOnly {
+                                        store.showDrawer = true
+                                    } else if store.showKeyboard {
+                                        store.showKeyboard = false
+                                        store.toolbarCollapsed = false
+                                    } else {
+                                        store.toolbarCollapsed = false
+                                    }
+                                }
+                                bumpUiActivity()
+                            },
+                            onQuickExit: onExit
+                        )
+                    }
+                }
+            }
+
+            // PiP Active Dimmer
+            if store.isPipMode {
+                ZStack {
+                    Color.black.opacity(0.84).ignoresSafeArea()
+                    VStack(spacing: 12) {
+                        Image(systemName: "pip.fill").font(.system(size: 30)).foregroundStyle(.white)
+                        Text("画面正在以小窗模式呈现").font(.system(size: 14, weight: .medium)).foregroundStyle(.white)
+                        Button("恢复全屏画面") { stopPiP() }
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 8)
+                            .background(RemotePalette.primaryBlue, in: Capsule())
+                    }
+                }
+            }
+
+            // Compact Top-Center Control Request Capsule ("C 想控制此设备")
+            if let nudge = store.controlNudgeBanner {
+                VStack {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 6.5, height: 6.5)
+                        Text(nudge)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Button {
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                store.controlNudgeBanner = nil
+                            }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.65))
+                                .frame(width: 18, height: 18)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.leading, 11)
+                    .padding(.trailing, 7)
+                    .padding(.vertical, 5.5)
+                    .darkLiquidGlass(in: Capsule(), interactive: true)
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.orange.opacity(0.45), lineWidth: 0.8)
+                    )
+                    .shadow(color: .black.opacity(0.28), radius: 10, y: 3)
+                    .padding(.top, 10)
+                    Spacer()
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
+            // Transient Toast
+            if let toast = store.inlineToast {
+                VStack {
+                    Text(toast)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .remoteFlatSurface(in: Capsule(), fill: RemotePalette.drawerBg.opacity(0.92))
+                        .padding(.top, 12)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+            }
+
+            // Immersive Keymap Editor
+            if store.showKeymapEditor {
+                IOSKeymapEditorView(keymapStore: keymapStore) {
+                    store.showKeymapEditor = false
+                }
+            }
+
+            // 3-Step Onboarding Guide
+            if store.showGuideOverlay {
+                IOSOnboardingGuideOverlay(step: $store.guideStep) {
+                    store.showGuideOverlay = false
+                }
+            }
+        }
+        .alert("需要远程协助验证码", isPresented: $bridge.authChallengeRequired) {
+            TextField("输入被控电脑 6 位验证码", text: $assistCodeDraft)
+                .keyboardType(.asciiCapable)
+            Button("连接验证") {
+                bridge.submitAssistCode(assistCodeDraft)
+            }
+            Button("退出远控", role: .cancel) {
+                onExit()
+            }
+        } message: {
+            Text(bridge.authRejectedMessage ?? "被控电脑已开启协助验证码保护，请输入验证码完成加密鉴权。")
+        }
+        .fullScreenCover(isPresented: $store.showFileTransferModal) {
+            IOSLightFileTransferSheet(
+                deviceName: targetName,
+                hubWsUrl: hubWsUrl,
+                targetId: targetId,
+                forceRelay: store.forceRelayBoost,
+                bridge: bridge,
+                onDismiss: { store.showFileTransferModal = false }
+            )
+        }
+        .fullScreenCover(isPresented: $store.showTerminalModal) {
+            IOSRemoteTerminalSheet(
+                hubWsUrl: hubWsUrl,
+                targetId: targetId,
+                forceRelay: store.forceRelayBoost,
+                bridge: bridge,
+                onDismiss: { store.showTerminalModal = false }
+            )
+        }
+        .fullScreenCover(isPresented: $store.showPortForwardModal) {
+            IOSPortForwardSheet(
+                hubWsUrl: hubWsUrl,
+                targetId: targetId,
+                forceRelay: store.forceRelayBoost,
+                bridge: bridge,
+                onDismiss: { store.showPortForwardModal = false }
+            )
+        }
+        .onAppear {
+            liveAspect = videoController.videoAspect
+            videoController.onVideoAspectChanged = { aspect in
+                liveAspect = aspect
+            }
+            setupHardwarePeripherals()
+            syncHostSettingsIfConnected()
+            bridge.onRemoteClipboard = { text in
+                if store.clipboardSyncEnabled {
+                    lastLocalClipboard = text
+                    UIPasteboard.general.string = text
+                }
+            }
+            bridge.onGamepadRumble = { _, large, small in
+                if store.gamepadRumbleHaptic && (large > 20 || small > 20) {
+                    UIImpactFeedbackGenerator(style: large > 140 ? .heavy : .medium).impactOccurred()
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidConnect)) { _ in setupHardwarePeripherals() }
+        .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidDisconnect)) { _ in setupHardwarePeripherals() }
+        .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidConnect)) { _ in setupHardwarePeripherals() }
+        .onReceive(NotificationCenter.default.publisher(for: .GCMouseDidConnect)) { _ in setupHardwarePeripherals() }
+        .onChange(of: bridge.isConnected) { connected in
+            if connected {
+                syncHostSettingsIfConnected()
+            } else {
+                connectHapticPlayed = false
+            }
+        }
+        .onChange(of: bridge.hasFirstVideoFrame) { ready in
+            if ready && !connectHapticPlayed {
+                connectHapticPlayed = true
+                let gen = UIImpactFeedbackGenerator(style: .light)
+                gen.prepare()
+                gen.impactOccurred(intensity: 0.6)
+            }
+        }
+        .onChange(of: scenePhase) { phase in
+            // Issue 6: Seamless recovery when returning from background (prevents black screen / stuck disconnect)
+            if phase == .background && !store.isPipMode {
+                wasBackgrounded = true
+                releaseHeldDragIfNeeded()
+                middleButtonHeld = false
+                resumeWatchdogTask?.cancel()
+            } else if phase == .active && wasBackgrounded && !store.isPipMode {
+                wasBackgrounded = false
+                videoController.flush()
+                if !bridge.isConnected {
+                    onToggleRelayReconnect(store.forceRelayBoost)
+                } else {
+                    let prevFrameAt = bridge.lastVideoFrameAt
+                    bridge.requestIdr()
+                    resumeWatchdogTask?.cancel()
+                    resumeWatchdogTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        guard !Task.isCancelled else { return }
+                        if !bridge.isConnected || bridge.lastVideoFrameAt <= prevFrameAt {
+                            onToggleRelayReconnect(store.forceRelayBoost)
+                        }
+                    }
+                }
+            }
+        }
+        .onChange(of: store.viewOnly) { vo in
+            if vo {
+                releaseHeldDragIfNeeded()
+                store.showKeyboard = false
+                bridge.setMicCaptureEnabled(false)
+            } else if store.micActive && bridge.isConnected {
+                bridge.setMicCaptureEnabled(true)
+            }
+            syncHostCursorVisibility()
+        }
+        .onChange(of: store.inputMode) { _ in
+            syncHostCursorVisibility()
+        }
+        .onChange(of: store.virtualMouseInTouch) { _ in
+            syncHostCursorVisibility()
+        }
+        .task(id: "\(store.autoHideToolbar.rawValue)|\(store.isLandscape)|\(store.toolbarCollapsed)|\(store.showDrawer)|\(store.showKeyboard)|\(lastUiInteractionTick)") {
+            guard !store.toolbarCollapsed && !store.showDrawer && !store.showKeyboard && !store.showKeymapEditor else { return }
+            let shouldAutoHide = store.autoHideToolbar == .always || (store.autoHideToolbar == .fullscreen && store.isLandscape)
+            guard shouldAutoHide else { return }
+            let waitNs: UInt64 = store.autoHideToolbar == .always ? 2_000_000_000 : 2_400_000_000
+            try? await Task.sleep(nanoseconds: waitNs)
+            guard !Task.isCancelled && !store.showDrawer && !store.showKeyboard && !store.showKeymapEditor else { return }
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                store.toolbarCollapsed = true
+            }
+        }
+        .task(id: "\(bridge.isConnected)|\(bridge.hasFirstVideoFrame)") {
+            guard bridge.isConnected && !bridge.hasFirstVideoFrame else { return }
+            while !Task.isCancelled && bridge.isConnected && !bridge.hasFirstVideoFrame {
+                if !bridge.authChallengeRequired {
+                    bridge.requestIdr()
+                }
+                try? await Task.sleep(nanoseconds: 400_000_000)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)) { _ in
+            guard bridge.isConnected && store.clipboardSyncEnabled && !store.viewOnly else { return }
+            if let s = UIPasteboard.general.string, !s.isEmpty, s != lastLocalClipboard {
+                lastLocalClipboard = s
+                bridge.sendClipboard(s)
+            }
+        }
+        .onDisappear {
+            releaseHeldDragIfNeeded()
+            pipManager.teardown()
+            bridge.setMicCaptureEnabled(false)
+            if store.isLandscape { toggleOrientation() }
+        }
+        .onChange(of: store.isLandscape) { _ in
+            drawerExpanded = false
+            drawerDragOffset = 0
+        }
+    }
+
+    private var videoAndOverlaysStage: some View {
+        GeometryReader { geo in
+            let activeDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex })
+            let fallbackAspect = activeDisp.map { CGFloat(max(1, $0.width)) / CGFloat(max(1, $0.height)) } ?? (16.0 / 9.0)
+            let effectiveAspect = bridge.hasFirstVideoFrame ? videoController.videoAspect : fallbackAspect
+
+            ZStack(alignment: .topLeading) {
+                H264DisplayLayerView(
+                    controller: videoController,
+                    zoomScale: $zoomScale,
+                    panOffset: $panOffset,
+                    pinchZoomEnabled: store.pinchZoomEnabled,
+                    resetZoomTick: resetZoomTick,
+                    onTouch: handleCanvasTouch,
+                    onTwoFingerScroll: { dx, dy in
+                        if !store.viewOnly { bridge.sendMouseWheel(dx: dx, dy: dy) }
+                    },
+                    onTwoFingerRightClick: {
+                        if !store.viewOnly {
+                            store.triggerHapticClick()
+                            bridge.sendMouseButton(2, pressed: true)
+                            bridge.sendMouseButton(2, pressed: false)
+                        }
+                    }
+                )
+                .onAppear { stageSize = geo.size }
+                .onChange(of: geo.size) { newSize in stageSize = newSize }
+
+                // Zoom-aware Windows-11-style Virtual Cursor Overlay (hidden in Watch-Only Mode — Req 8b & 14)
+                if !store.viewOnly && bridge.isConnected && bridge.hasFirstVideoFrame && (store.inputMode == .mousePointer || store.virtualMouseInTouch) {
+                    IOSVirtualCursorOverlay(
+                        cursor: cursorModel,
+                        shapeId: middleButtonHeld ? 12 : bridge.cursorShapeId,
+                        isDragging: dragButtonHeld,
+                        size: geo.size,
+                        videoAspect: effectiveAspect,
+                        zoomScale: zoomScale,
+                        panOffset: panOffset
+                    )
+                    .allowsHitTesting(false)
+                }
+
+                // Runtime Virtual Keymap Overlay (completely hidden & disabled in Watch-Only Mode — Req 14)
+                if !store.viewOnly && store.keymapEnabled && !store.showKeymapEditor && bridge.isConnected && bridge.hasFirstVideoFrame {
+                    IOSKeymapRuntimeOverlay(
+                        bridge: bridge,
+                        store: store,
+                        profile: keymapStore.activeProfile,
+                        onOpenKeyboard: {
+                            store.showDrawer = false
+                            store.showKeyboard = true
+                        },
+                        onCanvasTap: { viewNormX, viewNormY in
+                            guard !store.viewOnly else { return }
+                            let bw = max(1, geo.size.width)
+                            let bh = max(1, geo.size.height)
+                            let vx = CGFloat(viewNormX) * bw
+                            let vy = CGFloat(viewNormY) * bh
+                            let unzoomedX = (vx - bw * 0.5 - panOffset.x) / max(1.0, zoomScale) + bw * 0.5
+                            let unzoomedY = (vy - bh * 0.5 - panOffset.y) / max(1.0, zoomScale) + bh * 0.5
+                            let aspect = max(0.3, min(4.0, effectiveAspect))
+                            let vidW = (bw / bh > aspect) ? bh * aspect : bw
+                            let vidH = (bw / bh > aspect) ? bh : bw / aspect
+                            let vx0 = (bw - vidW) * 0.5
+                            let vy0 = (bh - vidH) * 0.5
+                            let nx = Float(max(0, min(1, (unzoomedX - vx0) / max(1, vidW))))
+                            let ny = Float(max(0, min(1, (unzoomedY - vy0) / max(1, vidH))))
+                            cursorModel.norm = CGPoint(x: CGFloat(nx), y: CGFloat(ny))
+                            bridge.sendMouseAbs(x: nx, y: ny)
+                            bridge.sendMouseButton(1, pressed: true)
+                            bridge.sendMouseButton(1, pressed: false)
+                        }
+                    )
+                }
+
+                // Top-left Compact Expandable Network HUD + Zoom Reset Pill (only after first frame)
+                if bridge.isConnected && bridge.hasFirstVideoFrame {
+                    HStack(spacing: 6) {
+                        if store.showDesktopNetworkHud {
+                            IOSRemoteNetworkHudView(bridge: bridge, store: store)
+                        }
+                        if zoomScale > 1.03 {
+                            Button {
+                                resetZoomTick &+= 1
+                            } label: {
+                                Text(String(format: "%.1fx 复位", zoomScale))
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .remoteFlatSurface(in: Capsule(), fill: RemotePalette.primaryBlue.opacity(0.88))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.leading, store.adaptiveNotchAvoidance ? 12 : 6)
+                    .padding(.top, 8)
+                }
+
+                // Req 2 & Issue 6: Pure-Black Connecting Screen with concise Chinese status & instant reconnect option
+                if !bridge.isConnected || !bridge.hasFirstVideoFrame {
+                    let isDisconnectedOrFailed = !bridge.isConnected && (bridge.statusText.contains("断开") || bridge.statusText.contains("失败") || bridge.statusText.contains("超时") || bridge.statusText.contains("不在线"))
+                    IOSBlackConnectingOverlay(
+                        statusText: bridge.authChallengeRequired
+                            ? "等待输入协助验证码"
+                            : (bridge.isConnected ? "正在加载桌面画面..." : (bridge.statusText.isEmpty ? "正在连接服务器..." : bridge.statusText)),
+                        showReconnect: isDisconnectedOrFailed,
+                        onReconnect: { onToggleRelayReconnect(store.forceRelayBoost) },
+                        onExit: onExit
+                    )
+                }
+            }
+        }
+    }
+}

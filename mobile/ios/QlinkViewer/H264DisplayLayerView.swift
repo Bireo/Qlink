@@ -1,0 +1,808 @@
+import AVFoundation
+import CoreMedia
+import SwiftUI
+import UIKit
+
+/// Zero-copy Apple VideoToolbox / AVSampleBufferDisplayLayer H.264 Annex-B renderer.
+/// Supports native 120Hz ProMotion displays, CMTimebase monotonic sync, strict IDR gating,
+/// bounded anti-backlog dropping, foreground auto-recovery, and thread-safe aspect ratio reporting.
+final class H264DisplayLayerController {
+    let displayLayer = AVSampleBufferDisplayLayer()
+    private var formatDesc: CMVideoFormatDescription?
+    private var sps: Data?
+    private var pps: Data?
+    private let queue = DispatchQueue(label: "io.qlink.ios.h264", qos: .userInteractive)
+    private let stateLock = NSLock()
+    private var pendingUnits: [(Data, Bool, UInt32, UInt64)] = []
+    private var pumpScheduled = false
+    private var admissionNeedsKeyframe = true
+    private var recoveryRequested = false
+    private var sessionResetRequested = false
+    private var interruptionRequested = false
+    private var generation: UInt64 = 0
+    private var waitingForKeyframe: Bool = true
+    private var hasNotifiedFirstFrame: Bool = false
+    private var lastIdrRecovery = Date.distantPast
+    private var _videoAspect: CGFloat = 16.0 / 9.0
+    private var foregroundObserver: NSObjectProtocol?
+    private var backgroundObserver: NSObjectProtocol?
+    private var proMotionLink: CADisplayLink?
+    private var proMotionWanted: Bool = false
+
+    /// Current decoded video aspect ratio (width / height) for accurate zoomed coordinate mapping.
+    var videoAspect: CGFloat {
+        stateLock.lock()
+        let v = _videoAspect
+        stateLock.unlock()
+        return v
+    }
+
+    var onNeedIdr: (() -> Void)?
+    var onFirstFrameDisplayed: (() -> Void)?
+    var onVideoAspectChanged: ((CGFloat) -> Void)?
+
+    init() {
+        displayLayer.videoGravity = .resizeAspect
+        displayLayer.backgroundColor = UIColor.black.cgColor
+        // Note: Intentionally do NOT attach `displayLayer.controlTimebase` when using
+        // `kCMSampleAttachmentKey_DisplayImmediately = true` — Apple VideoToolbox presents
+        // every decoded frame on the very next VSync with 0 presentation-queue hold!
+
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.recoverAfterInterruption()
+            self.stateLock.lock()
+            let want = self.proMotionWanted
+            self.stateLock.unlock()
+            if want {
+                self.setProMotionActive(true)
+            }
+        }
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.setProMotionActive(false)
+        }
+    }
+
+    deinit {
+        if let obs = foregroundObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let obs = backgroundObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        let link = proMotionLink
+        proMotionLink = nil
+        if let link {
+            DispatchQueue.main.async { link.invalidate() }
+        }
+    }
+
+    /// Requests 120Hz ProMotion cadence on iPhone Pro / iPad Pro while remote video is active
+    /// so iOS never steps the display down to 60Hz (+8ms VSync latency) during passive viewing.
+    private func setProMotionActive(_ active: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if active {
+                if self.proMotionLink == nil {
+                    let link = CADisplayLink(target: ProMotionTicker.shared, selector: #selector(ProMotionTicker.noop))
+                    if #available(iOS 15.0, *) {
+                        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+                    }
+                    link.add(to: .main, forMode: .common)
+                    self.proMotionLink = link
+                }
+                self.proMotionLink?.isPaused = false
+            } else {
+                self.proMotionLink?.isPaused = true
+            }
+        }
+    }
+
+    /// Resets decoder state cleanly between sessions so stale SPS/PPS/formatDesc/PTS
+    /// from a previous connection can never poison a newly connected stream.
+    func resetForNewSession() {
+        stateLock.lock()
+        generation &+= 1
+        pendingUnits.removeAll(keepingCapacity: true)
+        admissionNeedsKeyframe = true
+        sessionResetRequested = true
+        recoveryRequested = false
+        proMotionWanted = false
+        let schedule = !pumpScheduled
+        pumpScheduled = true
+        stateLock.unlock()
+        setProMotionActive(false)
+        if schedule {
+            queue.async { [weak self] in self?.drainPendingUnits() }
+        }
+    }
+
+    func flush() {
+        resetForNewSession()
+    }
+
+    /// Recovers VideoToolbox cleanly after iOS backgrounding, PiP transition, or orientation glitches.
+    func recoverAfterInterruption() {
+        stateLock.lock()
+        generation &+= 1
+        pendingUnits.removeAll(keepingCapacity: true)
+        admissionNeedsKeyframe = true
+        interruptionRequested = true
+        let schedule = !pumpScheduled
+        pumpScheduled = true
+        stateLock.unlock()
+        if schedule {
+            queue.async { [weak self] in self?.drainPendingUnits() }
+        }
+    }
+
+    private func containsIdr(_ data: Data) -> Bool {
+        data.withUnsafeBytes { raw -> Bool in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var i = 0
+            while i + 3 < bytes.count {
+                if bytes[i] == 0 && bytes[i + 1] == 0 {
+                    var header = -1
+                    if bytes[i + 2] == 1 { header = i + 3 }
+                    else if i + 4 < bytes.count && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
+                        header = i + 4
+                    }
+                    if header >= 0 && bytes[header] & 0x1f == 5 { return true }
+                }
+                i += 1
+            }
+            return false
+        }
+    }
+
+    /// Parses H.264 Annex-B NALUs -> extracts SPS/PPS -> converts slices to 4-byte AVCC -> enqueues to displayLayer.
+    /// Bounded queue prevents multi-second frame backlog and main-thread / Jetsam stalls.
+    func enqueueAnnexB(_ annexB: Data, keyframe: Bool, rtpTs90k: UInt32) {
+        guard !annexB.isEmpty else { return }
+        let independent = containsIdr(annexB)
+        stateLock.lock()
+        if independent {
+            generation &+= 1
+            pendingUnits.removeAll(keepingCapacity: true)
+            admissionNeedsKeyframe = false
+        } else if admissionNeedsKeyframe || pendingUnits.count >= 2 {
+            if !admissionNeedsKeyframe {
+                generation &+= 1
+                pendingUnits.removeAll(keepingCapacity: true)
+            }
+            admissionNeedsKeyframe = true
+            recoveryRequested = true
+        }
+        if !admissionNeedsKeyframe {
+            pendingUnits.append((annexB, independent, rtpTs90k, generation))
+        }
+        let schedule = !pumpScheduled
+        pumpScheduled = true
+        stateLock.unlock()
+        // Exactly one dispatch block owns the bounded mailbox, including during an IDR flood.
+        if schedule {
+            queue.async { [weak self] in self?.drainPendingUnits() }
+        }
+    }
+
+    private func drainPendingUnits() {
+        while true {
+            stateLock.lock()
+            let reset = sessionResetRequested
+            sessionResetRequested = false
+            let interrupted = interruptionRequested
+            interruptionRequested = false
+            let recover = recoveryRequested
+            recoveryRequested = false
+            let unit = pendingUnits.isEmpty ? nil : pendingUnits.removeFirst()
+            if unit == nil { pumpScheduled = false }
+            stateLock.unlock()
+            // Apply resets in the same consumer before admitting any new-session unit.
+            if reset {
+                sps = nil
+                pps = nil
+                formatDesc = nil
+                waitingForKeyframe = true
+                hasNotifiedFirstFrame = false
+                lastIdrRecovery = .distantPast
+                displayLayer.flushAndRemoveImage()
+            } else if interrupted {
+                waitingForKeyframe = true
+                displayLayer.flush()
+            }
+            if recover || interrupted {
+                waitingForKeyframe = true
+                requestIdrThrottled(force: false)
+            }
+            guard let (data, keyframe, timestamp, gen) = unit else { return }
+            processAnnexB(data, keyframeHint: keyframe, rtpTs90k: timestamp, expectedGen: gen)
+        }
+    }
+
+    private func requestIdrThrottled(force: Bool) {
+        let now = Date()
+        if force || now.timeIntervalSince(lastIdrRecovery) > 0.15 {
+            lastIdrRecovery = now
+            onNeedIdr?()
+        }
+    }
+
+    private func processAnnexB(_ data: Data, keyframeHint: Bool, rtpTs90k: UInt32, expectedGen: UInt64) {
+        stateLock.lock()
+        let curGen = generation
+        stateLock.unlock()
+        // If a newer keyframe or reset arrived while this frame was waiting, skip it in O(1)!
+        if expectedGen != curGen {
+            return
+        }
+
+        var avcc = Data()
+        avcc.reserveCapacity(data.count + 16)
+        var paramChanged = false
+        var hasIdrSlice = false
+
+        // Zero-copy Annex-B start-code scanner (eliminates full-frame [UInt8] + subdata heap copies)
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+            let count = rawBuf.count
+            var starts: [(Int, Int)] = []
+            starts.reserveCapacity(8)
+
+            var i = 0
+            while i + 3 <= count {
+                if base[i] == 0 && base[i + 1] == 0 {
+                    if i + 4 <= count && base[i + 2] == 0 && base[i + 3] == 1 {
+                        starts.append((i, i + 4))
+                        i += 4
+                        continue
+                    } else if base[i + 2] == 1 {
+                        starts.append((i, i + 3))
+                        i += 3
+                        continue
+                    }
+                }
+                i += 1
+            }
+
+            for idx in 0..<starts.count {
+                let s = starts[idx].1
+                let e = idx + 1 < starts.count ? starts[idx + 1].0 : count
+                let naluLen = e - s
+                if naluLen <= 0 { continue }
+
+                let nalType = base[s] & 0x1F
+                if nalType == 7 { // SPS
+                    let naluData = Data(bytes: base + s, count: naluLen)
+                    if sps != naluData {
+                        sps = naluData
+                        paramChanged = true
+                    }
+                } else if nalType == 8 { // PPS
+                    let naluData = Data(bytes: base + s, count: naluLen)
+                    if pps != naluData {
+                        pps = naluData
+                        paramChanged = true
+                    }
+                } else if nalType == 5 || nalType == 1 { // IDR / non-IDR Slice
+                    if nalType == 5 { hasIdrSlice = true }
+                    var beLen = UInt32(naluLen).bigEndian
+                    withUnsafeBytes(of: &beLen) { avcc.append(contentsOf: $0) }
+                    avcc.append(base + s, count: naluLen)
+                }
+            }
+        }
+
+        if paramChanged, let sps, let pps {
+            if let desc = createFormatDescription(sps: sps, pps: pps) {
+                formatDesc = desc
+                let dims = CMVideoFormatDescriptionGetDimensions(desc)
+                if dims.width > 0 && dims.height > 0 {
+                    let aspect = CGFloat(dims.width) / CGFloat(dims.height)
+                    stateLock.lock()
+                    let changed = abs(_videoAspect - aspect) > 0.005
+                    _videoAspect = aspect
+                    stateLock.unlock()
+                    if changed {
+                        DispatchQueue.main.async { [weak self] in
+                            self?.onVideoAspectChanged?(aspect)
+                        }
+                    }
+                }
+            }
+        }
+
+        let isIdr = hasIdrSlice || (keyframeHint && hasIdrSlice)
+        guard let desc = formatDesc, !avcc.isEmpty else {
+            // Parameter sets not received yet (or SPS/PPS-only packet): request IDR promptly
+            requestIdrThrottled(force: false)
+            return
+        }
+
+        // Strict IDR gate: NEVER feed a P-frame after startup, flush, or VideoToolbox failure!
+        if waitingForKeyframe && !isIdr {
+            requestIdrThrottled(force: false)
+            return
+        }
+
+        var needDecoderReset = paramChanged
+        if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
+            displayLayer.flush()
+            needDecoderReset = true
+            if !isIdr {
+                waitingForKeyframe = true
+                requestIdrThrottled(force: false)
+                return
+            }
+        }
+
+        if !displayLayer.isReadyForMoreMediaData {
+            if isIdr {
+                displayLayer.flush()
+                needDecoderReset = true
+            } else {
+                waitingForKeyframe = true
+                requestIdrThrottled(force: false)
+                return
+            }
+        }
+
+        var blockBuf: CMBlockBuffer?
+        let status = avcc.withUnsafeBytes { rawPtr -> OSStatus in
+            guard let base = rawPtr.baseAddress else { return -1 }
+            var bb: CMBlockBuffer?
+            let s1 = CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault,
+                memoryBlock: nil,
+                blockLength: avcc.count,
+                blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil,
+                offsetToData: 0,
+                dataLength: avcc.count,
+                flags: 0,
+                blockBufferOut: &bb
+            )
+            guard s1 == noErr, let bb else { return s1 }
+            let s2 = CMBlockBufferReplaceDataBytes(
+                with: base,
+                blockBuffer: bb,
+                offsetIntoDestination: 0,
+                dataLength: avcc.count
+            )
+            blockBuf = bb
+            return s2
+        }
+        guard status == noErr, let blockBuf else { return }
+
+        // Immediate-display timing (`DisplayImmediately = true` ignores PTS scheduling)
+        let pts = CMTime.zero
+
+        var sampleBuf: CMSampleBuffer?
+        var sampleSize = avcc.count
+        var timing = CMSampleTimingInfo(
+            duration: .invalid,
+            presentationTimeStamp: pts,
+            decodeTimeStamp: .invalid
+        )
+        let s3 = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: blockBuf,
+            formatDescription: desc,
+            sampleCount: 1,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sampleBuf
+        )
+        guard s3 == noErr, let sampleBuf else { return }
+
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuf, createIfNecessary: true) as? [NSMutableDictionary],
+           let dict = attachments.first {
+            // Display immediately with zero presentation queue delay!
+            dict[kCMSampleAttachmentKey_DisplayImmediately] = kCFBooleanTrue
+            if !isIdr {
+                dict[kCMSampleAttachmentKey_NotSync] = kCFBooleanTrue
+            } else if needDecoderReset {
+                dict[kCMSampleBufferAttachmentKey_ResetDecoderBeforeDecoding] = kCFBooleanTrue
+            }
+        }
+
+        displayLayer.enqueue(sampleBuf)
+        if isIdr {
+            waitingForKeyframe = false
+        }
+        if !hasNotifiedFirstFrame {
+            hasNotifiedFirstFrame = true
+            stateLock.lock()
+            proMotionWanted = true
+            stateLock.unlock()
+            setProMotionActive(true)
+            onFirstFrameDisplayed?()
+        }
+    }
+
+    private func createFormatDescription(sps: Data, pps: Data) -> CMVideoFormatDescription? {
+        var desc: CMVideoFormatDescription?
+        sps.withUnsafeBytes { spsPtr in
+            pps.withUnsafeBytes { ppsPtr in
+                guard let spsBase = spsPtr.baseAddress, let ppsBase = ppsPtr.baseAddress else { return }
+                let ptrs = [spsBase.assumingMemoryBound(to: UInt8.self),
+                            ppsBase.assumingMemoryBound(to: UInt8.self)]
+                let sizes = [sps.count, pps.count]
+                CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    allocator: kCFAllocatorDefault,
+                    parameterSetCount: 2,
+                    parameterSetPointers: ptrs,
+                    parameterSetSizes: sizes,
+                    nalUnitHeaderLength: 4,
+                    formatDescriptionOut: &desc
+                )
+            }
+        }
+        return desc
+    }
+}
+
+/// Weak-free singleton target for ProMotion 120Hz `CADisplayLink` (avoids retain cycles with controller).
+private final class ProMotionTicker: NSObject {
+    static let shared = ProMotionTicker()
+    @objc func noop() {}
+}
+
+/// Interactive H.264 Remote Video Surface with native 2-finger Pinch-to-Zoom (1.0x–4.0x),
+/// 2-finger Pan (when zoomed) or 2-finger Smooth Scroll Wheel (when unzoomed), 2-finger Tap Right-Click,
+/// and exact inverse-projected video-rect coordinate + unclamped trackpad delta mapping.
+struct H264DisplayLayerView: UIViewRepresentable {
+    let controller: H264DisplayLayerController
+    @Binding var zoomScale: CGFloat
+    @Binding var panOffset: CGPoint
+    let pinchZoomEnabled: Bool
+    let resetZoomTick: Int
+    let onTouch: (_ x: Float, _ y: Float, _ relDx: Float, _ relDy: Float, _ phase: UITouch.Phase) -> Void
+    let onTwoFingerScroll: (_ dx: Int32, _ dy: Int32) -> Void
+    let onTwoFingerRightClick: () -> Void
+
+    func makeUIView(context: Context) -> TouchDisplayView {
+        let v = TouchDisplayView(controller: controller)
+        v.pinchZoomEnabled = pinchZoomEnabled
+        v.onTouch = onTouch
+        v.onTwoFingerScroll = onTwoFingerScroll
+        v.onTwoFingerRightClick = onTwoFingerRightClick
+        v.onViewportChanged = { scale, pan in
+            DispatchQueue.main.async {
+                if abs(zoomScale - scale) > 0.005 {
+                    zoomScale = scale
+                }
+                if hypot(panOffset.x - pan.x, panOffset.y - pan.y) > 0.5 {
+                    panOffset = pan
+                }
+            }
+        }
+        v.lastResetTick = resetZoomTick
+        return v
+    }
+
+    func updateUIView(_ uiView: TouchDisplayView, context: Context) {
+        uiView.pinchZoomEnabled = pinchZoomEnabled
+        uiView.onTouch = onTouch
+        uiView.onTwoFingerScroll = onTwoFingerScroll
+        uiView.onTwoFingerRightClick = onTwoFingerRightClick
+        if uiView.lastResetTick != resetZoomTick {
+            uiView.lastResetTick = resetZoomTick
+            uiView.resetZoom(animated: true)
+        } else {
+            uiView.applyExternalPanIfNeeded(panOffset)
+        }
+    }
+
+    final class TouchDisplayView: UIView, UIGestureRecognizerDelegate {
+        let controller: H264DisplayLayerController
+        var pinchZoomEnabled: Bool = true
+        var onTouch: ((Float, Float, Float, Float, UITouch.Phase) -> Void)?
+        var onTwoFingerScroll: ((Int32, Int32) -> Void)?
+        var onTwoFingerRightClick: (() -> Void)?
+        var onViewportChanged: ((CGFloat, CGPoint) -> Void)?
+        var lastResetTick: Int = 0
+
+        private var scale: CGFloat = 1.0
+        private var panOffset: CGPoint = .zero
+        private var pinchStartScale: CGFloat = 1.0
+        private var panStartOffset: CGPoint = .zero
+        private var lastTwoFingerPt: CGPoint = .zero
+        private var scrollAccumX: CGFloat = 0
+        private var scrollAccumY: CGFloat = 0
+        private var lastSingleViewPt: CGPoint? = nil
+        private weak var activeSingleTouch: UITouch? = nil
+        private var isMultiTouchGestureActive = false
+        private var twoFingerMoved = false
+
+        init(controller: H264DisplayLayerController) {
+            self.controller = controller
+            super.init(frame: .zero)
+            isMultipleTouchEnabled = true
+            clipsToBounds = true
+            backgroundColor = .black
+            layer.addSublayer(controller.displayLayer)
+
+            let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+            pinch.delegate = self
+            pinch.cancelsTouchesInView = true
+            addGestureRecognizer(pinch)
+
+            let twoFingerPan = UIPanGestureRecognizer(target: self, action: #selector(handleTwoFingerPan(_:)))
+            twoFingerPan.minimumNumberOfTouches = 2
+            twoFingerPan.maximumNumberOfTouches = 2
+            twoFingerPan.delegate = self
+            twoFingerPan.cancelsTouchesInView = true
+            addGestureRecognizer(twoFingerPan)
+
+            let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleTwoFingerTap(_:)))
+            twoFingerTap.numberOfTouchesRequired = 2
+            twoFingerTap.numberOfTapsRequired = 1
+            twoFingerTap.delegate = self
+            twoFingerTap.cancelsTouchesInView = true
+            addGestureRecognizer(twoFingerTap)
+        }
+        required init?(coder: NSCoder) { fatalError() }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            // Only combine our own pinch / two-finger pan / two-finger tap gestures;
+            // never let external overlay or system edge gestures hijack canvas touches.
+            return gestureRecognizer.view === self && otherGestureRecognizer.view === self
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                ensureDisplayLayerAttached()
+            }
+        }
+
+        private func ensureDisplayLayerAttached() {
+            if controller.displayLayer.superlayer !== layer {
+                controller.displayLayer.removeFromSuperlayer()
+                layer.insertSublayer(controller.displayLayer, at: 0)
+            }
+            if bounds.width > 0 && bounds.height > 0 {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                controller.displayLayer.bounds = bounds
+                controller.displayLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+                applyTransform(animated: false)
+                CATransaction.commit()
+            }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            ensureDisplayLayerAttached()
+        }
+
+        func resetZoom(animated: Bool) {
+            scale = 1.0
+            panOffset = .zero
+            applyTransform(animated: animated)
+            onViewportChanged?(1.0, .zero)
+        }
+
+        func applyExternalPanIfNeeded(_ targetPan: CGPoint) {
+            guard scale > 1.01 else { return }
+            guard hypot(panOffset.x - targetPan.x, panOffset.y - targetPan.y) > 0.8 else { return }
+            panOffset = targetPan
+            clampPan()
+            applyTransform(animated: false)
+        }
+
+        private func cancelActiveSingleTouch() {
+            activeSingleTouch = nil
+            lastSingleViewPt = nil
+            onTouch?(0, 0, 0, 0, .cancelled)
+        }
+
+        @objc private func handleTwoFingerTap(_ gr: UITapGestureRecognizer) {
+            if gr.state == .ended && !twoFingerMoved {
+                cancelActiveSingleTouch()
+                onTwoFingerRightClick?()
+            }
+        }
+
+        @objc private func handlePinch(_ gr: UIPinchGestureRecognizer) {
+            guard pinchZoomEnabled else { return }
+            switch gr.state {
+            case .began:
+                isMultiTouchGestureActive = true
+                twoFingerMoved = true
+                cancelActiveSingleTouch()
+                pinchStartScale = scale
+            case .changed:
+                twoFingerMoved = true
+                let nextScale = max(1.0, min(4.0, pinchStartScale * gr.scale))
+                scale = nextScale
+                if scale <= 1.01 {
+                    scale = 1.0
+                    panOffset = .zero
+                } else {
+                    clampPan()
+                }
+                applyTransform(animated: false)
+                onViewportChanged?(scale, panOffset)
+            case .ended, .cancelled, .failed:
+                if scale < 1.04 {
+                    scale = 1.0
+                    panOffset = .zero
+                    applyTransform(animated: true)
+                    onViewportChanged?(1.0, .zero)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                    self?.isMultiTouchGestureActive = false
+                    self?.twoFingerMoved = false
+                }
+            default: break
+            }
+        }
+
+        @objc private func handleTwoFingerPan(_ gr: UIPanGestureRecognizer) {
+            switch gr.state {
+            case .began:
+                isMultiTouchGestureActive = true
+                twoFingerMoved = false
+                cancelActiveSingleTouch()
+                panStartOffset = panOffset
+                lastTwoFingerPt = gr.translation(in: self)
+                scrollAccumX = 0
+                scrollAccumY = 0
+            case .changed:
+                let tr = gr.translation(in: self)
+                if hypot(tr.x, tr.y) >= 8.0 {
+                    twoFingerMoved = true
+                }
+                if pinchZoomEnabled && scale > 1.02 {
+                    panOffset = CGPoint(x: panStartOffset.x + tr.x, y: panStartOffset.y + tr.y)
+                    clampPan()
+                    applyTransform(animated: false)
+                    onViewportChanged?(scale, panOffset)
+                } else {
+                    let stepX = tr.x - lastTwoFingerPt.x
+                    let stepY = tr.y - lastTwoFingerPt.y
+                    lastTwoFingerPt = tr
+                    scrollAccumX += stepX
+                    scrollAccumY += stepY
+                    let threshold: CGFloat = 10.0
+                    var wx: Int32 = 0
+                    var wy: Int32 = 0
+                    if abs(scrollAccumY) >= threshold {
+                        let ticks = Int32(scrollAccumY / threshold)
+                        wy = ticks * 60
+                        scrollAccumY -= CGFloat(ticks) * threshold
+                    }
+                    if abs(scrollAccumX) >= threshold {
+                        let ticks = Int32(scrollAccumX / threshold)
+                        wx = -ticks * 60
+                        scrollAccumX -= CGFloat(ticks) * threshold
+                    }
+                    if wx != 0 || wy != 0 {
+                        onTwoFingerScroll?(wx, wy)
+                    }
+                }
+            case .ended, .cancelled, .failed:
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                    self?.isMultiTouchGestureActive = false
+                    self?.twoFingerMoved = false
+                }
+            default: break
+            }
+        }
+
+        private func clampPan() {
+            let maxX = max(0, bounds.width * (scale - 1.0) * 0.5)
+            let maxY = max(0, bounds.height * (scale - 1.0) * 0.5)
+            panOffset.x = min(max(-maxX, panOffset.x), maxX)
+            panOffset.y = min(max(-maxY, panOffset.y), maxY)
+        }
+
+        private func applyTransform(animated: Bool) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(!animated)
+            CATransaction.setAnimationDuration(0.20)
+            var t = CATransform3DIdentity
+            t = CATransform3DTranslate(t, panOffset.x, panOffset.y, 0)
+            t = CATransform3DScale(t, scale, scale, 1)
+            controller.displayLayer.transform = t
+            CATransaction.commit()
+        }
+
+        private func fittedVideoSize() -> (vx0: CGFloat, vy0: CGFloat, vidW: CGFloat, vidH: CGFloat) {
+            let bw = max(1, bounds.width)
+            let bh = max(1, bounds.height)
+            let aspect = max(0.3, min(4.0, controller.videoAspect))
+            let vidW: CGFloat
+            let vidH: CGFloat
+            if bw / bh > aspect {
+                vidH = bh
+                vidW = bh * aspect
+            } else {
+                vidW = bw
+                vidH = bw / aspect
+            }
+            return ((bw - vidW) * 0.5, (bh - vidH) * 0.5, max(1, vidW), max(1, vidH))
+        }
+
+        /// Maps touch point through inverse zoom/pan transform into true normalized [0..1] desktop coords!
+        private func normalizedDesktopPoint(from viewPoint: CGPoint) -> (Float, Float) {
+            let bw = max(1, bounds.width)
+            let bh = max(1, bounds.height)
+            let unzoomedX = (viewPoint.x - bw * 0.5 - panOffset.x) / max(1.0, scale) + bw * 0.5
+            let unzoomedY = (viewPoint.y - bh * 0.5 - panOffset.y) / max(1.0, scale) + bh * 0.5
+            let (vx0, vy0, vidW, vidH) = fittedVideoSize()
+            let nx = Float(max(0, min(1, (unzoomedX - vx0) / vidW)))
+            let ny = Float(max(0, min(1, (unzoomedY - vy0) / vidH)))
+            return (nx, ny)
+        }
+
+        private func dispatch(_ touches: Set<UITouch>, event: UIEvent?, phase: UITouch.Phase) {
+            if phase == .cancelled {
+                cancelActiveSingleTouch()
+                return
+            }
+            if isMultiTouchGestureActive { return }
+            // Count ONLY active touches belonging to THIS canvas view (never touches on floating
+            // mouse buttons or virtual keymap widgets, and never already-ended touches in UIEvent).
+            let selfActiveCount = event?.touches(for: self)?.filter {
+                $0.phase == .began || $0.phase == .moved || $0.phase == .stationary
+            }.count ?? touches.count
+            if selfActiveCount >= 2 {
+                cancelActiveSingleTouch()
+                return
+            }
+
+            let targetTouch: UITouch?
+            if phase == .began {
+                targetTouch = touches.first
+                activeSingleTouch = targetTouch
+            } else if let cur = activeSingleTouch, touches.contains(cur) {
+                targetTouch = cur
+            } else if activeSingleTouch == nil {
+                targetTouch = touches.first
+            } else {
+                return
+            }
+            guard let t = targetTouch else { return }
+
+            let p = t.location(in: self)
+            let (nx, ny) = normalizedDesktopPoint(from: p)
+            let (_, _, vidW, vidH) = fittedVideoSize()
+            var relDx: Float = 0
+            var relDy: Float = 0
+            if phase == .began {
+                lastSingleViewPt = p
+            } else if phase == .moved, let prev = lastSingleViewPt {
+                // Unclamped isotropic delta: works anywhere on screen including portrait letterbox margins!
+                let denomW = max(140, vidW * max(1.0, scale))
+                let denomH = max(140, vidH * max(1.0, scale))
+                relDx = Float((p.x - prev.x) / denomW)
+                relDy = Float((p.y - prev.y) / denomH)
+                lastSingleViewPt = p
+            } else {
+                activeSingleTouch = nil
+                lastSingleViewPt = nil
+            }
+            onTouch?(nx, ny, relDx, relDy, phase)
+        }
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { dispatch(touches, event: event, phase: .began) }
+        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { dispatch(touches, event: event, phase: .moved) }
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { dispatch(touches, event: event, phase: .ended) }
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { dispatch(touches, event: event, phase: .cancelled) }
+    }
+}

@@ -1,0 +1,213 @@
+#ifndef QLINK_MOBILE_H
+#define QLINK_MOBILE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct QlinkClient QlinkClient;
+
+/* Connection state codes passed to `on_state` */
+#define QLINK_STATE_CONNECTING   0
+#define QLINK_STATE_CONNECTED    1
+#define QLINK_STATE_DISCONNECTED 2
+#define QLINK_STATE_ERROR        3
+
+/* Route codes passed to `on_telemetry` */
+#define QLINK_ROUTE_LAN_DIRECT   0
+#define QLINK_ROUTE_IPV6_DIRECT  1
+#define QLINK_ROUTE_IPV4_P2P     2
+#define QLINK_ROUTE_RELAY_BACKUP 3
+
+typedef void (*QlinkOnStateFn)(
+    void *user_data,
+    int32_t state_code,
+    const char *route_utf8,
+    const char *detail_utf8
+);
+
+typedef void (*QlinkOnVideoFrameFn)(
+    void *user_data,
+    uint8_t codec,
+    bool keyframe,
+    uint32_t frame_id,
+    uint32_t rtp_ts_90k,
+    const uint8_t *data,
+    size_t len
+);
+
+typedef void (*QlinkOnAudioPcmFn)(
+    void *user_data,
+    uint32_t sample_rate,
+    uint16_t channels,
+    const int16_t *pcm,
+    size_t sample_count
+);
+
+typedef void (*QlinkOnTelemetryFn)(
+    void *user_data,
+    float rtt_ms,
+    float fps,
+    float kbps,
+    uint32_t fec_recovered,
+    int32_t route_code
+);
+
+/* Unified extensible JSON event callback: telemetry_ex, host_status, clipboard, rumble, pty_output/exit/error */
+typedef void (*QlinkOnEventJsonFn)(
+    void *user_data,
+    const char *event_json_utf8
+);
+
+typedef struct QlinkCallbacks {
+    void *user_data;
+    QlinkOnStateFn on_state;
+    QlinkOnVideoFrameFn on_video_frame;
+    QlinkOnAudioPcmFn on_audio_pcm;
+    QlinkOnTelemetryFn on_telemetry;
+} QlinkCallbacks;
+
+/* Creates a Qlink mobile client, loading or generating its permanent Ed25519 identity at `identity_path_utf8` (NULL = ephemeral). */
+QlinkClient *qlink_client_create(const char *identity_path_utf8);
+
+/* Registers or clears (pass NULL cb) the extended JSON event listener on `client`. */
+void qlink_client_set_event_callback(
+    QlinkClient *client,
+    void *user_data,
+    QlinkOnEventJsonFn cb
+);
+
+/* Writes the permanent Device ID (e.g. "QL-XXXX-XXXX-XXXX-XXXX") into `out_buf`. Returns byte length or -1. */
+int32_t qlink_client_device_id(const QlinkClient *client, char *out_buf, size_t out_cap);
+
+/* Pre-supplies or clears (NULL/empty) the remote assistance code for upcoming or active connections. */
+void qlink_client_set_assist_code(QlinkClient *client, const char *code_utf8);
+
+/* Submits an assistance code interactively in response to an `auth_challenge` JSON event. Returns 0 if sent immediately. */
+int32_t qlink_client_submit_assist_code(QlinkClient *client, const char *code_utf8);
+
+/* Connects asynchronously to `target_device_id` via `hub_ws_url` using Free-First 4-Tier routing. Returns 0 on launch. */
+int32_t qlink_client_connect(
+    QlinkClient *client,
+    const char *hub_ws_url,
+    const char *target_device_id,
+    const char *stun_addr_opt,
+    bool force_relay,
+    QlinkCallbacks callbacks
+);
+
+/* High-priority remote input injection APIs (non-blocking, safe from UI thread) */
+void qlink_client_send_mouse_abs(QlinkClient *client, float x, float y);
+void qlink_client_send_mouse_rel(QlinkClient *client, int32_t dx, int32_t dy);
+void qlink_client_send_mouse_button(QlinkClient *client, uint32_t button, bool pressed);
+void qlink_client_send_mouse_wheel(QlinkClient *client, int32_t dx, int32_t dy);
+void qlink_client_send_key(QlinkClient *client, uint32_t vk_code, uint32_t scan_code, bool pressed);
+void qlink_client_send_text(QlinkClient *client, const char *utf8_text);
+void qlink_client_send_gamepad(
+    QlinkClient *client,
+    uint32_t slot,
+    uint32_t buttons,
+    uint32_t left_trigger,
+    uint32_t right_trigger,
+    int32_t left_x,
+    int32_t left_y,
+    int32_t right_x,
+    int32_t right_y
+);
+void qlink_client_request_idr(QlinkClient *client);
+
+/* Bidirectional clipboard & microphone PCM (48kHz stereo i16 -> IMA-ADPCM) */
+void qlink_client_send_clipboard(QlinkClient *client, const char *utf8_text);
+void qlink_client_send_mic_pcm(QlinkClient *client, const int16_t *pcm, size_t sample_count);
+
+/* Host security/system/display actions */
+#define QLINK_HOST_ACTION_QUALITY            0
+#define QLINK_HOST_ACTION_LOCK               1
+#define QLINK_HOST_ACTION_PRIVACY_SCREEN     2
+#define QLINK_HOST_ACTION_MUTE_HOST          3
+#define QLINK_HOST_ACTION_SEND_WOL           4
+#define QLINK_HOST_ACTION_REBOOT             5
+#define QLINK_HOST_ACTION_SHUTDOWN           6
+#define QLINK_HOST_ACTION_TURN_OFF_MONITOR   7
+#define QLINK_HOST_ACTION_OPEN_TASK_MANAGER  8
+#define QLINK_HOST_ACTION_RESTORE_MUTE_EXIT  9
+#define QLINK_HOST_ACTION_LOCK_ON_EXIT       10
+#define QLINK_HOST_ACTION_SWITCH_DISPLAY     11
+#define QLINK_HOST_ACTION_SET_RESOLUTION     12
+#define QLINK_HOST_ACTION_LAUNCH_APP         13
+void qlink_client_send_host_command(QlinkClient *client, int32_t action, bool enabled, const char *arg_utf8);
+
+/* Resumable BLAKE3-verified File Transfer over dedicated QUIC Bi-Stream (0x03). Call off UI thread. */
+int32_t qlink_client_file_list(
+    QlinkClient *client,
+    const char *hub_ws_url,
+    const char *target_device_id,
+    const char *remote_path,
+    bool force_relay,
+    char *out_buf,
+    size_t out_cap
+);
+int64_t qlink_client_file_download(
+    QlinkClient *client,
+    const char *hub_ws_url,
+    const char *target_device_id,
+    const char *remote_path,
+    const char *local_path,
+    bool force_relay,
+    char *err_buf,
+    size_t err_cap
+);
+int64_t qlink_client_file_upload(
+    QlinkClient *client,
+    const char *hub_ws_url,
+    const char *target_device_id,
+    const char *local_path,
+    const char *remote_path,
+    bool force_relay,
+    char *err_buf,
+    size_t err_cap
+);
+
+/* Persistent ConPTY Remote Terminal over QUIC Bi-Stream (0x02). Output arrives via event JSON callback. */
+int32_t qlink_client_pty_open(
+    QlinkClient *client,
+    const char *hub_ws_url,
+    const char *target_device_id,
+    const char *session_id,
+    uint16_t cols,
+    uint16_t rows,
+    bool force_relay
+);
+int32_t qlink_client_pty_write(QlinkClient *client, const char *utf8_data);
+int32_t qlink_client_pty_resize(QlinkClient *client, uint16_t cols, uint16_t rows);
+void qlink_client_pty_close(QlinkClient *client);
+
+/* Local TCP Port Forward over QUIC Bi-Stream (0x01). Returns bound local port (>0) or negative error. */
+int32_t qlink_client_port_forward_start(
+    QlinkClient *client,
+    const char *hub_ws_url,
+    const char *target_device_id,
+    uint16_t local_port,
+    const char *remote_host,
+    uint16_t remote_port,
+    bool force_relay,
+    char *out_buf,
+    size_t out_cap
+);
+int32_t qlink_client_port_forward_stop(QlinkClient *client, uint16_t local_port);
+
+/* Disconnects the active session (keeps `QlinkClient` reusable). */
+void qlink_client_disconnect(QlinkClient *client);
+
+/* Disconnects and frees all resources owned by `QlinkClient`. */
+void qlink_client_destroy(QlinkClient *client);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* QLINK_MOBILE_H */

@@ -1,0 +1,84 @@
+syntax = "proto3";
+package qlink.signaling;
+
+// 设备永久身份与房间信令协议（跑在 WSS 之上，默认绕过系统代理防 IP 漂移）
+
+enum CandidateKind {
+  CANDIDATE_UNKNOWN = 0;
+  CANDIDATE_LAN_V4 = 1;       // Tier 0: 物理网卡局域网 IPv4（<1ms 免费直连）
+  CANDIDATE_LAN_V6 = 2;       // Tier 0: 物理网卡局域网 IPv6
+  CANDIDATE_PUBLIC_V6 = 3;    // Tier 1: 公网 IPv6（国内宽带/5G 免费直连大杀器）
+  CANDIDATE_SRFLX_V4 = 4;     // Tier 2: STUN 探测的公网映射 IPv4（UDP 打洞）
+  CANDIDATE_UPNP_V4 = 5;      // Tier 2: UPnP/PCP 映射的公网 IPv4
+  CANDIDATE_RELAY = 6;        // Tier 3: 备用中转节点（仅前三级失败时启用）
+}
+
+message Candidate {
+  CandidateKind kind = 1;
+  string addr = 2;            // "ip:port"（IPv6 带方括号 "[::1]:12345"）
+  uint32 priority = 3;        // 越高越优先
+}
+
+message RelayGrant {
+  string relay_udp_addr = 1;  // 备用 UDP 中转地址
+  string relay_tls_addr = 2;  // 备用 TLS 443 中转地址（企业禁 UDP 兜底）
+  bytes session_token = 3;    // 16 字节中转路由令牌（仅路由，无法解密 E2EE QUIC）
+  uint64 expires_at_unix = 4;
+}
+
+message RegisterHost {
+  string device_id = 1;       // Base32(Blake3(Ed25519 PubKey))，永久不变
+  bytes public_key = 2;       // 32 字节 Ed25519 公钥
+  string hostname = 3;
+  string os_name = 4;
+  uint64 timestamp_unix = 5;
+  bytes signature = 6;        // Ed25519 签名防冒充
+}
+
+message RegisterAck {
+  bool ok = 1;
+  string error = 2;
+  uint32 heartbeat_interval_sec = 3;
+  string stun_addr = 4;       // 服务端内置 STUN 地址
+}
+
+message ConnectRequest {
+  string session_id = 1;
+  string target_device_id = 2;
+  string viewer_device_id = 3;
+  bytes viewer_public_key = 4;
+  string assist_code_hash = 5; // 可选：加盐 SHA-256 远程协助码
+  repeated Candidate candidates = 6;
+  bytes probe_key = 7;         // 32 字节临时打洞探测鉴权密钥
+  bool force_relay = 8;        // 默认 false（优先免费直连/P2P）
+}
+
+message ConnectResponse {
+  string session_id = 1;
+  bool accepted = 2;
+  string error = 3;
+  bytes host_public_key = 4;
+  repeated Candidate candidates = 5;
+  RelayGrant relay_grant = 6;  // 由 Hub 签发的备用中转凭证
+}
+
+message CandidateTrickle {
+  string session_id = 1;
+  string to_device_id = 2;
+  Candidate candidate = 3;
+}
+
+message Ping { uint64 ts_ms = 1; }
+message Pong { uint64 ts_ms = 1; }
+
+message SignalEnvelope {
+  oneof body {
+    RegisterHost register_host = 1;
+    RegisterAck register_ack = 2;
+    ConnectRequest connect_request = 3;
+    ConnectResponse connect_response = 4;
+    CandidateTrickle candidate_trickle = 5;
+    Ping ping = 6;
+    Pong pong = 7;
+  }
+}

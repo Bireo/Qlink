@@ -1,0 +1,31 @@
+[package]
+name = "qlink-advanced"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Qlink Phase 4 Game-Grade & Security Suite: ViGEmBus Virtual Gamepad + Rumble, XInput Poller, Crash-Safe Privacy Screen, Salted BLAKE3 Assist Auth, Wake-on-LAN, Lock Workstation"
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+hex.workspace = true
+qlink-proto.workspace = true
+rand.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Shutdown",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+qlink-core.workspace = true
+qlink-hub.workspace = true
+qlink-media.workspace = true
+qlink-net.workspace = true

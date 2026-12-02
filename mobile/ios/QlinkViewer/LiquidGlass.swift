@@ -1,0 +1,881 @@
+import SwiftUI
+import UIKit
+
+/// iOS 16-compatible selective corner rounding shape (replaces iOS 17+ UnevenRoundedRectangle).
+struct SelectiveCornerShape: Shape {
+    let corners: UIRectCorner
+    let radius: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let p = UIBezierPath(
+            roundedRect: rect,
+            byRoundingCorners: corners,
+            cornerRadii: CGSize(width: radius, height: radius)
+        )
+        return Path(p.cgPath)
+    }
+}
+
+/// Authentic iOS 26 Liquid Glass styling using Apple's official `.glassEffect` API
+/// on Xcode 26 / iOS 26+ with optical specular fallback on iOS 16–18.
+struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let tint: Color
+    let interactive: Bool
+
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            content
+                .glassEffect(
+                    interactive ? .regular.interactive() : .regular,
+                    in: shape
+                )
+        } else {
+            fallbackGlass(content)
+        }
+        #else
+        fallbackGlass(content)
+        #endif
+    }
+
+    private func fallbackGlass(_ content: Content) -> some View {
+        content
+            .background {
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    shape.fill(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(0.68),
+                                Color(red: 0.93, green: 0.95, blue: 0.99).opacity(0.56),
+                                tint.opacity(0.09)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                }
+            }
+            .overlay {
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(0.96),
+                            Color.white.opacity(0.46),
+                            Color(red: 0.68, green: 0.77, blue: 0.94).opacity(0.52)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1.15
+                )
+            }
+            .shadow(color: Color.black.opacity(0.09), radius: 18, x: 0, y: 8)
+            .shadow(color: Color.black.opacity(0.04), radius: 3, x: 0, y: 1)
+    }
+}
+
+/// Dark-surface native iOS 26 Liquid Glass modifier for remote desktop floating HUD/controls.
+struct DarkLiquidGlassModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let interactive: Bool
+
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            content
+                .glassEffect(
+                    interactive
+                        ? .regular.tint(Color.black.opacity(0.32)).interactive()
+                        : .regular.tint(Color.black.opacity(0.32)),
+                    in: shape
+                )
+        } else {
+            fallbackDarkGlass(content)
+        }
+        #else
+        fallbackDarkGlass(content)
+        #endif
+    }
+
+    private func fallbackDarkGlass(_ content: Content) -> some View {
+        content
+            .background(.ultraThinMaterial, in: shape)
+            .overlay {
+                shape.strokeBorder(Color.white.opacity(0.20), lineWidth: 0.9)
+            }
+            .shadow(color: Color.black.opacity(0.28), radius: 10, x: 0, y: 4)
+            .environment(\.colorScheme, .dark)
+    }
+}
+
+/// Wraps grouped controls in Apple's official iOS 26 `GlassEffectContainer` for smooth glass morphing.
+struct AdaptiveGlassContainer<Content: View>: View {
+    var spacing: CGFloat = 12
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content()
+            }
+        } else {
+            content()
+        }
+        #else
+        content()
+        #endif
+    }
+}
+
+extension View {
+    func liquidGlass<S: InsettableShape>(
+        in shape: S,
+        tint: Color = Color(red: 0.18, green: 0.47, blue: 1.0),
+        interactive: Bool = true
+    ) -> some View {
+        modifier(LiquidGlassModifier(shape: shape, tint: tint, interactive: interactive))
+    }
+
+    func liquidGlassCapsule(interactive: Bool = true) -> some View {
+        liquidGlass(in: Capsule(), interactive: interactive)
+    }
+
+    func liquidGlassCircle(interactive: Bool = true) -> some View {
+        liquidGlass(in: Circle(), interactive: interactive)
+    }
+
+    func darkLiquidGlass<S: InsettableShape>(
+        in shape: S,
+        interactive: Bool = true
+    ) -> some View {
+        modifier(DarkLiquidGlassModifier(shape: shape, interactive: interactive))
+    }
+
+    /// Applies Apple's soft rounded typography (SF Pro Rounded) on iOS 16.1+ while staying iOS 16.0-safe.
+    @ViewBuilder
+    func applyRoundedFont() -> some View {
+        if #available(iOS 16.1, *) {
+            self.fontDesign(.rounded)
+        } else {
+            self
+        }
+    }
+}
+
+/// Circular Liquid Glass Back / Icon button matching iOS 26 screenshots.
+struct LiquidGlassBackButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "chevron.left")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(Color(red: 0.10, green: 0.12, blue: 0.18))
+                .frame(width: 42, height: 42)
+                .liquidGlassCircle()
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Tactile Apple spring press button style.
+struct AppleSpringButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
+            .opacity(configuration.isPressed ? 0.92 : 1.0)
+            .animation(.spring(response: 0.24, dampingFraction: 0.72), value: configuration.isPressed)
+    }
+}
+
+/// Animated sonar pulse online status dot.
+struct OnlinePulseDot: View {
+    let online: Bool
+    var size: CGFloat = 7
+    @State private var pulsing = false
+
+    var body: some View {
+        ZStack {
+            if online {
+                Circle()
+                    .fill(Color(red: 0.19, green: 0.82, blue: 0.35).opacity(pulsing ? 0 : 0.48))
+                    .frame(width: size, height: size)
+                    .scaleEffect(pulsing ? 2.3 : 1.0)
+            }
+            Circle()
+                .fill(online ? Color(red: 0.19, green: 0.82, blue: 0.35) : Color(red: 0.56, green: 0.60, blue: 0.66))
+                .frame(width: size, height: size)
+        }
+        .onAppear {
+            guard online else { return }
+            withAnimation(.easeOut(duration: 1.9).repeatForever(autoreverses: false)) {
+                pulsing = true
+            }
+        }
+    }
+}
+
+/// Official Qlink 3D mascot brand icon — automatically adapts to Light & Dark mode via Asset Catalog.
+struct QlinkLogoView: View {
+    let size: CGFloat
+    var darkStyle: Bool? = nil
+    var animated: Bool = true
+
+    @Environment(\.colorScheme) private var systemColorScheme
+    @State private var floatUp = false
+
+    private var useDark: Bool {
+        darkStyle ?? (systemColorScheme == .dark)
+    }
+
+    var body: some View {
+        let radius = size * 0.23
+        Image("QlinkLogo")
+            .resizable()
+            .interpolation(.high)
+            .aspectRatio(contentMode: .fill)
+            .frame(width: size, height: size)
+            .environment(\.colorScheme, useDark ? .dark : .light)
+            .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .strokeBorder(useDark ? Color.white.opacity(0.14) : Color.black.opacity(0.08), lineWidth: 0.8)
+            )
+            .shadow(color: Color.black.opacity(useDark ? 0.34 : 0.14), radius: 10, x: 0, y: 5)
+            .offset(y: animated && floatUp ? -1.8 : 0)
+            .animation(.easeInOut(duration: 0.24), value: useDark)
+            .onAppear {
+                guard animated else { return }
+                withAnimation(.easeInOut(duration: 2.2).repeatForever(autoreverses: true)) {
+                    floatUp = true
+                }
+            }
+    }
+}
+
+/// Crisp procedural Windows 11 silk bloom (PC) and modern iPhone/Android silhouette (Mobile) card artwork.
+struct DeviceWallpaperArt: View {
+    let isDesktop: Bool
+    let online: Bool
+
+    var body: some View {
+        GeometryReader { geo in
+            if isDesktop {
+                ZStack {
+                    LinearGradient(
+                        colors: online
+                            ? [Color(red: 0.02, green: 0.06, blue: 0.16), Color(red: 0.04, green: 0.14, blue: 0.37), Color(red: 0.01, green: 0.04, blue: 0.11)]
+                            : [Color(red: 0.13, green: 0.16, blue: 0.22), Color(red: 0.19, green: 0.23, blue: 0.30), Color(red: 0.11, green: 0.14, blue: 0.19)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    let dim = min(geo.size.width, geo.size.height)
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: [online ? Color(red: 0.25, green: 0.65, blue: 1.0) : Color(red: 0.46, green: 0.52, blue: 0.62), .clear],
+                                center: .center,
+                                startRadius: 2,
+                                endRadius: dim * 0.72
+                            )
+                        )
+                        .frame(width: dim * 1.35, height: dim * 1.35)
+                        .offset(x: -dim * 0.16, y: -dim * 0.08)
+
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: [online ? Color(red: 0.11, green: 0.36, blue: 1.0) : Color(red: 0.32, green: 0.38, blue: 0.48), .clear],
+                                center: .center,
+                                startRadius: 2,
+                                endRadius: dim * 0.65
+                            )
+                        )
+                        .frame(width: dim * 1.2, height: dim * 1.2)
+                        .offset(x: dim * 0.18, y: dim * 0.14)
+
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: [online ? Color(red: 0.48, green: 0.84, blue: 1.0).opacity(0.85) : Color.white.opacity(0.24), .clear],
+                                center: .center,
+                                startRadius: 1,
+                                endRadius: dim * 0.45
+                            )
+                        )
+                        .frame(width: dim * 0.85, height: dim * 0.85)
+                        .offset(x: 0, y: -dim * 0.05)
+                }
+            } else {
+                ZStack {
+                    LinearGradient(
+                        colors: [Color(red: 0.84, green: 0.91, blue: 0.99), Color(red: 0.75, green: 0.85, blue: 0.98)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    let pw = geo.size.width * 0.34
+                    let ph = geo.size.height * 0.82
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color(red: 0.40, green: 0.67, blue: 1.0), Color(red: 0.18, green: 0.44, blue: 0.96)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: pw, height: ph)
+                        .overlay(alignment: .top) {
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.white.opacity(0.35))
+                                .frame(width: max(8, pw - 8), height: ph * 0.38)
+                                .padding(.top, 4)
+                        }
+                }
+            }
+        }
+        .clipped()
+    }
+}
+
+/// Decodes and downsamples base64 PC desktop wallpaper JPEG/PNG asynchronously off the Main Thread
+/// with bounded memory limits so device lists never hitch or freeze the UI thread.
+private final class WallpaperDecodeCache {
+    static let shared = WallpaperDecodeCache()
+    private let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 24
+        c.totalCostLimit = 16 * 1024 * 1024
+        return c
+    }()
+    private let decodeQueue = DispatchQueue(label: "io.qlink.ios.wallpaper.decode", qos: .utility)
+
+    private func cacheKey(for raw: String) -> NSString {
+        NSString(string: String(raw.prefix(64)) + "_\(raw.count)")
+    }
+
+    func cachedImage(for dataUri: String?) -> UIImage? {
+        guard let raw = dataUri, !raw.isEmpty else { return nil }
+        return cache.object(forKey: cacheKey(for: raw))
+    }
+
+    func decodeAsync(dataUri: String?, completion: @escaping @Sendable (UIImage?) -> Void) {
+        guard let raw = dataUri, !raw.isEmpty else {
+            completion(nil)
+            return
+        }
+        let key = cacheKey(for: raw)
+        if let hit = cache.object(forKey: key) {
+            completion(hit)
+            return
+        }
+        decodeQueue.async { [weak self] in
+            guard let self else { return }
+            let b64: String
+            if let comma = raw.firstIndex(of: ",") {
+                b64 = String(raw[raw.index(after: comma)...])
+            } else {
+                b64 = raw
+            }
+            guard let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
+                  let rawImg = UIImage(data: data) else {
+                completion(nil)
+                return
+            }
+            // Downsample large desktop wallpapers (e.g. 1080p/4K) to card-friendly thumbnail size
+            let maxDim: CGFloat = 480
+            let img: UIImage
+            let maxSide = max(rawImg.size.width, rawImg.size.height)
+            if maxSide > maxDim {
+                let scale = maxDim / maxSide
+                let targetSize = CGSize(width: rawImg.size.width * scale, height: rawImg.size.height * scale)
+                let renderer = UIGraphicsImageRenderer(size: targetSize)
+                img = renderer.image { _ in
+                    rawImg.draw(in: CGRect(origin: .zero, size: targetSize))
+                }
+            } else {
+                img = rawImg
+            }
+            let cost = Int(img.size.width * img.size.height * img.scale * img.scale * 4)
+            self.cache.setObject(img, forKey: key, cost: cost)
+            completion(img)
+        }
+    }
+}
+
+struct DeviceRealWallpaperView: View {
+    let wallpaperB64: String?
+    let isDesktop: Bool
+    let online: Bool
+    @State private var decodedImage: UIImage?
+
+    var body: some View {
+        let activeImage = decodedImage ?? WallpaperDecodeCache.shared.cachedImage(for: wallpaperB64)
+        GeometryReader { geo in
+            if let img = activeImage {
+                ZStack {
+                    Image(uiImage: img)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .saturation(online ? 1.0 : 0.25)
+                        .brightness(online ? 0.0 : -0.18)
+                        .clipped()
+                    LinearGradient(
+                        colors: [Color.black.opacity(0.06), Color.black.opacity(0.28)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+            } else {
+                DeviceWallpaperArt(isDesktop: isDesktop, online: online)
+            }
+        }
+        .clipped()
+        .task(id: wallpaperB64) {
+            if let hit = WallpaperDecodeCache.shared.cachedImage(for: wallpaperB64) {
+                decodedImage = hit
+                return
+            }
+            let uri = wallpaperB64
+            let img: UIImage? = await withCheckedContinuation { cont in
+                WallpaperDecodeCache.shared.decodeAsync(dataUri: uri) { result in
+                    cont.resume(returning: result)
+                }
+            }
+            if !Task.isCancelled {
+                decodedImage = img
+            }
+        }
+    }
+}
+
+/// Minimalist compact UU-Remote style orbital connecting & loading animation.
+struct UuOrbitalLoaderView: View {
+    let title: String
+    let subtitle: String
+    var logoSize: CGFloat = 34
+
+    @State private var spin = false
+    @State private var pulse1 = false
+    @State private var pulse2 = false
+
+    var body: some View {
+        VStack(spacing: 8) {
+            ZStack {
+                Circle()
+                    .stroke(Color(red: 0.0, green: 0.478, blue: 1.0).opacity(pulse1 ? 0.0 : 0.40), lineWidth: 1.4)
+                    .frame(width: logoSize + 18, height: logoSize + 18)
+                    .scaleEffect(pulse1 ? 1.36 : 0.94)
+
+                Circle()
+                    .stroke(Color(red: 0.22, green: 0.72, blue: 1.0).opacity(pulse2 ? 0.0 : 0.34), lineWidth: 1.2)
+                    .frame(width: logoSize + 18, height: logoSize + 18)
+                    .scaleEffect(pulse2 ? 1.36 : 0.94)
+
+                Circle()
+                    .stroke(Color.white.opacity(0.14), lineWidth: 2.1)
+                    .frame(width: logoSize + 22, height: logoSize + 22)
+
+                Circle()
+                    .trim(from: 0.0, to: 0.28)
+                    .stroke(
+                        AngularGradient(
+                            colors: [Color(red: 0.0, green: 0.478, blue: 1.0), Color(red: 0.28, green: 0.78, blue: 1.0)],
+                            center: .center
+                        ),
+                        style: StrokeStyle(lineWidth: 2.3, lineCap: .round)
+                    )
+                    .frame(width: logoSize + 22, height: logoSize + 22)
+                    .rotationEffect(.degrees(spin ? 360 : 0))
+
+                QlinkLogoView(size: logoSize, darkStyle: true, animated: true)
+            }
+            .frame(width: logoSize + 30, height: logoSize + 30)
+
+            if !title.isEmpty {
+                Text(title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+            }
+            if !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.white.opacity(0.74))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+            }
+        }
+        .onAppear {
+            withAnimation(.linear(duration: 1.1).repeatForever(autoreverses: false)) {
+                spin = true
+            }
+            withAnimation(.easeOut(duration: 2.0).repeatForever(autoreverses: false)) {
+                pulse1 = true
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                withAnimation(.easeOut(duration: 2.0).repeatForever(autoreverses: false)) {
+                    pulse2 = true
+                }
+            }
+        }
+    }
+}
+
+/// UU-Remote style sleek modeled mouse button icon (highlights Left / Middle / Right without any text).
+struct UuMouseButtonIcon: View {
+    enum Zone { case left, middle, right }
+    let zone: Zone
+    var size: CGFloat = 24
+
+    var body: some View {
+        let w = size * 0.72
+        let h = size
+        let accent = Color(red: 0.22, green: 0.74, blue: 1.0)
+
+        ZStack {
+            // Outer sculpted mouse body shell
+            RoundedRectangle(cornerRadius: w * 0.48, style: .continuous)
+                .fill(Color.white.opacity(0.14))
+                .frame(width: w, height: h)
+
+            // Top button halves clipped inside the mouse body
+            VStack(spacing: 0) {
+                HStack(spacing: 1.2) {
+                    Rectangle()
+                        .fill(zone == .left ? accent : Color.white.opacity(0.20))
+                    Rectangle()
+                        .fill(zone == .right ? accent : Color.white.opacity(0.20))
+                }
+                .frame(height: h * 0.44)
+                Rectangle()
+                    .fill(Color.white.opacity(0.08))
+            }
+            .frame(width: w, height: h)
+            .clipShape(RoundedRectangle(cornerRadius: w * 0.48, style: .continuous))
+
+            // Subtle horizontal waist divider
+            Rectangle()
+                .fill(Color.black.opacity(0.32))
+                .frame(width: w, height: 1.0)
+                .offset(y: -h * 0.06)
+
+            // Center scroll wheel pill (highlighted bright when .middle)
+            Capsule()
+                .fill(zone == .middle ? accent : Color.white.opacity(0.85))
+                .frame(width: max(2.6, w * 0.20), height: h * 0.23)
+                .shadow(color: zone == .middle ? accent.opacity(0.65) : .clear, radius: 3)
+                .offset(y: -h * 0.22)
+
+            // Crisp outer rim
+            RoundedRectangle(cornerRadius: w * 0.48, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.72), lineWidth: 1.2)
+                .frame(width: w, height: h)
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// Pure minimalist 4-bar network signal indicator (shown when detailed HUD stats are OFF).
+struct NetworkSignalBarsView: View {
+    let connected: Bool
+    let rttMs: Float
+
+    private var activeBars: Int {
+        guard connected else { return 1 }
+        if rttMs <= 0 || rttMs < 35 { return 4 }
+        if rttMs < 85 { return 3 }
+        if rttMs < 160 { return 2 }
+        return 1
+    }
+
+    private var barColor: Color {
+        guard connected else { return Color(red: 1.0, green: 0.62, blue: 0.04) }
+        switch activeBars {
+        case 4: return Color(red: 0.19, green: 0.82, blue: 0.35)
+        case 3: return Color(red: 0.52, green: 0.85, blue: 0.24)
+        case 2: return Color(red: 1.0, green: 0.62, blue: 0.04)
+        default: return Color(red: 1.0, green: 0.27, blue: 0.23)
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 2.2) {
+            ForEach(1...4, id: \.self) { idx in
+                RoundedRectangle(cornerRadius: 1.2, style: .continuous)
+                    .fill(idx <= activeBars ? barColor : Color.white.opacity(0.26))
+                    .frame(width: 3.0, height: CGFloat(4 + idx * 3))
+            }
+        }
+        .frame(height: 16, alignment: .bottom)
+    }
+}
+
+/// Exact Image-2 pure-black connecting overlay with rotating white dual-arc spinner, small Chinese status, & "退出远控" pill.
+struct IOSBlackConnectingOverlay: View {
+    let statusText: String
+    var showReconnect: Bool = false
+    var onReconnect: (() -> Void)? = nil
+    let onExit: () -> Void
+    @State private var spinning = false
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 0) {
+                Spacer()
+                ZStack {
+                    Circle()
+                        .trim(from: 0.04, to: 0.42)
+                        .stroke(Color.white, style: StrokeStyle(lineWidth: 2.8, lineCap: .round))
+                    Circle()
+                        .trim(from: 0.54, to: 0.92)
+                        .stroke(Color.white, style: StrokeStyle(lineWidth: 2.8, lineCap: .round))
+                }
+                .frame(width: 34, height: 34)
+                .rotationEffect(.degrees(spinning ? 360 : 0))
+                .onAppear {
+                    withAnimation(.linear(duration: 1.0).repeatForever(autoreverses: false)) {
+                        spinning = true
+                    }
+                }
+
+                Text(statusText.isEmpty ? "优化连接路径..." : statusText)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.86))
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 14)
+                    .padding(.horizontal, 28)
+
+                Spacer()
+
+                VStack(spacing: 10) {
+                    if showReconnect, let onReconnect {
+                        Button(action: onReconnect) {
+                            Text("重新连接")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 136, height: 40)
+                                .background(Color(red: 0.0, green: 0.48, blue: 1.0), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button(action: onExit) {
+                        Text("退出远控")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 136, height: 40)
+                            .background(Color(white: 0.22), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.bottom, 72)
+            }
+        }
+    }
+}
+
+/// Native Windows 11 scale dynamic virtual cursor (compact, crisp, animated loading states, minimal obstruction).
+/// `shapeId`: 0=Arrow, 1=IBeam, 2=Hand, 3=Wait(animated), 4=Crosshair, 5=SizeNS, 6=SizeWE, 7=SizeNWSE, 8=SizeNESW,
+/// 9=SizeAll, 10=No, 11=AppStarting(arrow+animated ring), 12=MiddleClickAutoScroll
+struct RemoteCursorArrowView: View {
+    var shapeId: Int = 0
+    var isDragging: Bool = false
+    @State private var spinBusy = false
+
+    var hotspotOffset: CGSize {
+        switch shapeId {
+        case 0: return CGSize(width: 5.5, height: 7.5)
+        case 2: return CGSize(width: 2.0, height: 6.5)
+        case 11: return CGSize(width: 9.0, height: 7.5)
+        default: return .zero
+        }
+    }
+
+    private var arrowPath: Path {
+        Path { p in
+            p.move(to: CGPoint(x: 0.8, y: 0.8))
+            p.addLine(to: CGPoint(x: 0.8, y: 13.8))
+            p.addLine(to: CGPoint(x: 3.9, y: 10.9))
+            p.addLine(to: CGPoint(x: 6.2, y: 15.6))
+            p.addLine(to: CGPoint(x: 7.8, y: 14.8))
+            p.addLine(to: CGPoint(x: 5.5, y: 10.1))
+            p.addLine(to: CGPoint(x: 10.0, y: 10.1))
+            p.closeSubpath()
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            switch shapeId {
+            case 1: // Slim native Windows 11 I-Beam
+                ZStack {
+                    Path { p in
+                        p.move(to: CGPoint(x: 2.5, y: 1.0)); p.addLine(to: CGPoint(x: 8.5, y: 1.0))
+                        p.move(to: CGPoint(x: 5.5, y: 1.0)); p.addLine(to: CGPoint(x: 5.5, y: 14.5))
+                        p.move(to: CGPoint(x: 2.5, y: 14.5)); p.addLine(to: CGPoint(x: 8.5, y: 14.5))
+                    }
+                    .stroke(Color.white.opacity(0.92), style: StrokeStyle(lineWidth: 2.6, lineCap: .round))
+                    Path { p in
+                        p.move(to: CGPoint(x: 2.5, y: 1.0)); p.addLine(to: CGPoint(x: 8.5, y: 1.0))
+                        p.move(to: CGPoint(x: 5.5, y: 1.0)); p.addLine(to: CGPoint(x: 5.5, y: 14.5))
+                        p.move(to: CGPoint(x: 2.5, y: 14.5)); p.addLine(to: CGPoint(x: 8.5, y: 14.5))
+                    }
+                    .stroke(Color.black.opacity(0.92), style: StrokeStyle(lineWidth: 1.15, lineCap: .round))
+                }
+                .frame(width: 11, height: 15.5)
+
+            case 2: // Compact refined Windows 11 pointing hand
+                Image(systemName: "hand.point.up.left.fill")
+                    .font(.system(size: 13.5, weight: .regular))
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.95), radius: 0.65, x: 0, y: 0)
+                    .shadow(color: .black.opacity(0.4), radius: 1.2, x: 0.3, y: 0.7)
+
+            case 3: // Smoothly animated Windows 11 Busy / Wait spinner
+                ZStack {
+                    Circle().stroke(Color.white.opacity(0.28), lineWidth: 2.0)
+                    Circle()
+                        .trim(from: 0.0, to: 0.72)
+                        .stroke(
+                            AngularGradient(
+                                colors: [Color(red: 0.08, green: 0.52, blue: 1.0), Color(red: 0.35, green: 0.78, blue: 1.0)],
+                                center: .center
+                            ),
+                            style: StrokeStyle(lineWidth: 2.0, lineCap: .round)
+                        )
+                        .rotationEffect(.degrees(spinBusy ? 360 : 0))
+                }
+                .frame(width: 13, height: 13)
+                .onAppear {
+                    spinBusy = false
+                    withAnimation(.linear(duration: 0.85).repeatForever(autoreverses: false)) {
+                        spinBusy = true
+                    }
+                }
+
+            case 4: // Fine Crosshair
+                ZStack {
+                    Path { p in
+                        p.move(to: CGPoint(x: 7, y: 0.5)); p.addLine(to: CGPoint(x: 7, y: 13.5))
+                        p.move(to: CGPoint(x: 0.5, y: 7)); p.addLine(to: CGPoint(x: 13.5, y: 7))
+                    }
+                    .stroke(Color.white.opacity(0.9), lineWidth: 2.2)
+                    Path { p in
+                        p.move(to: CGPoint(x: 7, y: 0.5)); p.addLine(to: CGPoint(x: 7, y: 13.5))
+                        p.move(to: CGPoint(x: 0.5, y: 7)); p.addLine(to: CGPoint(x: 13.5, y: 7))
+                    }
+                    .stroke(Color.black.opacity(0.92), lineWidth: 1.0)
+                }
+                .frame(width: 14, height: 14)
+
+            case 5, 6, 7, 8: // Slim Resize double-arrows (NS, WE, NWSE, NESW)
+                let deg: Double = (shapeId == 5) ? 0 : (shapeId == 6 ? 90 : (shapeId == 7 ? -45 : 45))
+                Image(systemName: "arrow.up.and.down")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .rotationEffect(.degrees(deg))
+                    .shadow(color: .black.opacity(0.95), radius: 0.7, x: 0, y: 0)
+
+            case 9: // Slim 4-way Move / SizeAll
+                Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.95), radius: 0.7, x: 0, y: 0)
+
+            case 10: // Compact Forbidden / No
+                Image(systemName: "nosign")
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundStyle(Color(red: 0.92, green: 0.22, blue: 0.22))
+                    .background(Color.white.opacity(0.95).clipShape(Circle()).padding(1.5))
+
+            case 11: // AppStarting: compact arrow + animated mini blue spinner
+                HStack(alignment: .top, spacing: 1) {
+                    arrowPath
+                        .fill(Color.white)
+                        .overlay(arrowPath.stroke(Color.black.opacity(0.9), lineWidth: 0.9))
+                        .frame(width: 11, height: 16.5, alignment: .topLeading)
+                    ZStack {
+                        Circle().stroke(Color.white.opacity(0.28), lineWidth: 1.5)
+                        Circle()
+                            .trim(from: 0.0, to: 0.7)
+                            .stroke(Color(red: 0.14, green: 0.58, blue: 1.0), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                            .rotationEffect(.degrees(spinBusy ? 360 : 0))
+                    }
+                    .frame(width: 9, height: 9)
+                    .padding(.top, 1)
+                }
+                .onAppear {
+                    spinBusy = false
+                    withAnimation(.linear(duration: 0.85).repeatForever(autoreverses: false)) {
+                        spinBusy = true
+                    }
+                }
+
+            case 12: // Middle-Click Auto-Scroll Compass (native Windows middle-button icon)
+                ZStack {
+                    Circle()
+                        .fill(Color.white.opacity(0.86))
+                        .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 0.9))
+                        .frame(width: 17, height: 17)
+                    Circle()
+                        .fill(Color.black.opacity(0.85))
+                        .frame(width: 2.6, height: 2.6)
+                    Image(systemName: "arrowtriangle.up.fill").font(.system(size: 3.4)).foregroundStyle(.black.opacity(0.82)).offset(y: -5.2)
+                    Image(systemName: "arrowtriangle.down.fill").font(.system(size: 3.4)).foregroundStyle(.black.opacity(0.82)).offset(y: 5.2)
+                    Image(systemName: "arrowtriangle.left.fill").font(.system(size: 3.4)).foregroundStyle(.black.opacity(0.82)).offset(x: -5.2)
+                    Image(systemName: "arrowtriangle.right.fill").font(.system(size: 3.4)).foregroundStyle(.black.opacity(0.82)).offset(x: 5.2)
+                }
+
+            default: // Compact native Windows 11 crisp arrow
+                arrowPath
+                    .fill(Color.white)
+                    .overlay(
+                        arrowPath.stroke(
+                            isDragging ? Color(red: 0.08, green: 0.52, blue: 1.0) : Color.black.opacity(0.9),
+                            lineWidth: isDragging ? 1.1 : 0.9
+                        )
+                    )
+                    .frame(width: 11.5, height: 16.5, alignment: .topLeading)
+            }
+        }
+        .shadow(color: .black.opacity(0.32), radius: 1.0, x: 0.25, y: 0.5)
+        .allowsHitTesting(false)
+    }
+}
+
+/// Smooth shimmer skeleton card for initial device list load.
+struct DeviceCardSkeletonView: View {
+    @State private var shimmer = false
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Rectangle()
+                .fill(Color(red: 0.90, green: 0.92, blue: 0.95))
+                .frame(width: 136, height: 92)
+                .clipShape(SelectiveCornerShape(corners: [.topLeft, .bottomLeft], radius: 16))
+            VStack(alignment: .leading, spacing: 10) {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color(red: 0.90, green: 0.92, blue: 0.95))
+                    .frame(width: 112, height: 15)
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(Color(red: 0.93, green: 0.94, blue: 0.96))
+                    .frame(width: 82, height: 11)
+            }
+            .padding(.horizontal, 14)
+            Spacer()
+        }
+        .frame(height: 92)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .opacity(shimmer ? 0.52 : 1.0)
+        .onAppear {
+            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                shimmer = true
+            }
+        }
+    }
+}

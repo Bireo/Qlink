@@ -1,0 +1,4 @@
+module QlinkCore {
+    header "qlink_mobile.h"
+    export *
+}

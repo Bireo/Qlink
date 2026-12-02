@@ -1,0 +1,48 @@
+name: Qlink
+options:
+  bundleIdPrefix: io.qlink
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  Qlink:
+    type: application
+    platform: iOS
+    sources:
+      - path: QlinkViewer
+        excludes:
+          - Info.plist
+    info:
+      path: QlinkViewer/Info.plist
+      properties:
+        CFBundleDevelopmentRegion: zh_CN
+        CFBundleDisplayName: "Qlink 远程"
+        CFBundleShortVersionString: "1.1.2"
+        CFBundleVersion: "10102"
+        LSRequiresIPhoneOS: true
+        UIUserInterfaceStyle: Light
+        NSLocalNetworkUsageDescription: "Qlink 使用本地网络优先建立免费超低延迟局域网直连远程控制。"
+        NSCameraUsageDescription: "Qlink 需要使用相机扫描电脑端登录二维码，以安全授权电脑端登录您的账号。"
+        NSMicrophoneUsageDescription: "Qlink 需要使用麦克风将您的语音低延迟实时传输至被控电脑。"
+        UIBackgroundModes:
+          - audio
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.qlink.ios
+        PRODUCT_NAME: Qlink
+        MARKETING_VERSION: "1.1.2"
+        CURRENT_PROJECT_VERSION: "10102"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_VERSION: "5.9"
+        SWIFT_INCLUDE_PATHS: "$(PROJECT_DIR)/QlinkCore"
+        LIBRARY_SEARCH_PATHS: "$(PROJECT_DIR)/libs"
+        OTHER_LDFLAGS: "-lqlink_mobile_ffi -lresolv"
+        ENABLE_BITCODE: NO
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO

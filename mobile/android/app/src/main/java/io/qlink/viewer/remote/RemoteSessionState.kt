@@ -1,0 +1,457 @@
+package io.qlink.viewer.remote
+
+import android.content.Context
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import io.qlink.viewer.QlinkNative
+import org.json.JSONArray
+import org.json.JSONObject
+
+enum class ControlInputMode { TOUCH, MOUSE_POINTER }
+enum class QualityPreset(val label: String, val subLabel: String, val bitrateKbps: Int, val isAuto: Boolean) {
+    AUTO("自动", "--", 8000, true),
+    HD("高清", "8M", 8000, false),
+    UHD("超清", "14M", 14000, false),
+    ORIGINAL("原画", "30M", 30000, false),
+}
+enum class PrivacyMode(val code: Int, val label: String) {
+    OFF(0, "不启用"),
+    MONITOR_OFF(1, "关闭显示屏"),
+    PRIVACY_SCREEN(2, "隐私屏保"),
+}
+enum class AutoHideToolbarMode(val label: String) {
+    NEVER("不隐藏"),
+    FULLSCREEN("全屏隐藏"),
+    ALWAYS("始终隐藏"),
+}
+
+data class RemoteDisplayItem(
+    val index: Int,
+    val deviceName: String,
+    val friendlyName: String,
+    val width: Int,
+    val height: Int,
+    val refreshHz: Int,
+    val scalePct: Int,
+    val isPrimary: Boolean,
+    val isVirtual: Boolean,
+)
+
+data class ExtendedTelemetry(
+    val routeName: String = "连接中",
+    val rttMs: Float = 0f,
+    val frameDelayMs: Float = 0f,
+    val fps: Float = 0f,
+    val kbps: Float = 0f,
+    val lossPct: Float = 0f,
+    val fecRecovered: Int = 0,
+    val bytesRxTotal: Long = 0L,
+    val connectedSecs: Long = 0L,
+    val hostIp: String = "-",
+    val clientIp: String = "-",
+    val codecName: String = "H264",
+    val captureMode: String = "DXGI",
+    val resolutionLabel: String = "1080P",
+    val networkTypeLabel: String = "Wi-Fi",
+)
+
+data class QuickLaunchApp(
+    val id: String,
+    val name: String,
+    val command: String,
+)
+
+data class ActivePortForward(
+    val localPort: Int,
+    val remoteHost: String,
+    val remotePort: Int,
+    val summary: String,
+)
+
+/**
+ * Single source of truth for the active remote desktop session & persisted user preferences.
+ * Dispatches real commands through QlinkNative to the Windows Host.
+ */
+class RemoteSessionController(
+    context: Context,
+    val nativeClient: QlinkNative,
+) {
+    private val prefs = context.getSharedPreferences("qlink_remote_ui_v2", Context.MODE_PRIVATE)
+
+    // Core UI visibility
+    var showDrawer by mutableStateOf(false)
+    @Volatile
+    var lastVideoFrameAtMs: Long = 0L
+    var showKeyboard by mutableStateOf(false)
+    var showKeymapEditor by mutableStateOf(false)
+    var showFileTransferModal by mutableStateOf(false)
+    var showTerminalModal by mutableStateOf(false)
+    var showPortForwardModal by mutableStateOf(false)
+    var showGuideOverlay by mutableStateOf(false)
+    var guideStep by mutableIntStateOf(0)
+    var isPipMode by mutableStateOf(false)
+    var isLandscape by mutableStateOf(false)
+    var fullscreenWindowGuideActive by mutableStateOf(false)
+    var inlineToast by mutableStateOf<String?>(null)
+
+    // Top quick actions
+    var soundEnabled by mutableStateOf(true)
+    var viewOnly by mutableStateOf(false)
+
+    // Input & Keymap toggles
+    var keymapEnabled by mutableStateOf(prefs.getBoolean("keymap_enabled", false))
+    var inputMode by mutableStateOf(
+        if (prefs.getString("input_mode", "mouse") == "touch") ControlInputMode.TOUCH else ControlInputMode.MOUSE_POINTER
+    )
+    var showMouseButtons by mutableStateOf(prefs.getBoolean("show_mouse_buttons", true))
+    var tabletTouchMode by mutableStateOf(prefs.getBoolean("tablet_touch_mode", false))
+    var virtualMouseInTouch by mutableStateOf(prefs.getBoolean("virtual_mouse_in_touch", false))
+
+    // Quality settings
+    var targetFps by mutableIntStateOf(prefs.getInt("target_fps", 60))
+    var customBitrateMode by mutableStateOf(prefs.getBoolean("custom_bitrate_mode", false))
+    var qualityPreset by mutableStateOf(
+        QualityPreset.entries.getOrElse(prefs.getInt("quality_preset", 0)) { QualityPreset.AUTO }
+    )
+    var customBitrateKbps by mutableIntStateOf(prefs.getInt("custom_bitrate_kbps", 8000))
+    var trueColor444 by mutableStateOf(prefs.getBoolean("true_color_444", false))
+    var forceRelayBoost by mutableStateOf(false)
+
+    // Screen settings
+    val displays = mutableStateListOf<RemoteDisplayItem>()
+    var activeDisplayIndex by mutableIntStateOf(0)
+    var selectedResolution by mutableStateOf("FOLLOW_HOST")
+    var selectedScalePct by mutableIntStateOf(prefs.getInt("screen_scale_pct", 100))
+    var quickSwitchScreenInTopBar by mutableStateOf(prefs.getBoolean("quick_switch_screen", false))
+    var adaptiveNotchAvoidance by mutableStateOf(prefs.getBoolean("adaptive_notch", true))
+
+    // Peripherals
+    var micQuickBarVisible by mutableStateOf(prefs.getBoolean("mic_quick_bar", false))
+    var micActive by mutableStateOf(false)
+    var connectedGamepadCount by mutableIntStateOf(0)
+    var connectedKeyboardName by mutableStateOf("无")
+    var connectedMouseName by mutableStateOf("无")
+    var gamepadDriverReady by mutableStateOf(false)
+
+    // Security settings
+    var autoUnlockEnabled by mutableStateOf(prefs.getBoolean("auto_unlock_enabled", false))
+    var autoUnlockPassword by mutableStateOf(prefs.getString("auto_unlock_pwd", "") ?: "")
+    var lockOnDisconnect by mutableStateOf(prefs.getBoolean("lock_on_disconnect", false))
+    var hostMuted by mutableStateOf(prefs.getBoolean("host_muted", false))
+    var restoreHostSoundOnExit by mutableStateOf(prefs.getBoolean("restore_host_sound", true))
+    var privacyMode by mutableStateOf(
+        PrivacyMode.entries.firstOrNull { it.code == prefs.getInt("privacy_mode", 0) } ?: PrivacyMode.OFF
+    )
+    var clipboardSyncEnabled by mutableStateOf(prefs.getBoolean("clipboard_sync", true))
+
+    // More settings
+    var showDesktopNetworkHud by mutableStateOf(prefs.getBoolean("show_hud", true))
+    var autoHideToolbar by mutableStateOf(
+        AutoHideToolbarMode.entries.getOrElse(prefs.getInt("auto_hide_toolbar", 1)) { AutoHideToolbarMode.FULLSCREEN }
+    )
+    var smartMouseEnabled by mutableStateOf(prefs.getBoolean("smart_mouse", true))
+    var pointerSpeed by mutableFloatStateOf(prefs.getFloat("pointer_speed", 1.0f))
+    var toolbarCollapsed by mutableStateOf(autoHideToolbar == AutoHideToolbarMode.ALWAYS)
+
+    // Assist auth challenge state
+    var authChallengeRequired by mutableStateOf(false)
+    var authRejectedMessage by mutableStateOf<String?>(null)
+    // Compact top-center control request capsule ("C 想控制此设备")
+    var controlNudgeBanner by mutableStateOf<String?>(null)
+
+    // Keymap appearance & haptics
+    var keymapOpacity by mutableFloatStateOf(prefs.getFloat("km_opacity", 0.78f))
+    var keymapScale by mutableFloatStateOf(prefs.getFloat("km_scale", 1.0f))
+    var cameraSensitivity by mutableFloatStateOf(prefs.getFloat("km_cam_sens", 1.0f))
+    var pinchZoomEnabled by mutableStateOf(prefs.getBoolean("km_pinch_zoom", true))
+    var keyClickHaptic by mutableStateOf(prefs.getBoolean("km_click_haptic", true))
+    var gamepadRumbleHaptic by mutableStateOf(prefs.getBoolean("km_rumble_haptic", true))
+
+    // Telemetry & live tools
+    var telemetry by mutableStateOf(ExtendedTelemetry())
+    var cursorShapeId by mutableIntStateOf(0)
+    var remoteCursorVisible by mutableStateOf(true)
+    var ptyOutput by mutableStateOf("")
+    var ptyConnected by mutableStateOf(false)
+    val portForwards = mutableStateListOf<ActivePortForward>()
+    var lastSyncedClipboard by mutableStateOf("")
+
+    // Effective bitrate & estimated MB/min matching video formula
+    val effectiveBitrateKbps: Int
+        get() = if (customBitrateMode) customBitrateKbps else qualityPreset.bitrateKbps
+
+    val estimatedMbPerMin: Int
+        get() = ((effectiveBitrateKbps.toDouble() * 60.0) / 8000.0 * 0.95).toInt().coerceAtLeast(8)
+
+    val privacyAttentionNeeded: Boolean
+        get() = privacyMode == PrivacyMode.OFF && !lockOnDisconnect
+
+    val formattedSessionDataMb: String
+        get() = String.format("%.2f MB", telemetry.bytesRxTotal / (1024.0 * 1024.0))
+
+    val formattedDuration: String
+        get() {
+            val s = telemetry.connectedSecs
+            val h = s / 3600
+            val m = (s % 3600) / 60
+            val sec = s % 60
+            return String.format("%02d:%02d:%02d", h, m, sec)
+        }
+
+    fun persist() {
+        prefs.edit()
+            .putBoolean("keymap_enabled", keymapEnabled)
+            .putString("input_mode", if (inputMode == ControlInputMode.TOUCH) "touch" else "mouse")
+            .putBoolean("show_mouse_buttons", showMouseButtons)
+            .putBoolean("tablet_touch_mode", tabletTouchMode)
+            .putBoolean("virtual_mouse_in_touch", virtualMouseInTouch)
+            .putInt("target_fps", targetFps)
+            .putBoolean("custom_bitrate_mode", customBitrateMode)
+            .putInt("quality_preset", qualityPreset.ordinal)
+            .putInt("custom_bitrate_kbps", customBitrateKbps)
+            .putBoolean("true_color_444", trueColor444)
+            .putBoolean("quick_switch_screen", quickSwitchScreenInTopBar)
+            .putBoolean("adaptive_notch", adaptiveNotchAvoidance)
+            .putBoolean("mic_quick_bar", micQuickBarVisible)
+            .putBoolean("auto_unlock_enabled", autoUnlockEnabled)
+            .putString("auto_unlock_pwd", autoUnlockPassword)
+            .putBoolean("lock_on_disconnect", lockOnDisconnect)
+            .putBoolean("host_muted", hostMuted)
+            .putBoolean("restore_host_sound", restoreHostSoundOnExit)
+            .putInt("privacy_mode", privacyMode.code)
+            .putBoolean("clipboard_sync", clipboardSyncEnabled)
+            .putBoolean("show_hud", showDesktopNetworkHud)
+            .putInt("auto_hide_toolbar", autoHideToolbar.ordinal)
+            .putBoolean("smart_mouse", smartMouseEnabled)
+            .putFloat("pointer_speed", pointerSpeed)
+            .putInt("screen_scale_pct", selectedScalePct)
+            .putFloat("km_opacity", keymapOpacity)
+            .putFloat("km_scale", keymapScale)
+            .putFloat("km_cam_sens", cameraSensitivity)
+            .putBoolean("km_pinch_zoom", pinchZoomEnabled)
+            .putBoolean("km_click_haptic", keyClickHaptic)
+            .putBoolean("km_rumble_haptic", gamepadRumbleHaptic)
+            .apply()
+    }
+
+    fun pushQualityToHost() {
+        persist()
+        val isAuto = !customBitrateMode && qualityPreset.isAuto
+        val br = effectiveBitrateKbps.coerceIn(1000, 50_000)
+        val chroma = if (trueColor444) "444" else "420"
+        val hostScale = selectedScalePct.coerceIn(50, 100)
+        val arg = "quality:auto=${if (isAuto) 1 else 0},fps=$targetFps,bitrate=$br,chroma=$chroma,scale=$hostScale"
+        nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_QUALITY, true, arg)
+    }
+
+    fun applyPrivacyMode(mode: PrivacyMode) {
+        privacyMode = mode
+        persist()
+        when (mode) {
+            PrivacyMode.OFF -> {
+                nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_PRIVACY_SCREEN, false, "")
+                nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_TURN_OFF_MONITOR, false, "")
+            }
+            PrivacyMode.MONITOR_OFF -> {
+                nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_TURN_OFF_MONITOR, true, "")
+            }
+            PrivacyMode.PRIVACY_SCREEN -> {
+                nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_PRIVACY_SCREEN, true, "")
+            }
+        }
+    }
+
+    fun applyHostMute(muted: Boolean) {
+        hostMuted = muted
+        persist()
+        nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_MUTE_HOST, muted, "")
+    }
+
+    fun applyRestoreMuteOnExit(restore: Boolean) {
+        restoreHostSoundOnExit = restore
+        persist()
+        nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_RESTORE_MUTE_EXIT, restore, "")
+    }
+
+    fun applyLockOnDisconnect(lock: Boolean) {
+        lockOnDisconnect = lock
+        persist()
+        nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_LOCK_ON_EXIT, lock, "")
+    }
+
+    fun switchDisplay(index: Int) {
+        activeDisplayIndex = index
+        nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_SWITCH_DISPLAY, true, index.toString())
+    }
+
+    fun cycleNextDisplay() {
+        if (displays.size <= 1) {
+            inlineToast = "当前主机仅有 1 个显示器"
+            return
+        }
+        val next = (activeDisplayIndex + 1) % displays.size
+        switchDisplay(next)
+        inlineToast = "已切换至 ${displays.getOrNull(next)?.friendlyName ?: "显示器 ${next + 1}"}"
+    }
+
+    fun applyResolution(spec: String, width: Int, height: Int) {
+        selectedResolution = spec
+        val arg = if (spec == "FOLLOW_HOST") "$activeDisplayIndex:restore" else "$activeDisplayIndex:${width}x$height"
+        nativeClient.sendHostCommand(
+            QlinkNative.HOST_ACTION_SET_RESOLUTION,
+            true,
+            arg,
+        )
+    }
+
+    fun triggerShowDesktop() {
+        if (!viewOnly) sendChord(0x5B, 0x44) // Win+D
+    }
+
+    fun triggerExpandAllWindows() {
+        if (!viewOnly) sendChord(0x5B, 0x09) // Win+Tab
+    }
+
+    fun triggerLockWorkstation() {
+        nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_LOCK, true, "")
+    }
+
+    fun triggerTaskManager() {
+        nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_OPEN_TASK_MANAGER, true, "")
+    }
+
+    fun triggerReboot() {
+        nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_REBOOT, true, "")
+    }
+
+    fun triggerShutdown() {
+        nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_SHUTDOWN, true, "")
+    }
+
+    fun triggerAutoUnlockIfConfigured() {
+        if (autoUnlockEnabled && autoUnlockPassword.isNotEmpty()) {
+            nativeClient.sendText(autoUnlockPassword)
+            nativeClient.sendKey(0x0D, 0, true)
+            nativeClient.sendKey(0x0D, 0, false)
+        }
+    }
+
+    fun syncHostCursorVisibility() {
+        // Req 8b & 14: Hide Windows native cursor when using virtual mouse; show native cursor in Watch-Only or direct touch
+        val useVirtualCursor = !viewOnly && (inputMode == ControlInputMode.MOUSE_POINTER || virtualMouseInTouch)
+        nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_SET_CURSOR_VISIBLE, !useVirtualCursor, "")
+    }
+
+    fun sendChord(vararg vks: Int) {
+        if (viewOnly) return
+        for (vk in vks) nativeClient.sendKey(vk, 0, true)
+        for (vk in vks.reversed()) nativeClient.sendKey(vk, 0, false)
+    }
+
+    fun ingestEventJson(raw: String, onRemoteClipboard: (String) -> Unit, onRumble: (Int, Int) -> Unit) {
+        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
+        when (obj.optString("type")) {
+            "telemetry_ex" -> {
+                val cur = telemetry
+                val activeDisp = displays.firstOrNull { it.index == activeDisplayIndex }
+                val resLbl = activeDisp?.let { "${it.height}P" } ?: cur.resolutionLabel
+                telemetry = cur.copy(
+                    routeName = obj.optString("route", cur.routeName),
+                    rttMs = obj.optDouble("rtt_ms", cur.rttMs.toDouble()).toFloat(),
+                    frameDelayMs = obj.optDouble("frame_delay_ms", cur.frameDelayMs.toDouble()).toFloat(),
+                    fps = obj.optDouble("fps", cur.fps.toDouble()).toFloat(),
+                    kbps = obj.optDouble("kbps", cur.kbps.toDouble()).toFloat(),
+                    lossPct = obj.optDouble("loss_pct", cur.lossPct.toDouble()).toFloat(),
+                    fecRecovered = obj.optInt("fec_recovered", cur.fecRecovered),
+                    bytesRxTotal = obj.optLong("bytes_rx_total", cur.bytesRxTotal),
+                    connectedSecs = obj.optLong("connected_secs", cur.connectedSecs),
+                    hostIp = obj.optString("host_ip", cur.hostIp),
+                    clientIp = obj.optString("client_ip", cur.clientIp),
+                    codecName = obj.optString("codec", cur.codecName),
+                    captureMode = obj.optString("capture_mode", cur.captureMode),
+                    resolutionLabel = resLbl,
+                )
+            }
+            "auth_challenge" -> {
+                authChallengeRequired = true
+            }
+            "auth_rejected" -> {
+                val msg = obj.optString("message", "验证码校验失败")
+                authRejectedMessage = msg
+                if (!msg.lowercase().contains("locked")) {
+                    authChallengeRequired = true
+                }
+            }
+            "host_status" -> {
+                if (obj.optBoolean("auth_accepted", true)) {
+                    authChallengeRequired = false
+                    authRejectedMessage = null
+                }
+                val pMode = obj.optInt("privacy_mode", privacyMode.code)
+                privacyMode = PrivacyMode.entries.firstOrNull { it.code == pMode } ?: privacyMode
+                hostMuted = obj.optBoolean("host_muted", hostMuted)
+                gamepadDriverReady = obj.optBoolean("gamepad_driver_ready", gamepadDriverReady)
+                activeDisplayIndex = obj.optInt("active_display", activeDisplayIndex)
+                val arr: JSONArray? = obj.optJSONArray("displays")
+                if (arr != null && arr.length() > 0) {
+                    val parsed = mutableListOf<RemoteDisplayItem>()
+                    for (i in 0 until arr.length()) {
+                        val d = arr.optJSONObject(i) ?: continue
+                        parsed.add(
+                            RemoteDisplayItem(
+                                index = d.optInt("index", i),
+                                deviceName = d.optString("device_name", "DISPLAY${i + 1}"),
+                                friendlyName = d.optString("friendly_name", "显示器 ${i + 1}"),
+                                width = d.optInt("width", 1920),
+                                height = d.optInt("height", 1080),
+                                refreshHz = d.optInt("refresh_hz", 60),
+                                scalePct = d.optInt("scale_pct", 100),
+                                isPrimary = d.optBoolean("is_primary", i == 0),
+                                isVirtual = d.optBoolean("is_virtual", false),
+                            )
+                        )
+                    }
+                    displays.clear()
+                    displays.addAll(parsed)
+                }
+            }
+            "clipboard" -> {
+                val text = obj.optString("text", "")
+                if (clipboardSyncEnabled && text.isNotEmpty() && text != lastSyncedClipboard) {
+                    lastSyncedClipboard = text
+                    onRemoteClipboard(text)
+                }
+            }
+            "rumble" -> {
+                if (gamepadRumbleHaptic) {
+                    onRumble(obj.optInt("large_motor", 0), obj.optInt("small_motor", 0))
+                }
+            }
+            "cursor_shape" -> {
+                cursorShapeId = obj.optInt("shape_id", 0)
+                remoteCursorVisible = obj.optBoolean("visible", true)
+            }
+            "pty_ready" -> ptyConnected = true
+            "pty_output" -> {
+                val chunk = obj.optString("data", "")
+                if (chunk.isNotEmpty()) {
+                    val next = ptyOutput + chunk
+                    ptyOutput = if (next.length > 64_000) next.takeLast(48_000) else next
+                }
+            }
+            "pty_error" -> {
+                ptyConnected = false
+                ptyOutput += "\n[错误] ${obj.optString("error")}\n"
+            }
+            "pty_exit" -> {
+                ptyConnected = false
+                ptyOutput += "\n[终端已退出，返回码 ${obj.optInt("code", 0)}]\n"
+            }
+        }
+    }
+}

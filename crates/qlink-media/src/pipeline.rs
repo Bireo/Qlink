@@ -1,0 +1,396 @@
+//! Low-latency frame pipeline helpers:
+//! - `DependencyGate`: prevents broken P-frame chains after queue overflow.
+//! - `WallClockTimeline`: real-time 90kHz RTP timestamp pacing.
+//! - `BatchDecodeScheduler`: viewer-side bounded 8-unit / 4ms batching, presenting only the newest decoded picture.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+pub const RTP_CLOCK: u64 = 90_000;
+
+/// Pace capture starts even when the backend (GDI) returns immediately.
+/// An overrun starts a new interval instead of building a catch-up burst.
+pub struct FrameCadence {
+    next: Instant,
+}
+
+impl FrameCadence {
+    pub fn new(now: Instant) -> Self {
+        Self { next: now }
+    }
+
+    pub fn delay(&self, now: Instant) -> Duration {
+        self.next.saturating_duration_since(now)
+    }
+
+    pub fn started(&mut self, now: Instant, interval: Duration) {
+        self.next = now + interval;
+    }
+}
+
+/// Real-time 90kHz timestamp generator driven by actual frame completion time.
+pub struct WallClockTimeline {
+    origin: Option<Instant>,
+}
+
+impl Default for WallClockTimeline {
+    fn default() -> Self {
+        Self { origin: None }
+    }
+}
+
+impl WallClockTimeline {
+    pub fn stamp(&mut self, completed_at: Instant) -> u32 {
+        let origin = *self.origin.get_or_insert(completed_at);
+        let elapsed_ns = completed_at.saturating_duration_since(origin).as_nanos();
+        ((elapsed_ns * u128::from(RTP_CLOCK)) / 1_000_000_000) as u32
+    }
+}
+
+/// Ensures P-frames are never pushed after a drop until the next independent IDR/IRAP frame arrives.
+///
+/// The gate only controls dependency state. Queue eviction belongs to the owner of
+/// the receiver, because `tokio::mpsc::Sender` cannot remove an already queued item.
+pub struct DependencyGate {
+    needs_idr: bool,
+}
+impl Default for DependencyGate {
+    fn default() -> Self {
+        Self { needs_idr: true }
+    }
+}
+
+impl DependencyGate {
+    pub fn submit<T>(&mut self, tx: &mpsc::Sender<T>, frame: T, is_keyframe: bool) -> bool {
+        if self.needs_idr && !is_keyframe {
+            return false;
+        }
+        match tx.try_send(frame) {
+            Ok(()) => {
+                self.needs_idr = false;
+                true
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.needs_idr = true;
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    pub fn require_idr(&mut self) {
+        self.needs_idr = true;
+    }
+}
+
+/// Result of pushing one frame into a [`FrameQueueTx`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushOutcome {
+    /// Frame queued. `superseded` counts older queued frames removed by a new keyframe.
+    Queued { superseded: usize },
+    /// Frame dropped: queue full, or a P-frame arrived while waiting for a keyframe.
+    /// The caller should count it as loss and request an IDR.
+    Dropped,
+    /// Receiver is gone; the producer should stop.
+    Closed,
+}
+
+/// Returned by [`FrameQueueRx::try_recv`] when no frame is ready.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TryRecvError {
+    Empty,
+    Disconnected,
+}
+
+struct FrameQueueState<T> {
+    queue: VecDeque<T>,
+    needs_idr: bool,
+    tx_closed: bool,
+    rx_closed: bool,
+}
+
+struct FrameQueueShared<T> {
+    state: std::sync::Mutex<FrameQueueState<T>>,
+    notify: tokio::sync::Notify,
+    capacity: usize,
+}
+
+/// Bounded keyframe-priority frame queue (single producer, single consumer).
+///
+/// Differs from a plain bounded channel in one way that matters for recovery:
+/// a keyframe is never rejected because the queue is full. It replaces every
+/// older queued frame, because a newer independent frame makes them stale.
+/// P-frames are rejected while full or while the dependency chain is broken.
+/// Memory stays bounded by `capacity` and the producer never blocks.
+pub fn frame_queue<T>(capacity: usize) -> (FrameQueueTx<T>, FrameQueueRx<T>) {
+    let capacity = capacity.max(1);
+    let shared = std::sync::Arc::new(FrameQueueShared {
+        state: std::sync::Mutex::new(FrameQueueState {
+            queue: VecDeque::with_capacity(capacity),
+            needs_idr: true,
+            tx_closed: false,
+            rx_closed: false,
+        }),
+        notify: tokio::sync::Notify::new(),
+        capacity,
+    });
+    (
+        FrameQueueTx {
+            shared: shared.clone(),
+        },
+        FrameQueueRx { shared },
+    )
+}
+
+pub struct FrameQueueTx<T> {
+    shared: std::sync::Arc<FrameQueueShared<T>>,
+}
+
+impl<T> FrameQueueTx<T> {
+    pub fn push(&self, frame: T, is_keyframe: bool) -> PushOutcome {
+        let outcome = {
+            let mut st = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if st.rx_closed {
+                return PushOutcome::Closed;
+            }
+            if is_keyframe {
+                let superseded = st.queue.len();
+                st.queue.clear();
+                st.queue.push_back(frame);
+                st.needs_idr = false;
+                PushOutcome::Queued { superseded }
+            } else if st.needs_idr || st.queue.len() >= self.shared.capacity {
+                st.needs_idr = true;
+                return PushOutcome::Dropped;
+            } else {
+                st.queue.push_back(frame);
+                PushOutcome::Queued { superseded: 0 }
+            }
+        };
+        self.shared.notify.notify_one();
+        outcome
+    }
+
+    /// Marks the dependency chain broken (e.g. frames lost before reaching the queue).
+    pub fn require_idr(&self) {
+        let mut st = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.needs_idr = true;
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rx_closed
+    }
+}
+
+impl<T> Drop for FrameQueueTx<T> {
+    fn drop(&mut self) {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tx_closed = true;
+        self.shared.notify.notify_one();
+    }
+}
+
+pub struct FrameQueueRx<T> {
+    shared: std::sync::Arc<FrameQueueShared<T>>,
+}
+
+impl<T> FrameQueueRx<T> {
+    /// An already-disconnected receiver (used as a placeholder after `take`).
+    pub fn closed() -> Self {
+        let (tx, rx) = frame_queue(1);
+        drop(tx);
+        rx
+    }
+
+    pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
+        let mut st = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match st.queue.pop_front() {
+            Some(f) => Ok(f),
+            None if st.tx_closed => Err(TryRecvError::Disconnected),
+            None => Err(TryRecvError::Empty),
+        }
+    }
+
+    /// Waits for the next frame. Returns `None` once the producer is dropped and the
+    /// queue is drained. Cancel-safe: state is re-checked on every call.
+    pub async fn recv(&mut self) -> Option<T> {
+        loop {
+            match self.try_recv() {
+                Ok(f) => return Some(f),
+                Err(TryRecvError::Disconnected) => return None,
+                Err(TryRecvError::Empty) => self.shared.notify.notified().await,
+            }
+        }
+    }
+}
+
+impl<T> Drop for FrameQueueRx<T> {
+    fn drop(&mut self) {
+        let mut st = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.rx_closed = true;
+        st.queue.clear();
+    }
+}
+
+#[cfg(test)]
+mod frame_queue_tests {
+    use super::*;
+
+    fn drain(rx: &mut FrameQueueRx<u32>) -> Vec<u32> {
+        let mut v = Vec::new();
+        while let Ok(f) = rx.try_recv() {
+            v.push(f);
+        }
+        v
+    }
+
+    #[test]
+    fn p_frames_wait_for_first_keyframe() {
+        let (tx, mut rx) = frame_queue(3);
+        assert_eq!(tx.push(0, false), PushOutcome::Dropped);
+        assert_eq!(tx.push(1, true), PushOutcome::Queued { superseded: 0 });
+        assert_eq!(tx.push(2, false), PushOutcome::Queued { superseded: 0 });
+        assert_eq!(drain(&mut rx), vec![1, 2]);
+    }
+
+    #[test]
+    fn full_queue_keeps_recovery_keyframe() {
+        let (tx, mut rx) = frame_queue(3);
+        tx.push(1, true);
+        tx.push(2, false);
+        tx.push(3, false);
+        assert_eq!(tx.push(4, false), PushOutcome::Dropped);
+        // Chain broken: later P-frames rejected even though nothing was consumed.
+        assert_eq!(tx.push(5, false), PushOutcome::Dropped);
+        assert_eq!(tx.push(8, true), PushOutcome::Queued { superseded: 3 });
+        assert_eq!(tx.push(9, false), PushOutcome::Queued { superseded: 0 });
+        assert_eq!(drain(&mut rx), vec![8, 9]);
+    }
+
+    #[test]
+    fn consecutive_keyframes_keep_only_newest() {
+        let (tx, mut rx) = frame_queue(3);
+        tx.push(1, true);
+        tx.push(2, true);
+        tx.push(3, true);
+        assert_eq!(drain(&mut rx), vec![3]);
+    }
+
+    #[test]
+    fn require_idr_blocks_until_keyframe() {
+        let (tx, mut rx) = frame_queue(3);
+        tx.push(1, true);
+        tx.require_idr();
+        assert_eq!(tx.push(2, false), PushOutcome::Dropped);
+        tx.push(3, true);
+        assert_eq!(drain(&mut rx), vec![3]);
+    }
+
+    #[test]
+    fn closed_receiver_reports_closed() {
+        let (tx, rx) = frame_queue::<u32>(3);
+        drop(rx);
+        assert!(tx.is_closed());
+        assert_eq!(tx.push(1, true), PushOutcome::Closed);
+    }
+
+    #[tokio::test]
+    async fn recv_drains_then_ends_after_sender_drop() {
+        let (tx, mut rx) = frame_queue(3);
+        tx.push(1, true);
+        tx.push(2, false);
+        drop(tx);
+        assert_eq!(rx.recv().await, Some(1));
+        assert_eq!(rx.recv().await, Some(2));
+        assert_eq!(rx.recv().await, None);
+        assert!(FrameQueueRx::<u32>::closed().recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn recv_wakes_on_push_from_other_task() {
+        let (tx, mut rx) = frame_queue(3);
+        let h = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tx.push(7, true);
+            tx
+        });
+        let got = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        assert_eq!(got.unwrap(), Some(7));
+        drop(h.await.unwrap());
+    }
+}
+
+/// Viewer-side bounded compressed access unit queue (capacity 8) that feeds up to 8 units
+/// or a 4ms budget per render tick and presents only the newest decoded picture.
+pub struct BatchDecodeScheduler<U> {
+    queue: VecDeque<U>,
+    capacity: usize,
+    max_batch: usize,
+    budget: Duration,
+}
+
+impl<U> Default for BatchDecodeScheduler<U> {
+    fn default() -> Self {
+        Self {
+            queue: VecDeque::with_capacity(8),
+            capacity: 8,
+            max_batch: 8,
+            budget: Duration::from_millis(4),
+        }
+    }
+}
+
+impl<U> BatchDecodeScheduler<U> {
+    /// Pushes one compressed access unit. Returns `true` if overflow occurred (caller should reset decoder & request IDR).
+    pub fn push(&mut self, unit: U) -> bool {
+        if self.queue.len() >= self.capacity {
+            self.queue.clear();
+            self.queue.push_back(unit);
+            return true;
+        }
+        self.queue.push_back(unit);
+        false
+    }
+
+    /// Consumes up to `max_batch` units within `budget`, returning only the newest decoded picture `P`.
+    pub fn drain_tick<P>(&mut self, mut decode: impl FnMut(U) -> Option<P>) -> Option<P> {
+        let started = Instant::now();
+        let mut newest = None;
+        for _ in 0..self.max_batch {
+            let Some(unit) = self.queue.pop_front() else {
+                break;
+            };
+            if let Some(pic) = decode(unit) {
+                newest = Some(pic);
+            }
+            if started.elapsed() >= self.budget {
+                break;
+            }
+        }
+        newest
+    }
+}

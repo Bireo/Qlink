@@ -1,0 +1,834 @@
+//! Resumable Chunked File Transfer & Directory Browser over dedicated QUIC Bi-Stream (`0x03`).
+//!
+//! Features:
+//! - Directory listing (`ListDir`) with size, type, and mtime
+//! - File metadata + prefix BLAKE3 hash (`Stat`) for safe resume verification
+//! - Chunked `Download` & `Upload` with arbitrary byte `offset` resume
+//! - End-to-end BLAKE3 digest verification for every transferred slice
+//! - Optional `file_root` sandboxing on Host to prevent path traversal when configured
+
+use crate::STREAM_FILE_TRANSFER;
+use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
+use tokio::fs::{self, OpenOptions};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
+
+const CHUNK_SIZE: usize = 64 * 1024;
+const MAX_JSON_HEADER_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum FileRequest {
+    ListDir {
+        path: String,
+    },
+    Stat {
+        path: String,
+        #[serde(default)]
+        hash_prefix_bytes: u64,
+    },
+    Download {
+        remote_path: String,
+        #[serde(default)]
+        offset: u64,
+        /// Optional cap (0 = transfer until EOF).
+        #[serde(default)]
+        max_bytes: u64,
+    },
+    Upload {
+        remote_path: String,
+        #[serde(default)]
+        offset: u64,
+        /// Exact byte count that will follow on the QUIC stream after this header.
+        data_bytes: u64,
+        #[serde(default)]
+        truncate_if_zero: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirEntryInfo {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_unix_s: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum FileResponse {
+    DirList {
+        path: String,
+        entries: Vec<DirEntryInfo>,
+    },
+    StatInfo {
+        exists: bool,
+        is_dir: bool,
+        size: u64,
+        modified_unix_s: u64,
+        prefix_blake3_hex: Option<String>,
+    },
+    DownloadStart {
+        total_size: u64,
+        offset: u64,
+        data_bytes: u64,
+    },
+    DownloadDone {
+        blake3_hex: String,
+    },
+    UploadReady {
+        offset: u64,
+    },
+    UploadDone {
+        written_bytes: u64,
+        final_size: u64,
+        blake3_hex: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+async fn write_json_frame<T: Serialize>(send: &mut quinn::SendStream, val: &T) -> Result<()> {
+    let payload = serde_json::to_vec(val)?;
+    send.write_all(&(payload.len() as u32).to_be_bytes()).await?;
+    send.write_all(&payload).await?;
+    Ok(())
+}
+
+async fn read_json_frame<T: for<'de> Deserialize<'de>>(recv: &mut quinn::RecvStream) -> Result<T> {
+    let mut len_buf = [0u8; 4];
+    recv.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_JSON_HEADER_BYTES {
+        return Err(anyhow!("invalid file JSON header length: {len}"));
+    }
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf).await?;
+    Ok(serde_json::from_slice(&buf)?)
+}
+
+pub(crate) async fn write_error_response(send: &mut quinn::SendStream, msg: &str) -> Result<()> {
+    write_json_frame(
+        send,
+        &FileResponse::Error {
+            message: msg.to_string(),
+        },
+    )
+    .await?;
+    let _ = send.finish();
+    Ok(())
+}
+
+/// Resolves `requested` path, enforcing `root` containment when `file_root` is configured.
+/// Supports friendly mobile shortcuts (`""`, `"DESKTOP"`, `"DOWNLOADS"`, `"DOCUMENTS"`, `"~"`).
+fn resolve_host_path(requested: &str, file_root: Option<&Path>) -> Result<PathBuf> {
+    let trimmed = requested.trim();
+    if let Some(root) = file_root {
+        let mut rel = PathBuf::new();
+        for comp in Path::new(trimmed).components() {
+            match comp {
+                Component::Normal(p) => rel.push(p),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !rel.pop() {
+                        return Err(anyhow!("path traversal outside file_root rejected"));
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => {}
+            }
+        }
+        return Ok(root.join(rel));
+    }
+
+    let user_home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let resolve_alias_with_subpath = |base: PathBuf, sub: &str| -> Result<PathBuf> {
+        let mut safe_rel = PathBuf::new();
+        for comp in Path::new(sub).components() {
+            match comp {
+                Component::Normal(seg) => safe_rel.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !safe_rel.pop() {
+                        return Err(anyhow!("shortcut alias path traversal rejected"));
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err(anyhow!("absolute component inside shortcut alias rejected"));
+                }
+            }
+        }
+        Ok(if safe_rel.as_os_str().is_empty() {
+            base
+        } else {
+            base.join(safe_rel)
+        })
+    };
+
+    let upper = trimmed.to_ascii_uppercase();
+    if let Some((alias, rest)) = upper
+        .split_once('\\')
+        .or_else(|| upper.split_once('/'))
+        .map(|(a, _)| {
+            let split_idx = trimmed.find(['\\', '/']).unwrap_or(trimmed.len());
+            (a, &trimmed[split_idx + 1..])
+        })
+    {
+        let base_opt = match alias {
+            "DESKTOP" => {
+                let d = user_home.join("Desktop");
+                Some(if d.exists() { d } else { user_home.clone() })
+            }
+            "DOWNLOADS" => {
+                let d = user_home.join("Downloads");
+                Some(if d.exists() { d } else { user_home.clone() })
+            }
+            "DOCUMENTS" => {
+                let d = user_home.join("Documents");
+                Some(if d.exists() { d } else { user_home.clone() })
+            }
+            "~" | "HOME" => Some(user_home.clone()),
+            _ => None,
+        };
+        if let Some(base) = base_opt {
+            return resolve_alias_with_subpath(base, rest);
+        }
+    }
+
+    match upper.as_str() {
+        "" | "DESKTOP" => {
+            let d = user_home.join("Desktop");
+            Ok(if d.exists() { d } else { user_home })
+        }
+        "DOWNLOADS" => {
+            let d = user_home.join("Downloads");
+            Ok(if d.exists() { d } else { user_home })
+        }
+        "DOCUMENTS" => {
+            let d = user_home.join("Documents");
+            Ok(if d.exists() { d } else { user_home })
+        }
+        "~" | "HOME" => Ok(user_home),
+        _ => {
+            let p = PathBuf::from(trimmed);
+            if p.is_absolute() {
+                Ok(p)
+            } else {
+                // Relative filenames (e.g. mobile uploads when no remote folder was selected)
+                // land safely in configured QLINK_DOWNLOAD_DIR or ~/Downloads/Qlink!
+                let base = std::env::var_os("QLINK_DOWNLOAD_DIR")
+                    .map(PathBuf::from)
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .unwrap_or_else(|| user_home.join("Downloads").join("Qlink"));
+                let _ = std::fs::create_dir_all(&base);
+                let mut safe_rel = PathBuf::new();
+                for comp in p.components() {
+                    match comp {
+                        Component::Normal(seg) => safe_rel.push(seg),
+                        Component::CurDir => {}
+                        Component::ParentDir => {
+                            if !safe_rel.pop() {
+                                return Err(anyhow!("relative upload path traversal rejected"));
+                            }
+                        }
+                        Component::RootDir | Component::Prefix(_) => {}
+                    }
+                }
+                if safe_rel.as_os_str().is_empty() {
+                    return Err(anyhow!("empty relative target path"));
+                }
+                Ok(base.join(safe_rel))
+            }
+        }
+    }
+}
+
+fn list_windows_drives() -> Vec<DirEntryInfo> {
+    let mut entries = Vec::new();
+    #[cfg(windows)]
+    {
+        for letter in b'A'..=b'Z' {
+            let root = format!("{}:\\", letter as char);
+            if Path::new(&root).exists() {
+                entries.push(DirEntryInfo {
+                    name: root,
+                    is_dir: true,
+                    size: 0,
+                    modified_unix_s: 0,
+                });
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        entries.push(DirEntryInfo {
+            name: "/".to_string(),
+            is_dir: true,
+            size: 0,
+            modified_unix_s: 0,
+        });
+    }
+    entries
+}
+
+fn modified_unix_seconds(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+async fn hash_file_prefix(path: &Path, max_bytes: u64) -> Result<String> {
+    let mut f = fs::File::open(path).await?;
+    let mut hasher = blake3::Hasher::new();
+    let mut remaining = max_bytes;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = f.read(&mut buf[..want]).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Host-side handler for one `STREAM_FILE_TRANSFER` (`0x03`) QUIC Bi-Stream.
+pub async fn handle_host_stream(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    file_root: Option<&Path>,
+) -> Result<()> {
+    let req: FileRequest = read_json_frame(&mut recv).await?;
+    match req {
+        FileRequest::ListDir { path } => {
+            if file_root.is_none() && path.trim().eq_ignore_ascii_case("DRIVES") {
+                write_json_frame(
+                    &mut send,
+                    &FileResponse::DirList {
+                        path: "DRIVES".to_string(),
+                        entries: list_windows_drives(),
+                    },
+                )
+                .await?;
+                let _ = send.finish();
+                return Ok(());
+            }
+            let target = match resolve_host_path(&path, file_root) {
+                Ok(p) => p,
+                Err(e) => return write_error_response(&mut send, &e.to_string()).await,
+            };
+            let mut rd = match fs::read_dir(&target).await {
+                Ok(r) => r,
+                Err(e) => return write_error_response(&mut send, &format!("read_dir failed: {e}")).await,
+            };
+            let mut entries = Vec::new();
+            while let Ok(Some(entry)) = rd.next_entry().await {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Ok(meta) = entry.metadata().await {
+                    entries.push(DirEntryInfo {
+                        name,
+                        is_dir: meta.is_dir(),
+                        size: if meta.is_dir() { 0 } else { meta.len() },
+                        modified_unix_s: modified_unix_seconds(&meta),
+                    });
+                }
+            }
+            entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+            write_json_frame(
+                &mut send,
+                &FileResponse::DirList {
+                    path: target.to_string_lossy().into_owned(),
+                    entries,
+                },
+            )
+            .await?;
+            let _ = send.finish();
+        }
+        FileRequest::Stat {
+            path,
+            hash_prefix_bytes,
+        } => {
+            let target = match resolve_host_path(&path, file_root) {
+                Ok(p) => p,
+                Err(e) => return write_error_response(&mut send, &e.to_string()).await,
+            };
+            match fs::metadata(&target).await {
+                Ok(meta) => {
+                    let prefix_blake3_hex = if !meta.is_dir() && hash_prefix_bytes > 0 {
+                        let n = hash_prefix_bytes.min(meta.len());
+                        hash_file_prefix(&target, n).await.ok()
+                    } else {
+                        None
+                    };
+                    write_json_frame(
+                        &mut send,
+                        &FileResponse::StatInfo {
+                            exists: true,
+                            is_dir: meta.is_dir(),
+                            size: if meta.is_dir() { 0 } else { meta.len() },
+                            modified_unix_s: modified_unix_seconds(&meta),
+                            prefix_blake3_hex,
+                        },
+                    )
+                    .await?;
+                }
+                Err(_) => {
+                    write_json_frame(
+                        &mut send,
+                        &FileResponse::StatInfo {
+                            exists: false,
+                            is_dir: false,
+                            size: 0,
+                            modified_unix_s: 0,
+                            prefix_blake3_hex: None,
+                        },
+                    )
+                    .await?;
+                }
+            }
+            let _ = send.finish();
+        }
+        FileRequest::Download {
+            remote_path,
+            offset,
+            max_bytes,
+        } => {
+            let target = match resolve_host_path(&remote_path, file_root) {
+                Ok(p) => p,
+                Err(e) => return write_error_response(&mut send, &e.to_string()).await,
+            };
+            let mut file = match fs::File::open(&target).await {
+                Ok(f) => f,
+                Err(e) => return write_error_response(&mut send, &format!("open failed: {e}")).await,
+            };
+            let meta = file.metadata().await?;
+            let total_size = meta.len();
+            if offset > total_size {
+                return write_error_response(
+                    &mut send,
+                    &format!("offset {offset} exceeds file size {total_size}"),
+                )
+                .await;
+            }
+            file.seek(SeekFrom::Start(offset)).await?;
+            let available = total_size - offset;
+            let data_bytes = if max_bytes > 0 {
+                available.min(max_bytes)
+            } else {
+                available
+            };
+
+            write_json_frame(
+                &mut send,
+                &FileResponse::DownloadStart {
+                    total_size,
+                    offset,
+                    data_bytes,
+                },
+            )
+            .await?;
+
+            let mut hasher = blake3::Hasher::new();
+            let mut remaining = data_bytes;
+            let mut buf = vec![0u8; CHUNK_SIZE];
+            while remaining > 0 {
+                let want = (remaining as usize).min(buf.len());
+                let n = file.read(&mut buf[..want]).await?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                send.write_all(&buf[..n]).await?;
+                remaining -= n as u64;
+            }
+            write_json_frame(
+                &mut send,
+                &FileResponse::DownloadDone {
+                    blake3_hex: hasher.finalize().to_hex().to_string(),
+                },
+            )
+            .await?;
+            let _ = send.finish();
+        }
+        FileRequest::Upload {
+            remote_path,
+            offset,
+            data_bytes,
+            truncate_if_zero,
+        } => {
+            let target = match resolve_host_path(&remote_path, file_root) {
+                Ok(p) => p,
+                Err(e) => return write_error_response(&mut send, &e.to_string()).await,
+            };
+            if let Some(parent) = target.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(parent).await;
+                }
+            }
+            let mut opts = OpenOptions::new();
+            opts.create(true).write(true).read(true);
+            if offset == 0 && truncate_if_zero {
+                opts.truncate(true);
+            }
+            let mut file = match opts.open(&target).await {
+                Ok(f) => f,
+                Err(e) => return write_error_response(&mut send, &format!("open for write failed: {e}")).await,
+            };
+            file.seek(SeekFrom::Start(offset)).await?;
+
+            write_json_frame(&mut send, &FileResponse::UploadReady { offset }).await?;
+
+            let mut hasher = blake3::Hasher::new();
+            let mut remaining = data_bytes;
+            let mut written = 0u64;
+            let mut buf = vec![0u8; CHUNK_SIZE];
+            while remaining > 0 {
+                let want = (remaining as usize).min(buf.len());
+                let n = recv.read(&mut buf[..want]).await?.unwrap_or(0);
+                if n == 0 {
+                    return write_error_response(
+                        &mut send,
+                        &format!("unexpected EOF during upload ({written}/{data_bytes} bytes)"),
+                    )
+                    .await;
+                }
+                file.write_all(&buf[..n]).await?;
+                hasher.update(&buf[..n]);
+                remaining -= n as u64;
+                written += n as u64;
+            }
+            file.flush().await?;
+            let final_size = file.metadata().await?.len();
+
+            write_json_frame(
+                &mut send,
+                &FileResponse::UploadDone {
+                    written_bytes: written,
+                    final_size,
+                    blake3_hex: hasher.finalize().to_hex().to_string(),
+                },
+            )
+            .await?;
+            let _ = send.finish();
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Viewer-side ergonomic client APIs
+// ---------------------------------------------------------------------------
+
+async fn open_file_stream(conn: &quinn::Connection) -> Result<(quinn::SendStream, quinn::RecvStream)> {
+    let (mut send, recv) = conn.open_bi().await?;
+    send.write_all(&[STREAM_FILE_TRANSFER]).await?;
+    Ok((send, recv))
+}
+
+pub async fn list_remote_dir(conn: &quinn::Connection, path: &str) -> Result<Vec<DirEntryInfo>> {
+    let (_, entries) = list_remote_dir_with_path(conn, path).await?;
+    Ok(entries)
+}
+
+pub async fn list_remote_dir_with_path(
+    conn: &quinn::Connection,
+    path: &str,
+) -> Result<(String, Vec<DirEntryInfo>)> {
+    let (mut send, mut recv) = open_file_stream(conn).await?;
+    write_json_frame(
+        &mut send,
+        &FileRequest::ListDir {
+            path: path.to_string(),
+        },
+    )
+    .await?;
+    let _ = send.finish();
+
+    match read_json_frame::<FileResponse>(&mut recv).await? {
+        FileResponse::DirList { path, entries } => Ok((path, entries)),
+        FileResponse::Error { message } => Err(anyhow!("remote list_dir error: {message}")),
+        other => Err(anyhow!("unexpected response to list_dir: {other:?}")),
+    }
+}
+
+pub async fn stat_remote_file(
+    conn: &quinn::Connection,
+    path: &str,
+    hash_prefix_bytes: u64,
+) -> Result<FileResponse> {
+    let (mut send, mut recv) = open_file_stream(conn).await?;
+    write_json_frame(
+        &mut send,
+        &FileRequest::Stat {
+            path: path.to_string(),
+            hash_prefix_bytes,
+        },
+    )
+    .await?;
+    let _ = send.finish();
+    read_json_frame(&mut recv).await
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferReport {
+    pub resumed_from_offset: u64,
+    pub transferred_bytes: u64,
+    pub total_size: u64,
+    pub chunk_blake3_hex: String,
+}
+
+/// Downloads a remote file to `local_path` with automatic resume if a partial file already exists!
+///
+/// Resume safety check: if `local_path` already exists with `existing_len > 0`, we compare the
+/// BLAKE3 digest of the existing local prefix against the remote file's prefix before resuming;
+/// if they diverge, we cleanly restart from offset 0.
+pub async fn download_file_resumable<F>(
+    conn: &quinn::Connection,
+    remote_path: &str,
+    local_path: &Path,
+    max_bytes: u64,
+    mut on_progress: F,
+) -> Result<TransferReport>
+where
+    F: FnMut(u64, u64),
+{
+    let mut resume_offset = 0u64;
+    if let Ok(local_meta) = fs::metadata(local_path).await {
+        if local_meta.is_file() && local_meta.len() > 0 {
+            let local_len = local_meta.len();
+            if let Ok(FileResponse::StatInfo {
+                exists: true,
+                is_dir: false,
+                size,
+                prefix_blake3_hex: Some(remote_hash),
+                ..
+            }) = stat_remote_file(conn, remote_path, local_len).await
+            {
+                if local_len <= size {
+                    let local_hash = hash_file_prefix(local_path, local_len).await?;
+                    if local_hash == remote_hash {
+                        resume_offset = local_len;
+                    }
+                }
+            }
+        }
+    }
+
+    let (mut send, mut recv) = open_file_stream(conn).await?;
+    write_json_frame(
+        &mut send,
+        &FileRequest::Download {
+            remote_path: remote_path.to_string(),
+            offset: resume_offset,
+            max_bytes,
+        },
+    )
+    .await?;
+    let _ = send.finish();
+
+    let (total_size, offset, data_bytes) = match read_json_frame::<FileResponse>(&mut recv).await? {
+        FileResponse::DownloadStart {
+            total_size,
+            offset,
+            data_bytes,
+        } => (total_size, offset, data_bytes),
+        FileResponse::Error { message } => return Err(anyhow!("remote download error: {message}")),
+        other => return Err(anyhow!("unexpected download header: {other:?}")),
+    };
+
+    if let Some(parent) = local_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent).await;
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true);
+    if offset == 0 {
+        opts.truncate(true);
+    }
+    let mut file = opts
+        .open(local_path)
+        .await
+        .with_context(|| format!("failed to open local target {}", local_path.display()))?;
+    file.seek(SeekFrom::Start(offset)).await?;
+
+    let mut hasher = blake3::Hasher::new();
+    let mut remaining = data_bytes;
+    let mut received = 0u64;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = recv.read(&mut buf[..want]).await?.unwrap_or(0);
+        if n == 0 {
+            return Err(anyhow!(
+                "download truncated prematurely ({received}/{data_bytes} bytes)"
+            ));
+        }
+        file.write_all(&buf[..n]).await?;
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+        received += n as u64;
+        on_progress(offset + received, total_size);
+    }
+    file.flush().await?;
+
+    let local_hex = hasher.finalize().to_hex().to_string();
+    match read_json_frame::<FileResponse>(&mut recv).await? {
+        FileResponse::DownloadDone { blake3_hex } => {
+            if blake3_hex != local_hex {
+                return Err(anyhow!(
+                    "download BLAKE3 mismatch: remote={blake3_hex} local={local_hex}"
+                ));
+            }
+            Ok(TransferReport {
+                resumed_from_offset: offset,
+                transferred_bytes: received,
+                total_size,
+                chunk_blake3_hex: local_hex,
+            })
+        }
+        FileResponse::Error { message } => Err(anyhow!("remote download trailer error: {message}")),
+        other => Err(anyhow!("unexpected download trailer: {other:?}")),
+    }
+}
+
+/// Uploads `local_path` to `remote_path` with automatic resume if the remote partial file matches
+/// our local prefix BLAKE3 digest.
+pub async fn upload_file_resumable<F>(
+    conn: &quinn::Connection,
+    local_path: &Path,
+    remote_path: &str,
+    mut on_progress: F,
+) -> Result<TransferReport>
+where
+    F: FnMut(u64, u64),
+{
+    let mut file = fs::File::open(local_path)
+        .await
+        .with_context(|| format!("failed to open local source {}", local_path.display()))?;
+    let total_size = file.metadata().await?.len();
+
+    let mut resume_offset = 0u64;
+    if let Ok(FileResponse::StatInfo {
+        exists: true,
+        is_dir: false,
+        size: remote_len,
+        ..
+    }) = stat_remote_file(conn, remote_path, 0).await
+    {
+        if remote_len > 0 && remote_len <= total_size {
+            if let Ok(FileResponse::StatInfo {
+                prefix_blake3_hex: Some(remote_hash),
+                ..
+            }) = stat_remote_file(conn, remote_path, remote_len).await
+            {
+                let local_hash = hash_file_prefix(local_path, remote_len).await?;
+                if local_hash == remote_hash {
+                    resume_offset = remote_len;
+                }
+            }
+        }
+    }
+
+    let data_bytes = total_size - resume_offset;
+    file.seek(SeekFrom::Start(resume_offset)).await?;
+
+    let (mut send, mut recv) = open_file_stream(conn).await?;
+    write_json_frame(
+        &mut send,
+        &FileRequest::Upload {
+            remote_path: remote_path.to_string(),
+            offset: resume_offset,
+            data_bytes,
+            truncate_if_zero: resume_offset == 0,
+        },
+    )
+    .await?;
+
+    match read_json_frame::<FileResponse>(&mut recv).await? {
+        FileResponse::UploadReady { .. } => {}
+        FileResponse::Error { message } => return Err(anyhow!("remote upload rejected: {message}")),
+        other => return Err(anyhow!("unexpected upload ready response: {other:?}")),
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    let mut remaining = data_bytes;
+    let mut sent = 0u64;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = file.read(&mut buf[..want]).await?;
+        if n == 0 {
+            break;
+        }
+        send.write_all(&buf[..n]).await?;
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+        sent += n as u64;
+        on_progress(resume_offset + sent, total_size);
+    }
+    let _ = send.finish();
+
+    let local_hex = hasher.finalize().to_hex().to_string();
+    match read_json_frame::<FileResponse>(&mut recv).await? {
+        FileResponse::UploadDone {
+            written_bytes,
+            final_size,
+            blake3_hex,
+        } => {
+            if blake3_hex != local_hex {
+                return Err(anyhow!(
+                    "upload BLAKE3 mismatch: remote={blake3_hex} local={local_hex}"
+                ));
+            }
+            Ok(TransferReport {
+                resumed_from_offset: resume_offset,
+                transferred_bytes: written_bytes,
+                total_size: final_size,
+                chunk_blake3_hex: local_hex,
+            })
+        }
+        FileResponse::Error { message } => Err(anyhow!("remote upload failed: {message}")),
+        other => Err(anyhow!("unexpected upload ack: {other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_host_path;
+    use std::path::Path;
+
+    #[test]
+    fn resolves_shortcut_aliases_and_blocks_traversal() {
+        let desktop = resolve_host_path("DESKTOP", None).unwrap();
+        let nested = resolve_host_path("DESKTOP\\notes\\todo.txt", None).unwrap();
+        assert_eq!(nested, desktop.join("notes").join("todo.txt"));
+
+        let downloads = resolve_host_path("DOWNLOADS", None).unwrap();
+        let dl_file = resolve_host_path("DOWNLOADS/archive.zip", None).unwrap();
+        assert_eq!(dl_file, downloads.join("archive.zip"));
+
+        // Red-team: escaping alias via .. or embedded absolute prefix must fail closed.
+        assert!(resolve_host_path("DESKTOP\\..\\..\\Windows\\win.ini", None).is_err());
+        assert!(resolve_host_path("DOWNLOADS/../../etc/passwd", None).is_err());
+        assert!(resolve_host_path("DESKTOP\\C:\\Windows\\System32", None).is_err());
+
+        // Red-team: file_root sandbox overrides aliases and blocks traversal.
+        let root = Path::new("sandbox_root");
+        assert_eq!(
+            resolve_host_path("/sub/file.bin", Some(root)).unwrap(),
+            root.join("sub").join("file.bin")
+        );
+        assert!(resolve_host_path("../../escape.txt", Some(root)).is_err());
+    }
+}

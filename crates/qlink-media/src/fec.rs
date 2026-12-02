@@ -1,0 +1,793 @@
+//! Adaptive Reed-Solomon FEC framing over QUIC Unreliable Datagrams.
+//!
+//! Splits each compressed video frame into `K` equal-sized even-byte data shards
+//! (<= 1140 bytes each, keeping total datagram <= 1162 bytes < 1200-byte QUIC MTU)
+//! and generates `M` parity shards using SIMD-accelerated Reed-Solomon (`reed-solomon-simd`).
+//!
+//! Receiving ANY `K` shards out of `K + M` reconstructs the full frame in 0 RTT!
+
+use bytes::Bytes;
+use qlink_proto::media::{VideoShardHeader, FLAG_KEYFRAME, FLAG_NEW_FRAME};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+/// Max payload per shard (even number; + 22-byte header = 1122 bytes, safely below 1200-byte QUIC MTU
+/// while cutting UDP/QUIC PPS & encryption header overhead by ~15% on LAN and cross-network P2P).
+pub const MAX_SHARD_PAYLOAD: usize = 1100;
+/// Maximum shards per frame supported by this framing (prevents OOM from malformed headers).
+pub const MAX_TOTAL_SHARDS: usize = 2048;
+/// Reassembly timeout for P-frames before declaring a frame unrecoverable and requesting IDR.
+const FRAME_EXPIRE: Duration = Duration::from_millis(120);
+/// Timeout for larger IDR keyframes over mobile hotspot / 5G RTT (75-150ms).
+const KEYFRAME_EXPIRE: Duration = Duration::from_millis(320);
+/// Small reorder grace window so Wi-Fi/5G UDP reordering between consecutive P-frames
+/// never triggers false frame drops or spurious IDR storms, while bounding tail-loss stalls.
+const REORDER_GRACE: Duration = Duration::from_millis(12);
+/// Maximum number of completed newer P-frames held while an older keyframe or P-frame finishes.
+const MAX_DEFERRED_P_FRAMES: usize = 6;
+
+#[derive(Clone, Copy, Debug)]
+pub struct FrameMeta {
+    pub codec: u8,
+    pub display_index: u8,
+    pub frame_id: u32,
+    pub rtp_ts_90k: u32,
+    pub keyframe: bool,
+    pub new_frame: bool,
+}
+
+/// Computes `(data_shards, parity_shards, shard_len)` for a frame.
+pub fn plan_shards(frame_len: usize, parity_ratio: f32) -> (usize, usize, usize) {
+    let effective_len = frame_len.max(2);
+    let data_shards = effective_len.div_ceil(MAX_SHARD_PAYLOAD).max(1);
+    let raw_shard_len = effective_len.div_ceil(data_shards).max(2);
+    // reed-solomon-simd requires shard byte length to be an even non-zero multiple of 2.
+    let shard_len = if raw_shard_len % 2 == 1 {
+        raw_shard_len + 1
+    } else {
+        raw_shard_len
+    };
+    let ratio = parity_ratio.clamp(0.0, 0.5);
+    let parity_shards = if ratio <= 0.001 {
+        0
+    } else {
+        ((data_shards as f32 * ratio).ceil() as usize).max(1)
+    };
+    (data_shards, parity_shards, shard_len)
+}
+
+/// Encodes one compressed video frame into QUIC Datagram payloads (K data + M parity).
+pub fn encode_frame(frame: &[u8], meta: FrameMeta, parity_ratio: f32) -> Result<Vec<Bytes>, String> {
+    if frame.is_empty() {
+        return Err("cannot FEC-encode an empty frame".into());
+    }
+    let (k, m, shard_len) = plan_shards(frame.len(), parity_ratio);
+    if k + m > MAX_TOTAL_SHARDS {
+        return Err(format!("frame too large for FEC ({k}+{m} shards)"));
+    }
+
+    let mut data_shards = Vec::with_capacity(k);
+    for i in 0..k {
+        let start = i * shard_len;
+        let end = (start + shard_len).min(frame.len());
+        let mut shard = vec![0u8; shard_len];
+        if start < frame.len() {
+            shard[..end - start].copy_from_slice(&frame[start..end]);
+        }
+        data_shards.push(shard);
+    }
+
+    let parity_shards = if m > 0 {
+        reed_solomon_simd::encode(k, m, &data_shards)
+            .map_err(|e| format!("RS-FEC encode failed (k={k}, m={m}, len={shard_len}): {e}"))?
+    } else {
+        Vec::new()
+    };
+
+    let flags = (if meta.keyframe { FLAG_KEYFRAME } else { 0 })
+        | (if meta.new_frame { FLAG_NEW_FRAME } else { 0 });
+
+    let mut out = Vec::with_capacity(k + m);
+    for (idx, shard) in data_shards.iter().chain(parity_shards.iter()).enumerate() {
+        let header = VideoShardHeader {
+            codec: meta.codec,
+            flags,
+            display_index: meta.display_index,
+            frame_id: meta.frame_id,
+            rtp_ts_90k: meta.rtp_ts_90k,
+            shard_index: idx as u16,
+            data_shards: k as u16,
+            parity_shards: m as u16,
+            frame_byte_len: frame.len() as u32,
+        };
+        out.push(header.encode(shard));
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+pub struct ReconstructedFrame {
+    pub frame_id: u32,
+    pub codec: u8,
+    pub display_index: u8,
+    pub rtp_ts_90k: u32,
+    pub keyframe: bool,
+    pub recovered_by_fec: bool,
+    pub data: Bytes,
+}
+
+#[derive(Default, Debug)]
+pub struct FecOutput {
+    pub completed: Vec<ReconstructedFrame>,
+    pub dropped_frames: u32,
+    pub fec_recovered_shards: u32,
+    pub need_idr: bool,
+}
+
+struct FrameAssembly {
+    meta: VideoShardHeader,
+    shard_len: usize,
+    created_at: Instant,
+    data: BTreeMap<usize, Bytes>,
+    parity: BTreeMap<usize, Bytes>,
+}
+
+/// Stateful receiver-side FEC frame reassembler.
+///
+/// Preserves H.264/H.265 decode dependency order:
+/// - A small P-frame arriving ahead of the last shard of a larger in-flight IDR keyframe
+///   NEVER evicts the pending keyframe (preventing infinite IDR loss spirals over Wi-Fi/5G).
+/// - Short out-of-order P-frame arrivals (within `REORDER_GRACE`) are reordered cleanly.
+/// - A newly completed keyframe immediately supersedes all older incomplete/deferred frames.
+pub struct FecDecoder {
+    pending: BTreeMap<u32, FrameAssembly>,
+    deferred_p_frames: BTreeMap<u32, (ReconstructedFrame, Instant)>,
+    last_completed_frame: Option<u32>,
+    /// Strict reference-chain gate: once any reference frame is lost or expired, every subsequent
+    /// dependent P-frame is dropped until a complete IDR keyframe resets the reference chain.
+    /// Eliminates H.264 macroblock garbling / green corruption ("画面乱码") on all 3 platforms!
+    broken_chain: bool,
+}
+
+impl Default for FecDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FecDecoder {
+    pub fn new() -> Self {
+        Self {
+            pending: BTreeMap::new(),
+            deferred_p_frames: BTreeMap::new(),
+            last_completed_frame: None,
+            broken_chain: false,
+        }
+    }
+
+    fn oldest_pending_id(&self) -> Option<u32> {
+        self.pending.keys().next().copied()
+    }
+
+    /// True if `frame_id` can be decoded directly on top of `last_completed_frame` without a missing gap.
+    fn is_contiguous_next(&self, frame_id: u32) -> bool {
+        match self.last_completed_frame {
+            None => true,
+            Some(last) => frame_id == last.wrapping_add(1),
+        }
+    }
+
+    fn break_chain(&mut self, out: &mut FecOutput) {
+        self.broken_chain = true;
+        self.deferred_p_frames.clear();
+        // Drop all pending non-keyframes; keep any in-flight keyframe so recovery stays instant!
+        self.pending.retain(|_, a| a.meta.is_keyframe());
+        out.need_idr = true;
+    }
+
+    fn flush_ready_deferred(&mut self, out: &mut FecOutput) {
+        if self.broken_chain {
+            self.deferred_p_frames.clear();
+            return;
+        }
+        loop {
+            let Some(&next_id) = self.deferred_p_frames.keys().next() else {
+                break;
+            };
+            if self.oldest_pending_id().is_some_and(|b| b <= next_id) {
+                break;
+            }
+            if !self.is_contiguous_next(next_id) {
+                break;
+            }
+            let (frame, _) = self.deferred_p_frames.remove(&next_id).unwrap();
+            self.last_completed_frame = Some(frame.frame_id);
+            out.completed.push(frame);
+        }
+    }
+
+    fn push_deferred(&mut self, frame: ReconstructedFrame, now: Instant) {
+        self.deferred_p_frames.insert(frame.frame_id, (frame, now));
+        while self.deferred_p_frames.len() > MAX_DEFERRED_P_FRAMES {
+            if let Some((&oldest_id, _)) = self.deferred_p_frames.iter().next() {
+                self.deferred_p_frames.remove(&oldest_id);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Feeds one incoming QUIC video datagram and returns any completed frames.
+    pub fn push_datagram(&mut self, datagram: Bytes, now: Instant) -> FecOutput {
+        let mut out = FecOutput::default();
+        let Some((hdr, payload)) = VideoShardHeader::decode(datagram) else {
+            return out;
+        };
+        let k = usize::from(hdr.data_shards);
+        let m = usize::from(hdr.parity_shards);
+        let idx = usize::from(hdr.shard_index);
+        if k == 0 || k + m > MAX_TOTAL_SHARDS || idx >= k + m || payload.is_empty() {
+            return out;
+        }
+        // Ignore frames we already delivered or superseded.
+        if let Some(last) = self.last_completed_frame {
+            if hdr.frame_id <= last {
+                return out;
+            }
+        }
+        // While the H.264 reference chain is broken, never assemble or emit dependent P-frames!
+        if self.broken_chain && !hdr.is_keyframe() {
+            out.need_idr = true;
+            return out;
+        }
+        // Ignore duplicate shards for an already-reassembled deferred P-frame.
+        if self.deferred_p_frames.contains_key(&hdr.frame_id) {
+            return out;
+        }
+
+        let entry = self.pending.entry(hdr.frame_id).or_insert_with(|| FrameAssembly {
+            meta: hdr,
+            shard_len: payload.len(),
+            created_at: now,
+            data: BTreeMap::new(),
+            parity: BTreeMap::new(),
+        });
+
+        // Reject inconsistent shards for the same frame_id.
+        if entry.meta.data_shards != hdr.data_shards
+            || entry.meta.parity_shards != hdr.parity_shards
+            || entry.shard_len != payload.len()
+        {
+            return out;
+        }
+
+        if idx < k {
+            entry.data.entry(idx).or_insert(payload);
+        } else {
+            entry.parity.entry(idx - k).or_insert(payload);
+        }
+
+        let total_received = entry.data.len() + entry.parity.len();
+        if total_received >= k {
+            let assembly = self.pending.remove(&hdr.frame_id).unwrap();
+            if let Some((frame, recovered_shards)) = Self::finish(assembly) {
+                out.fec_recovered_shards += recovered_shards;
+
+                if frame.keyframe {
+                    // A completed keyframe resets the decode chain cleanly: immediately evict all older pending/deferred frames.
+                    let obsolete: Vec<u32> = self
+                        .pending
+                        .keys()
+                        .copied()
+                        .filter(|&id| id < frame.frame_id)
+                        .collect();
+                    if !obsolete.is_empty() {
+                        out.dropped_frames += obsolete.len() as u32;
+                        for id in obsolete {
+                            self.pending.remove(&id);
+                        }
+                    }
+                    self.deferred_p_frames.retain(|&id, _| id > frame.frame_id);
+                    self.broken_chain = false;
+                    self.last_completed_frame = Some(frame.frame_id);
+                    out.completed.push(frame);
+                    self.flush_ready_deferred(&mut out);
+                    return out;
+                }
+
+                // Non-keyframe (P-frame): NEVER evict an older pending keyframe!
+                let older_pending_kf = self
+                    .pending
+                    .iter()
+                    .any(|(&id, a)| id < frame.frame_id && a.meta.is_keyframe());
+                if older_pending_kf {
+                    self.push_deferred(frame, now);
+                    return out;
+                }
+
+                // Check older pending P-frames: evict only those past REORDER_GRACE (or if deferred queue is full).
+                let evictable_p: Vec<u32> = self
+                    .pending
+                    .iter()
+                    .filter(|(&id, a)| {
+                        id < frame.frame_id
+                            && !a.meta.is_keyframe()
+                            && (now.saturating_duration_since(a.created_at) >= REORDER_GRACE
+                                || self.deferred_p_frames.len() >= MAX_DEFERRED_P_FRAMES)
+                    })
+                    .map(|(&id, _)| id)
+                    .collect();
+                if !evictable_p.is_empty() {
+                    out.dropped_frames += evictable_p.len() as u32 + 1;
+                    for id in evictable_p {
+                        self.pending.remove(&id);
+                    }
+                    // Reference frame lost -> break chain immediately so decoders NEVER render corrupted P-frames!
+                    self.break_chain(&mut out);
+                    return out;
+                }
+
+                // If any fresh older P-frame is still in-flight OR there is a frame_id gap (whole-frame reorder/loss),
+                // defer briefly within REORDER_GRACE before declaring chain broken.
+                let still_older = self.pending.keys().any(|&id| id < frame.frame_id);
+                if still_older || !self.is_contiguous_next(frame.frame_id) {
+                    self.push_deferred(frame, now);
+                } else {
+                    self.last_completed_frame = Some(frame.frame_id);
+                    out.completed.push(frame);
+                    self.flush_ready_deferred(&mut out);
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Expires frames that waited past `FRAME_EXPIRE` (or `KEYFRAME_EXPIRE` for keyframes,
+    /// or `REORDER_GRACE` for P-frames holding back newer completed P-frames, or deferred P-frames
+    /// stuck behind a totally-lost missing frame_id gap).
+    pub fn expire(&mut self, now: Instant) -> FecOutput {
+        let mut out = FecOutput::default();
+        let newest_deferred = self.deferred_p_frames.keys().next_back().copied();
+        let expired: Vec<(u32, bool)> = self
+            .pending
+            .iter()
+            .filter_map(|(&id, a)| {
+                let is_kf = a.meta.is_keyframe();
+                let limit = if is_kf {
+                    KEYFRAME_EXPIRE
+                } else if newest_deferred.is_some_and(|d| d > id) {
+                    REORDER_GRACE
+                } else {
+                    FRAME_EXPIRE
+                };
+                if now.saturating_duration_since(a.created_at) >= limit {
+                    Some((id, is_kf))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if !expired.is_empty() {
+            for (id, _) in expired {
+                self.pending.remove(&id);
+                out.dropped_frames += 1;
+            }
+            // Any expired frame (keyframe OR reference P-frame) breaks the H.264 dependency chain!
+            self.break_chain(&mut out);
+            return out;
+        }
+
+        // Also catch total-loss frame_id gaps (all shards of frame N lost in flight so N never entered `pending`):
+        // if deferred frame N+1 has waited past REORDER_GRACE, declare the gap lost and request an IDR cleanly.
+        if !self.broken_chain {
+            let stale_gap = self
+                .deferred_p_frames
+                .iter()
+                .next()
+                .is_some_and(|(&id, (_, arrived_at))| {
+                    !self.is_contiguous_next(id)
+                        && !self.pending.keys().any(|&p| p < id)
+                        && now.saturating_duration_since(*arrived_at) >= REORDER_GRACE
+                });
+            if stale_gap {
+                out.dropped_frames += 1;
+                self.break_chain(&mut out);
+                return out;
+            }
+        }
+
+        if !self.deferred_p_frames.is_empty() {
+            self.flush_ready_deferred(&mut out);
+        }
+
+        out
+    }
+
+    fn finish(assembly: FrameAssembly) -> Option<(ReconstructedFrame, u32)> {
+        let k = usize::from(assembly.meta.data_shards);
+        let m = usize::from(assembly.meta.parity_shards);
+        let frame_len = assembly.meta.frame_byte_len as usize;
+        let shard_len = assembly.shard_len;
+
+        // Fast path: all K original data shards arrived intact -> zero RS math!
+        if assembly.data.len() == k {
+            let mut full = Vec::with_capacity(k * shard_len);
+            for i in 0..k {
+                full.extend_from_slice(assembly.data.get(&i)?);
+            }
+            full.truncate(frame_len);
+            return Some((
+                ReconstructedFrame {
+                    frame_id: assembly.meta.frame_id,
+                    codec: assembly.meta.codec,
+                    display_index: assembly.meta.display_index,
+                    rtp_ts_90k: assembly.meta.rtp_ts_90k,
+                    keyframe: assembly.meta.is_keyframe(),
+                    recovered_by_fec: false,
+                    data: Bytes::from(full),
+                },
+                0,
+            ));
+        }
+
+        // FEC recovery path: mathematically reconstruct missing data shards in 0 RTT.
+        let missing_data = (k - assembly.data.len()) as u32;
+        let original_iter = assembly.data.iter().map(|(&i, b)| (i, b.as_ref()));
+        let recovery_iter = assembly.parity.iter().map(|(&i, b)| (i, b.as_ref()));
+        let restored = reed_solomon_simd::decode(k, m, original_iter, recovery_iter).ok()?;
+
+        let mut full = Vec::with_capacity(k * shard_len);
+        for i in 0..k {
+            if let Some(orig) = assembly.data.get(&i) {
+                full.extend_from_slice(orig);
+            } else if let Some(rec) = restored.get(&i) {
+                full.extend_from_slice(rec);
+            } else {
+                return None;
+            }
+        }
+        full.truncate(frame_len);
+        Some((
+            ReconstructedFrame {
+                frame_id: assembly.meta.frame_id,
+                codec: assembly.meta.codec,
+                display_index: assembly.meta.display_index,
+                rtp_ts_90k: assembly.meta.rtp_ts_90k,
+                keyframe: assembly.meta.is_keyframe(),
+                recovered_by_fec: true,
+                data: Bytes::from(full),
+            },
+            missing_data,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovers_30_percent_packet_loss_in_zero_rtt() {
+        let original: Vec<u8> = (0..18_503).map(|i| ((i * 37 + 13) % 251) as u8).collect();
+        let meta = FrameMeta {
+            codec: 2,
+            display_index: 0,
+            frame_id: 42,
+            rtp_ts_90k: 90_000,
+            keyframe: true,
+            new_frame: true,
+        };
+        // 30% parity over ~17 data shards -> ~6 parity shards
+        let shards = encode_frame(&original, meta, 0.30).unwrap();
+        assert!(shards.iter().all(|s| s.len() <= 1200), "must fit under 1200B MTU");
+
+        let mut dec = FecDecoder::new();
+        let now = Instant::now();
+        // Drop first 5 data shards completely!
+        let mut recovered = None;
+        for (i, shard) in shards.into_iter().enumerate() {
+            if i < 5 {
+                continue;
+            }
+            let out = dec.push_datagram(shard, now);
+            if let Some(frame) = out.completed.into_iter().next() {
+                assert!(frame.recovered_by_fec);
+                assert_eq!(out.fec_recovered_shards, 5);
+                recovered = Some(frame);
+                break;
+            }
+        }
+        let frame = recovered.expect("FEC must reconstruct frame despite 5 lost shards");
+        assert_eq!(frame.data.as_ref(), original.as_slice());
+        assert!(frame.keyframe);
+    }
+
+    #[test]
+    fn clean_lan_zero_parity_fast_path() {
+        let original = vec![0xABu8; 4097];
+        let meta = FrameMeta {
+            codec: 1,
+            display_index: 0,
+            frame_id: 1,
+            rtp_ts_90k: 1500,
+            keyframe: false,
+            new_frame: true,
+        };
+        let shards = encode_frame(&original, meta, 0.0).unwrap();
+        let mut dec = FecDecoder::new();
+        let now = Instant::now();
+        let mut got = None;
+        for s in shards {
+            let out = dec.push_datagram(s, now);
+            if let Some(f) = out.completed.into_iter().next() {
+                assert!(!f.recovered_by_fec);
+                got = Some(f);
+            }
+        }
+        assert_eq!(got.unwrap().data.as_ref(), original.as_slice());
+    }
+
+    #[test]
+    fn red_team_out_of_order_pframe_never_murders_inflight_keyframe() {
+        let kf_data: Vec<u8> = (0..96_000).map(|i| ((i * 29 + 7) % 251) as u8).collect();
+        let p2_data = vec![0x22u8; 1_800];
+        let p3_data = vec![0x33u8; 1_600];
+        let p4_data = vec![0x44u8; 1_400];
+
+        let kf_shards = encode_frame(
+            &kf_data,
+            FrameMeta {
+                codec: 1,
+                display_index: 0,
+                frame_id: 1,
+                rtp_ts_90k: 3000,
+                keyframe: true,
+                new_frame: true,
+            },
+            0.20,
+        )
+        .unwrap();
+        let p2_shards = encode_frame(
+            &p2_data,
+            FrameMeta {
+                codec: 1,
+                display_index: 0,
+                frame_id: 2,
+                rtp_ts_90k: 4500,
+                keyframe: false,
+                new_frame: true,
+            },
+            0.10,
+        )
+        .unwrap();
+        let p3_shards = encode_frame(
+            &p3_data,
+            FrameMeta {
+                codec: 1,
+                display_index: 0,
+                frame_id: 3,
+                rtp_ts_90k: 6000,
+                keyframe: false,
+                new_frame: true,
+            },
+            0.10,
+        )
+        .unwrap();
+        let p4_shards = encode_frame(
+            &p4_data,
+            FrameMeta {
+                codec: 1,
+                display_index: 0,
+                frame_id: 4,
+                rtp_ts_90k: 7500,
+                keyframe: false,
+                new_frame: true,
+            },
+            0.10,
+        )
+        .unwrap();
+
+        let (k, _, _) = plan_shards(kf_data.len(), 0.20);
+        let mut dec = FecDecoder::new();
+        let t0 = Instant::now();
+
+        // Deliver K-1 shards of IDR #1 (just 1 shard short of completion!)
+        for s in &kf_shards[..k - 1] {
+            let out = dec.push_datagram(s.clone(), t0);
+            assert!(out.completed.is_empty());
+        }
+
+        // Now blast ALL shards of tiny P-frames #2, #3, #4 FIRST (Wi-Fi / 5G reordering!)
+        let t1 = t0 + Duration::from_millis(8);
+        for s in p2_shards.iter().chain(p3_shards.iter()).chain(p4_shards.iter()) {
+            let out = dec.push_datagram(s.clone(), t1);
+            assert_eq!(out.dropped_frames, 0, "P-frames MUST NOT evict pending IDR keyframe!");
+            assert!(!out.need_idr, "Must not trigger false IDR storm while keyframe is arriving!");
+            assert!(out.completed.is_empty(), "Must not deliver undecodable P-frames before pending IDR!");
+        }
+
+        // Finally deliver one parity shard of IDR #1 15ms later -> recovers IDR #1 + flushes P2,P3,P4 in order!
+        let t2 = t0 + Duration::from_millis(15);
+        let out = dec.push_datagram(kf_shards[k].clone(), t2);
+        let ids: Vec<u32> = out.completed.iter().map(|f| f.frame_id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4], "Must deliver [KF#1, P#2, P#3, P#4] in strict order!");
+        assert!(out.completed[0].keyframe);
+        assert_eq!(out.completed[0].data.as_ref(), kf_data.as_slice());
+        assert_eq!(out.completed[1].data.as_ref(), p2_data.as_slice());
+        assert_eq!(out.completed[2].data.as_ref(), p3_data.as_slice());
+        assert_eq!(out.completed[3].data.as_ref(), p4_data.as_slice());
+    }
+
+    #[test]
+    fn red_team_expired_keyframe_discards_orphan_deferred_pframes_and_requests_idr() {
+        let kf_data = vec![0xAAu8; 20_000];
+        let p2_data = vec![0xBBu8; 1_200];
+        let kf_shards = encode_frame(
+            &kf_data,
+            FrameMeta { codec: 1, display_index: 0, frame_id: 1, rtp_ts_90k: 1000, keyframe: true, new_frame: true },
+            0.20,
+        ).unwrap();
+        let p2_shards = encode_frame(
+            &p2_data,
+            FrameMeta { codec: 1, display_index: 0, frame_id: 2, rtp_ts_90k: 2500, keyframe: false, new_frame: true },
+            0.0,
+        ).unwrap();
+
+        let mut dec = FecDecoder::new();
+        let t0 = Instant::now();
+        // Feed only 2 shards of KF#1 (unrecoverable)
+        dec.push_datagram(kf_shards[0].clone(), t0);
+        dec.push_datagram(kf_shards[1].clone(), t0);
+        // Feed complete P#2
+        for s in p2_shards {
+            let out = dec.push_datagram(s, t0 + Duration::from_millis(5));
+            assert!(out.completed.is_empty());
+        }
+        // Expire past KEYFRAME_EXPIRE -> must drop KF#1, request IDR, and NOT emit orphan P#2!
+        let exp = dec.expire(t0 + Duration::from_millis(550));
+        assert_eq!(exp.dropped_frames, 1);
+        assert!(exp.need_idr);
+        assert!(exp.completed.is_empty(), "Orphan P-frames depending on expired KF must be discarded!");
+    }
+
+    #[test]
+    fn red_team_newer_keyframe_immediately_supersedes_stalled_older_keyframe() {
+        let kf1_shards = encode_frame(
+            &vec![0x11u8; 24_000],
+            FrameMeta { codec: 1, display_index: 0, frame_id: 1, rtp_ts_90k: 1000, keyframe: true, new_frame: true },
+            0.20,
+        ).unwrap();
+        let kf5_data = vec![0x55u8; 4_000];
+        let kf5_shards = encode_frame(
+            &kf5_data,
+            FrameMeta { codec: 1, display_index: 0, frame_id: 5, rtp_ts_90k: 9000, keyframe: true, new_frame: true },
+            0.20,
+        ).unwrap();
+
+        let mut dec = FecDecoder::new();
+        let t0 = Instant::now();
+        dec.push_datagram(kf1_shards[0].clone(), t0);
+
+        let mut delivered = Vec::new();
+        for s in kf5_shards {
+            let out = dec.push_datagram(s, t0 + Duration::from_millis(10));
+            delivered.extend(out.completed);
+        }
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].frame_id, 5);
+        assert!(delivered[0].keyframe);
+        assert_eq!(delivered[0].data.as_ref(), kf5_data.as_slice());
+    }
+
+    #[test]
+    fn red_team_short_pframe_reorder_within_grace_causes_zero_idr_storm() {
+        let p10 = vec![0x10u8; 2_500];
+        let p11 = vec![0x11u8; 900];
+        let p10_shards = encode_frame(
+            &p10,
+            FrameMeta { codec: 1, display_index: 0, frame_id: 10, rtp_ts_90k: 10_000, keyframe: false, new_frame: true },
+            0.0,
+        ).unwrap();
+        let p11_shards = encode_frame(
+            &p11,
+            FrameMeta { codec: 1, display_index: 0, frame_id: 11, rtp_ts_90k: 11_500, keyframe: false, new_frame: true },
+            0.0,
+        ).unwrap();
+
+        let mut dec = FecDecoder::new();
+        let t0 = Instant::now();
+        // Shard 0 of P10 arrives
+        dec.push_datagram(p10_shards[0].clone(), t0);
+        // All of P11 arrives 5ms later (within REORDER_GRACE)
+        for s in p11_shards {
+            let out = dec.push_datagram(s, t0 + Duration::from_millis(5));
+            assert!(!out.need_idr);
+            assert_eq!(out.dropped_frames, 0);
+        }
+        // Remaining shards of P10 arrive 8ms later
+        let mut all_ids = Vec::new();
+        for s in &p10_shards[1..] {
+            let out = dec.push_datagram(s.clone(), t0 + Duration::from_millis(8));
+            assert!(!out.need_idr);
+            all_ids.extend(out.completed.iter().map(|f| f.frame_id));
+        }
+        assert_eq!(all_ids, vec![10, 11]);
+    }
+
+    #[test]
+    fn red_team_lost_pframe_blocks_garbled_dependent_pframes_until_next_idr() {
+        let kf1 = vec![0x01u8; 4_000];
+        let p2 = vec![0x02u8; 3_000];
+        let p3 = vec![0x03u8; 900];
+        let p4 = vec![0x04u8; 900];
+        let kf5 = vec![0x05u8; 4_000];
+        let s_kf1 = encode_frame(&kf1, FrameMeta { codec: 1, display_index: 0, frame_id: 1, rtp_ts_90k: 1000, keyframe: true, new_frame: true }, 0.0).unwrap();
+        let s_p2 = encode_frame(&p2, FrameMeta { codec: 1, display_index: 0, frame_id: 2, rtp_ts_90k: 2500, keyframe: false, new_frame: true }, 0.0).unwrap();
+        let s_p3 = encode_frame(&p3, FrameMeta { codec: 1, display_index: 0, frame_id: 3, rtp_ts_90k: 4000, keyframe: false, new_frame: true }, 0.0).unwrap();
+        let s_p4 = encode_frame(&p4, FrameMeta { codec: 1, display_index: 0, frame_id: 4, rtp_ts_90k: 5500, keyframe: false, new_frame: true }, 0.0).unwrap();
+        let s_kf5 = encode_frame(&kf5, FrameMeta { codec: 1, display_index: 0, frame_id: 5, rtp_ts_90k: 7000, keyframe: true, new_frame: true }, 0.0).unwrap();
+
+        let mut dec = FecDecoder::new();
+        let t0 = Instant::now();
+        // KF#1 arrives completely
+        let mut emitted = Vec::new();
+        for s in s_kf1 {
+            emitted.extend(dec.push_datagram(s, t0).completed.into_iter().map(|f| f.frame_id));
+        }
+        assert_eq!(emitted, vec![1]);
+
+        // P#2 loses its remaining shards (only shard 0 arrives)
+        dec.push_datagram(s_p2[0].clone(), t0 + Duration::from_millis(2));
+
+        // P#3 arrives completely AFTER REORDER_GRACE -> P#2 is evicted, chain breaks, P#3 MUST NOT be emitted!
+        let mut need_idr = false;
+        for s in s_p3 {
+            let out = dec.push_datagram(s, t0 + Duration::from_millis(20));
+            assert!(out.completed.is_empty(), "Corrupted dependent P#3 must be suppressed!");
+            need_idr |= out.need_idr;
+        }
+        assert!(need_idr);
+
+        // P#4 also arrives -> must still be suppressed while broken_chain is active!
+        for s in s_p4 {
+            let out = dec.push_datagram(s, t0 + Duration::from_millis(25));
+            assert!(out.completed.is_empty(), "Corrupted dependent P#4 must be suppressed!");
+            assert!(out.need_idr);
+        }
+
+        // Next IDR KF#5 arrives -> immediately clears broken_chain and emits cleanly!
+        let mut recovered = Vec::new();
+        for s in s_kf5 {
+            recovered.extend(dec.push_datagram(s, t0 + Duration::from_millis(35)).completed);
+        }
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].frame_id, 5);
+        assert!(recovered[0].keyframe);
+    }
+
+    #[test]
+    fn red_team_total_pframe_loss_gap_detected_and_suppressed_after_reorder_grace() {
+        let kf1 = vec![0x01u8; 2_000];
+        let p3 = vec![0x03u8; 900]; // Frame #2 completely lost in flight!
+        let s_kf1 = encode_frame(&kf1, FrameMeta { codec: 1, display_index: 0, frame_id: 1, rtp_ts_90k: 1000, keyframe: true, new_frame: true }, 0.0).unwrap();
+        let s_p3 = encode_frame(&p3, FrameMeta { codec: 1, display_index: 0, frame_id: 3, rtp_ts_90k: 4000, keyframe: false, new_frame: true }, 0.0).unwrap();
+
+        let mut dec = FecDecoder::new();
+        let t0 = Instant::now();
+        for s in s_kf1 {
+            dec.push_datagram(s, t0);
+        }
+        // P#3 arrives while P#2 never arrived -> held in deferred_p_frames, not emitted yet!
+        for s in s_p3 {
+            let out = dec.push_datagram(s, t0 + Duration::from_millis(5));
+            assert!(out.completed.is_empty());
+        }
+        // Expire past REORDER_GRACE -> detects gap, drops deferred P#3, requests IDR!
+        let exp = dec.expire(t0 + Duration::from_millis(25));
+        assert!(exp.completed.is_empty());
+        assert!(exp.need_idr);
+        assert!(exp.dropped_frames >= 1);
+    }
+}

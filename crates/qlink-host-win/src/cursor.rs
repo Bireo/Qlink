@@ -1,0 +1,478 @@
+//! Windows Frame Cursor Compositing & Anti-Sleep Execution State guard.
+
+/// Prevents Windows from turning off the display or sleeping while a remote session is active.
+pub struct DisplayAwakeGuard;
+
+impl DisplayAwakeGuard {
+    pub fn acquire() -> Self {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::System::Power::*;
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        }
+        Self
+    }
+}
+
+impl Drop for DisplayAwakeGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::System::Power::*;
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn extract_cursor_bgra(
+    ii: &windows::Win32::UI::WindowsAndMessaging::ICONINFO,
+) -> Option<(u32, u32, Vec<u8>)> {
+    use windows::Win32::Graphics::Gdi::*;
+
+    let dc = GetDC(None);
+    if dc.is_invalid() {
+        return None;
+    }
+
+    let out = if !ii.hbmColor.is_invalid() {
+        let mut bm = BITMAP::default();
+        if GetObjectW(
+            ii.hbmColor,
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bm as *mut _ as *mut _),
+        ) == 0
+        {
+            ReleaseDC(None, dc);
+            return None;
+        }
+        let w = bm.bmWidth.max(1) as u32;
+        let h = bm.bmHeight.unsigned_abs().max(1);
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        if GetDIBits(
+            dc,
+            ii.hbmColor,
+            0,
+            h,
+            Some(bgra.as_mut_ptr() as *mut _),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        ) == 0
+        {
+            ReleaseDC(None, dc);
+            return None;
+        }
+        // Check if alpha channel is completely 0 (legacy color cursors use hbmMask for alpha)
+        let has_alpha = bgra.chunks_exact(4).any(|p| p[3] != 0);
+        if !has_alpha && !ii.hbmMask.is_invalid() {
+            let mut mask = vec![0u8; (w * h * 4) as usize];
+            if GetDIBits(
+                dc,
+                ii.hbmMask,
+                0,
+                h,
+                Some(mask.as_mut_ptr() as *mut _),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            ) != 0
+            {
+                for (px, mp) in bgra.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+                    // AND mask 0 = opaque, 255 = transparent
+                    px[3] = if mp[0] == 0 { 255 } else { 0 };
+                }
+            }
+        }
+        Some((w, h, bgra))
+    } else if !ii.hbmMask.is_invalid() {
+        // Monochrome cursor (e.g., I-Beam text caret / Crosshair):
+        // hbmMask height is 2*H: top H rows = AND mask, bottom H rows = XOR mask
+        let mut bm = BITMAP::default();
+        if GetObjectW(
+            ii.hbmMask,
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bm as *mut _ as *mut _),
+        ) == 0
+        {
+            ReleaseDC(None, dc);
+            return None;
+        }
+        let w = bm.bmWidth.max(1) as u32;
+        let full_h = bm.bmHeight.unsigned_abs();
+        let h = (full_h / 2).max(1);
+        let mut raw = vec![0u8; (w * full_h * 4) as usize];
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(full_h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        if GetDIBits(
+            dc,
+            ii.hbmMask,
+            0,
+            full_h,
+            Some(raw.as_mut_ptr() as *mut _),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        ) == 0
+        {
+            ReleaseDC(None, dc);
+            return None;
+        }
+        let plane_bytes = (w * h * 4) as usize;
+        let and_plane = &raw[..plane_bytes];
+        let xor_plane = &raw[plane_bytes..plane_bytes * 2];
+        let mut bgra = vec![0u8; plane_bytes];
+        for i in 0..(w * h) as usize {
+            let p = i * 4;
+            let and_white = and_plane[p] > 127;
+            let xor_white = xor_plane[p] > 127;
+            match (and_white, xor_white) {
+                (false, false) => {
+                    // Black opaque pixel
+                    bgra[p..p + 4].copy_from_slice(&[0, 0, 0, 255]);
+                }
+                (false, true) => {
+                    // White opaque pixel
+                    bgra[p..p + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+                (true, true) => {
+                    // Inverted pixel -> render high-contrast black with white alpha visibility
+                    bgra[p..p + 4].copy_from_slice(&[30, 30, 30, 255]);
+                }
+                (true, false) => {
+                    // Transparent
+                    bgra[p..p + 4].copy_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        Some((w, h, bgra))
+    } else {
+        None
+    };
+
+    ReleaseDC(None, dc);
+    out
+}
+
+#[cfg(windows)]
+unsafe fn identify_standard_cursor_kind(hcursor: windows::Win32::UI::WindowsAndMessaging::HCURSOR) -> u64 {
+    use windows::Win32::Graphics::Gdi::DeleteObject;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetIconInfo, LoadCursorW, ICONINFO, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND,
+        IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
+        IDC_WAIT,
+    };
+    let check = |id| LoadCursorW(None, id).map(|h| h == hcursor).unwrap_or(false);
+    if check(IDC_IBEAM) {
+        1
+    } else if check(IDC_HAND) {
+        2
+    } else if check(IDC_WAIT) {
+        3
+    } else if check(IDC_CROSS) {
+        4
+    } else if check(IDC_SIZENS) {
+        5
+    } else if check(IDC_SIZEWE) {
+        6
+    } else if check(IDC_SIZENWSE) {
+        7
+    } else if check(IDC_SIZENESW) {
+        8
+    } else if check(IDC_SIZEALL) {
+        9
+    } else if check(IDC_NO) {
+        10
+    } else if check(IDC_APPSTARTING) {
+        11
+    } else if check(IDC_ARROW) {
+        0
+    } else {
+        // Custom app cursors (e.g., browser middle-click auto-scroll compass) typically have a centered hotspot.
+        let mut info = ICONINFO::default();
+        if GetIconInfo(hcursor, &mut info).is_ok() {
+            let centered = info.xHotspot >= 8 && info.yHotspot >= 8;
+            if !info.hbmMask.is_invalid() {
+                let _ = DeleteObject(info.hbmMask);
+            }
+            if !info.hbmColor.is_invalid() {
+                let _ = DeleteObject(info.hbmColor);
+            }
+            if centered {
+                return 12;
+            }
+        }
+        0
+    }
+}
+
+/// Real-time Windows hardware cursor compositor burned directly onto captured BGRA frames.
+/// Guarantees the real Windows cursor (arrow, I-beam, hand, resize, etc.) is 100% visible on
+/// every Viewer (iOS, Android, Desktop) in BOTH control mode and view-only mode!
+#[cfg(windows)]
+#[derive(Default)]
+pub struct FrameCursorOverlay {
+    cached_handle: isize,
+    cached_kind: u64,
+    cached_w: u32,
+    cached_h: u32,
+    cached_hot_x: i32,
+    cached_hot_y: i32,
+    cached_bgra: Vec<u8>,
+    last_x: i32,
+    last_y: i32,
+    last_visible: bool,
+    cur_x: i32,
+    cur_y: i32,
+    cur_visible: bool,
+    pending_shape: Option<qlink_proto::control::CursorShape>,
+}
+
+/// Small saved rectangle (~4 KB) underneath the cursor so we can composite in-place
+/// and restore without copying a 14.75 MB full 1440p frame every tick!
+#[cfg(windows)]
+pub struct SavedCursorPatch {
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    pixels: Vec<u8>,
+}
+
+#[cfg(windows)]
+impl FrameCursorOverlay {
+    /// Returns the live cursor bitmap & monitor-local top-left draw coordinates for VRAM compositing.
+    pub fn current_cursor_for_monitor(
+        &self,
+        origin_left: i32,
+        origin_top: i32,
+    ) -> Option<(i32, i32, u32, u32, &[u8])> {
+        if !self.cur_visible
+            || self.cached_bgra.is_empty()
+            || self.cached_w == 0
+            || self.cached_h == 0
+        {
+            return None;
+        }
+        let draw_x = (self.cur_x - origin_left) - self.cached_hot_x;
+        let draw_y = (self.cur_y - origin_top) - self.cached_hot_y;
+        Some((draw_x, draw_y, self.cached_w, self.cached_h, &self.cached_bgra))
+    }
+
+    /// Saves the tiny background rectangle under the cursor, alpha-blends the live cursor in-place,
+    /// and returns a `SavedCursorPatch` to restore right after H.264 encode (3,600x less memory bandwidth!).
+    pub fn composite_with_patch(
+        &self,
+        dst: &mut [u8],
+        width: u32,
+        height: u32,
+        stride: usize,
+        origin_left: i32,
+        origin_top: i32,
+    ) -> Option<SavedCursorPatch> {
+        if !self.cur_visible || self.cached_bgra.is_empty() || self.cached_w == 0 || self.cached_h == 0 {
+            return None;
+        }
+        let origin_x = (self.cur_x - origin_left) - self.cached_hot_x;
+        let origin_y = (self.cur_y - origin_top) - self.cached_hot_y;
+        let fw = width as i32;
+        let fh = height as i32;
+
+        let rx0 = origin_x.max(0).min(fw) as usize;
+        let ry0 = origin_y.max(0).min(fh) as usize;
+        let rx1 = (origin_x + self.cached_w as i32).max(0).min(fw) as usize;
+        let ry1 = (origin_y + self.cached_h as i32).max(0).min(fh) as usize;
+        if rx1 <= rx0 || ry1 <= ry0 {
+            return None;
+        }
+        let pw = rx1 - rx0;
+        let ph = ry1 - ry0;
+        let mut saved = Vec::with_capacity(pw * ph * 4);
+        for y in ry0..ry1 {
+            let start = y * stride + rx0 * 4;
+            let end = start + pw * 4;
+            if end <= dst.len() {
+                saved.extend_from_slice(&dst[start..end]);
+            }
+        }
+        self.composite_onto(dst, width, height, stride, origin_left, origin_top);
+        Some(SavedCursorPatch {
+            x0: rx0,
+            y0: ry0,
+            w: pw,
+            h: ph,
+            pixels: saved,
+        })
+    }
+
+    /// Restores the tiny saved rectangle back into `dst` after H.264 encoding completes.
+    pub fn restore_patch(patch: SavedCursorPatch, dst: &mut [u8], stride: usize) {
+        let row_bytes = patch.w * 4;
+        if patch.pixels.len() < row_bytes * patch.h {
+            return;
+        }
+        for row in 0..patch.h {
+            let dst_start = (patch.y0 + row) * stride + patch.x0 * 4;
+            let dst_end = dst_start + row_bytes;
+            let src_start = row * row_bytes;
+            if dst_end <= dst.len() {
+                dst[dst_start..dst_end].copy_from_slice(&patch.pixels[src_start..src_start + row_bytes]);
+            }
+        }
+    }
+
+    /// Polls the live Windows cursor position & shape; returns `true` if position, visibility, or shape changed.
+    pub fn poll(&mut self) -> bool {
+        use windows::Win32::Graphics::Gdi::DeleteObject;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, ICONINFO,
+        };
+
+        unsafe {
+            let mut ci = CURSORINFO {
+                cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetCursorInfo(&mut ci).is_err() {
+                return false;
+            }
+            let visible = (ci.flags.0 & CURSOR_SHOWING.0) != 0 && !ci.hCursor.is_invalid();
+            let raw_handle = ci.hCursor.0 as isize;
+            self.cur_visible = visible;
+            self.cur_x = ci.ptScreenPos.x;
+            self.cur_y = ci.ptScreenPos.y;
+
+            let mut changed = self.cur_visible != self.last_visible
+                || self.cur_x != self.last_x
+                || self.cur_y != self.last_y;
+            let vis_changed = self.cur_visible != self.last_visible;
+
+            if visible && raw_handle != self.cached_handle {
+                let kind = identify_standard_cursor_kind(ci.hCursor);
+                let mut ii = ICONINFO::default();
+                if GetIconInfo(ci.hCursor, &mut ii).is_ok() {
+                    let extracted = extract_cursor_bgra(&ii);
+                    if !ii.hbmColor.is_invalid() {
+                        let _ = DeleteObject(ii.hbmColor);
+                    }
+                    if !ii.hbmMask.is_invalid() {
+                        let _ = DeleteObject(ii.hbmMask);
+                    }
+                    if let Some((w, h, bgra)) = extracted {
+                        self.cached_handle = raw_handle;
+                        self.cached_kind = kind;
+                        self.cached_w = w;
+                        self.cached_h = h;
+                        self.cached_hot_x = ii.xHotspot as i32;
+                        self.cached_hot_y = ii.yHotspot as i32;
+                        self.cached_bgra = bgra;
+                        self.pending_shape = Some(qlink_proto::control::CursorShape {
+                            shape_id: kind,
+                            width: w,
+                            height: h,
+                            hot_x: self.cached_hot_x,
+                            hot_y: self.cached_hot_y,
+                            visible: true,
+                            rgba_or_png: self.cached_bgra.clone(),
+                        });
+                        changed = true;
+                    }
+                }
+            } else if vis_changed {
+                self.pending_shape = Some(qlink_proto::control::CursorShape {
+                    shape_id: self.cached_kind,
+                    width: self.cached_w,
+                    height: self.cached_h,
+                    hot_x: self.cached_hot_x,
+                    hot_y: self.cached_hot_y,
+                    visible: self.cur_visible,
+                    rgba_or_png: Vec::new(),
+                });
+            }
+
+            self.last_visible = self.cur_visible;
+            self.last_x = self.cur_x;
+            self.last_y = self.cur_y;
+            changed
+        }
+    }
+
+    pub fn take_shape_update(&mut self) -> Option<qlink_proto::control::CursorShape> {
+        self.pending_shape.take()
+    }
+
+    /// Alpha-blends the cached Windows cursor onto `dst` (BGRA, `width x height`, `stride` bytes/row).
+    pub fn composite_onto(
+        &self,
+        dst: &mut [u8],
+        width: u32,
+        height: u32,
+        stride: usize,
+        origin_left: i32,
+        origin_top: i32,
+    ) {
+        if !self.cur_visible || self.cached_bgra.is_empty() || self.cached_w == 0 || self.cached_h == 0 {
+            return;
+        }
+        let origin_x = (self.cur_x - origin_left) - self.cached_hot_x;
+        let origin_y = (self.cur_y - origin_top) - self.cached_hot_y;
+        let fw = width as i32;
+        let fh = height as i32;
+        let cw = self.cached_w as usize;
+
+        for cy in 0..self.cached_h as i32 {
+            let dy = origin_y + cy;
+            if dy < 0 || dy >= fh {
+                continue;
+            }
+            let dst_row = (dy as usize) * stride;
+            let src_row = (cy as usize) * cw * 4;
+            for cx in 0..self.cached_w as i32 {
+                let dx = origin_x + cx;
+                if dx < 0 || dx >= fw {
+                    continue;
+                }
+                let sp = src_row + (cx as usize) * 4;
+                let a = self.cached_bgra[sp + 3] as u32;
+                if a == 0 {
+                    continue;
+                }
+                let dp = dst_row + (dx as usize) * 4;
+                if dp + 3 >= dst.len() {
+                    continue;
+                }
+                if a == 255 {
+                    dst[dp] = self.cached_bgra[sp];
+                    dst[dp + 1] = self.cached_bgra[sp + 1];
+                    dst[dp + 2] = self.cached_bgra[sp + 2];
+                    dst[dp + 3] = 255;
+                } else {
+                    let inv = 255 - a;
+                    dst[dp] = ((self.cached_bgra[sp] as u32 * a + dst[dp] as u32 * inv) / 255) as u8;
+                    dst[dp + 1] = ((self.cached_bgra[sp + 1] as u32 * a + dst[dp + 1] as u32 * inv) / 255) as u8;
+                    dst[dp + 2] = ((self.cached_bgra[sp + 2] as u32 * a + dst[dp + 2] as u32 * inv) / 255) as u8;
+                    dst[dp + 3] = 255;
+                }
+            }
+        }
+    }
+}

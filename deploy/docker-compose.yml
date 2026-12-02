@@ -1,0 +1,32 @@
+services:
+  qlink-hub:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.hub
+    restart: unless-stopped
+    environment:
+      QLINK_HUB_WS_BIND: "0.0.0.0:9000"
+      QLINK_HUB_STUN_BIND: "0.0.0.0:3478"
+      QLINK_HUB_RELAY_BIND: "0.0.0.0:3479"
+      # Replace with your VPS public IP or domain name!
+      QLINK_HUB_PUBLIC_HOST: "${QLINK_PUBLIC_HOST:-127.0.0.1}"
+      QLINK_RELAY_MAX_MBPS: "${QLINK_RELAY_MAX_MBPS:-25}"
+      # Security hardening controls
+      QLINK_TRUSTED_PROXIES: "${QLINK_TRUSTED_PROXIES:-127.0.0.1,::1}"
+      QLINK_ALLOWED_ORIGINS: "${QLINK_ALLOWED_ORIGINS:-tauri://localhost,http://tauri.localhost,https://tauri.localhost,https://typeflow.l.cd}"
+      QLINK_REQUIRE_SIGNATURE: "${QLINK_REQUIRE_SIGNATURE:-true}"
+      QLINK_REQUIRE_CAPTCHA_REGISTER: "${QLINK_REQUIRE_CAPTCHA_REGISTER:-true}"
+      QLINK_POW_DIFFICULTY: "${QLINK_POW_DIFFICULTY:-14}"
+      QLINK_ADMIN_EMAILS: "${QLINK_ADMIN_EMAILS:-}"
+      QLINK_HUB_DATA_FILE: "/data/accounts.json"
+      RUST_LOG: "qlink_hub=info,qlink_net=info,qlink_security_audit=warn"
+    volumes:
+      - qlink_hub_data:/data
+    ports:
+      # Bind HTTP/WS to loopback only; terminate HTTPS/WSS TLS 1.3 via Caddy/Nginx (see deploy/Caddyfile)
+      - "127.0.0.1:9000:9000/tcp"
+      - "3478:3478/udp"   # Embedded STUN server (IPv4 & IPv6 NAT discovery)
+      - "3479:3479/udp"   # Backup UDP Relay (protected by IP blacklist & bandwidth cap)
+
+volumes:
+  qlink_hub_data:

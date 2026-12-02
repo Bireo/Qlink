@@ -1,0 +1,1656 @@
+//! Universal C-ABI FFI crate (`qlink-mobile-ffi`) exposing `qlink-core` to:
+//! - Android (Kotlin + Jetpack Compose via `libqlink_mobile_ffi.so` + JNI)
+//! - iOS (Swift + SwiftUI via `QlinkCore.xcframework` + `include/qlink_mobile.h`)
+//!
+//! Owns an internal multi-threaded Tokio runtime, performs Free-First 4-Tier connectivity
+//! (LAN -> Public IPv6 -> IPv4 P2P -> Backup Relay), reconstructs RS-FEC H.264/H.265 frames
+//! in 0 RTT, decodes 48kHz stereo IMA-ADPCM audio into ready-to-play PCM i16 buffers, and
+//! provides non-blocking UI-thread-safe input injection.
+
+use qlink_core::viewer::{ViewerConnectOptions, ViewerSession};
+use qlink_core::{DeviceIdentity, RouteKind};
+use qlink_media::audio::{
+    decode_stereo_adpcm, encode_stereo_adpcm, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE,
+};
+use qlink_proto::control::{
+    ClipboardSync, ControlPayload, GamepadState, InputEvent, InputKind, KeyEvent, MouseButton,
+    MouseMoveAbs, MouseMoveRel, MouseWheel, RequestIdr, TextInput,
+};
+use qlink_proto::media::MEDIA_AUDIO_ADPCM;
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+pub const QLINK_STATE_CONNECTING: i32 = 0;
+pub const QLINK_STATE_CONNECTED: i32 = 1;
+pub const QLINK_STATE_DISCONNECTED: i32 = 2;
+pub const QLINK_STATE_ERROR: i32 = 3;
+
+pub const QLINK_ROUTE_LAN_DIRECT: i32 = 0;
+pub const QLINK_ROUTE_IPV6_DIRECT: i32 = 1;
+pub const QLINK_ROUTE_IPV4_P2P: i32 = 2;
+pub const QLINK_ROUTE_RELAY_BACKUP: i32 = 3;
+
+pub type QlinkOnStateFn =
+    Option<unsafe extern "C" fn(*mut c_void, i32, *const c_char, *const c_char)>;
+pub type QlinkOnVideoFrameFn =
+    Option<unsafe extern "C" fn(*mut c_void, u8, bool, u32, u32, *const u8, usize)>;
+pub type QlinkOnAudioPcmFn =
+    Option<unsafe extern "C" fn(*mut c_void, u32, u16, *const i16, usize)>;
+pub type QlinkOnTelemetryFn =
+    Option<unsafe extern "C" fn(*mut c_void, f32, f32, f32, u32, i32)>;
+pub type QlinkOnEventJsonFn = Option<unsafe extern "C" fn(*mut c_void, *const c_char)>;
+
+#[derive(Clone, Copy)]
+struct EventCallbackSlot {
+    user_data: usize,
+    cb: QlinkOnEventJsonFn,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct QlinkCallbacks {
+    pub user_data: *mut c_void,
+    pub on_state: QlinkOnStateFn,
+    pub on_video_frame: QlinkOnVideoFrameFn,
+    pub on_audio_pcm: QlinkOnAudioPcmFn,
+    pub on_telemetry: QlinkOnTelemetryFn,
+}
+
+// Safety: caller guarantees `user_data` and callback pointers remain valid until after `qlink_client_disconnect` / `destroy`.
+unsafe impl Send for QlinkCallbacks {}
+unsafe impl Sync for QlinkCallbacks {}
+
+enum OutboundCmd {
+    Input(InputEvent),
+    HostCommand(qlink_proto::control::HostCommand),
+    AuthResponse(qlink_proto::control::AuthResponse),
+    Clipboard(String),
+    MicPcm(Vec<i16>),
+    RequestIdr,
+    Disconnect,
+}
+
+#[derive(Default)]
+struct MotionState {
+    latest_mouse_abs: Option<(f32, f32)>,
+    accum_mouse_rel: (i32, i32),
+    latest_gamepad: [Option<GamepadState>; 4],
+}
+
+#[derive(Default)]
+struct MotionCoalescer {
+    state: Mutex<MotionState>,
+    notify: tokio::sync::Notify,
+}
+
+impl MotionCoalescer {
+    fn set_mouse_abs(&self, x: f32, y: f32) {
+        if let Ok(mut g) = self.state.lock() {
+            g.latest_mouse_abs = Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)));
+        }
+        self.notify.notify_one();
+    }
+
+    fn add_mouse_rel(&self, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        if let Ok(mut g) = self.state.lock() {
+            g.accum_mouse_rel.0 = g.accum_mouse_rel.0.saturating_add(dx);
+            g.accum_mouse_rel.1 = g.accum_mouse_rel.1.saturating_add(dy);
+        }
+        self.notify.notify_one();
+    }
+
+    fn set_gamepad(&self, st: GamepadState) {
+        let idx = (st.slot as usize).min(3);
+        if let Ok(mut g) = self.state.lock() {
+            g.latest_gamepad[idx] = Some(st);
+        }
+        self.notify.notify_one();
+    }
+
+    fn drain_mouse(&self) -> (Option<(f32, f32)>, (i32, i32)) {
+        if let Ok(mut g) = self.state.lock() {
+            let abs = g.latest_mouse_abs.take();
+            let rel = std::mem::replace(&mut g.accum_mouse_rel, (0, 0));
+            (abs, rel)
+        } else {
+            (None, (0, 0))
+        }
+    }
+
+    fn drain_gamepads(&self) -> [Option<GamepadState>; 4] {
+        if let Ok(mut g) = self.state.lock() {
+            std::mem::take(&mut g.latest_gamepad)
+        } else {
+            [None, None, None, None]
+        }
+    }
+}
+
+async fn flush_pending_mouse(
+    session: &ViewerSession,
+    motion: &MotionCoalescer,
+    reliable: bool,
+) -> anyhow::Result<()> {
+    let (abs_opt, (rdx, rdy)) = motion.drain_mouse();
+    if let Some((x, y)) = abs_opt {
+        if reliable {
+            session
+                .send_input(InputEvent {
+                    event: Some(InputKind::MouseAbs(MouseMoveAbs { x, y })),
+                })
+                .await?;
+        } else {
+            // 0-RTT unreliable QUIC Datagram (13 bytes, zero HOL blocking on mobile 5G / P2P!)
+            let _ = session.send_mouse_abs_fast(x, y);
+        }
+    }
+    if rdx != 0 || rdy != 0 {
+        session
+            .send_input(InputEvent {
+                event: Some(InputKind::MouseRel(MouseMoveRel { dx: rdx, dy: rdy })),
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+enum PtyOutbound {
+    Write(Vec<u8>),
+    Resize(u16, u16),
+    Close,
+}
+
+struct ActivePtySession {
+    tx: mpsc::Sender<PtyOutbound>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+struct ActiveSession {
+    target_device_id: String,
+    cmd_tx: mpsc::Sender<OutboundCmd>,
+    motion: Arc<MotionCoalescer>,
+    pending_challenge: Arc<Mutex<Option<qlink_proto::control::AuthChallenge>>>,
+    live_cb: Arc<Mutex<Option<QlinkCallbacks>>>,
+    live_conn: Arc<Mutex<Option<quinn::Connection>>>,
+    task: tokio::task::JoinHandle<()>,
+    tx_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+struct CachedFileSession {
+    target_device_id: String,
+    session: ViewerSession,
+}
+
+pub struct QlinkClient {
+    rt: tokio::runtime::Runtime,
+    identity: DeviceIdentity,
+    active: Mutex<Option<ActiveSession>>,
+    assist_code: Arc<Mutex<Option<String>>>,
+    file_cache: Arc<tokio::sync::Mutex<Option<CachedFileSession>>>,
+    event_cb: Arc<Mutex<Option<EventCallbackSlot>>>,
+    active_pty: Mutex<Option<ActivePtySession>>,
+    port_forwards: Mutex<HashMap<u16, qlink_tools::port_forward::PortForwardHandle>>,
+}
+
+fn emit_event_json(slot: &Arc<Mutex<Option<EventCallbackSlot>>>, value: &serde_json::Value) {
+    let cb_opt = slot.lock().ok().and_then(|g| *g);
+    if let Some(EventCallbackSlot {
+        user_data,
+        cb: Some(f),
+    }) = cb_opt
+    {
+        if let Ok(c_json) = CString::new(value.to_string()) {
+            unsafe {
+                f(user_data as *mut c_void, c_json.as_ptr());
+            }
+        }
+    }
+}
+
+fn route_code(r: RouteKind) -> i32 {
+    match r {
+        RouteKind::LanDirect => QLINK_ROUTE_LAN_DIRECT,
+        RouteKind::Ipv6Direct => QLINK_ROUTE_IPV6_DIRECT,
+        RouteKind::Ipv4P2p => QLINK_ROUTE_IPV4_P2P,
+        RouteKind::RelayBackup => QLINK_ROUTE_RELAY_BACKUP,
+    }
+}
+
+fn with_live_cb<F: FnOnce(&QlinkCallbacks)>(live_cb: &Arc<Mutex<Option<QlinkCallbacks>>>, f: F) {
+    if let Ok(guard) = live_cb.lock() {
+        if let Some(cb) = guard.as_ref() {
+            f(cb);
+        }
+    }
+}
+
+fn emit_state(live_cb: &Arc<Mutex<Option<QlinkCallbacks>>>, code: i32, route: &str, detail: &str) {
+    with_live_cb(live_cb, |cb| {
+        if let Some(f) = cb.on_state {
+            let c_route = CString::new(route).unwrap_or_default();
+            let c_detail = CString::new(detail).unwrap_or_default();
+            unsafe {
+                f(cb.user_data, code, c_route.as_ptr(), c_detail.as_ptr());
+            }
+        }
+    });
+}
+
+fn canonical_device_id(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+unsafe fn read_c_str(ptr: *const c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    CStr::from_ptr(ptr).to_str().ok().map(str::to_owned)
+}
+
+fn stop_active_session(old: ActiveSession) {
+    // Synchronously invalidate callback pointers BEFORE aborting task or returning to caller
+    // (guarantees zero Use-After-Free on caller `user_data`), while `client.active` lock is NOT held
+    // (eliminating any possible AB-BA deadlock if a callback calls `qlink_client_request_idr` etc.!).
+    if let Ok(mut cb_guard) = old.live_cb.lock() {
+        *cb_guard = None;
+    }
+    if let Ok(mut conn_guard) = old.live_conn.lock() {
+        if let Some(conn) = conn_guard.take() {
+            conn.close(0u32.into(), b"client disconnect");
+        }
+    }
+    let _ = old.cmd_tx.try_send(OutboundCmd::Disconnect);
+    if let Some(tx_task) = old.tx_task {
+        tx_task.abort();
+    }
+    old.task.abort();
+}
+
+fn try_send_cmd(client: &QlinkClient, cmd: OutboundCmd) {
+    let tx_opt = {
+        let guard = client.active.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|a| a.cmd_tx.clone())
+    };
+    if let Some(tx) = tx_opt {
+        let _ = tx.try_send(cmd);
+    }
+}
+
+fn with_motion<F: FnOnce(&MotionCoalescer)>(client: *mut QlinkClient, f: F) {
+    if client.is_null() {
+        return;
+    }
+    let client = unsafe { &*client };
+    let motion_opt = {
+        let guard = client.active.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|a| a.motion.clone())
+    };
+    if let Some(motion) = motion_opt {
+        f(&motion);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_create(identity_path_utf8: *const c_char) -> *mut QlinkClient {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(_) => return std::ptr::null_mut(),
+    };
+
+    let identity = match read_c_str(identity_path_utf8).filter(|s| !s.is_empty()) {
+        Some(path) => match DeviceIdentity::load_or_create(Path::new(&path)) {
+            Ok(id) => id,
+            Err(_) => DeviceIdentity::generate(),
+        },
+        None => DeviceIdentity::generate(),
+    };
+
+    Box::into_raw(Box::new(QlinkClient {
+        rt,
+        identity,
+        active: Mutex::new(None),
+        assist_code: Arc::new(Mutex::new(None)),
+        file_cache: Arc::new(tokio::sync::Mutex::new(None)),
+        event_cb: Arc::new(Mutex::new(None)),
+        active_pty: Mutex::new(None),
+        port_forwards: Mutex::new(HashMap::new()),
+    }))
+}
+
+/// Pre-supplies or clears (empty/NULL) the remote assistance code for upcoming or active connections.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_set_assist_code(
+    client: *mut QlinkClient,
+    code_utf8: *const c_char,
+) {
+    if client.is_null() {
+        return;
+    }
+    let client = &*client;
+    let cleaned = read_c_str(code_utf8)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Ok(mut g) = client.assist_code.lock() {
+        *g = cleaned;
+    }
+}
+
+/// Submits an assistance code interactively in response to an `auth_challenge` event.
+/// Returns 0 if a pending challenge proof was dispatched immediately, or 1 if stored for next connect, <0 on error.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_submit_assist_code(
+    client: *mut QlinkClient,
+    code_utf8: *const c_char,
+) -> i32 {
+    if client.is_null() {
+        return -1;
+    }
+    let Some(code) = read_c_str(code_utf8)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return -2;
+    };
+    let client = &*client;
+    if let Ok(mut g) = client.assist_code.lock() {
+        *g = Some(code.clone());
+    }
+    let ch_opt = {
+        let guard = client.active.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().and_then(|a| {
+            a.pending_challenge
+                .lock()
+                .ok()
+                .and_then(|cg| cg.clone())
+                .map(|ch| (a.cmd_tx.clone(), ch))
+        })
+    };
+    if let Some((tx, challenge)) = ch_opt {
+        let resp = qlink_advanced::assist_auth::answer_challenge(&challenge, &code);
+        let _ = tx.try_send(OutboundCmd::AuthResponse(resp));
+        0
+    } else {
+        1
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_set_event_callback(
+    client: *mut QlinkClient,
+    user_data: *mut c_void,
+    cb: QlinkOnEventJsonFn,
+) {
+    if client.is_null() {
+        return;
+    }
+    let client = &*client;
+    if let Ok(mut guard) = client.event_cb.lock() {
+        *guard = cb.map(|f| EventCallbackSlot {
+            user_data: user_data as usize,
+            cb: Some(f),
+        });
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_device_id(
+    client: *const QlinkClient,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    if client.is_null() || out_buf.is_null() || out_cap == 0 {
+        return -1;
+    }
+    let client = &*client;
+    let bytes = client.identity.device_id.as_bytes();
+    if bytes.len() + 1 > out_cap {
+        return -1;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, bytes.len());
+    *out_buf.add(bytes.len()) = 0;
+    bytes.len() as i32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_connect(
+    client: *mut QlinkClient,
+    hub_ws_url: *const c_char,
+    target_device_id: *const c_char,
+    stun_addr_opt: *const c_char,
+    force_relay: bool,
+    callbacks: QlinkCallbacks,
+) -> i32 {
+    if client.is_null() {
+        return -1;
+    }
+    let client = &*client;
+    let Some(hub_ws_url) = read_c_str(hub_ws_url).filter(|s| !s.is_empty()) else {
+        return -2;
+    };
+    let Some(target_device_id) = read_c_str(target_device_id).filter(|s| !s.is_empty()) else {
+        return -3;
+    };
+    let stun_addr = read_c_str(stun_addr_opt)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse().ok());
+
+    // Stop any previous session cleanly: release `client.active` lock BEFORE invalidating `live_cb`
+    // so an in-flight callback calling `qlink_client_request_idr` / `send_*` can NEVER AB-BA deadlock!
+    let prev = {
+        let mut guard = client.active.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    if let Some(old) = prev {
+        stop_active_session(old);
+    }
+
+    let (cmd_tx, cmd_rx) = mpsc::channel::<OutboundCmd>(512);
+    let motion = Arc::new(MotionCoalescer::default());
+    let pending_challenge: Arc<Mutex<Option<qlink_proto::control::AuthChallenge>>> =
+        Arc::new(Mutex::new(None));
+    let identity = client.identity.clone();
+    let live_cb = Arc::new(Mutex::new(Some(callbacks)));
+    let live_conn: Arc<Mutex<Option<quinn::Connection>>> = Arc::new(Mutex::new(None));
+    let task_cb = live_cb.clone();
+    let task_conn = live_conn.clone();
+    let task_event_cb = client.event_cb.clone();
+    let task_assist_code = client.assist_code.clone();
+    let task_pending_ch = pending_challenge.clone();
+    let task_cmd_tx = cmd_tx.clone();
+    let task_motion = motion.clone();
+    let local_device_id = client.identity.device_id.clone();
+    let target_for_active = canonical_device_id(&target_device_id);
+    let rt_handle = client.rt.handle().clone();
+
+    let task = client.rt.spawn(async move {
+        let cmd_rx_shared = Arc::new(tokio::sync::Mutex::new(cmd_rx));
+        let user_disconnected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut reconnect_attempts = 0u32;
+        let mut last_route_label: &str = "";
+
+        loop {
+            if user_disconnected.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            if reconnect_attempts == 0 {
+                emit_state(&task_cb, QLINK_STATE_CONNECTING, "", "正在连接服务器...");
+            } else {
+                emit_state(
+                    &task_cb,
+                    QLINK_STATE_CONNECTING,
+                    "",
+                    &format!("网络波动，正在自动重连 ({reconnect_attempts}/2)..."),
+                );
+            }
+
+            let session = ViewerSession::connect(
+                &identity,
+                ViewerConnectOptions {
+                    hub_ws_url: hub_ws_url.clone(),
+                    stun_addr,
+                    target_device_id: target_device_id.clone(),
+                    force_relay,
+                    p2p_grace: Duration::from_millis(4500),
+                },
+            )
+            .await;
+
+            let mut session = match session {
+                Ok(s) => s,
+                Err(e) => {
+                    if reconnect_attempts > 0 && reconnect_attempts < 2
+                        && !user_disconnected.load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        reconnect_attempts += 1;
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
+                    emit_state(&task_cb, QLINK_STATE_ERROR, "", &e.to_string());
+                    return;
+                }
+            };
+
+            if let Ok(mut g) = task_conn.lock() {
+                *g = Some(session.conn.clone());
+            }
+            let route = session.path.route;
+            last_route_label = route.label();
+            let host_ip_str = session.conn.remote_address().ip().to_string();
+            let client_ip_str = session
+                .conn
+                .local_ip()
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "auto".into());
+            emit_state(&task_cb, QLINK_STATE_CONNECTED, route.label(), &target_device_id);
+
+            let mut video_rx = session.take_video_rx();
+            let mut audio_rx = session.take_audio_rx().unwrap();
+            let mut ctrl_rx = session.take_control_rx();
+            let session = Arc::new(session);
+
+            // Dedicated high-priority outbound sender task:
+            // Completely decoupled from synchronous JNI/Swift video/audio callbacks, with causal
+            // latest-motion flushing right before any click/wheel event and 0-RTT mouse datagrams!
+            let tx_session = session.clone();
+            let tx_local_id = local_device_id.clone();
+            let tx_motion = task_motion.clone();
+            let tx_cmd_rx = cmd_rx_shared.clone();
+            let tx_user_disc = user_disconnected.clone();
+            let outbound_task = rt_handle.spawn(async move {
+                let mut rx = tx_cmd_rx.lock().await;
+                let mut mic_seq = 1u32;
+                let mut clip_seq = 1u64;
+                loop {
+                    tokio::select! {
+                        biased;
+                        cmd = rx.recv() => {
+                            match cmd {
+                                Some(OutboundCmd::Input(ev)) => {
+                                    if matches!(
+                                        ev.event,
+                                        Some(InputKind::MouseButton(_)) | Some(InputKind::MouseWheel(_))
+                                    ) && flush_pending_mouse(&tx_session, &tx_motion, true).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                    if tx_session.send_input(ev).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Some(OutboundCmd::HostCommand(hc)) => {
+                                    let _ = tx_session.send_control(ControlPayload::HostCommand(hc)).await;
+                                }
+                                Some(OutboundCmd::AuthResponse(resp)) => {
+                                    let _ = tx_session.send_control(ControlPayload::AuthResponse(resp)).await;
+                                }
+                                Some(OutboundCmd::Clipboard(text)) => {
+                                    clip_seq = clip_seq.wrapping_add(1);
+                                    let _ = tx_session.send_control(ControlPayload::Clipboard(ClipboardSync {
+                                        seq: clip_seq,
+                                        text,
+                                        source_id: tx_local_id.clone(),
+                                    })).await;
+                                }
+                                Some(OutboundCmd::MicPcm(pcm)) => {
+                                    let adpcm = encode_stereo_adpcm(&pcm);
+                                    let ts_48k = mic_seq.wrapping_mul(960);
+                                    let _ = tx_session.send_mic_packet(mic_seq, ts_48k, &adpcm);
+                                    mic_seq = mic_seq.wrapping_add(1);
+                                }
+                                Some(OutboundCmd::RequestIdr) => {
+                                    let _ = tx_session.send_control(ControlPayload::RequestIdr(RequestIdr {
+                                        last_received_frame_id: 0,
+                                    })).await;
+                                }
+                                Some(OutboundCmd::Disconnect) | None => {
+                                    tx_user_disc.store(true, std::sync::atomic::Ordering::Release);
+                                    tx_session.close();
+                                    break;
+                                }
+                            }
+                        }
+                        _ = tx_motion.notify.notified() => {
+                            if flush_pending_mouse(&tx_session, &tx_motion, false).await.is_err() {
+                                break;
+                            }
+                            for gp in tx_motion.drain_gamepads().into_iter().flatten() {
+                                if tx_session.send_input(InputEvent { event: Some(InputKind::Gamepad(gp)) }).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+            let mut stats_tick = tokio::time::interval(Duration::from_millis(500));
+            let connected_at = Instant::now();
+            let mut last_stats = Instant::now();
+            let mut frames = 0u64;
+            let mut bytes = 0u64;
+            let mut total_rx_bytes = 0u64;
+            let mut fec_rec = 0u32;
+            let mut last_capture_mode = "DXGI".to_string();
+            let mut last_codec_name = "H264".to_string();
+            let mut auth_rejected = false;
+
+            loop {
+                tokio::select! {
+                    ctrl = ctrl_rx.recv() => {
+                        let Some(msg) = ctrl else { break };
+                        match msg.payload {
+                            Some(ControlPayload::AuthChallenge(ch)) => {
+                                if let Ok(mut g) = task_pending_ch.lock() {
+                                    *g = Some(ch.clone());
+                                }
+                                let preset = task_assist_code.lock().ok().and_then(|g| g.clone());
+                                if let Some(code) = preset {
+                                    let resp = qlink_advanced::assist_auth::answer_challenge(&ch, &code);
+                                    let _ = task_cmd_tx.try_send(OutboundCmd::AuthResponse(resp));
+                                } else {
+                                    emit_event_json(&task_event_cb, &serde_json::json!({
+                                        "type": "auth_challenge",
+                                        "required": ch.required,
+                                    }));
+                                }
+                            }
+                            Some(ControlPayload::HostStatus(st)) => {
+                                if st.auth_accepted {
+                                    if let Ok(mut g) = task_pending_ch.lock() {
+                                        *g = None;
+                                    }
+                                } else {
+                                    auth_rejected = true;
+                                    emit_event_json(&task_event_cb, &serde_json::json!({
+                                        "type": "auth_rejected",
+                                        "message": st.auth_message,
+                                    }));
+                                }
+                                if !st.capture_mode.is_empty() {
+                                    last_capture_mode = st.capture_mode.clone();
+                                }
+                                if !st.codec_name.is_empty() {
+                                    last_codec_name = st.codec_name.clone();
+                                }
+                                let displays_val: serde_json::Value = serde_json::from_str(&st.displays_json)
+                                    .unwrap_or_else(|_| serde_json::json!([]));
+                                emit_event_json(&task_event_cb, &serde_json::json!({
+                                    "type": "host_status",
+                                    "auth_accepted": st.auth_accepted,
+                                    "auth_message": st.auth_message,
+                                    "privacy_screen_active": st.privacy_screen_active,
+                                    "privacy_mode": st.privacy_mode,
+                                    "host_muted": st.host_muted,
+                                    "gamepad_driver_ready": st.gamepad_driver_ready,
+                                    "active_display": st.active_display,
+                                    "capture_mode": last_capture_mode,
+                                    "codec_name": last_codec_name,
+                                    "displays": displays_val,
+                                }));
+                            }
+                            Some(ControlPayload::Clipboard(clip)) => {
+                                if clip.source_id != local_device_id {
+                                    emit_event_json(&task_event_cb, &serde_json::json!({
+                                        "type": "clipboard",
+                                        "text": clip.text,
+                                        "seq": clip.seq,
+                                    }));
+                                }
+                            }
+                            Some(ControlPayload::Rumble(r)) => {
+                                emit_event_json(&task_event_cb, &serde_json::json!({
+                                    "type": "rumble",
+                                    "slot": r.slot,
+                                    "large_motor": r.left_motor,
+                                    "small_motor": r.right_motor,
+                                }));
+                            }
+                            Some(ControlPayload::Cursor(c)) => {
+                                emit_event_json(&task_event_cb, &serde_json::json!({
+                                    "type": "cursor_shape",
+                                    "shape_id": c.shape_id,
+                                    "visible": c.visible,
+                                    "hot_x": c.hot_x,
+                                    "hot_y": c.hot_y,
+                                    "width": c.width,
+                                    "height": c.height,
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    v = video_rx.recv() => {
+                        let Some(first_frame) = v else { break };
+                        let mut batch = vec![first_frame];
+                        for _ in 0..32 {
+                            match video_rx.try_recv() {
+                                Ok(next) => {
+                                    if next.keyframe {
+                                        batch.clear();
+                                    }
+                                    batch.push(next);
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        for frame in batch {
+                            frames += 1;
+                            let flen = frame.data.len() as u64;
+                            bytes += flen;
+                            total_rx_bytes = total_rx_bytes.saturating_add(flen);
+                            if frame.recovered_by_fec {
+                                fec_rec = fec_rec.saturating_add(1);
+                            }
+                            with_live_cb(&task_cb, |cb| {
+                                if let Some(f) = cb.on_video_frame {
+                                    unsafe {
+                                        f(
+                                            cb.user_data,
+                                            frame.codec,
+                                            frame.keyframe,
+                                            frame.frame_id,
+                                            frame.rtp_ts_90k,
+                                            frame.data.as_ptr(),
+                                            frame.data.len(),
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    a = audio_rx.recv() => {
+                        let Some(pkt) = a else { continue };
+                        total_rx_bytes = total_rx_bytes.saturating_add(pkt.payload.len() as u64);
+                        if pkt.kind == MEDIA_AUDIO_ADPCM {
+                            if let Some(pcm) = decode_stereo_adpcm(&pkt.payload) {
+                                with_live_cb(&task_cb, |cb| {
+                                    if let Some(f) = cb.on_audio_pcm {
+                                        unsafe {
+                                            f(
+                                                cb.user_data,
+                                                AUDIO_SAMPLE_RATE,
+                                                AUDIO_CHANNELS,
+                                                pcm.as_ptr(),
+                                                pcm.len(),
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    _ = stats_tick.tick() => {
+                        let secs = last_stats.elapsed().as_secs_f32();
+                        if secs >= 0.45 {
+                            if connected_at.elapsed() >= Duration::from_secs(15) {
+                                reconnect_attempts = 0;
+                            }
+                            let rtt_ms = session.conn.rtt().as_secs_f32() * 1000.0;
+                            let fps = frames as f32 / secs;
+                            let kbps = (bytes as f32 * 8.0) / (secs * 1000.0);
+                            let qstats = session.conn.stats();
+                            let sent_pkts = qstats.path.sent_packets.max(1);
+                            let loss_pct = ((qstats.path.lost_packets as f32 / sent_pkts as f32) * 100.0).clamp(0.0, 100.0);
+                            let frame_delay_ms = rtt_ms + if fps > 1.0 { (1000.0 / fps).min(40.0) * 0.35 } else { 8.0 };
+                            with_live_cb(&task_cb, |cb| {
+                                if let Some(f) = cb.on_telemetry {
+                                    unsafe {
+                                        f(
+                                            cb.user_data,
+                                            rtt_ms,
+                                            fps,
+                                            kbps,
+                                            fec_rec,
+                                            route_code(route),
+                                        );
+                                    }
+                                }
+                            });
+                            emit_event_json(&task_event_cb, &serde_json::json!({
+                                "type": "telemetry_ex",
+                                "rtt_ms": rtt_ms,
+                                "frame_delay_ms": frame_delay_ms,
+                                "fps": fps,
+                                "kbps": kbps,
+                                "loss_pct": loss_pct,
+                                "fec_recovered": fec_rec,
+                                "bytes_rx_total": total_rx_bytes,
+                                "connected_secs": connected_at.elapsed().as_secs(),
+                                "route_code": route_code(route),
+                                "route": route.label(),
+                                "host_ip": host_ip_str,
+                                "client_ip": client_ip_str,
+                                "codec": last_codec_name,
+                                "capture_mode": last_capture_mode,
+                            }));
+                            frames = 0;
+                            bytes = 0;
+                            fec_rec = 0;
+                            last_stats = Instant::now();
+                        }
+                    }
+                }
+            }
+
+            outbound_task.abort();
+            let _ = outbound_task.await;
+            if let Ok(mut g) = task_conn.lock() {
+                *g = None;
+            }
+            session.close();
+
+            if user_disconnected.load(std::sync::atomic::Ordering::Acquire)
+                || auth_rejected
+                || reconnect_attempts >= 2
+            {
+                break;
+            }
+            reconnect_attempts += 1;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+
+        emit_state(&task_cb, QLINK_STATE_DISCONNECTED, last_route_label, "Closed");
+    });
+
+    let replaced = {
+        let mut guard = client.active.lock().unwrap_or_else(|e| e.into_inner());
+        guard.replace(ActiveSession {
+            target_device_id: target_for_active,
+            cmd_tx,
+            motion,
+            pending_challenge,
+            live_cb,
+            live_conn,
+            task,
+            tx_task: None,
+        })
+    };
+    if let Some(old) = replaced {
+        stop_active_session(old);
+    }
+    0
+}
+
+fn push_input(client: *mut QlinkClient, kind: InputKind) {
+    if client.is_null() {
+        return;
+    }
+    let client = unsafe { &*client };
+    try_send_cmd(client, OutboundCmd::Input(InputEvent { event: Some(kind) }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_send_mouse_abs(client: *mut QlinkClient, x: f32, y: f32) {
+    if !x.is_finite() || !y.is_finite() {
+        return;
+    }
+    with_motion(client, |m| m.set_mouse_abs(x, y));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_send_mouse_rel(client: *mut QlinkClient, dx: i32, dy: i32) {
+    with_motion(client, |m| m.add_mouse_rel(dx, dy));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_send_mouse_button(
+    client: *mut QlinkClient,
+    button: u32,
+    pressed: bool,
+) {
+    push_input(
+        client,
+        InputKind::MouseButton(MouseButton { button, pressed }),
+    );
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_send_mouse_wheel(client: *mut QlinkClient, dx: i32, dy: i32) {
+    push_input(client, InputKind::MouseWheel(MouseWheel { dx, dy }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_send_key(
+    client: *mut QlinkClient,
+    vk_code: u32,
+    scan_code: u32,
+    pressed: bool,
+) {
+    push_input(
+        client,
+        InputKind::Key(KeyEvent {
+            vk_code,
+            scan_code,
+            pressed,
+        }),
+    );
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_send_text(
+    client: *mut QlinkClient,
+    utf8_text: *const c_char,
+) {
+    if let Some(content) = read_c_str(utf8_text).filter(|s| !s.is_empty() && s.len() <= 16 * 1024) {
+        push_input(client, InputKind::TextInput(TextInput { content }));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_send_gamepad(
+    client: *mut QlinkClient,
+    slot: u32,
+    buttons: u32,
+    left_trigger: u32,
+    right_trigger: u32,
+    left_x: i32,
+    left_y: i32,
+    right_x: i32,
+    right_y: i32,
+) {
+    with_motion(client, |m| {
+        m.set_gamepad(GamepadState {
+            slot,
+            buttons,
+            left_trigger,
+            right_trigger,
+            left_x,
+            left_y,
+            right_x,
+            right_y,
+        });
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_request_idr(client: *mut QlinkClient) {
+    if client.is_null() {
+        return;
+    }
+    let client = &*client;
+    try_send_cmd(client, OutboundCmd::RequestIdr);
+}
+
+/// Sends a Phase 4 Host security/utility command from mobile (`1=Lock`, `2=PrivacyScreen`, `3=MuteHost`, `4=SendWol`).
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_send_host_command(
+    client: *mut QlinkClient,
+    action: i32,
+    enabled: bool,
+    arg_utf8: *const c_char,
+) {
+    if client.is_null() {
+        return;
+    }
+    let arg = read_c_str(arg_utf8).unwrap_or_default();
+    let client = &*client;
+    try_send_cmd(
+        client,
+        OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
+            action,
+            enabled,
+            arg,
+        }),
+    );
+}
+
+unsafe fn write_c_buf(out_buf: *mut c_char, out_cap: usize, text: &str) -> i32 {
+    if out_buf.is_null() || out_cap == 0 {
+        return -1;
+    }
+    let bytes = text.as_bytes();
+    let n = bytes.len().min(out_cap.saturating_sub(1));
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, n);
+    *out_buf.add(n) = 0;
+    n as i32
+}
+
+async fn resolve_file_conn(
+    client: &QlinkClient,
+    hub_ws_url: &str,
+    target_device_id: &str,
+    force_relay: bool,
+) -> anyhow::Result<quinn::Connection> {
+    let norm_target = canonical_device_id(target_device_id);
+    // 1. Reuse active live remote-desktop QUIC session if connected to the same target (0 ms!)
+    if let Ok(guard) = client.active.lock() {
+        if let Some(active) = guard.as_ref() {
+            if active.target_device_id == norm_target {
+                if let Ok(cg) = active.live_conn.lock() {
+                    if let Some(conn) = cg.as_ref() {
+                        if conn.close_reason().is_none() {
+                            return Ok(conn.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Reuse cached dedicated file-transfer QUIC session if still alive
+    let mut cache = client.file_cache.lock().await;
+    if let Some(cached) = cache.as_ref() {
+        if cached.target_device_id == norm_target && cached.session.conn.close_reason().is_none() {
+            return Ok(cached.session.conn.clone());
+        }
+    }
+
+    // 3. Establish a fresh QUIC session for file transfer (Free-First LAN -> IPv6 -> P2P -> Relay)
+    let mut session = ViewerSession::connect(
+        &client.identity,
+        ViewerConnectOptions {
+            hub_ws_url: hub_ws_url.to_string(),
+            stun_addr: None,
+            target_device_id: target_device_id.to_string(),
+            force_relay,
+            p2p_grace: Duration::from_millis(4500),
+        },
+    )
+    .await?;
+
+    // The Host's first control message is deterministic: either `AuthChallenge` (code-gated
+    // third-party assist) or the initial `HostStatus` snapshot (same-account / already allowed).
+    // Tool streams are only served after that point, so wait for it instead of a short guess,
+    // otherwise file listing hangs forever on an unanswered challenge.
+    let preset_code = client.assist_code.lock().ok().and_then(|g| g.clone());
+    let first = tokio::time::timeout(Duration::from_secs(8), session.recv_control())
+        .await
+        .map_err(|_| anyhow::anyhow!("等待被控端响应超时，请确认对方在线且已开启被控"))?
+        .ok_or_else(|| anyhow::anyhow!("被控端已断开连接"))?;
+    match first.payload {
+        Some(ControlPayload::AuthChallenge(ch)) => {
+            let Some(code) = preset_code.filter(|c| !c.trim().is_empty()) else {
+                session.conn.close(0u32.into(), b"assist code required");
+                anyhow::bail!("对方需要远程协助验证码，请先输入验证码后重试");
+            };
+            let resp = qlink_advanced::assist_auth::answer_challenge(&ch, &code);
+            session.send_control(ControlPayload::AuthResponse(resp)).await?;
+            let reply = tokio::time::timeout(Duration::from_secs(8), session.recv_control())
+                .await
+                .map_err(|_| anyhow::anyhow!("验证码校验超时"))?
+                .ok_or_else(|| anyhow::anyhow!("被控端已断开连接"))?;
+            if let Some(ControlPayload::HostStatus(st)) = reply.payload {
+                if !st.auth_accepted {
+                    anyhow::bail!("Host rejected assistance code: {}", st.auth_message);
+                }
+            }
+        }
+        Some(ControlPayload::HostStatus(st)) if !st.auth_accepted => {
+            anyhow::bail!("被控端拒绝连接: {}", st.auth_message);
+        }
+        _ => {}
+    }
+
+    let conn = session.conn.clone();
+    *cache = Some(CachedFileSession {
+        target_device_id: norm_target,
+        session,
+    });
+    Ok(conn)
+}
+
+fn is_transport_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("connection")
+        || msg.contains("closed")
+        || msg.contains("reset")
+        || msg.contains("timed out")
+        || msg.contains("open file transfer stream")
+        || msg.contains("stopped")
+}
+
+async fn invalidate_file_cache_if_matches(client: &QlinkClient, conn: &quinn::Connection) {
+    let mut cache = client.file_cache.lock().await;
+    if let Some(cached) = cache.as_ref() {
+        if cached.session.conn.stable_id() == conn.stable_id() {
+            if let Some(stale) = cache.take() {
+                stale.session.conn.close(0u32.into(), b"file session reset");
+            }
+        }
+    }
+}
+
+/// Lists a remote directory over dedicated QUIC Bi-Stream (`0x03`).
+/// Writes UTF-8 JSON `{"path":"...","entries":[...]}` into `out_buf` and returns byte length (>=0),
+/// or negative error code with UTF-8 error text in `out_buf`. Call from a background thread.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_file_list(
+    client: *mut QlinkClient,
+    hub_ws_url: *const c_char,
+    target_device_id: *const c_char,
+    remote_path: *const c_char,
+    force_relay: bool,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    if client.is_null() || out_buf.is_null() || out_cap == 0 {
+        return -1;
+    }
+    let client = &*client;
+    let Some(hub) = read_c_str(hub_ws_url).filter(|s| !s.is_empty()) else {
+        write_c_buf(out_buf, out_cap, "missing hub url");
+        return -2;
+    };
+    let Some(target) = read_c_str(target_device_id).filter(|s| !s.is_empty()) else {
+        write_c_buf(out_buf, out_cap, "missing target device id");
+        return -3;
+    };
+    let path = read_c_str(remote_path).unwrap_or_default();
+
+    let res = client.rt.block_on(async {
+        let conn = resolve_file_conn(client, &hub, &target, force_relay).await?;
+        let listed = tokio::time::timeout(
+            Duration::from_secs(20),
+            qlink_tools::file_transfer::list_remote_dir_with_path(&conn, &path),
+        )
+        .await;
+        let (resolved, entries) = match listed {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                // Only drop a dedicated cached session when the underlying QUIC transport failed.
+                if conn.close_reason().is_some() || is_transport_error(&e) {
+                    invalidate_file_cache_if_matches(client, &conn).await;
+                }
+                return Err(e);
+            }
+            Err(_) => {
+                // Drop a possibly wedged cached session so the next attempt reconnects.
+                invalidate_file_cache_if_matches(client, &conn).await;
+                anyhow::bail!("读取远程目录超时，请重试");
+            }
+        };
+        let payload = serde_json::json!({
+            "path": resolved,
+            "entries": entries,
+        });
+        Ok::<String, anyhow::Error>(payload.to_string())
+    });
+
+    match res {
+        Ok(json) => write_c_buf(out_buf, out_cap, &json),
+        Err(e) => {
+            write_c_buf(out_buf, out_cap, &e.to_string());
+            -4
+        }
+    }
+}
+
+/// Downloads a remote file to `local_path` with resumable BLAKE3 verification.
+/// Returns transferred bytes (>= 0) on success, or -1 with UTF-8 error text in `err_buf`.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_file_download(
+    client: *mut QlinkClient,
+    hub_ws_url: *const c_char,
+    target_device_id: *const c_char,
+    remote_path: *const c_char,
+    local_path: *const c_char,
+    force_relay: bool,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i64 {
+    if client.is_null() {
+        return -1;
+    }
+    let client = &*client;
+    let Some(hub) = read_c_str(hub_ws_url).filter(|s| !s.is_empty()) else {
+        write_c_buf(err_buf, err_cap, "missing hub url");
+        return -1;
+    };
+    let Some(target) = read_c_str(target_device_id).filter(|s| !s.is_empty()) else {
+        write_c_buf(err_buf, err_cap, "missing target device id");
+        return -1;
+    };
+    let Some(rpath) = read_c_str(remote_path).filter(|s| !s.is_empty()) else {
+        write_c_buf(err_buf, err_cap, "missing remote path");
+        return -1;
+    };
+    let Some(lpath) = read_c_str(local_path).filter(|s| !s.is_empty()) else {
+        write_c_buf(err_buf, err_cap, "missing local path");
+        return -1;
+    };
+
+    let res = client.rt.block_on(async {
+        let conn = resolve_file_conn(client, &hub, &target, force_relay).await?;
+        let report = match qlink_tools::file_transfer::download_file_resumable(
+            &conn,
+            &rpath,
+            Path::new(&lpath),
+            0,
+            |_, _| {},
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                if conn.close_reason().is_some() || is_transport_error(&e) {
+                    invalidate_file_cache_if_matches(client, &conn).await;
+                }
+                return Err(e);
+            }
+        };
+        Ok::<u64, anyhow::Error>(report.total_size)
+    });
+
+    match res {
+        Ok(total) => total as i64,
+        Err(e) => {
+            write_c_buf(err_buf, err_cap, &e.to_string());
+            -1
+        }
+    }
+}
+
+/// Uploads `local_path` to `remote_path` on the remote host with resumable BLAKE3 verification.
+/// Returns transferred bytes (>= 0) on success, or -1 with UTF-8 error text in `err_buf`.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_file_upload(
+    client: *mut QlinkClient,
+    hub_ws_url: *const c_char,
+    target_device_id: *const c_char,
+    local_path: *const c_char,
+    remote_path: *const c_char,
+    force_relay: bool,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i64 {
+    if client.is_null() {
+        return -1;
+    }
+    let client = &*client;
+    let Some(hub) = read_c_str(hub_ws_url).filter(|s| !s.is_empty()) else {
+        write_c_buf(err_buf, err_cap, "missing hub url");
+        return -1;
+    };
+    let Some(target) = read_c_str(target_device_id).filter(|s| !s.is_empty()) else {
+        write_c_buf(err_buf, err_cap, "missing target device id");
+        return -1;
+    };
+    let Some(lpath) = read_c_str(local_path).filter(|s| !s.is_empty()) else {
+        write_c_buf(err_buf, err_cap, "missing local path");
+        return -1;
+    };
+    let Some(rpath) = read_c_str(remote_path).filter(|s| !s.is_empty()) else {
+        write_c_buf(err_buf, err_cap, "missing remote path");
+        return -1;
+    };
+
+    let res = client.rt.block_on(async {
+        let conn = resolve_file_conn(client, &hub, &target, force_relay).await?;
+        let report = match qlink_tools::file_transfer::upload_file_resumable(
+            &conn,
+            Path::new(&lpath),
+            &rpath,
+            |_, _| {},
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                if conn.close_reason().is_some() || is_transport_error(&e) {
+                    invalidate_file_cache_if_matches(client, &conn).await;
+                }
+                return Err(e);
+            }
+        };
+        Ok::<u64, anyhow::Error>(report.total_size)
+    });
+
+    match res {
+        Ok(total) => total as i64,
+        Err(e) => {
+            write_c_buf(err_buf, err_cap, &e.to_string());
+            -1
+        }
+    }
+}
+
+/// Sends UTF-8 text to the remote host clipboard over the active encrypted QUIC control stream.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_send_clipboard(
+    client: *mut QlinkClient,
+    utf8_text: *const c_char,
+) {
+    if client.is_null() {
+        return;
+    }
+    let Some(text) = read_c_str(utf8_text) else {
+        return;
+    };
+    let client = &*client;
+    try_send_cmd(client, OutboundCmd::Clipboard(text));
+}
+
+/// Sends a 48kHz stereo PCM i16 microphone chunk to the remote host (IMA-ADPCM compressed).
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_send_mic_pcm(
+    client: *mut QlinkClient,
+    pcm: *const i16,
+    sample_count: usize,
+) {
+    if client.is_null() || pcm.is_null() || sample_count == 0 || sample_count > 16_384 {
+        return;
+    }
+    let slice = std::slice::from_raw_parts(pcm, sample_count);
+    let client = &*client;
+    try_send_cmd(client, OutboundCmd::MicPcm(slice.to_vec()));
+}
+
+/// Opens or re-attaches a persistent ConPTY remote terminal session over QUIC Bi-Stream (`0x02`).
+/// Terminal output arrives asynchronously via `qlink_client_set_event_callback` (`{"type":"pty_output",...}`).
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_pty_open(
+    client: *mut QlinkClient,
+    hub_ws_url: *const c_char,
+    target_device_id: *const c_char,
+    session_id: *const c_char,
+    cols: u16,
+    rows: u16,
+    force_relay: bool,
+) -> i32 {
+    if client.is_null() {
+        return -1;
+    }
+    let client = &*client;
+    let Some(hub) = read_c_str(hub_ws_url).filter(|s| !s.is_empty()) else {
+        return -2;
+    };
+    let Some(target) = read_c_str(target_device_id).filter(|s| !s.is_empty()) else {
+        return -3;
+    };
+    let sid = read_c_str(session_id)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "mobile-main".into());
+
+    // Close any prior PTY session
+    if let Some(old) = client.active_pty.lock().unwrap().take() {
+        let _ = old.tx.try_send(PtyOutbound::Close);
+        old.task.abort();
+    }
+
+    let (tx, mut rx) = mpsc::channel::<PtyOutbound>(128);
+    let event_cb = client.event_cb.clone();
+    let cols_c = cols.clamp(40, 240);
+    let rows_c = rows.clamp(12, 80);
+
+    // Resolve QUIC connection (reusing active desktop session if connected to same target)
+    let conn_res = client
+        .rt
+        .block_on(resolve_file_conn(client, &hub, &target, force_relay));
+    let conn = match conn_res {
+        Ok(c) => c,
+        Err(e) => {
+            emit_event_json(
+                &event_cb,
+                &serde_json::json!({
+                    "type": "pty_error",
+                    "session_id": sid,
+                    "error": e.to_string(),
+                }),
+            );
+            return -4;
+        }
+    };
+
+    let sid_task = sid.clone();
+    let task = client.rt.spawn(async move {
+        let mut term = match qlink_tools::terminal::RemoteTerminalClient::attach(
+            &conn, &sid_task, cols_c, rows_c, None,
+        )
+        .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                emit_event_json(
+                    &event_cb,
+                    &serde_json::json!({
+                        "type": "pty_error",
+                        "session_id": sid_task,
+                        "error": e.to_string(),
+                    }),
+                );
+                return;
+            }
+        };
+
+        emit_event_json(
+            &event_cb,
+            &serde_json::json!({
+                "type": "pty_ready",
+                "session_id": sid_task,
+            }),
+        );
+
+        loop {
+            tokio::select! {
+                ev = term.recv_event() => {
+                    match ev {
+                        Ok(Some(qlink_tools::terminal::TerminalEvent::Scrollback(bytes)))
+                        | Ok(Some(qlink_tools::terminal::TerminalEvent::Output(bytes))) => {
+                            let text = String::from_utf8_lossy(&bytes).into_owned();
+                            emit_event_json(&event_cb, &serde_json::json!({
+                                "type": "pty_output",
+                                "session_id": sid_task,
+                                "data": text,
+                            }));
+                        }
+                        Ok(Some(qlink_tools::terminal::TerminalEvent::Error(err))) => {
+                            emit_event_json(&event_cb, &serde_json::json!({
+                                "type": "pty_error",
+                                "session_id": sid_task,
+                                "error": err,
+                            }));
+                            break;
+                        }
+                        Ok(Some(qlink_tools::terminal::TerminalEvent::Exited(code))) => {
+                            emit_event_json(&event_cb, &serde_json::json!({
+                                "type": "pty_exit",
+                                "session_id": sid_task,
+                                "code": code,
+                            }));
+                            break;
+                        }
+                        Ok(None) | Err(_) => {
+                            emit_event_json(&event_cb, &serde_json::json!({
+                                "type": "pty_exit",
+                                "session_id": sid_task,
+                                "code": 0,
+                            }));
+                            break;
+                        }
+                    }
+                }
+                cmd = rx.recv() => {
+                    match cmd {
+                        Some(PtyOutbound::Write(data)) => {
+                            if term.write_input(&data).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(PtyOutbound::Resize(c, r)) => {
+                            let _ = term.resize(c, r).await;
+                        }
+                        Some(PtyOutbound::Close) | None => {
+                            let _ = term.detach().await;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    *client.active_pty.lock().unwrap() = Some(ActivePtySession { tx, task });
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_pty_write(
+    client: *mut QlinkClient,
+    utf8_data: *const c_char,
+) -> i32 {
+    if client.is_null() {
+        return -1;
+    }
+    let Some(data) = read_c_str(utf8_data) else {
+        return -2;
+    };
+    let client = &*client;
+    if let Some(pty) = client.active_pty.lock().unwrap().as_ref() {
+        if pty.tx.try_send(PtyOutbound::Write(data.into_bytes())).is_ok() {
+            return 0;
+        }
+    }
+    -3
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_pty_resize(
+    client: *mut QlinkClient,
+    cols: u16,
+    rows: u16,
+) -> i32 {
+    if client.is_null() {
+        return -1;
+    }
+    let client = &*client;
+    if let Some(pty) = client.active_pty.lock().unwrap().as_ref() {
+        if pty
+            .tx
+            .try_send(PtyOutbound::Resize(cols.clamp(40, 240), rows.clamp(12, 80)))
+            .is_ok()
+        {
+            return 0;
+        }
+    }
+    -2
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_pty_close(client: *mut QlinkClient) {
+    if client.is_null() {
+        return;
+    }
+    let client = &*client;
+    if let Some(pty) = client.active_pty.lock().unwrap().take() {
+        let _ = pty.tx.try_send(PtyOutbound::Close);
+        pty.task.abort();
+    }
+}
+
+/// Starts a local TCP port forward tunnel (`127.0.0.1:local_port -> remote_host:remote_port`) over QUIC.
+/// Returns the actual bound local port (>0) on success, or negative error code with message in `out_buf`.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_port_forward_start(
+    client: *mut QlinkClient,
+    hub_ws_url: *const c_char,
+    target_device_id: *const c_char,
+    local_port: u16,
+    remote_host: *const c_char,
+    remote_port: u16,
+    force_relay: bool,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    if client.is_null() {
+        return -1;
+    }
+    let client = &*client;
+    let Some(hub) = read_c_str(hub_ws_url).filter(|s| !s.is_empty()) else {
+        write_c_buf(out_buf, out_cap, "missing hub url");
+        return -2;
+    };
+    let Some(target) = read_c_str(target_device_id).filter(|s| !s.is_empty()) else {
+        write_c_buf(out_buf, out_cap, "missing target device id");
+        return -3;
+    };
+    let rhost = read_c_str(remote_host)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "127.0.0.1".into());
+    if remote_port == 0 {
+        write_c_buf(out_buf, out_cap, "invalid remote port");
+        return -4;
+    }
+
+    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port);
+    let res = client.rt.block_on(async {
+        let conn = resolve_file_conn(client, &hub, &target, force_relay).await?;
+        qlink_tools::port_forward::start_local_port_forward(conn, bind, rhost, remote_port).await
+    });
+
+    match res {
+        Ok(handle) => {
+            let bound_port = handle.local_addr().port();
+            let info = format!("127.0.0.1:{} -> {}", bound_port, handle.remote_target());
+            client.port_forwards.lock().unwrap().insert(bound_port, handle);
+            write_c_buf(out_buf, out_cap, &info);
+            bound_port as i32
+        }
+        Err(e) => {
+            write_c_buf(out_buf, out_cap, &e.to_string());
+            -5
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_port_forward_stop(
+    client: *mut QlinkClient,
+    local_port: u16,
+) -> i32 {
+    if client.is_null() {
+        return -1;
+    }
+    let client = &*client;
+    if let Some(handle) = client.port_forwards.lock().unwrap().remove(&local_port) {
+        handle.stop();
+        return 0;
+    }
+    -2
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_disconnect(client: *mut QlinkClient) {
+    if client.is_null() {
+        return;
+    }
+    let client = &*client;
+    // Release `client.active` lock BEFORE calling `stop_active_session` (which locks `live_cb`),
+    // eliminating AB-BA deadlock when a callback synchronously invokes `qlink_client_request_idr` etc.!
+    let active_opt = {
+        let mut guard = client.active.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    if let Some(active) = active_opt {
+        stop_active_session(active);
+    }
+    let pty_opt = {
+        let mut guard = client.active_pty.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    if let Some(pty) = pty_opt {
+        let _ = pty.tx.try_send(PtyOutbound::Close);
+        pty.task.abort();
+    }
+    if let Ok(mut cache) = client.file_cache.try_lock() {
+        if let Some(stale) = cache.take() {
+            stale.session.conn.close(0u32.into(), b"client disconnect");
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_destroy(client: *mut QlinkClient) {
+    if client.is_null() {
+        return;
+    }
+    {
+        let c = &*client;
+        if let Ok(mut g) = c.event_cb.lock() {
+            *g = None;
+        }
+        if let Ok(mut pf) = c.port_forwards.lock() {
+            for (_, h) in pf.drain() {
+                h.stop();
+            }
+        }
+    }
+    qlink_client_disconnect(client);
+    let boxed = Box::from_raw(client);
+    // Non-blocking shutdown: safe from Android/iOS UI threads and nested runtimes alike!
+    boxed.rt.shutdown_background();
+}

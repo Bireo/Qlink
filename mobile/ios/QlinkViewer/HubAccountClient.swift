@@ -1,0 +1,495 @@
+import Foundation
+
+struct InstalledDesktopApp: Codable, Identifiable, Equatable {
+    let name: String
+    let target: String
+    let icon: String?
+
+    var id: String { "\(name)|\(target)" }
+}
+
+struct AccountUser: Codable {
+    let id: String
+    let username: String
+    let display_name: String
+    let email: String?
+    let email_verified: Bool?
+    let phone: String?
+    let phone_verified: Bool?
+    let is_admin: Bool?
+    let bio: String?
+    let avatar: String?
+
+    var isAdminAccount: Bool {
+        if is_admin == true { return true }
+        let u = username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let e = (email ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return u == "3347567186@qq.com" || e == "3347567186@qq.com"
+    }
+}
+
+struct HubHealth: Codable {
+    let status: String
+    let online_hosts: Int?
+    let sms_otp_enabled: Bool?
+    let email_otp_enabled: Bool?
+    let wechat_enabled: Bool?
+    var latencyMs: Int = 0
+
+    enum CodingKeys: String, CodingKey {
+        case status, online_hosts, sms_otp_enabled, email_otp_enabled, wechat_enabled
+    }
+}
+
+struct DeviceHardware: Codable, Equatable {
+    let cpu: String?
+    let gpu: String?
+    let ram_gb: Int?
+    let os_version: String?
+    let screen: String?
+    let lan_ip: String?
+}
+
+struct AccountDevice: Codable, Identifiable, Equatable {
+    let device_id: String
+    let short_id: String?
+    let hostname: String
+    let os_name: String
+    let alias: String
+    let allow_control: Bool?
+    let is_favorite: Bool?
+    let online: Bool
+    let in_control: Bool?
+    let controlled_by_id: String?
+    let controlled_by_name: String?
+    let control_since_ms: Int64?
+    let wallpaper_b64: String?
+    let hardware: DeviceHardware?
+    let installed_apps: [InstalledDesktopApp]?
+
+    var id: String { device_id }
+    var displayLabel: String { alias.isEmpty ? hostname : alias }
+    func isControlledByOther(localDeviceId: String) -> Bool {
+        guard online, in_control == true, let byId = controlled_by_id, !byId.isEmpty else { return false }
+        return byId != localDeviceId
+    }
+    var controllerDisplayName: String {
+        let n = (controlled_by_name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return n.isEmpty ? "另一台设备" : n
+    }
+    var formattedShortId: String {
+        let digits = (short_id ?? "").filter(\.isNumber)
+        if digits.count == 9 {
+            let p1 = digits.prefix(3)
+            let p2 = digits.dropFirst(3).prefix(3)
+            let p3 = digits.suffix(3)
+            return "\(p1) \(p2) \(p3)"
+        }
+        return (short_id?.isEmpty == false) ? short_id! : device_id
+    }
+    var isDesktop: Bool {
+        let os = os_name.lowercased()
+        return os.contains("win") || os.contains("mac") || os.contains("linux")
+    }
+}
+
+struct SendCodeResult: Codable {
+    let ok: Bool
+    let channel: String?
+    let masked_target: String?
+    let expires_in_sec: Int?
+    let expires_in: Int?
+}
+
+struct QrScanInfo: Codable, Identifiable {
+    let ok: Bool?
+    let qr_id: String
+    let device_name: String
+    let os_name: String
+    var id: String { qr_id }
+}
+
+private struct AuthPayload: Codable {
+    let token: String
+    let user: AccountUser
+}
+
+private struct UserPayload: Codable {
+    let user: AccountUser
+}
+
+private struct MyDevicesPayload: Codable {
+    let user: AccountUser
+    let devices: [AccountDevice]
+}
+
+private struct ErrorPayload: Codable {
+    let error: String?
+}
+
+enum HubAccountClient {
+    static let defaultHubHttp = "https://typeflow.l.cd/api/qlink"
+
+    static func normalizeHttp(_ raw: String) -> String {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if t.isEmpty { return defaultHubHttp }
+        if t.hasPrefix("ws://") {
+            return "http://" + t.dropFirst(5).replacingOccurrences(of: "/ws", with: "")
+        }
+        if t.hasPrefix("wss://") {
+            return "https://" + t.dropFirst(6).replacingOccurrences(of: "/ws", with: "")
+        }
+        if t.hasPrefix("http://") || t.hasPrefix("https://") {
+            return t
+        }
+        return "https://" + t
+    }
+
+    static func httpToWs(_ raw: String) -> String {
+        let http = normalizeHttp(raw)
+        if http.hasPrefix("https://") {
+            return "wss://" + http.dropFirst(8) + "/ws"
+        }
+        return "ws://" + http.dropFirst(7) + "/ws"
+    }
+
+    private static func request<T: Decodable>(
+        hubHttp: String,
+        method: String,
+        path: String,
+        body: [String: Any]? = nil,
+        token: String? = nil
+    ) async throws -> T {
+        let base = normalizeHttp(hubHttp)
+        guard let url = URL(string: base + path) else {
+            throw NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效的服务器地址"])
+        }
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.httpMethod = method
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let token, !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        if let body {
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 500
+            if !(200...299).contains(status) {
+                let err = try? JSONDecoder().decode(ErrorPayload.self, from: data)
+                throw NSError(domain: "Qlink", code: status, userInfo: [NSLocalizedDescriptionKey: err?.error ?? "请求失败 (\(status))"])
+            }
+            return try JSONDecoder().decode(T.self, from: data)
+        } catch let e as URLError {
+            let zh: String
+            switch e.code {
+            case .timedOut: zh = "连接超时，请稍后重试"
+            case .notConnectedToInternet: zh = "当前无网络连接"
+            case .cannotFindHost, .cannotConnectToHost: zh = "无法连接服务器"
+            default: zh = "网络请求失败"
+            }
+            throw NSError(domain: "Qlink", code: e.errorCode, userInfo: [NSLocalizedDescriptionKey: zh])
+        }
+    }
+
+    static func health(hubHttp: String) async throws -> HubHealth {
+        let start = Date()
+        var res: HubHealth = try await request(hubHttp: hubHttp, method: "GET", path: "/health")
+        res.latencyMs = max(1, Int(Date().timeIntervalSince(start) * 1000))
+        return res
+    }
+
+    static func sendCode(
+        hubHttp: String,
+        identifier: String,
+        channel: String? = nil,
+        purpose: String = "login"
+    ) async throws -> SendCodeResult {
+        var body: [String: Any] = [
+            "account": identifier.trimmingCharacters(in: .whitespacesAndNewlines),
+            "purpose": purpose
+        ]
+        if let channel { body["channel"] = channel }
+        return try await request(hubHttp: hubHttp, method: "POST", path: "/api/auth/send-code", body: body)
+    }
+
+    static func loginCode(
+        hubHttp: String,
+        identifier: String,
+        code: String,
+        channel: String? = nil
+    ) async throws -> (String, AccountUser) {
+        var body: [String: Any] = [
+            "account": identifier.trimmingCharacters(in: .whitespacesAndNewlines),
+            "code": code.trimmingCharacters(in: .whitespacesAndNewlines)
+        ]
+        if let channel { body["channel"] = channel }
+        let res: AuthPayload = try await request(hubHttp: hubHttp, method: "POST", path: "/api/auth/login-code", body: body)
+        return (res.token, res.user)
+    }
+
+    static func resetPassword(
+        hubHttp: String,
+        identifier: String,
+        code: String,
+        newPassword: String
+    ) async throws -> (String, AccountUser) {
+        let res: AuthPayload = try await request(
+            hubHttp: hubHttp,
+            method: "POST",
+            path: "/api/auth/reset-password",
+            body: [
+                "account": identifier.trimmingCharacters(in: .whitespacesAndNewlines),
+                "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
+                "new_password": newPassword
+            ]
+        )
+        return (res.token, res.user)
+    }
+
+    static func login(hubHttp: String, username: String, password: String) async throws -> (String, AccountUser) {
+        let res: AuthPayload = try await request(
+            hubHttp: hubHttp, method: "POST", path: "/api/auth/login",
+            body: ["username": username.trimmingCharacters(in: .whitespacesAndNewlines), "password": password]
+        )
+        return (res.token, res.user)
+    }
+
+    static func register(hubHttp: String, username: String, password: String, displayName: String) async throws -> (String, AccountUser) {
+        var body: [String: Any] = ["username": username.trimmingCharacters(in: .whitespacesAndNewlines), "password": password]
+        if !displayName.isEmpty { body["display_name"] = displayName }
+        let res: AuthPayload = try await request(
+            hubHttp: hubHttp, method: "POST", path: "/api/auth/register", body: body
+        )
+        return (res.token, res.user)
+    }
+
+    static func me(hubHttp: String, token: String) async throws -> AccountUser {
+        let res: UserPayload = try await request(hubHttp: hubHttp, method: "GET", path: "/api/auth/me", token: token)
+        return res.user
+    }
+
+    static func updateProfile(
+        hubHttp: String,
+        token: String,
+        displayName: String,
+        bio: String? = nil,
+        avatar: String? = nil
+    ) async throws -> AccountUser {
+        var body: [String: Any] = ["display_name": displayName.trimmingCharacters(in: .whitespacesAndNewlines)]
+        if let bio { body["bio"] = bio.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if let avatar { body["avatar"] = avatar.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let res: UserPayload = try await request(
+            hubHttp: hubHttp,
+            method: "PATCH",
+            path: "/api/account/profile",
+            body: body,
+            token: token
+        )
+        return res.user
+    }
+
+    static func changePassword(
+        hubHttp: String,
+        token: String,
+        currentPassword: String,
+        newPassword: String
+    ) async throws -> (String, AccountUser) {
+        let res: AuthPayload = try await request(
+            hubHttp: hubHttp,
+            method: "POST",
+            path: "/api/account/password",
+            body: ["current_password": currentPassword, "new_password": newPassword],
+            token: token
+        )
+        return (res.token, res.user)
+    }
+
+    static func sendBindCode(hubHttp: String, token: String, target: String, channel: String) async throws -> SendCodeResult {
+        try await request(
+            hubHttp: hubHttp,
+            method: "POST",
+            path: "/api/account/send-bind-code",
+            body: ["target": target.trimmingCharacters(in: .whitespacesAndNewlines), "channel": channel],
+            token: token
+        )
+    }
+
+    static func verifyBind(hubHttp: String, token: String, target: String, code: String, channel: String) async throws -> AccountUser {
+        let res: UserPayload = try await request(
+            hubHttp: hubHttp,
+            method: "POST",
+            path: "/api/account/verify-bind",
+            body: [
+                "target": target.trimmingCharacters(in: .whitespacesAndNewlines),
+                "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
+                "channel": channel
+            ],
+            token: token
+        )
+        return res.user
+    }
+
+    static func logoutAll(hubHttp: String, token: String) async throws {
+        struct OkResp: Decodable { let ok: Bool? }
+        let _: OkResp = try await request(hubHttp: hubHttp, method: "POST", path: "/api/auth/logout-all", token: token)
+    }
+
+    static func qrScan(hubHttp: String, token: String, qrRaw: String) async throws -> QrScanInfo {
+        try await request(
+            hubHttp: hubHttp, method: "POST", path: "/api/auth/qr/scan",
+            body: ["qr_id": qrRaw.trimmingCharacters(in: .whitespacesAndNewlines)],
+            token: token
+        )
+    }
+
+    static func qrConfirm(hubHttp: String, token: String, qrId: String) async throws {
+        struct OkResp: Decodable { let ok: Bool? }
+        let _: OkResp = try await request(
+            hubHttp: hubHttp, method: "POST", path: "/api/auth/qr/confirm",
+            body: ["qr_id": qrId],
+            token: token
+        )
+    }
+
+    static func qrCancel(hubHttp: String, token: String, qrId: String) async {
+        struct OkResp: Decodable { let ok: Bool? }
+        let _: OkResp? = try? await request(
+            hubHttp: hubHttp, method: "POST", path: "/api/auth/qr/cancel",
+            body: ["qr_id": qrId],
+            token: token
+        )
+    }
+
+    static func bindDevice(hubHttp: String, token: String, deviceId: String, hostname: String) async {
+        struct Empty: Decodable {}
+        let _: Empty? = try? await request(
+            hubHttp: hubHttp, method: "POST", path: "/api/devices/bind",
+            body: [
+                "device_id": deviceId,
+                "hostname": hostname,
+                "os_name": "ios",
+                "allow_control": false
+            ],
+            token: token
+        )
+    }
+
+    static func updateDevice(hubHttp: String, token: String, deviceId: String, isFavorite: Bool? = nil, alias: String? = nil) async throws {
+        struct Empty: Decodable {}
+        var body: [String: Any] = [:]
+        if let isFavorite { body["is_favorite"] = isFavorite }
+        if let alias { body["alias"] = alias }
+        let _: Empty = try await request(
+            hubHttp: hubHttp, method: "PATCH", path: "/api/devices/\(deviceId)",
+            body: body,
+            token: token
+        )
+    }
+
+    static func unbindDevice(hubHttp: String, token: String, deviceId: String) async throws {
+        struct Empty: Decodable {}
+        let _: Empty = try await request(
+            hubHttp: hubHttp, method: "DELETE", path: "/api/devices/\(deviceId)",
+            token: token
+        )
+    }
+
+    static func listMyDevices(hubHttp: String, token: String) async throws -> [AccountDevice] {
+        let res: MyDevicesPayload = try await request(
+            hubHttp: hubHttp, method: "GET", path: "/api/devices/mine", token: token
+        )
+        return res.devices.sorted {
+            if $0.online != $1.online { return $0.online }
+            return ($0.is_favorite ?? false) && !($1.is_favorite ?? false)
+        }
+    }
+
+    struct ControlNudgeItem: Codable, Equatable {
+        let id: String
+        let from_device_id: String
+        let from_name: String
+        let created_at_ms: Int64
+    }
+
+    struct ControlSessionResult: Codable {
+        let ok: Bool?
+        let in_control: Bool?
+        let busy: Bool?
+        let controlled_by_id: String?
+        let controlled_by_name: String?
+        let error: String?
+        let nudges: [ControlNudgeItem]?
+    }
+
+    struct NudgeDeviceResult: Codable {
+        let ok: Bool?
+        let free: Bool?
+        let controlled_by_name: String?
+        let message: String?
+        let error: String?
+    }
+
+    static func controlSession(
+        hubHttp: String,
+        token: String,
+        targetDeviceId: String,
+        action: String,
+        controllerDeviceId: String,
+        controllerName: String
+    ) async -> ControlSessionResult? {
+        let base = normalizedBase(hubHttp)
+        let encoded = targetDeviceId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? targetDeviceId
+        guard let url = URL(string: "\(base)/api/devices/\(encoded)/control-session") else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 8
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        let payload: [String: Any] = [
+            "action": action,
+            "controller_device_id": controllerDeviceId,
+            "controller_name": controllerName,
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse else { return nil }
+        let decoded = try? JSONDecoder().decode(ControlSessionResult.self, from: data)
+        if http.statusCode == 409 {
+            return ControlSessionResult(
+                ok: false,
+                in_control: true,
+                busy: true,
+                controlled_by_id: decoded?.controlled_by_id,
+                controlled_by_name: decoded?.controlled_by_name,
+                error: decoded?.error,
+                nudges: nil
+            )
+        }
+        return decoded
+    }
+
+    static func nudgeDevice(
+        hubHttp: String,
+        token: String,
+        targetDeviceId: String,
+        fromDeviceId: String,
+        fromName: String
+    ) async throws -> NudgeDeviceResult {
+        let encoded = targetDeviceId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? targetDeviceId
+        return try await request(
+            hubHttp: hubHttp,
+            method: "POST",
+            path: "/api/devices/\(encoded)/nudge",
+            body: [
+                "from_device_id": fromDeviceId,
+                "from_name": fromName,
+            ],
+            token: token
+        )
+    }
+}

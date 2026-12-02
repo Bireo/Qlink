@@ -1,0 +1,798 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export const DEFAULT_HUB_HTTP = "https://typeflow.l.cd/api/qlink";
+
+export function isAdminUser(user?: Pick<AccountUser, "username" | "email" | "is_admin"> | null): boolean {
+  return Boolean(user?.is_admin);
+}
+
+export interface InstalledDesktopApp {
+  name: string;
+  target: string;
+  icon?: string;
+}
+
+export interface AccountUser {
+  id: string;
+  username: string;
+  display_name: string;
+  email?: string;
+  email_verified?: boolean;
+  phone?: string;
+  phone_verified?: boolean;
+  is_admin?: boolean;
+  bio?: string;
+  avatar?: string;
+  created_at_ms: number;
+}
+
+export interface HubHealth {
+  status: string;
+  service: string;
+  version?: string;
+  latest_client_version?: string;
+  online_hosts: number;
+  stun: string;
+  wechat_enabled: boolean;
+  email_otp_enabled: boolean;
+  sms_otp_enabled: boolean;
+  email_provider?: string | null;
+  sms_provider?: string | null;
+  latencyMs: number;
+}
+
+export interface DeviceHardware {
+  cpu?: string;
+  gpu?: string;
+  ram_gb?: number;
+  os_version?: string;
+  screen?: string;
+  lan_ip?: string;
+}
+
+export interface SystemProfile extends DeviceHardware {
+  wallpaper_b64: string;
+}
+
+export interface AccountDevice {
+  device_id: string;
+  short_id: string;
+  hostname: string;
+  os_name: string;
+  alias: string;
+  mac_address: string;
+  allow_control: boolean;
+  is_favorite: boolean;
+  wallpaper_b64?: string;
+  hardware?: DeviceHardware | null;
+  installed_apps?: InstalledDesktopApp[];
+  online: boolean;
+  in_control?: boolean;
+  controlled_by_id?: string;
+  controlled_by_name?: string;
+  control_since_ms?: number;
+  bound_at_ms: number;
+  last_seen_ms: number;
+}
+
+export interface ControlNudge {
+  id: string;
+  from_device_id: string;
+  from_name: string;
+  created_at_ms: number;
+}
+
+export interface ControlSessionResult {
+  ok: boolean;
+  in_control?: boolean;
+  busy?: boolean;
+  controlled_by_id?: string;
+  controlled_by_name?: string;
+  error?: string;
+  nudges?: ControlNudge[];
+}
+
+export interface NudgeDeviceResult {
+  ok: boolean;
+  free?: boolean;
+  controlled_by_name?: string;
+  message?: string;
+  error?: string;
+}
+
+export interface LocalDeviceInfo {
+  device_id: string;
+  hostname: string;
+  os_name: string;
+  lan_ips: string[];
+  identity_path: string;
+  host_running: boolean;
+  local_hub_running: boolean;
+  assist_code: string;
+  prevent_sleep?: boolean;
+}
+
+export interface StunProbeResult {
+  server: string;
+  mapped: string;
+  rtt_ms: number;
+}
+
+export interface NetworkDiagReport {
+  nat_type: string;
+  is_symmetric_nat: boolean;
+  lan_v4: string[];
+  public_v6: string[];
+  physical_gateways: string[];
+  upnp_mapped?: string | null;
+  stun_results: StunProbeResult[];
+  overlay_nics_detected: string[];
+  overlay_policy_enabled: boolean;
+  phone_hotspot?: string | null;
+  tun_bypass_if_index?: number | null;
+  p2p_verdict: string;
+  recommendations: string[];
+}
+
+export interface RemoteDirEntry {
+  name: string;
+  is_dir: boolean;
+  size: number;
+}
+
+export interface LocalDirResult {
+  path: string;
+  entries: RemoteDirEntry[];
+}
+
+export interface ViewerLaunchOptions {
+  hub_ws_url: string;
+  target_device_id: string;
+  assist_code?: string;
+  force_relay?: boolean;
+  gamepad?: boolean;
+  mic?: boolean;
+  privacy_screen?: boolean;
+  mute_host?: boolean;
+  no_clipboard?: boolean;
+  view_only?: boolean;
+  forwards?: string[];
+  keymap_json?: string;
+  download_dir?: string;
+  proxy_url?: string;
+  fps?: number;
+  bitrate_kbps?: number;
+  auto_quality?: boolean;
+}
+
+export interface HostLaunchOptions {
+  hub_ws_url: string;
+  assist_code?: string;
+  auto_quality?: boolean;
+  fps: number;
+  bitrate_kbps: number;
+  privacy_screen: boolean;
+  mute_host: boolean;
+  clipboard: boolean;
+  gamepad: boolean;
+  software_encoder: boolean;
+  file_transfer?: boolean;
+  allow_remote_assist?: boolean;
+  require_assist_code?: boolean;
+  download_dir?: string;
+  proxy_url?: string;
+}
+
+export interface ProxyTestReport {
+  ok: boolean;
+  latency_ms: number;
+  detail: string;
+}
+
+export function formatShortId(raw: string): string {
+  const digits = (raw || "").replace(/\D/g, "");
+  if (digits.length === 9) {
+    return `${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6, 9)}`;
+  }
+  return raw || "---";
+}
+
+export function normalizeHttpBase(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) return DEFAULT_HUB_HTTP;
+  if (trimmed.startsWith("ws://")) {
+    return "http://" + trimmed.slice(5).replace(/\/ws$/, "");
+  }
+  if (trimmed.startsWith("wss://")) {
+    return "https://" + trimmed.slice(6).replace(/\/ws$/, "");
+  }
+  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+    return trimmed;
+  }
+  return `https://${trimmed}`;
+}
+
+export function httpToWsUrl(httpBase: string): string {
+  const base = normalizeHttpBase(httpBase);
+  if (base.startsWith("https://")) {
+    return `wss://${base.slice(8)}/ws`;
+  }
+  return `ws://${base.slice(7)}/ws`;
+}
+
+export class HubHttpError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  constructor(status: number, message: string, code?: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+interface SignedRequestHeaders {
+  timestamp: string;
+  nonce: string;
+  device_id: string;
+  pubkey_hex: string;
+  signature_hex: string;
+}
+
+export interface PowChallenge {
+  challenge_id: string;
+  prefix: string;
+  difficulty: number;
+  expires_at: number;
+  sig: string;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+async function sha256HexBytes(data: Uint8Array): Promise<string> {
+  const buf = new Uint8Array(data).buffer as ArrayBuffer;
+  const digest = await crypto.subtle.digest("SHA-256", buf);
+  return bytesToHex(new Uint8Array(digest));
+}
+
+async function sha256HexStr(text: string): Promise<string> {
+  return sha256HexBytes(new TextEncoder().encode(text));
+}
+
+function countLeadingZeroBits(hex: string): number {
+  let bits = 0;
+  for (let i = 0; i < hex.length; i++) {
+    const nibble = parseInt(hex[i], 16);
+    if (nibble === 0) {
+      bits += 4;
+      continue;
+    }
+    if (nibble < 2) bits += 3;
+    else if (nibble < 4) bits += 2;
+    else if (nibble < 8) bits += 1;
+    break;
+  }
+  return bits;
+}
+
+/**
+ * Solves a server-issued cryptographic Proof-of-Work challenge (leading zero bits of SHA-256).
+ * Used automatically when a Hub responds with `428 captcha_required` in self-hosted mode.
+ */
+export async function solvePowChallenge(challenge: PowChallenge): Promise<string> {
+  const maxAttempts = 2_000_000;
+  for (let nonce = 0; nonce < maxAttempts; nonce++) {
+    const candidate = `${challenge.prefix}:${nonce}`;
+    const digest = await sha256HexStr(candidate);
+    if (countLeadingZeroBits(digest) >= challenge.difficulty) {
+      return String(nonce);
+    }
+  }
+  throw new Error("安全人机校验计算超时，请重试");
+}
+
+async function buildRequestSecurityHeaders(
+  method: string,
+  path: string,
+  bodyStr: string
+): Promise<Record<string, string>> {
+  const bodySha256 = await sha256HexStr(bodyStr);
+  const pathOnly = path.split("?")[0] || "/";
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    try {
+      const signed = await invoke<SignedRequestHeaders>("sign_api_request", {
+        method,
+        path: pathOnly,
+        bodySha256,
+      });
+      return {
+        "X-Qlink-Timestamp": signed.timestamp,
+        "X-Qlink-Nonce": signed.nonce,
+        "X-Qlink-Device-Id": signed.device_id,
+        "X-Qlink-Pubkey": signed.pubkey_hex,
+        "X-Qlink-Signature": signed.signature_hex,
+        "X-Qlink-Body-Sha256": bodySha256,
+      };
+    } catch {
+      // Fall through to unsigned timestamp+nonce headers if Tauri command unavailable
+    }
+  }
+  const nonceBuf = new Uint8Array(16);
+  crypto.getRandomValues(nonceBuf);
+  return {
+    "X-Qlink-Timestamp": String(Math.floor(Date.now() / 1000)),
+    "X-Qlink-Nonce": bytesToHex(nonceBuf),
+    "X-Qlink-Body-Sha256": bodySha256,
+  };
+}
+
+export async function hubCaptchaChallenge(hubHttp: string): Promise<PowChallenge> {
+  const base = normalizeHttpBase(hubHttp);
+  const resp = await fetch(`${base}/api/captcha/challenge`, { method: "GET" });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new HubHttpError(resp.status, data?.error || `获取安全挑战失败 (${resp.status})`);
+  }
+  return data as PowChallenge;
+}
+
+async function apiFetch<T>(
+  hubHttp: string,
+  path: string,
+  opts: RequestInit = {},
+  token?: string,
+  retriedCaptcha = false
+): Promise<T> {
+  const base = normalizeHttpBase(hubHttp);
+  const method = (opts.method || "GET").toUpperCase();
+  const bodyStr = typeof opts.body === "string" ? opts.body : "";
+  const secHeaders = await buildRequestSecurityHeaders(method, path, bodyStr);
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...secHeaders,
+    ...(opts.headers as Record<string, string> | undefined),
+  };
+  if (token) {
+    headers["Authorization"] = `Bearer ${token}`;
+  }
+  const resp = await fetch(`${base}${path}`, { ...opts, method, headers });
+  const data = await resp.json().catch(() => ({}));
+
+  // Automatic seamless PoW captcha upgrade when backend risk engine requests challenge (HTTP 428)
+  if (resp.status === 428 && !retriedCaptcha && data?.challenge_mode === "pow") {
+    const challenge: PowChallenge = data.challenge || (await hubCaptchaChallenge(hubHttp));
+    const powNonce = await solvePowChallenge(challenge);
+    const nextHeaders: Record<string, string> = {
+      ...(opts.headers as Record<string, string> | undefined),
+      "X-Qlink-Pow-Id": challenge.challenge_id,
+      "X-Qlink-Pow-Prefix": challenge.prefix,
+      "X-Qlink-Pow-Difficulty": String(challenge.difficulty),
+      "X-Qlink-Pow-Expires": String(challenge.expires_at),
+      "X-Qlink-Pow-Sig": challenge.sig,
+      "X-Qlink-Pow-Nonce": powNonce,
+    };
+    return apiFetch<T>(hubHttp, path, { ...opts, headers: nextHeaders }, token, true);
+  }
+
+  if (!resp.ok) {
+    throw new HubHttpError(resp.status, data?.error || `请求失败 (${resp.status})`, data?.code);
+  }
+  return data as T;
+}
+
+export async function hubHealth(hubHttp: string): Promise<HubHealth> {
+  const start = performance.now();
+  const res = await apiFetch<Omit<HubHealth, "latencyMs">>(hubHttp, "/health", { method: "GET" });
+  const latencyMs = Math.max(1, Math.round(performance.now() - start));
+  return { ...res, latencyMs };
+}
+
+export async function hubRegister(
+  hubHttp: string,
+  username: string,
+  password: string,
+  displayName?: string
+): Promise<{ token: string; user: AccountUser }> {
+  return apiFetch(hubHttp, "/api/auth/register", {
+    method: "POST",
+    body: JSON.stringify({ username, password, display_name: displayName }),
+  });
+}
+
+export async function hubLogin(
+  hubHttp: string,
+  username: string,
+  password: string
+): Promise<{ token: string; user: AccountUser }> {
+  return apiFetch(hubHttp, "/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ username, password }),
+  });
+}
+
+export async function hubSendCode(
+  hubHttp: string,
+  account: string,
+  opts?: { channel?: "sms" | "email"; purpose?: "login" | "reset" }
+): Promise<{
+  ok: boolean;
+  channel: "sms" | "email";
+  provider?: string;
+  masked_target?: string;
+  expires_in_sec: number;
+}> {
+  return apiFetch(hubHttp, "/api/auth/send-code", {
+    method: "POST",
+    body: JSON.stringify({
+      account,
+      channel: opts?.channel,
+      purpose: opts?.purpose ?? "login",
+    }),
+  });
+}
+
+export async function hubLoginCode(
+  hubHttp: string,
+  account: string,
+  code: string,
+  channel?: "sms" | "email"
+): Promise<{ token: string; user: AccountUser }> {
+  return apiFetch(hubHttp, "/api/auth/login-code", {
+    method: "POST",
+    body: JSON.stringify({ account, code, channel }),
+  });
+}
+
+export async function hubResetPassword(
+  hubHttp: string,
+  account: string,
+  code: string,
+  newPassword: string
+): Promise<{ token: string; user: AccountUser }> {
+  return apiFetch(hubHttp, "/api/auth/reset-password", {
+    method: "POST",
+    body: JSON.stringify({ account, code, new_password: newPassword }),
+  });
+}
+
+export async function hubUpdateProfile(
+  hubHttp: string,
+  token: string,
+  displayName: string,
+  extra?: { bio?: string; avatar?: string }
+): Promise<{ user: AccountUser }> {
+  return apiFetch(
+    hubHttp,
+    "/api/account/profile",
+    {
+      method: "PATCH",
+      body: JSON.stringify({
+        display_name: displayName,
+        ...(extra?.bio !== undefined ? { bio: extra.bio } : {}),
+        ...(extra?.avatar !== undefined ? { avatar: extra.avatar } : {}),
+      }),
+    },
+    token
+  );
+}
+
+export async function hubChangePassword(
+  hubHttp: string,
+  token: string,
+  currentPassword: string,
+  newPassword: string
+): Promise<{ token: string; user: AccountUser }> {
+  return apiFetch(
+    hubHttp,
+    "/api/account/password",
+    {
+      method: "POST",
+      body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    },
+    token
+  );
+}
+
+export async function hubSendBindCode(
+  hubHttp: string,
+  token: string,
+  target: string,
+  channel?: "sms" | "email"
+): Promise<{ ok: boolean; channel: "sms" | "email"; masked_target?: string; expires_in_sec: number }> {
+  return apiFetch(
+    hubHttp,
+    "/api/account/send-bind-code",
+    { method: "POST", body: JSON.stringify({ target, channel }) },
+    token
+  );
+}
+
+export async function hubVerifyBind(
+  hubHttp: string,
+  token: string,
+  target: string,
+  code: string,
+  channel?: "sms" | "email"
+): Promise<{ user: AccountUser }> {
+  return apiFetch(
+    hubHttp,
+    "/api/account/verify-bind",
+    { method: "POST", body: JSON.stringify({ target, code, channel }) },
+    token
+  );
+}
+
+export async function hubLogoutAll(hubHttp: string, token: string): Promise<{ ok: boolean }> {
+  return apiFetch(hubHttp, "/api/auth/logout-all", { method: "POST" }, token);
+}
+
+export async function hubQrCreate(
+  hubHttp: string,
+  deviceName: string,
+  osName = "Windows"
+): Promise<{ qr_id: string; poll_secret: string; qr_uri: string; expires_at_ms: number }> {
+  return apiFetch(hubHttp, "/api/auth/qr/create", {
+    method: "POST",
+    body: JSON.stringify({ device_name: deviceName, os_name: osName }),
+  });
+}
+
+export async function hubQrStatus(
+  hubHttp: string,
+  qrId: string,
+  pollSecret: string
+): Promise<{
+  status: "pending" | "scanned" | "confirmed" | "expired";
+  token?: string;
+  user?: AccountUser;
+}> {
+  return apiFetch(
+    hubHttp,
+    `/api/auth/qr/status?qr_id=${encodeURIComponent(qrId)}&poll_secret=${encodeURIComponent(pollSecret)}`,
+    { method: "GET" }
+  );
+}
+
+export async function hubMe(
+  hubHttp: string,
+  token: string
+): Promise<{ user: AccountUser }> {
+  return apiFetch(hubHttp, "/api/auth/me", { method: "GET" }, token);
+}
+
+export async function hubBindDevice(
+  hubHttp: string,
+  token: string,
+  payload: {
+    device_id: string;
+    hostname: string;
+    os_name: string;
+    alias?: string;
+    allow_control?: boolean;
+    mac_address?: string;
+    wallpaper_b64?: string;
+    hardware?: DeviceHardware;
+    installed_apps?: InstalledDesktopApp[];
+  }
+): Promise<{ device: AccountDevice }> {
+  return apiFetch(hubHttp, "/api/devices/bind", { method: "POST", body: JSON.stringify(payload) }, token);
+}
+
+export async function hubListMyDevices(
+  hubHttp: string,
+  token: string
+): Promise<{ user: AccountUser; stun: string; devices: AccountDevice[] }> {
+  return apiFetch(hubHttp, "/api/devices/mine", { method: "GET" }, token);
+}
+
+export async function hubUpdateDevice(
+  hubHttp: string,
+  token: string,
+  deviceId: string,
+  payload: { alias?: string; allow_control?: boolean; mac_address?: string; is_favorite?: boolean }
+): Promise<{ ok?: boolean; device?: AccountDevice }> {
+  return apiFetch(
+    hubHttp,
+    `/api/devices/${encodeURIComponent(deviceId)}`,
+    { method: "PATCH", body: JSON.stringify(payload) },
+    token
+  );
+}
+
+export async function hubUnbindDevice(
+  hubHttp: string,
+  token: string,
+  deviceId: string
+): Promise<{ removed: boolean }> {
+  return apiFetch(
+    hubHttp,
+    `/api/devices/${encodeURIComponent(deviceId)}`,
+    { method: "DELETE" },
+    token
+  );
+}
+
+export async function hubControlSession(
+  hubHttp: string,
+  token: string,
+  targetDeviceId: string,
+  action: "acquire" | "heartbeat" | "release",
+  controllerDeviceId: string,
+  controllerName: string
+): Promise<ControlSessionResult> {
+  const path = `/api/devices/${encodeURIComponent(targetDeviceId)}/control-session`;
+  const bodyStr = JSON.stringify({
+    action,
+    controller_device_id: controllerDeviceId,
+    controller_name: controllerName,
+  });
+  const secHeaders = await buildRequestSecurityHeaders("POST", path, bodyStr);
+  const res = await fetch(`${normalizeHttpBase(hubHttp)}${path}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...secHeaders,
+      Authorization: `Bearer ${token}`,
+    },
+    body: bodyStr,
+  });
+  const data = (await res.json().catch(() => ({}))) as ControlSessionResult;
+  if (res.status === 409) {
+    return { ...data, ok: false, busy: true };
+  }
+  if (!res.ok) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function hubNudgeDevice(
+  hubHttp: string,
+  token: string,
+  targetDeviceId: string,
+  fromDeviceId: string,
+  fromName: string
+): Promise<NudgeDeviceResult> {
+  const path = `/api/devices/${encodeURIComponent(targetDeviceId)}/nudge`;
+  const bodyStr = JSON.stringify({
+    from_device_id: fromDeviceId,
+    from_name: fromName,
+  });
+  const secHeaders = await buildRequestSecurityHeaders("POST", path, bodyStr);
+  const res = await fetch(`${normalizeHttpBase(hubHttp)}${path}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...secHeaders,
+      Authorization: `Bearer ${token}`,
+    },
+    body: bodyStr,
+  });
+  const data = (await res.json().catch(() => ({}))) as NudgeDeviceResult;
+  if (!res.ok) {
+    throw new Error(data.error || data.message || `HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export const native = {
+  getLocalDeviceInfo: () => invoke<LocalDeviceInfo>("get_local_device_info"),
+  getSystemProfile: () => invoke<SystemProfile>("get_system_profile"),
+  listInstalledDesktopApps: () => invoke<InstalledDesktopApp[]>("list_installed_desktop_apps"),
+  launchLocalDesktopApp: (target: string) => invoke<void>("launch_local_desktop_app", { target }),
+  refreshAssistCode: () => invoke<string>("refresh_assist_code"),
+  setAssistCode: (code: string) => invoke<string>("set_assist_code", { code }),
+  getAutostart: () => invoke<boolean>("get_autostart"),
+  setAutostart: (enabled: boolean) => invoke<void>("set_autostart", { enabled }),
+  setPreventSleep: (enabled: boolean) => invoke<boolean>("set_prevent_sleep", { enabled }),
+  setCloseAction: (action: "quit" | "minimize") => invoke<void>("set_close_action", { action }),
+  getDefaultDownloadDir: () => invoke<string>("get_default_download_dir"),
+  ensureLocalFolder: (path: string) => invoke<string>("ensure_local_folder", { path }),
+  openLocalFolder: (path: string) => invoke<void>("open_local_folder", { path }),
+  listLocalDir: (localDir: string) => invoke<LocalDirResult>("list_local_dir", { localDir }),
+  pickLocalFiles: () => invoke<string[]>("pick_local_files"),
+  getLocalMacAddresses: () => invoke<string[]>("get_local_mac_addresses"),
+  toggleWindowVisibility: () => invoke<boolean>("toggle_window_visibility"),
+  setWindowCompact: (compact: boolean) => invoke<void>("set_window_compact", { compact }),
+  setWindowThemeBg: (dark: boolean) => invoke<void>("set_window_theme_bg", { dark }),
+  startLocalHub: (publicHost?: string) =>
+    invoke<string>("start_local_hub", { publicHost: publicHost ?? null }),
+  stopLocalHub: () => invoke<void>("stop_local_hub"),
+  startHostDaemon: (opts: HostLaunchOptions) => invoke<void>("start_host_daemon", { opts }),
+  stopHostDaemon: () => invoke<void>("stop_host_daemon"),
+  launchViewer: (opts: ViewerLaunchOptions) => invoke<void>("launch_viewer", { opts }),
+  getActiveViewerTargets: () => invoke<string[]>("get_active_viewer_targets"),
+  notifyViewerNudge: (targetDeviceId: string, fromName: string) =>
+    invoke<boolean>("notify_viewer_nudge", { targetDeviceId, fromName }),
+  launchRemoteShell: (
+    hubWsUrl: string,
+    targetDeviceId: string,
+    sessionId: string,
+    assistCode?: string,
+    proxyUrl?: string
+  ) =>
+    invoke<void>("launch_remote_shell", {
+      hubWsUrl,
+      targetDeviceId,
+      sessionId,
+      assistCode: assistCode ?? null,
+      proxyUrl: proxyUrl ?? null,
+    }),
+  remoteListDir: (
+    hubWsUrl: string,
+    targetDeviceId: string,
+    remoteDir: string,
+    assistCode?: string,
+    proxyUrl?: string
+  ) =>
+    invoke<RemoteDirEntry[]>("remote_list_dir", {
+      hubWsUrl,
+      targetDeviceId,
+      remoteDir,
+      assistCode: assistCode ?? null,
+      proxyUrl: proxyUrl ?? null,
+    }),
+  remoteDownloadFile: (
+    hubWsUrl: string,
+    targetDeviceId: string,
+    remotePath: string,
+    localPath: string,
+    assistCode?: string,
+    proxyUrl?: string
+  ) =>
+    invoke<string>("remote_download_file", {
+      hubWsUrl,
+      targetDeviceId,
+      remotePath,
+      localPath,
+      assistCode: assistCode ?? null,
+      proxyUrl: proxyUrl ?? null,
+    }),
+  remoteUploadFile: (
+    hubWsUrl: string,
+    targetDeviceId: string,
+    localPath: string,
+    remotePath: string,
+    assistCode?: string,
+    proxyUrl?: string
+  ) =>
+    invoke<string>("remote_upload_file", {
+      hubWsUrl,
+      targetDeviceId,
+      localPath,
+      remotePath,
+      assistCode: assistCode ?? null,
+      proxyUrl: proxyUrl ?? null,
+    }),
+  remoteLockHost: (
+    hubWsUrl: string,
+    targetDeviceId: string,
+    assistCode?: string,
+    proxyUrl?: string
+  ) =>
+    invoke<void>("remote_lock_host", {
+      hubWsUrl,
+      targetDeviceId,
+      assistCode: assistCode ?? null,
+      proxyUrl: proxyUrl ?? null,
+    }),
+  sendWol: (mac: string, hubWsUrl?: string, relayDeviceId?: string, proxyUrl?: string) =>
+    invoke<void>("send_wol", {
+      mac,
+      hubWsUrl: hubWsUrl ?? null,
+      relayDeviceId: relayDeviceId ?? null,
+      proxyUrl: proxyUrl ?? null,
+    }),
+  testProxyConnectivity: (proxyUrl: string, targetHttpUrl?: string) =>
+    invoke<ProxyTestReport>("test_proxy_connectivity", {
+      proxyUrl,
+      targetHttpUrl: targetHttpUrl ?? null,
+    }),
+  runNetworkDiag: (proxyUrl?: string) =>
+    invoke<NetworkDiagReport>("run_network_diag", { proxyUrl: proxyUrl ?? null }),
+};

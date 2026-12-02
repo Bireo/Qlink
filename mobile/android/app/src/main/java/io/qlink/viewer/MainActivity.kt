@@ -1,0 +1,4383 @@
+package io.qlink.viewer
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.graphics.BitmapFactory
+import android.graphics.Color as AndroidColor
+import android.os.Build
+import android.os.Bundle
+import android.os.VibrationEffect
+import android.os.Vibrator
+import io.qlink.viewer.remote.*
+import android.util.Base64
+import android.util.LruCache
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.zIndex
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.graphics.drawable.toBitmap
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+
+private val BgCanvas = Color(0xFFF5F5F7)
+private val CardWhite = Color(0xFFFFFFFF)
+private val BrandBlue = Color(0xFF007AFF)
+private val BrandBlueSoft = Color(0xFFE8F2FF)
+private val OnlineGreen = Color(0xFF30D158)
+private val TextPrimary = Color(0xFF1D1D1F)
+private val TextSecondary = Color(0xFF6E6E73)
+private val DividerGray = Color(0xFFEAECEF)
+
+private data class TelemetryState(
+    val routeName: String = "连接中",
+    val fps: Float = 0f,
+    val kbps: Float = 0f,
+    val rttMs: Float = 0f,
+    val fecRecovered: Int = 0,
+    val elapsedSec: Int = 0,
+)
+
+class MainActivity : ComponentActivity() {
+    private lateinit var nativeClient: QlinkNative
+    private val audioPlayer = LowLatencyAudioPlayer()
+    @Volatile
+    internal var remoteInputPassthroughActive: Boolean = false
+    internal var isInPipModeState by mutableStateOf(false)
+    private var gamepadButtonsMask: Int = 0
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipModeState = isInPictureInPictureMode
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (remoteInputPassthroughActive && event.keyCode != KeyEvent.KEYCODE_BACK && event.keyCode != KeyEvent.KEYCODE_VOLUME_UP && event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) {
+            val src = event.source
+            val isGamepad = (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+                (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+            if (isGamepad) {
+                val bit = when (event.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_UP -> 0x0001
+                    KeyEvent.KEYCODE_DPAD_DOWN -> 0x0002
+                    KeyEvent.KEYCODE_DPAD_LEFT -> 0x0004
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> 0x0008
+                    KeyEvent.KEYCODE_BUTTON_START -> 0x0010
+                    KeyEvent.KEYCODE_BUTTON_SELECT -> 0x0020
+                    KeyEvent.KEYCODE_BUTTON_THUMBL -> 0x0040
+                    KeyEvent.KEYCODE_BUTTON_THUMBR -> 0x0080
+                    KeyEvent.KEYCODE_BUTTON_L1 -> 0x0100
+                    KeyEvent.KEYCODE_BUTTON_R1 -> 0x0200
+                    KeyEvent.KEYCODE_BUTTON_A -> 0x1000
+                    KeyEvent.KEYCODE_BUTTON_B -> 0x2000
+                    KeyEvent.KEYCODE_BUTTON_X -> 0x4000
+                    KeyEvent.KEYCODE_BUTTON_Y -> 0x8000
+                    else -> 0
+                }
+                if (bit != 0) {
+                    gamepadButtonsMask = if (event.action == KeyEvent.ACTION_DOWN) (gamepadButtonsMask or bit) else (gamepadButtonsMask and bit.inv())
+                    nativeClient.sendGamepad(0, gamepadButtonsMask, 0, 0, 0, 0, 0, 0)
+                    return true
+                }
+            } else if (event.device?.isVirtual == false) {
+                val vk = androidKeyCodeToWinVk(event.keyCode)
+                if (vk != 0 && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)) {
+                    nativeClient.sendKey(vk, 0, event.action == KeyEvent.ACTION_DOWN)
+                    return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        if (remoteInputPassthroughActive && event.action == MotionEvent.ACTION_MOVE) {
+            val src = event.source
+            if ((src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) {
+                val lx = (event.getAxisValue(MotionEvent.AXIS_X) * 32767f).toInt().coerceIn(-32768, 32767)
+                val ly = (-event.getAxisValue(MotionEvent.AXIS_Y) * 32767f).toInt().coerceIn(-32768, 32767)
+                val rx = (event.getAxisValue(MotionEvent.AXIS_Z) * 32767f).toInt().coerceIn(-32768, 32767)
+                val ry = (-event.getAxisValue(MotionEvent.AXIS_RZ) * 32767f).toInt().coerceIn(-32768, 32767)
+                val lt = (maxOf(event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_BRAKE)) * 255f).toInt().coerceIn(0, 255)
+                val rt = (maxOf(event.getAxisValue(MotionEvent.AXIS_RTRIGGER), event.getAxisValue(MotionEvent.AXIS_GAS)) * 255f).toInt().coerceIn(0, 255)
+                nativeClient.sendGamepad(0, gamepadButtonsMask, lt, rt, lx, ly, rx, ry)
+                return true
+            }
+        }
+        return super.dispatchGenericMotionEvent(event)
+    }
+
+    private fun androidKeyCodeToWinVk(kc: Int): Int = when (kc) {
+        in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> 0x41 + (kc - KeyEvent.KEYCODE_A)
+        in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> 0x30 + (kc - KeyEvent.KEYCODE_0)
+        in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 -> 0x70 + (kc - KeyEvent.KEYCODE_F1)
+        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> 0x0D
+        KeyEvent.KEYCODE_ESCAPE -> 0x1B
+        KeyEvent.KEYCODE_DEL -> 0x08
+        KeyEvent.KEYCODE_FORWARD_DEL -> 0x2E
+        KeyEvent.KEYCODE_TAB -> 0x09
+        KeyEvent.KEYCODE_SPACE -> 0x20
+        KeyEvent.KEYCODE_DPAD_LEFT -> 0x25
+        KeyEvent.KEYCODE_DPAD_UP -> 0x26
+        KeyEvent.KEYCODE_DPAD_RIGHT -> 0x27
+        KeyEvent.KEYCODE_DPAD_DOWN -> 0x28
+        KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT -> 0x10
+        KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT -> 0x11
+        KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT -> 0x12
+        KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_META_RIGHT -> 0x5B
+        else -> 0
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+        )
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        val idFile = File(filesDir, "qlink-android-identity.json")
+        nativeClient = QlinkNative(idFile.absolutePath)
+
+        setContent {
+            val softTypography = Typography(
+                headlineLarge = TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Bold, fontSize = 26.sp, letterSpacing = 0.1.sp),
+                titleLarge = TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Bold, fontSize = 20.sp, letterSpacing = 0.1.sp),
+                titleMedium = TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, letterSpacing = 0.15.sp),
+                bodyLarge = TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Medium, fontSize = 15.sp, letterSpacing = 0.15.sp),
+                bodyMedium = TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Medium, fontSize = 14.sp, letterSpacing = 0.15.sp),
+                labelMedium = TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Medium, fontSize = 12.sp, letterSpacing = 0.2.sp),
+            )
+            MaterialTheme(
+                colorScheme = lightColorScheme(
+                    primary = BrandBlue,
+                    background = BgCanvas,
+                    surface = CardWhite,
+                    onBackground = TextPrimary,
+                    onSurface = TextPrimary,
+                ),
+                typography = softTypography,
+            ) {
+                QlinkAndroidRoot(
+                    activity = this,
+                    nativeClient = nativeClient,
+                    audioPlayer = audioPlayer,
+                )
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        audioPlayer.release()
+        nativeClient.destroy()
+    }
+}
+
+@Composable
+private fun QlinkAndroidRoot(
+    activity: ComponentActivity,
+    nativeClient: QlinkNative,
+    audioPlayer: LowLatencyAudioPlayer,
+) {
+    val ctx = LocalContext.current
+    val prefs = remember { ctx.getSharedPreferences("qlink_v2_prefs", Context.MODE_PRIVATE) }
+    val scope = rememberCoroutineScope()
+
+    var hubHttp by remember {
+        mutableStateOf(
+            prefs.getString("hub_http", HubAccountClient.DEFAULT_HUB_HTTP)
+                ?.takeIf { it.isNotBlank() && !it.contains("workers.dev") }
+                ?: HubAccountClient.DEFAULT_HUB_HTTP
+        )
+    }
+    var authToken by remember { mutableStateOf(prefs.getString("auth_token", "") ?: "") }
+    var currentUser by remember {
+        val uname = prefs.getString("user_name", "") ?: ""
+        val dname = prefs.getString("display_name", "") ?: ""
+        mutableStateOf(if (uname.isNotEmpty()) AccountUser(prefs.getString("user_id", "") ?: "", uname, dname.ifBlank { uname }) else null)
+    }
+
+    var devices by remember { mutableStateOf<List<AccountDevice>>(emptyList()) }
+    var hasLoadedOnce by remember { mutableStateOf(false) }
+    var refreshing by remember { mutableStateOf(false) }
+    var toastMsg by remember { mutableStateOf<String?>(null) }
+
+    // Navigation state
+    var activeTab by remember { mutableIntStateOf(0) } // 0=设备 1=协助 2=文件 3=我的
+    var selectedDevice by remember { mutableStateOf<AccountDevice?>(null) }
+    var showQrScanner by remember { mutableStateOf(false) }
+    var pendingQrAuth by remember { mutableStateOf<QrScanInfo?>(null) }
+
+    // Remote desktop session state
+    var activeRemoteTargetId by remember { mutableStateOf<String?>(null) }
+    var activeRemoteName by remember { mutableStateOf("") }
+    var activeViewOnly by remember { mutableStateOf(false) }
+    var forceRelay by remember { mutableStateOf(prefs.getBoolean("force_relay", false)) }
+    // Per-session ONLY relay speed optimization (always defaults to false = Direct/P2P, auto-resets on exit!)
+    var sessionRelayBoost by remember { mutableStateOf(false) }
+    var keepScreenOn by remember { mutableStateOf(prefs.getBoolean("keep_screen_on", true)) }
+    var defaultMuted by remember { mutableStateOf(prefs.getBoolean("default_muted", false)) }
+    var showHud by remember { mutableStateOf(prefs.getBoolean("show_hud", true)) }
+    var showMouseButtons by remember { mutableStateOf(prefs.getBoolean("show_vmouse", true)) }
+    var isConnected by remember { mutableStateOf(false) }
+    var hasFirstVideoFrame by remember { mutableStateOf(false) }
+    var sessionStatus by remember { mutableStateOf("正在连接...") }
+    var telemetry by remember { mutableStateOf(TelemetryState()) }
+    var audioMuted by remember { mutableStateOf(prefs.getBoolean("default_muted", false)) }
+    val audioMutedRef = remember { java.util.concurrent.atomic.AtomicBoolean(prefs.getBoolean("default_muted", false)) }
+    var surfaceDecoder by remember { mutableStateOf<H264SurfaceDecoder?>(null) }
+    val surfaceDecoderRef = remember { java.util.concurrent.atomic.AtomicReference<H264SurfaceDecoder?>(null) }
+    val lastTelemetryExMs = remember { java.util.concurrent.atomic.AtomicLong(0L) }
+
+    LaunchedEffect(keepScreenOn) {
+        if (keepScreenOn) {
+            activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    LaunchedEffect(authToken, hubHttp) {
+        if (authToken.isNotBlank()) {
+            runCatching { HubAccountClient.me(hubHttp, authToken) }
+                .onSuccess { fresh ->
+                    currentUser = fresh
+                    prefs.edit()
+                        .putString("display_name", fresh.displayName)
+                        .apply()
+                }
+        }
+    }
+
+    val localDeviceId = remember { nativeClient.deviceId().ifBlank { "QL-ANDROID-LOCAL" } }
+    val deviceModelName = remember {
+        val m = Build.MODEL?.trim().orEmpty()
+        val b = Build.BRAND?.trim().orEmpty()
+        if (m.lowercase().startsWith(b.lowercase())) m else "$b $m".trim().ifBlank { "Android 设备" }
+    }
+
+    fun showToast(msg: String) {
+        toastMsg = msg
+    }
+
+    LaunchedEffect(toastMsg) {
+        if (toastMsg != null) {
+            delay(2800)
+            toastMsg = null
+        }
+    }
+
+    fun persistSession(token: String, user: AccountUser) {
+        authToken = token
+        currentUser = user
+        prefs.edit()
+            .putString("hub_http", hubHttp)
+            .putString("auth_token", token)
+            .putString("user_id", user.id)
+            .putString("user_name", user.username)
+            .putString("display_name", user.displayName)
+            .apply()
+    }
+
+    fun logout() {
+        nativeClient.disconnect()
+        activeRemoteTargetId = null
+        selectedDevice = null
+        pendingQrAuth = null
+        showQrScanner = false
+        authToken = ""
+        currentUser = null
+        devices = emptyList()
+        hasLoadedOnce = false
+        prefs.edit().remove("auth_token").remove("user_id").remove("user_name").remove("display_name").apply()
+    }
+
+    fun refreshDevices(silent: Boolean = false) {
+        if (authToken.isBlank()) return
+        scope.launch {
+            if (!silent) refreshing = true
+            runCatching {
+                if (localDeviceId.startsWith("QL-")) {
+                    runCatching { HubAccountClient.bindDevice(hubHttp, authToken, localDeviceId, deviceModelName) }
+                }
+                HubAccountClient.listMyDevices(hubHttp, authToken)
+            }.onSuccess { list ->
+                devices = list
+                hasLoadedOnce = true
+                selectedDevice?.let { cur ->
+                    selectedDevice = list.firstOrNull { it.deviceId == cur.deviceId } ?: cur
+                }
+            }.onFailure { err ->
+                hasLoadedOnce = true
+                if (!silent && activeRemoteTargetId == null) showToast(err.message ?: "刷新设备失败")
+            }
+            refreshing = false
+        }
+    }
+
+    // Periodic device list auto-refresh while logged in and not in remote session
+    LaunchedEffect(authToken, activeRemoteTargetId) {
+        if (authToken.isNotBlank() && activeRemoteTargetId == null) {
+            refreshDevices(silent = false)
+            while (true) {
+                delay(4_000)
+                refreshDevices(silent = true)
+            }
+        }
+    }
+
+    var nudgingDeviceId by remember { mutableStateOf<String?>(null) }
+    val localDisplayName = remember(devices, localDeviceId, deviceModelName) {
+        devices.firstOrNull { it.deviceId == localDeviceId }?.label?.takeIf { it.isNotBlank() }
+            ?: deviceModelName.ifBlank { "Android 设备" }
+    }
+
+    fun nudgeDevice(dev: AccountDevice) {
+        if (authToken.isBlank() || nudgingDeviceId == dev.deviceId) return
+        nudgingDeviceId = dev.deviceId
+        scope.launch {
+            runCatching {
+                HubAccountClient.nudgeDevice(
+                    hubHttp = hubHttp,
+                    token = authToken,
+                    targetDeviceId = dev.deviceId,
+                    fromDeviceId = localDeviceId,
+                    fromName = localDisplayName,
+                )
+            }.onSuccess { res ->
+                if (res.free) {
+                    showToast(res.message.ifBlank { "设备当前空闲，可直接连接" })
+                    refreshDevices(silent = true)
+                } else {
+                    showToast(res.message.ifBlank { "已提醒正在控制此设备的「${dev.controllerLabel}」" })
+                }
+            }.onFailure { err ->
+                showToast(err.message ?: "提醒发送失败")
+            }
+            delay(3200)
+            if (nudgingDeviceId == dev.deviceId) nudgingDeviceId = null
+        }
+    }
+
+    // Active remote control lease heartbeat + real-time incoming nudge capsule delivery ("C 想控制此设备")
+    LaunchedEffect(activeRemoteTargetId, authToken) {
+        val tid = activeRemoteTargetId ?: return@LaunchedEffect
+        if (authToken.isBlank() || localDeviceId.isBlank()) return@LaunchedEffect
+        while (activeRemoteTargetId == tid) {
+            delay(2_000)
+            val res = HubAccountClient.controlSession(
+                hubHttp = hubHttp,
+                token = authToken,
+                targetDeviceId = tid,
+                action = "heartbeat",
+                controllerDeviceId = localDeviceId,
+                controllerName = localDisplayName,
+            )
+            val nudges = res?.nudges.orEmpty()
+            if (nudges.isNotEmpty()) {
+                val latest = nudges.last()
+                val sender = latest.fromName.ifBlank { "另一台设备" }
+                remoteController.controlNudgeBanner = "$sender 想控制此设备"
+                val vib = activity.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vib?.vibrate(VibrationEffect.createOneShot(28L, 120))
+                } else {
+                    @Suppress("DEPRECATION")
+                    vib?.vibrate(28L)
+                }
+            }
+        }
+    }
+
+    // Elapsed timer during active remote session
+    LaunchedEffect(activeRemoteTargetId, isConnected) {
+        if (activeRemoteTargetId != null && isConnected) {
+            val startMs = System.currentTimeMillis()
+            while (true) {
+                delay(1000)
+                val sec = ((System.currentTimeMillis() - startMs) / 1000L).toInt()
+                telemetry = telemetry.copy(elapsedSec = sec)
+            }
+        }
+    }
+
+    // Modular remote workspace controller (single source of truth for v2 UI + host commands)
+    val remoteController = remember(nativeClient) { RemoteSessionController(activity, nativeClient) }
+    var detailFileTransferTarget by remember { mutableStateOf<AccountDevice?>(null) }
+    var detailTerminalTarget by remember { mutableStateOf<AccountDevice?>(null) }
+    var detailMoreToolsTarget by remember { mutableStateOf<AccountDevice?>(null) }
+    val detailToolOrder = remember {
+        mutableStateListOf("files", "viewOnly", "terminal", "wol", "reboot", "shutdown")
+    }
+
+    fun startRemoteSession(
+        targetId: String,
+        title: String,
+        viewOnly: Boolean = false,
+        muteOverride: Boolean? = null,
+        forceRelayOverride: Boolean? = null,
+        assistCode: String? = null,
+    ) {
+        scope.launch {
+            if (authToken.isNotBlank() && localDeviceId.isNotBlank()) {
+                val lease = HubAccountClient.controlSession(
+                    hubHttp = hubHttp,
+                    token = authToken,
+                    targetDeviceId = targetId,
+                    action = "acquire",
+                    controllerDeviceId = localDeviceId,
+                    controllerName = localDisplayName,
+                )
+                if (lease != null && lease.busy) {
+                    val holder = lease.controlledByName.ifBlank { "另一台设备" }
+                    showToast("设备正在被「$holder」控制中，可点击提醒对方")
+                    refreshDevices(silent = true)
+                    return@launch
+                }
+            }
+            val effectiveRelay = forceRelayOverride ?: false
+            recordRecentConnection(activity, targetId, title)
+            sessionRelayBoost = effectiveRelay
+            activeRemoteTargetId = targetId
+            activeRemoteName = title
+            activeViewOnly = viewOnly
+            audioMuted = muteOverride ?: defaultMuted
+            audioMutedRef.set(audioMuted)
+            // Always update assist code (clear stale code when switching to a same-account device)
+            nativeClient.setAssistCode(assistCode)
+            remoteController.viewOnly = viewOnly
+            remoteController.soundEnabled = !audioMuted
+            remoteController.forceRelayBoost = effectiveRelay
+            remoteController.showDrawer = false
+            remoteController.showKeyboard = false
+            remoteController.isPipMode = false
+            remoteController.authChallengeRequired = false
+            remoteController.authRejectedMessage = null
+            remoteController.controlNudgeBanner = null
+            remoteController.toolbarCollapsed = (remoteController.autoHideToolbar == AutoHideToolbarMode.ALWAYS)
+            (activity as? MainActivity)?.remoteInputPassthroughActive = !viewOnly
+            isConnected = false
+            hasFirstVideoFrame = false
+            remoteController.lastVideoFrameAtMs = 0L
+            lastTelemetryExMs.set(0L)
+            telemetry = TelemetryState(routeName = "连接中")
+            sessionStatus = "正在连接服务器..."
+            val wsUrl = HubAccountClient.httpToWs(hubHttp)
+            nativeClient.connect(
+                hubUrl = wsUrl,
+                targetId = targetId,
+                stunAddr = "stun.miwifi.com:3478",
+                forceRelay = effectiveRelay,
+                listener = object : QlinkListener {
+                override fun onState(stateCode: Int, route: String, detail: String) {
+                    fun localizeDetail(raw: String): String {
+                        val t = raw.trim()
+                        if (t.isEmpty()) return "优化连接路径..."
+                        val low = t.lowercase()
+                        return when {
+                            low.contains("connecting") -> "正在连接服务器..."
+                            low.contains("timeout") || low.contains("timed out") -> "连接超时，请重试"
+                            low.contains("offline") || low.contains("not found") -> "目标设备当前不在线"
+                            low.contains("closed") || low.contains("disconnect") || low.contains("reset") -> "连接已断开"
+                            low.contains("auth") || low.contains("code") -> "等待协助验证码验证..."
+                            low.contains("relay") -> "正在建立加密中转通道..."
+                            t.any { it.code in 0x4E00..0x9FFF } -> t
+                            else -> "正在优化连接路径..."
+                        }
+                    }
+                    activity.runOnUiThread {
+                        when (stateCode) {
+                            QlinkNative.STATE_CONNECTED -> {
+                                isConnected = true
+                                telemetry = telemetry.copy(routeName = route.ifBlank { "UDP P2P" })
+                                remoteController.telemetry = remoteController.telemetry.copy(routeName = route.ifBlank { "UDP P2P" })
+                                sessionStatus = "正在加载桌面画面..."
+                                nativeClient.requestIdr()
+                            }
+                            QlinkNative.STATE_ERROR -> {
+                                isConnected = false
+                                hasFirstVideoFrame = false
+                                sessionStatus = localizeDetail(detail)
+                            }
+                            QlinkNative.STATE_DISCONNECTED -> {
+                                isConnected = false
+                                hasFirstVideoFrame = false
+                                sessionStatus = "连接已断开"
+                            }
+                            else -> {
+                                sessionStatus = localizeDetail(detail)
+                            }
+                        }
+                    }
+                }
+
+                override fun onVideoFrame(codec: Int, keyframe: Boolean, frameId: Int, rtpTs90k: Int, data: ByteArray) {
+                    remoteController.lastVideoFrameAtMs = System.currentTimeMillis()
+                    surfaceDecoderRef.get()?.decodeFrame(data, keyframe, rtpTs90k)
+                }
+
+                override fun onAudioPcm(sampleRate: Int, channels: Int, pcm: ShortArray) {
+                    if (!audioMutedRef.get()) {
+                        audioPlayer.writePcm(sampleRate, channels, pcm)
+                    }
+                }
+
+                override fun onTelemetry(rttMs: Float, fps: Float, kbps: Float, fecRecovered: Int, routeCode: Int) {
+                    // Yield to telemetry_ex when fresh to avoid double Compose recompositions every 500ms
+                    if (System.currentTimeMillis() - lastTelemetryExMs.get() < 1200L) return
+                    val rName = when (routeCode) {
+                        0 -> "LAN 直连"
+                        1 -> "IPv6 直连"
+                        2 -> "UDP P2P"
+                        else -> "安全中转"
+                    }
+                    activity.runOnUiThread {
+                        telemetry = telemetry.copy(
+                            routeName = rName,
+                            fps = fps,
+                            kbps = kbps,
+                            rttMs = rttMs,
+                            fecRecovered = fecRecovered,
+                        )
+                        remoteController.telemetry = remoteController.telemetry.copy(
+                            routeName = rName,
+                            fps = fps,
+                            kbps = kbps,
+                            rttMs = rttMs,
+                            fecRecovered = fecRecovered,
+                        )
+                    }
+                }
+
+                override fun onEventJson(eventJson: String) {
+                    if (eventJson.contains("\"telemetry_ex\"")) {
+                        lastTelemetryExMs.set(System.currentTimeMillis())
+                    }
+                    activity.runOnUiThread {
+                        remoteController.ingestEventJson(
+                            raw = eventJson,
+                            onRemoteClipboard = { txt ->
+                                val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("Qlink", txt))
+                            },
+                            onRumble = { large, small ->
+                                val amp = ((maxOf(large, small)).coerceIn(20, 255))
+                                val vib = activity.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                    vib?.vibrate(VibrationEffect.createOneShot(45L, amp))
+                                } else {
+                                    @Suppress("DEPRECATION")
+                                    vib?.vibrate(45L)
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        )
+        }
+    }
+
+    fun exitRemoteSession() {
+        val prevTarget = activeRemoteTargetId
+        if (!prevTarget.isNullOrBlank() && authToken.isNotBlank() && localDeviceId.isNotBlank()) {
+            scope.launch {
+                HubAccountClient.controlSession(
+                    hubHttp = hubHttp,
+                    token = authToken,
+                    targetDeviceId = prevTarget,
+                    action = "release",
+                    controllerDeviceId = localDeviceId,
+                    controllerName = localDisplayName,
+                )
+                refreshDevices(silent = true)
+            }
+        }
+        (activity as? MainActivity)?.remoteInputPassthroughActive = false
+        val oldDec = surfaceDecoderRef.getAndSet(null)
+        surfaceDecoder = null
+        oldDec?.stop()
+        audioPlayer.release()
+        nativeClient.disconnect()
+        remoteController.authChallengeRequired = false
+        remoteController.authRejectedMessage = null
+        remoteController.controlNudgeBanner = null
+        isConnected = false
+        hasFirstVideoFrame = false
+        sessionRelayBoost = false
+        activeRemoteTargetId = null
+        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    }
+
+    LaunchedEffect(remoteController.viewOnly, activeRemoteTargetId) {
+        (activity as? MainActivity)?.remoteInputPassthroughActive = (activeRemoteTargetId != null && !remoteController.viewOnly)
+    }
+
+    BackHandler(enabled = activeRemoteTargetId == null && (showQrScanner || pendingQrAuth != null || selectedDevice != null)) {
+        when {
+            showQrScanner -> showQrScanner = false
+            pendingQrAuth != null -> {
+                val q = pendingQrAuth
+                pendingQrAuth = null
+                if (q != null) scope.launch { runCatching { HubAccountClient.qrCancel(hubHttp, authToken, q.qrId) } }
+            }
+            selectedDevice != null -> selectedDevice = null
+        }
+    }
+
+    val screenKey = when {
+        activeRemoteTargetId != null -> "remote"
+        authToken.isBlank() -> "login"
+        showQrScanner -> "qr_scan"
+        pendingQrAuth != null -> "qr_confirm"
+        selectedDevice != null -> "detail"
+        else -> "main"
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(BgCanvas)) {
+        AnimatedContent(
+            targetState = screenKey,
+            transitionSpec = {
+                when {
+                    // Zero transition graphicsLayer on remote video stage so TextureView renders frame 0 instantly
+                    targetState == "remote" || initialState == "remote" ->
+                        EnterTransition.None togetherWith ExitTransition.None
+                    targetState == "detail" || targetState == "qr_confirm" ->
+                        (slideInHorizontally(spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = 0.86f)) { it / 3 } + fadeIn(tween(220))) togetherWith
+                            (slideOutHorizontally(tween(200)) { -it / 6 } + fadeOut(tween(180)))
+                    initialState == "detail" || initialState == "qr_confirm" ->
+                        (slideInHorizontally(spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = 0.86f)) { -it / 4 } + fadeIn(tween(200))) togetherWith
+                            (slideOutHorizontally(tween(200)) { it / 3 } + fadeOut(tween(180)))
+                    else ->
+                        (fadeIn(tween(260)) + scaleIn(initialScale = 0.97f, animationSpec = spring(stiffness = Spring.StiffnessMediumLow))) togetherWith
+                            (fadeOut(tween(180)) + scaleOut(targetScale = 0.98f, animationSpec = tween(180)))
+                }
+            },
+            label = "root_screen_transition"
+        ) { target ->
+            when (target) {
+                "remote" -> {
+                    RemoteWorkspaceShell(
+                        activity = activity,
+                        hubWsUrl = HubAccountClient.httpToWs(hubHttp),
+                        targetId = activeRemoteTargetId ?: "",
+                        targetName = activeRemoteName,
+                        isConnected = isConnected,
+                        hasFirstVideoFrame = hasFirstVideoFrame,
+                        statusText = sessionStatus,
+                        controller = remoteController,
+                        onSurfaceReady = { dec ->
+                            val prev = surfaceDecoderRef.getAndSet(dec)
+                            if (prev !== dec) prev?.stop()
+                            surfaceDecoder = dec
+                            nativeClient.requestIdr()
+                        },
+                        onSurfaceDestroyed = {
+                            val prev = surfaceDecoderRef.getAndSet(null)
+                            surfaceDecoder = null
+                            prev?.stop()
+                            hasFirstVideoFrame = false
+                        },
+                        onFirstFrameRendered = {
+                            activity.runOnUiThread {
+                                hasFirstVideoFrame = true
+                            }
+                        },
+                        onToggleAudioOutput = { enabled ->
+                            audioMuted = !enabled
+                            audioMutedRef.set(!enabled)
+                        },
+                        onToggleRelayReconnect = { useRelay ->
+                            sessionRelayBoost = useRelay
+                            val tid = activeRemoteTargetId
+                            if (tid != null) {
+                                startRemoteSession(
+                                    targetId = tid,
+                                    title = activeRemoteName,
+                                    viewOnly = remoteController.viewOnly,
+                                    muteOverride = !remoteController.soundEnabled,
+                                    forceRelayOverride = useRelay,
+                                )
+                            }
+                        },
+                        onExit = { exitRemoteSession() },
+                    )
+                }
+
+                "login" -> {
+                    AndroidLoginScreen(
+                        hubHttp = hubHttp,
+                        onHubChanged = { newUrl ->
+                            hubHttp = newUrl
+                            prefs.edit().putString("hub_http", newUrl).apply()
+                        },
+                        onLoggedIn = { token, user ->
+                            persistSession(token, user)
+                            refreshDevices(silent = false)
+                        },
+                        onToast = ::showToast
+                    )
+                }
+
+                "qr_scan" -> {
+                    QrScannerScreen(
+                        onDetected = { raw ->
+                            showQrScanner = false
+                            scope.launch {
+                                runCatching { HubAccountClient.qrScan(hubHttp, authToken, raw) }
+                                    .onSuccess { info -> pendingQrAuth = info }
+                                    .onFailure { err -> showToast(err.message ?: "二维码已失效") }
+                            }
+                        },
+                        onClose = { showQrScanner = false }
+                    )
+                }
+
+                "qr_confirm" -> {
+                    val qr = pendingQrAuth
+                    if (qr != null) {
+                        QrAuthConfirmScreen(
+                            info = qr,
+                            onConfirm = {
+                                scope.launch {
+                                    runCatching { HubAccountClient.qrConfirm(hubHttp, authToken, qr.qrId) }
+                                        .onSuccess {
+                                            pendingQrAuth = null
+                                            showToast("已授权登录")
+                                            delay(1200)
+                                            refreshDevices(silent = false)
+                                        }
+                                        .onFailure { err -> showToast(err.message ?: "授权失败") }
+                                }
+                            },
+                            onCancel = {
+                                scope.launch { runCatching { HubAccountClient.qrCancel(hubHttp, authToken, qr.qrId) } }
+                                pendingQrAuth = null
+                            }
+                        )
+                    }
+                }
+
+                "detail" -> {
+                    val dev = selectedDevice
+                    if (dev != null) {
+                        DeviceDetailScreen(
+                            device = dev,
+                            isSelf = dev.deviceId == localDeviceId,
+                            localDeviceId = localDeviceId,
+                            isNudging = nudgingDeviceId == dev.deviceId,
+                            onNudge = { nudgeDevice(dev) },
+                            onBack = { selectedDevice = null },
+                            onEnterDesktop = { viewOnly, muteOverride, relayOverride ->
+                                startRemoteSession(
+                                    targetId = dev.deviceId,
+                                    title = dev.label,
+                                    viewOnly = viewOnly,
+                                    muteOverride = muteOverride,
+                                    forceRelayOverride = relayOverride,
+                                )
+                            },
+                            onToggleFavorite = {
+                                scope.launch {
+                                    runCatching {
+                                        HubAccountClient.updateDevice(hubHttp, authToken, dev.deviceId, isFavorite = !dev.isFavorite)
+                                    }.onSuccess {
+                                        showToast(if (!dev.isFavorite) "已收藏" else "已取消收藏")
+                                        refreshDevices(silent = true)
+                                    }.onFailure { showToast(it.message ?: "操作失败") }
+                                }
+                            },
+                            onRename = { newAlias ->
+                                scope.launch {
+                                    runCatching {
+                                        HubAccountClient.updateDevice(hubHttp, authToken, dev.deviceId, alias = newAlias)
+                                    }.onSuccess {
+                                        showToast("备注已更新")
+                                        refreshDevices(silent = true)
+                                    }.onFailure { showToast(it.message ?: "更新失败") }
+                                }
+                            },
+                            onRemove = {
+                                scope.launch {
+                                    runCatching {
+                                        HubAccountClient.unbindDevice(hubHttp, authToken, dev.deviceId)
+                                    }.onSuccess {
+                                        selectedDevice = null
+                                        showToast("已移除设备")
+                                        refreshDevices(silent = true)
+                                    }.onFailure { showToast(it.message ?: "移除失败") }
+                                }
+                            },
+                            onQuickAction = { msg ->
+                                when (msg) {
+                                    "ACTION_FILES" -> detailFileTransferTarget = dev
+                                    "ACTION_TERMINAL" -> detailTerminalTarget = dev
+                                    "ACTION_MORE_TOOLS" -> detailMoreToolsTarget = dev
+                                    else -> showToast(msg)
+                                }
+                            }
+                        )
+                    }
+                    detailFileTransferTarget?.let { ftDev ->
+                        LightFileTransferModal(
+                            deviceName = ftDev.label,
+                            hubWsUrl = HubAccountClient.httpToWs(hubHttp),
+                            targetId = ftDev.deviceId,
+                            forceRelay = false,
+                            controller = remoteController,
+                            onDismiss = { detailFileTransferTarget = null },
+                        )
+                    }
+                    detailTerminalTarget?.let { termDev ->
+                        RemoteTerminalModal(
+                            hubWsUrl = HubAccountClient.httpToWs(hubHttp),
+                            targetId = termDev.deviceId,
+                            forceRelay = false,
+                            controller = remoteController,
+                            onDismiss = { detailTerminalTarget = null },
+                        )
+                    }
+                    detailMoreToolsTarget?.let { mtDev ->
+                        LightMoreToolsSheet(
+                            online = mtDev.online,
+                            toolOrder = detailToolOrder,
+                            onAction = { key ->
+                                detailMoreToolsTarget = null
+                                when (key) {
+                                    "files" -> detailFileTransferTarget = mtDev
+                                    "viewOnly" -> if (mtDev.online) startRemoteSession(mtDev.deviceId, mtDev.label, viewOnly = true) else showToast("设备当前离线")
+                                    "terminal" -> detailTerminalTarget = mtDev
+                                    "wol" -> showToast("请在电脑端绑定 MAC 后发送 WoL 魔术包")
+                                    "reboot" -> {
+                                        if (isConnected && activeRemoteTargetId == mtDev.deviceId) {
+                                            nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_REBOOT, true, "")
+                                            showToast("已下发重启指令")
+                                        } else {
+                                            showToast("请先进入远控桌面后再执行重启")
+                                        }
+                                    }
+                                    "shutdown" -> {
+                                        if (isConnected && activeRemoteTargetId == mtDev.deviceId) {
+                                            nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_SHUTDOWN, true, "")
+                                            showToast("已下发关机指令")
+                                        } else {
+                                            showToast("请先进入远控桌面后再执行关机")
+                                        }
+                                    }
+                                }
+                            },
+                            onDismiss = { detailMoreToolsTarget = null },
+                        )
+                    }
+                }
+
+                else -> {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .statusBarsPadding()
+                                .navigationBarsPadding()
+                                .padding(bottom = 96.dp)
+                        ) {
+                            AnimatedContent(
+                                targetState = activeTab,
+                                transitionSpec = {
+                                    fadeIn(tween(220)) togetherWith fadeOut(tween(150))
+                                },
+                                label = "main_tab_transition"
+                            ) { tab ->
+                                when (tab) {
+                                    0 -> ControllableDevicesTab(
+                                        devices = devices,
+                                        localDeviceId = localDeviceId,
+                                        hasLoadedOnce = hasLoadedOnce,
+                                        refreshing = refreshing,
+                                        nudgingDeviceId = nudgingDeviceId,
+                                        onRefresh = { refreshDevices(false) },
+                                        onSelectDevice = { selectedDevice = it },
+                                        onNudge = { nudgeDevice(it) },
+                                        onScanQr = { showQrScanner = true }
+                                    )
+                                    1 -> RemoteAssistTab(
+                                        favorites = devices.filter { it.isFavorite },
+                                        onConnectPartner = { id, code -> startRemoteSession(id, id, false, assistCode = code) },
+                                        onOpenDevice = { selectedDevice = it }
+                                    )
+                                    2 -> AndroidFileTransferScreen(
+                                        nativeClient = nativeClient,
+                                        hubHttp = hubHttp,
+                                        devices = devices,
+                                        localDeviceId = localDeviceId,
+                                        onToast = ::showToast
+                                    )
+                                    else -> ProfileTab(
+                                        user = currentUser,
+                                        token = authToken,
+                                        deviceModel = deviceModelName,
+                                        localDeviceId = localDeviceId,
+                                        hubHttp = hubHttp,
+                                        forceRelay = forceRelay,
+                                        defaultMuted = defaultMuted,
+                                        keepScreenOn = keepScreenOn,
+                                        showHud = showHud,
+                                        showMouseButtons = showMouseButtons,
+                                        onToggleForceRelay = {
+                                            forceRelay = !forceRelay
+                                            prefs.edit().putBoolean("force_relay", forceRelay).apply()
+                                        },
+                                        onToggleDefaultMuted = {
+                                            defaultMuted = !defaultMuted
+                                            prefs.edit().putBoolean("default_muted", defaultMuted).apply()
+                                        },
+                                        onToggleKeepScreenOn = {
+                                            keepScreenOn = !keepScreenOn
+                                            prefs.edit().putBoolean("keep_screen_on", keepScreenOn).apply()
+                                        },
+                                        onToggleHud = {
+                                            showHud = !showHud
+                                            prefs.edit().putBoolean("show_hud", showHud).apply()
+                                        },
+                                        onToggleMouseButtons = {
+                                            showMouseButtons = !showMouseButtons
+                                            prefs.edit().putBoolean("show_vmouse", showMouseButtons).apply()
+                                        },
+                                        onUpdateHub = { newUrl ->
+                                            hubHttp = newUrl
+                                            prefs.edit().putString("hub_http", newUrl).apply()
+                                            showToast("已保存")
+                                            refreshDevices(false)
+                                        },
+                                        onUserUpdated = { updated, newTok ->
+                                            persistSession(newTok ?: authToken, updated)
+                                        },
+                                        onScanQr = { showQrScanner = true },
+                                        onToast = ::showToast,
+                                        onLogout = { logout() }
+                                    )
+                                }
+                            }
+                        }
+
+                        FloatingPillTabBar(
+                            activeTab = activeTab,
+                            onSelectTab = { idx -> activeTab = idx },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .navigationBarsPadding()
+                                .padding(horizontal = 20.dp, vertical = 14.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Animated Top Floating Toast Pill
+        AnimatedVisibility(
+            visible = toastMsg != null,
+            enter = slideInVertically(spring(stiffness = Spring.StiffnessMediumLow)) { -it } + fadeIn(tween(180)),
+            exit = slideOutVertically(tween(180)) { -it } + fadeOut(tween(160)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 12.dp, start = 24.dp, end = 24.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = Color(0xEE181A20),
+                shadowElevation = 10.dp
+            ) {
+                Text(
+                    text = toastMsg.orEmpty(),
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Official Qlink 3D mascot brand mark — automatically follows system/app Light & Dark mode.
+ */
+@Composable
+private fun AppLogoBadge(sizeDp: Int = 56, darkStyle: Boolean? = null) {
+    val useDark = darkStyle ?: isSystemInDarkTheme()
+    val inf = rememberInfiniteTransition(label = "qlink_logo_anim")
+    val floatY by inf.animateFloat(
+        initialValue = -1.6f,
+        targetValue = 1.6f,
+        animationSpec = infiniteRepeatable(tween(2200, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "floatY"
+    )
+    val shape = RoundedCornerShape((sizeDp * 0.23f).dp)
+    Box(
+        modifier = Modifier
+            .size(sizeDp.dp)
+            .graphicsLayer { translationY = floatY }
+            .shadow(6.dp, shape)
+            .clip(shape)
+            .border(
+                width = 0.8.dp,
+                color = if (useDark) Color(0x26FFFFFF) else Color(0x14000000),
+                shape = shape,
+            )
+    ) {
+        Image(
+            painter = painterResource(if (useDark) R.drawable.qlink_logo_dark else R.drawable.qlink_logo_light),
+            contentDescription = "Qlink",
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+        )
+    }
+}
+
+@Composable
+private fun AndroidLoginScreen(
+    hubHttp: String,
+    onHubChanged: (String) -> Unit,
+    onLoggedIn: (String, AccountUser) -> Unit,
+    onToast: (String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var modeOtp by remember { mutableStateOf(true) }
+    var isRegister by remember { mutableStateOf(false) }
+    var resetMode by remember { mutableStateOf(false) }
+    var identifier by remember { mutableStateOf("") }
+    var otpCode by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+    var agreed by remember { mutableStateOf(true) }
+    var busy by remember { mutableStateOf(false) }
+    var countdown by remember { mutableIntStateOf(0) }
+    var sentHint by remember { mutableStateOf<String?>(null) }
+
+    val detectedChannel = if (identifier.trim().contains("@")) "email" else "sms"
+
+    LaunchedEffect(countdown) {
+        if (countdown > 0) {
+            delay(1000)
+            countdown -= 1
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFFF5F6FA))
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Spacer(Modifier.height(54.dp))
+
+            // Top Brand Header (auto-adapts to system Light/Dark mode)
+            AppLogoBadge(sizeDp = 76)
+            Spacer(Modifier.height(14.dp))
+            Text("Qlink", fontSize = 29.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = when {
+                    resetMode -> "输入手机号或邮箱重置密码"
+                    modeOtp -> "使用手机号或邮箱继续"
+                    isRegister -> "创建 Qlink 账号"
+                    else -> "使用账号密码继续"
+                },
+                fontSize = 14.5.sp,
+                color = TextSecondary,
+            )
+
+            Spacer(Modifier.height(30.dp))
+
+            // Single Unified Crisp White Grouped Card with Hairline Dividers (Image 6)
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = CardWhite,
+                shadowElevation = 2.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    // Row 1: Identifier input
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(54.dp)
+                            .padding(horizontal = 18.dp),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        if (identifier.isEmpty()) {
+                            Text(
+                                text = if (modeOtp || resetMode) "手机号或邮箱" else "手机号、邮箱或账号",
+                                fontSize = 16.sp,
+                                color = Color(0xFF9CA3AF)
+                            )
+                        }
+                        BasicTextField(
+                            value = identifier,
+                            onValueChange = { identifier = it },
+                            singleLine = true,
+                            textStyle = TextStyle(fontSize = 16.sp, color = TextPrimary),
+                            cursorBrush = SolidColor(BrandBlue),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    HorizontalDivider(
+                        color = Color(0xFFECEEF2),
+                        thickness = 0.7.dp,
+                        modifier = Modifier.padding(start = 18.dp)
+                    )
+
+                    if (modeOtp || resetMode) {
+                        // Row 2: OTP + Hairline Vertical Divider + "获取验证码"
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(54.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 18.dp),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                if (otpCode.isEmpty()) {
+                                    Text("验证码", fontSize = 16.sp, color = Color(0xFF9CA3AF))
+                                }
+                                BasicTextField(
+                                    value = otpCode,
+                                    onValueChange = { otpCode = it.filter { ch -> ch.isDigit() }.take(6) },
+                                    singleLine = true,
+                                    textStyle = TextStyle(fontSize = 16.sp, color = TextPrimary),
+                                    cursorBrush = SolidColor(BrandBlue),
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .width(0.7.dp)
+                                    .height(22.dp)
+                                    .background(Color(0xFFE5E7EB))
+                            )
+
+                            Box(
+                                modifier = Modifier
+                                    .width(114.dp)
+                                    .fillMaxHeight()
+                                    .clickable(enabled = !busy && countdown == 0) {
+                                        if (identifier.isBlank()) {
+                                            onToast("请先输入手机号或邮箱")
+                                            return@clickable
+                                        }
+                                        scope.launch {
+                                            busy = true
+                                            runCatching {
+                                                HubAccountClient.sendCode(hubHttp, identifier, detectedChannel, if (resetMode) "reset" else "login")
+                                            }.onSuccess { res ->
+                                                countdown = 60
+                                                sentHint = "验证码已发送至 ${res.maskedTarget}"
+                                            }.onFailure { onToast(it.message ?: "发送失败") }
+                                            busy = false
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = if (countdown > 0) "${countdown}s" else "获取验证码",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (countdown > 0) TextSecondary else BrandBlue
+                                )
+                            }
+                        }
+                    }
+
+                    if (!modeOtp || resetMode) {
+                        if (resetMode) {
+                            HorizontalDivider(
+                                color = Color(0xFFECEEF2),
+                                thickness = 0.7.dp,
+                                modifier = Modifier.padding(start = 18.dp)
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(54.dp)
+                                .padding(start = 18.dp, end = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier.weight(1f),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                if (password.isEmpty()) {
+                                    Text(
+                                        text = if (resetMode) "新密码（至少 6 位）" else if (isRegister) "设置密码（至少 6 位）" else "密码",
+                                        fontSize = 16.sp,
+                                        color = Color(0xFF9CA3AF)
+                                    )
+                                }
+                                BasicTextField(
+                                    value = password,
+                                    onValueChange = { password = it },
+                                    singleLine = true,
+                                    textStyle = TextStyle(fontSize = 16.sp, color = TextPrimary),
+                                    cursorBrush = SolidColor(BrandBlue),
+                                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            IconButton(onClick = { showPassword = !showPassword }) {
+                                Icon(
+                                    if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = null,
+                                    tint = TextSecondary,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = sentHint != null) {
+                Text(
+                    text = sentHint.orEmpty(),
+                    fontSize = 12.sp,
+                    color = Color(0xFF15803D),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp, start = 4.dp)
+                )
+            }
+
+            Spacer(Modifier.height(22.dp))
+
+            // Primary Full-Width Apple Blue Pill Button
+            Surface(
+                onClick = {
+                    if (busy) return@Surface
+                    if (!agreed && !resetMode) {
+                        onToast("请先同意用户协议与隐私政策")
+                        return@Surface
+                    }
+                    if (identifier.isBlank()) {
+                        onToast("请输入手机号或邮箱")
+                        return@Surface
+                    }
+                    scope.launch {
+                        busy = true
+                        val result = runCatching {
+                            when {
+                                resetMode -> {
+                                    if (otpCode.length != 6) throw RuntimeException("请输入 6 位验证码")
+                                    if (password.length < 6) throw RuntimeException("密码至少 6 位")
+                                    HubAccountClient.resetPassword(hubHttp, identifier, otpCode, password)
+                                }
+                                modeOtp -> {
+                                    if (otpCode.length != 6) throw RuntimeException("请输入 6 位验证码")
+                                    HubAccountClient.loginCode(hubHttp, identifier, otpCode, detectedChannel)
+                                }
+                                isRegister -> {
+                                    if (password.length < 6) throw RuntimeException("密码至少 6 位")
+                                    HubAccountClient.register(hubHttp, identifier, password, null)
+                                }
+                                else -> {
+                                    HubAccountClient.login(hubHttp, identifier, password)
+                                }
+                            }
+                        }
+                        result.onSuccess { (tok, usr) -> onLoggedIn(tok, usr) }
+                            .onFailure { onToast(it.message ?: "操作失败") }
+                        busy = false
+                    }
+                },
+                shape = CircleShape,
+                color = if (busy) BrandBlue.copy(alpha = 0.6f) else BrandBlue,
+                shadowElevation = 2.dp,
+                modifier = Modifier.fillMaxWidth().height(50.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    if (busy) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
+                    } else {
+                        Text(
+                            when {
+                                resetMode -> "确认重置"
+                                modeOtp -> "登录"
+                                isRegister -> "注册并登录"
+                                else -> "登录"
+                            },
+                            color = Color.White,
+                            fontSize = 16.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(20.dp))
+
+            // Centered Mode Toggle Link (Exact Image 6: "使用密码登录")
+            if (resetMode) {
+                Text(
+                    text = "返回登录",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = BrandBlue,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { resetMode = false; sentHint = null }
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            } else {
+                Text(
+                    text = if (modeOtp) "使用密码登录" else "使用验证码登录",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = BrandBlue,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable {
+                            modeOtp = !modeOtp
+                            isRegister = false
+                            sentHint = null
+                        }
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+
+                if (!modeOtp) {
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "忘记密码",
+                            fontSize = 13.sp,
+                            color = TextSecondary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { resetMode = true; sentHint = null }
+                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                        )
+                        Text("·", color = TextSecondary.copy(alpha = 0.5f))
+                        Text(
+                            if (isRegister) "已有账号" else "创建账号",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = BrandBlue,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { isRegister = !isRegister }
+                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(92.dp))
+        }
+
+        // Bottom Anchored Agreement Bar (Exact Image 6)
+        if (!resetMode) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 22.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { agreed = !agreed }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                QlinkSmoothCheckbox(checked = agreed, size = 18.dp)
+                Text(
+                    text = buildAnnotatedString {
+                        withStyle(SpanStyle(color = TextSecondary)) { append("同意 ") }
+                        withStyle(SpanStyle(color = BrandBlue)) { append("《用户协议》") }
+                        withStyle(SpanStyle(color = TextSecondary)) { append(" 与 ") }
+                        withStyle(SpanStyle(color = BrandBlue)) { append("《隐私政策》") }
+                    },
+                    fontSize = 13.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ControllableDevicesTab(
+    devices: List<AccountDevice>,
+    localDeviceId: String,
+    hasLoadedOnce: Boolean,
+    refreshing: Boolean,
+    nudgingDeviceId: String? = null,
+    onRefresh: () -> Unit,
+    onSelectDevice: (AccountDevice) -> Unit,
+    onNudge: ((AccountDevice) -> Unit)? = null,
+    onScanQr: () -> Unit,
+) {
+    var onlineExpanded by remember { mutableStateOf(true) }
+    var offlineExpanded by remember { mutableStateOf(true) }
+    var showAllIncludingSelf by remember { mutableStateOf(false) }
+
+    val filtered = remember(devices, showAllIncludingSelf, localDeviceId) {
+        if (showAllIncludingSelf) devices else devices.filter { it.deviceId != localDeviceId }
+    }
+    val onlineList = remember(filtered) { filtered.filter { it.online } }
+    val offlineList = remember(filtered) { filtered.filter { !it.online } }
+
+    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
+        // Header Row matching iOS Apple Glass aesthetics (no crowding on narrow screens)
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                "可控设备",
+                fontSize = 26.sp,
+                fontWeight = FontWeight.Bold,
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Spacer(Modifier.weight(1f))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    onClick = { showAllIncludingSelf = !showAllIncludingSelf },
+                    shape = CircleShape,
+                    color = CardWhite,
+                    shadowElevation = 2.dp,
+                    border = BorderStroke(0.8.dp, Color(0xFFE5E9F2)),
+                    modifier = Modifier.height(38.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        QlinkTabDevicesIcon(tint = TextPrimary, size = 15.dp)
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            if (showAllIncludingSelf) "仅远端" else "全部设备",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+                Surface(
+                    onClick = onScanQr,
+                    shape = CircleShape,
+                    color = CardWhite,
+                    shadowElevation = 2.dp,
+                    border = BorderStroke(0.8.dp, Color(0xFFE5E9F2)),
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        QlinkScanQrIcon(tint = TextPrimary, size = 17.dp)
+                    }
+                }
+                Surface(
+                    onClick = onRefresh,
+                    shape = CircleShape,
+                    color = CardWhite,
+                    shadowElevation = 2.dp,
+                    border = BorderStroke(0.8.dp, Color(0xFFE5E9F2)),
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        if (refreshing) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = BrandBlue)
+                        } else {
+                            QlinkRefreshIcon(tint = TextPrimary, size = 17.dp)
+                        }
+                    }
+                }
+            }
+        }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(bottom = 16.dp)
+        ) {
+            if (!hasLoadedOnce && filtered.isEmpty()) {
+                items(2) { DeviceSkeletonCard() }
+            } else if (filtered.isEmpty() && !refreshing) {
+                item {
+                    Card(
+                        shape = RoundedCornerShape(20.dp),
+                        colors = CardDefaults.cardColors(containerColor = CardWhite),
+                        modifier = Modifier.fillMaxWidth().padding(top = 16.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(28.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(Icons.Rounded.DesktopWindows, contentDescription = null, modifier = Modifier.size(40.dp), tint = BrandBlue)
+                            Text("暂无设备", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                            AppleCapsuleButton(
+                                text = "扫码登录电脑",
+                                onClick = onScanQr,
+                                containerColor = BrandBlue,
+                                height = 44.dp,
+                                horizontalPadding = 20.dp,
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, tint = Color.White, modifier = Modifier.size(17.dp))
+                                },
+                            )
+                        }
+                    }
+                }
+            } else {
+                // Online Section
+                item {
+                    SectionToggleHeader("在线设备 ${onlineList.size}", onlineExpanded) { onlineExpanded = !onlineExpanded }
+                }
+                if (onlineExpanded) {
+                    items(onlineList, key = { it.deviceId }) { dev ->
+                        DeviceWallpaperCard(
+                            device = dev,
+                            isSelf = dev.deviceId == localDeviceId,
+                            localDeviceId = localDeviceId,
+                            isNudging = nudgingDeviceId == dev.deviceId,
+                            onNudge = onNudge?.let { fn -> { fn(dev) } },
+                            onClick = { onSelectDevice(dev) },
+                        )
+                    }
+                }
+
+                // Offline Section
+                if (offlineList.isNotEmpty()) {
+                    item {
+                        Spacer(Modifier.height(4.dp))
+                        SectionToggleHeader("离线设备 ${offlineList.size}", offlineExpanded) { offlineExpanded = !offlineExpanded }
+                    }
+                    if (offlineExpanded) {
+                        items(offlineList, key = { it.deviceId }) { dev ->
+                            DeviceWallpaperCard(
+                                device = dev,
+                                isSelf = dev.deviceId == localDeviceId,
+                                localDeviceId = localDeviceId,
+                                onClick = { onSelectDevice(dev) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionToggleHeader(title: String, expanded: Boolean, onToggle: () -> Unit) {
+    val rot by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "chevron"
+    )
+    Row(
+        modifier = Modifier.clickable { onToggle() }.padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(title, fontSize = 13.sp, color = TextSecondary, fontWeight = FontWeight.Medium)
+        Spacer(Modifier.width(4.dp))
+        Icon(
+            Icons.Rounded.KeyboardArrowDown,
+            contentDescription = null,
+            tint = TextSecondary,
+            modifier = Modifier.size(18.dp).rotate(rot)
+        )
+    }
+}
+
+@Composable
+private fun DeviceWallpaperCard(
+    device: AccountDevice,
+    isSelf: Boolean,
+    localDeviceId: String = "",
+    isNudging: Boolean = false,
+    onNudge: (() -> Unit)? = null,
+    onClick: () -> Unit,
+) {
+    val isPc = device.osName.lowercase().contains("win") || device.osName.lowercase().contains("mac") || device.osName.lowercase().contains("linux")
+    val busyByOther = !isSelf && device.isControlledByOther(localDeviceId)
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val cardScale by animateFloatAsState(
+        targetValue = if (pressed) 0.975f else 1f,
+        animationSpec = spring(stiffness = Spring.StiffnessMedium),
+        label = "card_scale"
+    )
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = CardWhite,
+        shadowElevation = 1.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(90.dp)
+            .scale(cardScale)
+            .clickable(interactionSource = interactionSource, indication = null) { onClick() }
+    ) {
+        Row(modifier = Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+            // Left Wallpaper Thumbnail matching UU mobile card
+            Box(
+                modifier = Modifier
+                    .width(136.dp)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(topStart = 16.dp, bottomStart = 16.dp))
+            ) {
+                DeviceRealWallpaper(
+                    wallpaperB64 = device.wallpaperB64,
+                    isPc = isPc,
+                    online = device.online,
+                    modifier = Modifier.fillMaxSize()
+                )
+                if (busyByOther) {
+                    Row(
+                        modifier = Modifier
+                            .padding(8.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xC2141008))
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(Color(0xFFFF9F0A)))
+                        Spacer(Modifier.width(5.dp))
+                        Text("被控中", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                } else if (device.online) {
+                    Row(
+                        modifier = Modifier
+                            .padding(8.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color(0xB30D131F))
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(OnlineGreen))
+                        Spacer(Modifier.width(5.dp))
+                        Text("在线", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+
+            // Right Info Area
+            Row(
+                modifier = Modifier.weight(1f).padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            device.label,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (device.online) TextPrimary else TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (isSelf) {
+                            Text(
+                                "本机",
+                                fontSize = 10.sp,
+                                color = BrandBlue,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(BrandBlueSoft)
+                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                    if (busyByOther) {
+                        Text(
+                            "正被 ${device.controllerLabel} 控制",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color(0xFFD97706),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    } else {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (device.online) BrandBlue else Color(0xFFB5BDCB)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    if (isPc) Icons.Rounded.Window else Icons.Rounded.Smartphone,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                            if (device.shortId.isNotBlank()) {
+                                Text(device.formattedShortId, fontSize = 12.sp, color = TextSecondary, fontFamily = FontFamily.Monospace, maxLines = 1)
+                            }
+                        }
+                    }
+                }
+                if (busyByOther && onNudge != null) {
+                    Surface(
+                        onClick = { if (!isNudging) onNudge() },
+                        shape = CircleShape,
+                        color = Color(0xFFFF9F0A).copy(alpha = if (isNudging) 0.55f else 0.94f),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Icon(Icons.Rounded.NotificationsActive, contentDescription = "提醒对方", tint = Color.White, modifier = Modifier.size(12.dp))
+                            Text(if (isNudging) "已提醒" else "提醒", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                        }
+                    }
+                } else {
+                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = Color(0xFFB4BAC6))
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Crisp procedural wallpaper matching Windows 11 blue silk bloom (for PCs) and sleek phone card (for mobile devices).
+ */
+@Composable
+private fun DeviceArtWallpaper(isPc: Boolean, online: Boolean, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        if (isPc) {
+            drawRect(
+                brush = Brush.linearGradient(
+                    colors = if (online) listOf(Color(0xFF041028), Color(0xFF0A245E), Color(0xFF030B1C))
+                    else listOf(Color(0xFF1F2736), Color(0xFF2D3748), Color(0xFF1A202C))
+                )
+            )
+            // Layered Windows 11-inspired glass bloom petals
+            val cx = size.width * 0.52f
+            val cy = size.height * 0.52f
+            val r = minOf(size.width, size.height) * 0.48f
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(if (online) Color(0xFF3FA6FF) else Color(0xFF6B7A94), Color.Transparent),
+                    center = Offset(cx - r * 0.25f, cy - r * 0.15f),
+                    radius = r * 1.15f
+                ),
+                radius = r * 1.15f,
+                center = Offset(cx - r * 0.25f, cy - r * 0.15f)
+            )
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(if (online) Color(0xFF1C5CFF) else Color(0xFF4A5568), Color.Transparent),
+                    center = Offset(cx + r * 0.25f, cy + r * 0.18f),
+                    radius = r * 1.05f
+                ),
+                radius = r * 1.05f,
+                center = Offset(cx + r * 0.25f, cy + r * 0.18f)
+            )
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(if (online) Color(0xCC70D3FF) else Color(0x8894A3B8), Color.Transparent),
+                    center = Offset(cx, cy - r * 0.08f),
+                    radius = r * 0.72f
+                ),
+                radius = r * 0.72f,
+                center = Offset(cx, cy - r * 0.08f)
+            )
+        } else {
+            drawRect(
+                brush = Brush.linearGradient(listOf(Color(0xFFD5E6FB), Color(0xFFBDD8FA)))
+            )
+            val pw = size.width * 0.34f
+            val ph = size.height * 0.84f
+            val left = (size.width - pw) / 2f
+            val top = (size.height - ph) / 2f
+            drawRoundRect(
+                brush = Brush.linearGradient(listOf(Color(0xFF67A8FF), Color(0xFF2B6DF5))),
+                topLeft = Offset(left, top),
+                size = Size(pw, ph),
+                cornerRadius = CornerRadius(14f, 14f)
+            )
+            drawRoundRect(
+                color = Color(0x66FFFFFF),
+                topLeft = Offset(left + 6f, top + 6f),
+                size = Size(pw - 12f, ph * 0.38f),
+                cornerRadius = CornerRadius(10f, 10f)
+            )
+        }
+    }
+}
+
+private object WallpaperBitmapCache {
+    private val cache = LruCache<String, ImageBitmap>(16)
+
+    fun decode(raw: String): ImageBitmap? {
+        if (raw.isBlank()) return null
+        val key = "${raw.take(48)}_${raw.length}"
+        cache.get(key)?.let { return it }
+        val b64 = raw.substringAfter(",", raw)
+        return runCatching {
+            val bytes = Base64.decode(b64, Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()?.also {
+                cache.put(key, it)
+            }
+        }.getOrNull()
+    }
+}
+
+@Composable
+private fun DeviceRealWallpaper(
+    wallpaperB64: String,
+    isPc: Boolean,
+    online: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val bmp = remember(wallpaperB64) { WallpaperBitmapCache.decode(wallpaperB64) }
+    if (bmp != null) {
+        Box(modifier = modifier) {
+            Image(
+                bitmap = bmp,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            if (online) listOf(Color(0x14000000), Color(0x4A000000))
+                            else listOf(Color(0x66111622), Color(0x88111622))
+                        )
+                    )
+            )
+        }
+    } else {
+        DeviceArtWallpaper(isPc = isPc, online = online, modifier = modifier)
+    }
+}
+
+@Composable
+private fun DeviceSkeletonCard() {
+    val inf = rememberInfiniteTransition(label = "skel")
+    val alpha by inf.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 0.92f,
+        animationSpec = infiniteRepeatable(tween(820, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "skel_alpha"
+    )
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = CardWhite,
+        shadowElevation = 1.dp,
+        modifier = Modifier.fillMaxWidth().height(90.dp)
+    ) {
+        Row(modifier = Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .width(136.dp)
+                    .fillMaxHeight()
+                    .background(Color(0xFFE5E9F0).copy(alpha = alpha))
+            )
+            Column(
+                modifier = Modifier.padding(horizontal = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(116.dp)
+                        .height(14.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color(0xFFE5E9F0).copy(alpha = alpha))
+                )
+                Box(
+                    modifier = Modifier
+                        .width(84.dp)
+                        .height(10.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(Color(0xFFEEF1F6).copy(alpha = alpha))
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun UuOrbitalLoader(
+    title: String,
+    subtitle: String,
+    logoSizeDp: Int = 34,
+) {
+    val inf = rememberInfiniteTransition(label = "uu_orbital")
+    val sweepAngle by inf.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(1150, easing = LinearEasing), RepeatMode.Restart),
+        label = "orbital_spin"
+    )
+    val pulse by inf.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(2000, easing = FastOutSlowInEasing), RepeatMode.Restart),
+        label = "orbital_pulse"
+    )
+    val stageDp = (logoSizeDp + 30).dp
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Box(modifier = Modifier.size(stageDp), contentAlignment = Alignment.Center) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val rBase = size.minDimension * 0.36f
+                val pulseR = rBase + (size.minDimension * 0.13f) * pulse
+                drawCircle(
+                    color = BrandBlue.copy(alpha = (1f - pulse) * 0.40f),
+                    radius = pulseR,
+                    style = Stroke(width = 2.6f)
+                )
+                val arcR = size.minDimension * 0.43f
+                val topLeft = Offset((size.width - arcR * 2) / 2f, (size.height - arcR * 2) / 2f)
+                val arcSize = Size(arcR * 2, arcR * 2)
+                drawArc(
+                    color = Color.White.copy(alpha = 0.14f),
+                    startAngle = 0f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcSize,
+                    style = Stroke(width = 4.2f)
+                )
+                drawArc(
+                    brush = Brush.sweepGradient(listOf(BrandBlue, Color(0xFF38BDF8), BrandBlue)),
+                    startAngle = sweepAngle,
+                    sweepAngle = 105f,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcSize,
+                    style = Stroke(width = 4.6f, cap = StrokeCap.Round)
+                )
+            }
+            AppLogoBadge(sizeDp = logoSizeDp, darkStyle = true)
+        }
+        if (title.isNotBlank()) {
+            Text(title, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        }
+        if (subtitle.isNotBlank()) {
+            Text(
+                subtitle,
+                color = Color(0xFFC4D0E5),
+                fontSize = 11.sp,
+                textAlign = TextAlign.Center,
+                maxLines = 2
+            )
+        }
+    }
+}
+
+private enum class UuMouseZone { LEFT, MIDDLE, RIGHT }
+
+@Composable
+private fun UuMouseButtonIcon(zone: UuMouseZone, sizeDp: Int = 24) {
+    val accent = Color(0xFF38BDFF)
+    Canvas(modifier = Modifier.size(sizeDp.dp)) {
+        val w = size.width * 0.72f
+        val h = size.height
+        val left = (size.width - w) / 2f
+        val cr = CornerRadius(w * 0.48f, w * 0.48f)
+
+        // Base sculpted mouse silhouette
+        drawRoundRect(
+            color = Color.White.copy(alpha = 0.14f),
+            topLeft = Offset(left, 0f),
+            size = Size(w, h),
+            cornerRadius = cr
+        )
+        // Left & Right top halves
+        val halfW = (w - 2.4f) / 2f
+        val topH = h * 0.42f
+        drawRoundRect(
+            color = if (zone == UuMouseZone.LEFT) accent else Color.White.copy(alpha = 0.22f),
+            topLeft = Offset(left + 1f, 1f),
+            size = Size(halfW, topH),
+            cornerRadius = CornerRadius(w * 0.42f, w * 0.42f)
+        )
+        drawRoundRect(
+            color = if (zone == UuMouseZone.RIGHT) accent else Color.White.copy(alpha = 0.22f),
+            topLeft = Offset(left + halfW + 1.4f, 1f),
+            size = Size(halfW, topH),
+            cornerRadius = CornerRadius(w * 0.42f, w * 0.42f)
+        )
+        // Horizontal waist divider
+        drawLine(
+            color = Color.Black.copy(alpha = 0.35f),
+            start = Offset(left + 1.5f, h * 0.44f),
+            end = Offset(left + w - 1.5f, h * 0.44f),
+            strokeWidth = 2f
+        )
+        // Scroll wheel pill (bright when MIDDLE)
+        val wheelW = (w * 0.20f).coerceAtLeast(3.5f)
+        val wheelH = h * 0.22f
+        drawRoundRect(
+            color = if (zone == UuMouseZone.MIDDLE) accent else Color.White.copy(alpha = 0.88f),
+            topLeft = Offset(left + (w - wheelW) / 2f, h * 0.15f),
+            size = Size(wheelW, wheelH),
+            cornerRadius = CornerRadius(wheelW / 2f, wheelW / 2f)
+        )
+        // Crisp outer rim
+        drawRoundRect(
+            color = Color.White.copy(alpha = 0.72f),
+            topLeft = Offset(left, 0f),
+            size = Size(w, h),
+            cornerRadius = cr,
+            style = Stroke(width = 2.4f)
+        )
+    }
+}
+
+@Composable
+private fun NetworkSignalBars(connected: Boolean, rttMs: Float) {
+    val activeBars = when {
+        !connected -> 1
+        rttMs <= 0f || rttMs < 35f -> 4
+        rttMs < 85f -> 3
+        rttMs < 160f -> 2
+        else -> 1
+    }
+    val barColor = when {
+        !connected -> Color(0xFFFF9F0A)
+        activeBars == 4 -> Color(0xFF30D158)
+        activeBars == 3 -> Color(0xFF84CC16)
+        activeBars == 2 -> Color(0xFFFF9F0A)
+        else -> Color(0xFFFF453A)
+    }
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.Bottom,
+        modifier = Modifier.height(15.dp)
+    ) {
+        for (i in 1..4) {
+            Box(
+                modifier = Modifier
+                    .width(3.dp)
+                    .height((4 + i * 2.7f).dp)
+                    .clip(RoundedCornerShape(1.2.dp))
+                    .background(if (i <= activeBars) barColor else Color.White.copy(alpha = 0.26f))
+            )
+        }
+    }
+}
+
+@Composable
+private fun RemoteCursorArrow(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier.size(width = 13.dp, height = 16.dp)) {
+        val sx = size.width / 13f
+        val sy = size.height / 16f
+        val path = Path().apply {
+            moveTo(0.8f * sx, 0.8f * sy)
+            lineTo(0.8f * sx, 13.0f * sy)
+            lineTo(3.9f * sx, 10.1f * sy)
+            lineTo(6.4f * sx, 14.8f * sy)
+            lineTo(8.2f * sx, 13.8f * sy)
+            lineTo(5.7f * sx, 9.2f * sy)
+            lineTo(10.1f * sx, 9.2f * sy)
+            close()
+        }
+        drawPath(path, color = Color.White)
+        drawPath(path, color = Color.Black.copy(alpha = 0.88f), style = Stroke(width = 1.9f))
+    }
+}
+
+@Composable
+private fun DeviceDetailScreen(
+    device: AccountDevice,
+    isSelf: Boolean,
+    localDeviceId: String = "",
+    isNudging: Boolean = false,
+    onNudge: (() -> Unit)? = null,
+    onBack: () -> Unit,
+    onEnterDesktop: (viewOnly: Boolean, muteOverride: Boolean?, relayOverride: Boolean?) -> Unit,
+    onToggleFavorite: () -> Unit,
+    onRename: (String) -> Unit,
+    onRemove: () -> Unit,
+    onQuickAction: (String) -> Unit,
+) {
+    val isPc = device.osName.lowercase().contains("win") || device.osName.lowercase().contains("mac") || device.osName.lowercase().contains("linux")
+    val busyByOther = !isSelf && device.isControlledByOther(localDeviceId)
+    val clipboard = LocalClipboardManager.current
+    var showMoreDialog by remember { mutableStateOf(false) }
+    var aliasDraft by remember(device.deviceId, device.alias) { mutableStateOf(device.label) }
+    val hw = device.hardware
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(BgCanvas)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 18.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        // Top Navigation Bar (Apple circular Liquid Glass buttons, zero overlap on long names)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Surface(
+                onClick = onBack,
+                shape = CircleShape,
+                color = CardWhite,
+                shadowElevation = 2.dp,
+                border = BorderStroke(0.8.dp, Color(0xFFE5E9F2)),
+                modifier = Modifier.size(40.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = TextPrimary, modifier = Modifier.size(20.dp))
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(
+                        when {
+                            busyByOther -> Color(0xFF33210D)
+                            device.online -> Color(0xFF1A1F2B)
+                            else -> Color(0xFFD5DAE5)
+                        }
+                    )
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    Modifier.size(7.dp).clip(CircleShape).background(
+                        when {
+                            busyByOther -> Color(0xFFFF9F0A)
+                            device.online -> OnlineGreen
+                            else -> Color(0xFF8892A4)
+                        }
+                    )
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    when {
+                        busyByOther -> "被控中"
+                        device.online -> "在线"
+                        else -> "离线"
+                    },
+                    color = if (device.online || busyByOther) Color.White else TextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+            Text(
+                device.label,
+                fontSize = 19.sp,
+                fontWeight = FontWeight.Bold,
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            // Keep Android 3-dots entry next to device name (Item 6 move is iOS-only), upgraded to Apple glass circle
+            Surface(
+                onClick = { aliasDraft = device.label; showMoreDialog = true },
+                shape = CircleShape,
+                color = CardWhite,
+                shadowElevation = 1.dp,
+                border = BorderStroke(0.8.dp, Color(0xFFE5E9F2)),
+                modifier = Modifier.size(34.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        Icons.Rounded.MoreHoriz,
+                        contentDescription = "设备信息",
+                        tint = TextSecondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+            Spacer(Modifier.weight(1f))
+            Surface(
+                onClick = onToggleFavorite,
+                shape = CircleShape,
+                color = CardWhite,
+                shadowElevation = 2.dp,
+                border = BorderStroke(0.8.dp, Color(0xFFE5E9F2)),
+                modifier = Modifier.size(40.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        if (device.isFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                        contentDescription = "收藏",
+                        tint = if (device.isFavorite) Color(0xFFF59E0B) else TextSecondary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        }
+
+        // Hero Real-Wallpaper Card + Working 4-Action Strip
+        Card(
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(216.dp)
+                        .clickable {
+                            when {
+                                busyByOther -> onQuickAction("该设备正在被「${device.controllerLabel}」控制中，可点击提醒对方")
+                                device.online -> onEnterDesktop(false, null, null)
+                                else -> onQuickAction("设备当前离线，请确认电脑端 Qlink 正在运行")
+                            }
+                        }
+                ) {
+                    DeviceRealWallpaper(
+                        wallpaperB64 = device.wallpaperB64,
+                        isPc = isPc,
+                        online = device.online,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (busyByOther) {
+                        Column(
+                            modifier = Modifier.align(Alignment.Center),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(9.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(Color(0x9E121620))
+                                    .border(0.9.dp, Color(0x73FF9F0A), CircleShape)
+                                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Box(Modifier.size(7.dp).clip(CircleShape).background(Color(0xFFFF9F0A)))
+                                Text(
+                                    "正在被「${device.controllerLabel}」控制",
+                                    color = Color.White,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (onNudge != null) {
+                                Surface(
+                                    onClick = { if (!isNudging) onNudge() },
+                                    shape = CircleShape,
+                                    color = Color(0xFFFF9F0A).copy(alpha = if (isNudging) 0.62f else 0.94f),
+                                    shadowElevation = 6.dp,
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.NotificationsActive, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                                        Text(
+                                            if (isNudging) "已发送提醒" else "提醒对方",
+                                            color = Color.White,
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color(0x75000000))
+                                .border(1.dp, Color(0x5AFFFFFF), RoundedCornerShape(999.dp))
+                                .padding(horizontal = 22.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                if (device.online) Icons.Rounded.PlayArrow else Icons.Rounded.Bedtime,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                if (device.online) "进入桌面" else "设备离线",
+                                color = Color.White,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            if (device.online) {
+                                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+
+                    if (!hw?.screen.isNullOrBlank()) {
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(12.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color(0x70000000))
+                                .border(0.8.dp, Color(0x33FFFFFF), RoundedCornerShape(999.dp))
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(Icons.Rounded.DesktopWindows, contentDescription = null, tint = Color.White, modifier = Modifier.size(12.dp))
+                            Text(hw!!.screen, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    DetailStripAction(Icons.Rounded.FolderCopy, "文件传输", Modifier.weight(1f)) {
+                        if (device.online) onQuickAction("ACTION_FILES") else onQuickAction("设备当前离线")
+                    }
+                    DetailStripAction(Icons.Rounded.PlayCircleOutline, "观看模式", Modifier.weight(1f)) {
+                        when {
+                            busyByOther -> onQuickAction("该设备正在被「${device.controllerLabel}」控制中，可点击提醒对方")
+                            device.online -> onEnterDesktop(true, null, null)
+                            else -> onQuickAction("设备当前离线")
+                        }
+                    }
+                    DetailStripAction(Icons.Rounded.Terminal, "终端", Modifier.weight(1f)) {
+                        if (device.online) onQuickAction("ACTION_TERMINAL") else onQuickAction("设备当前离线")
+                    }
+                    DetailStripAction(Icons.Rounded.GridView, "更多", Modifier.weight(1f)) {
+                        onQuickAction("ACTION_MORE_TOOLS")
+                    }
+                }
+            }
+        }
+
+        // Req 5 & 11: Quick Launch Desktop Apps with dedicated Add App (Image 5) & App Manager sheets
+        val appCtx = LocalContext.current
+        val appPrefs = remember(appCtx) { appCtx.getSharedPreferences("qlink_desktop_apps_v2", Context.MODE_PRIVATE) }
+        val appKey = "apps_${device.deviceId}"
+        var savedApps by remember(device.deviceId) {
+            mutableStateOf(loadSavedDesktopApps(appPrefs, appKey))
+        }
+        var showAddAppDialog by remember { mutableStateOf(false) }
+        var showManageAppsDialog by remember { mutableStateOf(false) }
+        var appSearchQuery by remember { mutableStateOf("") }
+        val selectedTargets = remember { mutableStateListOf<String>() }
+
+        val catalogApps = remember(device.installedApps) {
+            if (device.installedApps.isNotEmpty()) device.installedApps else DEFAULT_DESKTOP_APPS_CATALOG
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("快速启动", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+            Surface(
+                onClick = { showManageAppsDialog = true },
+                shape = RoundedCornerShape(999.dp),
+                color = Color(0xFFE5E7EB),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(Icons.Rounded.GridView, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(13.dp))
+                    Text("应用管理", fontSize = 11.5.sp, color = TextSecondary, fontWeight = FontWeight.Medium)
+                }
+            }
+        }
+
+        if (savedApps.isEmpty()) {
+            Surface(
+                onClick = {
+                    appSearchQuery = ""
+                    selectedTargets.clear()
+                    showAddAppDialog = true
+                },
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0xFFF6F7FA),
+                border = BorderStroke(1.dp, Color(0xFFD5D9E2)),
+                modifier = Modifier.fillMaxWidth().height(126.dp),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Surface(shape = CircleShape, color = Color(0xFFE5E7EB), modifier = Modifier.size(38.dp)) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(Icons.Rounded.Add, contentDescription = "添加应用", tint = TextSecondary)
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text("添加应用", color = TextSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+        } else {
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    savedApps.chunked(4).forEach { rowItems ->
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            rowItems.forEach { app ->
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable {
+                                            if (device.online) {
+                                                onEnterDesktop(false, null, null)
+                                                onQuickAction("正在进入桌面并启动 ${app.name}")
+                                            } else {
+                                                onQuickAction("设备当前离线")
+                                            }
+                                        }
+                                        .padding(vertical = 8.dp, horizontal = 4.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    DesktopAppIconView(app = app, sizeDp = 38)
+                                    Text(
+                                        app.name,
+                                        color = TextPrimary,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            repeat(4 - rowItems.size) {
+                                Spacer(Modifier.weight(1f))
+                            }
+                        }
+                    }
+                    AppleCapsuleButton(
+                        text = "添加电脑桌面应用",
+                        onClick = {
+                            appSearchQuery = ""
+                            selectedTargets.clear()
+                            showAddAppDialog = true
+                        },
+                        containerColor = BrandBlueSoft,
+                        contentColor = BrandBlue,
+                        height = 42.dp,
+                        fontSizeSp = 13.5f,
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Add, contentDescription = null, tint = BrandBlue, modifier = Modifier.size(16.dp))
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+
+        // Issue 3 (Image 8): Custom Apple-style bottom sheet app picker (replacing native Material AlertDialog & sharp Checkboxes)
+        if (showAddAppDialog) {
+            val filtered = catalogApps.filter {
+                appSearchQuery.isBlank() || it.name.contains(appSearchQuery.trim(), ignoreCase = true)
+            }
+            Dialog(
+                onDismissRequest = { showAddAppDialog = false },
+                properties = DialogProperties(usePlatformDefaultWidth = false),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0x55000000))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { showAddAppDialog = false },
+                    contentAlignment = Alignment.BottomCenter
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
+                        color = Color(0xFFF5F6FA),
+                        shadowElevation = 16.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .fillMaxHeight(0.84f)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) {}
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .navigationBarsPadding()
+                                .padding(horizontal = 16.dp),
+                        ) {
+                            // Grab Handle
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 10.dp, bottom = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(38.dp)
+                                        .height(4.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFFD1D5DB))
+                                )
+                            }
+
+                            // Top Bar: 取消 | 添加应用 | 添加
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Surface(
+                                    onClick = { showAddAppDialog = false },
+                                    shape = CircleShape,
+                                    color = CardWhite,
+                                    shadowElevation = 1.dp
+                                ) {
+                                    Text(
+                                        "取消",
+                                        color = BrandBlue,
+                                        fontSize = 14.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                                    )
+                                }
+                                Text(
+                                    "添加应用",
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TextPrimary
+                                )
+                                Surface(
+                                    onClick = {
+                                        if (selectedTargets.isNotEmpty()) {
+                                            val picked = catalogApps.filter { selectedTargets.contains(it.target) }
+                                            val merged = (savedApps + picked).distinctBy { it.target }
+                                            savedApps = merged
+                                            saveDesktopApps(appPrefs, appKey, merged)
+                                            showAddAppDialog = false
+                                            onQuickAction("已添加 ${picked.size} 个桌面应用")
+                                        }
+                                    },
+                                    shape = CircleShape,
+                                    color = if (selectedTargets.isNotEmpty()) BrandBlue else CardWhite,
+                                    shadowElevation = 1.dp
+                                ) {
+                                    Text(
+                                        if (selectedTargets.isEmpty()) "添加" else "添加(${selectedTargets.size})",
+                                        color = if (selectedTargets.isNotEmpty()) Color.White else Color(0xFF9CA3AF),
+                                        fontSize = 14.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                                    )
+                                }
+                            }
+
+                            Spacer(Modifier.height(6.dp))
+
+                            // Soft Pill Search Bar (no black outline)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(42.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0xFFE9ECF2))
+                                    .padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Rounded.Search, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(18.dp))
+                                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                                    if (appSearchQuery.isEmpty()) {
+                                        Text("查找应用", fontSize = 14.5.sp, color = TextSecondary)
+                                    }
+                                    BasicTextField(
+                                        value = appSearchQuery,
+                                        onValueChange = { appSearchQuery = it },
+                                        singleLine = true,
+                                        textStyle = TextStyle(fontSize = 14.5.sp, color = TextPrimary),
+                                        cursorBrush = SolidColor(BrandBlue),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                                if (appSearchQuery.isNotEmpty()) {
+                                    Icon(
+                                        Icons.Rounded.Close,
+                                        contentDescription = "清除",
+                                        tint = TextSecondary,
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .clickable { appSearchQuery = "" }
+                                    )
+                                }
+                            }
+
+                            Spacer(Modifier.height(14.dp))
+
+                            // Grouped White Card List
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = CardWhite,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f)
+                                    .padding(bottom = 14.dp)
+                            ) {
+                                if (filtered.isEmpty()) {
+                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                        Text("未找到匹配的桌面应用", color = TextSecondary, fontSize = 14.sp)
+                                    }
+                                } else {
+                                    LazyColumn(modifier = Modifier.fillMaxSize()) {
+                                        items(filtered, key = { "${it.name}|${it.target}" }) { app ->
+                                            val already = savedApps.any { it.target == app.target }
+                                            val checked = already || selectedTargets.contains(app.target)
+                                            Column {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clickable(enabled = !already) {
+                                                            if (selectedTargets.contains(app.target)) selectedTargets.remove(app.target)
+                                                            else selectedTargets.add(app.target)
+                                                        }
+                                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                                ) {
+                                                    QlinkSmoothCheckbox(checked = checked, disabled = already, size = 21.dp)
+                                                    DesktopAppIconView(app = app, sizeDp = 32)
+                                                    Text(
+                                                        app.name,
+                                                        color = if (already) TextSecondary else TextPrimary,
+                                                        fontSize = 15.5.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        modifier = Modifier.weight(1f),
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    if (already) {
+                                                        Text("已添加", fontSize = 12.sp, color = TextSecondary)
+                                                    }
+                                                }
+                                                HorizontalDivider(
+                                                    color = Color(0xFFF0F2F6),
+                                                    thickness = 0.7.dp,
+                                                    modifier = Modifier.padding(start = 52.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (showManageAppsDialog) {
+            AppleModalSheetDialog(
+                onDismiss = { showManageAppsDialog = false },
+                title = "应用管理",
+                primaryLabel = "添加应用",
+                onPrimary = {
+                    showManageAppsDialog = false
+                    appSearchQuery = ""
+                    selectedTargets.clear()
+                    showAddAppDialog = true
+                },
+                secondaryLabel = "完成",
+                onSecondary = { showManageAppsDialog = false },
+            ) {
+                if (savedApps.isEmpty()) {
+                    Text("暂未添加电脑桌面应用，点击下方添加按钮选择应用。", fontSize = 13.5.sp, color = TextSecondary)
+                } else {
+                    Column(
+                        modifier = Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        savedApps.forEachIndexed { idx, app ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                DesktopAppIconView(app = app, sizeDp = 30)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(app.name, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(app.target, fontSize = 11.sp, color = TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                Surface(
+                                    onClick = {
+                                        val next = savedApps.filterNot { it.target == app.target }
+                                        savedApps = next
+                                        saveDesktopApps(appPrefs, appKey, next)
+                                        onQuickAction("已移除 ${app.name}")
+                                    },
+                                    shape = CircleShape,
+                                    color = Color(0x16DC2626),
+                                    modifier = Modifier.size(32.dp),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "移除", tint = Color(0xFFDC2626), modifier = Modifier.size(17.dp))
+                                    }
+                                }
+                            }
+                            if (idx < savedApps.lastIndex) HorizontalDivider(color = DividerGray)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Detailed Hardware Configuration Card
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("设备配置", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextSecondary)
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable {
+                        clipboard.setText(AnnotatedString(device.shortId.ifBlank { device.deviceId }))
+                        onQuickAction("已复制设备编号")
+                    }
+                    .padding(horizontal = 6.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text("ID ${device.formattedShortId}", fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = BrandBlue, fontWeight = FontWeight.Medium)
+                Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = BrandBlue, modifier = Modifier.size(12.dp))
+            }
+        }
+
+        Card(
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(11.dp)) {
+                InfoKvRow("处理器", hw?.cpu?.ifBlank { null } ?: "等待上报")
+                HorizontalDivider(color = DividerGray)
+                InfoKvRow("显卡", hw?.gpu?.ifBlank { null } ?: "等待上报")
+                HorizontalDivider(color = DividerGray)
+                InfoKvRow("内存", if ((hw?.ramGb ?: 0) > 0) "${hw!!.ramGb} GB" else "—")
+                HorizontalDivider(color = DividerGray)
+                InfoKvRow("显示器", hw?.screen?.ifBlank { null } ?: "—")
+                HorizontalDivider(color = DividerGray)
+                InfoKvRow("操作系统", hw?.osVersion?.ifBlank { null } ?: device.osName.uppercase())
+                HorizontalDivider(color = DividerGray)
+                InfoKvRow("局域网 IP", hw?.lanIp?.ifBlank { null } ?: "—")
+                HorizontalDivider(color = DividerGray)
+                InfoKvRow("主机名", device.hostname)
+            }
+        }
+    }
+
+    if (showMoreDialog) {
+        AppleModalSheetDialog(
+            onDismiss = { showMoreDialog = false },
+            title = "设备信息",
+            primaryLabel = "保存备注",
+            primaryEnabled = aliasDraft.trim().isNotEmpty(),
+            onPrimary = {
+                val t = aliasDraft.trim()
+                if (t.isNotEmpty()) {
+                    onRename(t)
+                    showMoreDialog = false
+                }
+            },
+            secondaryLabel = "关闭",
+            onSecondary = { showMoreDialog = false },
+        ) {
+            AppleTextField(
+                value = aliasDraft,
+                onValueChange = { aliasDraft = it },
+                placeholder = "输入设备备注名称",
+            )
+
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0xFFF5F6FA),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                clipboard.setText(AnnotatedString(device.shortId.ifBlank { device.deviceId }))
+                                showMoreDialog = false
+                                onQuickAction("已复制设备编号")
+                            }
+                            .padding(horizontal = 14.dp, vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = BrandBlue, modifier = Modifier.size(18.dp))
+                        Text("复制设备编号 (${device.formattedShortId})", fontSize = 14.sp, color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+
+                    HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 42.dp))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                onToggleFavorite()
+                                showMoreDialog = false
+                            }
+                            .padding(horizontal = 14.dp, vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            if (device.isFavorite) Icons.Rounded.StarOutline else Icons.Rounded.Star,
+                            contentDescription = null,
+                            tint = Color(0xFFF59E0B),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(if (device.isFavorite) "取消收藏" else "收藏此设备", fontSize = 14.sp, color = TextPrimary)
+                    }
+
+                    if (!isSelf) {
+                        HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 42.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    showMoreDialog = false
+                                    onRemove()
+                                }
+                                .padding(horizontal = 14.dp, vertical = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = Color(0xFFDC2626), modifier = Modifier.size(18.dp))
+                            Text("从账号中移除设备", fontSize = 14.sp, color = Color(0xFFDC2626), fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailStripAction(
+    icon: ImageVector,
+    label: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .clickable { onClick() }
+            .padding(vertical = 6.dp, horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(CircleShape)
+                .background(Color(0xFFF2F5FA)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, contentDescription = label, tint = TextPrimary, modifier = Modifier.size(20.dp))
+        }
+        Text(
+            label,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = TextPrimary,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun InfoKvRow(k: String, v: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Text(
+            k,
+            fontSize = 13.sp,
+            color = TextSecondary,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.widthIn(min = 68.dp),
+        )
+        Text(
+            v,
+            fontSize = 13.sp,
+            color = TextPrimary,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.End,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun QrAuthConfirmScreen(
+    info: QrScanInfo,
+    onConfirm: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val osTitle = if (info.osName.lowercase().contains("win")) "Windows" else info.osName
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(CardWhite)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 24.dp, vertical = 14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Row(modifier = Modifier.fillMaxWidth()) {
+            Surface(
+                shape = CircleShape,
+                color = BgCanvas,
+                modifier = Modifier.size(40.dp).clickable { onCancel() }
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = TextPrimary)
+                }
+            }
+        }
+
+        Spacer(Modifier.height(38.dp))
+        AppLogoBadge(sizeDp = 64)
+        Spacer(Modifier.height(18.dp))
+        Text("登录至 $osTitle", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+        Spacer(Modifier.height(22.dp))
+
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = BgCanvas),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                InfoKvRow("设备", info.deviceName)
+            }
+        }
+
+        Spacer(Modifier.weight(1f))
+
+        AppleCapsuleButton(
+            text = "确认登录",
+            onClick = onConfirm,
+            containerColor = BrandBlue,
+            height = 50.dp,
+            fontSizeSp = 16f,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(10.dp))
+        AppleCapsuleButton(
+            text = "取消",
+            onClick = onCancel,
+            containerColor = BrandBlueSoft,
+            contentColor = BrandBlue,
+            height = 48.dp,
+            fontSizeSp = 15f,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(16.dp))
+    }
+}
+
+@Composable
+private fun RemoteAssistTab(
+    favorites: List<AccountDevice>,
+    onConnectPartner: (String, String) -> Unit,
+    onOpenDevice: (AccountDevice) -> Unit,
+) {
+    val context = LocalContext.current
+    var partnerId by remember { mutableStateOf("") }
+    var assistCode by remember { mutableStateOf("") }
+    var showRecentDialog by remember { mutableStateOf(false) }
+    var showFavoritesDialog by remember { mutableStateOf(false) }
+    var recentList by remember { mutableStateOf(loadRecentConnections(context)) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 18.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        Text("远程协助", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+
+        Card(
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("连接伙伴设备", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                AppleTextField(
+                    value = partnerId,
+                    onValueChange = { partnerId = it },
+                    placeholder = "输入 9 位设备编号或永久 ID",
+                )
+                AppleTextField(
+                    value = assistCode,
+                    onValueChange = { assistCode = it },
+                    placeholder = "协助验证码 (同账号直连可留空)",
+                )
+                AppleCapsuleButton(
+                    text = "开始远控",
+                    onClick = {
+                        val cleaned = partnerId.replace(" ", "").trim()
+                        val cleanCode = assistCode.trim()
+                        if (cleaned.isNotEmpty()) {
+                            onConnectPartner(cleaned, cleanCode)
+                            recentList = loadRecentConnections(context)
+                        }
+                    },
+                    enabled = partnerId.isNotBlank(),
+                    containerColor = BrandBlue,
+                    height = 48.dp,
+                    fontSizeSp = 15.5f,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                // Req 4: Recent Connections | Favorite Devices (iOS-unified link bar)
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "最近连接",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = BrandBlue,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                recentList = loadRecentConnections(context)
+                                showRecentDialog = true
+                            }
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(14.dp)
+                            .background(Color(0xFFD1D5DB))
+                    )
+                    Text(
+                        "收藏设备",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = BrandBlue,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { showFavoritesDialog = true }
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+            }
+        }
+
+        if (favorites.isNotEmpty()) {
+            Text("常用收藏", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextSecondary)
+            favorites.forEach { dev ->
+                DeviceWallpaperCard(device = dev, isSelf = false, onClick = { onOpenDevice(dev) })
+            }
+        }
+    }
+
+    if (showRecentDialog) {
+        AppleModalSheetDialog(
+            onDismiss = { showRecentDialog = false },
+            title = "最近连接",
+            primaryLabel = null,
+            secondaryLabel = "关闭",
+            onSecondary = { showRecentDialog = false },
+        ) {
+            if (recentList.isEmpty()) {
+                Box(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 22.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("暂无最近连接记录", color = TextSecondary, fontSize = 14.sp)
+                }
+            } else {
+                Column(
+                    modifier = Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    recentList.forEach { item ->
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = Color(0xFFF5F6FA),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        partnerId = item.targetId
+                                        showRecentDialog = false
+                                        onConnectPartner(item.targetId, assistCode.trim())
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier.size(36.dp).clip(CircleShape).background(BrandBlueSoft),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Rounded.History, contentDescription = null, tint = BrandBlue, modifier = Modifier.size(18.dp))
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(item.name.ifBlank { item.targetId }, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(item.targetId, fontSize = 12.sp, color = TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                Surface(
+                                    onClick = {
+                                        removeRecentConnection(context, item.targetId)
+                                        recentList = loadRecentConnections(context)
+                                    },
+                                    shape = CircleShape,
+                                    color = Color(0x16DC2626),
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除", tint = Color(0xFFDC2626), modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showFavoritesDialog) {
+        AppleModalSheetDialog(
+            onDismiss = { showFavoritesDialog = false },
+            title = "收藏设备",
+            primaryLabel = null,
+            secondaryLabel = "关闭",
+            onSecondary = { showFavoritesDialog = false },
+        ) {
+            if (favorites.isEmpty()) {
+                Box(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 22.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("暂无收藏设备，可在设备详情页点击星标收藏", color = TextSecondary, fontSize = 13.sp, textAlign = TextAlign.Center)
+                }
+            } else {
+                Column(
+                    modifier = Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    favorites.forEach { dev ->
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = Color(0xFFF5F6FA),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        showFavoritesDialog = false
+                                        onOpenDevice(dev)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier.size(36.dp).clip(CircleShape).background(Color(0xFFFEF3C7)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Rounded.Star, contentDescription = null, tint = Color(0xFFF59E0B), modifier = Modifier.size(18.dp))
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(dev.label, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(
+                                        "${if (dev.online) "在线" else "离线"} · ${dev.formattedShortId}",
+                                        fontSize = 12.sp,
+                                        color = if (dev.online) OnlineGreen else TextSecondary
+                                    )
+                                }
+                                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProfileAccordionCard(
+    icon: ImageVector,
+    iconBg: Color,
+    title: String,
+    subtitle: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val rot by animateFloatAsState(
+        targetValue = if (expanded) 90f else 0f,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "acc_rot"
+    )
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = CardWhite),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onToggle() }
+                    .padding(15.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(iconBg),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                    Text(subtitle, fontSize = 12.sp, color = TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Icon(
+                    Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = TextSecondary,
+                    modifier = Modifier.size(20.dp).rotate(rot)
+                )
+            }
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(tween(180)),
+                exit = shrinkVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeOut(tween(140)),
+            ) {
+                Column(
+                    modifier = Modifier.padding(start = 15.dp, end = 15.dp, bottom = 15.dp),
+                    verticalArrangement = Arrangement.spacedBy(11.dp)
+                ) {
+                    HorizontalDivider(color = DividerGray)
+                    content()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProfileTab(
+    user: AccountUser?,
+    token: String,
+    deviceModel: String,
+    localDeviceId: String,
+    hubHttp: String,
+    forceRelay: Boolean,
+    defaultMuted: Boolean,
+    keepScreenOn: Boolean,
+    showHud: Boolean,
+    showMouseButtons: Boolean,
+    onToggleForceRelay: () -> Unit,
+    onToggleDefaultMuted: () -> Unit,
+    onToggleKeepScreenOn: () -> Unit,
+    onToggleHud: () -> Unit,
+    onToggleMouseButtons: () -> Unit,
+    onUpdateHub: (String) -> Unit,
+    onUserUpdated: (AccountUser, String?) -> Unit,
+    onScanQr: () -> Unit,
+    onToast: (String) -> Unit,
+    onLogout: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+    var openSection by remember { mutableStateOf<String?>(null) }
+    var serverDraft by remember(hubHttp) { mutableStateOf(hubHttp) }
+    var displayDraft by remember(user?.displayName) { mutableStateOf(user?.displayName.orEmpty()) }
+    var editNameOpen by remember { mutableStateOf(false) }
+
+    var bindChannel by remember { mutableStateOf<String?>(null) }
+    var bindTarget by remember { mutableStateOf("") }
+    var bindCode by remember { mutableStateOf("") }
+    var bindCooldown by remember { mutableIntStateOf(0) }
+
+    var pwOpen by remember { mutableStateOf(false) }
+    var curPw by remember { mutableStateOf("") }
+    var newPw by remember { mutableStateOf("") }
+
+    var serverOpen by remember { mutableStateOf(false) }
+    var healthInfo by remember { mutableStateOf<HubHealth?>(null) }
+    var busy by remember { mutableStateOf(false) }
+
+    // Req 12: Personal Info & Edit Profile modal state
+    var showProfileInfoDialog by remember { mutableStateOf(false) }
+    var showEditProfileDialog by remember { mutableStateOf(false) }
+    var bioDraft by remember(user?.bio) { mutableStateOf(user?.bio.orEmpty()) }
+    var avatarDraft by remember(user?.avatar) { mutableStateOf(user?.avatar.orEmpty()) }
+    val isAdmin = user?.isAdminAccount == true
+
+    LaunchedEffect(bindCooldown) {
+        if (bindCooldown > 0) {
+            delay(1000)
+            bindCooldown -= 1
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 18.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(13.dp)
+    ) {
+        Text("我的", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+
+        // Compact Profile Header Card (Req 12: Personal Info + Edit Profile replacing Scan QR)
+        Card(
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+            modifier = Modifier.clickable { showProfileInfoDialog = true }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (!user?.avatar.isNullOrBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .size(50.dp)
+                            .clip(CircleShape)
+                            .background(BrandBlueSoft),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(user?.avatar.orEmpty(), fontSize = 24.sp)
+                    }
+                } else {
+                    AppLogoBadge(sizeDp = 50)
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(user?.displayName ?: "Qlink", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (isAdmin) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = Color(0xFFFEF3C7)
+                            ) {
+                                Text(
+                                    "管理员",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFFD97706),
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        user?.bio?.takeIf { it.isNotBlank() } ?: user?.username.orEmpty(),
+                        fontSize = 12.5.sp,
+                        color = TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                AppleCapsuleButton(
+                    text = "编辑资料",
+                    onClick = {
+                        displayDraft = user?.displayName.orEmpty()
+                        bioDraft = user?.bio.orEmpty()
+                        avatarDraft = user?.avatar.orEmpty()
+                        showEditProfileDialog = true
+                    },
+                    containerColor = BrandBlueSoft,
+                    contentColor = BrandBlue,
+                    height = 34.dp,
+                    horizontalPadding = 12.dp,
+                    fontSizeSp = 12.5f,
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Edit, contentDescription = null, tint = BrandBlue, modifier = Modifier.size(14.dp))
+                    },
+                )
+            }
+        }
+
+        // Folded Section 1: 账号与安全
+        ProfileAccordionCard(
+            icon = Icons.Rounded.VerifiedUser,
+            iconBg = BrandBlue,
+            title = "账号与安全",
+            subtitle = if (user?.phoneVerified == true || user?.emailVerified == true) "已绑定验证" else "昵称、手机、邮箱与密码",
+            expanded = openSection == "account",
+            onToggle = { openSection = if (openSection == "account") null else "account" }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().clickable { editNameOpen = !editNameOpen }.padding(vertical = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("昵称", fontSize = 14.sp, color = TextPrimary)
+                Text(if (editNameOpen) "收起" else "修改", fontSize = 13.sp, color = BrandBlue)
+            }
+
+            AnimatedVisibility(visible = editNameOpen) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    AppleTextField(
+                        value = displayDraft,
+                        onValueChange = { displayDraft = it },
+                        placeholder = "输入新昵称",
+                        modifier = Modifier.weight(1f),
+                    )
+                    AppleCapsuleButton(
+                        text = "保存",
+                        onClick = {
+                            scope.launch {
+                                busy = true
+                                runCatching { HubAccountClient.updateProfile(hubHttp, token, displayDraft) }
+                                    .onSuccess { updated ->
+                                        onUserUpdated(updated, null)
+                                        editNameOpen = false
+                                        onToast("已更新昵称")
+                                    }
+                                    .onFailure { onToast(it.message ?: "保存失败") }
+                                busy = false
+                            }
+                        },
+                        enabled = !busy && displayDraft.isNotBlank(),
+                        containerColor = BrandBlue,
+                        height = 44.dp,
+                        horizontalPadding = 16.dp,
+                    )
+                }
+            }
+
+            HorizontalDivider(color = DividerGray)
+
+            Row(
+                modifier = Modifier.fillMaxWidth().clickable {
+                    bindChannel = if (bindChannel == "sms") null else "sms"
+                    bindTarget = user?.phone.orEmpty()
+                    bindCode = ""
+                }.padding(vertical = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text("手机号", fontSize = 14.sp, color = TextPrimary)
+                    Text(
+                        if (!user?.phone.isNullOrBlank()) "${user?.phone}${if (user?.phoneVerified == true) " · 已验证" else ""}" else "未绑定",
+                        fontSize = 12.sp,
+                        color = TextSecondary
+                    )
+                }
+                Text(if (user?.phoneVerified == true) "更换" else "绑定", fontSize = 13.sp, color = BrandBlue)
+            }
+
+            HorizontalDivider(color = DividerGray)
+
+            Row(
+                modifier = Modifier.fillMaxWidth().clickable {
+                    bindChannel = if (bindChannel == "email") null else "email"
+                    bindTarget = user?.email.orEmpty()
+                    bindCode = ""
+                }.padding(vertical = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text("邮箱", fontSize = 14.sp, color = TextPrimary)
+                    Text(
+                        if (!user?.email.isNullOrBlank()) "${user?.email}${if (user?.emailVerified == true) " · 已验证" else ""}" else "未绑定",
+                        fontSize = 12.sp,
+                        color = TextSecondary
+                    )
+                }
+                Text(if (user?.emailVerified == true) "更换" else "绑定", fontSize = 13.sp, color = BrandBlue)
+            }
+
+            AnimatedVisibility(visible = bindChannel != null) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        AppleTextField(
+                            value = bindTarget,
+                            onValueChange = { bindTarget = it },
+                            placeholder = if (bindChannel == "sms") "手机号" else "邮箱地址",
+                            modifier = Modifier.weight(1f),
+                        )
+                        AppleCapsuleButton(
+                            text = if (bindCooldown > 0) "${bindCooldown}s" else "发码",
+                            onClick = {
+                                val ch = bindChannel ?: return@AppleCapsuleButton
+                                scope.launch {
+                                    busy = true
+                                    runCatching { HubAccountClient.sendBindCode(hubHttp, token, bindTarget, ch) }
+                                        .onSuccess {
+                                            bindCooldown = 60
+                                            onToast("验证码已发送")
+                                        }
+                                        .onFailure { onToast(it.message ?: "发送失败") }
+                                    busy = false
+                                }
+                            },
+                            enabled = !busy && bindCooldown == 0 && bindTarget.isNotBlank(),
+                            containerColor = BrandBlueSoft,
+                            contentColor = BrandBlue,
+                            height = 44.dp,
+                            horizontalPadding = 14.dp,
+                            fontSizeSp = 13f,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        AppleTextField(
+                            value = bindCode,
+                            onValueChange = { bindCode = it.filter { c -> c.isDigit() }.take(6) },
+                            placeholder = "6 位验证码",
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f),
+                        )
+                        AppleCapsuleButton(
+                            text = "确认",
+                            onClick = {
+                                val ch = bindChannel ?: return@AppleCapsuleButton
+                                scope.launch {
+                                    busy = true
+                                    runCatching { HubAccountClient.verifyBind(hubHttp, token, bindTarget, bindCode, ch) }
+                                        .onSuccess { updated ->
+                                            onUserUpdated(updated, null)
+                                            bindChannel = null
+                                            bindCode = ""
+                                            onToast("验证成功")
+                                        }
+                                        .onFailure { onToast(it.message ?: "验证失败") }
+                                    busy = false
+                                }
+                            },
+                            enabled = !busy && bindCode.length == 6,
+                            containerColor = BrandBlue,
+                            height = 44.dp,
+                            horizontalPadding = 16.dp,
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = DividerGray)
+
+            Row(
+                modifier = Modifier.fillMaxWidth().clickable { pwOpen = !pwOpen }.padding(vertical = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("修改密码", fontSize = 14.sp, color = TextPrimary)
+                Text(if (pwOpen) "收起" else "设置", fontSize = 13.sp, color = BrandBlue)
+            }
+
+            AnimatedVisibility(visible = pwOpen) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AppleTextField(
+                        value = curPw,
+                        onValueChange = { curPw = it },
+                        placeholder = "当前密码",
+                        visualTransformation = PasswordVisualTransformation(),
+                    )
+                    AppleTextField(
+                        value = newPw,
+                        onValueChange = { newPw = it },
+                        placeholder = "新密码（至少 6 位）",
+                        visualTransformation = PasswordVisualTransformation(),
+                    )
+                    AppleCapsuleButton(
+                        text = "确认修改",
+                        onClick = {
+                            scope.launch {
+                                busy = true
+                                runCatching { HubAccountClient.changePassword(hubHttp, token, curPw, newPw) }
+                                    .onSuccess { (ntok, nusr) ->
+                                        onUserUpdated(nusr, ntok)
+                                        curPw = ""
+                                        newPw = ""
+                                        pwOpen = false
+                                        onToast("密码已修改")
+                                    }
+                                    .onFailure { onToast(it.message ?: "修改失败") }
+                                busy = false
+                            }
+                        },
+                        enabled = !busy && curPw.isNotEmpty() && newPw.length >= 6,
+                        containerColor = BrandBlue,
+                        height = 44.dp,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+
+            HorizontalDivider(color = DividerGray)
+
+            Row(
+                modifier = Modifier.fillMaxWidth().clickable {
+                    scope.launch {
+                        runCatching { HubAccountClient.logoutAll(hubHttp, token) }
+                            .onSuccess { onLogout(); onToast("已下线全部设备") }
+                            .onFailure { onToast(it.message ?: "操作失败") }
+                    }
+                }.padding(vertical = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("下线全部登录设备", fontSize = 14.sp, color = Color(0xFFDC2626))
+                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(18.dp))
+            }
+        }
+
+        // Folded Section 2: 远控偏好
+        ProfileAccordionCard(
+            icon = Icons.Rounded.Tune,
+            iconBg = Color(0xFF30D158),
+            title = "远控偏好",
+            subtitle = "网络显示、虚拟鼠标与声音",
+            expanded = openSection == "prefs",
+            onToggle = { openSection = if (openSection == "prefs") null else "prefs" }
+        ) {
+            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("显示详细网络状态", fontSize = 14.sp, color = TextPrimary)
+                AppleCupertinoSwitch(checked = showHud, onCheckedChange = { onToggleHud() }, inactiveTrackColor = Color(0xFFE2E5EC))
+            }
+            HorizontalDivider(color = DividerGray)
+            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("显示虚拟鼠标按键", fontSize = 14.sp, color = TextPrimary)
+                AppleCupertinoSwitch(checked = showMouseButtons, onCheckedChange = { onToggleMouseButtons() }, inactiveTrackColor = Color(0xFFE2E5EC))
+            }
+            HorizontalDivider(color = DividerGray)
+            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("默认静音进入", fontSize = 14.sp, color = TextPrimary)
+                AppleCupertinoSwitch(checked = defaultMuted, onCheckedChange = { onToggleDefaultMuted() }, inactiveTrackColor = Color(0xFFE2E5EC))
+            }
+            HorizontalDivider(color = DividerGray)
+            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("保持屏幕常亮", fontSize = 14.sp, color = TextPrimary)
+                AppleCupertinoSwitch(checked = keepScreenOn, onCheckedChange = { onToggleKeepScreenOn() }, inactiveTrackColor = Color(0xFFE2E5EC))
+            }
+        }
+
+        // Folded Section 3: 网络与本机
+        ProfileAccordionCard(
+            icon = Icons.Rounded.Hub,
+            iconBg = Color(0xFF5856D6),
+            title = "网络与本机",
+            subtitle = healthInfo?.let { "节点在线 · ${it.latencyMs} ms" } ?: "直连与 P2P 优先",
+            expanded = openSection == "network",
+            onToggle = { openSection = if (openSection == "network") null else "network" }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text("服务器节点", fontSize = 14.sp, color = TextPrimary)
+                    Text(
+                        healthInfo?.let { h -> "在线 · ${h.latencyMs} ms" } ?: if (isAdmin) "管理员可配置" else "官方加速节点（受保护）",
+                        fontSize = 12.sp,
+                        color = if (healthInfo != null) Color(0xFF15803D) else TextSecondary
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = {
+                        scope.launch {
+                            runCatching { HubAccountClient.health(hubHttp) }
+                                .onSuccess { healthInfo = it; onToast("延迟 ${it.latencyMs} ms") }
+                                .onFailure { onToast("连接失败") }
+                        }
+                    }) { Text("测速", fontSize = 13.sp) }
+                    // Req 9: Only administrator can view/modify sensitive server node URL
+                    if (isAdmin) {
+                        TextButton(onClick = { serverOpen = !serverOpen }) {
+                            Text(if (serverOpen) "收起" else "编辑", fontSize = 13.sp)
+                        }
+                    }
+                }
+            }
+
+            if (isAdmin) {
+                AnimatedVisibility(visible = serverOpen) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AppleTextField(
+                            value = serverDraft,
+                            onValueChange = { serverDraft = it },
+                            placeholder = "输入服务器地址",
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            AppleCapsuleButton(
+                                text = "恢复默认",
+                                onClick = { serverDraft = HubAccountClient.DEFAULT_HUB_HTTP },
+                                containerColor = Color(0xFFF0F2F6),
+                                contentColor = TextPrimary,
+                                height = 38.dp,
+                                horizontalPadding = 14.dp,
+                                fontSizeSp = 13f,
+                            )
+                            AppleCapsuleButton(
+                                text = "保存",
+                                onClick = { onUpdateHub(serverDraft.trim()); serverOpen = false },
+                                containerColor = BrandBlue,
+                                height = 38.dp,
+                                horizontalPadding = 18.dp,
+                                fontSizeSp = 13f,
+                            )
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = DividerGray)
+            InfoKvRow("本机名称", deviceModel)
+            HorizontalDivider(color = DividerGray)
+            Row(
+                modifier = Modifier.fillMaxWidth().clickable {
+                    clipboard.setText(AnnotatedString(localDeviceId))
+                    onToast("已复制设备标识")
+                },
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("设备标识", fontSize = 13.sp, color = TextSecondary)
+                Text(localDeviceId, fontSize = 13.sp, color = BrandBlue, fontWeight = FontWeight.Medium)
+            }
+        }
+
+        // Single Clean Logout Button
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = CardWhite,
+            shadowElevation = 1.dp,
+            modifier = Modifier.fillMaxWidth().height(48.dp).clickable { onLogout() }
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Text("退出登录", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFDC2626))
+            }
+        }
+    }
+
+    // Req 12: Personal Info Overview Sheet (Apple iOS style)
+    if (showProfileInfoDialog) {
+        AppleModalSheetDialog(
+            onDismiss = { showProfileInfoDialog = false },
+            title = "个人信息",
+            primaryLabel = "编辑资料",
+            onPrimary = {
+                showProfileInfoDialog = false
+                displayDraft = user?.displayName.orEmpty()
+                bioDraft = user?.bio.orEmpty()
+                avatarDraft = user?.avatar.orEmpty()
+                showEditProfileDialog = true
+            },
+            secondaryLabel = "关闭",
+            onSecondary = { showProfileInfoDialog = false },
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Box(
+                    modifier = Modifier.size(54.dp).clip(CircleShape).background(BrandBlueSoft),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (!user?.avatar.isNullOrBlank()) {
+                        Text(user?.avatar.orEmpty(), fontSize = 26.sp)
+                    } else {
+                        Text(
+                            (user?.displayName?.take(1) ?: "Q").uppercase(),
+                            fontSize = 21.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = BrandBlue
+                        )
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(user?.displayName ?: "Qlink 用户", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(if (isAdmin) "系统管理员" else "个人用户", fontSize = 12.sp, color = if (isAdmin) Color(0xFFD97706) else BrandBlue, fontWeight = FontWeight.Medium)
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0xFFF5F6FA),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                    InfoKvRow("账号", user?.username.orEmpty().ifBlank { "未设置" })
+                    HorizontalDivider(color = DividerGray)
+                    InfoKvRow("邮箱", user?.email.orEmpty().ifBlank { "未绑定" })
+                    HorizontalDivider(color = DividerGray)
+                    InfoKvRow("手机号", user?.phone.orEmpty().ifBlank { "未绑定" })
+                    HorizontalDivider(color = DividerGray)
+                    InfoKvRow("个人简介", user?.bio.orEmpty().ifBlank { "暂未填写个人简介" })
+                }
+            }
+            Surface(
+                onClick = {
+                    showProfileInfoDialog = false
+                    onScanQr()
+                },
+                shape = CircleShape,
+                color = BrandBlueSoft,
+                modifier = Modifier.fillMaxWidth().height(42.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, tint = BrandBlue, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("扫码授权电脑端登录", fontSize = 13.5.sp, color = BrandBlue, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+
+    // Req 12: Edit Personal Info Sheet (Apple iOS style)
+    if (showEditProfileDialog) {
+        val avatarPresets = listOf("😊", "🚀", "💻", "🎮", "🐱", "🦊", "🌟", "⚡")
+        AppleModalSheetDialog(
+            onDismiss = { if (!busy) showEditProfileDialog = false },
+            title = "编辑个人信息",
+            dismissOnClickOutside = !busy,
+            primaryLabel = if (busy) "保存中..." else "保存",
+            primaryEnabled = !busy && displayDraft.isNotBlank(),
+            onPrimary = {
+                scope.launch {
+                    busy = true
+                    runCatching {
+                        HubAccountClient.updateProfile(
+                            hubHttp = hubHttp,
+                            token = token,
+                            displayName = displayDraft.trim(),
+                            bio = bioDraft.trim(),
+                            avatar = avatarDraft.trim(),
+                        )
+                    }.onSuccess { updated ->
+                        onUserUpdated(updated, null)
+                        showEditProfileDialog = false
+                        onToast("个人资料已更新")
+                    }.onFailure { err ->
+                        onToast(err.message ?: "保存失败")
+                    }
+                    busy = false
+                }
+            },
+            secondaryLabel = "取消",
+            onSecondary = { if (!busy) showEditProfileDialog = false },
+        ) {
+            Text("选择头像", fontSize = 12.5.sp, color = TextSecondary, fontWeight = FontWeight.Medium)
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                avatarPresets.forEach { emoji ->
+                    val selected = avatarDraft == emoji
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(if (selected) BrandBlueSoft else Color(0xFFF3F4F6))
+                            .border(
+                                width = if (selected) 2.dp else 1.dp,
+                                color = if (selected) BrandBlue else Color.Transparent,
+                                shape = CircleShape
+                            )
+                            .clickable { avatarDraft = emoji },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(emoji, fontSize = 20.sp)
+                    }
+                }
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("昵称", fontSize = 12.sp, color = TextSecondary, fontWeight = FontWeight.Medium)
+                AppleTextField(
+                    value = displayDraft,
+                    onValueChange = { displayDraft = it },
+                    placeholder = "输入昵称",
+                )
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("个人简介", fontSize = 12.sp, color = TextSecondary, fontWeight = FontWeight.Medium)
+                AppleTextField(
+                    value = bioDraft,
+                    onValueChange = { bioDraft = it.take(80) },
+                    placeholder = "介绍一下自己吧...",
+                    singleLine = false,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FloatingPillTabBar(
+    activeTab: Int,
+    onSelectTab: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tabs = listOf(
+        0 to "设备",
+        1 to "协助",
+        2 to "文件",
+        3 to "我的",
+    )
+    var dragIndex by remember { mutableStateOf<Int?>(null) }
+    val visualIdx = (dragIndex ?: activeTab).coerceIn(0, tabs.lastIndex)
+
+    Surface(
+        modifier = modifier.fillMaxWidth().height(64.dp),
+        shape = RoundedCornerShape(999.dp),
+        color = Color(0xEAF0F4FC),
+        shadowElevation = 12.dp,
+        border = androidx.compose.foundation.BorderStroke(1.2.dp, Color(0xEEFFFFFF))
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 5.dp, vertical = 5.dp)
+                .pointerInput(tabs.size) {
+                    detectHorizontalDragGestures(
+                        onDragEnd = {
+                            dragIndex?.let { chosen ->
+                                dragIndex = null
+                                onSelectTab(chosen)
+                            }
+                        },
+                        onDragCancel = { dragIndex = null },
+                        onHorizontalDrag = { change, _ ->
+                            val itemW = (size.width.toFloat() / tabs.size).coerceAtLeast(1f)
+                            val idx = (change.position.x / itemW).toInt().coerceIn(0, tabs.lastIndex)
+                            dragIndex = idx
+                        }
+                    )
+                }
+        ) {
+            val itemWidth = maxWidth / tabs.size
+            val thumbOffset by animateDpAsState(
+                targetValue = itemWidth * visualIdx,
+                animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
+                label = "tab_thumb_x"
+            )
+            val thumbScaleX by animateFloatAsState(
+                targetValue = if (dragIndex != null) 1.05f else 1f,
+                animationSpec = spring(stiffness = Spring.StiffnessMedium),
+                label = "tab_thumb_sx"
+            )
+
+            // High-Contrast Sliding Frosted Glass Thumb ("滑块")
+            Surface(
+                modifier = Modifier
+                    .offset(x = thumbOffset)
+                    .width(itemWidth)
+                    .fillMaxHeight()
+                    .scale(scaleX = thumbScaleX, scaleY = 1f),
+                shape = RoundedCornerShape(999.dp),
+                color = Color(0xFAFFFFFF),
+                shadowElevation = 4.dp,
+                border = androidx.compose.foundation.BorderStroke(1.dp, Color.White)
+            ) {}
+
+            Row(modifier = Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+                tabs.forEach { (idx, label) ->
+                    val selected = visualIdx == idx
+                    val tint by animateColorAsState(
+                        if (selected) BrandBlue else TextPrimary.copy(alpha = 0.84f),
+                        animationSpec = tween(180),
+                        label = "tab_tint"
+                    )
+                    val iconScale by animateFloatAsState(
+                        if (selected) 1.07f else 1f,
+                        animationSpec = spring(stiffness = Spring.StiffnessMedium),
+                        label = "tab_scale"
+                    )
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { onSelectTab(idx) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                            Box(modifier = Modifier.scale(iconScale)) {
+                                when (idx) {
+                                    0 -> QlinkTabDevicesIcon(tint = tint, size = 21.dp)
+                                    1 -> QlinkTabAssistIcon(tint = tint, size = 19.dp)
+                                    2 -> QlinkTabFolderIcon(tint = tint, size = 21.dp)
+                                    else -> QlinkTabProfileIcon(tint = tint, size = 21.dp)
+                                }
+                            }
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                label,
+                                fontSize = 10.5.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = tint
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private val DEFAULT_DESKTOP_APPS_CATALOG: List<InstalledDesktopApp> = listOf(
+    InstalledDesktopApp("Everything", "Everything.exe"),
+    InstalledDesktopApp("Firefox 隐私浏览", "firefox.exe -private-window"),
+    InstalledDesktopApp("Firefox", "firefox.exe"),
+    InstalledDesktopApp("Google Chrome", "chrome.exe"),
+    InstalledDesktopApp("Microsoft Edge", "msedge.exe"),
+    InstalledDesktopApp("OBS Studio", "obs64.exe"),
+    InstalledDesktopApp("Tailscale", "tailscale-ipn.exe"),
+    InstalledDesktopApp("Visual Studio Installer", "vs_installer.exe"),
+    InstalledDesktopApp("WPS PDF", "wpspdf.exe"),
+    InstalledDesktopApp("WPS文字", "wps.exe"),
+    InstalledDesktopApp("WPS演示", "wpp.exe"),
+    InstalledDesktopApp("WPS表格", "et.exe"),
+)
+
+private fun loadSavedDesktopApps(prefs: android.content.SharedPreferences, key: String): List<InstalledDesktopApp> {
+    val raw = prefs.getString(key, null) ?: return emptyList()
+    return runCatching {
+        val arr = JSONArray(raw)
+        val list = mutableListOf<InstalledDesktopApp>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val name = o.optString("name", "")
+            val target = o.optString("target", "")
+            val icon = o.optString("icon", "")
+            if (name.isNotBlank() && target.isNotBlank()) {
+                list.add(InstalledDesktopApp(name, target, icon))
+            }
+        }
+        list
+    }.getOrDefault(emptyList())
+}
+
+private fun saveDesktopApps(prefs: android.content.SharedPreferences, key: String, apps: List<InstalledDesktopApp>) {
+    val arr = JSONArray()
+    apps.forEach { app ->
+        arr.put(
+            JSONObject()
+                .put("name", app.name)
+                .put("target", app.target)
+                .put("icon", app.icon)
+        )
+    }
+    prefs.edit().putString(key, arr.toString()).apply()
+}
+
+@Composable
+private fun DesktopAppIconView(app: InstalledDesktopApp, sizeDp: Int) {
+    val bitmap = remember(app.icon) {
+        if (app.icon.isBlank()) null
+        else runCatching {
+            val clean = app.icon.substringAfter("base64,", app.icon)
+            val bytes = Base64.decode(clean, Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+        }.getOrNull()
+    }
+    if (bitmap != null) {
+        Image(
+            bitmap = bitmap,
+            contentDescription = app.name,
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .size(sizeDp.dp)
+                .clip(RoundedCornerShape((sizeDp * 0.22f).dp))
+        )
+    } else {
+        val accent = remember(app.name) {
+            val n = app.name.lowercase()
+            when {
+                n.contains("everything") -> Color(0xFFF59E0B)
+                n.contains("firefox") -> Color(0xFFEA580C)
+                n.contains("chrome") -> Color(0xFF2563EB)
+                n.contains("edge") -> Color(0xFF0EA5E9)
+                n.contains("obs") -> Color(0xFF1F2937)
+                n.contains("tailscale") -> Color(0xFF111827)
+                n.contains("visual studio") -> Color(0xFF7C3AED)
+                n.contains("pdf") -> Color(0xFFDC2626)
+                n.contains("文字") -> Color(0xFF2563EB)
+                n.contains("演示") -> Color(0xFFEA580C)
+                n.contains("表格") -> Color(0xFF16A34A)
+                else -> BrandBlue
+            }
+        }
+        Box(
+            modifier = Modifier
+                .size(sizeDp.dp)
+                .clip(RoundedCornerShape((sizeDp * 0.24f).dp))
+                .background(accent),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = app.name.trim().take(1).uppercase().ifBlank { "A" },
+                color = Color.White,
+                fontSize = (sizeDp * 0.46f).sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+    }
+}
+
+private data class RecentConnectionItem(
+    val targetId: String,
+    val name: String,
+    val connectedAt: Long,
+)
+
+private fun loadRecentConnections(context: Context): List<RecentConnectionItem> {
+    val prefs = context.getSharedPreferences("qlink_recent_connections", Context.MODE_PRIVATE)
+    val raw = prefs.getString("items", null) ?: return emptyList()
+    return runCatching {
+        val arr = JSONArray(raw)
+        val out = mutableListOf<RecentConnectionItem>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val tid = o.optString("targetId", "")
+            val name = o.optString("name", tid)
+            val ts = o.optLong("connectedAt", 0L)
+            if (tid.isNotBlank()) out.add(RecentConnectionItem(tid, name, ts))
+        }
+        out
+    }.getOrDefault(emptyList())
+}
+
+private fun recordRecentConnection(context: Context, targetId: String, name: String) {
+    val cleanId = targetId.trim()
+    if (cleanId.isEmpty()) return
+    val current = loadRecentConnections(context).filterNot { it.targetId == cleanId }
+    val updated = (listOf(RecentConnectionItem(cleanId, name.ifBlank { cleanId }, System.currentTimeMillis())) + current).take(20)
+    saveRecentConnections(context, updated)
+}
+
+private fun removeRecentConnection(context: Context, targetId: String) {
+    val updated = loadRecentConnections(context).filterNot { it.targetId == targetId }
+    saveRecentConnections(context, updated)
+}
+
+private fun saveRecentConnections(context: Context, items: List<RecentConnectionItem>) {
+    val arr = JSONArray()
+    items.forEach { item ->
+        arr.put(
+            JSONObject()
+                .put("targetId", item.targetId)
+                .put("name", item.name)
+                .put("connectedAt", item.connectedAt)
+        )
+    }
+    context.getSharedPreferences("qlink_recent_connections", Context.MODE_PRIVATE)
+        .edit()
+        .putString("items", arr.toString())
+        .apply()
+}

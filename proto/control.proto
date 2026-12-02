@@ -1,0 +1,179 @@
+syntax = "proto3";
+package qlink.control;
+
+// 运行在 QUIC 多流之上的控制/输入/画质/遥测协议（全部由 QUIC TLS 1.3 E2EE 保护）
+
+enum VideoCodec {
+  VIDEO_CODEC_UNSPECIFIED = 0;
+  VIDEO_CODEC_H264 = 1;
+  VIDEO_CODEC_H265 = 2;
+  VIDEO_CODEC_AV1 = 3;
+  VIDEO_CODEC_RAW_BGRA_ZSTD = 4; // 调试/局域网零编码测试模式
+}
+
+enum ChromaFormat {
+  CHROMA_420 = 0;
+  CHROMA_444 = 1;
+}
+
+message Hello {
+  string client_version = 1;
+  string platform = 2;               // "windows" | "android" | "ios"
+  repeated VideoCodec codecs = 3;
+  bool supports_444 = 4;
+  uint32 max_fps = 5;
+  uint32 max_width = 6;
+  uint32 max_height = 7;
+}
+
+message CaptureConfig {
+  VideoCodec codec = 1;
+  ChromaFormat chroma = 2;
+  uint32 fps = 3;
+  uint32 max_bitrate_kbps = 4;
+  uint32 width = 5;                  // 0 表示跟随被控端原生分辨率
+  uint32 height = 6;
+  uint32 display_index = 7;
+}
+
+message InputEvent {
+  oneof event {
+    KeyEvent key = 1;
+    MouseMoveAbs mouse_abs = 2;
+    MouseMoveRel mouse_rel = 3;
+    MouseButton mouse_button = 4;
+    MouseWheel mouse_wheel = 5;
+    TextInput text_input = 6;
+    GamepadState gamepad = 7;
+  }
+}
+
+message KeyEvent {
+  uint32 vk_code = 1;                // Windows Virtual-Key 统一键码
+  uint32 scan_code = 2;
+  bool pressed = 3;
+}
+
+message MouseMoveAbs {
+  float x = 1;                       // 0.0 ~ 1.0 归一化坐标
+  float y = 2;
+}
+
+message MouseMoveRel {
+  int32 dx = 1;                      // FPS 相对位移
+  int32 dy = 2;
+}
+
+message MouseButton {
+  uint32 button = 1;                 // 1=Left, 2=Right, 3=Middle, 4=X1, 5=X2
+  bool pressed = 2;
+}
+
+message MouseWheel {
+  int32 dx = 1;
+  int32 dy = 2;
+}
+
+message TextInput {
+  string content = 1;                // 移动端输入法上屏文本（<=16KiB）
+}
+
+message GamepadState {
+  uint32 slot = 1;                   // 0..3
+  uint32 buttons = 2;                // XInput 16-bit mask
+  uint32 left_trigger = 3;           // 0..255
+  uint32 right_trigger = 4;          // 0..255
+  int32 left_x = 5;                  // -32768..32767
+  int32 left_y = 6;
+  int32 right_x = 7;
+  int32 right_y = 8;
+}
+
+message GamepadRumble {
+  uint32 slot = 1;
+  uint32 left_motor = 2;             // 0..255
+  uint32 right_motor = 3;            // 0..255
+}
+
+message CursorShape {
+  uint64 shape_id = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  int32 hot_x = 4;
+  int32 hot_y = 5;
+  bool visible = 6;
+  bytes rgba_or_png = 7;
+}
+
+// 接收端每 200ms 上报，驱动发送端 Governor 拥塞控制与自适应 FEC
+message TelemetryFeedback {
+  uint64 ts_ms = 1;
+  uint32 received_packets = 2;
+  uint32 lost_packets = 3;
+  uint32 fec_recovered_packets = 4;
+  float loss_percent = 5;
+  float rtt_ms = 6;
+  float jitter_ms = 7;
+  uint32 rendered_fps = 8;
+}
+
+message RequestIdr {
+  uint32 last_received_frame_id = 1;
+}
+
+message ClipboardSync {
+  uint64 seq = 1;
+  string text = 2;                   // UTF-8 剪贴板文本（上限 1MiB）
+  string source_id = 3;              // 来源设备 ID（防回环）
+}
+
+message AuthChallenge {
+  bool required = 1;
+  bytes salt = 2;
+  bytes nonce = 3;
+}
+
+message AuthResponse {
+  string proof_hex = 1;
+}
+
+enum HostActionKind {
+  HOST_ACTION_UNSPECIFIED = 0;
+  HOST_ACTION_LOCK_WORKSTATION = 1;
+  HOST_ACTION_SET_PRIVACY_SCREEN = 2;
+  HOST_ACTION_SET_HOST_MUTE = 3;
+  HOST_ACTION_SEND_WOL = 4;
+}
+
+message HostCommand {
+  HostActionKind action = 1;
+  bool enabled = 2;
+  string arg = 3;
+}
+
+message HostStatus {
+  bool auth_accepted = 1;
+  string auth_message = 2;
+  bool privacy_screen_active = 3;
+  bool host_muted = 4;
+  bool gamepad_driver_ready = 5;
+}
+
+message ControlMessage {
+  uint64 seq = 1;
+  uint64 ts_ms = 2;
+  oneof payload {
+    Hello hello = 10;
+    CaptureConfig capture_config = 11;
+    InputEvent input = 12;
+    GamepadRumble rumble = 13;
+    CursorShape cursor = 14;
+    TelemetryFeedback telemetry = 15;
+    RequestIdr request_idr = 16;
+    ClipboardSync clipboard = 17;
+    AuthChallenge auth_challenge = 18;
+    AuthResponse auth_response = 19;
+    HostCommand host_command = 20;
+    HostStatus host_status = 21;
+  }
+}

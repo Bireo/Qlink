@@ -1,0 +1,2578 @@
+use qlink_net::identity::DeviceIdentity;
+use qlink_net::nic::gather_physical_candidates;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use tauri::{AppHandle, Manager, RunEvent, State};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct AppState {
+    identity: DeviceIdentity,
+    identity_path: PathBuf,
+    assist_code: Mutex<String>,
+    host_proc: Mutex<Option<Child>>,
+    hub_proc: Mutex<Option<Child>>,
+    viewer_procs: Mutex<std::collections::HashMap<String, Child>>,
+    prevent_sleep: Mutex<bool>,
+    close_action: Mutex<String>,
+}
+
+#[derive(Serialize)]
+struct ProxyTestReport {
+    ok: bool,
+    latency_ms: u64,
+    detail: String,
+}
+
+#[derive(Serialize)]
+struct LocalDeviceInfo {
+    device_id: String,
+    hostname: String,
+    os_name: String,
+    lan_ips: Vec<String>,
+    identity_path: String,
+    host_running: bool,
+    local_hub_running: bool,
+    assist_code: String,
+    prevent_sleep: bool,
+}
+
+#[derive(Serialize)]
+struct SignedRequestHeaders {
+    timestamp: String,
+    nonce: String,
+    device_id: String,
+    pubkey_hex: String,
+    signature_hex: String,
+}
+
+fn build_signed_request_headers(
+    identity: &DeviceIdentity,
+    method: &str,
+    path: &str,
+    body_sha256: &str,
+) -> Result<SignedRequestHeaders, String> {
+    let m = method.trim().to_ascii_uppercase();
+    if !matches!(m.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS") {
+        return Err("非法 HTTP 方法".into());
+    }
+    let p = path.trim();
+    if !p.starts_with('/') || p.len() > 1024 || p.chars().any(|c| c.is_control()) {
+        return Err("非法 API 路径".into());
+    }
+    let body_hash = body_sha256.trim().to_ascii_lowercase();
+    if body_hash.len() != 64 || !body_hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("非法请求体 SHA-256 摘要".into());
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "系统时间异常".to_string())?
+        .as_secs()
+        .to_string();
+    let mut nonce_bytes = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce_bytes);
+    let nonce = hex::encode(nonce_bytes);
+    let canonical = format!("QLINK-SIG-V1\n{m}\n{p}\n{ts}\n{nonce}\n{body_hash}");
+    let sig = identity.sign(canonical.as_bytes());
+    Ok(SignedRequestHeaders {
+        timestamp: ts,
+        nonce,
+        device_id: identity.device_id.clone(),
+        pubkey_hex: hex::encode(identity.public_key_bytes()),
+        signature_hex: hex::encode(sig),
+    })
+}
+
+#[tauri::command]
+fn sign_api_request(
+    state: State<'_, AppState>,
+    method: String,
+    path: String,
+    body_sha256: String,
+) -> Result<SignedRequestHeaders, String> {
+    build_signed_request_headers(&state.identity, &method, &path, &body_sha256)
+}
+
+#[tauri::command]
+fn security_devtool_triggered(app: AppHandle, reason: String) {
+    let sanitized: String = reason
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect();
+    eprintln!("[QLINK-SECURITY] DevTools/tampering detected: {sanitized}");
+    #[cfg(not(debug_assertions))]
+    {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.hide();
+        }
+        app.exit(43);
+    }
+    #[cfg(debug_assertions)]
+    {
+        let _ = app;
+    }
+}
+
+#[derive(Deserialize)]
+struct HostLaunchOptions {
+    hub_ws_url: String,
+    assist_code: Option<String>,
+    auto_quality: Option<bool>,
+    fps: u32,
+    bitrate_kbps: u32,
+    privacy_screen: bool,
+    mute_host: bool,
+    clipboard: bool,
+    gamepad: bool,
+    software_encoder: bool,
+    file_transfer: Option<bool>,
+    allow_remote_assist: Option<bool>,
+    require_assist_code: Option<bool>,
+    download_dir: Option<String>,
+    proxy_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ViewerLaunchOptions {
+    hub_ws_url: String,
+    target_device_id: String,
+    assist_code: Option<String>,
+    force_relay: Option<bool>,
+    gamepad: Option<bool>,
+    mic: Option<bool>,
+    privacy_screen: Option<bool>,
+    mute_host: Option<bool>,
+    no_clipboard: Option<bool>,
+    view_only: Option<bool>,
+    forwards: Option<Vec<String>>,
+    keymap_json: Option<String>,
+    download_dir: Option<String>,
+    proxy_url: Option<String>,
+    fps: Option<u32>,
+    bitrate_kbps: Option<u32>,
+    auto_quality: Option<bool>,
+}
+
+/// Process-lifetime Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so daemon sidecars
+/// (`qlink-host-win.exe` / `qlink-hub.exe`) are automatically terminated by the Windows kernel if
+/// `qlink-desktop.exe` exits or is closed by an NSIS installer upgrade (zero orphaned file locks!).
+#[cfg(windows)]
+fn assign_child_to_kill_job(child: &Child) {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_op: u64,
+        write_op: u64,
+        other_op: u64,
+        read_bytes: u64,
+        write_bytes: u64,
+        other_bytes: u64,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInfo {
+        per_process_user_time: i64,
+        per_job_user_time: i64,
+        limit_flags: u32,
+        min_ws: usize,
+        max_ws: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInfo {
+        basic: JobObjectBasicLimitInfo,
+        io: IoCounters,
+        process_mem_limit: usize,
+        job_mem_limit: usize,
+        peak_process_mem: usize,
+        peak_job_mem: usize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            info_class: u32,
+            info: *const c_void,
+            len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+    }
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+    static JOB_HANDLE: OnceLock<usize> = OnceLock::new();
+    let job = *JOB_HANDLE.get_or_init(|| unsafe {
+        let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if h.is_null() {
+            return 0;
+        }
+        let mut info = JobObjectExtendedLimitInfo::default();
+        info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let _ = SetInformationJobObject(
+            h,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            &info as *const _ as *const c_void,
+            std::mem::size_of::<JobObjectExtendedLimitInfo>() as u32,
+        );
+        h as usize
+    });
+    if job != 0 {
+        unsafe {
+            let _ = AssignProcessToJobObject(job as *mut c_void, child.as_raw_handle());
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn assign_child_to_kill_job(_child: &Child) {}
+
+#[derive(Serialize)]
+struct RemoteDirEntry {
+    name: String,
+    is_dir: bool,
+    size: u64,
+}
+
+fn default_identity_path() -> PathBuf {
+    directories::ProjectDirs::from("io", "qlink", "Qlink")
+        .map(|d| d.config_dir().join("host-identity.json"))
+        .unwrap_or_else(|| PathBuf::from("qlink-host-identity.json"))
+}
+
+fn default_hub_data_path() -> PathBuf {
+    directories::ProjectDirs::from("io", "qlink", "Qlink")
+        .map(|d| d.data_local_dir().join("qlink-hub-data.json"))
+        .unwrap_or_else(|| PathBuf::from("qlink-hub-data.json"))
+}
+
+fn is_child_alive(slot: &Mutex<Option<Child>>) -> bool {
+    let mut guard = lock_unpoisoned(slot);
+    if let Some(child) = guard.as_mut() {
+        match child.try_wait() {
+            Ok(None) => return true,
+            _ => {
+                *guard = None;
+                return false;
+            }
+        }
+    }
+    false
+}
+
+fn kill_child(slot: &Mutex<Option<Child>>) {
+    let mut guard = lock_unpoisoned(slot);
+    if let Some(mut child) = guard.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn resolve_companion_bin(app: &AppHandle, base_name: &str) -> Result<PathBuf, String> {
+    let file_name = if cfg!(windows) && !base_name.ends_with(".exe") {
+        format!("{base_name}.exe")
+    } else {
+        base_name.to_string()
+    };
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(res_dir) = app.path().resource_dir() {
+        candidates.push(res_dir.join("bin").join(&file_name));
+        candidates.push(res_dir.join(&file_name));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("bin").join(&file_name));
+            candidates.push(dir.join(&file_name));
+        }
+    }
+    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+        candidates.push(PathBuf::from(&target_dir).join("release").join(&file_name));
+        candidates.push(PathBuf::from(&target_dir).join("debug").join(&file_name));
+    }
+    candidates.push(PathBuf::from(r"D:\Tool\qlink-target\release").join(&file_name));
+    candidates.push(PathBuf::from(r"D:\Tool\qlink-target\debug").join(&file_name));
+
+    for path in candidates {
+        if path.exists() {
+            return Ok(path);
+        }
+    }
+    Err(format!(
+        "找不到内置核心程序 {file_name}，请先运行 build-release.ps1 或重新安装完整安装包"
+    ))
+}
+
+fn hidden_cmd(bin: &PathBuf) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[derive(Serialize, Clone)]
+struct SystemProfile {
+    cpu: String,
+    gpu: String,
+    ram_gb: u32,
+    os_version: String,
+    screen: String,
+    lan_ip: String,
+    wallpaper_b64: String,
+}
+
+static CACHED_PROFILE: std::sync::OnceLock<SystemProfile> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn collect_windows_profile() -> SystemProfile {
+    let lan_ip = gather_physical_candidates(0)
+        .into_iter()
+        .find(|c| c.kind == 1)
+        .map(|c| c.addr.split(':').next().unwrap_or(&c.addr).to_string())
+        .unwrap_or_default();
+
+    // Single fast hidden PowerShell call using built-in .NET/WMI/System.Drawing (zero extra deps!)
+    let ps_script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$cpu = (Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0').ProcessorNameString
+if ($cpu) { $cpu = ($cpu -replace '\s+', ' ').Trim() }
+$gpus = @(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name | Where-Object { $_ -and $_ -notmatch 'Virtual|Parsec|Oray|DisplayLink' })
+$gpu = ($gpus | Where-Object { $_ -match 'NVIDIA|RTX|GTX|Radeon|RX' } | Select-Object -First 1)
+if (-not $gpu) { $gpu = ($gpus | Select-Object -First 1) }
+$cs = Get-CimInstance Win32_ComputerSystem
+$rawRam = if ($cs.TotalPhysicalMemory) { [math]::Ceiling($cs.TotalPhysicalMemory / 1GB) } else { 0 }
+$ram = if ($rawRam -ge 62 -and $rawRam -le 64) { 64 } elseif ($rawRam -ge 30 -and $rawRam -le 32) { 32 } elseif ($rawRam -ge 15 -and $rawRam -le 16) { 16 } elseif ($rawRam -ge 7 -and $rawRam -le 8) { 8 } else { [int]$rawRam }
+$cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+$prod = if ([int]$cv.CurrentBuildNumber -ge 22000) { 'Windows 11' } else { 'Windows 10' }
+$dispVer = if ($cv.DisplayVersion) { $cv.DisplayVersion } else { $cv.ReleaseId }
+$osVer = "$prod $dispVer".Trim()
+$vc = Get-CimInstance Win32_VideoController | Where-Object { $_.CurrentHorizontalResolution -gt 0 } | Select-Object -First 1
+$screen = if ($vc) { "$($vc.CurrentHorizontalResolution) x $($vc.CurrentVerticalResolution) @ $($vc.CurrentRefreshRate)Hz" } else { '' }
+
+$wpB64 = ''
+$wpPath = (Get-ItemProperty 'HKCU:\Control Panel\Desktop').WallPaper
+if (-not $wpPath -or -not (Test-Path $wpPath)) {
+  $wpPath = Join-Path $env:APPDATA 'Microsoft\Windows\Themes\TranscodedWallpaper'
+}
+if ($wpPath -and (Test-Path $wpPath)) {
+  Add-Type -AssemblyName System.Drawing
+  $src = [System.Drawing.Image]::FromFile($wpPath)
+  $tw = 768; $th = 432
+  $bmp = New-Object System.Drawing.Bitmap($tw, $th)
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+  $scale = [math]::Max($tw / $src.Width, $th / $src.Height)
+  $sw = [int]($src.Width * $scale); $sh = [int]($src.Height * $scale)
+  $ox = [int](($tw - $sw) / 2); $oy = [int](($th - $sh) / 2)
+  $g.DrawImage($src, $ox, $oy, $sw, $sh)
+  $ms = New-Object System.IO.MemoryStream
+  $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
+  $ep = New-Object System.Drawing.Imaging.EncoderParameters(1)
+  $ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]82)
+  $bmp.Save($ms, $codec, $ep)
+  $wpB64 = 'data:image/jpeg;base64,' + [Convert]::ToBase64String($ms.ToArray())
+  $g.Dispose(); $bmp.Dispose(); $src.Dispose(); $ms.Dispose()
+}
+@{ cpu = "$cpu"; gpu = "$gpu"; ram_gb = $ram; os_version = "$osVer"; screen = "$screen"; wallpaper_b64 = "$wpB64" } | ConvertTo-Json -Compress
+"#;
+
+    let mut cmd = Command::new("powershell");
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script]);
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                return SystemProfile {
+                    cpu: v["cpu"].as_str().unwrap_or("").to_string(),
+                    gpu: v["gpu"].as_str().unwrap_or("").to_string(),
+                    ram_gb: v["ram_gb"].as_u64().unwrap_or(0) as u32,
+                    os_version: v["os_version"].as_str().unwrap_or("Windows").to_string(),
+                    screen: v["screen"].as_str().unwrap_or("").to_string(),
+                    lan_ip,
+                    wallpaper_b64: v["wallpaper_b64"].as_str().unwrap_or("").to_string(),
+                };
+            }
+        }
+    }
+    SystemProfile {
+        cpu: String::new(),
+        gpu: String::new(),
+        ram_gb: 0,
+        os_version: "Windows".into(),
+        screen: String::new(),
+        lan_ip,
+        wallpaper_b64: String::new(),
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct InstalledDesktopApp {
+    name: String,
+    target: String,
+    icon: String,
+}
+
+#[cfg(windows)]
+static CACHED_APPS: std::sync::OnceLock<Vec<InstalledDesktopApp>> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn scan_windows_desktop_apps() -> Vec<InstalledDesktopApp> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let ps = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.Drawing
+$wsh = New-Object -ComObject WScript.Shell
+$roots = @(
+  "$env:ProgramData\Microsoft\Windows\Start Menu\Programs",
+  "$env:APPDATA\Microsoft\Windows\Start Menu\Programs",
+  [Environment]::GetFolderPath('Desktop'),
+  [Environment]::GetFolderPath('CommonDesktopDirectory')
+) | Where-Object { $_ -and (Test-Path $_) }
+$seen = @{}
+$items = New-Object System.Collections.ArrayList
+foreach ($root in $roots) {
+  Get-ChildItem -Path $root -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+    $name = [IO.Path]::GetFileNameWithoutExtension($_.Name).Trim()
+    if (-not $name -or $name -match '(?i)(uninstall|卸载|readme|help|manual|website|license|documentation|changelog)') { return }
+    $key = $name.ToLowerInvariant()
+    if ($seen.ContainsKey($key)) { return }
+    try {
+      $sc = $wsh.CreateShortcut($_.FullName)
+      $target = $sc.TargetPath
+      if (-not $target -or -not (Test-Path $target)) { return }
+      if (-not ($target.ToLowerInvariant().EndsWith('.exe'))) { return }
+      $seen[$key] = $true
+      $iconB64 = ''
+      try {
+        $ico = [System.Drawing.Icon]::ExtractAssociatedIcon($target)
+        if ($ico) {
+          $bmp = New-Object System.Drawing.Bitmap(32, 32)
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+          $g.DrawImage($ico.ToBitmap(), 0, 0, 32, 32)
+          $g.Dispose()
+          $ms = New-Object System.IO.MemoryStream
+          $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+          $b64 = [Convert]::ToBase64String($ms.ToArray())
+          if ($b64.Length -le 7600) { $iconB64 = 'data:image/png;base64,' + $b64 }
+          $ms.Dispose(); $bmp.Dispose(); $ico.Dispose()
+        }
+      } catch {}
+      [void]$items.Add([PSCustomObject]@{ name = $name; target = $target; icon = $iconB64 })
+    } catch {}
+  }
+}
+$sorted = $items | Sort-Object name | Select-Object -First 80
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+ConvertTo-Json -InputObject @($sorted) -Compress
+"#;
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    if let Ok(o) = out {
+        if o.status.success() {
+            let txt = String::from_utf8_lossy(&o.stdout);
+            let trimmed = txt.trim();
+            if let Ok(apps) = serde_json::from_str::<Vec<InstalledDesktopApp>>(trimmed) {
+                return apps;
+            }
+        }
+    }
+    Vec::new()
+}
+
+#[tauri::command]
+async fn list_installed_desktop_apps() -> Vec<InstalledDesktopApp> {
+    #[cfg(windows)]
+    {
+        return tauri::async_runtime::spawn_blocking(|| {
+            CACHED_APPS.get_or_init(scan_windows_desktop_apps).clone()
+        })
+        .await
+        .unwrap_or_default();
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+#[tauri::command]
+fn launch_local_desktop_app(target: String) -> Result<(), String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.len() > 260 {
+        return Err("无效的应用路径".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let path = std::path::Path::new(trimmed);
+        if path.exists() {
+            Command::new(path)
+                .spawn()
+                .map_err(|e| format!("启动应用失败: {e}"))?;
+            return Ok(());
+        }
+        Command::new("cmd.exe")
+            .args(["/C", "start", "", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("启动应用失败: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = trimmed;
+        Err("当前系统暂不支持直接启动桌面应用".into())
+    }
+}
+
+#[tauri::command]
+async fn get_system_profile() -> SystemProfile {
+    #[cfg(windows)]
+    {
+        return tauri::async_runtime::spawn_blocking(|| {
+            CACHED_PROFILE.get_or_init(collect_windows_profile).clone()
+        })
+        .await
+        .unwrap_or_else(|_| SystemProfile {
+            cpu: String::new(),
+            gpu: String::new(),
+            ram_gb: 0,
+            os_version: "Windows".into(),
+            screen: String::new(),
+            lan_ip: String::new(),
+            wallpaper_b64: String::new(),
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        SystemProfile {
+            cpu: String::new(),
+            gpu: String::new(),
+            ram_gb: 0,
+            os_version: std::env::consts::OS.to_string(),
+            screen: String::new(),
+            lan_ip: String::new(),
+            wallpaper_b64: String::new(),
+        }
+    }
+}
+
+#[tauri::command]
+fn get_local_device_info(state: State<'_, AppState>) -> LocalDeviceInfo {
+    let hostname = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "Windows-PC".into());
+    let lan_ips: Vec<String> = gather_physical_candidates(0)
+        .into_iter()
+        .filter(|c| c.kind == 1) // CandidateKind::LanIpv4
+        .map(|c| c.addr.split(':').next().unwrap_or(&c.addr).to_string())
+        .collect();
+
+    LocalDeviceInfo {
+        device_id: state.identity.device_id.clone(),
+        hostname,
+        os_name: std::env::consts::OS.to_string(),
+        lan_ips,
+        identity_path: state.identity_path.to_string_lossy().into_owned(),
+        host_running: is_child_alive(&state.host_proc),
+        local_hub_running: is_child_alive(&state.hub_proc),
+        assist_code: lock_unpoisoned(&state.assist_code).clone(),
+        prevent_sleep: *lock_unpoisoned(&state.prevent_sleep),
+    }
+}
+
+#[tauri::command]
+fn refresh_assist_code(state: State<'_, AppState>) -> String {
+    let next = qlink_advanced::assist_auth::generate_random_code();
+    *lock_unpoisoned(&state.assist_code) = next.clone();
+    persist_assist_code(&next);
+    next
+}
+
+#[tauri::command]
+fn set_assist_code(state: State<'_, AppState>, code: String) -> Result<String, String> {
+    let cleaned = validate_assist_code(&code)?;
+    *lock_unpoisoned(&state.assist_code) = cleaned.clone();
+    persist_assist_code(&cleaned);
+    Ok(cleaned)
+}
+
+fn assist_code_path() -> PathBuf {
+    default_identity_path().with_file_name("assist-code.txt")
+}
+
+/// Loads the persisted assistance code so it survives restarts and app updates
+/// (stored next to the device identity in the per-user config dir, not in the
+/// install dir or WebView storage, both of which can be wiped by an updater).
+fn load_or_create_assist_code() -> String {
+    let path = assist_code_path();
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(code) = validate_assist_code(&raw) {
+            return code;
+        }
+    }
+    let code = qlink_advanced::assist_auth::generate_random_code();
+    persist_assist_code(&code);
+    code
+}
+
+fn persist_assist_code(code: &str) {
+    let path = assist_code_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, code).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn validate_ws_url(url: &str) -> Result<&str, String> {
+    let trimmed = url.trim();
+    if trimmed.len() > 512
+        || !(trimmed.starts_with("ws://") || trimmed.starts_with("wss://"))
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("无效的服务器地址".into());
+    }
+    let after_scheme = trimmed
+        .strip_prefix("wss://")
+        .or_else(|| trimmed.strip_prefix("ws://"))
+        .unwrap_or("");
+    let host_part = after_scheme.split('/').next().unwrap_or("");
+    if host_part.is_empty() || host_part.starts_with('-') {
+        return Err("无效的服务器主机名".into());
+    }
+    Ok(trimmed)
+}
+
+fn validate_device_id(raw: &str) -> Result<String, String> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty()
+        || cleaned.len() > 64
+        || cleaned.starts_with('-')
+        || !cleaned
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("无效的设备 ID 格式".into());
+    }
+    Ok(cleaned.to_string())
+}
+
+fn validate_session_id(raw: &str) -> Result<String, String> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty() {
+        return Ok("main".to_string());
+    }
+    if cleaned.len() > 32
+        || cleaned.starts_with('-')
+        || !cleaned
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("无效的终端会话名称".into());
+    }
+    Ok(cleaned.to_string())
+}
+
+/// Accepts human formats such as `511-523` / ` 511 523 ` (the format produced by
+/// `generate_random_code`) and returns the canonical form used for hashing:
+/// dashes/whitespace stripped, ASCII uppercase, 4~16 alphanumerics.
+fn validate_assist_code(raw: &str) -> Result<String, String> {
+    if raw.len() > 64 {
+        return Err("安全码需为 4~16 位字母或数字".into());
+    }
+    let cleaned = qlink_advanced::assist_auth::normalize_code(raw);
+    if cleaned.len() < 4
+        || cleaned.len() > 16
+        || !cleaned.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return Err("安全码需为 4~16 位字母或数字".into());
+    }
+    Ok(cleaned)
+}
+
+fn validate_optional_assist_code(raw: &Option<String>) -> Result<Option<String>, String> {
+    match raw {
+        Some(c) if !c.trim().is_empty() => Ok(Some(validate_assist_code(c)?)),
+        _ => Ok(None),
+    }
+}
+
+fn validate_forward_spec(spec: &str) -> Result<String, String> {
+    let cleaned = spec.trim();
+    if cleaned.is_empty()
+        || cleaned.len() > 128
+        || cleaned.starts_with('-')
+        || cleaned.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("无效的端口映射规则".into());
+    }
+    let parts: Vec<&str> = cleaned.split(':').collect();
+    if parts.len() != 3 {
+        return Err("端口映射规则格式应为 本地端口:远端主机:远端端口".into());
+    }
+    let local_port: u16 = parts[0]
+        .parse()
+        .map_err(|_| "无效的本地端口号".to_string())?;
+    let remote_port: u16 = parts[2]
+        .parse()
+        .map_err(|_| "无效的远端端口号".to_string())?;
+    if local_port == 0 || remote_port == 0 {
+        return Err("端口号必须在 1~65535 之间".into());
+    }
+    let host = parts[1];
+    if host.is_empty()
+        || host.starts_with('-')
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return Err("无效的远端映射主机地址".into());
+    }
+    Ok(cleaned.to_string())
+}
+
+fn validate_path_arg(raw: &str, label: &str) -> Result<String, String> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty()
+        || cleaned.len() > 1024
+        || cleaned.starts_with('-')
+        || cleaned.chars().any(|c| c.is_control())
+    {
+        return Err(format!("无效的{label}"));
+    }
+    Ok(cleaned.to_string())
+}
+
+fn validate_public_host(raw: &str) -> Result<String, String> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty()
+        || cleaned.len() > 253
+        || cleaned.starts_with('-')
+        || !cleaned
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+    {
+        return Err("无效的公网/局域网主机地址".into());
+    }
+    Ok(cleaned.to_string())
+}
+
+fn validate_mac_spec(raw: &str) -> Result<String, String> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty()
+        || cleaned.len() > 64
+        || cleaned.starts_with('-')
+        || cleaned.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("无效的 MAC 地址格式".into());
+    }
+    let (mac_part, target_opt) = match cleaned.split_once('@') {
+        Some((m, t)) => (m, Some(t)),
+        None => (cleaned, None),
+    };
+    let octets: Vec<&str> = if mac_part.contains(':') {
+        mac_part.split(':').collect()
+    } else if mac_part.contains('-') {
+        mac_part.split('-').collect()
+    } else {
+        return Err("MAC 地址应为 XX:XX:XX:XX:XX:XX 格式".into());
+    };
+    if octets.len() != 6
+        || !octets
+            .iter()
+            .all(|o| o.len() == 2 && o.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Err("MAC 地址应为 6 组两位十六进制数".into());
+    }
+    if let Some(target) = target_opt {
+        if target.is_empty()
+            || !target
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-'))
+        {
+            return Err("无效的 WoL 目标地址".into());
+        }
+    }
+    Ok(cleaned.to_string())
+}
+
+fn apply_windows_prevent_sleep(enabled: bool) {
+    #[cfg(windows)]
+    {
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+        extern "system" {
+            fn SetThreadExecutionState(es_flags: u32) -> u32;
+        }
+        let flags = if enabled {
+            ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        unsafe {
+            let _ = SetThreadExecutionState(flags);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+    }
+}
+
+#[tauri::command]
+fn set_prevent_sleep(state: State<'_, AppState>, enabled: bool) -> Result<bool, String> {
+    apply_windows_prevent_sleep(enabled);
+    *lock_unpoisoned(&state.prevent_sleep) = enabled;
+    Ok(enabled)
+}
+
+fn validate_close_action_value(raw: &str) -> Result<&'static str, String> {
+    match raw.trim() {
+        "minimize" => Ok("minimize"),
+        "quit" => Ok("quit"),
+        _ => Err("无效的窗口关闭策略".into()),
+    }
+}
+
+#[tauri::command]
+fn set_close_action(state: State<'_, AppState>, action: String) -> Result<(), String> {
+    let valid = validate_close_action_value(&action)?;
+    *lock_unpoisoned(&state.close_action) = valid.to_string();
+    Ok(())
+}
+
+fn parse_validated_proxy_host_port(url: &str) -> Result<(String, u16), String> {
+    let cleaned = url.trim();
+    if cleaned.is_empty()
+        || cleaned.len() > 384
+        || cleaned.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("无效的代理地址格式".into());
+    }
+    let rest = cleaned
+        .strip_prefix("http://")
+        .or_else(|| cleaned.strip_prefix("socks5://"))
+        .ok_or_else(|| "代理仅支持 http:// 或 socks5:// 协议".to_string())?;
+    let host_port = match rest.rfind('@') {
+        Some(idx) => &rest[idx + 1..],
+        None => rest,
+    };
+    let host_port = host_port.split('/').next().unwrap_or(host_port);
+    let (host, port_s) = if let Some(stripped) = host_port.strip_prefix('[') {
+        let end = stripped
+            .find("]:")
+            .ok_or_else(|| "IPv6 代理地址需包含端口".to_string())?;
+        (&stripped[..end], &stripped[end + 2..])
+    } else {
+        host_port
+            .rsplit_once(':')
+            .ok_or_else(|| "代理地址需包含端口".to_string())?
+    };
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('-')
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+    {
+        return Err("代理主机名包含非法字符".into());
+    }
+    let port: u16 = port_s.parse().map_err(|_| "代理端口无效".to_string())?;
+    if port == 0 {
+        return Err("代理端口不能为 0".into());
+    }
+    Ok((host.to_string(), port))
+}
+
+fn validate_optional_proxy_url(raw: &Option<String>) -> Result<Option<String>, String> {
+    match raw {
+        None => Ok(None),
+        Some(s) if s.trim().is_empty() => Ok(None),
+        Some(s) => {
+            let _ = parse_validated_proxy_host_port(s)?;
+            Ok(Some(s.trim().to_string()))
+        }
+    }
+}
+
+fn validate_optional_keymap_json(raw: &Option<String>) -> Result<Option<String>, String> {
+    match raw {
+        None => Ok(None),
+        Some(s) if s.trim().is_empty() => Ok(None),
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.len() > 16_384 || trimmed.contains('\0') {
+                return Err("快捷键配置体积或字符非法".into());
+            }
+            let val: serde_json::Value =
+                serde_json::from_str(trimmed).map_err(|_| "快捷键配置 JSON 无效".to_string())?;
+            if !val.is_object() {
+                return Err("快捷键配置根节点必须为对象".into());
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+    }
+}
+
+fn ensure_safe_user_folder(raw: &str) -> Result<PathBuf, String> {
+    let pb = validate_local_folder_for_open(raw)?;
+    if !pb.exists() {
+        let lower = pb.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        if lower.starts_with(r"c:\windows")
+            || lower.starts_with(r"c:\program files")
+            || lower.starts_with(r"c:\system volume information")
+        {
+            return Err("不允许在系统受保护目录下创建文件夹".into());
+        }
+        std::fs::create_dir_all(&pb).map_err(|e| format!("无法创建下载目录: {e}"))?;
+    }
+    Ok(pb)
+}
+
+#[tauri::command]
+fn ensure_local_folder(path: String) -> Result<String, String> {
+    let pb = ensure_safe_user_folder(&path)?;
+    Ok(pb.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn get_default_download_dir() -> String {
+    let dir = directories::UserDirs::new()
+        .and_then(|u| u.download_dir().map(|d| d.join("Qlink")))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public\Downloads\Qlink"));
+    dir.to_string_lossy().into_owned()
+}
+
+fn validate_local_folder_for_open(raw: &str) -> Result<PathBuf, String> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty()
+        || cleaned.len() > 512
+        || cleaned.starts_with('-')
+        || cleaned.chars().any(|c| c.is_control())
+    {
+        return Err("无效的目录路径".into());
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    // Reject URI schemes & Windows shell namespace handlers
+    if lower.contains("://")
+        || lower.starts_with("shell:")
+        || lower.starts_with("ms-")
+        || lower.starts_with("\\\\")
+    {
+        return Err("不允许打开非本地目录路径".into());
+    }
+    let pb = PathBuf::from(cleaned);
+    if !pb.is_absolute() {
+        return Err("请输入绝对目录路径".into());
+    }
+    if pb
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("目录路径不允许包含上级跳转 (..)".into());
+    }
+    Ok(pb)
+}
+
+fn sanitize_remote_entry_name(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+#[tauri::command]
+fn open_local_folder(path: String) -> Result<(), String> {
+    let pb = ensure_safe_user_folder(&path)?;
+    let canonical = pb
+        .canonicalize()
+        .map_err(|e| format!("无法解析目录路径: {e}"))?;
+    if !canonical.is_dir() {
+        return Err("目标路径不是文件夹".into());
+    }
+    // Strip Windows extended-length prefix \\?\ for explorer.exe
+    let display_path = canonical.to_string_lossy();
+    let explorer_target = display_path.strip_prefix(r"\\?\").unwrap_or(&display_path);
+    #[cfg(windows)]
+    {
+        Command::new("explorer.exe")
+            .arg(explorer_target)
+            .spawn()
+            .map_err(|e| format!("无法打开资源管理器: {e}"))?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = explorer_target;
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct LocalDirResult {
+    path: String,
+    entries: Vec<RemoteDirEntry>,
+}
+
+#[tauri::command]
+fn list_local_dir(local_dir: String) -> Result<LocalDirResult, String> {
+    let trimmed = local_dir.trim();
+    if trimmed.contains('\0') || trimmed.chars().any(|c| c.is_control()) {
+        return Err("本地目录路径包含非法字符".into());
+    }
+
+    let upper = trimmed.to_ascii_uppercase();
+    if upper == "DRIVES" {
+        let mut entries = Vec::new();
+        #[cfg(windows)]
+        {
+            for letter in b'A'..=b'Z' {
+                let root = format!("{}:\\", letter as char);
+                if std::path::Path::new(&root).exists() {
+                    entries.push(RemoteDirEntry {
+                        name: root,
+                        is_dir: true,
+                        size: 0,
+                    });
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            entries.push(RemoteDirEntry {
+                name: "/".into(),
+                is_dir: true,
+                size: 0,
+            });
+        }
+        return Ok(LocalDirResult {
+            path: "DRIVES".into(),
+            entries,
+        });
+    }
+
+    let target: PathBuf = match upper.as_str() {
+        "" | "DOWNLOADS" => directories::UserDirs::new()
+            .and_then(|u| u.download_dir().map(|p| p.to_path_buf()))
+            .or_else(|| directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from(".")),
+        "DESKTOP" => directories::UserDirs::new()
+            .and_then(|u| u.desktop_dir().map(|p| p.to_path_buf()))
+            .or_else(|| directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from(".")),
+        "DOCUMENTS" => directories::UserDirs::new()
+            .and_then(|u| u.document_dir().map(|p| p.to_path_buf()))
+            .or_else(|| directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from(".")),
+        "~" | "HOME" => directories::UserDirs::new()
+            .map(|u| u.home_dir().to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(".")),
+        _ => validate_local_folder_for_open(trimmed)?,
+    };
+
+    if !target.exists() || !target.is_dir() {
+        return Err(format!("目录不存在或无法访问：{}", target.to_string_lossy()));
+    }
+
+    let rd = std::fs::read_dir(&target).map_err(|e| format!("读取本地目录失败: {e}"))?;
+    let mut entries = Vec::new();
+    for item in rd.flatten() {
+        let name = item.file_name().to_string_lossy().to_string();
+        if name.is_empty() || name.starts_with("desktop.ini") {
+            continue;
+        }
+        let meta = match item.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        entries.push(RemoteDirEntry {
+            name,
+            is_dir: meta.is_dir(),
+            size: if meta.is_dir() { 0 } else { meta.len() },
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    Ok(LocalDirResult {
+        path: target.to_string_lossy().to_string(),
+        entries,
+    })
+}
+
+#[tauri::command]
+async fn pick_local_files() -> Result<Vec<String>, String> {
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(|| {
+            let ps = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = '选择要传输的文件'
+$dlg.Multiselect = $true
+$dlg.Filter = '所有文件 (*.*)|*.*'
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+  $dlg.FileNames | ConvertTo-Json -Compress
+} else {
+  '[]'
+}
+"#;
+            let mut cmd = Command::new("powershell");
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-STA",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                ps,
+            ]);
+            let out = cmd.output().map_err(|e| format!("无法打开文件选择框: {e}"))?;
+            if !out.status.success() {
+                return Err("打开文件选择框失败".into());
+            }
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if text.is_empty() || text == "[]" {
+                return Ok(Vec::new());
+            }
+            if let Ok(arr) = serde_json::from_str::<Vec<String>>(&text) {
+                Ok(arr)
+            } else if let Ok(single) = serde_json::from_str::<String>(&text) {
+                Ok(vec![single])
+            } else {
+                Ok(Vec::new())
+            }
+        })
+        .await
+        .map_err(|e| format!("文件选择任务异常: {e}"))?
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+async fn get_local_mac_addresses() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(|| {
+            let ps = r#"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.MacAddress } | ForEach-Object { "$($_.Name)|$($_.MacAddress -replace '-',':')|$($_.Status)" }) -join "`n""#;
+            let mut cmd = Command::new("powershell");
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps]);
+            if let Ok(out) = cmd.output() {
+                if out.status.success() {
+                    return String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+            }
+            Vec::new()
+        })
+        .await
+        .unwrap_or_default()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+#[tauri::command]
+fn toggle_window_visibility(app: AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let visible = win.is_visible().unwrap_or(true);
+        if visible {
+            win.hide().map_err(|e| format!("隐藏窗口失败: {e}"))?;
+            return Ok(false);
+        } else {
+            let _ = win.unminimize();
+            win.show().map_err(|e| format!("显示窗口失败: {e}"))?;
+            let _ = win.set_focus();
+            return Ok(true);
+        }
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+fn get_autostart() -> bool {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("reg");
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "Qlink",
+        ]);
+        return cmd.output().map(|o| o.status.success()).unwrap_or(false);
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[tauri::command]
+fn set_autostart(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("reg");
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        if enabled {
+            let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径: {e}"))?;
+            let val = format!("\"{}\"", exe.to_string_lossy());
+            cmd.args([
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "Qlink",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &val,
+                "/f",
+            ]);
+        } else {
+            cmd.args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "Qlink",
+                "/f",
+            ]);
+        }
+        let out = cmd.output().map_err(|e| format!("更新开机启动失败: {e}"))?;
+        if enabled && !out.status.success() {
+            return Err("无法写入开机启动项".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod win_chrome {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+
+    #[repr(C)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct DwmMargins {
+        cx_left_width: i32,
+        cx_right_width: i32,
+        cy_top_height: i32,
+        cy_bottom_height: i32,
+    }
+
+    type WndProcFn = unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize;
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+        fn DwmExtendFrameIntoClientArea(hwnd: *mut c_void, p_mar_inset: *const DwmMargins) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateSolidBrush(color: u32) -> *mut c_void;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongPtrW(hwnd: *mut c_void, n_index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: *mut c_void, n_index: i32, dw_new_long: isize) -> isize;
+        fn SetClassLongPtrW(hwnd: *mut c_void, n_index: i32, dw_new_long: isize) -> isize;
+        fn CallWindowProcW(
+            lp_prev_wnd_func: WndProcFn,
+            hwnd: *mut c_void,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
+        fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn EnumChildWindows(
+            hwnd_parent: *mut c_void,
+            lp_enum_func: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+        fn GetClientRect(hwnd: *mut c_void, lp_rect: *mut WinRect) -> i32;
+        fn FillRect(hdc: *mut c_void, lprc: *const WinRect, hbr: *mut c_void) -> i32;
+        fn IsZoomed(hwnd: *mut c_void) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            hwnd_insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+        fn RedrawWindow(
+            hwnd: *mut c_void,
+            lprc_update: *const c_void,
+            hrgn_update: *mut c_void,
+            flags: u32,
+        ) -> i32;
+    }
+
+    // COLORREF = 0x00BBGGRR: dark #14161b -> 0x001b1614, light #f5f6f8 -> 0x00f8f6f5
+    const COLORREF_DARK_BG: u32 = 0x001b_1614;
+    const COLORREF_LIGHT_BG: u32 = 0x00f8_f6f5;
+    const COLORREF_LIGHT_BORDER: u32 = 0x00e4_dfe0;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+    const GWL_EXSTYLE: i32 = -20;
+    const GWLP_WNDPROC: i32 = -4;
+    const GCLP_HBRBACKGROUND: i32 = -10;
+
+    const WS_EX_WINDOWEDGE: isize = 0x0000_0100;
+    const WS_EX_CLIENTEDGE: isize = 0x0000_0200;
+    const WS_EX_STATICEDGE: isize = 0x0002_0000;
+
+    const WM_SIZE: u32 = 0x0005;
+    const WM_ERASEBKGND: u32 = 0x0014;
+    const WM_NCCALCSIZE: u32 = 0x0083;
+    const WM_NCPAINT: u32 = 0x0085;
+    const WM_NCACTIVATE: u32 = 0x0086;
+    const SIZE_MAXIMIZED: usize = 2;
+
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+
+    const RDW_INVALIDATE: u32 = 0x0001;
+    const RDW_ERASE: u32 = 0x0004;
+    const RDW_ALLCHILDREN: u32 = 0x0080;
+    const RDW_UPDATENOW: u32 = 0x0100;
+    const RDW_FRAME: u32 = 0x0400;
+
+    static IS_DARK: AtomicBool = AtomicBool::new(true);
+    static DARK_BRUSH: AtomicIsize = AtomicIsize::new(0);
+    static LIGHT_BRUSH: AtomicIsize = AtomicIsize::new(0);
+    static SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
+    static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+
+    unsafe fn theme_brush(dark: bool) -> *mut c_void {
+        let slot = if dark { &DARK_BRUSH } else { &LIGHT_BRUSH };
+        let existing = slot.load(Ordering::Acquire);
+        if existing != 0 {
+            return existing as *mut c_void;
+        }
+        let created = CreateSolidBrush(if dark {
+            COLORREF_DARK_BG
+        } else {
+            COLORREF_LIGHT_BG
+        });
+        if !created.is_null() {
+            slot.store(created as isize, Ordering::Release);
+        }
+        created
+    }
+
+    unsafe extern "system" fn paint_child_bg_proc(child_hwnd: *mut c_void, lparam: isize) -> i32 {
+        if lparam != 0 {
+            SetClassLongPtrW(child_hwnd, GCLP_HBRBACKGROUND, lparam);
+        }
+        1
+    }
+
+    unsafe extern "system" fn frameless_wndproc(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        let orig_ptr = ORIG_WNDPROC.load(Ordering::Acquire);
+        let call_orig = |wp: usize, lp: isize| -> isize {
+            if orig_ptr != 0 {
+                let orig: WndProcFn = std::mem::transmute(orig_ptr);
+                CallWindowProcW(orig, hwnd, msg, wp, lp)
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        };
+
+        match msg {
+            WM_NCCALCSIZE => {
+                // Maximized windows delegate to tao so client_rect clamps cleanly to monitor rcWork;
+                // Restored/normal windows force 0px non-client area on all 4 edges (eliminating white rim).
+                if IsZoomed(hwnd) != 0 {
+                    call_orig(wparam, lparam)
+                } else {
+                    0
+                }
+            }
+            WM_NCPAINT => 0,
+            WM_NCACTIVATE => {
+                // lParam = -1 preserves tao focus tracking while preventing Win32 non-client border repaint
+                call_orig(wparam, -1)
+            }
+            WM_ERASEBKGND => {
+                let brush = theme_brush(IS_DARK.load(Ordering::Acquire));
+                if !brush.is_null() && wparam != 0 {
+                    let mut rc = WinRect {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    if GetClientRect(hwnd, &mut rc) != 0 {
+                        FillRect(wparam as *mut c_void, &rc, brush);
+                        return 1;
+                    }
+                }
+                call_orig(wparam, lparam)
+            }
+            WM_SIZE => {
+                // Square corners when maximized; hardware DWM rounded corners when restored
+                let corner_pref: u32 = if wparam == SIZE_MAXIMIZED { 1 } else { 2 };
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    33,
+                    &corner_pref as *const _ as *const c_void,
+                    4,
+                );
+                call_orig(wparam, lparam)
+            }
+            _ => call_orig(wparam, lparam),
+        }
+    }
+
+    pub fn apply(win: &tauri::WebviewWindow, dark: bool) {
+        IS_DARK.store(dark, Ordering::Release);
+        let Ok(hwnd) = win.hwnd() else {
+            return;
+        };
+        let raw_hwnd = hwnd.0 as *mut c_void;
+        if raw_hwnd.is_null() {
+            return;
+        }
+
+        unsafe {
+            // 1. Strip classic Win32 raised/sunken border styles that cause white non-client bevels
+            let ex_style = GetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE);
+            let clean_ex = ex_style & !(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
+            if clean_ex != ex_style {
+                SetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE, clean_ex);
+            }
+
+            // 2. Install zero-nonclient WndProc subclass once on main HWND
+            if SUBCLASSED_HWND
+                .compare_exchange(0, raw_hwnd as isize, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let prev = SetWindowLongPtrW(
+                    raw_hwnd,
+                    GWLP_WNDPROC,
+                    frameless_wndproc as *const () as usize as isize,
+                );
+                if prev != 0 {
+                    ORIG_WNDPROC.store(prev, Ordering::Release);
+                }
+            }
+
+            // 3. Synchronize Win32 & WebView2 child background brushes
+            let brush = theme_brush(dark);
+            if !brush.is_null() {
+                SetClassLongPtrW(raw_hwnd, GCLP_HBRBACKGROUND, brush as isize);
+                EnumChildWindows(raw_hwnd, paint_child_bg_proc, brush as isize);
+            }
+
+            // 4. Configure DWM shadow, rounded corners, and zero outer rim in dark mode
+            let ncrp_enabled: i32 = 2; // DWMNCRP_ENABLED
+            let use_dark: i32 = if dark { 1 } else { 0 };
+            let corner_pref: u32 = if IsZoomed(raw_hwnd) != 0 { 1 } else { 2 };
+            let bg_colorref: u32 = if dark {
+                COLORREF_DARK_BG
+            } else {
+                COLORREF_LIGHT_BG
+            };
+            let border_color: u32 = if dark {
+                DWMWA_COLOR_NONE
+            } else {
+                COLORREF_LIGHT_BORDER
+            };
+            let margins = DwmMargins {
+                cx_left_width: 0,
+                cx_right_width: 0,
+                cy_top_height: 0,
+                cy_bottom_height: 1,
+            };
+
+            let _ = DwmSetWindowAttribute(raw_hwnd, 2, &ncrp_enabled as *const _ as *const _, 4);
+            let _ = DwmExtendFrameIntoClientArea(raw_hwnd, &margins);
+            let _ = DwmSetWindowAttribute(raw_hwnd, 20, &use_dark as *const _ as *const _, 4);
+            let _ = DwmSetWindowAttribute(raw_hwnd, 33, &corner_pref as *const _ as *const _, 4);
+            let _ = DwmSetWindowAttribute(raw_hwnd, 34, &border_color as *const _ as *const _, 4);
+            let _ = DwmSetWindowAttribute(raw_hwnd, 35, &bg_colorref as *const _ as *const _, 4);
+
+            let _ = SetWindowPos(
+                raw_hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            let _ = RedrawWindow(
+                raw_hwnd,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW | RDW_ALLCHILDREN,
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn apply_dwm_chrome(win: &tauri::WebviewWindow, dark: bool) {
+    win_chrome::apply(win, dark);
+}
+
+static ICON_LIGHT_RGBA: &[u8] = include_bytes!("../icons/icon-light-64.rgba");
+static ICON_DARK_RGBA: &[u8] = include_bytes!("../icons/icon-dark-64.rgba");
+
+fn apply_window_theme_chrome(win: &tauri::WebviewWindow, dark: bool) {
+    let bg = if dark {
+        tauri::window::Color(20, 22, 27, 255)
+    } else {
+        tauri::window::Color(245, 246, 248, 255)
+    };
+    let _ = win.set_theme(Some(if dark {
+        tauri::Theme::Dark
+    } else {
+        tauri::Theme::Light
+    }));
+    let _ = win.set_background_color(Some(bg));
+    let icon_bytes = if dark { ICON_DARK_RGBA } else { ICON_LIGHT_RGBA };
+    let _ = win.set_icon(tauri::image::Image::new(icon_bytes, 64, 64));
+    #[cfg(windows)]
+    apply_dwm_chrome(win, dark);
+}
+
+#[tauri::command]
+fn set_window_theme_bg(app: AppHandle, dark: bool) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        apply_window_theme_chrome(&win, dark);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_window_compact(app: AppHandle, compact: bool) -> Result<(), String> {
+    let _ = compact;
+    if let Some(win) = app.get_webview_window("main") {
+        let size = tauri::LogicalSize::new(920.0, 680.0);
+        win.set_size(tauri::Size::Logical(size))
+            .map_err(|e| format!("调整窗口尺寸失败: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn start_local_hub(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    public_host: Option<String>,
+) -> Result<String, String> {
+    let lan_ip = match public_host.filter(|s| !s.trim().is_empty()) {
+        Some(h) => validate_public_host(&h)?,
+        None => gather_physical_candidates(0)
+            .into_iter()
+            .find(|c| c.kind == 1) // CandidateKind::LanIpv4
+            .map(|c| c.addr.split(':').next().unwrap_or(&c.addr).to_string())
+            .unwrap_or_else(|| "127.0.0.1".into()),
+    };
+
+    if is_child_alive(&state.hub_proc) {
+        return Ok(format!("http://127.0.0.1:9000"));
+    }
+
+    let bin = resolve_companion_bin(&app, "qlink-hub")?;
+    let data_file = default_hub_data_path();
+    let mut cmd = hidden_cmd(&bin);
+    cmd.env("QLINK_HUB_DATA_FILE", &data_file)
+        .arg("--ws-bind")
+        .arg("0.0.0.0:9000")
+        .arg("--public-host")
+        .arg(&lan_ip);
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("启动内置 Qlink Hub 失败: {e}"))?;
+    *lock_unpoisoned(&state.hub_proc) = Some(child);
+    // Give Hub a brief moment to bind TCP :9000
+    std::thread::sleep(std::time::Duration::from_millis(260));
+    Ok("http://127.0.0.1:9000".to_string())
+}
+
+#[tauri::command]
+fn stop_local_hub(state: State<'_, AppState>) {
+    kill_child(&state.hub_proc);
+}
+
+#[tauri::command]
+fn start_host_daemon(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    opts: HostLaunchOptions,
+) -> Result<(), String> {
+    let ws_url = validate_ws_url(&opts.hub_ws_url)?;
+    let assist_code = validate_optional_assist_code(&opts.assist_code)?;
+    let proxy_url = validate_optional_proxy_url(&opts.proxy_url)?;
+    let download_dir = match opts.download_dir.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(ensure_safe_user_folder(raw)?),
+        _ => None,
+    };
+    kill_child(&state.host_proc);
+
+    let bin = resolve_companion_bin(&app, "qlink-host-win")?;
+    let mut cmd = hidden_cmd(&bin);
+    cmd.arg("--hub-url")
+        .arg(ws_url)
+        .arg("--identity")
+        .arg(&state.identity_path)
+        .arg("--fps")
+        .arg(opts.fps.clamp(5, 144).to_string())
+        .arg("--bitrate-kbps")
+        .arg(opts.bitrate_kbps.clamp(500, 50_000).to_string());
+
+    if let Some(code) = assist_code {
+        cmd.arg("--assist-code").arg(code);
+    } else {
+        // Security: never leave Host open without an assist code
+        let fallback_code = lock_unpoisoned(&state.assist_code).clone();
+        if !fallback_code.is_empty() {
+            cmd.arg("--assist-code").arg(fallback_code);
+        }
+    }
+    if opts.auto_quality == Some(false) {
+        cmd.arg("--no-auto-quality");
+    }
+    if opts.allow_remote_assist == Some(false) {
+        cmd.arg("--same-account-only");
+    }
+    if opts.require_assist_code == Some(true) {
+        cmd.arg("--require-assist-code");
+    }
+    if opts.privacy_screen {
+        cmd.arg("--privacy-screen");
+    }
+    if opts.mute_host {
+        cmd.arg("--mute-host");
+    }
+    if !opts.clipboard {
+        cmd.arg("--no-clipboard");
+    }
+    if !opts.gamepad {
+        cmd.arg("--no-gamepad");
+    }
+    if opts.software_encoder {
+        cmd.arg("--software-encoder");
+    }
+    if opts.file_transfer == Some(false) {
+        cmd.arg("--no-file-transfer");
+    }
+    if let Some(dir_pb) = download_dir {
+        cmd.env("QLINK_DOWNLOAD_DIR", dir_pb);
+    }
+    if let Some(proxy) = proxy_url {
+        cmd.env("QLINK_PROXY_URL", proxy);
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("启动本机被控核心失败: {e}"))?;
+    assign_child_to_kill_job(&child);
+    *lock_unpoisoned(&state.host_proc) = Some(child);
+    Ok(())
+}
+
+#[tauri::command]
+fn stop_host_daemon(state: State<'_, AppState>) {
+    kill_child(&state.host_proc);
+}
+
+#[tauri::command]
+fn launch_viewer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    opts: ViewerLaunchOptions,
+) -> Result<(), String> {
+    let ws_url = validate_ws_url(&opts.hub_ws_url)?;
+    let target_id = validate_device_id(&opts.target_device_id)?;
+    let assist_code = validate_optional_assist_code(&opts.assist_code)?;
+    let keymap_json = validate_optional_keymap_json(&opts.keymap_json)?;
+    let proxy_url = validate_optional_proxy_url(&opts.proxy_url)?;
+    let download_dir = match opts.download_dir.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(ensure_safe_user_folder(raw)?),
+        _ => None,
+    };
+    let bin = resolve_companion_bin(&app, "qlink-viewer-win")?;
+    let mut cmd = hidden_cmd(&bin);
+    // Use the exact same permanent Device ID so Hub recognizes same-account zero-friction trust!
+    cmd.arg("--hub-url")
+        .arg(ws_url)
+        .arg("--identity")
+        .arg(&state.identity_path)
+        .arg("--target")
+        .arg(&target_id);
+
+    if let Some(code) = assist_code {
+        cmd.arg("--assist-code").arg(code);
+    }
+    if opts.force_relay.unwrap_or(false) {
+        cmd.arg("--force-relay");
+    }
+    if opts.gamepad.unwrap_or(false) {
+        cmd.arg("--gamepad");
+    }
+    if opts.mic.unwrap_or(false) {
+        cmd.arg("--mic");
+    }
+    if opts.privacy_screen.unwrap_or(false) {
+        cmd.arg("--privacy-screen");
+    }
+    if opts.mute_host.unwrap_or(false) {
+        cmd.arg("--mute-host");
+    }
+    if opts.no_clipboard.unwrap_or(false) {
+        cmd.arg("--no-clipboard");
+    }
+    if opts.view_only.unwrap_or(false) {
+        cmd.arg("--view-only");
+    }
+    if let Some(fps) = opts.fps {
+        cmd.arg("--fps").arg(fps.clamp(15, 144).to_string());
+    }
+    if let Some(br) = opts.bitrate_kbps {
+        cmd.arg("--bitrate-kbps")
+            .arg(br.clamp(1000, 50_000).to_string());
+    }
+    if opts.auto_quality == Some(false) {
+        cmd.arg("--no-auto-quality");
+    }
+    if let Some(forwards) = opts.forwards {
+        for spec in forwards {
+            if !spec.trim().is_empty() {
+                let valid = validate_forward_spec(&spec)?;
+                cmd.arg("--forward").arg(valid);
+            }
+        }
+    }
+    if let Some(km) = keymap_json {
+        cmd.env("QLINK_VIEWER_KEYMAP_JSON", km);
+    }
+    if let Some(dir_pb) = download_dir {
+        cmd.env("QLINK_DOWNLOAD_DIR", dir_pb);
+    }
+    if let Some(proxy) = proxy_url {
+        cmd.env("QLINK_PROXY_URL", proxy);
+    }
+
+    cmd.arg("--ipc-stdin").stdin(Stdio::piped());
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("启动远控窗口失败: {e}"))?;
+    {
+        let mut procs = lock_unpoisoned(&state.viewer_procs);
+        procs.retain(|_, ch| matches!(ch.try_wait(), Ok(None)));
+        procs.insert(target_id, child);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_active_viewer_targets(state: State<'_, AppState>) -> Vec<String> {
+    let mut procs = lock_unpoisoned(&state.viewer_procs);
+    procs.retain(|_, ch| matches!(ch.try_wait(), Ok(None)));
+    procs.keys().cloned().collect()
+}
+
+#[tauri::command]
+fn notify_viewer_nudge(
+    state: State<'_, AppState>,
+    target_device_id: String,
+    from_name: String,
+) -> Result<bool, String> {
+    use std::io::Write;
+    let target_id = target_device_id.trim();
+    let mut procs = lock_unpoisoned(&state.viewer_procs);
+    procs.retain(|_, ch| matches!(ch.try_wait(), Ok(None)));
+    if let Some(child) = procs.get_mut(target_id) {
+        if let Some(ref mut stdin) = child.stdin {
+            let line = serde_json::json!({
+                "type": "nudge",
+                "from_name": from_name.trim(),
+            })
+            .to_string();
+            let _ = writeln!(stdin, "{line}");
+            let _ = stdin.flush();
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+fn launch_remote_shell(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hub_ws_url: String,
+    target_device_id: String,
+    session_id: String,
+    assist_code: Option<String>,
+    proxy_url: Option<String>,
+) -> Result<(), String> {
+    let ws_url = validate_ws_url(&hub_ws_url)?;
+    let target_id = validate_device_id(&target_device_id)?;
+    let safe_session = validate_session_id(&session_id)?;
+    let safe_code = validate_optional_assist_code(&assist_code)?;
+    let safe_proxy = validate_optional_proxy_url(&proxy_url)?;
+    let bin = resolve_companion_bin(&app, "qlink-viewer-win")?;
+
+    // Security: spawn companion binary directly with CREATE_NEW_CONSOLE (zero cmd.exe shell interpolation!)
+    let mut cmd = Command::new(&bin);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NEW_CONSOLE);
+    cmd.arg("--hub-url")
+        .arg(ws_url)
+        .arg("--identity")
+        .arg(&state.identity_path)
+        .arg("--target")
+        .arg(&target_id)
+        .arg("--shell")
+        .arg(&safe_session);
+    if let Some(code) = safe_code {
+        cmd.arg("--assist-code").arg(code);
+    }
+    if let Some(proxy) = safe_proxy {
+        cmd.env("QLINK_PROXY_URL", proxy);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("启动远程终端失败: {e}"))?;
+    Ok(())
+}
+
+fn format_command_failure(output: &std::process::Output, fallback: &str) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !stderr.is_empty() {
+        return stderr;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !stdout.is_empty() {
+        return stdout;
+    }
+    format!("{fallback} (退出码: {:?})", output.status.code())
+}
+
+#[tauri::command]
+async fn remote_list_dir(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hub_ws_url: String,
+    target_device_id: String,
+    remote_dir: String,
+    assist_code: Option<String>,
+    proxy_url: Option<String>,
+) -> Result<Vec<RemoteDirEntry>, String> {
+    let ws_url = validate_ws_url(&hub_ws_url)?.to_string();
+    let target_id = validate_device_id(&target_device_id)?;
+    let safe_dir = validate_path_arg(&remote_dir, "远端目录路径")?;
+    let safe_code = validate_optional_assist_code(&assist_code)?;
+    let safe_proxy = validate_optional_proxy_url(&proxy_url)?;
+    let bin = resolve_companion_bin(&app, "qlink-viewer-win")?;
+    let identity_path = state.identity_path.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut cmd = Command::new(&bin);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.arg("--hub-url")
+            .arg(&ws_url)
+            .arg("--identity")
+            .arg(&identity_path)
+            .arg("--target")
+            .arg(&target_id)
+            .arg("--ls")
+            .arg(&safe_dir);
+        if let Some(code) = safe_code {
+            cmd.arg("--assist-code").arg(code);
+        }
+        if let Some(proxy) = safe_proxy {
+            cmd.env("QLINK_PROXY_URL", proxy);
+        }
+        let output = cmd.output().map_err(|e| format!("执行远端列目录失败: {e}"))?;
+        if !output.status.success() {
+            return Err(format_command_failure(&output, "读取远端目录失败"));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut entries = Vec::new();
+        for line in stdout.lines() {
+            let trimmed = line.trim_end();
+            if trimmed.starts_with("<DIR>") || trimmed.starts_with("     ") {
+                let is_dir = trimmed.starts_with("<DIR>");
+                let rest = trimmed[5..].trim_start();
+                let mut parts = rest.splitn(2, char::is_whitespace);
+                if let (Some(size_s), Some(name_s)) = (parts.next(), parts.next()) {
+                    if let Ok(size) = size_s.trim().parse::<u64>() {
+                        if let Some(safe_name) = sanitize_remote_entry_name(name_s) {
+                            entries.push(RemoteDirEntry {
+                                name: safe_name,
+                                is_dir,
+                                size,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(entries)
+    })
+    .await
+    .map_err(|e| format!("后台任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn remote_download_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hub_ws_url: String,
+    target_device_id: String,
+    remote_path: String,
+    local_path: String,
+    assist_code: Option<String>,
+    proxy_url: Option<String>,
+) -> Result<String, String> {
+    let ws_url = validate_ws_url(&hub_ws_url)?.to_string();
+    let target_id = validate_device_id(&target_device_id)?;
+    let safe_remote = validate_path_arg(&remote_path, "远端文件路径")?;
+    let safe_local = validate_path_arg(&local_path, "本地文件路径")?;
+    let safe_code = validate_optional_assist_code(&assist_code)?;
+    let safe_proxy = validate_optional_proxy_url(&proxy_url)?;
+    let bin = resolve_companion_bin(&app, "qlink-viewer-win")?;
+    let identity_path = state.identity_path.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut cmd = Command::new(&bin);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.arg("--hub-url")
+            .arg(&ws_url)
+            .arg("--identity")
+            .arg(&identity_path)
+            .arg("--target")
+            .arg(&target_id)
+            .arg("--download")
+            .arg(&safe_remote)
+            .arg("--local")
+            .arg(&safe_local);
+        if let Some(code) = safe_code {
+            cmd.arg("--assist-code").arg(code);
+        }
+        if let Some(proxy) = safe_proxy {
+            cmd.env("QLINK_PROXY_URL", proxy);
+        }
+        let output = cmd.output().map_err(|e| format!("文件下载失败: {e}"))?;
+        if !output.status.success() {
+            return Err(format_command_failure(&output, "文件下载失败"));
+        }
+        let msg = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .last()
+            .unwrap_or("下载完成")
+            .to_string();
+        Ok(msg)
+    })
+    .await
+    .map_err(|e| format!("后台任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn remote_upload_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hub_ws_url: String,
+    target_device_id: String,
+    local_path: String,
+    remote_path: String,
+    assist_code: Option<String>,
+    proxy_url: Option<String>,
+) -> Result<String, String> {
+    let ws_url = validate_ws_url(&hub_ws_url)?.to_string();
+    let target_id = validate_device_id(&target_device_id)?;
+    let safe_local = validate_path_arg(&local_path, "本地文件路径")?;
+    let safe_remote = validate_path_arg(&remote_path, "远端文件路径")?;
+    let safe_code = validate_optional_assist_code(&assist_code)?;
+    let safe_proxy = validate_optional_proxy_url(&proxy_url)?;
+    let bin = resolve_companion_bin(&app, "qlink-viewer-win")?;
+    let identity_path = state.identity_path.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut cmd = Command::new(&bin);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.arg("--hub-url")
+            .arg(&ws_url)
+            .arg("--identity")
+            .arg(&identity_path)
+            .arg("--target")
+            .arg(&target_id)
+            .arg("--upload")
+            .arg(&safe_local)
+            .arg("--remote")
+            .arg(&safe_remote);
+        if let Some(code) = safe_code {
+            cmd.arg("--assist-code").arg(code);
+        }
+        if let Some(proxy) = safe_proxy {
+            cmd.env("QLINK_PROXY_URL", proxy);
+        }
+        let output = cmd.output().map_err(|e| format!("文件上传失败: {e}"))?;
+        if !output.status.success() {
+            return Err(format_command_failure(&output, "文件上传失败"));
+        }
+        let msg = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .last()
+            .unwrap_or("上传完成")
+            .to_string();
+        Ok(msg)
+    })
+    .await
+    .map_err(|e| format!("后台任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn remote_lock_host(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hub_ws_url: String,
+    target_device_id: String,
+    assist_code: Option<String>,
+    proxy_url: Option<String>,
+) -> Result<(), String> {
+    let ws_url = validate_ws_url(&hub_ws_url)?.to_string();
+    let target_id = validate_device_id(&target_device_id)?;
+    let safe_code = validate_optional_assist_code(&assist_code)?;
+    let safe_proxy = validate_optional_proxy_url(&proxy_url)?;
+    let bin = resolve_companion_bin(&app, "qlink-viewer-win")?;
+    let identity_path = state.identity_path.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut cmd = Command::new(&bin);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.arg("--hub-url")
+            .arg(&ws_url)
+            .arg("--identity")
+            .arg(&identity_path)
+            .arg("--target")
+            .arg(&target_id)
+            .arg("--lock-host");
+        if let Some(code) = safe_code {
+            cmd.arg("--assist-code").arg(code);
+        }
+        if let Some(proxy) = safe_proxy {
+            cmd.env("QLINK_PROXY_URL", proxy);
+        }
+        let output = cmd.output().map_err(|e| format!("发送锁屏指令失败: {e}"))?;
+        if !output.status.success() {
+            return Err(format_command_failure(&output, "发送锁屏指令失败"));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("后台任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn send_wol(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mac: String,
+    hub_ws_url: Option<String>,
+    relay_device_id: Option<String>,
+    proxy_url: Option<String>,
+) -> Result<(), String> {
+    let safe_mac = validate_mac_spec(&mac)?;
+    let safe_proxy = validate_optional_proxy_url(&proxy_url)?;
+    if let (Some(ws), Some(target)) = (hub_ws_url, relay_device_id) {
+        let valid_ws = validate_ws_url(&ws)?.to_string();
+        let valid_target = validate_device_id(&target)?;
+        let bin = resolve_companion_bin(&app, "qlink-viewer-win")?;
+        let identity_path = state.identity_path.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut cmd = Command::new(&bin);
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.arg("--hub-url")
+                .arg(&valid_ws)
+                .arg("--identity")
+                .arg(&identity_path)
+                .arg("--target")
+                .arg(&valid_target)
+                .arg("--wol")
+                .arg(&safe_mac);
+            if let Some(proxy) = safe_proxy {
+                cmd.env("QLINK_PROXY_URL", proxy);
+            }
+            let output = cmd.output().map_err(|e| format!("中继 WoL 唤醒失败: {e}"))?;
+            if !output.status.success() {
+                return Err(format_command_failure(&output, "中继 WoL 唤醒失败"));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("后台任务异常: {e}"))?
+    } else {
+        tauri::async_runtime::spawn_blocking(move || {
+            qlink_advanced::wol::send_magic_packet(&safe_mac, None)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("后台任务异常: {e}"))?
+    }
+}
+
+#[cfg(windows)]
+fn acquire_single_instance_or_focus() -> Option<*mut std::ffi::c_void> {
+    // Allow isolated test launches when WEBVIEW2_USER_DATA_FOLDER is explicitly overridden
+    if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some() {
+        return Some(std::ptr::null_mut());
+    }
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const SW_RESTORE: i32 = 9;
+    extern "system" {
+        fn CreateMutexW(
+            attrs: *const std::ffi::c_void,
+            initial_owner: i32,
+            name: *const u16,
+        ) -> *mut std::ffi::c_void;
+        fn GetLastError() -> u32;
+        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> *mut std::ffi::c_void;
+        fn ShowWindow(hwnd: *mut std::ffi::c_void, cmd_show: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
+    }
+    let name: Vec<u16> = "Local\\QlinkDesktopV2SingleInstance\0"
+        .encode_utf16()
+        .collect();
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
+        if !handle.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+            let title: Vec<u16> = "Qlink\0".encode_utf16().collect();
+            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+            return None;
+        }
+        Some(handle)
+    }
+}
+
+fn probe_proxy_tcp(proxy_url: &str) -> Result<(u64, String), String> {
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::{Duration, Instant};
+
+    let (host, port) = parse_validated_proxy_host_port(proxy_url)?;
+    let is_socks5 = proxy_url.trim().starts_with("socks5://");
+    let addr_spec = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let start = Instant::now();
+    let sock_addr = addr_spec
+        .to_socket_addrs()
+        .map_err(|e| format!("无法解析代理地址 {addr_spec}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("代理地址 {addr_spec} 无可用 IP"))?;
+
+    let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(2800))
+        .map_err(|e| format!("无法连接代理 {addr_spec}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(2200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(2200)));
+
+    if is_socks5 {
+        // RFC 1928 greeting offering No-Auth (0x00) and User/Pass (0x02)
+        stream
+            .write_all(&[0x05, 0x02, 0x00, 0x02])
+            .map_err(|e| format!("SOCKS5 握手发送失败: {e}"))?;
+        let mut reply = [0u8; 2];
+        stream
+            .read_exact(&mut reply)
+            .map_err(|e| format!("SOCKS5 握手响应超时或非 SOCKS5 端口: {e}"))?;
+        if reply[0] != 0x05 || reply[1] == 0xFF {
+            return Err("代理端口拒绝 SOCKS5 协议或认证方式不匹配".into());
+        }
+    }
+    let rtt = start.elapsed().as_millis() as u64;
+    let proto = if is_socks5 { "SOCKS5" } else { "HTTP" };
+    Ok((rtt, format!("{proto} 代理 {addr_spec} 连通正常 ({rtt} ms)")))
+}
+
+#[tauri::command]
+async fn test_proxy_connectivity(
+    proxy_url: String,
+    target_http_url: Option<String>,
+) -> Result<ProxyTestReport, String> {
+    let _ = target_http_url;
+    let valid = validate_optional_proxy_url(&Some(proxy_url))?
+        .ok_or_else(|| "请输入有效的代理地址".to_string())?;
+    let res = tauri::async_runtime::spawn_blocking(move || probe_proxy_tcp(&valid))
+        .await
+        .map_err(|e| format!("代理检测任务异常: {e}"))?;
+    match res {
+        Ok((latency_ms, detail)) => Ok(ProxyTestReport {
+            ok: true,
+            latency_ms,
+            detail,
+        }),
+        Err(detail) => Ok(ProxyTestReport {
+            ok: false,
+            latency_ms: 0,
+            detail,
+        }),
+    }
+}
+
+#[tauri::command]
+async fn run_network_diag(
+    proxy_url: Option<String>,
+) -> Result<qlink_net::diag::NetworkDiagReport, String> {
+    let safe_proxy = validate_optional_proxy_url(&proxy_url)?;
+    let mut report = qlink_net::diag::run_network_diagnostics(None)
+        .await
+        .map_err(|e| format!("网络诊断失败: {e}"))?;
+    if let Some(proxy) = safe_proxy {
+        if let Ok(res) = tauri::async_runtime::spawn_blocking(move || probe_proxy_tcp(&proxy)).await
+        {
+            match res {
+                Ok((_, detail)) => report.recommendations.insert(0, format!("代理状态：{detail}")),
+                Err(err) => report
+                    .recommendations
+                    .insert(0, format!("代理异常：{err}（请检查代理设置）")),
+            }
+        }
+    }
+    Ok(report)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    #[cfg(windows)]
+    let _single_instance_guard = match acquire_single_instance_or_focus() {
+        Some(h) => h,
+        None => return,
+    };
+
+    let identity_path = default_identity_path();
+    let identity = DeviceIdentity::load_or_create(&identity_path)
+        .unwrap_or_else(|_| DeviceIdentity::generate());
+    let assist_code = load_or_create_assist_code();
+    let state = AppState {
+        identity,
+        identity_path,
+        assist_code: Mutex::new(assist_code),
+        host_proc: Mutex::new(None),
+        hub_proc: Mutex::new(None),
+        viewer_procs: Mutex::new(std::collections::HashMap::new()),
+        prevent_sleep: Mutex::new(false),
+        close_action: Mutex::new("minimize".to_string()),
+    };
+
+    let app = tauri::Builder::default()
+        .manage(state)
+        .setup(|app| {
+            if let Some(win) = app.get_webview_window("main") {
+                apply_window_theme_chrome(&win, true);
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let st = window.state::<AppState>();
+                if lock_unpoisoned(&st.close_action).as_str() == "minimize" {
+                    api.prevent_close();
+                    let _ = window.minimize();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_local_device_info,
+            get_system_profile,
+            list_installed_desktop_apps,
+            launch_local_desktop_app,
+            refresh_assist_code,
+            set_assist_code,
+            get_autostart,
+            set_autostart,
+            set_prevent_sleep,
+            set_close_action,
+            get_default_download_dir,
+            ensure_local_folder,
+            open_local_folder,
+            list_local_dir,
+            pick_local_files,
+            get_local_mac_addresses,
+            toggle_window_visibility,
+            set_window_compact,
+            set_window_theme_bg,
+            start_local_hub,
+            stop_local_hub,
+            start_host_daemon,
+            stop_host_daemon,
+            launch_viewer,
+            get_active_viewer_targets,
+            notify_viewer_nudge,
+            launch_remote_shell,
+            remote_list_dir,
+            remote_download_file,
+            remote_upload_file,
+            remote_lock_host,
+            send_wol,
+            test_proxy_connectivity,
+            run_network_diag,
+            sign_api_request,
+            security_devtool_triggered,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building Qlink Tauri 2 application");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            apply_windows_prevent_sleep(false);
+            let st = app_handle.state::<AppState>();
+            kill_child(&st.host_proc);
+            kill_child(&st.hub_proc);
+        }
+    });
+}
+
+#[cfg(test)]
+mod red_team_tests {
+    use super::*;
+
+    #[test]
+    fn red_team_rejects_ws_url_injection() {
+        assert!(validate_ws_url("wss://typeflow.l.cd/api/qlink/ws").is_ok());
+        assert!(validate_ws_url("ws://127.0.0.1:9000/ws").is_ok());
+        assert!(validate_ws_url("http://evil.com/ws").is_err());
+        assert!(validate_ws_url("javascript:alert(1)").is_err());
+        assert!(validate_ws_url("ws://127.0.0.1:9000/ws & calc.exe").is_err());
+        assert!(validate_ws_url("ws://127.0.0.1:9000/ws\ncalc.exe").is_err());
+        assert!(validate_ws_url("ws://-flag/ws").is_err());
+        assert!(validate_ws_url("ws://").is_err());
+    }
+
+    #[test]
+    fn red_team_rejects_command_and_flag_injection_in_device_id() {
+        assert!(validate_device_id("QL-ABCD-EFGH-IJKL-MNOP").is_ok());
+        assert!(validate_device_id("842602123").is_ok());
+        assert!(validate_device_id("dev_01").is_ok());
+        // Command injection payloads (previously exploitable via cmd.exe /C start)
+        assert!(validate_device_id("842602123 & calc.exe").is_err());
+        assert!(validate_device_id("842602123|whoami").is_err());
+        assert!(validate_device_id("842602123\" & notepad & \"").is_err());
+        assert!(validate_device_id("%COMSPEC%").is_err());
+        // CLI flag injection payloads
+        assert!(validate_device_id("--headless").is_err());
+        assert!(validate_device_id("-f").is_err());
+        assert!(validate_device_id("").is_err());
+    }
+
+    #[test]
+    fn red_team_rejects_session_and_assist_code_injection() {
+        assert_eq!(validate_session_id("").unwrap(), "main");
+        assert_eq!(validate_session_id("work-01").unwrap(), "work-01");
+        assert!(validate_session_id("--upload").is_err());
+        assert!(validate_session_id("main && calc").is_err());
+        assert!(validate_assist_code("A1B2C3").is_ok());
+        assert!(validate_assist_code("abc").is_err());
+        // Dashes are stripped, so a leading "--" can never reach argv as a flag.
+        assert_eq!(validate_assist_code("--flag").unwrap(), "FLAG");
+        assert!(validate_assist_code("1234&calc").is_err());
+        // Generated codes use the `XXX-XXX` format and must validate (regression:
+        // toggling "允许同账号控制" failed with "安全码需为 4~16 位字母或数字").
+        for _ in 0..50 {
+            let code = qlink_advanced::assist_auth::generate_random_code();
+            let ok = validate_assist_code(&code).unwrap();
+            assert_eq!(ok.len(), 6);
+            assert!(!ok.contains('-'));
+        }
+        assert_eq!(validate_assist_code(" 511-523 ").unwrap(), "511523");
+        assert!(validate_assist_code(&"1".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn red_team_rejects_malicious_forward_specs() {
+        assert!(validate_forward_spec("18080:127.0.0.1:8080").is_ok());
+        assert!(validate_forward_spec("3389:localhost:3389").is_ok());
+        assert!(validate_forward_spec("0:127.0.0.1:8080").is_err());
+        assert!(validate_forward_spec("18080:127.0.0.1:0").is_err());
+        assert!(validate_forward_spec("70000:127.0.0.1:80").is_err());
+        assert!(validate_forward_spec("--force-relay").is_err());
+        assert!(validate_forward_spec("18080:127.0.0.1:80;calc").is_err());
+        assert!(validate_forward_spec("18080:-evil:80").is_err());
+    }
+
+    #[test]
+    fn red_team_rejects_malicious_mac_and_folder_paths() {
+        assert!(validate_mac_spec("AA:BB:CC:DD:EE:FF").is_ok());
+        assert!(validate_mac_spec("aa-bb-cc-dd-ee-ff@192.168.1.255:9").is_ok());
+        assert!(validate_mac_spec("--headless").is_err());
+        assert!(validate_mac_spec("AA:BB:CC:DD:EE:FF & calc").is_err());
+        assert!(validate_mac_spec("not-a-mac").is_err());
+
+        assert!(validate_local_folder_for_open(r"C:\Users\Public\Downloads").is_ok());
+        assert!(validate_local_folder_for_open("shell:AppsFolder").is_err());
+        assert!(validate_local_folder_for_open("ms-msdt:/id").is_err());
+        assert!(validate_local_folder_for_open("https://evil.com").is_err());
+        assert!(validate_local_folder_for_open(r"\\attacker\share\payload").is_err());
+        assert!(validate_local_folder_for_open("--flag").is_err());
+        assert!(validate_local_folder_for_open("relative/path").is_err());
+        assert!(validate_local_folder_for_open(r"C:\Users\Public\..\..\Windows\System32").is_err());
+        assert!(validate_path_arg("-flag", "路径").is_err());
+        assert!(validate_path_arg("C:\\a\0b", "路径").is_err());
+
+        // Remote filename traversal (Zip-Slip) defense
+        assert_eq!(sanitize_remote_entry_name("report.pdf").as_deref(), Some("report.pdf"));
+        assert!(sanitize_remote_entry_name(r"..\..\Windows\System32\evil.dll").is_none());
+        assert!(sanitize_remote_entry_name("../evil.sh").is_none());
+        assert!(sanitize_remote_entry_name("..").is_none());
+        assert!(sanitize_remote_entry_name("dir/subfile").is_none());
+        assert!(sanitize_remote_entry_name("bad\0name").is_none());
+    }
+
+    #[test]
+    fn red_team_validates_proxy_keymap_and_close_action() {
+        assert!(validate_optional_proxy_url(&None).unwrap().is_none());
+        assert_eq!(
+            validate_optional_proxy_url(&Some("http://127.0.0.1:7890".into())).unwrap(),
+            Some("http://127.0.0.1:7890".into())
+        );
+        assert_eq!(
+            validate_optional_proxy_url(&Some("socks5://user:p%40ss@127.0.0.1:1080".into())).unwrap(),
+            Some("socks5://user:p%40ss@127.0.0.1:1080".into())
+        );
+        assert!(validate_optional_proxy_url(&Some("ftp://127.0.0.1:21".into())).is_err());
+        assert!(validate_optional_proxy_url(&Some("http://-evil:7890".into())).is_err());
+        assert!(validate_optional_proxy_url(&Some("http://127.0.0.1:0".into())).is_err());
+        assert!(validate_optional_proxy_url(&Some("http://127.0.0.1:7890\r\nX:1".into())).is_err());
+
+        assert!(validate_optional_keymap_json(&Some(r#"{"localOnlyShortcuts":[]}"#.into())).is_ok());
+        assert!(validate_optional_keymap_json(&Some("[1,2,3]".into())).is_err());
+        assert!(validate_optional_keymap_json(&Some("{bad".into())).is_err());
+        assert!(validate_optional_keymap_json(&Some("{\"a\":\"\0\"}".into())).is_err());
+
+        assert_eq!(validate_close_action_value("minimize").unwrap(), "minimize");
+        assert_eq!(validate_close_action_value("quit").unwrap(), "quit");
+        assert!(validate_close_action_value("exec").is_err());
+
+        assert!(ensure_safe_user_folder(r"C:\Windows\System32\QlinkEvil").is_err());
+    }
+
+    #[test]
+    fn red_team_api_request_signer_verifies_ed25519_and_rejects_smuggling() {
+        let id = DeviceIdentity::generate();
+        let empty_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let signed = build_signed_request_headers(&id, "post", "/api/auth/login", empty_sha)
+            .expect("valid request must sign");
+        assert_eq!(signed.device_id, id.device_id);
+        assert_eq!(signed.nonce.len(), 32);
+        assert_eq!(signed.pubkey_hex.len(), 64);
+        assert_eq!(signed.signature_hex.len(), 128);
+        let canonical = format!(
+            "QLINK-SIG-V1\nPOST\n/api/auth/login\n{}\n{}\n{}",
+            signed.timestamp, signed.nonce, empty_sha
+        );
+        let pub_bytes = hex::decode(&signed.pubkey_hex).unwrap();
+        let sig_bytes = hex::decode(&signed.signature_hex).unwrap();
+        assert!(qlink_net::identity::verify_ed25519(
+            &pub_bytes,
+            canonical.as_bytes(),
+            &sig_bytes
+        ));
+
+        // Reject method injection, CRLF path smuggling, and malformed body hash
+        assert!(build_signed_request_headers(&id, "TRACE", "/api/auth/login", empty_sha).is_err());
+        assert!(build_signed_request_headers(&id, "GET", "/api/x\r\nEvil: 1", empty_sha).is_err());
+        assert!(build_signed_request_headers(&id, "GET", "http://evil.com", empty_sha).is_err());
+        assert!(build_signed_request_headers(&id, "GET", "/api/auth/me", "not-a-sha256").is_err());
+    }
+}

@@ -1,0 +1,1408 @@
+//! Qlink Hub Library: Signaling WebSocket + Account & Device Directory + Embedded STUN + Embedded Backup UDP Relay.
+
+pub mod accounts;
+pub mod security;
+
+use accounts::{AccountPublic, AccountStore};
+use anyhow::Result;
+use axum::body::{to_bytes, Body};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, patch, post};
+use axum::{Json, Router};
+use security::{
+    attach_security_headers, build_governor_layer, SecurityConfig, SecurityState, WsIpPermit,
+};
+use clap::Parser;
+use futures_util::{SinkExt, StreamExt};
+use prost::Message as _;
+use qlink_net::identity::{derive_device_id, verify_ed25519};
+use qlink_net::mux::{unwrap_v4_mapped, MAGIC_RELAY, RELAY_HEADER_LEN};
+use qlink_net::stun;
+use qlink_proto::signaling::{
+    ConnectResponse, Pong, RegisterAck, RelayGrant, SignalBody, SignalEnvelope,
+};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, RwLock};
+
+#[derive(Parser, Debug, Clone)]
+#[command(name = "qlink-hub", about = "Qlink Personal/Team Signaling + STUN + Backup Relay Server")]
+pub struct HubArgs {
+    #[arg(long, env = "QLINK_HUB_WS_BIND", default_value = "0.0.0.0:9000")]
+    pub ws_bind: SocketAddr,
+    #[arg(long, env = "QLINK_HUB_STUN_BIND", default_value = "0.0.0.0:3478")]
+    pub stun_bind: SocketAddr,
+    #[arg(long, env = "QLINK_HUB_RELAY_BIND", default_value = "0.0.0.0:3479")]
+    pub relay_bind: SocketAddr,
+    #[arg(long, env = "QLINK_HUB_PUBLIC_HOST", default_value = "127.0.0.1")]
+    pub public_host: String,
+    #[arg(long, env = "QLINK_RELAY_MAX_MBPS", default_value_t = 25)]
+    pub relay_max_mbps: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct BoundHub {
+    pub ws_addr: SocketAddr,
+    pub stun_addr: SocketAddr,
+    pub relay_addr: SocketAddr,
+}
+
+#[derive(Clone)]
+struct PeerSlot {
+    device_id: String,
+    hostname: String,
+    os_name: String,
+    tx: mpsc::Sender<SignalEnvelope>,
+}
+
+struct RelaySession {
+    peers: [Option<SocketAddr>; 2],
+    created_at: Instant,
+    last_active: Instant,
+    window_start: Instant,
+    window_bytes: u64,
+}
+
+const PENDING_TTL: Duration = Duration::from_secs(30);
+const MAX_PENDING_SESSIONS: usize = 1024;
+
+struct PendingSession {
+    viewer_tx: mpsc::Sender<SignalEnvelope>,
+    host_tx: mpsc::Sender<SignalEnvelope>,
+    target_device_id: String,
+    grant: RelayGrant,
+    created_at: Instant,
+}
+
+impl PendingSession {
+    fn is_live(&self) -> bool {
+        self.created_at.elapsed() < PENDING_TTL
+            && !self.viewer_tx.is_closed()
+            && !self.host_tx.is_closed()
+    }
+
+    fn accepts_response(&self, sender: &mpsc::Sender<SignalEnvelope>) -> bool {
+        self.is_live() && self.host_tx.same_channel(sender)
+    }
+}
+
+fn valid_registration_time(timestamp: u64, now: u64) -> bool {
+    timestamp.abs_diff(now) <= 300
+}
+
+#[derive(Clone, Debug)]
+struct ActiveControlLease {
+    controller_device_id: String,
+    controller_name: String,
+    started_at_ms: u64,
+    updated_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ControlNudgeItem {
+    id: String,
+    from_device_id: String,
+    from_name: String,
+    created_at_ms: u64,
+}
+
+const CONTROL_LEASE_TTL_MS: u64 = 12_000;
+const CONTROL_NUDGE_TTL_MS: u64 = 30_000;
+const CONTROL_NUDGE_COOLDOWN_MS: u64 = 4_000;
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub struct HubState {
+    hosts: RwLock<HashMap<String, PeerSlot>>,
+    pending_sessions: RwLock<HashMap<String, PendingSession>>,
+    relay_sessions: RwLock<HashMap<[u8; 16], RelaySession>>,
+    control_leases: RwLock<HashMap<String, ActiveControlLease>>,
+    control_nudges: RwLock<HashMap<String, Vec<ControlNudgeItem>>>,
+    nudge_cooldowns: RwLock<HashMap<(String, String), u64>>,
+    accounts: Arc<AccountStore>,
+    pub security: Arc<SecurityState>,
+    public_stun_addr: String,
+    public_relay_udp_addr: String,
+    relay_max_bytes_per_sec: u64,
+}
+
+#[derive(Serialize)]
+struct DeviceSummary {
+    device_id: String,
+    hostname: String,
+    os_name: String,
+    online: bool,
+}
+
+#[derive(Serialize)]
+pub struct MyDeviceView {
+    pub device_id: String,
+    pub short_id: String,
+    pub hostname: String,
+    pub os_name: String,
+    pub alias: String,
+    pub mac_address: String,
+    pub allow_control: bool,
+    pub is_favorite: bool,
+    pub installed_apps: Vec<accounts::InstalledAppInfo>,
+    pub online: bool,
+    pub in_control: bool,
+    pub controlled_by_id: String,
+    pub controlled_by_name: String,
+    pub control_since_ms: u64,
+    pub bound_at_ms: u64,
+    pub last_seen_ms: u64,
+}
+
+/// Starts Qlink Hub in background tasks and returns the actual bound ports (supports port `:0` for tests).
+pub async fn start_hub(args: HubArgs) -> Result<(BoundHub, tokio::task::JoinHandle<Result<()>>)> {
+    let data_file = std::env::var_os("QLINK_HUB_DATA_FILE").map(PathBuf::from);
+    start_hub_with_store(args, data_file).await
+}
+
+/// Starts Qlink Hub with an explicit persistent account/device JSON path (or `None` for in-memory).
+pub async fn start_hub_with_store(
+    args: HubArgs,
+    data_file: Option<PathBuf>,
+) -> Result<(BoundHub, tokio::task::JoinHandle<Result<()>>)> {
+    start_hub_with_security(args, data_file, SecurityConfig::from_env()).await
+}
+
+/// Starts Qlink Hub with explicit persistent storage and custom `SecurityConfig`.
+pub async fn start_hub_with_security(
+    args: HubArgs,
+    data_file: Option<PathBuf>,
+    security_cfg: SecurityConfig,
+) -> Result<(BoundHub, tokio::task::JoinHandle<Result<()>>)> {
+    let stun_sock = UdpSocket::bind(args.stun_bind).await?;
+    let relay_sock = UdpSocket::bind(args.relay_bind).await?;
+    let stun_addr = stun_sock.local_addr()?;
+    let relay_addr = relay_sock.local_addr()?;
+    let blacklist_path = data_file
+        .as_ref()
+        .map(|p| p.with_file_name("security-blacklist.json"));
+    let accounts = Arc::new(AccountStore::open(data_file)?);
+    let security = Arc::new(SecurityState::new(security_cfg.clone(), blacklist_path));
+
+    let state = Arc::new(HubState {
+        hosts: RwLock::new(HashMap::new()),
+        pending_sessions: RwLock::new(HashMap::new()),
+        relay_sessions: RwLock::new(HashMap::new()),
+        control_leases: RwLock::new(HashMap::new()),
+        control_nudges: RwLock::new(HashMap::new()),
+        nudge_cooldowns: RwLock::new(HashMap::new()),
+        accounts,
+        security,
+        public_stun_addr: format!("{}:{}", args.public_host, stun_addr.port()),
+        public_relay_udp_addr: format!("{}:{}", args.public_host, relay_addr.port()),
+        relay_max_bytes_per_sec: args.relay_max_mbps * 1_000_000 / 8,
+    });
+
+    tokio::spawn(run_stun_server(stun_sock));
+    tokio::spawn(run_relay_server(relay_sock, state.clone()));
+
+    let cleanup_state = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            cleanup_state.pending_sessions.write().await.retain(|_, s| s.is_live());
+            let now = Instant::now();
+            cleanup_state.relay_sessions.write().await.retain(|_, s| {
+                now.duration_since(s.last_active) < Duration::from_secs(300)
+                    && now.duration_since(s.created_at) < Duration::from_secs(3600 * 6)
+            });
+            cleanup_state.security.prune_expired();
+        }
+    });
+
+    let auth_routes = Router::new()
+        .route("/api/auth/register", post(register_handler))
+        .route("/api/auth/login", post(login_handler))
+        .route("/api/account/password", post(change_password_handler))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            signature_anti_replay_middleware,
+        ))
+        .layer(build_governor_layer(
+            &security_cfg.auth_quota,
+            &security_cfg.trusted_proxies,
+        ));
+
+    let captcha_routes = Router::new()
+        .route("/api/captcha/challenge", get(captcha_challenge_handler))
+        .layer(build_governor_layer(
+            &security_cfg.captcha_quota,
+            &security_cfg.trusted_proxies,
+        ));
+
+    let api_routes = Router::new()
+        .route("/devices", get(devices_handler))
+        .route("/api/auth/me", get(me_handler))
+        .route("/api/auth/refresh", post(refresh_token_handler))
+        .route("/api/auth/logout-all", post(logout_all_handler))
+        .route("/api/account/profile", patch(update_profile_handler))
+        .route("/api/devices/mine", get(my_devices_handler))
+        .route("/api/devices/bind", post(bind_device_handler))
+        .route("/api/devices/{device_id}/control-session", post(control_session_handler))
+        .route("/api/devices/{device_id}/nudge", post(nudge_device_handler))
+        .route("/api/devices/{device_id}", patch(update_device_handler))
+        .route("/api/devices/{device_id}", delete(unbind_device_handler))
+        .route("/api/admin/security/status", get(admin_security_status_handler))
+        .route("/api/admin/security/unban", post(admin_security_unban_handler))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            signature_anti_replay_middleware,
+        ))
+        .layer(build_governor_layer(
+            &security_cfg.api_quota,
+            &security_cfg.trusted_proxies,
+        ));
+
+    let ws_routes = Router::new()
+        .route("/ws", get(ws_handler))
+        .layer(build_governor_layer(
+            &security_cfg.ws_quota,
+            &security_cfg.trusted_proxies,
+        ));
+
+    let app = Router::new()
+        .route("/health", get(health_handler))
+        .merge(auth_routes)
+        .merge(captcha_routes)
+        .merge(api_routes)
+        .merge(ws_routes)
+        .fallback(not_found_scanner_trap)
+        .layer(DefaultBodyLimit::max(128 * 1024))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            blacklist_and_audit_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            cors_middleware,
+        ))
+        .with_state(state.clone());
+
+    let listener = tokio::net::TcpListener::bind(args.ws_bind).await?;
+    let ws_addr = listener.local_addr()?;
+    tracing::info!(
+        ws = %ws_addr,
+        stun = %state.public_stun_addr,
+        relay = %state.public_relay_udp_addr,
+        require_signature = state.security.config.require_signature,
+        "Qlink Hub started (Hardened Signaling + Accounts + STUN + Backup Relay)"
+    );
+    let handle = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await?;
+        Ok(())
+    });
+    Ok((
+        BoundHub {
+            ws_addr,
+            stun_addr,
+            relay_addr,
+        },
+        handle,
+    ))
+}
+
+async fn cors_middleware(
+    State(state): State<Arc<HubState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let is_options = req.method() == Method::OPTIONS;
+    let allowed_origin = state.security.resolve_cors_origin(req.headers());
+    let mut resp = if is_options {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(req).await
+    };
+    let h = resp.headers_mut();
+    if let Some(origin) = allowed_origin {
+        if let Ok(val) = HeaderValue::from_str(&origin) {
+            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+            h.insert(header::VARY, HeaderValue::from_static("Origin"));
+        }
+    }
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, PATCH, DELETE, OPTIONS"),
+    );
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static(
+            "Authorization, Content-Type, X-Qlink-Timestamp, X-Qlink-Nonce, X-Qlink-Device-Id, X-Qlink-Pubkey, X-Qlink-Signature, X-Qlink-Body-Sha256, X-Qlink-Captcha-Token, X-Qlink-Pow-Id, X-Qlink-Pow-Prefix, X-Qlink-Pow-Difficulty, X-Qlink-Pow-Expires, X-Qlink-Pow-Sig, X-Qlink-Pow-Nonce",
+        ),
+    );
+    attach_security_headers(&mut resp);
+    resp
+}
+
+async fn blacklist_and_audit_middleware(
+    State(state): State<Arc<HubState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
+    let ip = state.security.client_ip(peer, req.headers());
+    let path = req.uri().path().to_string();
+
+    if let Some(ban) = state.security.check_banned(ip) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "当前来源 IP 因触发安全风控已被临时封禁",
+                "code": "ip_blacklisted",
+                "banned_until": ban.banned_until_secs,
+            })),
+        )
+            .into_response();
+    }
+
+    let resp = next.run(req).await;
+    if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+        state
+            .security
+            .record_anomaly(ip, "rate_limited", &path, "触发接口限流阈值", 10);
+    }
+    resp
+}
+
+async fn signature_anti_replay_middleware(
+    State(state): State<Arc<HubState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
+    let ip = state.security.client_ip(peer, req.headers());
+    let method = req.method().as_str().to_string();
+    let path = req.uri().path().to_string();
+    let (parts, body) = req.into_parts();
+
+    let body_bytes = match to_bytes(body, 128 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            state
+                .security
+                .record_anomaly(ip, "oversized_body", &path, "请求体超出安全大小上限", 20);
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(serde_json::json!({
+                    "error": "请求体超过安全大小限制",
+                    "code": "payload_too_large"
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    if let Err((status, code, msg)) = state.security.verify_request_signature(
+        ip,
+        &method,
+        &path,
+        &parts.headers,
+        &body_bytes,
+    ) {
+        return (
+            status,
+            Json(serde_json::json!({ "error": msg, "code": code })),
+        )
+            .into_response();
+    }
+
+    let rebuilt = Request::from_parts(parts, Body::from(body_bytes));
+    next.run(rebuilt).await
+}
+
+async fn not_found_scanner_trap(
+    State(state): State<Arc<HubState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    req: Request,
+) -> impl IntoResponse {
+    let path = req.uri().path();
+    let lower = path.to_ascii_lowercase();
+    let suspicious = lower.contains(".env")
+        || lower.contains("wp-admin")
+        || lower.contains("phpmyadmin")
+        || lower.contains("/.git")
+        || lower.contains("/etc/passwd")
+        || lower.contains("actuator");
+    if suspicious {
+        let ip = state.security.client_ip(Some(peer), &headers);
+        state
+            .security
+            .record_anomaly(ip, "scanner_probe", path, "探测敏感/不存在路径", 30);
+    }
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({ "error": "Not Found" })),
+    )
+}
+
+fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer "))
+}
+
+fn require_account(state: &HubState, headers: &HeaderMap) -> Result<AccountPublic, (StatusCode, Json<serde_json::Value>)> {
+    let token = extract_bearer(headers).ok_or_else(|| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "未登录或登录已过期" })),
+        )
+    })?;
+    state.accounts.verify_token(token).ok_or_else(|| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "登录令牌无效或已过期，请重新登录" })),
+        )
+    })
+}
+
+fn require_admin(
+    state: &HubState,
+    headers: &HeaderMap,
+) -> Result<AccountPublic, (StatusCode, Json<serde_json::Value>)> {
+    let user = require_account(state, headers)?;
+    if !user.is_admin {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "仅管理员可访问此接口", "code": "admin_required" })),
+        ));
+    }
+    Ok(user)
+}
+
+fn check_captcha_gate(
+    state: &HubState,
+    ip: std::net::IpAddr,
+    path: &str,
+    headers: &HeaderMap,
+    is_register: bool,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if !state.security.requires_captcha(ip, is_register) {
+        return Ok(());
+    }
+    match SecurityState::extract_pow_submission(headers) {
+        Some(sub) => state
+            .security
+            .verify_pow_submission(ip, path, &sub)
+            .map_err(|msg| {
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "error": msg,
+                        "code": "captcha_invalid",
+                        "challenge_mode": "pow",
+                        "challenge": state.security.issue_pow_challenge(),
+                    })),
+                )
+            }),
+        None => Err((
+            StatusCode::PRECONDITION_REQUIRED,
+            Json(serde_json::json!({
+                "error": "检测到风险操作，请完成安全人机校验",
+                "code": "captcha_required",
+                "challenge_mode": "pow",
+                "challenge": state.security.issue_pow_challenge(),
+            })),
+        )),
+    }
+}
+
+async fn captcha_challenge_handler(State(state): State<Arc<HubState>>) -> impl IntoResponse {
+    (StatusCode::OK, Json(state.security.issue_pow_challenge()))
+}
+
+#[derive(Deserialize)]
+struct RegisterReq {
+    username: String,
+    password: String,
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+async fn register_handler(
+    State(state): State<Arc<HubState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterReq>,
+) -> impl IntoResponse {
+    let ip = state.security.client_ip(Some(peer), &headers);
+    if let Err(err) = check_captcha_gate(&state, ip, "/api/auth/register", &headers, true) {
+        return err;
+    }
+    match state
+        .accounts
+        .register(&req.username, &req.password, req.display_name.as_deref())
+    {
+        Ok((token, user)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "token": token, "user": user })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    username: String,
+    password: String,
+}
+
+async fn login_handler(
+    State(state): State<Arc<HubState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<LoginReq>,
+) -> impl IntoResponse {
+    let ip = state.security.client_ip(Some(peer), &headers);
+    if let Err(err) = check_captcha_gate(&state, ip, "/api/auth/login", &headers, false) {
+        return err;
+    }
+    match state.accounts.login(&req.username, &req.password) {
+        Ok((token, user)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "token": token, "user": user })),
+        ),
+        Err(e) => {
+            state
+                .security
+                .record_anomaly(ip, "login_failed", "/api/auth/login", "账号或密码校验失败", 15);
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        }
+    }
+}
+
+async fn refresh_token_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(token) = extract_bearer(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "未登录或登录已过期" })),
+        );
+    };
+    match state.accounts.refresh_token(token) {
+        Some((new_token, user)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "token": new_token, "user": user })),
+        ),
+        None => (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "登录令牌无效或已过期，请重新登录" })),
+        ),
+    }
+}
+
+async fn admin_security_status_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(err) = require_admin(&state, &headers) {
+        return err;
+    }
+    (StatusCode::OK, Json(state.security.status_snapshot()))
+}
+
+#[derive(Deserialize)]
+struct UnbanReq {
+    ip: String,
+}
+
+async fn admin_security_unban_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<UnbanReq>,
+) -> impl IntoResponse {
+    if let Err(err) = require_admin(&state, &headers) {
+        return err;
+    }
+    let Ok(ip) = req.ip.trim().parse::<std::net::IpAddr>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "IP 地址格式非法" })),
+        );
+    };
+    let removed = state.security.unban_ip(ip);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "ip": ip.to_string(), "was_banned": removed })),
+    )
+}
+
+async fn me_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    match require_account(&state, &headers) {
+        Ok(user) => (StatusCode::OK, Json(serde_json::json!({ "user": user }))),
+        Err(err) => err,
+    }
+}
+
+#[derive(Deserialize)]
+struct BindDeviceReq {
+    device_id: String,
+    #[serde(default)]
+    hostname: String,
+    #[serde(default)]
+    os_name: String,
+    #[serde(default)]
+    alias: Option<String>,
+    #[serde(default)]
+    allow_control: Option<bool>,
+    #[serde(default)]
+    mac_address: Option<String>,
+    #[serde(default)]
+    installed_apps: Option<Vec<accounts::InstalledAppInfo>>,
+}
+
+async fn bind_device_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<BindDeviceReq>,
+) -> impl IntoResponse {
+    let user = match require_account(&state, &headers) {
+        Ok(u) => u,
+        Err(err) => return err,
+    };
+    match state.accounts.bind_device(
+        &user.id,
+        &req.device_id,
+        &req.hostname,
+        &req.os_name,
+        req.alias.as_deref(),
+        req.allow_control,
+        req.mac_address.as_deref(),
+        req.installed_apps,
+    ) {
+        Ok(dev) => (StatusCode::OK, Json(serde_json::json!({ "device": dev }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateProfileReq {
+    display_name: String,
+    #[serde(default)]
+    bio: Option<String>,
+    #[serde(default)]
+    avatar: Option<String>,
+}
+
+async fn update_profile_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateProfileReq>,
+) -> impl IntoResponse {
+    let user = match require_account(&state, &headers) {
+        Ok(u) => u,
+        Err(err) => return err,
+    };
+    match state.accounts.update_profile(
+        &user.id,
+        &req.display_name,
+        req.bio.as_deref(),
+        req.avatar.as_deref(),
+    ) {
+        Ok(u) => (StatusCode::OK, Json(serde_json::json!({ "user": u }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordReq {
+    current_password: String,
+    new_password: String,
+}
+
+async fn change_password_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<ChangePasswordReq>,
+) -> impl IntoResponse {
+    let user = match require_account(&state, &headers) {
+        Ok(u) => u,
+        Err(err) => return err,
+    };
+    match state
+        .accounts
+        .change_password(&user.id, &req.current_password, &req.new_password)
+    {
+        Ok((token, u)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "token": token, "user": u })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn logout_all_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let user = match require_account(&state, &headers) {
+        Ok(u) => u,
+        Err(err) => return err,
+    };
+    match state.accounts.logout_all(&user.id) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateDeviceReq {
+    #[serde(default)]
+    alias: Option<String>,
+    #[serde(default)]
+    allow_control: Option<bool>,
+    #[serde(default)]
+    mac_address: Option<String>,
+    #[serde(default)]
+    is_favorite: Option<bool>,
+}
+
+async fn update_device_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+    Json(req): Json<UpdateDeviceReq>,
+) -> impl IntoResponse {
+    let user = match require_account(&state, &headers) {
+        Ok(u) => u,
+        Err(err) => return err,
+    };
+    match state.accounts.update_device(
+        &user.id,
+        &device_id,
+        req.alias,
+        req.allow_control,
+        req.mac_address,
+        req.is_favorite,
+    ) {
+        Ok(dev) => (StatusCode::OK, Json(serde_json::json!({ "device": dev }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn unbind_device_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+) -> impl IntoResponse {
+    let user = match require_account(&state, &headers) {
+        Ok(u) => u,
+        Err(err) => return err,
+    };
+    match state.accounts.unbind_device(&user.id, &device_id) {
+        Ok(removed) => (StatusCode::OK, Json(serde_json::json!({ "removed": removed }))),
+        Err(e) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn my_devices_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let user = match require_account(&state, &headers) {
+        Ok(u) => u,
+        Err(err) => return err,
+    };
+    let bound = state.accounts.devices_for_account(&user.id);
+    let online_hosts = state.hosts.read().await;
+    let now_ms = now_unix_ms();
+    {
+        let mut leases = state.control_leases.write().await;
+        leases.retain(|_, v| now_ms.saturating_sub(v.updated_at_ms) <= CONTROL_LEASE_TTL_MS);
+    }
+    let leases = state.control_leases.read().await;
+    let devices: Vec<MyDeviceView> = bound
+        .into_iter()
+        .map(|d| {
+            let live = online_hosts.get(&d.device_id);
+            let ctrl = live.and_then(|_| leases.get(&d.device_id));
+            MyDeviceView {
+                device_id: d.device_id,
+                short_id: d.short_id,
+                hostname: live.map(|l| l.hostname.clone()).unwrap_or(d.hostname),
+                os_name: live.map(|l| l.os_name.clone()).unwrap_or(d.os_name),
+                alias: d.alias,
+                mac_address: d.mac_address,
+                allow_control: d.allow_control,
+                is_favorite: d.is_favorite,
+                installed_apps: d.installed_apps,
+                online: live.is_some(),
+                in_control: ctrl.is_some(),
+                controlled_by_id: ctrl.map(|c| c.controller_device_id.clone()).unwrap_or_default(),
+                controlled_by_name: ctrl.map(|c| c.controller_name.clone()).unwrap_or_default(),
+                control_since_ms: ctrl.map(|c| c.started_at_ms).unwrap_or(0),
+                bound_at_ms: d.bound_at_ms,
+                last_seen_ms: d.last_seen_ms,
+            }
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "user": user,
+            "stun": state.public_stun_addr,
+            "devices": devices,
+        })),
+    )
+}
+
+#[derive(Deserialize)]
+struct ControlSessionBody {
+    action: Option<String>,
+    controller_device_id: Option<String>,
+    controller_name: Option<String>,
+}
+
+async fn control_session_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    axum::extract::Path(device_id): axum::extract::Path<String>,
+    Json(body): Json<ControlSessionBody>,
+) -> impl IntoResponse {
+    if let Err(err) = require_account(&state, &headers) {
+        return err;
+    }
+    let target_id = device_id.trim().to_string();
+    let ctrl_id = body.controller_device_id.unwrap_or_default().trim().chars().take(96).collect::<String>();
+    let ctrl_name_raw = body.controller_name.unwrap_or_default().trim().chars().take(64).collect::<String>();
+    let ctrl_name = if ctrl_name_raw.is_empty() { "另一台设备".to_string() } else { ctrl_name_raw };
+    let action = body.action.unwrap_or_else(|| "heartbeat".to_string()).trim().to_lowercase();
+    if target_id.is_empty() || ctrl_id.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "缺少设备标识" })));
+    }
+    let now_ms = now_unix_ms();
+    let mut leases = state.control_leases.write().await;
+    leases.retain(|_, v| now_ms.saturating_sub(v.updated_at_ms) <= CONTROL_LEASE_TTL_MS);
+
+    if action == "release" {
+        if leases.get(&target_id).is_some_and(|l| l.controller_device_id == ctrl_id) {
+            leases.remove(&target_id);
+        }
+        state.control_nudges.write().await.remove(&target_id);
+        return (StatusCode::OK, Json(serde_json::json!({ "ok": true, "in_control": false, "nudges": [] })));
+    }
+
+    if let Some(existing) = leases.get(&target_id) {
+        if existing.controller_device_id != ctrl_id {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "busy": true,
+                    "controlled_by_id": existing.controller_device_id,
+                    "controlled_by_name": existing.controller_name,
+                    "error": format!("该设备正在被「{}」控制中", existing.controller_name),
+                })),
+            );
+        }
+    }
+
+    let started_at_ms = leases.get(&target_id).map(|l| l.started_at_ms).unwrap_or(now_ms);
+    leases.insert(
+        target_id.clone(),
+        ActiveControlLease {
+            controller_device_id: ctrl_id.clone(),
+            controller_name: ctrl_name,
+            started_at_ms,
+            updated_at_ms: now_ms,
+        },
+    );
+    drop(leases);
+
+    let mut nudges_map = state.control_nudges.write().await;
+    let list = nudges_map.remove(&target_id).unwrap_or_default();
+    let fresh: Vec<ControlNudgeItem> = list
+        .into_iter()
+        .filter(|n| n.from_device_id != ctrl_id && now_ms.saturating_sub(n.created_at_ms) <= CONTROL_NUDGE_TTL_MS)
+        .collect();
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true, "in_control": true, "nudges": fresh })))
+}
+
+#[derive(Deserialize)]
+struct NudgeBody {
+    from_device_id: Option<String>,
+    from_name: Option<String>,
+}
+
+async fn nudge_device_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    axum::extract::Path(device_id): axum::extract::Path<String>,
+    Json(body): Json<NudgeBody>,
+) -> impl IntoResponse {
+    if let Err(err) = require_account(&state, &headers) {
+        return err;
+    }
+    let target_id = device_id.trim().to_string();
+    let from_id = body.from_device_id.unwrap_or_default().trim().chars().take(96).collect::<String>();
+    let from_name_raw = body.from_name.unwrap_or_default().trim().chars().take(64).collect::<String>();
+    let from_name = if from_name_raw.is_empty() { "另一台设备".to_string() } else { from_name_raw };
+    if target_id.is_empty() || from_id.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "缺少设备信息" })));
+    }
+    let now_ms = now_unix_ms();
+    let active = {
+        let mut leases = state.control_leases.write().await;
+        leases.retain(|_, v| now_ms.saturating_sub(v.updated_at_ms) <= CONTROL_LEASE_TTL_MS);
+        leases.get(&target_id).cloned()
+    };
+    let Some(active) = active else {
+        return (StatusCode::OK, Json(serde_json::json!({ "ok": false, "free": true, "message": "设备当前空闲，可直接连接" })));
+    };
+    if active.controller_device_id == from_id {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "message": "当前正由本机控制此设备" })));
+    }
+    {
+        let mut cds = state.nudge_cooldowns.write().await;
+        let key = (target_id.clone(), from_id.clone());
+        if let Some(&last) = cds.get(&key) {
+            if now_ms.saturating_sub(last) < CONTROL_NUDGE_COOLDOWN_MS {
+                return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({ "error": "已发送提醒，请稍后再试" })));
+            }
+        }
+        cds.insert(key, now_ms);
+    }
+    let mut rnd = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut rnd);
+    let item = ControlNudgeItem {
+        id: hex::encode(rnd),
+        from_device_id: from_id,
+        from_name,
+        created_at_ms: now_ms,
+    };
+    let mut nudges = state.control_nudges.write().await;
+    let entry = nudges.entry(target_id).or_default();
+    entry.retain(|n| now_ms.saturating_sub(n.created_at_ms) <= CONTROL_NUDGE_TTL_MS);
+    if entry.len() < 8 {
+        entry.push(item);
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "controlled_by_name": active.controller_name,
+            "message": format!("已提醒正在控制此设备的「{}」", active.controller_name),
+        })),
+    )
+}
+
+pub const LATEST_CLIENT_VERSION: &str = "1.0.3";
+
+async fn health_handler(State(state): State<Arc<HubState>>) -> impl IntoResponse {
+    let hosts = state.hosts.read().await.len();
+    let relays = state.relay_sessions.read().await.len();
+    Json(serde_json::json!({
+        "status": "ok",
+        "service": "qlink-hub-rs",
+        "version": env!("CARGO_PKG_VERSION"),
+        "latest_client_version": LATEST_CLIENT_VERSION,
+        "online_hosts": hosts,
+        "active_relay_sessions": relays,
+        "stun": state.public_stun_addr,
+        "relay_udp": state.public_relay_udp_addr,
+    }))
+}
+
+async fn devices_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(err) = require_admin(&state, &headers) {
+        return err.into_response();
+    }
+    let list: Vec<DeviceSummary> = state
+        .hosts
+        .read()
+        .await
+        .values()
+        .map(|h| DeviceSummary {
+            device_id: h.device_id.clone(),
+            hostname: h.hostname.clone(),
+            os_name: h.os_name.clone(),
+            online: true,
+        })
+        .collect();
+    (StatusCode::OK, Json(list)).into_response()
+}
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<HubState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let ip = state.security.client_ip(Some(peer), &headers);
+    if state.security.check_banned(ip).is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "IP 已被封禁", "code": "ip_blacklisted" })),
+        )
+            .into_response();
+    }
+    let Some(permit) = state.security.try_acquire_ws_slot(ip) else {
+        state
+            .security
+            .record_anomaly(ip, "ws_conn_limit", "/ws", "WebSocket 并发连接数超限", 15);
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "并发连接数超过限制", "code": "ws_limit_exceeded" })),
+        )
+            .into_response();
+    };
+    ws.max_message_size(65_536)
+        .max_frame_size(65_536)
+        .on_upgrade(move |socket| handle_ws_client(socket, state, permit))
+        .into_response()
+}
+
+async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: WsIpPermit) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (tx, mut rx) = mpsc::channel::<SignalEnvelope>(64);
+
+    let writer = tokio::spawn(async move {
+        while let Some(env) = rx.recv().await {
+            let data = env.encode_to_vec();
+            if ws_tx.send(Message::Binary(data.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut registered_device_id: Option<String> = None;
+    let mut request_window = Instant::now();
+    let mut request_count = 0u32;
+
+    while let Some(Ok(frame)) = ws_rx.next().await {
+        let Message::Binary(bytes) = frame else {
+            continue;
+        };
+        if request_window.elapsed() >= Duration::from_secs(10) {
+            request_window = Instant::now();
+            request_count = 0;
+        }
+        request_count += 1;
+        if request_count > 100 {
+            break;
+        }
+        let Ok(env) = SignalEnvelope::decode(bytes.as_ref()) else {
+            continue;
+        };
+        let Some(body) = env.body else {
+            continue;
+        };
+
+        match body {
+            SignalBody::Ping(p) => {
+                let _ = tx.try_send(SignalEnvelope::wrap(SignalBody::Pong(Pong { ts_ms: p.ts_ms })));
+            }
+            SignalBody::Pong(_) => {}
+            SignalBody::RegisterHost(reg) => {
+                let derived = derive_device_id(&reg.public_key);
+                let sign_msg = format!("REGISTER:{}:{}", reg.device_id, reg.timestamp_unix);
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+                let valid = reg.public_key.len() == 32
+                    && valid_registration_time(reg.timestamp_unix, now)
+                    && registered_device_id.as_ref().is_none_or(|id| id == &reg.device_id)
+                    && derived == reg.device_id
+                    && verify_ed25519(&reg.public_key, sign_msg.as_bytes(), &reg.signature);
+                if !valid {
+                    let _ = tx
+                        .send(SignalEnvelope::wrap(SignalBody::RegisterAck(RegisterAck {
+                            ok: false,
+                            error: "invalid Ed25519 device signature".into(),
+                            heartbeat_interval_sec: 15,
+                            stun_addr: String::new(),
+                        })))
+                        .await;
+                    continue;
+                }
+                tracing::info!(
+                    device_id = %reg.device_id,
+                    hostname = %reg.hostname,
+                    os = %reg.os_name,
+                    "Host registered online"
+                );
+                registered_device_id = Some(reg.device_id.clone());
+                state
+                    .accounts
+                    .touch_device_online(&reg.device_id, &reg.hostname, &reg.os_name);
+                state.hosts.write().await.insert(
+                    reg.device_id.clone(),
+                    PeerSlot {
+                        device_id: reg.device_id,
+                        hostname: reg.hostname,
+                        os_name: reg.os_name,
+                        tx: tx.clone(),
+                    },
+                );
+                let _ = tx
+                    .send(SignalEnvelope::wrap(SignalBody::RegisterAck(RegisterAck {
+                        ok: true,
+                        error: String::new(),
+                        heartbeat_interval_sec: 15,
+                        stun_addr: state.public_stun_addr.clone(),
+                    })))
+                    .await;
+            }
+            SignalBody::ConnectRequest(mut req) => {
+                // QUIC subsequently proves possession of this exact viewer key.
+                if req.viewer_public_key.len() != 32
+                    || derive_device_id(&req.viewer_public_key) != req.viewer_device_id
+                    || req.session_id.is_empty() || req.session_id.len() > 128
+                    || req.probe_key.len() != 32 || req.candidates.len() > 64
+                {
+                    continue;
+                }
+                if !state.accounts.device_allows_control(&req.target_device_id) {
+                    let _ = tx.try_send(SignalEnvelope::wrap(SignalBody::ConnectResponse(
+                        ConnectResponse { session_id: req.session_id, error: "remote control disabled".into(), ..Default::default() }
+                    )));
+                    continue;
+                }
+                let target = state.hosts.read().await.get(&req.target_device_id).cloned();
+                let Some(host) = target else {
+                    let _ = tx
+                        .send(SignalEnvelope::wrap(SignalBody::ConnectResponse(
+                            ConnectResponse {
+                                session_id: req.session_id,
+                                accepted: false,
+                                error: "target device is offline".into(),
+                                host_public_key: Vec::new(),
+                                candidates: Vec::new(),
+                                relay_grant: None,
+                            },
+                        )))
+                        .await;
+                    continue;
+                };
+
+                // Authoritatively stamp same-account trust so devices under the same logged-in
+                // Qlink account connect with 1 click (UU-Remote-style zero-friction control).
+                req.same_account = state
+                    .accounts
+                    .are_same_account(&req.viewer_device_id, &req.target_device_id);
+
+                let mut pending = state.pending_sessions.write().await;
+                pending.retain(|_, s| s.is_live());
+                if pending.contains_key(&req.session_id) || pending.len() >= MAX_PENDING_SESSIONS
+                    || pending.values().filter(|s| s.viewer_tx.same_channel(&tx)).count() >= 8
+                {
+                    continue;
+                }
+                let mut token = [0u8; 16];
+                rand::thread_rng().fill_bytes(&mut token);
+                let now = Instant::now();
+                state.relay_sessions.write().await.insert(
+                    token,
+                    RelaySession {
+                        peers: [None, None],
+                        created_at: now,
+                        last_active: now,
+                        window_start: now,
+                        window_bytes: 0,
+                    },
+                );
+                let expires = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+                    + 1800;
+                let grant = RelayGrant {
+                    relay_udp_addr: state.public_relay_udp_addr.clone(),
+                    relay_tls_addr: String::new(),
+                    session_token: token.to_vec(),
+                    expires_at_unix: expires,
+                };
+                let session_id = req.session_id.clone();
+                pending.insert(session_id.clone(), PendingSession {
+                    viewer_tx: tx.clone(), host_tx: host.tx.clone(),
+                    target_device_id: req.target_device_id.clone(), grant, created_at: now,
+                });
+                if host.tx.try_send(SignalEnvelope::wrap(SignalBody::ConnectRequest(req))).is_err() {
+                    pending.remove(&session_id);
+                    state.relay_sessions.write().await.remove(&token);
+                }
+            }
+            SignalBody::ConnectResponse(mut resp) => {
+                let session = {
+                    let mut pending = state.pending_sessions.write().await;
+                    if pending.get(&resp.session_id).is_some_and(|s| s.accepts_response(&tx)) {
+                        pending.remove(&resp.session_id)
+                    } else { None }
+                };
+                if let Some(session) = session {
+                    let viewer_tx = session.viewer_tx;
+                    let grant = session.grant;
+                    if resp.accepted {
+                        resp.relay_grant = Some(grant.clone());
+                        // Send the backup RelayGrant back to Host as well.
+                        let _ = tx
+                            .send(SignalEnvelope::wrap(SignalBody::ConnectResponse(
+                                ConnectResponse {
+                                    session_id: resp.session_id.clone(),
+                                    accepted: true,
+                                    error: String::new(),
+                                    host_public_key: resp.host_public_key.clone(),
+                                    candidates: Vec::new(),
+                                    relay_grant: Some(grant),
+                                },
+                            )))
+                            .await;
+                    }
+                    let _ = viewer_tx
+                        .send(SignalEnvelope::wrap(SignalBody::ConnectResponse(resp)))
+                        .await;
+                }
+            }
+            SignalBody::CandidateTrickle(trickle) => {
+                let allowed = state.pending_sessions.read().await.get(&trickle.session_id)
+                    .is_some_and(|s| s.is_live() && s.viewer_tx.same_channel(&tx)
+                        && s.target_device_id == trickle.to_device_id);
+                if !allowed { continue; }
+                if let Some(target) = state.hosts.read().await.get(&trickle.to_device_id).cloned() {
+                    let _ = target
+                        .tx
+                        .send(SignalEnvelope::wrap(SignalBody::CandidateTrickle(trickle)))
+                        .await;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    state.pending_sessions.write().await.retain(|_, s| {
+        !s.viewer_tx.same_channel(&tx) && !s.host_tx.same_channel(&tx)
+    });
+    writer.abort();
+    if let Some(dev_id) = registered_device_id {
+        let mut hosts = state.hosts.write().await;
+        if hosts.get(&dev_id).is_some_and(|host| host.tx.same_channel(&tx)) {
+            hosts.remove(&dev_id);
+        }
+        tracing::info!(device_id = %dev_id, "Host disconnected");
+    }
+}
+
+async fn run_stun_server(sock: UdpSocket) {
+    let mut buf = [0u8; 1500];
+    loop {
+        let Ok((n, from_raw)) = sock.recv_from(&mut buf).await else {
+            continue;
+        };
+        let from = unwrap_v4_mapped(from_raw);
+        if let Some(tx_id) = stun::parse_binding_request(&buf[..n]) {
+            let resp = stun::build_binding_response(tx_id, from);
+            let _ = sock.send_to(&resp, from_raw).await;
+        }
+    }
+}
+
+async fn run_relay_server(sock: UdpSocket, state: Arc<HubState>) {
+    let mut buf = [0u8; 2048];
+    loop {
+        let Ok((n, from_raw)) = sock.recv_from(&mut buf).await else {
+            continue;
+        };
+        let from_unwrapped = unwrap_v4_mapped(from_raw);
+        if state.security.check_banned(from_unwrapped.ip()).is_some() {
+            continue;
+        }
+        if n < RELAY_HEADER_LEN || buf[0] != MAGIC_RELAY {
+            continue;
+        }
+        let Ok(token): Result<[u8; 16], _> = buf[1..RELAY_HEADER_LEN].try_into() else {
+            continue;
+        };
+        let mut sessions = state.relay_sessions.write().await;
+        let Some(sess) = sessions.get_mut(&token) else {
+            continue;
+        };
+        let now = Instant::now();
+        sess.last_active = now;
+
+        let target = if sess.peers[0] == Some(from_raw) {
+            sess.peers[1]
+        } else if sess.peers[1] == Some(from_raw) {
+            sess.peers[0]
+        } else if sess.peers[0].is_none() {
+            sess.peers[0] = Some(from_raw);
+            sess.peers[1]
+        } else if sess.peers[1].is_none() {
+            sess.peers[1] = Some(from_raw);
+            sess.peers[0]
+        } else {
+            continue;
+        };
+
+        if n == RELAY_HEADER_LEN {
+            continue;
+        }
+
+        if now.duration_since(sess.window_start) >= Duration::from_secs(1) {
+            sess.window_start = now;
+            sess.window_bytes = 0;
+        }
+        sess.window_bytes += n as u64;
+        if sess.window_bytes > state.relay_max_bytes_per_sec {
+            continue;
+        }
+
+        if let Some(peer) = target {
+            let _ = sock.send_to(&buf[..n], peer).await;
+        }
+    }
+}

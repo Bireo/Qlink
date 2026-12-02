@@ -1,0 +1,646 @@
+//! Qlink Viewer Session Engine (控制端核心 — Windows / Android / iOS 共享).
+//!
+//! Connects to a target `DeviceID` via `qlink-hub`, races Free-First 4-Tier paths
+//! (LAN -> Public IPv6 -> IPv4 P2P -> Relay Backup), establishes E2EE mutual-auth QUIC,
+//! reconstructs RS-FEC video frames in 0 RTT, and reports telemetry + IDR requests.
+
+use crate::stream_io::{read_control, write_control};
+use anyhow::{anyhow, Result};
+use qlink_media::fec::{FecDecoder, ReconstructedFrame};
+use qlink_net::connector::{
+    gather_candidates_with_report, race_free_first_with_nat, RouteKind, WonPath,
+};
+use qlink_net::identity::DeviceIdentity;
+use qlink_net::mux::{
+    bind_mux_socket, normalize_target, MuxHandle, RelayRoute, WsRelayRoute, RELAY_VIRTUAL_PEER_V4,
+};
+use qlink_net::signaling::{connect_signaling, SignalClientEvent};
+use qlink_proto::control::{
+    ControlMessage, ControlPayload, InputEvent, RequestIdr, TelemetryFeedback,
+};
+use qlink_proto::media::FastMouseDatagram;
+use qlink_proto::signaling::{ConnectRequest, SignalBody, SignalEnvelope};
+use rand::RngCore;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc;
+
+#[derive(Clone)]
+pub struct ViewerConnectOptions {
+    pub hub_ws_url: String,
+    pub stun_addr: Option<SocketAddr>,
+    pub target_device_id: String,
+    pub force_relay: bool,
+    pub p2p_grace: Duration,
+}
+
+pub struct AudioDatagram {
+    pub kind: u8,
+    pub seq: u32,
+    pub timestamp_48k: u32,
+    pub payload: bytes::Bytes,
+}
+
+pub struct ViewerSession {
+    pub session_id: String,
+    pub path: WonPath,
+    pub conn: quinn::Connection,
+    _endpoint: quinn::Endpoint,
+    _mux: MuxHandle,
+    _ws_pump: Option<tokio::task::AbortHandle>,
+    control_tx: mpsc::Sender<ControlMessage>,
+    control_rx: mpsc::Receiver<ControlMessage>,
+    video_rx: qlink_media::pipeline::FrameQueueRx<ReconstructedFrame>,
+    audio_rx: mpsc::Receiver<AudioDatagram>,
+    seq: AtomicU64,
+    mouse_seq: AtomicU32,
+}
+
+impl Drop for ViewerSession {
+    fn drop(&mut self) {
+        if let Some(h) = self._ws_pump.take() {
+            h.abort();
+        }
+    }
+}
+
+impl ViewerSession {
+    /// Connects to the target Host with 1 automatic fast retry on transient signaling / zombie-host
+    /// timeouts so mobile & desktop users rarely see transient connection failures.
+    pub async fn connect(identity: &DeviceIdentity, opts: ViewerConnectOptions) -> Result<Self> {
+        let mut last_err = None;
+        for attempt in 0..2 {
+            match Self::connect_once(identity, opts.clone()).await {
+                Ok(session) => return Ok(session),
+                Err(e) => {
+                    let msg = e.to_string();
+                    let non_retryable = msg.contains("权限")
+                        || msg.contains("拒绝")
+                        || msg.contains("不在线")
+                        || msg.contains("rejected")
+                        || msg.contains("offline");
+                    let retryable = attempt == 0
+                        && !non_retryable
+                        && (msg.contains("超时")
+                            || msg.contains("timed out")
+                            || msg.contains("信令连接已断开")
+                            || msg.contains("信令连接已关闭")
+                            || msg.contains("QUIC endpoint closed")
+                            || msg.contains("signaling WS"));
+                    if retryable {
+                        tracing::warn!(attempt = attempt + 1, error = %msg, "Transient connect failure; retrying once in 350ms");
+                        last_err = Some(e);
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("连接失败")))
+    }
+
+    async fn connect_once(identity: &DeviceIdentity, opts: ViewerConnectOptions) -> Result<Self> {
+        let (sig_tx, mut sig_rx) = connect_signaling(&opts.hub_ws_url).await?;
+        let (mux_sock, mux_handle, mut channels) = bind_mux_socket(0)?;
+
+        let runtime = Arc::new(quinn::TokioRuntime);
+        let endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            Arc::new(mux_sock),
+            runtime,
+        )?;
+
+        let is_loopback_hub = opts.hub_ws_url.contains("127.0.0.1")
+            || opts.hub_ws_url.contains("localhost")
+            || opts.hub_ws_url.contains("[::1]");
+        if !is_loopback_hub {
+            mux_handle.enable_tun_bypass();
+        }
+        let stun_addr = match opts.stun_addr {
+            Some(sa) => Some(sa),
+            None if is_loopback_hub => None,
+            None => {
+                // Default public STUN fallback for automatic free IPv4 P2P NAT hole-punching
+                // (filters out Clash/VPN Fake-IP 198.18.0.0/15 addresses).
+                let mut resolved = None;
+                for candidate in ["stun.miwifi.com:3478", "stun.cloudflare.com:3478"] {
+                    if let Ok(Ok(mut iter)) = tokio::time::timeout(
+                        Duration::from_millis(800),
+                        tokio::net::lookup_host(candidate),
+                    )
+                    .await
+                    {
+                        if let Some(sa) = iter.find(|a| match a.ip() {
+                            std::net::IpAddr::V4(v4) => {
+                                let [o0, o1, ..] = v4.octets();
+                                !(o0 == 198 && (o1 == 18 || o1 == 19))
+                            }
+                            _ => false,
+                        }) {
+                            resolved = Some(sa);
+                            break;
+                        }
+                    }
+                }
+                // Direct-IP fallback ensures Clash/Mihomo Fake-IP DNS never disables STUN + UPnP!
+                resolved.or_else(|| "111.206.174.2:3478".parse().ok())
+            }
+        };
+
+        let cand_report =
+            gather_candidates_with_report(&mux_handle, &mut channels.stun_rx, stun_addr).await;
+
+        let mut probe_key = [0u8; 32];
+        let mut sid_bytes = [0u8; 8];
+        rand::thread_rng().fill_bytes(&mut probe_key);
+        rand::thread_rng().fill_bytes(&mut sid_bytes);
+        let session_id = hex::encode(sid_bytes);
+
+        // Pre-arm WebSocket Relay Tunnel fallback on the exact same signaling WS!
+        let mut sid16 = [0u8; 16];
+        sid16.copy_from_slice(session_id.as_bytes());
+        mux_handle.set_ws_relay(Some(WsRelayRoute {
+            sig_tx: sig_tx.clone(),
+            session_id_16: sid16,
+            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+        }));
+
+        sig_tx
+            .send(SignalEnvelope::wrap(SignalBody::ConnectRequest(
+                ConnectRequest {
+                    session_id: session_id.clone(),
+                    target_device_id: opts.target_device_id.clone(),
+                    viewer_device_id: identity.device_id.clone(),
+                    viewer_public_key: identity.public_key_bytes().to_vec(),
+                    assist_code_hash: String::new(),
+                    candidates: cand_report.candidates,
+                    probe_key: probe_key.to_vec(),
+                    force_relay: opts.force_relay,
+                    same_account: false,
+                },
+            )))
+            .await?;
+
+        // Wait for ConnectResponse from Hub / Host (forwarding any early WS relay packets!)
+        let resp = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(evt) = sig_rx.recv().await {
+                match evt {
+                    SignalClientEvent::Message(env) => {
+                        if let Some(SignalBody::ConnectResponse(r)) = env.body {
+                            if r.session_id == session_id {
+                                return Ok(r);
+                            }
+                        }
+                    }
+                    SignalClientEvent::WsRelayDatagram { session_id: sid, data } => {
+                        if sid == session_id {
+                            mux_handle.inject_ws_relay_datagram(data);
+                        }
+                    }
+                    SignalClientEvent::Disconnected => {
+                        return Err(anyhow!("信令连接已断开"));
+                    }
+                }
+            }
+            Err(anyhow!("信令连接已关闭"))
+        })
+        .await
+        .map_err(|_| anyhow!("等待主机响应超时，请确认被控端在线"))??;
+
+        if !resp.accepted {
+            return Err(anyhow!("{}", resp.error));
+        }
+
+        let host_pubkey: [u8; 32] = resp
+            .host_public_key
+            .clone()
+            .try_into()
+            .map_err(|_| anyhow!("invalid host Ed25519 public key"))?;
+
+        // Pump incoming WS relay datagrams in background while QUIC & race run
+        let ws_mux = mux_handle.clone();
+        let ws_sid = session_id.clone();
+        let ws_pump = tokio::spawn(async move {
+            while let Some(evt) = sig_rx.recv().await {
+                match evt {
+                    SignalClientEvent::WsRelayDatagram { session_id: sid, data } => {
+                        if sid == ws_sid {
+                            ws_mux.inject_ws_relay_datagram(data);
+                        }
+                    }
+                    SignalClientEvent::Disconnected => break,
+                    SignalClientEvent::Message(_) => {}
+                }
+            }
+        });
+
+        // Run Free-First 4-Tier hole-punching race (UPnP + PRFLX + NAT-aware Birthday Attack + automatic WS Relay fallback)!
+        let mut won = race_free_first_with_nat(
+            &mux_handle,
+            &mut channels.probe_rx,
+            probe_key,
+            &resp.candidates,
+            resp.relay_grant.as_ref(),
+            opts.force_relay,
+            opts.p2p_grace,
+            cand_report.nat_type,
+        )
+        .await?;
+
+        // Keep answering Host PINGs for 2s so Host exits its race immediately too!
+        let mux_bg = mux_handle.clone();
+        let mut probe_rx_bg = channels.probe_rx;
+        tokio::spawn(async move {
+            let end = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(end) => break,
+                    pkt = probe_rx_bg.recv() => {
+                        let Some(pkt) = pkt else { break };
+                        if let Some((0x01, nonce)) = qlink_net::connector::verify_probe(&pkt.data, &probe_key) {
+                            let pong = qlink_net::connector::build_probe(0x02, nonce, &probe_key);
+                            let _ = mux_bg.send_raw(&pong, pkt.from).await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let has_relay_backup = resp.relay_grant.is_some() || mux_handle.has_ws_relay();
+        let direct_timeout = if won.route != RouteKind::RelayBackup && has_relay_backup {
+            // Fast 3.2s direct handshake timeout: if Windows Firewall or asymmetric NAT drops QUIC
+            // after probe PONG, immediately hot-fallback to Relay instead of hanging 10s & failing!
+            Duration::from_millis(3200)
+        } else {
+            Duration::from_secs(9)
+        };
+
+        let client_cfg = identity.quic_client_config(host_pubkey)?;
+        let connect_addr = normalize_target(mux_handle.local_addr(), won.peer_addr);
+        let first_try = async {
+            let connecting = endpoint.connect_with(client_cfg.clone(), connect_addr, "qlink.local")?;
+            tokio::time::timeout(direct_timeout, connecting)
+                .await
+                .map_err(|_| anyhow!("QUIC handshake timed out"))?
+                .map_err(|e| anyhow!("QUIC handshake failed: {e}"))
+        }
+        .await;
+
+        let conn = match first_try {
+            Ok(c) => {
+                if won.route != RouteKind::RelayBackup {
+                    mux_handle.set_ws_relay(None);
+                }
+                c
+            }
+            Err(direct_err) if won.route != RouteKind::RelayBackup && has_relay_backup => {
+                tracing::warn!(
+                    route = won.route.label(),
+                    peer = %won.peer_addr,
+                    error = %direct_err,
+                    "Direct QUIC handshake stalled; hot-falling back to E2EE Relay"
+                );
+                if let Some(ref grant) = resp.relay_grant {
+                    if let (Ok(server_addr), Ok(token)) = (
+                        grant.relay_udp_addr.parse::<SocketAddr>(),
+                        <[u8; 16]>::try_from(grant.session_token.as_slice()),
+                    ) {
+                        mux_handle.set_ws_relay(None);
+                        mux_handle.set_relay_route(Some(RelayRoute {
+                            server_addr,
+                            session_token: token,
+                            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                        }));
+                        for _ in 0..3 {
+                            let _ = mux_handle.register_with_relay(server_addr, token).await;
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    }
+                } else {
+                    mux_handle.set_relay_route(None);
+                }
+                won.route = RouteKind::RelayBackup;
+                won.peer_addr = RELAY_VIRTUAL_PEER_V4;
+                let relay_addr = normalize_target(mux_handle.local_addr(), RELAY_VIRTUAL_PEER_V4);
+                let connecting = endpoint.connect_with(client_cfg, relay_addr, "qlink.local")?;
+                tokio::time::timeout(Duration::from_secs(8), connecting)
+                    .await
+                    .map_err(|_| anyhow!("QUIC relay fallback handshake timed out"))??
+            }
+            Err(e) => {
+                ws_pump.abort();
+                return Err(e);
+            }
+        };
+
+        let ws_pump_handle = if won.route == RouteKind::RelayBackup && mux_handle.has_ws_relay() {
+            Some(ws_pump.abort_handle())
+        } else {
+            ws_pump.abort();
+            None
+        };
+
+        // Open Control Stream 0
+        let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await?;
+        let (out_tx, mut out_rx) = mpsc::channel::<ControlMessage>(256);
+        let (in_tx, in_rx) = mpsc::channel::<ControlMessage>(128);
+        // Tight 2-slot receiver queue: keeps latency minimal while fresh keyframes evict stale frames.
+        let (video_tx, video_rx) = qlink_media::pipeline::frame_queue::<ReconstructedFrame>(2);
+        let (audio_tx, audio_rx) = mpsc::channel::<AudioDatagram>(8);
+
+        tokio::spawn(async move {
+            while let Some(msg) = out_rx.recv().await {
+                if write_control(&mut ctrl_send, &msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        tokio::spawn(async move {
+            while let Ok(Some(msg)) = read_control(&mut ctrl_recv).await {
+                if in_tx.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Spawn QUIC Datagram + RS-FEC reassembler + 200ms Telemetry feedback task
+        let dg_conn = conn.clone();
+        let fb_tx = out_tx.clone();
+        tokio::spawn(async move {
+            let mut decoder = FecDecoder::new();
+            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            let mut last_fb = Instant::now();
+            let mut last_idr_req = Instant::now();
+            let mut got_first_keyframe = false;
+            let mut rx_pkts: u32 = 0;
+            let mut fec_rec: u32 = 0;
+            let mut dropped_frames: u32 = 0;
+            let mut frames_in_window: u32 = 0;
+            let mut last_frame_id: u32 = 0;
+
+            // RTT-aware IDR recovery cooldown: ultra-fast (80ms) on LAN, storm-safe (110..300ms) on WAN/Relay.
+            let idr_cooldown = |conn: &quinn::Connection| -> Duration {
+                let rtt_ms = conn.rtt().as_secs_f64() * 1000.0;
+                if rtt_ms < 15.0 {
+                    Duration::from_millis(80)
+                } else {
+                    Duration::from_millis((rtt_ms * 1.5).clamp(110.0, 300.0) as u64)
+                }
+            };
+
+            // Request an immediate IDR keyframe the instant control stream opens
+            let _ = fb_tx.try_send(ControlMessage {
+                seq: 0,
+                ts_ms: now_ms(),
+                payload: Some(ControlPayload::RequestIdr(RequestIdr {
+                    last_received_frame_id: 0,
+                })),
+            });
+
+            loop {
+                tokio::select! {
+                    dg = dg_conn.read_datagram() => {
+                        let bytes = match dg {
+                            Ok(bytes) => bytes,
+                            Err(_) => break,
+                        };
+                        if let Some((ahdr, apayload)) = qlink_proto::media::AudioPacketHeader::decode(bytes.clone()) {
+                            // Bounded try_send: drop stale audio packet rather than stalling video!
+                            let _ = audio_tx.try_send(AudioDatagram {
+                                kind: ahdr.kind,
+                                seq: ahdr.seq,
+                                timestamp_48k: ahdr.timestamp_48k,
+                                payload: apayload,
+                            });
+                            continue;
+                        }
+                        rx_pkts = rx_pkts.saturating_add(1);
+                        let out = decoder.push_datagram(bytes, Instant::now());
+                        fec_rec = fec_rec.saturating_add(out.fec_recovered_shards);
+                        dropped_frames = dropped_frames.saturating_add(out.dropped_frames);
+                        if out.need_idr && last_idr_req.elapsed() >= idr_cooldown(&dg_conn) {
+                            last_idr_req = Instant::now();
+                            let _ = fb_tx.try_send(ControlMessage {
+                                seq: 0,
+                                ts_ms: now_ms(),
+                                payload: Some(ControlPayload::RequestIdr(RequestIdr {
+                                    last_received_frame_id: last_frame_id,
+                                })),
+                            });
+                        }
+                        for frame in out.completed {
+                            if frame.keyframe {
+                                got_first_keyframe = true;
+                            }
+                            last_frame_id = frame.frame_id;
+                            frames_in_window += 1;
+                            // Non-blocking push: NEVER stall the QUIC datagram reader when decoder hiccups!
+                            let keyframe = frame.keyframe;
+                            match video_tx.push(frame, keyframe) {
+                                qlink_media::pipeline::PushOutcome::Closed => return,
+                                qlink_media::pipeline::PushOutcome::Queued { .. } => {}
+                                qlink_media::pipeline::PushOutcome::Dropped => {
+                                    dropped_frames = dropped_frames.saturating_add(1);
+                                    got_first_keyframe = false;
+                                    if last_idr_req.elapsed() >= idr_cooldown(&dg_conn) {
+                                        last_idr_req = Instant::now();
+                                        let _ = fb_tx.try_send(ControlMessage {
+                                            seq: 0,
+                                            ts_ms: now_ms(),
+                                            payload: Some(ControlPayload::RequestIdr(RequestIdr {
+                                                last_received_frame_id: last_frame_id,
+                                            })),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ = tick.tick() => {
+                        let out = decoder.expire(Instant::now());
+                        dropped_frames = dropped_frames.saturating_add(out.dropped_frames);
+                        for frame in out.completed {
+                            if frame.keyframe {
+                                got_first_keyframe = true;
+                            }
+                            last_frame_id = frame.frame_id;
+                            frames_in_window += 1;
+                            let keyframe = frame.keyframe;
+                            match video_tx.push(frame, keyframe) {
+                                qlink_media::pipeline::PushOutcome::Closed => return,
+                                qlink_media::pipeline::PushOutcome::Queued { .. } => {}
+                                qlink_media::pipeline::PushOutcome::Dropped => {
+                                    dropped_frames = dropped_frames.saturating_add(1);
+                                    got_first_keyframe = false;
+                                }
+                            }
+                        }
+                        // Active first-keyframe watchdog: if no IDR arrived yet, retry promptly!
+                        let need_startup_idr = !got_first_keyframe
+                            && last_idr_req.elapsed() >= Duration::from_millis(250);
+                        if (out.need_idr && last_idr_req.elapsed() >= idr_cooldown(&dg_conn))
+                            || need_startup_idr
+                        {
+                            last_idr_req = Instant::now();
+                            let _ = fb_tx.try_send(ControlMessage {
+                                seq: 0,
+                                ts_ms: now_ms(),
+                                payload: Some(ControlPayload::RequestIdr(RequestIdr {
+                                    last_received_frame_id: last_frame_id,
+                                })),
+                            });
+                        }
+                        if last_fb.elapsed() >= Duration::from_millis(200) {
+                            let rtt_ms = dg_conn.rtt().as_secs_f32() * 1000.0;
+                            // Compute true frame-level loss with low-FPS static-desktop damping so
+                            // a single transient drop on a 3fps idle desktop never triggers a false
+                            // 33% congestion collapse to 2 Mbps!
+                            let total_frames = frames_in_window.saturating_add(dropped_frames);
+                            let loss_percent = if dropped_frames == 0 || total_frames == 0 {
+                                0.0
+                            } else {
+                                let denom = if dropped_frames == 1 {
+                                    total_frames.max(10)
+                                } else {
+                                    total_frames.max(4)
+                                };
+                                (dropped_frames as f32 / denom as f32 * 100.0).clamp(0.0, 100.0)
+                            };
+                            let _ = fb_tx.try_send(ControlMessage {
+                                seq: 0,
+                                ts_ms: now_ms(),
+                                payload: Some(ControlPayload::Telemetry(TelemetryFeedback {
+                                    ts_ms: now_ms(),
+                                    received_packets: rx_pkts,
+                                    lost_packets: dropped_frames,
+                                    fec_recovered_packets: fec_rec,
+                                    loss_percent,
+                                    rtt_ms,
+                                    jitter_ms: 0.0,
+                                    rendered_fps: frames_in_window * 5,
+                                })),
+                            });
+                            rx_pkts = 0;
+                            fec_rec = 0;
+                            dropped_frames = 0;
+                            frames_in_window = 0;
+                            last_fb = Instant::now();
+                        }
+                    }
+                }
+            }
+        });
+
+        tracing::info!(
+            session_id = %session_id,
+            target = %opts.target_device_id,
+            route = won.route.label(),
+            rtt_ms = format!("{:.2}", conn.rtt().as_secs_f64() * 1000.0),
+            "Viewer connected via E2EE QUIC"
+        );
+
+        Ok(Self {
+            session_id,
+            path: won,
+            conn,
+            _endpoint: endpoint,
+            _mux: mux_handle,
+            _ws_pump: ws_pump_handle,
+            control_tx: out_tx,
+            control_rx: in_rx,
+            video_rx,
+            audio_rx,
+            seq: AtomicU64::new(1),
+            mouse_seq: AtomicU32::new(1),
+        })
+    }
+
+    pub fn take_audio_rx(&mut self) -> Option<mpsc::Receiver<AudioDatagram>> {
+        let (_tx, dummy_rx) = mpsc::channel(1);
+        Some(std::mem::replace(&mut self.audio_rx, dummy_rx))
+    }
+
+    pub fn take_video_rx(&mut self) -> qlink_media::pipeline::FrameQueueRx<ReconstructedFrame> {
+        std::mem::replace(
+            &mut self.video_rx,
+            qlink_media::pipeline::FrameQueueRx::closed(),
+        )
+    }
+
+    pub fn take_control_rx(&mut self) -> mpsc::Receiver<ControlMessage> {
+        let (_tx, dummy_rx) = mpsc::channel(1);
+        std::mem::replace(&mut self.control_rx, dummy_rx)
+    }
+
+    pub async fn recv_audio_packet(&mut self) -> Option<AudioDatagram> {
+        self.audio_rx.recv().await
+    }
+
+    /// Sends one Viewer -> Host bidirectional microphone datagram (`MEDIA_MIC_ADPCM = 0x22`).
+    pub fn send_mic_packet(&self, seq: u32, timestamp_48k: u32, adpcm_payload: &[u8]) -> Result<()> {
+        let hdr = qlink_proto::media::AudioPacketHeader {
+            kind: qlink_proto::media::MEDIA_MIC_ADPCM,
+            seq,
+            timestamp_48k,
+        };
+        self.conn.send_datagram(hdr.encode(adpcm_payload))?;
+        Ok(())
+    }
+
+    /// Sends a 13-byte 0-RTT unreliable absolute mouse position datagram (`0x23`), completely
+    /// bypassing QUIC reliable stream Head-of-Line blocking on lossy P2P / 5G links!
+    pub fn send_mouse_abs_fast(&self, x: f32, y: f32) -> Result<()> {
+        let seq = self.mouse_seq.fetch_add(1, Ordering::Relaxed);
+        let pkt = FastMouseDatagram { seq, x, y }.encode();
+        self.conn.send_datagram(pkt)?;
+        Ok(())
+    }
+
+    pub async fn send_input(&self, input: InputEvent) -> Result<()> {
+        let msg = ControlMessage {
+            seq: self.seq.fetch_add(1, Ordering::Relaxed),
+            ts_ms: now_ms(),
+            payload: Some(ControlPayload::Input(input)),
+        };
+        self.control_tx
+            .send(msg)
+            .await
+            .map_err(|_| anyhow!("viewer control stream closed"))
+    }
+
+    pub async fn send_control(&self, payload: ControlPayload) -> Result<()> {
+        let msg = ControlMessage {
+            seq: self.seq.fetch_add(1, Ordering::Relaxed),
+            ts_ms: now_ms(),
+            payload: Some(payload),
+        };
+        self.control_tx
+            .send(msg)
+            .await
+            .map_err(|_| anyhow!("viewer control stream closed"))
+    }
+
+    pub async fn recv_video_frame(&mut self) -> Option<ReconstructedFrame> {
+        self.video_rx.recv().await
+    }
+
+    pub async fn recv_control(&mut self) -> Option<ControlMessage> {
+        self.control_rx.recv().await
+    }
+
+    pub fn close(&self) {
+        self.conn.close(0u32.into(), b"viewer closed");
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}

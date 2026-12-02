@@ -1,0 +1,9 @@
+//! Ultra-low-latency media transport primitives for Qlink:
+//! - Adaptive Reed-Solomon FEC over QUIC Unreliable Datagrams (0-RTT loss recovery)
+//! - Send-side congestion controller (Governor) with dynamic base-RTT & FPS ladder
+//! - Bounded DependencyGate, 90kHz wall-clock pacing, and viewer batch decode scheduler
+
+pub mod audio;
+pub mod fec;
+pub mod governor;
+pub mod pipeline;

@@ -1,0 +1,21 @@
+[package]
+name = "qlink-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+hex.workspace = true
+prost.workspace = true
+qlink-media.workspace = true
+qlink-net.workspace = true
+qlink-proto.workspace = true
+quinn.workspace = true
+rand.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+qlink-hub = { path = "../qlink-hub" }

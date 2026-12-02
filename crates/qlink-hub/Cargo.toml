@@ -1,0 +1,34 @@
+[package]
+name = "qlink-hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "qlink-hub"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+argon2.workspace = true
+axum.workspace = true
+blake3.workspace = true
+clap.workspace = true
+data-encoding.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+prost.workspace = true
+qlink-net.workspace = true
+qlink-proto.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+governor.workspace = true
+tower_governor.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+qlink-core.workspace = true

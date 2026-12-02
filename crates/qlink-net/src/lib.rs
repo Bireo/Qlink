@@ -1,0 +1,16 @@
+//! Qlink core networking layer:
+//! - Permanent Ed25519 DeviceID & mutual-auth E2EE QUIC TLS 1.3 certificates
+//! - Anti-IP-drift physical NIC filter (blocks VPN/proxy/container virtual adapters)
+//! - RFC 5389 STUN (IPv4 & IPv6) codec
+//! - Single-UDP-socket multiplexer (STUN + P2P Probe + Relay Envelope + QUIC)
+//! - 4-Tier Free-First connectivity engine (LAN -> IPv6 -> IPv4 P2P -> Relay Backup)
+//! - Proxy-bypassing WebSocket signaling client with half-open watchdog
+
+pub mod connector;
+pub mod diag;
+pub mod identity;
+pub mod mux;
+pub mod nic;
+pub mod signaling;
+pub mod stun;
+pub mod upnp;

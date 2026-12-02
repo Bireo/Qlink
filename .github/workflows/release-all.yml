@@ -1,0 +1,143 @@
+name: Qlink Mobile Release 1.1.2 (Android APK + iOS IPA)
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "Build target platform (all / ios / android)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - ios
+          - android
+
+env:
+  RELEASE_VER: "1.1.2"
+
+jobs:
+  android-apk:
+    if: ${{ inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'android' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+      - name: Configure Android SDK, NDK, CMake & cargo-ndk
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMGR="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager | head -n 1)"
+          yes | "$SDKMGR" --licenses >/dev/null || true
+          "$SDKMGR" "ndk;26.3.11579264" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_HOME=$SDK_ROOT" >> $GITHUB_ENV
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/26.3.11579264" >> $GITHUB_ENV
+          cargo install cargo-ndk --locked
+      - name: Compile Rust Static Core for Android (arm64-v8a & x86_64)
+        run: bash mobile/android/build-rust-android.sh
+      - name: Build Signed Installable Android APK v1.1.2
+        working-directory: mobile/android
+        run: |
+          gradle testReleaseUnitTest assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk "../../Qlink-Android-${RELEASE_VER}.apk"
+      - name: Verify APK ELF Integrity (No Build Paths, Single .so, 16KB Page Alignment)
+        run: |
+          mkdir -p /tmp/apk_check
+          unzip -q "Qlink-Android-${RELEASE_VER}.apk" -d /tmp/apk_check
+          echo "=== Packaged native libraries ==="
+          find /tmp/apk_check/lib -type f -exec ls -lh {} \;
+          if find /tmp/apk_check/lib -name "libqlink_mobile_ffi.so" | grep -q .; then
+            echo "ERROR: stale libqlink_mobile_ffi.so found in APK!"
+            exit 1
+          fi
+          for so in $(find /tmp/apk_check/lib -name "*.so"); do
+            echo "=== Checking $so ==="
+            NEEDED="$(readelf -d "$so" | grep NEEDED)"
+            echo "$NEEDED"
+            if echo "$NEEDED" | grep -qE "/|runner|qlink_mobile_ffi"; then
+              echo "ERROR: Invalid DT_NEEDED entry in $so!"
+              exit 1
+            fi
+            ALIGN="$(readelf -lW "$so" | awk '$1=="LOAD" {print $NF}' | sort -u)"
+            echo "PT_LOAD alignments: $ALIGN"
+            if [[ "$(basename "$so")" == "libqlink_jni.so" ]] && echo "$ALIGN" | grep -qvE "^(0x4000|0x10000)$"; then
+              echo "ERROR: $so is NOT 16KB (0x4000) page-aligned!"
+              exit 1
+            fi
+          done
+          echo "=== Checking launcher icon ==="
+          unzip -l "Qlink-Android-${RELEASE_VER}.apk" | grep "ic_launcher" | head -n 10
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "Qlink-Android-${RELEASE_VER}.apk"
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "Qlink-Android-${RELEASE_VER}.apk"
+          sha256sum "Qlink-Android-${RELEASE_VER}.apk" > "Qlink-Android-${RELEASE_VER}.apk.sha256"
+          echo "APK ELF, signature & resource verification PASSED!"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Qlink-Android-APK
+          path: |
+            Qlink-Android-1.1.2.apk
+            Qlink-Android-1.1.2.apk.sha256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Android-unit-test-results
+          path: mobile/android/app/build/test-results/testReleaseUnitTest/
+
+  ios-ipa:
+    if: ${{ inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'ios' }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - name: Show Xcode & Swift Versions
+        run: |
+          xcodebuild -version
+          swift --version
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Compile Rust Core for iOS (aarch64-apple-ios)
+        run: |
+          cargo build --release --target aarch64-apple-ios -p qlink-mobile-ffi
+          mkdir -p mobile/ios/libs
+          cp target/aarch64-apple-ios/release/libqlink_mobile_ffi.a mobile/ios/libs/
+          cp crates/qlink-mobile-ffi/include/qlink_mobile.h mobile/ios/QlinkCore/qlink_mobile.h
+      - name: Generate Xcode Project & Build UNSIGNED iOS IPA v1.1.2
+        working-directory: mobile/ios
+        run: |
+          xcodegen generate
+          xcodebuild -project Qlink.xcodeproj -scheme Qlink -sdk iphoneos -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+            build
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/Qlink.app Payload/
+          echo "=== Verifying iOS Bundle Integrity ==="
+          file Payload/Qlink.app/Qlink
+          ls -lh Payload/Qlink.app/Assets.car
+          PLIST_DUMP="$(plutil -p Payload/Qlink.app/Info.plist)"
+          echo "$PLIST_DUMP" | grep -E "CFBundleShortVersionString|CFBundleDisplayName|UIUserInterfaceStyle|NSCameraUsageDescription|NSLocalNetworkUsageDescription|NSMicrophoneUsageDescription"
+          echo "$PLIST_DUMP" | grep -q "\"CFBundleShortVersionString\" => \"${RELEASE_VER}\""
+          echo "$PLIST_DUMP" | grep -q '"UIUserInterfaceStyle" => "Light"'
+          echo "$PLIST_DUMP" | grep -q '"NSCameraUsageDescription"'
+          echo "$PLIST_DUMP" | grep -q '"NSLocalNetworkUsageDescription"'
+          echo "$PLIST_DUMP" | grep -q '"NSMicrophoneUsageDescription"'
+          echo "iOS Info.plist & AppIcon verification PASSED!"
+          zip -r -9 "../../Qlink-iOS-${RELEASE_VER}.ipa" Payload
+          ls -lh "../../Qlink-iOS-${RELEASE_VER}.ipa"
+          shasum -a 256 "../../Qlink-iOS-${RELEASE_VER}.ipa" > "../../Qlink-iOS-${RELEASE_VER}.ipa.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Qlink-iOS-IPA
+          path: |
+            Qlink-iOS-1.1.2.ipa
+            Qlink-iOS-1.1.2.ipa.sha256

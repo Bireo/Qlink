@@ -1,0 +1,611 @@
+import SwiftUI
+import UniformTypeIdentifiers
+import UIKit
+
+/// Apple-minimalist iOS File Transfer screen (works both as Dock tab "文件" and as an in-session sheet).
+struct IOSFileTransferView: View {
+    @ObservedObject var bridge: QlinkBridge
+    let hubHttp: String
+    let devices: [AccountDevice]
+    let localDeviceId: String
+    var lockedTargetId: String? = nil
+    var lockedTargetName: String? = nil
+    var onClose: (() -> Void)? = nil
+    let onToast: (String) -> Void
+
+    @State private var selectedTargetId: String = ""
+    @State private var currentPath: String = "DESKTOP"
+    @State private var resolvedPath: String = ""
+    @State private var entries: [RemoteDirEntry] = []
+    @State private var loading = false
+    @State private var busyText: String? = nil
+    @State private var errorMsg: String? = nil
+    @State private var subTab = 0 // 0=远程电脑 1=本地已下载
+    @State private var showFileImporter = false
+    @State private var shareURL: URL? = nil
+    @State private var localFiles: [URL] = []
+
+    private let brandBlue = Color(red: 0.0, green: 0.478, blue: 1.0)
+    private let bgCanvas = Color(red: 0.961, green: 0.961, blue: 0.969)
+    private let textPrimary = Color(red: 0.114, green: 0.114, blue: 0.122)
+    private let textSecondary = Color(red: 0.431, green: 0.431, blue: 0.451)
+
+    private var onlineComputers: [AccountDevice] {
+        devices.filter { $0.device_id != localDeviceId && $0.online }
+    }
+
+    private var activeDeviceId: String {
+        if let locked = lockedTargetId, !locked.isEmpty { return locked }
+        if !selectedTargetId.isEmpty { return selectedTargetId }
+        return onlineComputers.first?.device_id ?? ""
+    }
+
+    private var activeDeviceName: String {
+        if let n = lockedTargetName, !n.isEmpty { return n }
+        return devices.first(where: { $0.device_id == activeDeviceId })?.displayLabel ?? activeDeviceId
+    }
+
+    private var downloadsDir: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = docs.appendingPathComponent("QlinkDownloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Header
+            HStack(spacing: 10) {
+                Text("文件传输")
+                    .font(.system(size: onClose == nil ? 28 : 20, weight: .bold))
+                    .foregroundStyle(textPrimary)
+                Spacer()
+                if subTab == 0 && !activeDeviceId.isEmpty {
+                    Button {
+                        showFileImporter = true
+                    } label: {
+                        Label("上传", systemImage: "arrow.up.doc")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(brandBlue, in: Capsule())
+                    }
+                    .buttonStyle(AppleSpringButtonStyle())
+                    .disabled(busyText != nil)
+                }
+                if let onClose {
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(textPrimary)
+                            .frame(width: 32, height: 32)
+                            .liquidGlassCircle()
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button {
+                        if subTab == 0 {
+                            Task { await loadRemoteDir(currentPath) }
+                        } else {
+                            refreshLocalFiles()
+                        }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(textPrimary)
+                            .frame(width: 34, height: 34)
+                            .liquidGlassCircle()
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, onClose == nil ? 12 : 16)
+            .padding(.bottom, 10)
+
+            // Segmented Switch: Remote PC vs Local Downloads
+            HStack(spacing: 4) {
+                segmentPill("远程电脑", active: subTab == 0) { subTab = 0 }
+                segmentPill("本地文件 (\(localFiles.count))", active: subTab == 1) {
+                    refreshLocalFiles()
+                    subTab = 1
+                }
+            }
+            .padding(3)
+            .background(Color.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .padding(.horizontal, 16)
+            .padding(.bottom, 10)
+
+            if let busy = busyText {
+                HStack(spacing: 8) {
+                    ProgressView().scaleEffect(0.85)
+                    Text(busy)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(brandBlue)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(brandBlue.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+            }
+
+            if subTab == 1 {
+                localFilesList
+            } else {
+                remoteBrowserBody
+            }
+        }
+        .background(bgCanvas.ignoresSafeArea())
+        .onAppear {
+            refreshLocalFiles()
+            if selectedTargetId.isEmpty, let first = onlineComputers.first {
+                selectedTargetId = first.device_id
+            }
+            if !activeDeviceId.isEmpty {
+                Task { await loadRemoteDir(currentPath) }
+            }
+        }
+        .onChange(of: devices.count) { _ in
+            if selectedTargetId.isEmpty, let first = onlineComputers.first {
+                selectedTargetId = first.device_id
+                Task { await loadRemoteDir("DESKTOP") }
+            }
+        }
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                Task { await uploadFile(url) }
+            case .failure(let err):
+                onToast("选择文件失败: \(err.localizedDescription)")
+            }
+        }
+        .sheet(item: Binding(
+            get: { shareURL.map { IdentifiableURL(url: $0) } },
+            set: { if $0 == nil { shareURL = nil } }
+        )) { item in
+            IOSShareSheet(items: [item.url])
+        }
+    }
+
+    @ViewBuilder
+    private var remoteBrowserBody: some View {
+        if activeDeviceId.isEmpty {
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 12) {
+                    Image(systemName: "folder.badge.questionmark")
+                        .font(.system(size: 38))
+                        .foregroundStyle(brandBlue)
+                    Text("暂无在线电脑")
+                        .font(.headline)
+                        .foregroundStyle(textPrimary)
+                    Text("请先在电脑端登录 Qlink，即可在手机与电脑间高速互传文件")
+                        .font(.footnote)
+                        .foregroundStyle(textSecondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(28)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+            }
+        } else {
+            // Device Selector Chips (when multiple online PCs and not locked)
+            if lockedTargetId == nil && onlineComputers.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(onlineComputers) { dev in
+                            let sel = dev.device_id == activeDeviceId
+                            Button {
+                                selectedTargetId = dev.device_id
+                                currentPath = "DESKTOP"
+                                Task { await loadRemoteDir("DESKTOP") }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Circle().fill(Color.green).frame(width: 6, height: 6)
+                                    Text(dev.displayLabel)
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .foregroundStyle(sel ? .white : textPrimary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(sel ? brandBlue : Color.white, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+                .padding(.bottom, 8)
+            }
+
+            // Quick Location Shortcuts (桌面 / 下载 / 文档 / 磁盘)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    quickLocChip("桌面", "DESKTOP", icon: "desktopcomputer")
+                    quickLocChip("下载", "DOWNLOADS", icon: "arrow.down.circle")
+                    quickLocChip("文档", "DOCUMENTS", icon: "doc.text")
+                    quickLocChip("磁盘", "DRIVES", icon: "internaldrive")
+                }
+                .padding(.horizontal, 16)
+            }
+            .padding(.bottom, 8)
+
+            // Current Path Bar + Parent Up
+            HStack(spacing: 8) {
+                Button {
+                    navigateUp()
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(brandBlue)
+                        .frame(width: 28, height: 28)
+                        .background(brandBlue.opacity(0.10), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(resolvedPath.isEmpty || resolvedPath == "DRIVES")
+
+                Text(resolvedPath.isEmpty ? activeDeviceName : resolvedPath)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+
+            if loading && entries.isEmpty {
+                Spacer()
+                ProgressView("正在读取 \(activeDeviceName)...")
+                    .font(.footnote)
+                Spacer()
+            } else if let err = errorMsg, entries.isEmpty {
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.system(size: 30))
+                            .foregroundStyle(.orange)
+                        Text(err)
+                            .font(.footnote)
+                            .foregroundStyle(textSecondary)
+                            .multilineTextAlignment(.center)
+                        Button("重试") {
+                            Task { await loadRemoteDir(currentPath) }
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 8)
+                        .background(brandBlue, in: Capsule())
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(24)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .padding(.horizontal, 16)
+                }
+            } else {
+                ScrollView(showsIndicators: false) {
+                    LazyVStack(spacing: 0) {
+                        if entries.isEmpty {
+                            Text("此文件夹为空")
+                                .font(.footnote)
+                                .foregroundStyle(textSecondary)
+                                .padding(28)
+                        } else {
+                            ForEach(entries) { entry in
+                                Button {
+                                    if entry.is_dir {
+                                        let nextPath = joinWinPath(base: resolvedPath, name: entry.name)
+                                        currentPath = nextPath
+                                        Task { await loadRemoteDir(nextPath) }
+                                    } else {
+                                        Task { await downloadEntry(entry) }
+                                    }
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: entry.is_dir ? "folder.fill" : iconForFile(entry.name))
+                                            .font(.system(size: 20))
+                                            .foregroundStyle(entry.is_dir ? brandBlue : textSecondary)
+                                            .frame(width: 30)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(entry.name)
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundStyle(textPrimary)
+                                                .lineLimit(1)
+                                            if !entry.is_dir {
+                                                Text(formatBytes(entry.size))
+                                                    .font(.caption2)
+                                                    .foregroundStyle(textSecondary)
+                                            }
+                                        }
+                                        Spacer()
+                                        Image(systemName: entry.is_dir ? "chevron.right" : "arrow.down.circle")
+                                            .font(.system(size: 14, weight: .medium))
+                                            .foregroundStyle(entry.is_dir ? textSecondary.opacity(0.6) : brandBlue)
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 11)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(busyText != nil)
+
+                                if entry.id != entries.last?.id {
+                                    Divider().padding(.leading, 56)
+                                }
+                            }
+                        }
+                    }
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 100)
+                }
+            }
+        }
+    }
+
+    private var localFilesList: some View {
+        Group {
+            if localFiles.isEmpty {
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 10) {
+                        Image(systemName: "tray")
+                            .font(.system(size: 34))
+                            .foregroundStyle(textSecondary)
+                        Text("暂无已下载文件")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(textSecondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(32)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .padding(.horizontal, 16)
+                }
+            } else {
+                // Native iOS List with authentic left-swipe-to-delete (Req 1)
+                List {
+                    Section {
+                        ForEach(localFiles, id: \.path) { url in
+                            HStack(spacing: 12) {
+                                Image(systemName: iconForFile(url.lastPathComponent))
+                                    .font(.system(size: 20))
+                                    .foregroundStyle(brandBlue)
+                                    .frame(width: 28)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(url.lastPathComponent)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(textPrimary)
+                                        .lineLimit(1)
+                                    let sz = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                                    Text(formatBytes(UInt64(max(0, sz))))
+                                        .font(.caption2)
+                                        .foregroundStyle(textSecondary)
+                                }
+                                Spacer()
+                                Button {
+                                    shareURL = url
+                                } label: {
+                                    Image(systemName: "square.and.arrow.up")
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(brandBlue)
+                                        .frame(width: 34, height: 34)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.vertical, 3)
+                            .listRowBackground(Color.white)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    deleteLocalFile(url)
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                }
+                .listStyle(.insetGrouped)
+                .scrollContentBackground(.hidden)
+                .background(Color.clear)
+                .safeAreaInset(edge: .bottom) {
+                    Color.clear.frame(height: 84)
+                }
+            }
+        }
+    }
+
+    private func deleteLocalFile(_ url: URL) {
+        do {
+            try FileManager.default.removeItem(at: url)
+            withAnimation(.easeOut(duration: 0.2)) {
+                localFiles.removeAll { $0.path == url.path }
+            }
+            onToast("已删除 \(url.lastPathComponent)")
+        } catch {
+            onToast("删除失败: \(error.localizedDescription)")
+        }
+    }
+
+    private func quickLocChip(_ title: String, _ key: String, icon: String) -> some View {
+        let active = currentPath.uppercased() == key
+        return Button {
+            currentPath = key
+            Task { await loadRemoteDir(key) }
+        } label: {
+            Label(title, systemImage: icon)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(active ? .white : textPrimary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(active ? brandBlue : Color.white, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func segmentPill(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.footnote.weight(active ? .semibold : .medium))
+                .foregroundStyle(active ? textPrimary : textSecondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7)
+                .background(active ? Color.white : Color.clear, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func loadRemoteDir(_ path: String) async {
+        guard !activeDeviceId.isEmpty else { return }
+        loading = true
+        errorMsg = nil
+        do {
+            let wsUrl = HubAccountClient.httpToWs(hubHttp)
+            let listing = try await bridge.listRemoteDir(
+                hubUrl: wsUrl,
+                targetId: activeDeviceId,
+                remotePath: path,
+                forceRelay: false
+            )
+            resolvedPath = listing.path
+            entries = listing.entries
+        } catch {
+            errorMsg = error.localizedDescription
+        }
+        loading = false
+    }
+
+    private func downloadEntry(_ entry: RemoteDirEntry) async {
+        guard !activeDeviceId.isEmpty else { return }
+        let remotePath = joinWinPath(base: resolvedPath, name: entry.name)
+        let safeName = (entry.name as NSString).lastPathComponent
+        let localTarget = downloadsDir.appendingPathComponent(safeName.isEmpty ? "download.bin" : safeName)
+        busyText = "正在下载 \(entry.name)..."
+        do {
+            let wsUrl = HubAccountClient.httpToWs(hubHttp)
+            _ = try await bridge.downloadRemoteFile(
+                hubUrl: wsUrl,
+                targetId: activeDeviceId,
+                remotePath: remotePath,
+                localPath: localTarget.path,
+                forceRelay: false
+            )
+            refreshLocalFiles()
+            onToast("已下载 \(entry.name)")
+            shareURL = localTarget
+        } catch {
+            onToast("下载失败: \(error.localizedDescription)")
+        }
+        busyText = nil
+    }
+
+    private func uploadFile(_ pickedUrl: URL) async {
+        guard !activeDeviceId.isEmpty else { return }
+        let granted = pickedUrl.startAccessingSecurityScopedResource()
+        defer { if granted { pickedUrl.stopAccessingSecurityScopedResource() } }
+
+        let name = pickedUrl.lastPathComponent
+        let tmpCopy = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "_" + name)
+        defer { try? FileManager.default.removeItem(at: tmpCopy) }
+
+        do {
+            try FileManager.default.copyItem(at: pickedUrl, to: tmpCopy)
+        } catch {
+            onToast("读取本地文件失败: \(error.localizedDescription)")
+            return
+        }
+
+        let targetDir = (resolvedPath.isEmpty || resolvedPath == "DRIVES") ? "DESKTOP" : resolvedPath
+        let remoteTarget = joinWinPath(base: targetDir, name: name)
+        busyText = "正在上传 \(name)..."
+        do {
+            let wsUrl = HubAccountClient.httpToWs(hubHttp)
+            _ = try await bridge.uploadLocalFile(
+                hubUrl: wsUrl,
+                targetId: activeDeviceId,
+                localPath: tmpCopy.path,
+                remotePath: remoteTarget,
+                forceRelay: false
+            )
+            onToast("已上传 \(name)")
+            await loadRemoteDir(currentPath)
+        } catch {
+            onToast("上传失败: \(error.localizedDescription)")
+        }
+        busyText = nil
+    }
+
+    private func navigateUp() {
+        let p = resolvedPath.trimmingCharacters(in: CharacterSet(charactersIn: "\\/"))
+        if p.count <= 2 && p.hasSuffix(":") {
+            currentPath = "DRIVES"
+            Task { await loadRemoteDir("DRIVES") }
+            return
+        }
+        if let idx = p.lastIndex(of: "\\") {
+            let parent = String(p[..<idx])
+            let next = parent.hasSuffix(":") ? parent + "\\" : parent
+            currentPath = next
+            Task { await loadRemoteDir(next) }
+        } else {
+            currentPath = "DRIVES"
+            Task { await loadRemoteDir("DRIVES") }
+        }
+    }
+
+    private func joinWinPath(base: String, name: String) -> String {
+        if base == "DRIVES" || base.isEmpty { return name }
+        if base.hasSuffix("\\") || base.hasSuffix("/") { return base + name }
+        return base + "\\" + name
+    }
+
+    private func refreshLocalFiles() {
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: downloadsDir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        localFiles = urls.sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    private func iconForFile(_ name: String) -> String {
+        let ext = (name as NSString).pathExtension.lowercased()
+        switch ext {
+        case "png", "jpg", "jpeg", "webp", "gif", "heic": return "photo"
+        case "mp4", "mov", "mkv", "avi": return "film"
+        case "mp3", "wav", "flac", "aac": return "music.note"
+        case "zip", "rar", "7z", "tar", "gz": return "archivebox"
+        case "pdf": return "doc.richtext"
+        case "exe", "msi", "apk", "ipa": return "shippingbox"
+        default: return "doc"
+        }
+    }
+
+    private func formatBytes(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+    }
+}
+
+private struct IdentifiableURL: Identifiable {
+    let url: URL
+    var id: String { url.path }
+}
+
+private struct IOSShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}

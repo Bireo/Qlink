@@ -1,0 +1,30 @@
+[workspace]
+
+[package]
+name = "qlink-desktop"
+version = "1.1.2"
+edition = "2021"
+description = "Qlink Formal Desktop App (Tauri 2)"
+
+[lib]
+name = "qlink_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+directories = "5.0"
+hex = "0.4"
+qlink-advanced = { path = "../../../crates/qlink-advanced" }
+qlink-net = { path = "../../../crates/qlink-net" }
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tauri = { version = "2", features = [] }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+panic = "abort"

@@ -1,0 +1,361 @@
+//! Send-side congestion controller (Governor) + dynamic FEC parity advisor.
+//!
+//! Incorporates the field-proven hysteresis logic from `uu-remote-linux`:
+//! - Tracks dynamic `base_rtt_ms` so long-haul paths aren't penalized as congested.
+//! - Requires 2 consecutive RTT-inflation reports to prevent Wi-Fi jitter sawtooth.
+//! - Remembers `broken_at` and caps recovery at 90%, probing upward every 60 s.
+//! - Walks an adaptive FPS ladder `[144..5]` when already at the 800 kbps bitrate floor.
+//! - Recommends adaptive Reed-Solomon FEC parity ratio (0% on LAN -> 10%..35% on lossy links).
+
+use std::time::{Duration, Instant};
+
+pub const FLOOR_KBPS: u32 = 800;
+pub const AUTO_CEILING_KBPS: u32 = 12_000;
+const FPS_LADDER: [u32; 13] = [144, 120, 90, 60, 45, 30, 24, 20, 15, 12, 10, 8, 5];
+
+const DECREASE_AFTER: Duration = Duration::from_secs(3);
+const INCREASE_AFTER: Duration = Duration::from_secs(4);
+const PROBE_AFTER: Duration = Duration::from_secs(60);
+const RECOVERY_AFTER_DECREASE: Duration = Duration::from_secs(10);
+const MIN_STEP_KBPS: u32 = 500;
+
+const CONGESTION_LOSS_PERCENT: f32 = 8.0;
+const SOFT_LOSS_PERCENT: f32 = 3.5;
+const CLEAN_LOSS_PERCENT: f32 = 1.0;
+const CONGESTION_RTT_MS: f64 = 180.0;
+const CLEAN_RTT_MS: f64 = 90.0;
+/// Proactive bufferbloat guard: react once queuing delay exceeds +35ms over base RTT
+/// (instead of letting cross-network P2P inflate from 25ms -> 80..250ms before reacting!).
+const CONGESTION_QUEUE_MS: f64 = 35.0;
+const CLEAN_QUEUE_MS: f64 = 18.0;
+const RTT_CONFIRMATIONS: u8 = 2;
+/// Periodically refresh base RTT baseline every 45s so a path/route change never sticks to a stale floor.
+const BASE_RTT_REFRESH: Duration = Duration::from_secs(45);
+
+#[derive(Debug, Default, PartialEq)]
+pub struct GovernorDecision {
+    pub bitrate_kbps: Option<u32>,
+    pub fps: Option<Option<u32>>,
+    pub fec_parity_ratio: f32,
+}
+
+#[derive(Default)]
+pub struct Governor {
+    cap: Option<u32>,
+    fps: Option<u32>,
+    applied: Option<Instant>,
+    rtt_over: u8,
+    decreased_at: Option<Instant>,
+    broken_at: Option<(u32, Instant)>,
+    loss_at: Option<Instant>,
+    base_rtt_ms: Option<f64>,
+    base_rtt_updated_at: Option<Instant>,
+    smoothed_loss: f32,
+    /// Minimum RS-FEC parity ratio on non-LAN paths (phone-hotspot / cellular uplinks suffer bursty
+    /// single-packet loss that telemetry only reports one RTT later).
+    fec_floor: f32,
+    /// Direct low-RTT path (LAN / IPv6 / P2P): ramp up faster (2 s gate, +50%) instead of 4 s / +25%.
+    fast_ramp: bool,
+}
+
+/// Auto-quality bitrate ceiling per route. Relay keeps the conservative 12 Mbps cap (shared,
+/// metered bandwidth); direct paths may climb to near-lossless quality.
+pub fn auto_ceiling_for(is_lan: bool, is_direct: bool) -> u32 {
+    if is_lan {
+        40_000
+    } else if is_direct {
+        24_000
+    } else {
+        AUTO_CEILING_KBPS
+    }
+}
+
+impl Governor {
+    /// Enables the faster increase profile for direct (non-relay) paths.
+    pub fn set_fast_ramp(&mut self, on: bool) {
+        self.fast_ramp = on;
+    }
+
+    /// Syncs the controller with the bitrate the encoder is actually using. Without this the first
+    /// `observe` assumes `current == ceiling` and never ramps up from the session's start bitrate.
+    pub fn sync_current(&mut self, kbps: u32) {
+        self.cap = Some(kbps.max(FLOOR_KBPS));
+    }
+
+    /// Sets the non-LAN FEC parity floor (clamped to `0.0..=0.2`).
+    pub fn set_fec_floor(&mut self, floor: f32) {
+        self.fec_floor = floor.clamp(0.0, 0.2);
+    }
+
+    /// Computes recommended RS-FEC parity ratio from recent smoothed loss.
+    pub fn recommended_fec_ratio(loss_percent: f32, is_lan: bool) -> f32 {
+        if is_lan && loss_percent < 0.2 {
+            return 0.0;
+        }
+        if loss_percent < 0.5 {
+            0.0
+        } else if loss_percent < 2.0 {
+            0.12
+        } else if loss_percent < 5.0 {
+            0.20
+        } else if loss_percent < 12.0 {
+            0.30
+        } else {
+            0.35
+        }
+    }
+
+    pub fn observe(
+        &mut self,
+        loss_percent: f32,
+        rtt_ms: Option<f64>,
+        ceiling_kbps: u32,
+        current_fps: u32,
+        ceiling_fps: u32,
+        fps_adapt_enabled: bool,
+        is_lan: bool,
+        now: Instant,
+    ) -> GovernorDecision {
+        self.smoothed_loss = self.smoothed_loss * 0.6 + loss_percent.max(0.0) * 0.4;
+        let fec_parity_ratio = Self::recommended_fec_ratio(self.smoothed_loss.max(loss_percent), is_lan);
+        let fec_parity_ratio = if is_lan {
+            fec_parity_ratio
+        } else {
+            fec_parity_ratio.max(self.fec_floor)
+        };
+
+        let current = self.cap.map_or(ceiling_kbps, |c| c.min(ceiling_kbps));
+        if let Some(rtt) = rtt_ms.filter(|r| r.is_finite() && *r > 0.0) {
+            let stale = self
+                .base_rtt_updated_at
+                .is_some_and(|at| now.duration_since(at) >= BASE_RTT_REFRESH);
+            if stale || self.base_rtt_ms.is_none_or(|b| rtt <= b) {
+                self.base_rtt_ms = Some(rtt);
+                self.base_rtt_updated_at = Some(now);
+            }
+        }
+        let base = self.base_rtt_ms.unwrap_or(0.0);
+        let clean_rtt = if base > 0.0 {
+            (base + CLEAN_QUEUE_MS).max(25.0)
+        } else {
+            CLEAN_RTT_MS
+        };
+        let aim = self
+            .broken_at
+            .filter(|(_, at)| now.duration_since(*at) < PROBE_AFTER)
+            .map_or(ceiling_kbps, |(broken, _)| {
+                (broken * 9 / 10).max(FLOOR_KBPS).min(ceiling_kbps)
+            });
+
+        let rtt_knee = if base > 0.0 {
+            (base + CONGESTION_QUEUE_MS).max(55.0)
+        } else {
+            CONGESTION_RTT_MS
+        };
+        self.rtt_over = if rtt_ms.is_some_and(|r| r >= rtt_knee) {
+            self.rtt_over.saturating_add(1)
+        } else {
+            0
+        };
+        let severe_loss = loss_percent >= CONGESTION_LOSS_PERCENT;
+        let soft_congested =
+            loss_percent >= SOFT_LOSS_PERCENT || self.rtt_over >= RTT_CONFIRMATIONS;
+        let congested = severe_loss || soft_congested;
+        let settled = self
+            .decreased_at
+            .is_none_or(|at| now.duration_since(at) >= RECOVERY_AFTER_DECREASE);
+        let clean = loss_percent < CLEAN_LOSS_PERCENT
+            && rtt_ms.is_none_or(|r| r < clean_rtt)
+            && settled;
+
+        if congested {
+            self.rtt_over = 0;
+            self.broken_at = Some((current, now));
+            if severe_loss || loss_percent >= SOFT_LOSS_PERCENT {
+                self.loss_at = Some(now);
+            }
+            // Severe packet loss halves immediately; proactive queue-inflation (+35ms) or moderate
+            // loss (3.5..8%) uses a smooth 25% backoff to drain bufferbloat without visual collapse.
+            // Gate decrease-to-decrease via `decreased_at` (never let a recent ramp-UP block an urgent backoff!).
+            let reduced = if severe_loss {
+                (current / 2).max(FLOOR_KBPS).min(current)
+            } else {
+                (current * 3 / 4).max(FLOOR_KBPS).min(current)
+            };
+            let gate = if severe_loss {
+                DECREASE_AFTER
+            } else {
+                Duration::from_millis(1500)
+            };
+            let can_decrease = self
+                .decreased_at
+                .is_none_or(|at| now.duration_since(at) >= gate);
+            self.decreased_at = Some(now);
+            if reduced != current && can_decrease {
+                self.applied = Some(now);
+                self.cap = Some(reduced);
+                return GovernorDecision {
+                    bitrate_kbps: Some(reduced),
+                    fps: None,
+                    fec_parity_ratio,
+                };
+            }
+            if fps_adapt_enabled && current <= FLOOR_KBPS {
+                let next_down = FPS_LADDER.iter().filter(|&&s| s < current_fps).max().copied();
+                if let Some(step) = self.step_fps(next_down, DECREASE_AFTER, now) {
+                    return GovernorDecision {
+                        bitrate_kbps: None,
+                        fps: Some(Some(step)),
+                        fec_parity_ratio,
+                    };
+                }
+            }
+            return GovernorDecision {
+                fec_parity_ratio,
+                ..Default::default()
+            };
+        }
+
+        if clean {
+            let (step, gate) = if self.fast_ramp {
+                ((current / 2).max(MIN_STEP_KBPS), INCREASE_AFTER / 2)
+            } else {
+                ((current / 4).max(MIN_STEP_KBPS), INCREASE_AFTER)
+            };
+            let target = (current + step).min(aim.max(current));
+            if let Some(cap) = self.apply(target, current, gate, now) {
+                return GovernorDecision {
+                    bitrate_kbps: Some(cap),
+                    fps: None,
+                    fec_parity_ratio,
+                };
+            }
+        }
+
+        let quiet = self.loss_at.is_none_or(|at| now.duration_since(at) >= PROBE_AFTER);
+        if fps_adapt_enabled && self.fps.is_some() && quiet {
+            if current_fps >= ceiling_fps {
+                self.fps = None;
+                return GovernorDecision {
+                    bitrate_kbps: None,
+                    fps: Some(None),
+                    fec_parity_ratio,
+                };
+            }
+            let up = FPS_LADDER
+                .iter()
+                .filter(|&&s| s > current_fps)
+                .min()
+                .map(|&s| s.min(ceiling_fps));
+            if let Some(step) = self.step_fps(up, INCREASE_AFTER, now) {
+                return GovernorDecision {
+                    bitrate_kbps: None,
+                    fps: Some(Some(step)),
+                    fec_parity_ratio,
+                };
+            }
+        }
+
+        GovernorDecision {
+            fec_parity_ratio,
+            ..Default::default()
+        }
+    }
+
+    fn apply(&mut self, target: u32, current: u32, gate: Duration, now: Instant) -> Option<u32> {
+        if target == current || self.applied.is_some_and(|at| now.duration_since(at) < gate) {
+            return None;
+        }
+        self.applied = Some(now);
+        self.cap = Some(target);
+        Some(target)
+    }
+
+    fn step_fps(&mut self, target: Option<u32>, gate: Duration, now: Instant) -> Option<u32> {
+        let target = target.filter(|&t| {
+            Some(t) != self.fps && self.applied.is_none_or(|at| now.duration_since(at) >= gate)
+        })?;
+        self.applied = Some(now);
+        self.fps = Some(target);
+        Some(target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotspot_fec_floor_applies_off_lan_only() {
+        let t0 = Instant::now();
+        let mut hotspot = Governor::default();
+        hotspot.set_fec_floor(0.06);
+        let d = hotspot.observe(0.0, Some(40.0), 8000, 60, 60, true, false, t0);
+        assert!(d.fec_parity_ratio >= 0.06, "clean hotspot link keeps FEC floor");
+
+        let mut lan = Governor::default();
+        lan.set_fec_floor(0.06);
+        let d_lan = lan.observe(0.0, Some(1.0), 8000, 60, 60, true, true, t0);
+        assert_eq!(d_lan.fec_parity_ratio, 0.0, "LAN never pays FEC floor");
+
+        let mut plain = Governor::default();
+        let d_plain = plain.observe(0.0, Some(40.0), 8000, 60, 60, true, false, t0);
+        assert_eq!(d_plain.fec_parity_ratio, 0.0, "default WAN behaviour unchanged");
+    }
+
+    #[test]
+    fn halves_on_loss_and_caps_recovery_below_broken_rate() {
+        let mut g = Governor::default();
+        let t0 = Instant::now();
+        let d = g.observe(12.0, Some(50.0), 8000, 60, 60, true, false, t0);
+        assert_eq!(d.bitrate_kbps, Some(4000));
+        assert!(d.fec_parity_ratio >= 0.30);
+
+        // Recovery after 10s settles at <= 90% of 8000 = 7200
+        let d2 = g.observe(0.0, Some(30.0), 8000, 60, 60, true, false, t0 + Duration::from_secs(12));
+        assert_eq!(d2.bitrate_kbps, Some(5000));
+        let d3 = g.observe(0.0, Some(30.0), 8000, 60, 60, true, false, t0 + Duration::from_secs(17));
+        assert_eq!(d3.bitrate_kbps, Some(6250));
+        let d4 = g.observe(0.0, Some(30.0), 8000, 60, 60, true, false, t0 + Duration::from_secs(22));
+        assert_eq!(d4.bitrate_kbps, Some(7200));
+    }
+
+    #[test]
+    fn synced_start_bitrate_ramps_up_to_route_ceiling() {
+        let t0 = Instant::now();
+        let ceiling = auto_ceiling_for(true, true);
+        let mut g = Governor::default();
+        g.set_fast_ramp(true);
+        g.sync_current(8000);
+        let d = g.observe(0.0, Some(2.0), ceiling, 60, 60, true, true, t0);
+        assert_eq!(d.bitrate_kbps, Some(12_000), "fast ramp +50% on first clean report");
+        let d = g.observe(0.0, Some(2.0), ceiling, 60, 60, true, true, t0 + Duration::from_millis(500));
+        assert_eq!(d.bitrate_kbps, None, "2 s gate respected");
+        let mut t = t0;
+        let mut last = 12_000;
+        for _ in 0..10 {
+            t += Duration::from_secs(2);
+            g.sync_current(last);
+            if let Some(b) = g.observe(0.0, Some(2.0), ceiling, 60, 60, true, true, t).bitrate_kbps {
+                last = b;
+            }
+        }
+        assert_eq!(last, 40_000);
+        assert_eq!(auto_ceiling_for(false, false), AUTO_CEILING_KBPS, "relay keeps 12 Mbps cap");
+    }
+
+    #[test]
+    fn proactive_queue_inflation_backs_off_before_bufferbloat_reaches_80ms() {
+        let t0 = Instant::now();
+        let mut g = Governor::default();
+        g.sync_current(20_000);
+        // Baseline cross-network P2P RTT = 25ms (ramped 20_000 -> 24_000 cleanly)
+        let _ = g.observe(0.0, Some(25.0), 24_000, 60, 60, true, false, t0);
+        // Queue starts building to 65ms (+40ms over 25ms base) -> 2 consecutive confirmations back off 25%
+        // immediately (never blocked by the recent ramp-up!)
+        let d1 = g.observe(0.0, Some(65.0), 24_000, 60, 60, true, false, t0 + Duration::from_millis(200));
+        assert_eq!(d1.bitrate_kbps, None, "single jitter spike does not trigger sawtooth");
+        let d2 = g.observe(0.0, Some(68.0), 24_000, 60, 60, true, false, t0 + Duration::from_millis(400));
+        assert_eq!(d2.bitrate_kbps, Some(18_000), "proactive 25% backoff from 24000 -> 18000 drains queue before 80ms bloat");
+    }
+}
