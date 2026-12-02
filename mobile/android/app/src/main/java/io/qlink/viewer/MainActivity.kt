@@ -475,6 +475,9 @@ private fun QlinkAndroidRoot(
         }
     }
 
+    // Modular remote workspace controller (single source of truth for v2 UI + host commands)
+    val remoteController = remember(nativeClient) { RemoteSessionController(activity, nativeClient) }
+
     // Active remote control lease heartbeat + real-time incoming nudge capsule delivery ("C 想控制此设备")
     LaunchedEffect(activeRemoteTargetId, authToken) {
         val tid = activeRemoteTargetId ?: return@LaunchedEffect
@@ -517,8 +520,6 @@ private fun QlinkAndroidRoot(
         }
     }
 
-    // Modular remote workspace controller (single source of truth for v2 UI + host commands)
-    val remoteController = remember(nativeClient) { RemoteSessionController(activity, nativeClient) }
     var detailFileTransferTarget by remember { mutableStateOf<AccountDevice?>(null) }
     var detailTerminalTarget by remember { mutableStateOf<AccountDevice?>(null) }
     var detailMoreToolsTarget by remember { mutableStateOf<AccountDevice?>(null) }

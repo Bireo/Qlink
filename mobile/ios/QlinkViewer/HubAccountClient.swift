@@ -440,7 +440,7 @@ enum HubAccountClient {
         controllerDeviceId: String,
         controllerName: String
     ) async -> ControlSessionResult? {
-        let base = normalizedBase(hubHttp)
+        let base = normalizeHttp(hubHttp)
         let encoded = targetDeviceId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? targetDeviceId
         guard let url = URL(string: "\(base)/api/devices/\(encoded)/control-session") else { return nil }
         var req = URLRequest(url: url)

@@ -215,7 +215,7 @@ fun TriModalKeyboardPanel(
                                 controller.nativeClient.sendText(clip)
                                 controller.inlineToast = "已粘贴剪贴板"
                             } else {
-                                controller.sendMultiChord(intArrayOf(0x11, 0x56))
+                                controller.sendChord(0x11, 0x56)
                             }
                         },
                         shape = CircleShape,
