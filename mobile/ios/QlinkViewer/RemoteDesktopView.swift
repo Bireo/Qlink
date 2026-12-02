@@ -51,6 +51,7 @@ struct RemoteDesktopView: View {
     @State private var nudgingDeviceId: String? = nil
     @State private var boundSessionKey: String = ""
     @State private var recentlyRemovedDeviceIds: [String: Date] = [:]
+    @State private var detailPopProgress: CGFloat = 0
 
     var body: some View {
         ZStack {
@@ -95,209 +96,242 @@ struct RemoteDesktopView: View {
                     onToast: showToast
                 )
                 .transition(.opacity.combined(with: .scale(scale: 0.97)))
-            } else if showQrScanner {
-                QRScannerView(
-                    onDetected: { raw in
-                        showQrScanner = false
-                        handleQrDetected(raw)
-                    },
-                    onClose: {
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                            showQrScanner = false
+            } else {
+                // Keep home TabShell mounted underneath pushed views so left-edge swipe back
+                // reveals the real home screen with authentic iOS parallax (zero white void!).
+                let hasOverlay = showQrScanner || pendingQrAuth != nil || selectedDevice != nil
+                let screenW = max(320, UIScreen.main.bounds.width)
+                let parallaxX: CGFloat = hasOverlay ? -screenW * 0.22 * (1 - detailPopProgress) : 0
+                let scrimAlpha: Double = hasOverlay ? 0.14 * Double(1 - detailPopProgress) : 0
+
+                ZStack {
+                    Group {
+                        #if compiler(>=6.2)
+                        if #available(iOS 26.0, *) {
+                            nativeLiquidGlassTabShell
+                        } else {
+                            legacyTabShell
                         }
+                        #else
+                        legacyTabShell
+                        #endif
                     }
-                )
-                .edgeSwipeBack {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                        showQrScanner = false
+                    .offset(x: parallaxX)
+                    .allowsHitTesting(!hasOverlay)
+
+                    if hasOverlay {
+                        Color.black.opacity(scrimAlpha)
+                            .ignoresSafeArea()
+                            .allowsHitTesting(false)
                     }
-                }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            } else if let qr = pendingQrAuth {
-                IOSQrAuthConfirmView(
-                    info: qr,
-                    onConfirm: {
-                        Task {
-                            do {
-                                try await HubAccountClient.qrConfirm(hubHttp: hubHttp, token: authToken, qrId: qr.qr_id)
+
+                    if let dev = selectedDevice {
+                        IOSDeviceDetailView(
+                            device: dev,
+                            isSelf: dev.device_id == bridge.localDeviceId,
+                            localDeviceId: bridge.localDeviceId,
+                            isNudging: nudgingDeviceId == dev.device_id,
+                            onNudge: { nudgeDevice(dev) },
+                            onBack: {
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                    selectedDevice = nil
+                                    detailPopProgress = 0
+                                }
+                            },
+                            onEnterDesktop: { viewOnly, muteOverride, relayOverride in
+                                startRemoteSession(
+                                    targetId: dev.device_id,
+                                    title: dev.displayLabel,
+                                    viewOnly: viewOnly,
+                                    muteOverride: muteOverride,
+                                    forceRelayOverride: relayOverride
+                                )
+                            },
+                            onToggleFavorite: {
+                                Task {
+                                    let nextFav = !(dev.is_favorite ?? false)
+                                    do {
+                                        try await HubAccountClient.updateDevice(hubHttp: hubHttp, token: authToken, deviceId: dev.device_id, isFavorite: nextFav)
+                                        showToast(nextFav ? "已收藏" : "已取消收藏")
+                                        await refreshDevices(silent: true)
+                                    } catch {
+                                        showToast(error.localizedDescription)
+                                    }
+                                }
+                            },
+                            onRename: { newAlias in
+                                Task {
+                                    do {
+                                        try await HubAccountClient.updateDevice(hubHttp: hubHttp, token: authToken, deviceId: dev.device_id, alias: newAlias)
+                                        showToast("备注已更新")
+                                        await refreshDevices(silent: true)
+                                    } catch {
+                                        showToast(error.localizedDescription)
+                                    }
+                                }
+                            },
+                            onRemove: { @MainActor in
+                                let targetId = dev.device_id
+                                do {
+                                    try await HubAccountClient.unbindDevice(hubHttp: hubHttp, token: authToken, deviceId: targetId)
+                                    recentlyRemovedDeviceIds[targetId] = Date().addingTimeInterval(15)
+                                    devices.removeAll { $0.device_id == targetId }
+                                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                        selectedDevice = nil
+                                        detailPopProgress = 0
+                                    }
+                                    showToast("已从账号中移除设备")
+                                    Task { await refreshDevices(silent: true) }
+                                    return nil
+                                } catch {
+                                    let msg = error.localizedDescription
+                                    showToast("移除失败：\(msg)")
+                                    return msg
+                                }
+                            },
+                            onToast: { msg in
+                                switch msg {
+                                case "ACTION_FILES": detailFileTarget = dev
+                                case "ACTION_TERMINAL": detailTerminalTarget = dev
+                                case "ACTION_MORE_TOOLS": detailMoreToolsTarget = dev
+                                default: showToast(msg)
+                                }
+                            }
+                        )
+                        .background(qBgCanvas.ignoresSafeArea())
+                        .edgeSwipeBack(
+                            enabled: detailFileTarget == nil && detailTerminalTarget == nil && detailMoreToolsTarget == nil,
+                            onProgress: { p in detailPopProgress = p }
+                        ) {
+                            selectedDevice = nil
+                            detailPopProgress = 0
+                        }
+                        .fullScreenCover(item: $detailFileTarget) { ftDev in
+                            IOSLightFileTransferSheet(
+                                deviceName: ftDev.displayLabel,
+                                hubWsUrl: HubAccountClient.httpToWs(hubHttp),
+                                targetId: ftDev.device_id,
+                                forceRelay: false,
+                                bridge: bridge,
+                                onDismiss: { detailFileTarget = nil }
+                            )
+                            .edgeSwipeBack { detailFileTarget = nil }
+                        }
+                        .fullScreenCover(item: $detailTerminalTarget) { tDev in
+                            IOSRemoteTerminalSheet(
+                                hubWsUrl: HubAccountClient.httpToWs(hubHttp),
+                                targetId: tDev.device_id,
+                                forceRelay: false,
+                                bridge: bridge,
+                                onDismiss: { detailTerminalTarget = nil }
+                            )
+                            .edgeSwipeBack { detailTerminalTarget = nil }
+                        }
+                        .fullScreenCover(item: $detailMoreToolsTarget) { mDev in
+                            IOSLightMoreToolsSheet(
+                                online: mDev.online,
+                                toolOrder: $remoteStore.toolOrder,
+                                onAction: { key in
+                                    detailMoreToolsTarget = nil
+                                    switch key {
+                                    case "files": detailFileTarget = mDev
+                                    case "viewOnly":
+                                        if mDev.online { startRemoteSession(targetId: mDev.device_id, title: mDev.displayLabel, viewOnly: true) }
+                                        else { showToast("设备当前离线") }
+                                    case "terminal": detailTerminalTarget = mDev
+                                    case "wol": showToast("请在电脑端绑定 MAC 后发送 WoL 魔术包")
+                                    case "reboot":
+                                        if bridge.isConnected && activeTargetId == mDev.device_id {
+                                            bridge.sendHostCommand(action: QLINK_HOST_ACTION_REBOOT, enabled: true)
+                                            showToast("已下发重启指令")
+                                        } else {
+                                            showToast("请先进入远控桌面后再执行重启")
+                                        }
+                                    case "shutdown":
+                                        if bridge.isConnected && activeTargetId == mDev.device_id {
+                                            bridge.sendHostCommand(action: QLINK_HOST_ACTION_SHUTDOWN, enabled: true)
+                                            showToast("已下发关机指令")
+                                        } else {
+                                            showToast("请先进入远控桌面后再执行关机")
+                                        }
+                                    default: break
+                                    }
+                                },
+                                onDismiss: {
+                                    remoteStore.persist()
+                                    detailMoreToolsTarget = nil
+                                }
+                            )
+                            .edgeSwipeBack {
+                                remoteStore.persist()
+                                detailMoreToolsTarget = nil
+                            }
+                        }
+                        .transition(.move(edge: .trailing))
+                        .zIndex(2)
+                    }
+
+                    if let qr = pendingQrAuth {
+                        IOSQrAuthConfirmView(
+                            info: qr,
+                            onConfirm: {
+                                Task {
+                                    do {
+                                        try await HubAccountClient.qrConfirm(hubHttp: hubHttp, token: authToken, qrId: qr.qr_id)
+                                        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                                            pendingQrAuth = nil
+                                            detailPopProgress = 0
+                                        }
+                                        showToast("已授权登录")
+                                        try? await Task.sleep(nanoseconds: 1_200_000_000)
+                                        await refreshDevices(silent: false)
+                                    } catch {
+                                        showToast(error.localizedDescription)
+                                    }
+                                }
+                            },
+                            onCancel: {
+                                let qid = qr.qr_id
                                 withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
                                     pendingQrAuth = nil
+                                    detailPopProgress = 0
                                 }
-                                showToast("已授权登录")
-                                try? await Task.sleep(nanoseconds: 1_200_000_000)
-                                await refreshDevices(silent: false)
-                            } catch {
-                                showToast(error.localizedDescription)
+                                Task { await HubAccountClient.qrCancel(hubHttp: hubHttp, token: authToken, qrId: qid) }
                             }
-                        }
-                    },
-                    onCancel: {
-                        let qid = qr.qr_id
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                            pendingQrAuth = nil
-                        }
-                        Task { await HubAccountClient.qrCancel(hubHttp: hubHttp, token: authToken, qrId: qid) }
-                    }
-                )
-                .edgeSwipeBack {
-                    let qid = qr.qr_id
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                        pendingQrAuth = nil
-                    }
-                    Task { await HubAccountClient.qrCancel(hubHttp: hubHttp, token: authToken, qrId: qid) }
-                }
-                .transition(.asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity), removal: .move(edge: .trailing).combined(with: .opacity)))
-            } else if let dev = selectedDevice {
-                IOSDeviceDetailView(
-                    device: dev,
-                    isSelf: dev.device_id == bridge.localDeviceId,
-                    localDeviceId: bridge.localDeviceId,
-                    isNudging: nudgingDeviceId == dev.device_id,
-                    onNudge: { nudgeDevice(dev) },
-                    onBack: {
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                            selectedDevice = nil
-                        }
-                    },
-                    onEnterDesktop: { viewOnly, muteOverride, relayOverride in
-                        startRemoteSession(
-                            targetId: dev.device_id,
-                            title: dev.displayLabel,
-                            viewOnly: viewOnly,
-                            muteOverride: muteOverride,
-                            forceRelayOverride: relayOverride
                         )
-                    },
-                    onToggleFavorite: {
-                        Task {
-                            let nextFav = !(dev.is_favorite ?? false)
-                            do {
-                                try await HubAccountClient.updateDevice(hubHttp: hubHttp, token: authToken, deviceId: dev.device_id, isFavorite: nextFav)
-                                showToast(nextFav ? "已收藏" : "已取消收藏")
-                                await refreshDevices(silent: true)
-                            } catch {
-                                showToast(error.localizedDescription)
-                            }
+                        .background(qBgCanvas.ignoresSafeArea())
+                        .edgeSwipeBack(onProgress: { p in detailPopProgress = p }) {
+                            let qid = qr.qr_id
+                            pendingQrAuth = nil
+                            detailPopProgress = 0
+                            Task { await HubAccountClient.qrCancel(hubHttp: hubHttp, token: authToken, qrId: qid) }
                         }
-                    },
-                    onRename: { newAlias in
-                        Task {
-                            do {
-                                try await HubAccountClient.updateDevice(hubHttp: hubHttp, token: authToken, deviceId: dev.device_id, alias: newAlias)
-                                showToast("备注已更新")
-                                await refreshDevices(silent: true)
-                            } catch {
-                                showToast(error.localizedDescription)
-                            }
-                        }
-                    },
-                    onRemove: { @MainActor in
-                        let targetId = dev.device_id
-                        do {
-                            try await HubAccountClient.unbindDevice(hubHttp: hubHttp, token: authToken, deviceId: targetId)
-                            recentlyRemovedDeviceIds[targetId] = Date().addingTimeInterval(15)
-                            devices.removeAll { $0.device_id == targetId }
-                            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                                selectedDevice = nil
-                            }
-                            showToast("已从账号中移除设备")
-                            Task { await refreshDevices(silent: true) }
-                            return nil
-                        } catch {
-                            let msg = error.localizedDescription
-                            showToast("移除失败：\(msg)")
-                            return msg
-                        }
-                    },
-                    onToast: { msg in
-                        switch msg {
-                        case "ACTION_FILES": detailFileTarget = dev
-                        case "ACTION_TERMINAL": detailTerminalTarget = dev
-                        case "ACTION_MORE_TOOLS": detailMoreToolsTarget = dev
-                        default: showToast(msg)
-                        }
+                        .transition(.move(edge: .trailing))
+                        .zIndex(3)
                     }
-                )
-                .edgeSwipeBack(enabled: detailFileTarget == nil && detailTerminalTarget == nil && detailMoreToolsTarget == nil) {
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                        selectedDevice = nil
-                    }
-                }
-                .fullScreenCover(item: $detailFileTarget) { ftDev in
-                    IOSLightFileTransferSheet(
-                        deviceName: ftDev.displayLabel,
-                        hubWsUrl: HubAccountClient.httpToWs(hubHttp),
-                        targetId: ftDev.device_id,
-                        forceRelay: false,
-                        bridge: bridge,
-                        onDismiss: { detailFileTarget = nil }
-                    )
-                    .edgeSwipeBack { detailFileTarget = nil }
-                }
-                .fullScreenCover(item: $detailTerminalTarget) { tDev in
-                    IOSRemoteTerminalSheet(
-                        hubWsUrl: HubAccountClient.httpToWs(hubHttp),
-                        targetId: tDev.device_id,
-                        forceRelay: false,
-                        bridge: bridge,
-                        onDismiss: { detailTerminalTarget = nil }
-                    )
-                    .edgeSwipeBack { detailTerminalTarget = nil }
-                }
-                .fullScreenCover(item: $detailMoreToolsTarget) { mDev in
-                    IOSLightMoreToolsSheet(
-                        online: mDev.online,
-                        toolOrder: $remoteStore.toolOrder,
-                        onAction: { key in
-                            detailMoreToolsTarget = nil
-                            switch key {
-                            case "files": detailFileTarget = mDev
-                            case "viewOnly":
-                                if mDev.online { startRemoteSession(targetId: mDev.device_id, title: mDev.displayLabel, viewOnly: true) }
-                                else { showToast("设备当前离线") }
-                            case "terminal": detailTerminalTarget = mDev
-                            case "wol": showToast("请在电脑端绑定 MAC 后发送 WoL 魔术包")
-                            case "reboot":
-                                if bridge.isConnected && activeTargetId == mDev.device_id {
-                                    bridge.sendHostCommand(action: QLINK_HOST_ACTION_REBOOT, enabled: true)
-                                    showToast("已下发重启指令")
-                                } else {
-                                    showToast("请先进入远控桌面后再执行重启")
+
+                    if showQrScanner {
+                        QRScannerView(
+                            onDetected: { raw in
+                                showQrScanner = false
+                                detailPopProgress = 0
+                                handleQrDetected(raw)
+                            },
+                            onClose: {
+                                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                                    showQrScanner = false
+                                    detailPopProgress = 0
                                 }
-                            case "shutdown":
-                                if bridge.isConnected && activeTargetId == mDev.device_id {
-                                    bridge.sendHostCommand(action: QLINK_HOST_ACTION_SHUTDOWN, enabled: true)
-                                    showToast("已下发关机指令")
-                                } else {
-                                    showToast("请先进入远控桌面后再执行关机")
-                                }
-                            default: break
                             }
-                        },
-                        onDismiss: {
-                            remoteStore.persist()
-                            detailMoreToolsTarget = nil
+                        )
+                        .edgeSwipeBack(onProgress: { p in detailPopProgress = p }) {
+                            showQrScanner = false
+                            detailPopProgress = 0
                         }
-                    )
-                    .edgeSwipeBack {
-                        remoteStore.persist()
-                        detailMoreToolsTarget = nil
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .zIndex(4)
                     }
                 }
-                .transition(.asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity), removal: .move(edge: .trailing).combined(with: .opacity)))
-            } else {
-                #if compiler(>=6.2)
-                if #available(iOS 26.0, *) {
-                    nativeLiquidGlassTabShell
-                        .transition(.opacity)
-                } else {
-                    legacyTabShell
-                        .transition(.opacity)
-                }
-                #else
-                legacyTabShell
-                    .transition(.opacity)
-                #endif
             }
 
             // Floating Toast Pill (normal flat solid pill during active remote control — no Liquid Glass)
@@ -336,17 +370,25 @@ struct RemoteDesktopView: View {
             UIApplication.shared.isIdleTimerDisabled = val && activeTargetId != nil
         }
         .onAppear {
-            if hubHttp.contains("workers.dev") || hubHttp.trimmingCharacters(in: .whitespaces).isEmpty {
+            let trimmed = hubHttp.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.contains("workers.dev") || trimmed.contains("typeflow.l.cd/api/qlink") {
                 hubHttp = HubAccountClient.defaultHubHttp
             }
             wireMediaPipelines()
         }
-        .task(id: "\(authToken)|\(activeTargetId ?? "")") {
+        .task(id: "\(hubHttp)|\(authToken)|\(activeTargetId ?? "")") {
             guard !authToken.isEmpty, activeTargetId == nil else { return }
-            if let fresh = try? await HubAccountClient.me(hubHttp: hubHttp, token: authToken) {
+            do {
+                let fresh = try await HubAccountClient.me(hubHttp: hubHttp, token: authToken)
                 currentUser = fresh
                 savedDisplayName = fresh.display_name
                 savedUsername = fresh.username
+            } catch let nsErr as NSError where nsErr.code == 401 {
+                logout()
+                showToast("服务器已更新，请重新登录")
+                return
+            } catch {
+                // Keep retrying silently on transient network hiccup
             }
             await refreshDevices(silent: false)
             while !Task.isCancelled {
@@ -573,12 +615,15 @@ struct RemoteDesktopView: View {
     }
 
     private func handleQrDetected(_ raw: String) {
-        Task {
+        Task { @MainActor in
             do {
                 let info = try await HubAccountClient.qrScan(hubHttp: hubHttp, token: authToken, qrRaw: raw)
                 withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
                     pendingQrAuth = info
                 }
+            } catch let nsErr as NSError where nsErr.code == 401 {
+                logout()
+                showToast("当前登录令牌已失效，请重新登录后再扫码")
             } catch {
                 showToast(error.localizedDescription)
             }
@@ -2962,7 +3007,7 @@ private struct IOSProfileTab: View {
                         }
 
                         if serverOpen && user?.isAdminAccount == true {
-                            TextField("https://typeflow.l.cd/api/qlink", text: $serverDraft)
+                            TextField("https://hub.qlinkapp.top:8443", text: $serverDraft)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 .padding(10)

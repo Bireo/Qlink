@@ -2333,6 +2333,109 @@ async fn run_network_diag(
     Ok(report)
 }
 
+#[tauri::command]
+fn begin_update_download(file_name: String) -> Result<String, String> {
+    let trimmed = file_name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 80
+        || !trimmed.starts_with("Qlink_")
+        || !trimmed.ends_with(".exe")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err("无效的安装包文件名".into());
+    }
+    let dir = std::env::temp_dir().join("QlinkUpdates");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
+    let target = dir.join(trimmed);
+    std::fs::File::create(&target).map_err(|e| format!("创建临时安装包失败: {e}"))?;
+    Ok(trimmed.to_string())
+}
+
+#[tauri::command]
+fn append_update_chunk(file_name: String, chunk_base64: String) -> Result<u64, String> {
+    use base64::Engine as _;
+    use std::io::Write as _;
+    if !file_name.starts_with("Qlink_")
+        || !file_name.ends_with(".exe")
+        || !file_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err("无效的安装包文件名".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(chunk_base64.trim())
+        .map_err(|_| "更新数据块解码失败".to_string())?;
+    let target = std::env::temp_dir().join("QlinkUpdates").join(&file_name);
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&target)
+        .map_err(|e| format!("写入更新包失败: {e}"))?;
+    f.write_all(&bytes)
+        .map_err(|e| format!("写入更新包失败: {e}"))?;
+    Ok(f.metadata().map(|m| m.len()).unwrap_or(0))
+}
+
+#[tauri::command]
+fn commit_and_launch_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    file_name: String,
+    expected_sha256: Option<String>,
+) -> Result<(), String> {
+    use sha2::{Digest as _, Sha256};
+    if !file_name.starts_with("Qlink_")
+        || !file_name.ends_with(".exe")
+        || !file_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err("无效的安装包文件名".into());
+    }
+    let target = std::env::temp_dir().join("QlinkUpdates").join(&file_name);
+    let bytes = std::fs::read(&target).map_err(|e| format!("读取安装包失败: {e}"))?;
+    if bytes.len() < 100_000 {
+        let _ = std::fs::remove_file(&target);
+        return Err("下载的安装包不完整，请重试".into());
+    }
+    if let Some(exp) = expected_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.len() == 64)
+    {
+        let actual = hex::encode(Sha256::digest(&bytes));
+        if !actual.eq_ignore_ascii_case(exp) {
+            let _ = std::fs::remove_file(&target);
+            return Err("安装包 SHA-256 校验失败，已中止更新".into());
+        }
+    }
+
+    // Stop helper daemons so NSIS installer can overwrite cleanly without file locks
+    kill_child(&state.host_proc);
+    kill_child(&state.hub_proc);
+
+    #[cfg(windows)]
+    {
+        // Launch NSIS installer cleanly (silent install + auto-relaunch via NSIS finish or standard wizard)
+        let mut cmd = Command::new(&target);
+        cmd.arg("/S")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn()
+            .map_err(|e| format!("启动安装程序失败: {e}"))?;
+    }
+
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        handle.exit(0);
+    });
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(windows)]
@@ -2410,6 +2513,9 @@ pub fn run() {
             run_network_diag,
             sign_api_request,
             security_devtool_triggered,
+            begin_update_download,
+            append_update_chunk,
+            commit_and_launch_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Qlink Tauri 2 application");

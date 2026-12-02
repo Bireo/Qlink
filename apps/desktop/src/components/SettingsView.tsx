@@ -40,6 +40,7 @@ import {
   hubChangePassword,
   hubHealth,
   HubHealth,
+  hubLatestUpdate,
   hubLogoutAll,
   hubSendBindCode,
   hubUpdateDevice,
@@ -49,6 +50,7 @@ import {
   LocalDeviceInfo,
   native,
   NetworkDiagReport,
+  UpdateManifest,
 } from "../api/hub";
 import {
   AssistAuthMode,
@@ -93,6 +95,7 @@ interface SettingsViewProps {
   onLoggedOut: () => void;
   onResetDefaults: () => void;
   onRefreshLocal: () => Promise<LocalDeviceInfo | null>;
+  onOpenUpdater?: (manifest: UpdateManifest, currentVer: string, autoStart?: boolean) => void;
   onToast: (msg: string) => void;
 }
 
@@ -127,6 +130,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onLoggedOut,
   onResetDefaults,
   onRefreshLocal,
+  onOpenUpdater,
   onToast,
 }) => {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
@@ -384,21 +388,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const [availableUpdate, setAvailableUpdate] = useState<{ manifest: UpdateManifest; currentVer: string } | null>(null);
+
   const handleCheckUpdate = async () => {
     setCheckingUpdate(true);
     try {
-      const h = await hubHealth(prefs.hubHttp);
-      const clientVer = await getVersion();
-      const latest = h.latest_client_version;
+      const [manifest, clientVer] = await Promise.all([
+        hubLatestUpdate(prefs.hubHttp),
+        getVersion(),
+      ]);
+      const latest = (manifest.version || "").trim();
       if (latest && compareVersionStrings(latest, clientVer) > 0) {
-        setUpdateStatus(`发现新版本 v${latest}（当前 v${clientVer}），请前往官网或发布渠道下载更新`);
+        setAvailableUpdate({ manifest, currentVer: clientVer });
+        setUpdateStatus(`发现新版本 v${latest}（当前 v${clientVer}），点击右侧「一键更新」立即升级`);
         onToast(`发现新版本 v${latest}`);
+        onOpenUpdater?.(manifest, clientVer, false);
       } else if (latest) {
-        setUpdateStatus(`当前客户端 v${clientVer} 已是最新版本（信令服务 ${h.service} · ${h.latencyMs}ms）`);
+        setAvailableUpdate(null);
+        setUpdateStatus(`当前客户端 v${clientVer} 已是最新版本`);
         onToast(`已是最新版本 v${clientVer}`);
       } else {
-        setUpdateStatus(`当前客户端 v${clientVer} · 信令服务在线（${h.service} · ${h.latencyMs}ms），服务端未提供最新版本信息`);
-        onToast(`信令服务连接正常（${h.latencyMs}ms）`);
+        setAvailableUpdate(null);
+        setUpdateStatus(`当前客户端 v${clientVer} · 已连接更新服务`);
+        onToast("当前已是最新版本");
       }
     } catch (e: unknown) {
       onToast(e instanceof Error ? e.message : "检查更新失败，请确认网络或服务器设置");
@@ -819,6 +831,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </div>
                 <div className="set-item-right" style={{ gap: 8 }}>
+                  {availableUpdate && onOpenUpdater && (
+                    <button
+                      className="btn btn-primary btn-sm"
+                      onClick={() =>
+                        onOpenUpdater(availableUpdate.manifest, availableUpdate.currentVer, true)
+                      }
+                    >
+                      一键更新 v{availableUpdate.manifest.version}
+                    </button>
+                  )}
                   <button
                     className="btn btn-sm"
                     disabled={checkingUpdate}

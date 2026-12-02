@@ -358,10 +358,14 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
           <div
             className="qr-card"
+            title="点击二维码刷新"
             onClick={() => {
-              if (qrState === "expired") void loadFreshQr();
+              if (qrState !== "loading") {
+                void loadFreshQr();
+                onToast("正在刷新登录二维码...");
+              }
             }}
-            style={{ cursor: qrState === "expired" ? "pointer" : "default" }}
+            style={{ cursor: qrState === "loading" ? "wait" : "pointer" }}
           >
             {qrDataUrl ? (
               <img src={qrDataUrl} alt="Qlink 扫码登录二维码" draggable={false} />
@@ -405,7 +409,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
             )}
           </div>
 
-          <p className="qr-caption">使用手机端 Qlink 扫码登录</p>
+          <p className="qr-caption">使用手机端 Qlink 扫码登录 · 点击二维码刷新</p>
         </div>
       </aside>
 

@@ -668,8 +668,16 @@ impl SecurityState {
             return Err((StatusCode::UNAUTHORIZED, "invalid_timestamp", "请求时间戳非法"));
         };
         let now = now_secs();
-        if ts.abs_diff(now) > TIMESTAMP_SKEW_SECS {
-            self.record_anomaly(ip, "expired_timestamp", path, "请求时间戳超出允许窗口", 25);
+        let ts_skew = if self.config.require_signature {
+            TIMESTAMP_SKEW_SECS
+        } else {
+            // In hybrid mode allow +/-15m laptop clock drift without auto-banning normal users
+            900
+        };
+        if ts.abs_diff(now) > ts_skew {
+            if self.config.require_signature {
+                self.record_anomaly(ip, "expired_timestamp", path, "请求时间戳超出允许窗口", 25);
+            }
             return Err((
                 StatusCode::UNAUTHORIZED,
                 "timestamp_expired",

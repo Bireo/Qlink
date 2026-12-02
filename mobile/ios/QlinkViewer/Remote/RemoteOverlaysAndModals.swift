@@ -373,6 +373,7 @@ struct IOSFloatingMouseOrbsView: View {
             DragGesture(minimumDistance: 0)
                 .onChanged { _ in
                     if !pressed.wrappedValue {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         pressed.wrappedValue = true
                         onButton(btn, true)
                     }
@@ -380,7 +381,9 @@ struct IOSFloatingMouseOrbsView: View {
                 .onEnded { _ in
                     if pressed.wrappedValue {
                         pressed.wrappedValue = false
-                        onButton(btn, false)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.026) {
+                            onButton(btn, false)
+                        }
                     }
                 }
         )

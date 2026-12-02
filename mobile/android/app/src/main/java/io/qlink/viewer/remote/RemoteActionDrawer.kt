@@ -23,24 +23,24 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-enum class DrawerRoute {
-    MAIN,
-    KEYMAP_PROFILES,
-    KEYMAP_OTHER,
-    QUALITY,
-    SCREEN,
-    SCREEN_RESOLUTION,
-    SCREEN_SCALE,
-    PERIPHERALS,
-    PERIPH_GAMEPAD,
-    PERIPH_KEYBOARD,
-    SECURITY,
-    SECURITY_PRIVACY,
-    TOOLS,
-    MORE,
-    MORE_NETWORK,
-    MORE_AUTOHIDE,
-    SYSTEM_ACTIONS,
+enum class DrawerRoute(val allowsExpandedHeight: Boolean) {
+    MAIN(true),
+    KEYMAP_PROFILES(true),
+    KEYMAP_OTHER(false),
+    QUALITY(true),
+    SCREEN(true),
+    SCREEN_RESOLUTION(true),
+    SCREEN_SCALE(false),
+    PERIPHERALS(true),
+    PERIPH_GAMEPAD(false),
+    PERIPH_KEYBOARD(true),
+    SECURITY(true),
+    SECURITY_PRIVACY(false),
+    TOOLS(true),
+    MORE(true),
+    MORE_NETWORK(true),
+    MORE_AUTOHIDE(false),
+    SYSTEM_ACTIONS(false),
 }
 
 /**
@@ -60,11 +60,15 @@ fun RemoteActionDrawerHost(
     onCloseDrawer: () -> Unit,
     modifier: Modifier = Modifier,
     onRequestExpand: () -> Unit = {},
+    onRouteCanExpandChanged: (Boolean) -> Unit = {},
 ) {
     val stack = remember { mutableStateListOf(DrawerRoute.MAIN) }
     val current = stack.lastOrNull() ?: DrawerRoute.MAIN
+    LaunchedEffect(current) {
+        onRouteCanExpandChanged(current.allowsExpandedHeight)
+    }
     fun push(r: DrawerRoute) {
-        onRequestExpand()
+        if (r.allowsExpandedHeight) onRequestExpand()
         stack.add(r)
     }
     fun pop() {

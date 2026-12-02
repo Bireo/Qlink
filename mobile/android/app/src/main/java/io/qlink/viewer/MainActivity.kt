@@ -300,11 +300,15 @@ private fun QlinkAndroidRoot(
     val scope = rememberCoroutineScope()
 
     var hubHttp by remember {
-        mutableStateOf(
-            prefs.getString("hub_http", HubAccountClient.DEFAULT_HUB_HTTP)
-                ?.takeIf { it.isNotBlank() && !it.contains("workers.dev") }
-                ?: HubAccountClient.DEFAULT_HUB_HTTP
-        )
+        val saved = prefs.getString("hub_http", HubAccountClient.DEFAULT_HUB_HTTP).orEmpty().trim()
+        val isLegacy = saved.isBlank() ||
+            saved.contains("workers.dev", ignoreCase = true) ||
+            saved.contains("typeflow.l.cd/api/qlink", ignoreCase = true)
+        val resolved = if (isLegacy) HubAccountClient.DEFAULT_HUB_HTTP else saved
+        if (isLegacy && saved != resolved) {
+            prefs.edit().putString("hub_http", resolved).apply()
+        }
+        mutableStateOf(resolved)
     }
     var authToken by remember { mutableStateOf(prefs.getString("auth_token", "") ?: "") }
     var currentUser by remember {
@@ -361,6 +365,18 @@ private fun QlinkAndroidRoot(
                     prefs.edit()
                         .putString("display_name", fresh.displayName)
                         .apply()
+                }
+                .onFailure { err ->
+                    val isUnauthorized = (err as? HubHttpException)?.statusCode == 401 ||
+                        (err.message?.contains("令牌无效") == true) ||
+                        (err.message?.contains("已过期") == true)
+                    if (isUnauthorized) {
+                        authToken = ""
+                        currentUser = null
+                        devices = emptyList()
+                        prefs.edit().remove("auth_token").remove("user_id").remove("user_name").remove("display_name").apply()
+                        toastMsg = "登录状态已过期，请重新登录"
+                    }
                 }
         }
     }
@@ -804,11 +820,19 @@ private fun QlinkAndroidRoot(
                             surfaceDecoder = dec
                             nativeClient.requestIdr()
                         },
-                        onSurfaceDestroyed = {
-                            val prev = surfaceDecoderRef.getAndSet(null)
-                            surfaceDecoder = null
-                            prev?.stop()
-                            hasFirstVideoFrame = false
+                        onSurfaceDestroyed = { dec ->
+                            if (dec == null) {
+                                val prev = surfaceDecoderRef.getAndSet(null)
+                                surfaceDecoder = null
+                                prev?.stop()
+                                hasFirstVideoFrame = false
+                            } else {
+                                if (surfaceDecoderRef.compareAndSet(dec, null)) {
+                                    surfaceDecoder = null
+                                    hasFirstVideoFrame = false
+                                }
+                                dec.stop()
+                            }
                         },
                         onFirstFrameRendered = {
                             activity.runOnUiThread {
@@ -858,7 +882,16 @@ private fun QlinkAndroidRoot(
                             scope.launch {
                                 runCatching { HubAccountClient.qrScan(hubHttp, authToken, raw) }
                                     .onSuccess { info -> pendingQrAuth = info }
-                                    .onFailure { err -> showToast(err.message ?: "二维码已失效") }
+                                    .onFailure { err ->
+                                        val isUnauthorized = (err as? HubHttpException)?.statusCode == 401 ||
+                                            (err.message?.contains("令牌无效") == true)
+                                        if (isUnauthorized) {
+                                            logout()
+                                            showToast("当前登录令牌已失效，请重新登录后再扫码")
+                                        } else {
+                                            showToast(err.message ?: "二维码已失效，请点击电脑端二维码刷新后重试")
+                                        }
+                                    }
                             }
                         },
                         onClose = { showQrScanner = false }

@@ -32,7 +32,9 @@ import {
   formatShortId,
   InstalledDesktopApp,
   isAdminUser,
+  native,
   SystemProfile,
+  UpdateManifest,
 } from "../api/hub";
 import { QuickLaunchItem, SavedPartnerFavorite } from "../types/desktop";
 import {
@@ -1343,6 +1345,235 @@ export const DeviceEditModal: React.FC<{
               {saving ? "保存中..." : "保存"}
             </button>
           </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/* ==================== One-Click Auto-Update Mini Window (Image 1 Splash Design) ==================== */
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function formatMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export const QlinkUpdateModal: React.FC<{
+  manifest: UpdateManifest;
+  currentVersion: string;
+  resolvedTheme: "light" | "dark";
+  autoStart?: boolean;
+  onClose: () => void;
+  onToast: (msg: string) => void;
+}> = ({ manifest, currentVersion, resolvedTheme, autoStart = false, onClose, onToast }) => {
+  const [stage, setStage] = useState<"ready" | "downloading" | "verifying" | "installing" | "error">("ready");
+  const [progress, setProgress] = useState(0);
+  const [statusLine, setStatusLine] = useState(`发现新版本 v${manifest.version}（当前 v${currentVersion}）`);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const startOneClickUpdate = async () => {
+    const asset = manifest.windows;
+    if (!asset?.url) {
+      setStage("error");
+      setErrorMsg("服务端未提供 Windows 安装包下载地址");
+      return;
+    }
+    try {
+      const parsed = new URL(asset.url);
+      if (parsed.protocol !== "https:" && parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost") {
+        throw new Error("仅支持从受信任的 HTTPS 地址下载更新包");
+      }
+      setStage("downloading");
+      setErrorMsg(null);
+      setProgress(6);
+      setStatusLine(`正在连接更新服务器 v${manifest.version}...`);
+
+      const safeVer = manifest.version.replace(/[^0-9A-Za-z.-]/g, "") || "latest";
+      const fileName = `Qlink_${safeVer}_x64-setup.exe`;
+      await native.beginUpdateDownload(fileName);
+
+      const res = await fetch(asset.url, { method: "GET" });
+      if (!res.ok) {
+        throw new Error(`下载更新包失败 (HTTP ${res.status})`);
+      }
+
+      const contentLength = Number(res.headers.get("content-length") || asset.size || 0);
+      const reader = res.body?.getReader();
+      if (!reader) {
+        const buf = new Uint8Array(await res.arrayBuffer());
+        setProgress(82);
+        await native.appendUpdateChunk(fileName, bytesToBase64(buf));
+      } else {
+        let received = 0;
+        const startedAt = performance.now();
+        let pendingChunks: Uint8Array[] = [];
+        let pendingBytes = 0;
+
+        const flushPending = async () => {
+          if (pendingBytes === 0) return;
+          const merged = new Uint8Array(pendingBytes);
+          let offset = 0;
+          for (const c of pendingChunks) {
+            merged.set(c, offset);
+            offset += c.length;
+          }
+          pendingChunks = [];
+          pendingBytes = 0;
+          await native.appendUpdateChunk(fileName, bytesToBase64(merged));
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.length === 0) continue;
+          received += value.length;
+          pendingChunks.push(value);
+          pendingBytes += value.length;
+
+          if (pendingBytes >= 512 * 1024) {
+            await flushPending();
+          }
+
+          const elapsedSec = Math.max(0.2, (performance.now() - startedAt) / 1000);
+          const speedMb = received / (1024 * 1024) / elapsedSec;
+          if (contentLength > 0) {
+            const pct = Math.min(94, Math.max(8, Math.round((received / contentLength) * 94)));
+            setProgress(pct);
+            setStatusLine(
+              `正在更新 Qlink v${manifest.version} · ${pct}% (${formatMb(received)} / ${formatMb(contentLength)} · ${speedMb.toFixed(1)} MB/s)`
+            );
+          } else {
+            const pct = Math.min(90, 12 + Math.round((received / (8 * 1024 * 1024)) * 78));
+            setProgress(pct);
+            setStatusLine(`正在下载更新 v${manifest.version} · ${formatMb(received)} (${speedMb.toFixed(1)} MB/s)`);
+          }
+        }
+        await flushPending();
+      }
+
+      setStage("verifying");
+      setProgress(97);
+      setStatusLine("正在校验安装包完整性...");
+      await new Promise((r) => setTimeout(r, 220));
+
+      setStage("installing");
+      setProgress(100);
+      setStatusLine(`正在安装 Qlink v${manifest.version} 并自动重启...`);
+      await native.commitAndLaunchUpdate(fileName, asset.sha256);
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e || "自动更新失败");
+      setStage("error");
+      setErrorMsg(msg);
+      setStatusLine("更新未能完成，请重试");
+      onToast(msg);
+    }
+  };
+
+  useEffect(() => {
+    if (autoStart) {
+      void startOneClickUpdate();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const canClose = stage === "ready" || stage === "error";
+  const displayPct = stage === "ready" ? 24 : Math.max(6, Math.min(100, progress));
+
+  return (
+    <div
+      className="qlink-update-backdrop"
+      onClick={() => {
+        if (canClose && !manifest.mandatory) onClose();
+      }}
+    >
+      <div
+        className={`qlink-update-card ${resolvedTheme === "dark" ? "is-dark" : "is-light"}`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="qlink-launch-glow-a" aria-hidden="true" />
+        <div className="qlink-launch-glow-b" aria-hidden="true" />
+
+        {canClose && !manifest.mandatory && (
+          <button
+            type="button"
+            className="tb-icon-btn qlink-update-close"
+            onClick={onClose}
+            aria-label="关闭"
+          >
+            <X size={15} />
+          </button>
+        )}
+
+        <div className="qlink-update-inner">
+          <div className="qlink-launch-lockup">
+            <img
+              src="/qlink-logo-dark.png"
+              alt="Qlink"
+              width={62}
+              height={62}
+              draggable={false}
+              className="qlink-launch-icon"
+            />
+            <span className="qlink-launch-wordmark" style={{ fontSize: 40 }}>
+              Qlink
+            </span>
+          </div>
+
+          <div
+            className="qlink-launch-progress-track"
+            style={{ width: 256 }}
+            role="progressbar"
+            aria-valuenow={displayPct}
+            aria-valuemin={0}
+            aria-valuemax={100}
+          >
+            <div
+              className={`qlink-launch-progress-fill ${stage === "error" ? "is-error" : ""}`}
+              style={{ width: `${displayPct}%` }}
+            />
+          </div>
+
+          <div className="qlink-update-status">
+            {statusLine}
+          </div>
+
+          {stage === "ready" && manifest.notes && (
+            <div className="qlink-update-notes">{manifest.notes}</div>
+          )}
+
+          {stage === "error" && errorMsg && (
+            <div className="qlink-update-error">{errorMsg}</div>
+          )}
+
+          {(stage === "ready" || stage === "error") && (
+            <div className="qlink-update-actions">
+              <button
+                type="button"
+                className="login-primary-btn compact"
+                style={{ minWidth: 136, borderRadius: 999 }}
+                onClick={() => void startOneClickUpdate()}
+              >
+                {stage === "error" ? "重新下载更新" : "立即一键更新"}
+              </button>
+              {!manifest.mandatory && (
+                <button
+                  type="button"
+                  className="login-secondary-btn"
+                  style={{ borderRadius: 999 }}
+                  onClick={onClose}
+                >
+                  稍后再说
+                </button>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>

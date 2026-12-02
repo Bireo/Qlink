@@ -330,6 +330,7 @@ pub async fn start_hub_with_security(
 
         Router::new()
             .route("/health", get(health_handler))
+            .route("/api/update/latest", get(latest_update_handler))
             .merge(auth_routes)
             .merge(captcha_routes)
             .merge(api_routes)
@@ -969,6 +970,25 @@ struct QrActionReq {
     qr_id: String,
 }
 
+fn normalize_qr_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    // Handle `qlink://qr-login?id=<hex>`, `qlink://qr-login/<hex>`, or raw `<hex>`
+    if let Some(idx) = trimmed.find("id=") {
+        let rest = &trimmed[idx + 3..];
+        let val = rest.split('&').next().unwrap_or(rest).trim();
+        if !val.is_empty() {
+            return val.to_string();
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("qlink://qr-login/") {
+        let val = rest.split(['?', '#', '/']).next().unwrap_or(rest).trim();
+        if !val.is_empty() {
+            return val.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 async fn qr_scan_handler(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
@@ -978,19 +998,20 @@ async fn qr_scan_handler(
         Ok(u) => u,
         Err(err) => return err,
     };
+    let qr_id = normalize_qr_id(&req.qr_id);
     let now_ms = now_unix_ms();
     let mut qrs = state.qr_sessions.write().await;
-    let Some(sess) = qrs.get_mut(&req.qr_id) else {
+    let Some(sess) = qrs.get_mut(&qr_id) else {
         return (
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "二维码已过期，请刷新后重试" })),
+            Json(serde_json::json!({ "error": "二维码已过期，请点击电脑端二维码刷新后重试" })),
         );
     };
     if now_ms > sess.expires_at_ms {
-        qrs.remove(&req.qr_id);
+        qrs.remove(&qr_id);
         return (
             StatusCode::GONE,
-            Json(serde_json::json!({ "error": "二维码已过期，请刷新后重试" })),
+            Json(serde_json::json!({ "error": "二维码已过期，请点击电脑端二维码刷新后重试" })),
         );
     }
     sess.status = "scanned".into();
@@ -999,7 +1020,7 @@ async fn qr_scan_handler(
         StatusCode::OK,
         Json(serde_json::json!({
             "ok": true,
-            "qr_id": req.qr_id,
+            "qr_id": qr_id,
             "device_name": sess.device_name,
             "os_name": sess.os_name,
         })),
@@ -1015,19 +1036,20 @@ async fn qr_confirm_handler(
         Ok(u) => u,
         Err(err) => return err,
     };
+    let qr_id = normalize_qr_id(&req.qr_id);
     let now_ms = now_unix_ms();
     let mut qrs = state.qr_sessions.write().await;
-    let Some(sess) = qrs.get_mut(&req.qr_id) else {
+    let Some(sess) = qrs.get_mut(&qr_id) else {
         return (
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "二维码已过期，请刷新后重试" })),
+            Json(serde_json::json!({ "error": "二维码已过期，请点击电脑端二维码刷新后重试" })),
         );
     };
     if now_ms > sess.expires_at_ms {
-        qrs.remove(&req.qr_id);
+        qrs.remove(&qr_id);
         return (
             StatusCode::GONE,
-            Json(serde_json::json!({ "error": "二维码已过期，请刷新后重试" })),
+            Json(serde_json::json!({ "error": "二维码已过期，请点击电脑端二维码刷新后重试" })),
         );
     }
     sess.status = "confirmed".into();
@@ -1043,7 +1065,8 @@ async fn qr_cancel_handler(
     if let Err(err) = require_account(&state, &headers) {
         return err;
     }
-    state.qr_sessions.write().await.remove(&req.qr_id);
+    let qr_id = normalize_qr_id(&req.qr_id);
+    state.qr_sessions.write().await.remove(&qr_id);
     (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
 }
 
@@ -1537,18 +1560,57 @@ async fn nudge_device_handler(
     )
 }
 
-pub const LATEST_CLIENT_VERSION: &str = "1.1.3";
+pub const LATEST_CLIENT_VERSION: &str = "1.1.4";
+
+fn load_update_manifest() -> Option<serde_json::Value> {
+    let path = std::env::var("QLINK_UPDATE_MANIFEST_FILE")
+        .unwrap_or_else(|_| "/var/lib/qlink/update-manifest.json".to_string());
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+async fn latest_update_handler(State(_state): State<Arc<HubState>>) -> impl IntoResponse {
+    if let Some(manifest) = load_update_manifest() {
+        return (StatusCode::OK, Json(manifest));
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "version": LATEST_CLIENT_VERSION,
+            "notes": "性能优化与体验升级",
+            "mandatory": false,
+            "windows": {
+                "url": format!("https://hub.qlinkapp.top:8443/downloads/Qlink_{LATEST_CLIENT_VERSION}_x64-setup.exe"),
+                "sha256": "",
+                "size": 0
+            },
+            "android": {
+                "url": format!("https://hub.qlinkapp.top:8443/downloads/Qlink-Android-{LATEST_CLIENT_VERSION}.apk"),
+                "sha256": "",
+                "size": 0
+            },
+            "ios": {
+                "url": format!("https://hub.qlinkapp.top:8443/downloads/Qlink-iOS-{LATEST_CLIENT_VERSION}.ipa"),
+                "sha256": "",
+                "size": 0
+            }
+        })),
+    )
+}
 
 async fn health_handler(State(state): State<Arc<HubState>>) -> impl IntoResponse {
     let hosts = state.hosts.read().await.len();
     let relays = state.relay_sessions.read().await.len();
     let email_provider = state.otp_gateways.email_provider();
     let sms_provider = state.otp_gateways.sms_provider();
+    let latest_ver = load_update_manifest()
+        .and_then(|m| m.get("version").and_then(|v| v.as_str()).map(ToString::to_string))
+        .unwrap_or_else(|| LATEST_CLIENT_VERSION.to_string());
     Json(serde_json::json!({
         "status": "ok",
         "service": "qlink-hub-rs",
         "version": LATEST_CLIENT_VERSION,
-        "latest_client_version": LATEST_CLIENT_VERSION,
+        "latest_client_version": latest_ver,
         "online_hosts": hosts,
         "active_relay_sessions": relays,
         "stun": state.public_stun_addr,

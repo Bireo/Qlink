@@ -128,7 +128,7 @@ private struct ErrorPayload: Codable {
 }
 
 enum HubAccountClient {
-    static let defaultHubHttp = "https://typeflow.l.cd/api/qlink"
+    static let defaultHubHttp = "https://hub.qlinkapp.top:8443"
 
     static func normalizeHttp(_ raw: String) -> String {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -337,10 +337,27 @@ enum HubAccountClient {
         let _: OkResp = try await request(hubHttp: hubHttp, method: "POST", path: "/api/auth/logout-all", token: token)
     }
 
+    static func extractQrId(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = trimmed.range(of: "id=") {
+            let after = trimmed[range.upperBound...]
+            let val = after.split(separator: "&", maxSplits: 1).first.map(String.init) ?? String(after)
+            let cleaned = val.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty { return cleaned }
+        }
+        if trimmed.hasPrefix("qlink://qr-login/") {
+            let rest = String(trimmed.dropFirst("qlink://qr-login/".count))
+            let val = rest.split(whereSeparator: { $0 == "?" || $0 == "#" || $0 == "/" }).first.map(String.init) ?? rest
+            let cleaned = val.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty { return cleaned }
+        }
+        return trimmed
+    }
+
     static func qrScan(hubHttp: String, token: String, qrRaw: String) async throws -> QrScanInfo {
         try await request(
             hubHttp: hubHttp, method: "POST", path: "/api/auth/qr/scan",
-            body: ["qr_id": qrRaw.trimmingCharacters(in: .whitespacesAndNewlines)],
+            body: ["qr_id": extractQrId(qrRaw)],
             token: token
         )
     }
@@ -349,7 +366,7 @@ enum HubAccountClient {
         struct OkResp: Decodable { let ok: Bool? }
         let _: OkResp = try await request(
             hubHttp: hubHttp, method: "POST", path: "/api/auth/qr/confirm",
-            body: ["qr_id": qrId],
+            body: ["qr_id": extractQrId(qrId)],
             token: token
         )
     }
@@ -358,7 +375,7 @@ enum HubAccountClient {
         struct OkResp: Decodable { let ok: Bool? }
         let _: OkResp? = try? await request(
             hubHttp: hubHttp, method: "POST", path: "/api/auth/qr/cancel",
-            body: ["qr_id": qrId],
+            body: ["qr_id": extractQrId(qrId)],
             token: token
         )
     }

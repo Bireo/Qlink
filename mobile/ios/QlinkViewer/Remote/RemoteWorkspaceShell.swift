@@ -231,6 +231,8 @@ struct IOSRemoteWorkspaceShell: View {
     @State private var assistCodeDraft: String = ""
     @State private var lastLocalClipboard: String = ""
     @State private var drawerExpanded: Bool = false
+    @State private var drawerCanExpand: Bool = true
+    @State private var drawerDragging: Bool = false
     @State private var drawerDragOffset: CGFloat = 0
 
     private func toggleOrientation() {
@@ -465,15 +467,16 @@ struct IOSRemoteWorkspaceShell: View {
                 isPotentialDoubleTapDrag = now.timeIntervalSince(lastTapEndedAt) < 0.32
             }
 
-            // Req 8c: 320ms stationary long-press activates Left-Button Drag Selection mode!
+            // Req 8c: 380ms stationary long-press activates Left-Button Drag Selection mode!
             // User can hold & drag to select text, drag files, or resize windows; lifting releases left click.
             if !(store.inputMode == .touch && store.tabletTouchMode) {
                 longPressTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 320_000_000)
-                    guard !Task.isCancelled, !longPressFired, !dragButtonHeld, touchMovedDist < 0.016 else { return }
+                    try? await Task.sleep(nanoseconds: 380_000_000)
+                    guard !Task.isCancelled, !longPressFired, !dragButtonHeld, touchMovedDist < 0.036 else { return }
                     longPressFired = true
                     dragButtonHeld = true
                     store.triggerHapticClick()
+                    bridge.sendMouseAbs(x: Float(cursorModel.norm.x), y: Float(cursorModel.norm.y))
                     bridge.sendMouseButton(1, pressed: true)
                 }
             }
@@ -481,14 +484,15 @@ struct IOSRemoteWorkspaceShell: View {
         case .moved:
             let stepMag = CGFloat(hypot(relDx, relDy))
             touchMovedDist += stepMag
-            if touchMovedDist >= 0.016 {
+            if touchMovedDist >= 0.036 {
                 longPressTask?.cancel()
             }
 
             if store.inputMode == .mousePointer {
-                if isPotentialDoubleTapDrag && !dragButtonHeld && touchMovedDist >= 0.008 {
+                if isPotentialDoubleTapDrag && !dragButtonHeld && touchMovedDist >= 0.012 {
                     dragButtonHeld = true
                     store.triggerHapticClick()
+                    bridge.sendMouseAbs(x: Float(cursorModel.norm.x), y: Float(cursorModel.norm.y))
                     bridge.sendMouseButton(1, pressed: true)
                 }
                 let baseGain = CGFloat(store.pointerSpeed)
@@ -502,9 +506,10 @@ struct IOSRemoteWorkspaceShell: View {
                 autoPanViewportForCursor(next)
                 bridge.sendMouseAbs(x: Float(next.x), y: Float(next.y))
             } else {
-                if isPotentialDoubleTapDrag && !dragButtonHeld && touchMovedDist >= 0.008 {
+                if isPotentialDoubleTapDrag && !dragButtonHeld && touchMovedDist >= 0.012 {
                     dragButtonHeld = true
                     store.triggerHapticClick()
+                    bridge.sendMouseAbs(x: x, y: y)
                     bridge.sendMouseButton(1, pressed: true)
                 }
                 cursorModel.norm = pt
@@ -519,9 +524,14 @@ struct IOSRemoteWorkspaceShell: View {
                 dragButtonHeld = false
                 isPotentialDoubleTapDrag = false
                 bridge.sendMouseButton(1, pressed: false)
-            } else if !longPressFired && touchMovedDist < 0.016 {
+            } else if !longPressFired && touchMovedDist < 0.036 {
+                // Always sync cursor coordinates right before click & hold 28ms so Windows never drops rapid taps
+                bridge.sendMouseAbs(x: Float(cursorModel.norm.x), y: Float(cursorModel.norm.y))
                 bridge.sendMouseButton(1, pressed: true)
-                bridge.sendMouseButton(1, pressed: false)
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 28_000_000)
+                    bridge.sendMouseButton(1, pressed: false)
+                }
                 lastTapEndedAt = Date()
                 if store.fullscreenWindowGuideActive {
                     bridge.sendChord(modVk: 0x12, keyVk: 0x0D)
@@ -562,7 +572,12 @@ struct IOSRemoteWorkspaceShell: View {
                         isLandscape: store.isLandscape,
                         onButton: { btn, pressed in
                             if btn == 3 { middleButtonHeld = pressed }
-                            if !store.viewOnly { bridge.sendMouseButton(btn, pressed: pressed) }
+                            if !store.viewOnly {
+                                if pressed {
+                                    bridge.sendMouseAbs(x: Float(cursorModel.norm.x), y: Float(cursorModel.norm.y))
+                                }
+                                bridge.sendMouseButton(btn, pressed: pressed)
+                            }
                         },
                         onScroll: { dy in
                             if !store.viewOnly { bridge.sendMouseWheel(dx: 0, dy: dy) }
@@ -588,37 +603,60 @@ struct IOSRemoteWorkspaceShell: View {
 
                     if !store.isLandscape {
                         let screenH = max(480, UIScreen.main.bounds.height)
-                        let compactH = screenH * 0.35
-                        let expandedH = screenH * 0.64
-                        let baseH = drawerExpanded ? expandedH : compactH
-                        let liveH = max(screenH * 0.24, min(screenH * 0.72, baseH - drawerDragOffset))
+                        let compactH = screenH * 0.34
+                        let expandedH = screenH * 0.66
+                        let effectiveExpanded = drawerCanExpand && drawerExpanded
+                        let baseH = effectiveExpanded ? expandedH : compactH
+                        let rawDelta = drawerDragOffset
+                        // Apply gentle Apple rubber-band when trying to expand a compact route or past bounds
+                        let adjustedDelta: CGFloat = {
+                            if !drawerCanExpand && rawDelta < 0 {
+                                return rawDelta * 0.16
+                            }
+                            if effectiveExpanded && rawDelta < 0 {
+                                return rawDelta * 0.18
+                            }
+                            return rawDelta
+                        }()
+                        let liveH = max(screenH * 0.22, min(screenH * 0.72, baseH - adjustedDelta))
 
                         VStack(spacing: 0) {
                             Spacer()
                             VStack(spacing: 0) {
-                                // Apple Sheet Drag Grabber Handle (supports inertia expand 1/3 <-> 2/3 & dismiss)
+                                // Wide 34pt global-space Apple Sheet Grabber Handle (zero coordinate jitter!)
                                 ZStack {
-                                    Color.clear.frame(height: 22)
+                                    Color.clear.frame(height: 34)
                                     Capsule()
-                                        .fill(Color.white.opacity(0.28))
-                                        .frame(width: 38, height: 4)
+                                        .fill(Color.white.opacity(drawerDragging ? 0.55 : 0.30))
+                                        .frame(width: drawerDragging ? 46 : 38, height: 4.5)
                                 }
                                 .contentShape(Rectangle())
                                 .gesture(
-                                    DragGesture(minimumDistance: 4)
+                                    DragGesture(minimumDistance: 4, coordinateSpace: .global)
                                         .onChanged { value in
+                                            drawerDragging = true
                                             drawerDragOffset = value.translation.height
                                         }
                                         .onEnded { value in
                                             let dy = value.translation.height
                                             let predicted = value.predictedEndTranslation.height
-                                            withAnimation(.spring(response: 0.34, dampingFraction: 0.85)) {
-                                                if dy < -40 || predicted < -90 {
+                                            drawerDragging = false
+                                            withAnimation(.interactiveSpring(response: 0.30, dampingFraction: 0.86)) {
+                                                if drawerCanExpand && (dy < -30 || predicted < -75) {
+                                                    if !drawerExpanded {
+                                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                                    }
                                                     drawerExpanded = true
-                                                } else if dy > 65 || predicted > 130 {
-                                                    if drawerExpanded {
-                                                        drawerExpanded = false
-                                                    } else {
+                                                } else if dy > 36 || predicted > 85 {
+                                                    if effectiveExpanded {
+                                                        if dy > 165 || predicted > 280 {
+                                                            store.showDrawer = false
+                                                            drawerExpanded = false
+                                                        } else {
+                                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                                            drawerExpanded = false
+                                                        }
+                                                    } else if dy > 56 || predicted > 115 {
                                                         store.showDrawer = false
                                                         drawerExpanded = false
                                                     }
@@ -629,7 +667,9 @@ struct IOSRemoteWorkspaceShell: View {
                                         }
                                 )
                                 .onTapGesture {
-                                    withAnimation(.spring(response: 0.34, dampingFraction: 0.85)) {
+                                    guard drawerCanExpand else { return }
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    withAnimation(.interactiveSpring(response: 0.30, dampingFraction: 0.86)) {
                                         drawerExpanded.toggle()
                                     }
                                     bumpUiActivity()
@@ -649,17 +689,26 @@ struct IOSRemoteWorkspaceShell: View {
                                     onExitPip: stopPiP,
                                     onExitRemote: onExit,
                                     onCloseDrawer: {
-                                        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                                        withAnimation(.interactiveSpring(response: 0.30, dampingFraction: 0.86)) {
                                             store.showDrawer = false
                                             drawerExpanded = false
+                                            drawerDragging = false
                                             drawerDragOffset = 0
                                         }
                                         bumpUiActivity()
                                     },
                                     onRequestExpand: {
-                                        if !drawerExpanded {
-                                            withAnimation(.spring(response: 0.34, dampingFraction: 0.85)) {
+                                        if drawerCanExpand && !drawerExpanded {
+                                            withAnimation(.interactiveSpring(response: 0.30, dampingFraction: 0.86)) {
                                                 drawerExpanded = true
+                                            }
+                                        }
+                                    },
+                                    onRouteCanExpandChanged: { canExpand in
+                                        withAnimation(.interactiveSpring(response: 0.30, dampingFraction: 0.86)) {
+                                            drawerCanExpand = canExpand
+                                            if !canExpand {
+                                                drawerExpanded = false
                                             }
                                         }
                                     },
@@ -667,6 +716,9 @@ struct IOSRemoteWorkspaceShell: View {
                                 )
                             }
                             .frame(height: liveH)
+                            .transaction { tx in
+                                if drawerDragging { tx.animation = nil }
+                            }
                             .remoteFlatSurface(
                                 in: RoundedRectangle(cornerRadius: 18, style: .continuous),
                                 fill: RemotePalette.drawerBg.opacity(0.97)
@@ -1151,8 +1203,12 @@ struct IOSRemoteWorkspaceShell: View {
                     onTwoFingerRightClick: {
                         if !store.viewOnly {
                             store.triggerHapticClick()
+                            bridge.sendMouseAbs(x: Float(cursorModel.norm.x), y: Float(cursorModel.norm.y))
                             bridge.sendMouseButton(2, pressed: true)
-                            bridge.sendMouseButton(2, pressed: false)
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 28_000_000)
+                                bridge.sendMouseButton(2, pressed: false)
+                            }
                         }
                     }
                 )

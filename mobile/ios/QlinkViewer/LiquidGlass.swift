@@ -880,74 +880,151 @@ struct DeviceCardSkeletonView: View {
     }
 }
 
+/// Native UIKit `UIScreenEdgePanGestureRecognizer` (.left edge) driver.
+/// Never fights inner ScrollViews and NEVER gets stuck halfway on cancellation.
+private struct ScreenEdgePanStrip: UIViewRepresentable {
+    var enabled: Bool
+    let onChanged: (CGFloat) -> Void
+    let onEnded: (CGFloat, CGFloat) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onChanged: onChanged, onEnded: onEnded)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.backgroundColor = .clear
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
+        pan.maximumNumberOfTouches = 1
+        pan.cancelsTouchesInView = true
+        pan.delegate = context.coordinator
+        view.addGestureRecognizer(pan)
+        context.coordinator.pan = pan
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.onChanged = onChanged
+        context.coordinator.onEnded = onEnded
+        context.coordinator.pan?.isEnabled = enabled
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var onChanged: (CGFloat) -> Void
+        var onEnded: (CGFloat, CGFloat) -> Void
+        weak var pan: UIPanGestureRecognizer?
+
+        init(onChanged: @escaping (CGFloat) -> Void, onEnded: @escaping (CGFloat, CGFloat) -> Void) {
+            self.onChanged = onChanged
+            self.onEnded = onEnded
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  let root = pan.view?.window ?? pan.view else { return true }
+            let v = pan.velocity(in: root)
+            return v.x > 0 && abs(v.x) >= abs(v.y) * 1.15
+        }
+
+        @objc func handlePan(_ gr: UIPanGestureRecognizer) {
+            guard let root = gr.view?.window ?? gr.view else { return }
+            let dx = max(0, gr.translation(in: root).x)
+            let vx = gr.velocity(in: root).x
+            switch gr.state {
+            case .began, .changed:
+                onChanged(dx)
+            case .ended:
+                onEnded(dx, vx)
+            case .cancelled, .failed:
+                onEnded(0, 0)
+            default:
+                break
+            }
+        }
+    }
+}
+
 /// Interactive iOS left-edge swipe-right-to-go-back modifier.
-/// ONLY attach to non-remote-control screens (Device Detail, QR Auth, Scanner, Tool Sheets).
-/// Strictly never attach to `IOSRemoteWorkspaceShell`.
+/// Uses a dedicated 24pt UIKit pan strip on the leading edge so ScrollViews NEVER cancel it
+/// and it can NEVER get stuck halfway. Strictly NEVER attach to `IOSRemoteWorkspaceShell`.
 struct EdgeSwipeBackModifier: ViewModifier {
     var enabled: Bool = true
+    var onProgress: ((CGFloat) -> Void)? = nil
     let onBack: () -> Void
 
     @State private var dragOffset: CGFloat = 0
-    @State private var isEdgeTracking = false
+    @State private var isDragging = false
     @State private var didHaptic = false
 
     func body(content: Content) -> some View {
+        let screenW = max(320, UIScreen.main.bounds.width)
         content
+            .overlay(alignment: .leading) {
+                if enabled {
+                    ScreenEdgePanStrip(
+                        enabled: enabled,
+                        onChanged: { dx in
+                            isDragging = true
+                            dragOffset = dx
+                            let prog = min(1, max(0, dx / screenW))
+                            onProgress?(prog)
+                            if dx >= 96 && !didHaptic {
+                                didHaptic = true
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            } else if dx < 76 && didHaptic {
+                                didHaptic = false
+                            }
+                        },
+                        onEnded: { dx, vx in
+                            let shouldPop = dx >= screenW * 0.28 || (dx >= 40 && vx >= 520)
+                            isDragging = false
+                            didHaptic = false
+                            if shouldPop {
+                                withAnimation(.interactiveSpring(response: 0.26, dampingFraction: 0.92)) {
+                                    dragOffset = screenW
+                                    onProgress?(1.0)
+                                }
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                                    dragOffset = 0
+                                    onProgress?(0)
+                                    onBack()
+                                }
+                            } else {
+                                withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
+                                    dragOffset = 0
+                                    onProgress?(0)
+                                }
+                            }
+                        }
+                    )
+                    .frame(width: 24)
+                    .frame(maxHeight: .infinity)
+                }
+            }
             .offset(x: dragOffset)
+            .transaction { tx in
+                if isDragging { tx.animation = nil }
+            }
             .shadow(
-                color: dragOffset > 1 ? Color.black.opacity(0.14) : Color.clear,
-                radius: 14,
+                color: dragOffset > 1 ? Color.black.opacity(0.18) : Color.clear,
+                radius: 16,
                 x: -6,
                 y: 0
             )
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 12, coordinateSpace: .global)
-                    .onChanged { value in
-                        guard enabled else { return }
-                        let startX = value.startLocation.x
-                        let dx = value.translation.width
-                        let dy = value.translation.height
-
-                        if !isEdgeTracking {
-                            // Activate only when swipe begins near the left screen edge and moves horizontally right
-                            guard startX <= 36, dx > 10, abs(dx) > abs(dy) * 1.35 else { return }
-                            isEdgeTracking = true
-                            didHaptic = false
-                        }
-
-                        let clamped = max(0, dx)
-                        dragOffset = clamped
-
-                        if clamped >= 88 && !didHaptic {
-                            didHaptic = true
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        } else if clamped < 72 && didHaptic {
-                            didHaptic = false
-                        }
-                    }
-                    .onEnded { value in
-                        guard isEdgeTracking else { return }
-                        let shouldPop =
-                            value.translation.width >= 88 ||
-                            value.predictedEndTranslation.width >= 150
-                        isEdgeTracking = false
-                        didHaptic = false
-
-                        if shouldPop {
-                            dragOffset = 0
-                            onBack()
-                        } else {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                dragOffset = 0
-                            }
-                        }
-                    }
-            )
+            .onDisappear {
+                dragOffset = 0
+                isDragging = false
+                onProgress?(0)
+            }
     }
 }
 
 extension View {
-    func edgeSwipeBack(enabled: Bool = true, onBack: @escaping () -> Void) -> some View {
-        modifier(EdgeSwipeBackModifier(enabled: enabled, onBack: onBack))
+    func edgeSwipeBack(
+        enabled: Bool = true,
+        onProgress: ((CGFloat) -> Void)? = nil,
+        onBack: @escaping () -> Void
+    ) -> some View {
+        modifier(EdgeSwipeBackModifier(enabled: enabled, onProgress: onProgress, onBack: onBack))
     }
 }

@@ -37,13 +37,16 @@ import {
   User,
   X,
 } from "./components/AnimatedIcons";
+import { getVersion } from "@tauri-apps/api/app";
 import {
   AccountDevice,
   AccountUser,
+  DEFAULT_HUB_HTTP,
   formatShortId,
   httpToWsUrl,
   hubBindDevice,
   hubControlSession,
+  hubLatestUpdate,
   hubListMyDevices,
   hubMe,
   hubNudgeDevice,
@@ -54,6 +57,7 @@ import {
   LocalDeviceInfo,
   native,
   SystemProfile,
+  UpdateManifest,
 } from "./api/hub";
 import {
   AnimatedCheckSvg,
@@ -77,6 +81,7 @@ import {
   OsTileIcon,
   PortForwardModal,
   ProfileEditModal,
+  QlinkUpdateModal,
   QuickLaunchModal,
 } from "./components/DesktopOverlays";
 import { FileTransferView } from "./components/FileTransferView";
@@ -90,6 +95,7 @@ import {
   SavedPartnerFavorite,
 } from "./types/desktop";
 import {
+  compareVersionStrings,
   eventMatchesShortcut,
   loadSafePartnerFavorites,
   loadSafePrefs,
@@ -494,6 +500,41 @@ export default function App() {
       if (tDone !== undefined) window.clearTimeout(tDone);
     };
   }, [authChecked, bootSplashVisible]);
+
+  // Auto-migrate legacy Cloudflare Hub URLs to the new Aliyun Hub
+  useEffect(() => {
+    const cur = (prefsRef.current.hubHttp || "").trim();
+    if (!cur || cur.includes("typeflow.l.cd/api/qlink") || cur.includes("workers.dev")) {
+      void updatePrefs({ hubHttp: DEFAULT_HUB_HTTP }, false);
+    }
+  }, [updatePrefs]);
+
+  // Automatic silent update check on startup when autoUpdate is enabled
+  const [updateDialog, setUpdateDialog] = useState<{
+    manifest: UpdateManifest;
+    currentVersion: string;
+    autoStart: boolean;
+  } | null>(null);
+  const autoCheckedUpdateRef = useRef(false);
+
+  useEffect(() => {
+    if (!prefs.autoUpdate || bootSplashVisible || autoCheckedUpdateRef.current) return;
+    autoCheckedUpdateRef.current = true;
+    const timer = window.setTimeout(async () => {
+      try {
+        const [manifest, currentVersion] = await Promise.all([
+          hubLatestUpdate(prefsRef.current.hubHttp),
+          getVersion(),
+        ]);
+        if (manifest.version && compareVersionStrings(manifest.version, currentVersion) > 0) {
+          setUpdateDialog({ manifest, currentVersion, autoStart: false });
+        }
+      } catch {
+        // Silent background check
+      }
+    }, 2400);
+    return () => window.clearTimeout(timer);
+  }, [prefs.autoUpdate, bootSplashVisible]);
 
   // Verify saved session token on startup
   useEffect(() => {
@@ -2465,6 +2506,9 @@ export default function App() {
                     showToast("已恢复默认设置并重新同步被控服务");
                   }}
                   onRefreshLocal={refreshLocalInfo}
+                  onOpenUpdater={(manifest, currentVersion, autoStart = false) =>
+                    setUpdateDialog({ manifest, currentVersion, autoStart })
+                  }
                   onToast={showToast}
                 />
               )}
@@ -2637,6 +2681,17 @@ export default function App() {
             showToast("个人信息已更新");
           }}
           onClose={() => setShowProfileModal(false)}
+        />
+      )}
+
+      {updateDialog && (
+        <QlinkUpdateModal
+          manifest={updateDialog.manifest}
+          currentVersion={updateDialog.currentVersion}
+          resolvedTheme={resolvedTheme}
+          autoStart={updateDialog.autoStart}
+          onClose={() => setUpdateDialog(null)}
+          onToast={showToast}
         />
       )}
 

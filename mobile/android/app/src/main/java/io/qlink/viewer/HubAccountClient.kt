@@ -117,8 +117,32 @@ data class QrScanInfo(
     val osName: String,
 )
 
+class HubHttpException(val statusCode: Int, message: String) : RuntimeException(message)
+
 object HubAccountClient {
-    const val DEFAULT_HUB_HTTP = "https://typeflow.l.cd/api/qlink"
+    const val DEFAULT_HUB_HTTP = "https://hub.qlinkapp.top:8443"
+
+    fun extractQrId(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val lower = trimmed.lowercase()
+        val idKey = "id="
+        val idIdx = lower.indexOf(idKey)
+        if (idIdx >= 0) {
+            val rest = trimmed.substring(idIdx + idKey.length)
+            val end = rest.indexOfFirst { it == '&' || it == '#' || it.isWhitespace() }
+            val candidate = if (end >= 0) rest.substring(0, end) else rest
+            if (candidate.isNotBlank()) return candidate.trim()
+        }
+        val slashPrefix = "qlink://qr-login/"
+        if (lower.startsWith(slashPrefix)) {
+            val rest = trimmed.substring(slashPrefix.length)
+            val end = rest.indexOfFirst { it == '?' || it == '#' || it == '/' || it.isWhitespace() }
+            val candidate = if (end >= 0) rest.substring(0, end) else rest
+            if (candidate.isNotBlank()) return candidate.trim()
+        }
+        return trimmed
+    }
 
     fun normalizeHttp(raw: String): String {
         val t = raw.trim().trimEnd('/')
@@ -170,7 +194,7 @@ object HubAccountClient {
             val text = stream?.let { s -> BufferedReader(InputStreamReader(s, Charsets.UTF_8)).use { it.readText() } } ?: "{}"
             val json = runCatching { JSONObject(text) }.getOrDefault(JSONObject())
             if (code !in 200..299) {
-                throw RuntimeException(json.optString("error", "请求失败 ($code)"))
+                throw HubHttpException(code, json.optString("error", "请求失败 ($code)"))
             }
             json
         } catch (_: SocketTimeoutException) {
@@ -358,26 +382,29 @@ object HubAccountClient {
     }
 
     suspend fun qrScan(hubHttp: String, token: String, qrRaw: String): QrScanInfo {
+        val cleanId = extractQrId(qrRaw)
         val res = request(
             hubHttp,
             "POST",
             "/api/auth/qr/scan",
-            JSONObject().put("qr_id", qrRaw.trim()),
+            JSONObject().put("qr_id", cleanId),
             token,
         )
         return QrScanInfo(
-            qrId = res.optString("qr_id", qrRaw.trim()),
+            qrId = res.optString("qr_id", cleanId),
             deviceName = res.optString("device_name", "Windows 设备"),
             osName = res.optString("os_name", "windows"),
         )
     }
 
     suspend fun qrConfirm(hubHttp: String, token: String, qrId: String) {
-        request(hubHttp, "POST", "/api/auth/qr/confirm", JSONObject().put("qr_id", qrId), token)
+        val cleanId = extractQrId(qrId)
+        request(hubHttp, "POST", "/api/auth/qr/confirm", JSONObject().put("qr_id", cleanId), token)
     }
 
     suspend fun qrCancel(hubHttp: String, token: String, qrId: String) {
-        request(hubHttp, "POST", "/api/auth/qr/cancel", JSONObject().put("qr_id", qrId), token)
+        val cleanId = extractQrId(qrId)
+        request(hubHttp, "POST", "/api/auth/qr/cancel", JSONObject().put("qr_id", cleanId), token)
     }
 
     suspend fun bindDevice(hubHttp: String, token: String, deviceId: String, hostname: String) {

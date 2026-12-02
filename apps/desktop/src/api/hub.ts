@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export const DEFAULT_HUB_HTTP = "https://typeflow.l.cd/api/qlink";
+export const DEFAULT_HUB_HTTP = "https://hub.qlinkapp.top:8443";
 
 export function isAdminUser(user?: Pick<AccountUser, "username" | "email" | "is_admin"> | null): boolean {
   return Boolean(user?.is_admin);
@@ -383,6 +383,50 @@ async function apiFetch<T>(
     throw new HubHttpError(resp.status, data?.error || `请求失败 (${resp.status})`, data?.code);
   }
   return data as T;
+}
+
+export interface UpdatePlatformAsset {
+  url: string;
+  sha256?: string;
+  size?: number;
+}
+
+export interface UpdateManifest {
+  version: string;
+  notes?: string;
+  mandatory?: boolean;
+  windows?: UpdatePlatformAsset;
+  android?: UpdatePlatformAsset;
+  ios?: UpdatePlatformAsset;
+}
+
+export async function hubLatestUpdate(hubHttp: string): Promise<UpdateManifest> {
+  const base = normalizeHttpBase(hubHttp);
+  try {
+    const res = await fetch(`${base}/api/update/latest`, { method: "GET" });
+    if (res.ok) {
+      const data = (await res.json()) as UpdateManifest;
+      if (data && typeof data.version === "string" && data.version.trim()) {
+        return data;
+      }
+    }
+  } catch {
+    // Fallback to /health below
+  }
+  const h = await hubHealth(base);
+  const ver = (h.latest_client_version || "").trim();
+  return {
+    version: ver,
+    notes: "性能优化与稳定性提升",
+    mandatory: false,
+    windows: ver
+      ? {
+          url: `${base}/downloads/Qlink_${ver}_x64-setup.exe`,
+          sha256: "",
+          size: 0,
+        }
+      : undefined,
+  };
 }
 
 export async function hubHealth(hubHttp: string): Promise<HubHealth> {
@@ -792,6 +836,15 @@ export const native = {
       targetDeviceId,
       assistCode: assistCode ?? null,
       proxyUrl: proxyUrl ?? null,
+    }),
+  beginUpdateDownload: (fileName: string) =>
+    invoke<string>("begin_update_download", { fileName }),
+  appendUpdateChunk: (fileName: string, chunkBase64: string) =>
+    invoke<number>("append_update_chunk", { fileName, chunkBase64 }),
+  commitAndLaunchUpdate: (fileName: string, expectedSha256?: string) =>
+    invoke<void>("commit_and_launch_update", {
+      fileName,
+      expectedSha256: expectedSha256 || null,
     }),
   sendWol: (mac: string, hubWsUrl?: string, relayDeviceId?: string, proxyUrl?: string) =>
     invoke<void>("send_wol", {

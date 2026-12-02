@@ -1,5 +1,6 @@
 package io.qlink.viewer.remote
 
+import android.content.Context
 import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -408,6 +409,8 @@ private fun FixedMouseCircleOrb(
     btn: Int,
     onButton: (button: Int, pressed: Boolean) -> Unit,
 ) {
+    val context = LocalContext.current
+    val curOnButton by rememberUpdatedState(onButton)
     var pressed by remember { mutableStateOf(false) }
     Surface(
         shape = CircleShape,
@@ -418,12 +421,23 @@ private fun FixedMouseCircleOrb(
             .pointerInput(btn) {
                 detectTapGestures(
                     onPress = {
+                        val downAt = android.os.SystemClock.uptimeMillis()
                         pressed = true
-                        onButton(btn, true)
+                        runCatching {
+                            val vib = context.getSystemService(Context.VIBRATOR_SERVICE) as? android.os.Vibrator
+                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                                vib?.vibrate(android.os.VibrationEffect.createOneShot(10L, 65))
+                            }
+                        }
+                        curOnButton(btn, true)
                         try {
                             tryAwaitRelease()
+                            val elapsed = android.os.SystemClock.uptimeMillis() - downAt
+                            if (elapsed < 26L) {
+                                delay(26L - elapsed)
+                            }
                         } finally {
-                            onButton(btn, false)
+                            curOnButton(btn, false)
                             pressed = false
                         }
                     }

@@ -20,6 +20,18 @@ enum IOSDrawerRoute: Equatable {
     case moreNetwork
     case moreAutoHide
     case systemActions
+
+    /// Content-adaptive sheet height capability:
+    /// Compact short routes stay cleanly at 1/3 height; rich scrollable routes allow 1/3 <-> 2/3 expansion.
+    var allowsExpandedHeight: Bool {
+        switch self {
+        case .main, .quality, .keymapProfiles, .keymapOther, .more, .moreNetwork:
+            return true
+        case .screen, .screenResolution, .screenScale, .peripherals, .periphGamepad,
+             .periphKeyboard, .security, .securityPrivacy, .tools, .moreAutoHide, .systemActions:
+            return false
+        }
+    }
 }
 
 /// iOS 26 Native Liquid Glass Responsive Action Drawer:
@@ -39,6 +51,7 @@ struct IOSRemoteActionDrawerHost: View {
     let onExitRemote: () -> Void
     let onCloseDrawer: () -> Void
     var onRequestExpand: (() -> Void)? = nil
+    var onRouteCanExpandChanged: ((Bool) -> Void)? = nil
     var embeddedInSheet: Bool = false
 
     @State private var stack: [IOSDrawerRoute] = [.main]
@@ -51,7 +64,10 @@ struct IOSRemoteActionDrawerHost: View {
     private var current: IOSDrawerRoute { stack.last ?? .main }
 
     private func push(_ r: IOSDrawerRoute) {
-        onRequestExpand?()
+        onRouteCanExpandChanged?(r.allowsExpandedHeight)
+        if r.allowsExpandedHeight {
+            onRequestExpand?()
+        }
         withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
             stack.append(r)
         }
@@ -59,7 +75,12 @@ struct IOSRemoteActionDrawerHost: View {
 
     private func pop() {
         withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-            if stack.count > 1 { stack.removeLast() } else { onCloseDrawer() }
+            if stack.count > 1 {
+                stack.removeLast()
+                onRouteCanExpandChanged?(current.allowsExpandedHeight)
+            } else {
+                onCloseDrawer()
+            }
         }
     }
 
@@ -116,6 +137,12 @@ struct IOSRemoteActionDrawerHost: View {
             RoundedRectangle(cornerRadius: embeddedInSheet ? 0 : 16, style: .continuous)
                 .strokeBorder(embeddedInSheet ? Color.clear : RemotePalette.border, lineWidth: 0.6)
         )
+        .onAppear {
+            onRouteCanExpandChanged?(current.allowsExpandedHeight)
+        }
+        .onChange(of: current) { next in
+            onRouteCanExpandChanged?(next.allowsExpandedHeight)
+        }
         .alert("确认\(powerConfirmAction ?? "")？", isPresented: Binding(
             get: { powerConfirmAction != nil },
             set: { if !$0 { powerConfirmAction = nil } }

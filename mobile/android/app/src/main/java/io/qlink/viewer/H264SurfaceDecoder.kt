@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class H264SurfaceDecoder(
     private val surface: Surface,
+    private val releaseSurfaceOnStop: Boolean = false,
     private val onNeedIdr: (() -> Unit)? = null,
     private val onFirstFrameRendered: (() -> Unit)? = null,
     private val onVideoAspectChanged: ((Float) -> Unit)? = null,
@@ -33,9 +34,16 @@ class H264SurfaceDecoder(
     private val codecFlushLock = Object()
     private val pendingQueue = KeyframeQueue<QueuedFrame>(2)
     private val running = AtomicBoolean(false)
+    private val surfaceReleased = AtomicBoolean(false)
     private var workerThread: Thread? = null
     private var outputThread: Thread? = null
     private var lastPtsUs = 0L
+
+    private fun releaseSurfaceIfOwned() {
+        if (releaseSurfaceOnStop && surfaceReleased.compareAndSet(false, true)) {
+            runCatching { surface.release() }
+        }
+    }
 
     @Volatile
     var videoAspect: Float = 16f / 9f
@@ -77,6 +85,7 @@ class H264SurfaceDecoder(
                     runCatching { mc.stop() }
                     runCatching { mc.release() }
                 }
+                releaseSurfaceIfOwned()
             }
         }, "qlink-h264-in").apply {
             priority = Thread.MAX_PRIORITY
@@ -327,6 +336,7 @@ class H264SurfaceDecoder(
             workerThread = null
             outputThread = null
             codec = null
+            releaseSurfaceIfOwned()
         }
     }
 }

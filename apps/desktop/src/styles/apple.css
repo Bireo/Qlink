@@ -4499,6 +4499,101 @@ button:hover .qsvg-wave,
 }
 
 /* =========================================================
+   One-Click Auto-Update Mini Window (Image 1 Splash Style)
+   ========================================================= */
+.qlink-update-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: rgba(15, 23, 42, 0.34);
+  backdrop-filter: blur(10px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  animation: viewEnter 0.22s var(--ease-spring);
+}
+
+.qlink-update-card {
+  position: relative;
+  width: 440px;
+  min-height: 276px;
+  border-radius: 22px;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 34px 32px 28px;
+  background: linear-gradient(155deg, #f8fbff 0%, #f3f7fe 55%, #eef4fc 100%);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow: 0 26px 64px rgba(15, 23, 42, 0.22), 0 4px 14px rgba(15, 23, 42, 0.08);
+}
+
+.qlink-update-card.is-dark {
+  background: linear-gradient(155deg, #161b26 0%, #12161f 55%, #10141c 100%);
+  border-color: rgba(255, 255, 255, 0.1);
+  box-shadow: 0 28px 68px rgba(0, 0, 0, 0.56);
+}
+
+.qlink-update-close {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 5;
+}
+
+.qlink-update-inner {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  width: 100%;
+}
+
+.qlink-update-status {
+  font-size: 13px;
+  font-weight: 500;
+  color: #6b7280;
+  text-align: center;
+  line-height: 1.45;
+}
+
+.qlink-update-card.is-dark .qlink-update-status {
+  color: #9ca3af;
+}
+
+.qlink-update-notes {
+  font-size: 12px;
+  color: #868e9c;
+  text-align: center;
+  max-width: 340px;
+  line-height: 1.5;
+  margin-top: -6px;
+}
+
+.qlink-update-error {
+  font-size: 12px;
+  color: #e53935;
+  text-align: center;
+  max-width: 340px;
+  line-height: 1.45;
+  margin-top: -6px;
+}
+
+.qlink-update-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.qlink-launch-progress-fill.is-error {
+  background: linear-gradient(90deg, #ff6b6b 0%, #ef4444 100%);
+}
+
+/* =========================================================
    Active Device Control Status ("被控中") & Nudge Capsule
    ========================================================= */
 .status-badge.busy {
