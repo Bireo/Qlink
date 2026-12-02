@@ -371,7 +371,7 @@ struct RemoteDesktopView: View {
         }
         .onAppear {
             let trimmed = hubHttp.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty || trimmed.contains("workers.dev") || trimmed.contains("typeflow.l.cd/api/qlink") {
+            if trimmed.isEmpty || trimmed.contains("workers.dev") || trimmed.contains("typeflow.l.cd/api/qlink") || trimmed.contains("hub.qlinkapp.top:8443") {
                 hubHttp = HubAccountClient.defaultHubHttp
             }
             wireMediaPipelines()
@@ -3007,7 +3007,7 @@ private struct IOSProfileTab: View {
                         }
 
                         if serverOpen && user?.isAdminAccount == true {
-                            TextField("https://hub.qlinkapp.top:8443", text: $serverDraft)
+                            TextField("https://8.156.41.13", text: $serverDraft)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 .padding(10)

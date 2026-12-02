@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export const DEFAULT_HUB_HTTP = "https://hub.qlinkapp.top:8443";
+export const DEFAULT_HUB_HTTP = "https://8.156.41.13";
 
 export function isAdminUser(user?: Pick<AccountUser, "username" | "email" | "is_admin"> | null): boolean {
   return Boolean(user?.is_admin);

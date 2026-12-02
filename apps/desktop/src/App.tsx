@@ -504,7 +504,7 @@ export default function App() {
   // Auto-migrate legacy Cloudflare Hub URLs to the new Aliyun Hub
   useEffect(() => {
     const cur = (prefsRef.current.hubHttp || "").trim();
-    if (!cur || cur.includes("typeflow.l.cd/api/qlink") || cur.includes("workers.dev")) {
+    if (!cur || cur.includes("typeflow.l.cd/api/qlink") || cur.includes("workers.dev") || cur.includes("hub.qlinkapp.top:8443")) {
       void updatePrefs({ hubHttp: DEFAULT_HUB_HTTP }, false);
     }
   }, [updatePrefs]);

@@ -1580,17 +1580,17 @@ async fn latest_update_handler(State(_state): State<Arc<HubState>>) -> impl Into
             "notes": "性能优化与体验升级",
             "mandatory": false,
             "windows": {
-                "url": format!("https://hub.qlinkapp.top:8443/downloads/Qlink_{LATEST_CLIENT_VERSION}_x64-setup.exe"),
+                "url": format!("https://8.156.41.13/downloads/Qlink_{LATEST_CLIENT_VERSION}_x64-setup.exe"),
                 "sha256": "",
                 "size": 0
             },
             "android": {
-                "url": format!("https://hub.qlinkapp.top:8443/downloads/Qlink-Android-{LATEST_CLIENT_VERSION}.apk"),
+                "url": format!("https://8.156.41.13/downloads/Qlink-Android-{LATEST_CLIENT_VERSION}.apk"),
                 "sha256": "",
                 "size": 0
             },
             "ios": {
-                "url": format!("https://hub.qlinkapp.top:8443/downloads/Qlink-iOS-{LATEST_CLIENT_VERSION}.ipa"),
+                "url": format!("https://8.156.41.13/downloads/Qlink-iOS-{LATEST_CLIENT_VERSION}.ipa"),
                 "sha256": "",
                 "size": 0
             }

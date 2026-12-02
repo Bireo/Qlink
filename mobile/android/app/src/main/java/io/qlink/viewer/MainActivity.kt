@@ -303,7 +303,8 @@ private fun QlinkAndroidRoot(
         val saved = prefs.getString("hub_http", HubAccountClient.DEFAULT_HUB_HTTP).orEmpty().trim()
         val isLegacy = saved.isBlank() ||
             saved.contains("workers.dev", ignoreCase = true) ||
-            saved.contains("typeflow.l.cd/api/qlink", ignoreCase = true)
+            saved.contains("typeflow.l.cd/api/qlink", ignoreCase = true) ||
+            saved.contains("hub.qlinkapp.top:8443", ignoreCase = true)
         val resolved = if (isLegacy) HubAccountClient.DEFAULT_HUB_HTTP else saved
         if (isLegacy && saved != resolved) {
             prefs.edit().putString("hub_http", resolved).apply()

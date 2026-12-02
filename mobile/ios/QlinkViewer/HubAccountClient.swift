@@ -128,7 +128,7 @@ private struct ErrorPayload: Codable {
 }
 
 enum HubAccountClient {
-    static let defaultHubHttp = "https://hub.qlinkapp.top:8443"
+    static let defaultHubHttp = "https://8.156.41.13"
 
     static func normalizeHttp(_ raw: String) -> String {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))

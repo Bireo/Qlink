@@ -120,7 +120,7 @@ data class QrScanInfo(
 class HubHttpException(val statusCode: Int, message: String) : RuntimeException(message)
 
 object HubAccountClient {
-    const val DEFAULT_HUB_HTTP = "https://hub.qlinkapp.top:8443"
+    const val DEFAULT_HUB_HTTP = "https://8.156.41.13"
 
     fun extractQrId(raw: String): String {
         val trimmed = raw.trim()
