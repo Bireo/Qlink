@@ -305,13 +305,13 @@ final class QlinkBridge: ObservableObject {
                     case QLINK_STATE_ERROR:
                         bridge.isConnected = false
                         bridge.hasFirstVideoFrame = false
-                        bridge.statusText = Self.localizeStatusDetail(detail)
+                        bridge.statusText = QlinkBridge.localizeStatusDetail(detail)
                     case QLINK_STATE_DISCONNECTED:
                         bridge.isConnected = false
                         bridge.hasFirstVideoFrame = false
                         bridge.statusText = "连接已断开"
                     default:
-                        bridge.statusText = Self.localizeStatusDetail(detail)
+                        bridge.statusText = QlinkBridge.localizeStatusDetail(detail)
                     }
                 }
             },
