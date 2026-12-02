@@ -27,8 +27,8 @@ import {
   concatBytes,
 } from "./proto";
 
-export const HUB_VERSION = "1.0.3";
-export const LATEST_CLIENT_VERSION = "1.0.3";
+export const HUB_VERSION = "1.1.2";
+export const LATEST_CLIENT_VERSION = "1.1.2";
 
 export interface Env extends GatewayEnv {
   QLINK_HUB: DurableObjectNamespace<QlinkHubDO>;
@@ -940,7 +940,7 @@ export class QlinkHubDO extends DurableObject<Env> {
 
     // WebSocket Signaling endpoint (`/ws`)
     if (path === "/ws" && request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
-      if (!this.checkRateLimit(`ws:${clientIp}`, 12, 60_000)) {
+      if (!this.checkRateLimit(`ws:${clientIp}`, 40, 60_000)) {
         this.recordAnomaly(clientIp, "rate_limited", "/ws", "WebSocket 建连频率超限", 15);
         return jsonResp({ error: "连接过于频繁，请稍后再试", code: "rate_limited" }, 429);
       }
