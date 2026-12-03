@@ -14,6 +14,10 @@ pub struct DisplayDescriptor {
     pub friendly_name: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub left: i32,
+    #[serde(default)]
+    pub top: i32,
     pub refresh_hz: u32,
     pub scale_pct: u32,
     pub is_primary: bool,
@@ -123,10 +127,17 @@ pub fn enumerate_displays() -> Vec<DisplayDescriptor> {
             EnumDisplaySettingsW(PCWSTR(dev_wide.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm)
                 .as_bool()
         };
-        let (width, height, refresh_hz) = if has_mode {
-            (dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency.max(30))
+        let (width, height, left, top, refresh_hz) = if has_mode {
+            let pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
+            (
+                dm.dmPelsWidth,
+                dm.dmPelsHeight,
+                pos.x,
+                pos.y,
+                dm.dmDisplayFrequency.max(30),
+            )
         } else {
-            (1920, 1080, 60)
+            (1920, 1080, 0, 0, 60)
         };
 
         let friendly_name = if is_virtual {
@@ -143,6 +154,8 @@ pub fn enumerate_displays() -> Vec<DisplayDescriptor> {
             friendly_name,
             width,
             height,
+            left,
+            top,
             refresh_hz,
             scale_pct: 100,
             is_primary,
@@ -158,6 +171,8 @@ pub fn enumerate_displays() -> Vec<DisplayDescriptor> {
             friendly_name: "主显示器 1".into(),
             width: 1920,
             height: 1080,
+            left: 0,
+            top: 0,
             refresh_hz: 60,
             scale_pct: 100,
             is_primary: true,
@@ -175,6 +190,8 @@ pub fn enumerate_displays() -> Vec<DisplayDescriptor> {
         friendly_name: "主显示器 1".into(),
         width: 1920,
         height: 1080,
+        left: 0,
+        top: 0,
         refresh_hz: 60,
         scale_pct: 100,
         is_primary: true,

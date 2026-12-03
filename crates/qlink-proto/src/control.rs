@@ -48,6 +48,12 @@ pub struct Hello {
     /// Viewer has verified hardware HEVC 4:4:4 decoding support (R13 gate).
     #[prost(bool, tag = "12")]
     pub hevc_444_decode: bool,
+    /// Requested session role (0 = Unspecified / auto-assign Controller if free, 1 = Controller, 2 = Viewer).
+    #[prost(enumeration = "SessionRole", tag = "13")]
+    pub requested_role: i32,
+    /// Human-readable sender display name (shown on physical screen popups/annotations to prevent phishing).
+    #[prost(string, tag = "14")]
+    pub sender_name: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -355,6 +361,143 @@ pub struct HostStatus {
     /// True when Host is currently omitting cursor from the active video stream (`FLAG_CURSOR_OMITTED`).
     #[prost(bool, tag = "21")]
     pub hw_cursor_omitted_active: bool,
+    /// Authoritative session role assigned by Host (`1 = Controller`, `2 = Viewer`).
+    #[prost(enumeration = "SessionRole", tag = "22")]
+    pub assigned_role: i32,
+    /// Device ID of the current sole active Controller on this Host.
+    #[prost(string, tag = "23")]
+    pub active_controller_id: String,
+    /// Total currently connected read-only Viewers on this Host.
+    #[prost(uint32, tag = "24")]
+    pub viewer_count: u32,
+}
+
+/// Authoritative per-session role enforced at the Host protocol layer (`INP-15`, `INP-16`, `VIEW-01..12`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, prost::Enumeration)]
+#[repr(i32)]
+pub enum SessionRole {
+    Unspecified = 0,
+    /// Full control (sole active controller per Host at any instant).
+    Controller = 1,
+    /// Read-only viewer: strictly whitelisted to Annotation, File Download, Voice Chat, and Message Popup.
+    Viewer = 2,
+}
+
+/// Viewer/Controller request to claim or voluntarily release Host control (`INP-15`, `VIEW-06`, `VIEW-07`).
+#[derive(Clone, PartialEq, Message)]
+pub struct ControlRoleRequest {
+    /// True to request/claim exclusive Controller role (preempts current controller if authorized).
+    #[prost(bool, tag = "1")]
+    pub claim: bool,
+    /// True to voluntarily step down from Controller to read-only Viewer.
+    #[prost(bool, tag = "2")]
+    pub release: bool,
+    /// Optional Hub-issued or Host-issued lease token / authorization proof.
+    #[prost(string, tag = "3")]
+    pub lease_token: String,
+    /// Monotonic lease epoch expected by caller (prevents stale replay attacks, `VIEW-07`).
+    #[prost(uint64, tag = "4")]
+    pub expected_epoch: u64,
+}
+
+/// Host authoritative notification whenever a session's role or the active controller changes.
+#[derive(Clone, PartialEq, Message)]
+pub struct ControlRoleUpdate {
+    #[prost(enumeration = "SessionRole", tag = "1")]
+    pub role: i32,
+    #[prost(string, tag = "2")]
+    pub controller_device_id: String,
+    #[prost(string, tag = "3")]
+    pub controller_name: String,
+    #[prost(uint32, tag = "4")]
+    pub viewer_count: u32,
+    #[prost(uint64, tag = "5")]
+    pub lease_epoch: u64,
+    #[prost(string, tag = "6")]
+    pub reason: String,
+}
+
+/// Operation kind for Host physical-screen annotation overlays (`VIEW-01`, `VIEW-02`, `VIEW-08..12`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, prost::Enumeration)]
+#[repr(i32)]
+pub enum AnnotationOp {
+    Unspecified = 0,
+    /// Draw/append a polyline stroke in normalized `[0.0, 1.0]` monitor coordinates.
+    Stroke = 1,
+    /// Undo the sender's most recent stroke.
+    Undo = 2,
+    /// Clear all strokes belonging to this sender.
+    ClearSender = 3,
+    /// Clear all strokes from all participants on the display.
+    ClearAll = 4,
+}
+
+#[derive(Clone, Copy, PartialEq, Message)]
+pub struct AnnotationPoint {
+    /// Normalized `[0.0, 1.0]` horizontal coordinate on the target display.
+    #[prost(float, tag = "1")]
+    pub x: f32,
+    /// Normalized `[0.0, 1.0]` vertical coordinate on the target display.
+    #[prost(float, tag = "2")]
+    pub y: f32,
+}
+
+/// Physical-screen annotation stroke/command sent by Controller or Viewer and rendered on Host's real monitor!
+#[derive(Clone, PartialEq, Message)]
+pub struct AnnotationEvent {
+    #[prost(string, tag = "1")]
+    pub sender_id: String,
+    #[prost(string, tag = "2")]
+    pub sender_name: String,
+    #[prost(uint32, tag = "3")]
+    pub display_index: u32,
+    #[prost(enumeration = "AnnotationOp", tag = "4")]
+    pub op: i32,
+    #[prost(uint64, tag = "5")]
+    pub stroke_id: u64,
+    /// ARGB8888 stroke color (e.g. `0xFFFF3B30`).
+    #[prost(uint32, tag = "6")]
+    pub color_argb: u32,
+    /// Stroke thickness in logical pixels (`1.0..=24.0`).
+    #[prost(float, tag = "7")]
+    pub thickness: f32,
+    #[prost(message, repeated, tag = "8")]
+    pub points: Vec<AnnotationPoint>,
+    /// Auto-fade TTL in milliseconds (0 = persistent until cleared or session ends).
+    #[prost(uint32, tag = "9")]
+    pub ttl_ms: u32,
+}
+
+/// Physical-screen message popup sent by Viewer/Controller (`VIEW-05`, `VIEW-08..12`).
+/// Rendered as plain text with sender identity (anti-phishing), non-focus-stealing, rate-limited,
+/// and privacy-screen deferred up to 60s!
+#[derive(Clone, PartialEq, Message)]
+pub struct MessagePopup {
+    #[prost(string, tag = "1")]
+    pub sender_id: String,
+    #[prost(string, tag = "2")]
+    pub sender_name: String,
+    #[prost(uint64, tag = "3")]
+    pub message_id: u64,
+    #[prost(string, tag = "4")]
+    pub text: String,
+    #[prost(uint32, tag = "5")]
+    pub display_index: u32,
+    #[prost(uint64, tag = "6")]
+    pub sent_unix_ms: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct MessagePopupAck {
+    #[prost(uint64, tag = "1")]
+    pub message_id: u64,
+    #[prost(bool, tag = "2")]
+    pub displayed: bool,
+    /// True when held in the 60s deferred queue because Host privacy screen is active (`VIEW-11`).
+    #[prost(bool, tag = "3")]
+    pub deferred_privacy: bool,
+    #[prost(string, tag = "4")]
+    pub reason: String,
 }
 
 /// Phase 2.2: Coordinates seamless Relay <-> P2P physical path promotion on an existing QUIC session.
@@ -400,6 +543,16 @@ pub enum ControlPayload {
     HostStatus(HostStatus),
     #[prost(message, tag = "22")]
     SwitchPath(SwitchPath),
+    #[prost(message, tag = "23")]
+    RoleRequest(ControlRoleRequest),
+    #[prost(message, tag = "24")]
+    RoleUpdate(ControlRoleUpdate),
+    #[prost(message, tag = "25")]
+    Annotation(AnnotationEvent),
+    #[prost(message, tag = "26")]
+    Popup(MessagePopup),
+    #[prost(message, tag = "27")]
+    PopupAck(MessagePopupAck),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -408,7 +561,7 @@ pub struct ControlMessage {
     pub seq: u64,
     #[prost(uint64, tag = "2")]
     pub ts_ms: u64,
-    #[prost(oneof = "ControlPayload", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22")]
+    #[prost(oneof = "ControlPayload", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27")]
     pub payload: Option<ControlPayload>,
 }
 

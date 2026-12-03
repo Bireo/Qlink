@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 pub struct PrivacyScreen {
     active: Arc<AtomicBool>,
+    on_change: std::sync::Mutex<Option<Arc<dyn Fn(bool) + Send + Sync>>>,
     #[cfg(windows)]
     hwnd_raw: std::sync::Mutex<isize>,
     #[cfg(windows)]
@@ -34,10 +35,23 @@ impl PrivacyScreen {
     pub fn new() -> Self {
         Self {
             active: Arc::new(AtomicBool::new(false)),
+            on_change: std::sync::Mutex::new(None),
             #[cfg(windows)]
             hwnd_raw: std::sync::Mutex::new(0),
             #[cfg(windows)]
             thread: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn active_flag(&self) -> Arc<AtomicBool> {
+        self.active.clone()
+    }
+
+    /// Registers a state-change observer invoked synchronously whenever privacy screen turns ON or OFF
+    /// (including via physical emergency hotkey `Ctrl+Alt+Shift+P`, `VIEW-11`).
+    pub fn set_on_state_change(&self, cb: Arc<dyn Fn(bool) + Send + Sync>) {
+        if let Ok(mut g) = self.on_change.lock() {
+            *g = Some(cb);
         }
     }
 
@@ -61,12 +75,13 @@ impl PrivacyScreen {
             return true;
         }
         let active_flag = self.active.clone();
+        let on_change = self.on_change.lock().ok().and_then(|g| g.clone());
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<isize>(1);
 
         let handle = std::thread::Builder::new()
             .name("qlink-privacy-screen".into())
             .spawn(move || {
-                win_privacy::run_privacy_window(active_flag, ready_tx);
+                win_privacy::run_privacy_window(active_flag, on_change, ready_tx);
             });
 
         match handle {
@@ -103,18 +118,39 @@ impl PrivacyScreen {
         if let Some(h) = self.thread.lock().unwrap().take() {
             let _ = h.join();
         }
-        self.active.store(false, Ordering::Release);
+        let was_active = self.active.swap(false, Ordering::AcqRel);
+        if was_active {
+            if let Ok(g) = self.on_change.lock() {
+                if let Some(ref cb) = *g {
+                    cb(false);
+                }
+            }
+        }
     }
 
     #[cfg(not(windows))]
     fn enable(&self) -> bool {
-        self.active.store(true, Ordering::Release);
+        let prev = self.active.swap(true, Ordering::AcqRel);
+        if !prev {
+            if let Ok(g) = self.on_change.lock() {
+                if let Some(ref cb) = *g {
+                    cb(true);
+                }
+            }
+        }
         true
     }
 
     #[cfg(not(windows))]
     pub fn disable(&self) {
-        self.active.store(false, Ordering::Release);
+        let prev = self.active.swap(false, Ordering::AcqRel);
+        if prev {
+            if let Ok(g) = self.on_change.lock() {
+                if let Some(ref cb) = *g {
+                    cb(false);
+                }
+            }
+        }
     }
 }
 
@@ -139,11 +175,12 @@ mod win_privacy {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
         GetSystemMetrics, PostMessageW, PostQuitMessage, RegisterClassW,
-        SetLayeredWindowAttributes, SetWindowDisplayAffinity, ShowWindow, TranslateMessage,
-        LWA_ALPHA, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_DESTROY,
-        WM_HOTKEY, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT, WS_POPUP,
+        SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
+        TranslateMessage, HWND_TOPMOST, LWA_ALPHA, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SW_SHOWNOACTIVATE,
+        WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WNDCLASSW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        WS_POPUP,
     };
 
     const HOTKEY_EMERGENCY_EXIT: i32 = 0x514C; // "QL" Ctrl+Alt+Shift+P
@@ -159,6 +196,7 @@ mod win_privacy {
 
     pub fn run_privacy_window(
         active_flag: Arc<AtomicBool>,
+        on_change: Option<Arc<dyn Fn(bool) + Send + Sync>>,
         ready_tx: std::sync::mpsc::SyncSender<isize>,
     ) {
         unsafe {
@@ -223,6 +261,9 @@ mod win_privacy {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
             active_flag.store(true, Ordering::Release);
+            if let Some(ref cb) = on_change {
+                cb(true);
+            }
             tracing::info!(
                 vw,
                 vh,
@@ -240,6 +281,9 @@ mod win_privacy {
             let _ = UnregisterHotKey(hwnd, HOTKEY_EMERGENCY_EXIT);
             let _ = UnregisterHotKey(hwnd, HOTKEY_SETTINGS_EXIT);
             active_flag.store(false, Ordering::Release);
+            if let Some(ref cb) = on_change {
+                cb(false);
+            }
             tracing::info!("Privacy Screen dismissed");
         }
     }
@@ -251,6 +295,15 @@ mod win_privacy {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
+            WM_DISPLAYCHANGE => {
+                // PRIV-04: Re-cover entire virtual desktop immediately on monitor hot-plug / DPI / rotation!
+                let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+                let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+                let _ = SetWindowPos(hwnd, HWND_TOPMOST, vx, vy, vw, vh, SWP_NOACTIVATE);
+                LRESULT(0)
+            }
             WM_HOTKEY
                 if wparam.0 as i32 == HOTKEY_EMERGENCY_EXIT
                     || wparam.0 as i32 == HOTKEY_SETTINGS_EXIT =>

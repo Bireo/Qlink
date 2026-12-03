@@ -694,10 +694,11 @@ impl ViewerSession {
             "Viewer connected via E2EE QUIC"
         );
 
-        // Phase 2.2: Background Relay -> P2P Promotion Engine (`10s -> 30s -> 60s` exponential HMAC probes,
-        // 3 consecutive wins -> 200ms dual-send overlap + SwitchPath, zero stream interruption!).
+        // Phase 2.2 + Confirmed Rule (`NET-13`/`NET-14`): Background Relay -> P2P Promotion Engine
+        // (`10s -> 30s -> 60s` exponential HMAC probes, 3 consecutive wins -> 200ms dual-send overlap
+        // + SwitchPath, zero stream interruption!). Allowed even when initial connect used `force_relay`
+        // so forced-relay sessions smoothly promote back to direct P2P whenever a direct window opens!
         let bg_promoter_handle = if won.route == RouteKind::RelayBackup
-            && !opts.force_relay
             && !remote_direct_candidates.is_empty()
         {
             let prom_mux = mux_handle.clone();

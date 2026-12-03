@@ -610,6 +610,8 @@ pub unsafe extern "C" fn qlink_client_connect(
                             supports_nv12_srv_shader: false,
                             supports_fast_input_v2: true,
                             hevc_444_decode: false,
+                            requested_role: qlink_proto::control::SessionRole::Controller as i32,
+                            sender_name: "mobile-viewer".into(),
                         }))
                         .await;
                 });

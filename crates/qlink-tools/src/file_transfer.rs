@@ -122,25 +122,94 @@ pub(crate) async fn write_error_response(send: &mut quinn::SendStream, msg: &str
     Ok(())
 }
 
-/// Resolves `requested` path, enforcing `root` containment when `file_root` is configured.
+fn is_windows_reserved_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Resolves `requested` path, enforcing strict `root` containment when `file_root` is configured.
+/// Hardened against `../`, `..\`, UNC (`\\host\share`), absolute paths, reserved Windows device names,
+/// NUL bytes, and symlink/junction escapes (`FILE-05`, `FILE-06`, `VIEW-03`).
 /// Supports friendly mobile shortcuts (`""`, `"DESKTOP"`, `"DOWNLOADS"`, `"DOCUMENTS"`, `"~"`).
 fn resolve_host_path(requested: &str, file_root: Option<&Path>) -> Result<PathBuf> {
+    if requested.contains('\0') {
+        return Err(anyhow!("invalid NUL byte in path rejected"));
+    }
     let trimmed = requested.trim();
     if let Some(root) = file_root {
+        // Reject UNC paths (`\\server\share` / `//server/share`) and absolute drive/root prefixes
+        if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+            return Err(anyhow!("UNC path outside file_root rejected"));
+        }
+        // Reject URL-encoded traversal attempts (`%2e%2e`, `%2f`, `%5c`)
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+            return Err(anyhow!("encoded path traversal rejected"));
+        }
         let mut rel = PathBuf::new();
         for comp in Path::new(trimmed).components() {
             match comp {
-                Component::Normal(p) => rel.push(p),
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    if !rel.pop() {
-                        return Err(anyhow!("path traversal outside file_root rejected"));
+                Component::Normal(p) => {
+                    let s = p.to_string_lossy();
+                    if is_windows_reserved_name(&s) {
+                        return Err(anyhow!("Windows reserved device filename rejected: {s}"));
                     }
+                    rel.push(p);
                 }
-                Component::RootDir | Component::Prefix(_) => {}
+                Component::CurDir | Component::RootDir => {}
+                Component::ParentDir => {
+                    return Err(anyhow!("path traversal outside file_root rejected"));
+                }
+                Component::Prefix(_) => {
+                    return Err(anyhow!("absolute drive/UNC prefix outside file_root rejected"));
+                }
             }
         }
-        return Ok(root.join(rel));
+        let candidate = root.join(&rel);
+        // Canonicalize root and deepest existing ancestor to defeat symlinks & NTFS junctions!
+        if let Ok(canon_root) = std::fs::canonicalize(root) {
+            let mut probe = candidate.as_path();
+            loop {
+                if probe.exists() {
+                    let canon_probe = std::fs::canonicalize(probe)
+                        .map_err(|e| anyhow!("path canonicalize failed: {e}"))?;
+                    if !canon_probe.starts_with(&canon_root) {
+                        return Err(anyhow!("symlink/junction escape outside file_root rejected"));
+                    }
+                    break;
+                }
+                match probe.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => probe = p,
+                    _ => break,
+                }
+            }
+        }
+        return Ok(candidate);
     }
 
     let user_home = std::env::var_os("USERPROFILE")
@@ -304,9 +373,19 @@ async fn hash_file_prefix(path: &Path, max_bytes: u64) -> Result<String> {
 
 /// Host-side handler for one `STREAM_FILE_TRANSFER` (`0x03`) QUIC Bi-Stream.
 pub async fn handle_host_stream(
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    file_root: Option<&Path>,
+) -> Result<()> {
+    handle_host_stream_with_perms(send, recv, file_root, None).await
+}
+
+/// Host-side handler enforcing dynamic Controller vs read-only Viewer permissions (`INP-16`, `VIEW-03`, `VIEW-06`).
+pub async fn handle_host_stream_with_perms(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     file_root: Option<&Path>,
+    perms: Option<&crate::SessionToolPermissions>,
 ) -> Result<()> {
     let req: FileRequest = read_json_frame(&mut recv).await?;
     match req {
@@ -466,6 +545,20 @@ pub async fn handle_host_stream(
             data_bytes,
             truncate_if_zero,
         } => {
+            if let Some(p) = perms {
+                if !p.is_controller() {
+                    p.record_rejected();
+                    tracing::warn!(
+                        path = %remote_path,
+                        "Protocol-layer role gate rejected Viewer file upload/overwrite (INP-16/VIEW-03)"
+                    );
+                    return write_error_response(
+                        &mut send,
+                        "permission denied: viewer role is download-only (upload/overwrite forbidden)",
+                    )
+                    .await;
+                }
+            }
             let target = match resolve_host_path(&remote_path, file_root) {
                 Ok(p) => p,
                 Err(e) => return write_error_response(&mut send, &e.to_string()).await,
@@ -493,6 +586,20 @@ pub async fn handle_host_stream(
             let mut written = 0u64;
             let mut buf = vec![0u8; CHUNK_SIZE];
             while remaining > 0 {
+                if let Some(p) = perms {
+                    if !p.is_controller() {
+                        p.record_rejected();
+                        tracing::info!(
+                            path = %remote_path,
+                            "Session demoted to Viewer mid-upload; aborting upload immediately (VIEW-06)"
+                        );
+                        return write_error_response(
+                            &mut send,
+                            "upload aborted: session demoted to viewer role",
+                        )
+                        .await;
+                    }
+                }
                 let want = (remaining as usize).min(buf.len());
                 let n = recv.read(&mut buf[..want]).await?.unwrap_or(0);
                 if n == 0 {

@@ -10,6 +10,8 @@ mod capture;
 mod desktop;
 mod cursor;
 mod input;
+mod physical_overlay;
+mod session_hub;
 mod system_ops;
 
 use anyhow::Result;
@@ -212,6 +214,7 @@ fn mouse_seq_accept(last_seq: &mut Option<u32>, seq: u32) -> bool {
 /// - Coalesces high-frequency absolute mouse moves in a latest-wins slot (zero dropped latest move!)
 /// - Arbitrates both 0-RTT Datagram and reliable control-stream `MouseMoveAbs` via one shared `seq`
 ///   so late packets NEVER pull the cursor backward!
+#[derive(Clone)]
 struct InputWorkerHandle {
     state: Arc<(std::sync::Mutex<InputQueueState>, std::sync::Condvar)>,
 }
@@ -430,6 +433,7 @@ async fn main() -> Result<()> {
         allow_port_forward: !args.no_port_forward,
         allow_remote_shell: !args.no_remote_shell,
         allow_file_transfer: !args.no_file_transfer,
+        session_perms: None,
     });
 
     let (peer_tx, mut peer_rx) = mpsc::channel::<HostPeer>(8);
@@ -488,57 +492,11 @@ const ASSIST_FAIL_WINDOW: Duration = Duration::from_secs(600);
 static ASSIST_FAILURES: std::sync::Mutex<std::collections::VecDeque<Instant>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 
-/// Active authenticated sessions keyed by `viewer_device_id`.
-/// When the same Viewer reconnects after a Wi-Fi/5G switch or crash, we immediately preempt its
-/// stale zombie session so DXGI & GPU encoder channels (NVENC/AMF) are released in <10ms!
-type ActiveSessionEntry = (
-    String,
-    Arc<AtomicBool>,
-    qlink_core::host::HostPeerCloseHandle,
-);
-static ACTIVE_VIEWER_SESSIONS: std::sync::Mutex<
-    Option<std::collections::HashMap<String, ActiveSessionEntry>>,
-> = std::sync::Mutex::new(None);
-
-fn register_and_preempt_viewer_session(
-    viewer_id: &str,
-    session_id: &str,
-    stop: Arc<AtomicBool>,
-    close_handle: qlink_core::host::HostPeerCloseHandle,
-) {
-    let prev = {
-        let mut guard = ACTIVE_VIEWER_SESSIONS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let map = guard.get_or_insert_with(std::collections::HashMap::new);
-        map.insert(
-            viewer_id.to_string(),
-            (session_id.to_string(), stop, close_handle),
-        )
-    };
-    if let Some((old_sid, old_stop, old_handle)) = prev {
-        if old_sid != session_id {
-            tracing::info!(
-                viewer = %viewer_id,
-                old_session = %old_sid,
-                new_session = %session_id,
-                "Preempting stale zombie session for reconnecting Viewer (instant GPU encoder release)"
-            );
-            old_stop.store(true, Ordering::Release);
-            old_handle.close(b"replaced by newer session");
-        }
-    }
-}
-
-fn unregister_viewer_session(viewer_id: &str, session_id: &str) {
-    let mut guard = ACTIVE_VIEWER_SESSIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = guard.as_mut() {
-        if map.get(viewer_id).is_some_and(|(sid, _, _)| sid == session_id) {
-            map.remove(viewer_id);
-        }
-    }
+/// Process-wide Host Physical Overlay Manager (annotations + message popups on real monitor).
+fn global_overlay() -> &'static Arc<physical_overlay::PhysicalOverlayManager> {
+    static GLOBAL: std::sync::OnceLock<Arc<physical_overlay::PhysicalOverlayManager>> =
+        std::sync::OnceLock::new();
+    GLOBAL.get_or_init(physical_overlay::PhysicalOverlayManager::new)
 }
 
 fn prune_failures(q: &mut std::collections::VecDeque<Instant>, now: Instant) {
@@ -709,8 +667,17 @@ async fn serve_peer(
     }
 
     let _awake = cursor::DisplayAwakeGuard::acquire();
-    // Phase 4: Crash-safe Privacy Screen (auto-dismissed on Drop or Ctrl+Alt+Shift+P)
+    let overlay_mgr = global_overlay().clone();
+    // Phase 4 + VIEW-11: Crash-safe Privacy Screen linked to PhysicalOverlayManager:
+    // turning Privacy Screen ON immediately hides physical annotations & popups; turning it OFF
+    // (remote command OR physical Ctrl+Alt+Shift+P) replays valid <60s popups and drops expired ones!
     let privacy = qlink_advanced::privacy_screen::PrivacyScreen::new();
+    {
+        let ov_hook = overlay_mgr.clone();
+        privacy.set_on_state_change(Arc::new(move |active| {
+            ov_hook.set_privacy_active(active);
+        }));
+    }
     if cfg.privacy_screen {
         privacy.set_enabled(true);
     }
@@ -765,38 +732,56 @@ async fn serve_peer(
         drop(gamepad_rx);
     }
 
-    // Phase 4: Bidirectional remote microphone playback thread (`MEDIA_MIC_ADPCM 0x22`)
+    // Phase 4 + VIEW-04: Multi-Viewer & Controller shared voice mixer (`MEDIA_MIC_ADPCM 0x22`)
     if cfg.mic_enabled {
         let mut mic_rx = peer.take_mic_rx();
         std::thread::spawn(move || {
-            #[cfg(windows)]
-            {
-                let mut player: Option<qlink_win_codec::audio::WasapiPlayer> = None;
-                while let Some(pkt) = mic_rx.blocking_recv() {
-                    if let Some(pcm) = qlink_win_codec::audio::decode_stereo_adpcm(&pkt.payload) {
-                        if player.is_none() {
-                            player = qlink_win_codec::audio::WasapiPlayer::open().ok();
-                        }
-                        if let Some(ref p) = player {
-                            let _ = p.write_samples(&pcm);
-                        }
-                    }
+            while let Some(pkt) = mic_rx.blocking_recv() {
+                if let Some(pcm) = qlink_win_codec::audio::decode_stereo_adpcm(&pkt.payload) {
+                    session_hub::MultiVoiceMixer::global().submit_pcm(&pcm);
                 }
             }
-            #[cfg(not(windows))]
-            let _ = &mut mic_rx;
         });
     }
 
-    // Phase 3: Accept auxiliary QUIC Bi-Streams (Port Forward, Persistent ConPTY, File Transfer).
-    // "被远程协助时允许文件互传" only restricts third-party assistance; the owner's own devices
-    // (same account) always keep file access.
-    let tool_ctx = if peer.same_account && !tool_ctx.allow_file_transfer {
+    // Dedicated OS thread for Win32 input injection (zero async loop blocking + unified mouse_seq)
+    let input_worker = InputWorkerHandle::spawn();
+    let stop = Arc::new(AtomicBool::new(false));
+    let session_perms = qlink_tools::SessionToolPermissions::new(false);
+
+    // Join process-wide 1-Controller + N-Viewers session coordinator (`INP-15/16`, `VIEW-06/07`, `COMBO-03`)
+    let (initial_role_update, mut role_rx) = {
+        let demote_input = input_worker.clone();
+        let demote_gp = gamepad_tx.clone();
+        let gp_enabled = cfg.gamepad_enabled;
+        session_hub::HostSessionHub::global().join_session(
+            peer.session_id.clone(),
+            peer.viewer_device_id.clone(),
+            peer.viewer_device_id.clone(),
+            peer.same_account,
+            qlink_proto::control::SessionRole::Unspecified,
+            session_perms.clone(),
+            Arc::new(move || {
+                demote_input.release_all();
+                if gp_enabled {
+                    let _ = demote_gp.send(qlink_proto::control::GamepadState::default());
+                }
+            }),
+            stop.clone(),
+            Some(peer.close_handle()),
+        )
+    };
+
+    // Phase 3 + INP-16 + VIEW-03: Accept auxiliary QUIC Bi-Streams with protocol-layer role enforcement.
+    // Viewers are strictly restricted to Download-Only file transfer (`ListDir`/`Stat`/`Download` under
+    // `--file-root`) and blocked from file Upload, ConPTY Terminal, and Port Forwarding!
+    let tool_ctx = {
         let mut owned = (*tool_ctx).clone();
-        owned.allow_file_transfer = true;
+        if peer.same_account && !owned.allow_file_transfer {
+            owned.allow_file_transfer = true;
+        }
+        owned.session_perms = Some(session_perms.clone());
         Arc::new(owned)
-    } else {
-        tool_ctx
     };
     let tool_dispatcher = qlink_tools::spawn_host_tool_dispatcher_with_input(
         peer.conn.clone(),
@@ -808,13 +793,6 @@ async fn serve_peer(
     // keyframes still supersede stale frames immediately).
     let (video_q_tx, mut video_q_rx) = qlink_media::pipeline::frame_queue::<EncodedUnit>(4);
     let (audio_tx, mut audio_rx) = mpsc::channel::<(u32, u32, Vec<u8>)>(8);
-    let stop = Arc::new(AtomicBool::new(false));
-    register_and_preempt_viewer_session(
-        &peer.viewer_device_id,
-        &peer.session_id,
-        stop.clone(),
-        peer.close_handle(),
-    );
     let mut fast_mouse_rx = peer.take_fast_mouse_rx();
     let mut fast_input_rx = peer.take_fast_input_rx();
     let force_idr_flag = Arc::new(AtomicBool::new(true));
@@ -824,6 +802,8 @@ async fn serve_peer(
     let hw_cursor_omitted_active = Arc::new(AtomicBool::new(false));
     let resend_cursor_flag = Arc::new(AtomicBool::new(false));
     let negotiated_codec = Arc::new(AtomicU8::new(VideoCodec::H264 as u8));
+    let peer_hevc_444_cap = Arc::new(AtomicBool::new(false));
+    let user_allow_444 = Arc::new(AtomicBool::new(true));
     let peer_hevc_444_decode = Arc::new(AtomicBool::new(false));
     // LAN with Auto Quality: start high (20 Mbps) instead of waiting ~10 s for the ramp-up.
     let start_kbps = if cfg.auto_quality && peer.path.route.is_lan() {
@@ -950,22 +930,26 @@ async fn serve_peer(
         drop(audio_tx);
     }
 
-    // Dedicated OS thread for Win32 input injection (zero async loop blocking + unified mouse_seq)
-    let input_worker = InputWorkerHandle::spawn();
     // Dedicated background thread for Win32 clipboard polling so OpenClipboard never stalls input/control!
     let (clip_out_tx, mut clip_out_rx) = mpsc::channel::<qlink_proto::control::ClipboardSync>(4);
     let (clip_in_tx, clip_in_rx) = std::sync::mpsc::channel::<qlink_proto::control::ClipboardSync>();
     if cfg.clipboard_enabled {
         let clip_stop = stop.clone();
         let clip_dev_id = host_device_id.clone();
+        let clip_perms = session_perms.clone();
         std::thread::spawn(move || {
             let mut tracker = qlink_tools::clipboard::ClipboardTracker::new(clip_dev_id);
             while !clip_stop.load(Ordering::Acquire) {
                 while let Ok(remote) = clip_in_rx.try_recv() {
-                    let _ = tracker.apply_remote(&remote);
+                    if clip_perms.is_controller() {
+                        let _ = tracker.apply_remote(&remote);
+                    }
                 }
-                if let Some(local) = tracker.poll_local_change() {
-                    let _ = clip_out_tx.try_send(local);
+                // Confirmed Product Rule: Viewers are strictly forbidden from reading OR writing Host clipboard!
+                if clip_perms.is_controller() {
+                    if let Some(local) = tracker.poll_local_change() {
+                        let _ = clip_out_tx.try_send(local);
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(250));
             }
@@ -1048,6 +1032,7 @@ async fn serve_peer(
         }
     });
 
+    let peer_session_id = peer.session_id.clone();
     let build_host_status = |st_now: &ActiveStreamState| {
         let displays = system_ops::enumerate_displays();
         let displays_json = serde_json::to_string(&displays).unwrap_or_else(|_| "[]".into());
@@ -1055,6 +1040,7 @@ async fn serve_peer(
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "DXGI".into());
+        let role_snap = session_hub::HostSessionHub::global().snapshot_for(&peer_session_id);
         qlink_proto::control::HostStatus {
             auth_accepted: true,
             auth_message: "ok".into(),
@@ -1081,10 +1067,13 @@ async fn serve_peer(
             supports_hw_cursor_passthrough: true,
             supports_fast_input_v2: true,
             hw_cursor_omitted_active: hw_cursor_omitted_active.load(Ordering::Acquire),
+            assigned_role: role_snap.role,
+            active_controller_id: role_snap.controller_device_id,
+            viewer_count: role_snap.viewer_count,
         }
     };
 
-    // Push initial HostStatus snapshot immediately on connect so Viewer/Mobile negotiates fast_mouse & displays
+    // Push initial HostStatus & authoritative RoleUpdate immediately on connect
     {
         let st_now = stream_state_rx.borrow().clone();
         let _ = peer
@@ -1092,6 +1081,14 @@ async fn serve_peer(
                 seq: ctrl_seq,
                 ts_ms: 0,
                 payload: Some(ControlPayload::HostStatus(build_host_status(&st_now))),
+            })
+            .await;
+        ctrl_seq = ctrl_seq.wrapping_add(1);
+        let _ = peer
+            .send_control(qlink_proto::control::ControlMessage {
+                seq: ctrl_seq,
+                ts_ms: 0,
+                payload: Some(ControlPayload::RoleUpdate(initial_role_update)),
             })
             .await;
         ctrl_seq = ctrl_seq.wrapping_add(1);
@@ -1108,6 +1105,10 @@ async fn serve_peer(
                 biased;
                 Ok(()) = fast_mouse_rx.changed() => {
                     if let Some((seq, mx, my)) = *fast_mouse_rx.borrow_and_update() {
+                        if !session_perms.is_controller() {
+                            session_perms.record_rejected();
+                            continue;
+                        }
                         if let Ok(rect) = active_monitor_rect.lock() {
                             if rect.2 > 0 && rect.3 > 0 {
                                 input_worker.set_monitor(*rect);
@@ -1118,6 +1119,15 @@ async fn serve_peer(
                     continue;
                 }
                 Some(fast_ev) = fast_input_rx.recv() => {
+                    if !session_perms.is_controller() {
+                        session_perms.record_rejected();
+                        tracing::warn!(
+                            viewer = %peer.viewer_device_id,
+                            rejected_ops = session_perms.rejected_count(),
+                            "Blocked Viewer fast-input injection at Host protocol layer (INP-16)"
+                        );
+                        continue;
+                    }
                     if let Some(qlink_proto::control::InputKind::Gamepad(ref g)) = fast_ev.event {
                         if cfg.gamepad_enabled {
                             let _ = gamepad_tx.send(g.clone());
@@ -1130,6 +1140,27 @@ async fn serve_peer(
                         }
                         input_worker.push_discrete(fast_ev);
                     }
+                    continue;
+                }
+                Ok(()) = role_rx.changed() => {
+                    let upd = role_rx.borrow_and_update().clone();
+                    let _ = peer
+                        .send_control(qlink_proto::control::ControlMessage {
+                            seq: ctrl_seq,
+                            ts_ms: 0,
+                            payload: Some(ControlPayload::RoleUpdate(upd)),
+                        })
+                        .await;
+                    ctrl_seq = ctrl_seq.wrapping_add(1);
+                    let st_now = stream_state_rx.borrow().clone();
+                    let _ = peer
+                        .send_control(qlink_proto::control::ControlMessage {
+                            seq: ctrl_seq,
+                            ts_ms: 0,
+                            payload: Some(ControlPayload::HostStatus(build_host_status(&st_now))),
+                        })
+                        .await;
+                    ctrl_seq = ctrl_seq.wrapping_add(1);
                     continue;
                 }
                 ctrl = peer.recv_control() => ctrl,
@@ -1155,13 +1186,15 @@ async fn serve_peer(
                     continue;
                 }
                 Some(rumble) = rumble_rx.recv() => {
-                    let msg = qlink_proto::control::ControlMessage {
-                        seq: ctrl_seq,
-                        ts_ms: 0,
-                        payload: Some(ControlPayload::Rumble(rumble)),
-                    };
-                    ctrl_seq = ctrl_seq.wrapping_add(1);
-                    let _ = peer.send_control(msg).await;
+                    if session_perms.is_controller() {
+                        let msg = qlink_proto::control::ControlMessage {
+                            seq: ctrl_seq,
+                            ts_ms: 0,
+                            payload: Some(ControlPayload::Rumble(rumble)),
+                        };
+                        ctrl_seq = ctrl_seq.wrapping_add(1);
+                        let _ = peer.send_control(msg).await;
+                    }
                     continue;
                 }
                 Some(cursor_shape) = cursor_rx.recv() => {
@@ -1175,13 +1208,16 @@ async fn serve_peer(
                     continue;
                 }
                 Some(clip) = clip_out_rx.recv(), if cfg.clipboard_enabled => {
-                    let msg = qlink_proto::control::ControlMessage {
-                        seq: ctrl_seq,
-                        ts_ms: 0,
-                        payload: Some(ControlPayload::Clipboard(clip)),
-                    };
-                    ctrl_seq = ctrl_seq.wrapping_add(1);
-                    let _ = peer.send_control(msg).await;
+                    // Confirmed Product Rule: Viewers NEVER receive Host clipboard (no read, no write)!
+                    if session_perms.is_controller() {
+                        let msg = qlink_proto::control::ControlMessage {
+                            seq: ctrl_seq,
+                            ts_ms: 0,
+                            payload: Some(ControlPayload::Clipboard(clip)),
+                        };
+                        ctrl_seq = ctrl_seq.wrapping_add(1);
+                        let _ = peer.send_control(msg).await;
+                    }
                     continue;
                 }
             }
@@ -1191,12 +1227,28 @@ async fn serve_peer(
                     Some(ControlPayload::Hello(h)) => {
                         let v2 = h.protocol_version >= 2;
                         let prev_v2 = peer_protocol_v2.swap(v2, Ordering::AcqRel);
-                        let want_444 = v2 && h.hevc_444_decode;
+                        let cap_444 = v2 && h.hevc_444_decode;
+                        peer_hevc_444_cap.store(cap_444, Ordering::Release);
+                        let want_444 = cap_444 && user_allow_444.load(Ordering::Relaxed);
                         let prev_444 = peer_hevc_444_decode.swap(want_444, Ordering::AcqRel);
                         peer_hw_cursor_passthrough
                             .store(v2 && h.supports_hw_cursor_passthrough, Ordering::Release);
                         if v2 && h.supports_hw_cursor_passthrough {
                             resend_cursor_flag.store(true, Ordering::Release);
+                        }
+                        let req_role = qlink_proto::control::SessionRole::try_from(h.requested_role)
+                            .unwrap_or(qlink_proto::control::SessionRole::Unspecified);
+                        if let Some(role_upd) = session_hub::HostSessionHub::global()
+                            .apply_hello_metadata(&peer.session_id, &h.sender_name, req_role)
+                        {
+                            let _ = peer
+                                .send_control(qlink_proto::control::ControlMessage {
+                                    seq: ctrl_seq,
+                                    ts_ms: 0,
+                                    payload: Some(ControlPayload::RoleUpdate(role_upd)),
+                                })
+                                .await;
+                            ctrl_seq = ctrl_seq.wrapping_add(1);
                         }
                         #[cfg(windows)]
                         let picked_codec = {
@@ -1248,6 +1300,15 @@ async fn serve_peer(
                         ctrl_seq = ctrl_seq.wrapping_add(1);
                     }
                     Some(ControlPayload::Input(ev)) => {
+                        if !session_perms.is_controller() {
+                            session_perms.record_rejected();
+                            tracing::warn!(
+                                viewer = %peer.viewer_device_id,
+                                rejected_ops = session_perms.rejected_count(),
+                                "Blocked Viewer control-stream Input injection at Host protocol layer (INP-16)"
+                            );
+                            continue;
+                        }
                         if let Some(qlink_proto::control::InputKind::Gamepad(ref g)) = ev.event {
                             if cfg.gamepad_enabled {
                                 let _ = gamepad_tx.send(g.clone());
@@ -1263,6 +1324,17 @@ async fn serve_peer(
                     }
                     Some(ControlPayload::HostCommand(cmd)) => {
                         use qlink_proto::control::HostActionKind;
+                        if !session_perms.is_controller() {
+                            session_perms.record_rejected();
+                            tracing::warn!(
+                                viewer = %peer.viewer_device_id,
+                                action = cmd.action,
+                                arg = %cmd.arg,
+                                rejected_ops = session_perms.rejected_count(),
+                                "Blocked Viewer HostCommand at Host protocol layer (INP-16)"
+                            );
+                            continue;
+                        }
                         match HostActionKind::try_from(cmd.action).unwrap_or(HostActionKind::Unspecified) {
                             HostActionKind::LockWorkstation => {
                                 let _ = qlink_advanced::lock_screen::lock_workstation();
@@ -1404,7 +1476,12 @@ async fn serve_peer(
                                                 }
                                                 "chroma" => {
                                                     explicit_chroma = true;
-                                                    high_fidelity_mode.store(v.trim() == "444", Ordering::Relaxed);
+                                                    let want_c444 = v.trim() == "444";
+                                                    high_fidelity_mode.store(want_c444, Ordering::Relaxed);
+                                                    user_allow_444.store(want_c444, Ordering::Relaxed);
+                                                    // VID-08 + R13: toggle HEVC 4:4:4 dynamically while preserving dual-end HW gate
+                                                    let eff_444 = want_c444 && peer_hevc_444_cap.load(Ordering::Acquire);
+                                                    peer_hevc_444_decode.store(eff_444, Ordering::Release);
                                                 }
                                                 "scale" => {
                                                     if let Ok(sc) = v.trim().parse::<u32>() {
@@ -1523,14 +1600,73 @@ async fn serve_peer(
                         }
                     }
                     Some(ControlPayload::Clipboard(clip)) if cfg.clipboard_enabled => {
+                        if !session_perms.is_controller() {
+                            session_perms.record_rejected();
+                            tracing::warn!(
+                                viewer = %peer.viewer_device_id,
+                                rejected_ops = session_perms.rejected_count(),
+                                "Blocked Viewer Clipboard write at Host protocol layer (INP-16)"
+                            );
+                            continue;
+                        }
                         let _ = clip_in_tx.send(clip);
+                    }
+                    Some(ControlPayload::RoleRequest(req)) => {
+                        let upd = match session_hub::HostSessionHub::global()
+                            .handle_role_request(&peer.session_id, &req)
+                        {
+                            Ok(u) => u,
+                            Err(reason) => {
+                                let mut snap = session_hub::HostSessionHub::global()
+                                    .snapshot_for(&peer.session_id);
+                                snap.reason = format!("rejected: {reason}");
+                                snap
+                            }
+                        };
+                        let _ = peer
+                            .send_control(qlink_proto::control::ControlMessage {
+                                seq: ctrl_seq,
+                                ts_ms: 0,
+                                payload: Some(ControlPayload::RoleUpdate(upd)),
+                            })
+                            .await;
+                        ctrl_seq = ctrl_seq.wrapping_add(1);
+                        let st_now = stream_state_rx.borrow().clone();
+                        let _ = peer
+                            .send_control(qlink_proto::control::ControlMessage {
+                                seq: ctrl_seq,
+                                ts_ms: 0,
+                                payload: Some(ControlPayload::HostStatus(build_host_status(&st_now))),
+                            })
+                            .await;
+                        ctrl_seq = ctrl_seq.wrapping_add(1);
+                    }
+                    Some(ControlPayload::Annotation(mut ann)) => {
+                        // Allowed for BOTH Controller and Viewer (`VIEW-01`, `DESK-08`)!
+                        // Stamp authoritative sender_id from authenticated QUIC peer (anti-spoofing).
+                        ann.sender_id = peer.viewer_device_id.clone();
+                        overlay_mgr.handle_annotation(&ann);
+                    }
+                    Some(ControlPayload::Popup(mut pop)) => {
+                        // Allowed for BOTH Controller and Viewer (`VIEW-05`, `VIEW-11`)!
+                        pop.sender_id = peer.viewer_device_id.clone();
+                        let ack = overlay_mgr.handle_popup(&pop);
+                        let _ = peer
+                            .send_control(qlink_proto::control::ControlMessage {
+                                seq: ctrl_seq,
+                                ts_ms: 0,
+                                payload: Some(ControlPayload::PopupAck(ack)),
+                            })
+                            .await;
+                        ctrl_seq = ctrl_seq.wrapping_add(1);
                     }
                     _ => {}
         }
     }
 
     stop.store(true, Ordering::Release);
-    unregister_viewer_session(&peer.viewer_device_id, &peer.session_id);
+    overlay_mgr.clear_sender(&peer.viewer_device_id);
+    session_hub::HostSessionHub::global().leave_session(&peer.session_id);
     video_tx_task.abort();
     tool_dispatcher.abort();
     input_worker.shutdown();
@@ -1540,7 +1676,7 @@ async fn serve_peer(
     }
     let _ = restore_mute_on_exit.load(Ordering::Relaxed);
     peer.close();
-    tracing::info!(session = %peer.session_id, "Viewer session ended; all held keys released");
+    tracing::info!(session = %peer.session_id, "Viewer session ended; all held keys & physical overlays cleared");
 }
 
 #[cfg(windows)]

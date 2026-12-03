@@ -302,6 +302,7 @@ async fn main() -> Result<()> {
     let local_mic_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(args.mic));
     let mut clipboard_enabled = !args.no_clipboard;
     let mut live_view_only = args.view_only;
+    let mut current_lease_epoch: u64 = 0;
     let mut show_net_hud = true;
     let mut host_display_count = 1u32;
     let mut host_active_display = 0u32;
@@ -707,6 +708,10 @@ async fn main() -> Result<()> {
     #[cfg(not(windows))]
     let (advertised_codecs, hevc_444_hw_decode): (Vec<i32>, bool) =
         (vec![VideoCodec::H264 as i32], false);
+    let sender_display_name = std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| identity.device_id.clone());
     let _ = session
         .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
             client_version: "2.2.0".into(),
@@ -721,6 +726,12 @@ async fn main() -> Result<()> {
             supports_nv12_srv_shader: true,
             supports_fast_input_v2: true,
             hevc_444_decode: hevc_444_hw_decode,
+            requested_role: if live_view_only {
+                qlink_proto::control::SessionRole::Viewer as i32
+            } else {
+                qlink_proto::control::SessionRole::Controller as i32
+            },
+            sender_name: sender_display_name,
         }))
         .await;
     println!("============================================================");
@@ -1265,13 +1276,40 @@ async fn main() -> Result<()> {
                 use window::ViewerShortcutAction;
                 match act {
                     ViewerShortcutAction::ToggleViewMode => {
-                        live_view_only = !live_view_only;
-                        view_only_flag.store(live_view_only, std::sync::atomic::Ordering::Relaxed);
-                        let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
-                            action: HostActionKind::SetCursorVisible as i32,
-                            enabled: live_view_only,
-                            arg: String::new(),
-                        })).await;
+                        let want_view_only = !live_view_only;
+                        if want_view_only {
+                            // INP-17: release all held keys/buttons BEFORE switching to Viewer mode (0 stuck keys!)
+                            let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
+                                action: HostActionKind::ReleaseAllInput as i32,
+                                enabled: true,
+                                arg: String::new(),
+                            })).await;
+                            let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
+                                action: HostActionKind::SetCursorVisible as i32,
+                                enabled: true,
+                                arg: String::new(),
+                            })).await;
+                            live_view_only = true;
+                            view_only_flag.store(true, std::sync::atomic::Ordering::Release);
+                            let _ = session.send_control(ControlPayload::RoleRequest(
+                                qlink_proto::control::ControlRoleRequest {
+                                    claim: false,
+                                    release: true,
+                                    expected_epoch: current_lease_epoch,
+                                    lease_token: String::new(),
+                                },
+                            )).await;
+                        } else {
+                            // Claim control from Host arbiter; Host's authoritative RoleUpdate will confirm!
+                            let _ = session.send_control(ControlPayload::RoleRequest(
+                                qlink_proto::control::ControlRoleRequest {
+                                    claim: true,
+                                    release: false,
+                                    expected_epoch: current_lease_epoch,
+                                    lease_token: String::new(),
+                                },
+                            )).await;
+                        }
                     }
                     ViewerShortcutAction::ToggleMute => {
                         let prev = local_audio_muted.load(std::sync::atomic::Ordering::Relaxed);
@@ -1616,8 +1654,88 @@ async fn main() -> Result<()> {
                             w.set_cursor(shape);
                         }
                     }
-                    Some(ControlPayload::Clipboard(clip)) if clipboard_enabled => {
+                    Some(ControlPayload::Clipboard(clip)) if clipboard_enabled && !live_view_only => {
                         let _ = remote_clip_tx.send(clip);
+                    }
+                    Some(ControlPayload::RoleUpdate(upd)) => {
+                        current_lease_epoch = upd.lease_epoch;
+                        let assigned_viewer = upd.role == qlink_proto::control::SessionRole::Viewer as i32;
+                        let role_changed = assigned_viewer != live_view_only;
+                        live_view_only = assigned_viewer;
+                        view_only_flag.store(live_view_only, std::sync::atomic::Ordering::Release);
+                        tracing::info!(
+                            role = if live_view_only { "Viewer" } else { "Controller" },
+                            controller = %upd.controller_device_id,
+                            viewers = upd.viewer_count,
+                            epoch = upd.lease_epoch,
+                            reason = %upd.reason,
+                            "Synced authoritative session role from Host"
+                        );
+                        #[cfg(windows)]
+                        if let Some(ref w) = gui {
+                            if upd.reason.starts_with("rejected:") {
+                                w.show_nudge_pill(format!("控制权申请被拒绝: {}", upd.reason));
+                            } else if role_changed {
+                                if live_view_only {
+                                    w.unlock_mouse_if_locked();
+                                    w.show_nudge_pill("当前为仅观看模式（支持标注/只读下载/语音/弹窗）");
+                                } else {
+                                    w.show_nudge_pill("已获得主控权");
+                                }
+                            }
+                        }
+                        if !live_view_only && role_changed {
+                            let _ = session.send_control(ControlPayload::HostCommand(
+                                qlink_proto::control::HostCommand {
+                                    action: qlink_proto::control::HostActionKind::SetCursorVisible as i32,
+                                    enabled: false,
+                                    arg: String::new(),
+                                },
+                            )).await;
+                        }
+                        push_ui(
+                            &gui,
+                            live_view_only,
+                            local_audio_muted.load(std::sync::atomic::Ordering::Relaxed),
+                            host_muted_active,
+                            lock_on_disconnect,
+                            local_mic_enabled.load(std::sync::atomic::Ordering::Relaxed),
+                            clipboard_enabled,
+                            host_privacy_active,
+                            show_net_hud,
+                            host_display_count,
+                            host_active_display,
+                            quality_idx,
+                            target_fps_sel,
+                            true_color_444,
+                            scale_pct_sel,
+                            relay_assist_session,
+                            last_fps,
+                            last_mbps,
+                            last_rtt,
+                            last_frame_delay,
+                            last_loss_pct,
+                            current_res,
+                            fec_frames,
+                            total_bytes_rx,
+                            &host_encoder_name,
+                            host_encoder_hw,
+                        );
+                    }
+                    Some(ControlPayload::PopupAck(ack)) => {
+                        tracing::info!(
+                            message_id = ack.message_id,
+                            displayed = ack.displayed,
+                            deferred_privacy = ack.deferred_privacy,
+                            reason = %ack.reason,
+                            "Received Host physical popup acknowledgement"
+                        );
+                        #[cfg(windows)]
+                        if ack.deferred_privacy {
+                            if let Some(ref w) = gui {
+                                w.show_nudge_pill("对方已开启隐私屏，消息将在退出隐私屏后60秒内补显");
+                            }
+                        }
                     }
                     Some(ControlPayload::Rumble(r)) if args.gamepad => {
                         let _ = rumble_tx.send(r);

@@ -16,13 +16,67 @@ pub mod terminal;
 
 use anyhow::Result;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use tokio::sync::Notify;
 
 pub const STREAM_PORT_FORWARD: u8 = 0x01;
 pub const STREAM_TERMINAL: u8 = 0x02;
 pub const STREAM_FILE_TRANSFER: u8 = 0x03;
 /// Dedicated high-priority (+10) v2.2 input Bi-Stream handled by `qlink-core::host`.
 pub const STREAM_INPUT_V2: u8 = 0x04;
+
+/// Dynamic per-session protocol-layer permission gate (`INP-16`, `VIEW-03`, `VIEW-06`).
+///
+/// When a session is downgraded from `Controller` to `Viewer`:
+/// - `is_controller()` immediately returns `false`, rejecting new PortForward, Terminal, and File Upload streams.
+/// - `revoke_notify.notify_waiters()` immediately aborts any in-flight Controller-only tool streams (`VIEW-06`)
+///   so zero privileged operations linger after role demotion!
+/// - Read-only `FileRequest::{List, Stat, Download}` remain permitted under `--file-root` sandbox (`VIEW-03`).
+pub struct SessionToolPermissions {
+    is_controller: AtomicBool,
+    revoke_notify: Notify,
+    rejected_viewer_ops: AtomicU64,
+}
+
+impl SessionToolPermissions {
+    pub fn new(is_controller: bool) -> Arc<Self> {
+        Arc::new(Self {
+            is_controller: AtomicBool::new(is_controller),
+            revoke_notify: Notify::new(),
+            rejected_viewer_ops: AtomicU64::new(0),
+        })
+    }
+
+    #[inline]
+    pub fn is_controller(&self) -> bool {
+        self.is_controller.load(Ordering::Acquire)
+    }
+
+    pub fn set_controller(&self, controller: bool) {
+        let prev = self.is_controller.swap(controller, Ordering::AcqRel);
+        if prev && !controller {
+            // Immediately interrupt all in-flight controller-only tool streams (Upload/Terminal/PortForward)!
+            self.revoke_notify.notify_waiters();
+        }
+    }
+
+    pub async fn wait_demoted(&self) {
+        while self.is_controller() {
+            self.revoke_notify.notified().await;
+        }
+    }
+
+    #[inline]
+    pub fn record_rejected(&self) -> u64 {
+        self.rejected_viewer_ops.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    #[inline]
+    pub fn rejected_count(&self) -> u64 {
+        self.rejected_viewer_ops.load(Ordering::Acquire)
+    }
+}
 
 /// Shared daemon-level context for Host tool streams.
 ///
@@ -35,6 +89,8 @@ pub struct ToolHostContext {
     pub allow_port_forward: bool,
     pub allow_remote_shell: bool,
     pub allow_file_transfer: bool,
+    /// Optional dynamic per-session role gate (`None` = legacy full-controller permissions).
+    pub session_perms: Option<Arc<SessionToolPermissions>>,
 }
 
 impl Default for ToolHostContext {
@@ -45,6 +101,7 @@ impl Default for ToolHostContext {
             allow_port_forward: true,
             allow_remote_shell: true,
             allow_file_transfer: true,
+            session_perms: None,
         }
     }
 }
@@ -53,6 +110,19 @@ impl ToolHostContext {
     pub fn with_file_root(mut self, root: PathBuf) -> Self {
         self.file_root = Some(root);
         self
+    }
+
+    pub fn with_session_permissions(mut self, perms: Arc<SessionToolPermissions>) -> Self {
+        self.session_perms = Some(perms);
+        self
+    }
+
+    #[inline]
+    fn is_controller_allowed(&self) -> bool {
+        self.session_perms
+            .as_ref()
+            .map(|p| p.is_controller())
+            .unwrap_or(true)
     }
 }
 
@@ -100,7 +170,26 @@ pub fn spawn_host_tool_dispatcher_with_input(
                             let _ = port_forward::write_connect_err(&mut send, "port forwarding disabled on host").await;
                             return;
                         }
-                        port_forward::handle_host_stream(send, recv).await
+                        if !ctx.is_controller_allowed() {
+                            if let Some(ref p) = ctx.session_perms {
+                                p.record_rejected();
+                            }
+                            tracing::warn!("Protocol-layer role gate rejected Viewer port-forward attempt (INP-16)");
+                            let _ = port_forward::write_connect_err(&mut send, "viewer role cannot open port forwarding").await;
+                            return;
+                        }
+                        if let Some(ref perms) = ctx.session_perms {
+                            tokio::select! {
+                                biased;
+                                _ = perms.wait_demoted() => {
+                                    tracing::info!("Session demoted to Viewer; terminating active port-forward stream (VIEW-06)");
+                                    Ok(())
+                                }
+                                r = port_forward::handle_host_stream(send, recv) => r,
+                            }
+                        } else {
+                            port_forward::handle_host_stream(send, recv).await
+                        }
                     }
                     STREAM_TERMINAL => {
                         let _ = send.set_priority(-2);
@@ -108,7 +197,26 @@ pub fn spawn_host_tool_dispatcher_with_input(
                             let _ = terminal::write_error_frame(&mut send, "remote terminal disabled on host").await;
                             return;
                         }
-                        terminal::handle_host_stream(send, recv, ctx.terminals.clone()).await
+                        if !ctx.is_controller_allowed() {
+                            if let Some(ref p) = ctx.session_perms {
+                                p.record_rejected();
+                            }
+                            tracing::warn!("Protocol-layer role gate rejected Viewer remote terminal attempt (INP-16)");
+                            let _ = terminal::write_error_frame(&mut send, "viewer role cannot open remote terminal").await;
+                            return;
+                        }
+                        if let Some(ref perms) = ctx.session_perms {
+                            tokio::select! {
+                                biased;
+                                _ = perms.wait_demoted() => {
+                                    tracing::info!("Session demoted to Viewer; terminating active remote terminal stream (VIEW-06)");
+                                    Ok(())
+                                }
+                                r = terminal::handle_host_stream(send, recv, ctx.terminals.clone()) => r,
+                            }
+                        } else {
+                            terminal::handle_host_stream(send, recv, ctx.terminals.clone()).await
+                        }
                     }
                     STREAM_FILE_TRANSFER => {
                         // R8: Bulk file transfer runs at lowest QUIC stream priority (-10).
@@ -117,7 +225,13 @@ pub fn spawn_host_tool_dispatcher_with_input(
                             let _ = file_transfer::write_error_response(&mut send, "file transfer disabled on host").await;
                             return;
                         }
-                        file_transfer::handle_host_stream(send, recv, ctx.file_root.as_deref()).await
+                        file_transfer::handle_host_stream_with_perms(
+                            send,
+                            recv,
+                            ctx.file_root.as_deref(),
+                            ctx.session_perms.as_deref(),
+                        )
+                        .await
                     }
                     STREAM_INPUT_V2 => {
                         // R8: Dedicated v2.2 Input Bi-Stream runs at highest QUIC stream priority (+10).
