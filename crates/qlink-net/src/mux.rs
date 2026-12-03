@@ -17,13 +17,20 @@ use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 pub const MAGIC_PROBE: u8 = 0x02;
 pub const MAGIC_RELAY: u8 = 0x03;
+/// Phase 2.3: DF-flag PMTU probe magic (`0x04`, disjoint from QUIC Fixed Bit `0x40`).
+pub const MAGIC_PMTU: u8 = 0x04;
+pub const PMTU_KIND_REQ: u8 = 0x01;
+pub const PMTU_KIND_ACK: u8 = 0x02;
+pub const PMTU_ACK_LEN: usize = 12; // [0x04 | 0x02 | 8B nonce | u16 BE recv_len]
 pub const RELAY_HEADER_LEN: usize = 1 + 16;
 
 /// Non-routable RFC 5737 TEST-NET-1 virtual peer address used internally by `quinn`
@@ -31,11 +38,39 @@ pub const RELAY_HEADER_LEN: usize = 1 + 16;
 pub const RELAY_VIRTUAL_PEER_V4: SocketAddr =
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 254)), 44300);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelayRoute {
     pub server_addr: SocketAddr,
     pub session_token: [u8; 16],
     pub virtual_peer: SocketAddr,
+}
+
+/// Phase 2.2: Underlying physical transport target mapped behind a constant `logical_peer` seen by `quinn`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PhysicalTarget {
+    Direct(SocketAddr),
+    UdpRelay(RelayRoute),
+    WsRelay,
+}
+
+/// Phase 2.2: Logical Peer Alias state allowing seamless Relay <-> P2P hot switching
+/// without breaking the live `quinn::Connection` remote SocketAddr binding.
+#[derive(Clone, Debug)]
+pub struct PeerAliasState {
+    pub logical_peer: SocketAddr,
+    pub active: PhysicalTarget,
+    pub dual_send: Option<(PhysicalTarget, Instant)>,
+    /// Grace deadline after a Direct promotion during which stale in-flight Relay overlap packets
+    /// are still delivered to `quinn` without falsely triggering unilateral Relay flip-back.
+    pub rescue_guard_until: Instant,
+    pub armed_relay: Option<RelayRoute>,
+    pub known_direct: Option<SocketAddr>,
+    pub switch_count: u64,
+    pub last_quic_rx_at: Instant,
+    /// Duration (in ms) of continuous unanswered outbound QUIC traffic (`0` when idle or receiving ACKs/data).
+    /// Prevents idle static desktops from falsely triggering `>400ms` P2P blackhole self-rescue!
+    pub unanswered_tx_ms: u64,
+    pub rescued_to_relay: bool,
 }
 
 #[derive(Clone)]
@@ -58,6 +93,12 @@ pub struct MuxHandle {
     socket: Arc<RwLock<Arc<UdpSocket>>>,
     relay: Arc<RwLock<Option<RelayRoute>>>,
     ws_relay: Arc<RwLock<Option<WsRelayRoute>>>,
+    peer_alias: Arc<RwLock<Option<PeerAliasState>>>,
+    mux_origin: Instant,
+    last_quic_rx_ms: Arc<AtomicU64>,
+    /// `0` when no outbound traffic is currently unanswered; otherwise `ms + 1` since `mux_origin`
+    /// of the first outbound QUIC packet sent since the last received QUIC packet.
+    unanswered_since_ms_plus1: Arc<AtomicU64>,
     ws_inbound_tx: mpsc::Sender<Vec<u8>>,
     direct_inbound_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
     socket_swap_tx: mpsc::Sender<()>,
@@ -168,6 +209,132 @@ impl MuxHandle {
         self.send_raw(&pkt, server_addr).await?;
         Ok(())
     }
+
+    /// Phase 2.2: Arms the Logical Peer Alias table for seamless Relay <-> P2P hot switching.
+    pub fn set_logical_peer_alias(
+        &self,
+        logical_peer: SocketAddr,
+        active: PhysicalTarget,
+        armed_relay: Option<RelayRoute>,
+    ) {
+        let known_direct = match &active {
+            PhysicalTarget::Direct(addr) => Some(unwrap_v4_mapped(*addr)),
+            _ => None,
+        };
+        let norm_active = match active {
+            PhysicalTarget::Direct(addr) => PhysicalTarget::Direct(unwrap_v4_mapped(addr)),
+            other => other,
+        };
+        let now_ms = self.mux_origin.elapsed().as_millis() as u64;
+        self.last_quic_rx_ms.store(now_ms, Ordering::Relaxed);
+        self.unanswered_since_ms_plus1.store(0, Ordering::Relaxed);
+        *self.peer_alias.write().unwrap() = Some(PeerAliasState {
+            logical_peer: unwrap_v4_mapped(logical_peer),
+            active: norm_active,
+            dual_send: None,
+            rescue_guard_until: Instant::now(),
+            armed_relay,
+            known_direct,
+            switch_count: 0,
+            last_quic_rx_at: Instant::now(),
+            unanswered_tx_ms: 0,
+            rescued_to_relay: false,
+        });
+    }
+
+    /// Pre-registers a verified P2P candidate address so inbound Direct QUIC packets from it
+    /// are transparently rewritten to `logical_peer` even before the outbound flip completes.
+    pub fn register_known_direct(&self, addr: SocketAddr) {
+        if let Some(alias) = self.peer_alias.write().unwrap().as_mut() {
+            alias.known_direct = Some(unwrap_v4_mapped(addr));
+        }
+    }
+
+    /// Phase 2.2: Switches the active physical transport target with an overlap window (`200ms` dual-send)
+    /// while keeping `logical_peer` constant for `quinn` and preserving `armed_relay` for blackhole rescue.
+    pub fn switch_alias_with_dual_send(&self, new_target: PhysicalTarget, overlap: Duration) -> u64 {
+        let mut guard = self.peer_alias.write().unwrap();
+        let Some(alias) = guard.as_mut() else {
+            return 0;
+        };
+        let normalized = match new_target {
+            PhysicalTarget::Direct(addr) => {
+                let norm = unwrap_v4_mapped(addr);
+                alias.known_direct = Some(norm);
+                PhysicalTarget::Direct(norm)
+            }
+            PhysicalTarget::UdpRelay(route) => {
+                alias.armed_relay = Some(route.clone());
+                PhysicalTarget::UdpRelay(route)
+            }
+            PhysicalTarget::WsRelay => PhysicalTarget::WsRelay,
+        };
+        if alias.active == normalized {
+            return alias.switch_count;
+        }
+        let prev = std::mem::replace(&mut alias.active, normalized);
+        let now = Instant::now();
+        if !overlap.is_zero() {
+            alias.dual_send = Some((prev, now + overlap));
+            // Guard against peer's staggered SwitchPath dual-send tail packets falsely flipping us back to Relay
+            alias.rescue_guard_until = now + overlap + Duration::from_millis(250);
+        } else {
+            alias.dual_send = None;
+            alias.rescue_guard_until = now;
+        }
+        alias.rescued_to_relay = false;
+        alias.switch_count = alias.switch_count.saturating_add(1);
+        alias.switch_count
+    }
+
+    /// Phase 2.2: Unilateral `< 600ms` blackhole self-rescue!
+    /// Immediately switches outbound traffic from a blackholed Direct P2P route back onto the pre-armed
+    /// UDP Relay route without waiting for signaling. The peer's `MuxUdpSocket::poll_recv` will detect
+    /// the valid `[0x03 | token]` envelope and automatically flip its own alias back to Relay too!
+    pub fn trigger_unilateral_relay_rescue(&self) -> Option<RelayRoute> {
+        let mut guard = self.peer_alias.write().unwrap();
+        let alias = guard.as_mut()?;
+        let relay = alias.armed_relay.clone()?;
+        alias.active = PhysicalTarget::UdpRelay(relay.clone());
+        alias.dual_send = None;
+        alias.rescued_to_relay = true;
+        alias.switch_count = alias.switch_count.saturating_add(1);
+        Some(relay)
+    }
+
+    pub fn alias_snapshot(&self) -> Option<PeerAliasState> {
+        let mut snap = self.peer_alias.read().unwrap().clone()?;
+        let now_ms = self.mux_origin.elapsed().as_millis() as u64;
+        let rx_ms = self.last_quic_rx_ms.load(Ordering::Relaxed);
+        snap.last_quic_rx_at = self.mux_origin + Duration::from_millis(rx_ms);
+        let unans = self.unanswered_since_ms_plus1.load(Ordering::Relaxed);
+        snap.unanswered_tx_ms = if unans == 0 {
+            0
+        } else {
+            now_ms.saturating_sub(unans - 1)
+        };
+        Some(snap)
+    }
+
+    /// Marks outbound QUIC activity (also used by unit tests simulating outbound probe/traffic during blackhole).
+    pub fn mark_outbound_tx(&self) {
+        let now_plus1 = (self.mux_origin.elapsed().as_millis() as u64).saturating_add(1);
+        let _ = self.unanswered_since_ms_plus1.compare_exchange(
+            0,
+            now_plus1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+
+    pub fn ms_since_last_quic_rx(&self) -> Option<u64> {
+        if self.peer_alias.read().unwrap().is_none() {
+            return None;
+        }
+        let now_ms = self.mux_origin.elapsed().as_millis() as u64;
+        let rx_ms = self.last_quic_rx_ms.load(Ordering::Relaxed);
+        Some(now_ms.saturating_sub(rx_ms))
+    }
 }
 
 /// Maps IPv4 destination to IPv4-mapped IPv6 if our socket is dual-stack `[::]`.
@@ -210,6 +377,10 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
     let shared_local_addr = Arc::new(RwLock::new(local_addr));
     let relay = Arc::new(RwLock::new(None));
     let ws_relay = Arc::new(RwLock::new(None));
+    let peer_alias = Arc::new(RwLock::new(None));
+    let mux_origin = Instant::now();
+    let last_quic_rx_ms = Arc::new(AtomicU64::new(0));
+    let unanswered_since_ms_plus1 = Arc::new(AtomicU64::new(0));
     let (stun_tx, stun_rx) = mpsc::channel(64);
     let (probe_tx, probe_rx) = mpsc::channel(512);
     let (ws_inbound_tx, ws_inbound_rx) = mpsc::channel(512);
@@ -220,6 +391,10 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
         socket: shared_socket.clone(),
         relay: relay.clone(),
         ws_relay: ws_relay.clone(),
+        peer_alias: peer_alias.clone(),
+        mux_origin,
+        last_quic_rx_ms: last_quic_rx_ms.clone(),
+        unanswered_since_ms_plus1: unanswered_since_ms_plus1.clone(),
         ws_inbound_tx,
         direct_inbound_tx,
         socket_swap_tx,
@@ -230,6 +405,10 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
         socket: shared_socket,
         relay,
         ws_relay,
+        peer_alias,
+        mux_origin,
+        last_quic_rx_ms,
+        unanswered_since_ms_plus1,
         ws_inbound_rx: Mutex::new(ws_inbound_rx),
         direct_inbound_rx: Mutex::new(direct_inbound_rx),
         socket_swap_rx: Mutex::new(socket_swap_rx),
@@ -335,12 +514,49 @@ pub struct MuxUdpSocket {
     socket: Arc<RwLock<Arc<UdpSocket>>>,
     relay: Arc<RwLock<Option<RelayRoute>>>,
     ws_relay: Arc<RwLock<Option<WsRelayRoute>>>,
+    peer_alias: Arc<RwLock<Option<PeerAliasState>>>,
+    mux_origin: Instant,
+    last_quic_rx_ms: Arc<AtomicU64>,
+    unanswered_since_ms_plus1: Arc<AtomicU64>,
     ws_inbound_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
     direct_inbound_rx: Mutex<mpsc::Receiver<(SocketAddr, Vec<u8>)>>,
     socket_swap_rx: Mutex<mpsc::Receiver<()>>,
     local_addr: Arc<RwLock<SocketAddr>>,
     stun_tx: mpsc::Sender<DemuxPacket>,
     probe_tx: mpsc::Sender<DemuxPacket>,
+}
+
+impl MuxUdpSocket {
+    fn send_via_target(
+        &self,
+        sock: &UdpSocket,
+        local_addr: SocketAddr,
+        target: &PhysicalTarget,
+        contents: &[u8],
+    ) -> io::Result<()> {
+        match target {
+            PhysicalTarget::Direct(peer) => {
+                let dst = normalize_target(local_addr, *peer);
+                sock.try_send_to(contents, dst)?;
+                Ok(())
+            }
+            PhysicalTarget::UdpRelay(route) => {
+                let mut wrapped = Vec::with_capacity(RELAY_HEADER_LEN + contents.len());
+                wrapped.push(MAGIC_RELAY);
+                wrapped.extend_from_slice(&route.session_token);
+                wrapped.extend_from_slice(contents);
+                let dst = normalize_target(local_addr, route.server_addr);
+                sock.try_send_to(&wrapped, dst)?;
+                Ok(())
+            }
+            PhysicalTarget::WsRelay => {
+                if let Some(ws) = self.ws_relay.read().unwrap().as_ref() {
+                    let _ = ws.sig_tx.try_send_ws_relay(&ws.session_id_16, contents);
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 impl fmt::Debug for MuxUdpSocket {
@@ -374,16 +590,51 @@ impl AsyncUdpSocket for MuxUdpSocket {
         let dest = unwrap_v4_mapped(transmit.destination);
         let local_addr = *self.local_addr.read().unwrap();
         let sock = self.socket.read().unwrap().clone();
-        // 1. UDP Backup Relay route
+
+        // 0. Phase 2.2 Logical Peer Alias Routing Table (supports Relay <-> P2P hot switch + 200ms dual-send overlap!)
+        let alias_dispatch: Option<(PhysicalTarget, Option<PhysicalTarget>)> = {
+            let guard = self.peer_alias.read().unwrap();
+            guard.as_ref().and_then(|alias| {
+                if dest == alias.logical_peer {
+                    let dual = alias.dual_send.as_ref().and_then(|(t, until)| {
+                        if Instant::now() < *until {
+                            Some(t.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    Some((alias.active.clone(), dual))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some((primary, maybe_dual)) = alias_dispatch {
+            // Start unanswered-TX blackhole timer ONLY when we actually transmit outbound QUIC traffic!
+            let now_plus1 = (self.mux_origin.elapsed().as_millis() as u64).saturating_add(1);
+            let _ = self.unanswered_since_ms_plus1.compare_exchange(
+                0,
+                now_plus1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            let res = self.send_via_target(&sock, local_addr, &primary, transmit.contents);
+            if let Some(secondary) = maybe_dual {
+                // Best-effort duplicate on previous route during 200ms seamless overlap window
+                let _ = self.send_via_target(&sock, local_addr, &secondary, transmit.contents);
+            }
+            return res;
+        }
+
+        // 1. UDP Backup Relay route (legacy / pre-alias)
         if let Some(route) = self.relay.read().unwrap().as_ref() {
             if dest == unwrap_v4_mapped(route.virtual_peer) {
-                let mut wrapped = Vec::with_capacity(RELAY_HEADER_LEN + transmit.contents.len());
-                wrapped.push(MAGIC_RELAY);
-                wrapped.extend_from_slice(&route.session_token);
-                wrapped.extend_from_slice(transmit.contents);
-                let target = normalize_target(local_addr, route.server_addr);
-                sock.try_send_to(&wrapped, target)?;
-                return Ok(());
+                return self.send_via_target(
+                    &sock,
+                    local_addr,
+                    &PhysicalTarget::UdpRelay(route.clone()),
+                    transmit.contents,
+                );
             }
         }
         // 2. WebSocket Relay Tunnel route (works over Cloudflare Hub even on double-symmetric 5G NAT!)
@@ -461,10 +712,11 @@ impl AsyncUdpSocket for MuxUdpSocket {
             match sock.poll_recv_from(cx, &mut read_buf) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => {
-                    // On Windows, ICMP Port Unreachable produces WSAECONNRESET (10054) on UDP sockets;
-                    // ignore it so a single dead peer candidate never crashes the QUIC endpoint!
+                    // On Windows, ICMP Port Unreachable produces WSAECONNRESET (10054) and any
+                    // oversized UDP packet (e.g., DF-PMTU probe > quinn recv buffer) produces
+                    // WSAEMSGSIZE (10040); ignore both so one stray packet never disrupts quinn!
                     #[cfg(windows)]
-                    if e.raw_os_error() == Some(10054) {
+                    if matches!(e.raw_os_error(), Some(10054 | 10040)) {
                         continue;
                     }
                     return Poll::Ready(Err(e));
@@ -495,18 +747,90 @@ impl AsyncUdpSocket for MuxUdpSocket {
                         continue;
                     }
 
-                    // 3) Qlink Relay Envelope -> unwrap 17B header & map to virtual peer addr for quinn
+                    // 2.5) Phase 2.3 DF-PMTU probe request -> non-amplifying 12B ACK echo
+                    // (request >= 1200B, reply = 12B -> < 0.01x amplification, zero extra port needed!)
+                    if first == MAGIC_PMTU {
+                        if len >= 1200 && len <= 1500 && read_buf.filled()[1] == PMTU_KIND_REQ {
+                            let mut ack = [0u8; PMTU_ACK_LEN];
+                            ack[0] = MAGIC_PMTU;
+                            ack[1] = PMTU_KIND_ACK;
+                            ack[2..10].copy_from_slice(&read_buf.filled()[2..10]);
+                            ack[10..12].copy_from_slice(&(len as u16).to_be_bytes());
+                            let _ = sock.try_send_to(&ack, from_raw);
+                        }
+                        continue;
+                    }
+
+                    // 3) Qlink Relay Envelope -> unwrap 17B header & map to logical/virtual peer addr for quinn.
+                    //    Phase 2.2 Unilateral Token Self-Rescue: if peer switches back to armed Relay during a
+                    //    P2P blackhole (>400ms), receiving a valid `[0x03 | token | quic]` packet AUTOMATICALLY
+                    //    flips our outbound alias back to Relay with ZERO signaling round-trip!
                     if first == MAGIC_RELAY {
                         if len <= RELAY_HEADER_LEN {
                             continue;
                         }
-                        let matched_peer = self.relay.read().unwrap().as_ref().and_then(|route| {
-                            if &read_buf.filled()[1..RELAY_HEADER_LEN] == route.session_token.as_slice() {
-                                Some(route.virtual_peer)
-                            } else {
-                                None
+                        let token_slice = &read_buf.filled()[1..RELAY_HEADER_LEN];
+                        let mut matched_peer: Option<SocketAddr> = None;
+                        let mut need_rescue_flip = false;
+
+                        if let Some(alias) = self.peer_alias.read().unwrap().as_ref() {
+                            let token_ok = alias
+                                .armed_relay
+                                .as_ref()
+                                .is_some_and(|r| r.session_token.as_slice() == token_slice);
+                            if token_ok {
+                                self.last_quic_rx_ms.store(
+                                    self.mux_origin.elapsed().as_millis() as u64,
+                                    Ordering::Relaxed,
+                                );
+                                self.unanswered_since_ms_plus1.store(0, Ordering::Relaxed);
+                                let now = Instant::now();
+                                let in_overlap = now < alias.rescue_guard_until
+                                    || alias
+                                        .dual_send
+                                        .as_ref()
+                                        .is_some_and(|(_, until)| now < *until);
+                                if matches!(alias.active, PhysicalTarget::Direct(_)) && !in_overlap {
+                                    need_rescue_flip = true;
+                                }
+                                matched_peer = Some(alias.logical_peer);
                             }
-                        });
+                        }
+
+                        if need_rescue_flip {
+                            if let Some(alias) = self.peer_alias.write().unwrap().as_mut() {
+                                let now = Instant::now();
+                                let in_overlap = now < alias.rescue_guard_until
+                                    || alias
+                                        .dual_send
+                                        .as_ref()
+                                        .is_some_and(|(_, until)| now < *until);
+                                if matches!(alias.active, PhysicalTarget::Direct(_)) && !in_overlap {
+                                    if let Some(armed) = alias.armed_relay.clone() {
+                                        alias.active = PhysicalTarget::UdpRelay(armed);
+                                        alias.dual_send = None;
+                                        alias.rescued_to_relay = true;
+                                        alias.switch_count = alias.switch_count.saturating_add(1);
+                                        tracing::warn!(
+                                            logical_peer = %alias.logical_peer,
+                                            switch_count = alias.switch_count,
+                                            "Unilateral Relay Token self-rescue triggered on inbound 0x03 packet"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        if matched_peer.is_none() {
+                            matched_peer = self.relay.read().unwrap().as_ref().and_then(|route| {
+                                if token_slice == route.session_token.as_slice() {
+                                    Some(route.virtual_peer)
+                                } else {
+                                    None
+                                }
+                            });
+                        }
+
                         let Some(virtual_peer) = matched_peer else {
                             continue;
                         };
@@ -524,9 +848,23 @@ impl AsyncUdpSocket for MuxUdpSocket {
                         return Poll::Ready(Ok(1));
                     }
 
-                    // 4) Standard QUIC packet -> pass straight to quinn
+                    // 4) Standard QUIC packet -> lock-free read + atomic rx timestamp (zero hot-path write lock!)
+                    let mut effective_addr = from_raw;
+                    if let Some(alias) = self.peer_alias.read().unwrap().as_ref() {
+                        let matches_direct = matches!(alias.active, PhysicalTarget::Direct(p) if p == from)
+                            || alias.known_direct == Some(from)
+                            || alias.logical_peer == from;
+                        if matches_direct {
+                            self.last_quic_rx_ms.store(
+                                self.mux_origin.elapsed().as_millis() as u64,
+                                Ordering::Relaxed,
+                            );
+                            self.unanswered_since_ms_plus1.store(0, Ordering::Relaxed);
+                            effective_addr = normalize_target(cur_local, alias.logical_peer);
+                        }
+                    }
                     meta[0] = RecvMeta {
-                        addr: from_raw,
+                        addr: effective_addr,
                         len,
                         stride: len,
                         ecn: None,

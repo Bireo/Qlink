@@ -1,0 +1,328 @@
+//! Phase 2.2: Hybrid Hot-Switch & Background Relay -> P2P Promotion Engine (R1).
+//!
+//! Coordinates three zero-drop resilience layers on top of `MuxHandle`'s Logical Peer Alias table:
+//! 1. **Background Relay -> P2P Promotion**: probes direct P2P candidates on an exponential
+//!    `10s -> 30s -> 60s` schedule using authenticated `0x02` HMAC probes. After **3 consecutive
+//!    winning probe replies**, promotes the live QUIC connection to Direct P2P with a `200ms`
+//!    dual-send overlap window (interruption `< 150ms`, zero QUIC reconnect).
+//! 2. **Unilateral `< 600ms` Blackhole Self-Rescue**: if an active Direct P2P path goes silent
+//!    for `> 400ms` while an armed UDP Relay route exists, immediately flips outbound traffic back
+//!    to UDP Relay with `[0x03 | token]`. The peer's `MuxUdpSocket` automatically detects the
+//!    authenticated Relay envelope and flips its own alias back — zero signaling needed!
+//! 3. **Extreme `> 3s` Make-Before-Break Hot Takeover**: if sustained silence persists past `3s`
+//!    (e.g. dual-network teardown or dead relay), signals the session to dial a fresh replacement
+//!    QUIC connection BEFORE closing the stalled one.
+
+use crate::connector::{build_probe, verify_probe};
+use crate::mux::{DemuxPacket, MuxHandle, PhysicalTarget, RelayRoute};
+use rand::RngCore;
+use std::net::SocketAddr;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+pub const PROBE_KIND_PING: u8 = 0x01;
+pub const PROBE_KIND_PONG: u8 = 0x02;
+
+#[derive(Clone, Debug)]
+pub struct PathMigrationConfig {
+    /// Exponential background probe cadence while running on Relay (`10s -> 30s -> 60s`).
+    pub probe_schedule: [Duration; 3],
+    /// Consecutive verified PONG replies required before promoting Relay -> P2P (default 3).
+    pub required_consecutive_wins: u32,
+    /// Dual-send overlap window during Relay -> P2P promotion (default 200ms).
+    pub dual_send_overlap: Duration,
+    /// Silent duration on Direct P2P before triggering unilateral Token Relay rescue (default 400ms).
+    pub blackhole_rescue_after: Duration,
+    /// Sustained no-progress silence before escalating to Make-Before-Break dual-QUIC takeover (default 3000ms).
+    pub make_before_break_after: Duration,
+}
+
+impl Default for PathMigrationConfig {
+    fn default() -> Self {
+        Self {
+            probe_schedule: [
+                Duration::from_secs(10),
+                Duration::from_secs(30),
+                Duration::from_secs(60),
+            ],
+            required_consecutive_wins: 3,
+            dual_send_overlap: Duration::from_millis(200),
+            blackhole_rescue_after: Duration::from_millis(400),
+            make_before_break_after: Duration::from_millis(3000),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MigrationAction {
+    None,
+    /// Promote Relay -> Direct P2P with `200ms` dual-send overlap.
+    PromoteToDirect {
+        peer_addr: SocketAddr,
+        epoch: u64,
+        overlap: Duration,
+    },
+    /// Unilateral `< 600ms` blackhole self-rescue back onto armed UDP Relay (zero signaling).
+    UnilateralRelayRescue {
+        relay: RelayRoute,
+        epoch: u64,
+    },
+    /// Sustained `> 3s` silence -> initiate Make-Before-Break dual-QUIC replacement connection.
+    TriggerMakeBeforeBreakReconnect {
+        silent_ms: u64,
+    },
+}
+
+/// Stateful controller governing Relay -> P2P promotion cadence, 3-win hysteresis,
+/// `> 400ms` blackhole self-rescue, and `> 3s` Make-Before-Break escalation.
+pub struct PathMigrationController {
+    cfg: PathMigrationConfig,
+    probe_attempt: usize,
+    consecutive_wins: u32,
+    winning_candidate: Option<SocketAddr>,
+    mbb_triggered: bool,
+}
+
+impl PathMigrationController {
+    pub fn new(cfg: PathMigrationConfig) -> Self {
+        Self {
+            cfg,
+            probe_attempt: 0,
+            consecutive_wins: 0,
+            winning_candidate: None,
+            mbb_triggered: false,
+        }
+    }
+
+    pub fn config(&self) -> &PathMigrationConfig {
+        &self.cfg
+    }
+
+    /// Returns the next background Relay -> P2P probe interval (`10s -> 30s -> 60s`) and advances schedule.
+    pub fn next_probe_interval(&mut self) -> Duration {
+        let idx = self.probe_attempt.min(self.cfg.probe_schedule.len() - 1);
+        self.probe_attempt = self.probe_attempt.saturating_add(1);
+        self.cfg.probe_schedule[idx]
+    }
+
+    /// Records a missed probe round, resetting the 3-consecutive-win hysteresis streak.
+    pub fn record_probe_miss(&mut self) {
+        self.consecutive_wins = 0;
+        self.winning_candidate = None;
+    }
+
+    /// Records one verified HMAC PONG reply from `from`.
+    /// Returns `Some(peer_addr)` ONLY after `required_consecutive_wins` (3) consecutive replies!
+    pub fn record_probe_win(&mut self, from: SocketAddr) -> Option<SocketAddr> {
+        if self.winning_candidate == Some(from) {
+            self.consecutive_wins = self.consecutive_wins.saturating_add(1);
+        } else {
+            self.winning_candidate = Some(from);
+            self.consecutive_wins = 1;
+        }
+        if self.consecutive_wins >= self.cfg.required_consecutive_wins {
+            self.consecutive_wins = 0;
+            self.probe_attempt = 0;
+            Some(from)
+        } else {
+            None
+        }
+    }
+
+    /// Evaluates live `MuxHandle` health for `> 400ms` P2P blackhole self-rescue and `> 3s` Make-Before-Break.
+    /// Uses `unanswered_tx_ms` (continuous outbound QUIC traffic with zero inbound response) so idle static
+    /// desktops NEVER falsely trigger blackhole failover onto Relay!
+    pub fn evaluate_health(&mut self, mux: &MuxHandle) -> MigrationAction {
+        let Some(alias) = mux.alias_snapshot() else {
+            return MigrationAction::None;
+        };
+        let silent_ms = alias.unanswered_tx_ms;
+
+        // Reset MBB flag whenever fresh QUIC traffic arrives or link is idle.
+        if silent_ms < self.cfg.blackhole_rescue_after.as_millis() as u64 {
+            self.mbb_triggered = false;
+            return MigrationAction::None;
+        }
+
+        // Tier 1 Rescue: Active Direct P2P silent > 400ms with armed Relay -> unilateral Token flip!
+        if matches!(alias.active, PhysicalTarget::Direct(_))
+            && silent_ms >= self.cfg.blackhole_rescue_after.as_millis() as u64
+        {
+            if let Some(relay) = mux.trigger_unilateral_relay_rescue() {
+                let epoch = mux.alias_snapshot().map(|a| a.switch_count).unwrap_or(1);
+                return MigrationAction::UnilateralRelayRescue { relay, epoch };
+            }
+        }
+
+        // Tier 2 Extreme Fallback: Sustained > 3s silence -> Make-Before-Break dual-QUIC hot takeover!
+        if !self.mbb_triggered && silent_ms >= self.cfg.make_before_break_after.as_millis() as u64 {
+            self.mbb_triggered = true;
+            return MigrationAction::TriggerMakeBeforeBreakReconnect { silent_ms };
+        }
+
+        MigrationAction::None
+    }
+}
+
+/// Runs a single fast 3-round authenticated HMAC probe burst against `candidates` over `mux`.
+/// If a candidate replies cleanly `wins_required` consecutive times, promotes `mux` via
+/// `switch_alias_with_dual_send` and returns `Some((peer_addr, epoch))`.
+pub async fn run_p2p_promotion_probe_burst(
+    mux: &MuxHandle,
+    probe_rx: &mut mpsc::Receiver<DemuxPacket>,
+    probe_key: &[u8; 32],
+    candidates: &[SocketAddr],
+    ctrl: &mut PathMigrationController,
+    per_round_timeout: Duration,
+) -> Option<(SocketAddr, u64)> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let rounds = ctrl.config().required_consecutive_wins;
+    for _ in 0..rounds {
+        let mut nonce = [0u8; 8];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let ping = build_probe(PROBE_KIND_PING, nonce, probe_key);
+        for &cand in candidates {
+            let _ = mux.send_raw(&ping, cand).await;
+        }
+
+        let deadline = tokio::time::Instant::now() + per_round_timeout;
+        let mut round_winner: Option<SocketAddr> = None;
+        while tokio::time::Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(rem, probe_rx.recv()).await {
+                Ok(Some(pkt)) => {
+                    let Some((kind, rx_nonce)) = verify_probe(&pkt.data, probe_key) else {
+                        continue;
+                    };
+                    if kind == PROBE_KIND_PING {
+                        // Answer peer's concurrent probe so NAT pinholes open symmetrically!
+                        let pong = build_probe(PROBE_KIND_PONG, rx_nonce, probe_key);
+                        let _ = mux.send_raw(&pong, pkt.from).await;
+                    } else if kind == PROBE_KIND_PONG && rx_nonce == nonce {
+                        round_winner = Some(pkt.from);
+                        break;
+                    }
+                }
+                Ok(None) => return None,
+                Err(_) => break,
+            }
+        }
+
+        if let Some(winner) = round_winner {
+            mux.register_known_direct(winner);
+            if let Some(promoted_addr) = ctrl.record_probe_win(winner) {
+                let overlap = ctrl.config().dual_send_overlap;
+                let epoch =
+                    mux.switch_alias_with_dual_send(PhysicalTarget::Direct(promoted_addr), overlap);
+                return Some((promoted_addr, epoch));
+            }
+        } else {
+            ctrl.record_probe_miss();
+            return None;
+        }
+    }
+    None
+}
+
+/// Passive responder task for Host/peer side: answers incoming HMAC-authenticated `PROBE_KIND_PING`
+/// with `PROBE_KIND_PONG` and pre-registers `known_direct` so inbound Direct QUIC packets seamlessly
+/// rewrite to `logical_peer` the instant Viewer promotes!
+pub fn spawn_probe_responder(
+    mux: MuxHandle,
+    mut probe_rx: mpsc::Receiver<DemuxPacket>,
+    probe_key: [u8; 32],
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(pkt) = probe_rx.recv().await {
+            let Some((kind, nonce)) = verify_probe(&pkt.data, &probe_key) else {
+                continue;
+            };
+            if kind == PROBE_KIND_PING {
+                mux.register_known_direct(pkt.from);
+                let pong = build_probe(PROBE_KIND_PONG, nonce, &probe_key);
+                let _ = mux.send_raw(&pong, pkt.from).await;
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mux::{bind_mux_socket, RELAY_VIRTUAL_PEER_V4};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn migration_controller_enforces_exponential_schedule_and_3_consecutive_wins() {
+        let mut ctrl = PathMigrationController::new(PathMigrationConfig::default());
+        assert_eq!(ctrl.next_probe_interval(), Duration::from_secs(10));
+        assert_eq!(ctrl.next_probe_interval(), Duration::from_secs(30));
+        assert_eq!(ctrl.next_probe_interval(), Duration::from_secs(60));
+        assert_eq!(ctrl.next_probe_interval(), Duration::from_secs(60));
+
+        let peer: SocketAddr = "198.51.100.10:50000".parse().unwrap();
+        assert_eq!(ctrl.record_probe_win(peer), None);
+        assert_eq!(ctrl.record_probe_win(peer), None);
+        // Miss resets streak!
+        ctrl.record_probe_miss();
+        assert_eq!(ctrl.record_probe_win(peer), None);
+        assert_eq!(ctrl.record_probe_win(peer), None);
+        // 3rd consecutive win triggers promotion!
+        assert_eq!(ctrl.record_probe_win(peer), Some(peer));
+    }
+
+    #[tokio::test]
+    async fn migration_controller_triggers_unilateral_rescue_and_mbb_escalation() {
+        let (_mux_sock, mux, _ch) = bind_mux_socket(0).unwrap();
+        let relay = RelayRoute {
+            server_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 44399),
+            session_token: [0xAB; 16],
+            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+        };
+        let p2p_addr: SocketAddr = "127.0.0.1:44401".parse().unwrap();
+        mux.set_logical_peer_alias(
+            RELAY_VIRTUAL_PEER_V4,
+            PhysicalTarget::Direct(p2p_addr),
+            Some(relay.clone()),
+        );
+
+        let mut ctrl = PathMigrationController::new(PathMigrationConfig {
+            blackhole_rescue_after: Duration::from_millis(40),
+            make_before_break_after: Duration::from_millis(120),
+            ..Default::default()
+        });
+        assert_eq!(ctrl.evaluate_health(&mux), MigrationAction::None);
+
+        // Idle link (zero outbound TX) MUST NOT falsely trigger blackhole rescue even after 60ms!
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            ctrl.evaluate_health(&mux),
+            MigrationAction::None,
+            "idle static desktop must NEVER falsely trigger P2P blackhole Relay rescue"
+        );
+
+        // Now outbound QUIC traffic starts (`mark_outbound_tx`) with zero inbound replies -> blackhole!
+        mux.mark_outbound_tx();
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        match ctrl.evaluate_health(&mux) {
+            MigrationAction::UnilateralRelayRescue { relay: r, epoch } => {
+                assert_eq!(r, relay);
+                assert_eq!(epoch, 1);
+            }
+            other => panic!("expected UnilateralRelayRescue, got {other:?}"),
+        }
+        assert!(matches!(
+            mux.alias_snapshot().unwrap().active,
+            PhysicalTarget::UdpRelay(_)
+        ));
+
+        // If silence continues past make_before_break_after -> escalates to Make-Before-Break!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(matches!(
+            ctrl.evaluate_health(&mux),
+            MigrationAction::TriggerMakeBeforeBreakReconnect { .. }
+        ));
+    }
+}

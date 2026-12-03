@@ -579,6 +579,55 @@ pub fn gather_physical_candidates(local_port: u16) -> Vec<Candidate> {
     out
 }
 
+/// Phase 2.3: Physical IPv4 NIC with its directed subnet broadcast address for zero-Hub LAN discovery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhysicalLanNic {
+    pub name: String,
+    pub ip: Ipv4Addr,
+    pub broadcast: Ipv4Addr,
+}
+
+/// Computes directed subnet broadcast `ip | !netmask` (falls back to `/24` if mask is 0 or host-only).
+pub fn compute_subnet_broadcast(ip: Ipv4Addr, netmask: Ipv4Addr) -> Ipv4Addr {
+    let mask_u32 = u32::from(netmask);
+    let ip_u32 = u32::from(ip);
+    if mask_u32 == 0 || mask_u32 == u32::MAX {
+        Ipv4Addr::from((ip_u32 & 0xFFFF_FF00) | 0x0000_00FF)
+    } else {
+        Ipv4Addr::from(ip_u32 | !mask_u32)
+    }
+}
+
+/// Enumerates all physical private IPv4 NICs and their directed subnet broadcast addresses,
+/// strictly filtering out WSL2, Hyper-V, Docker, Clash/Mihomo TUN, and virtual adapters.
+pub fn gather_physical_lan_broadcast_nics() -> Vec<PhysicalLanNic> {
+    let Ok(ifaces) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for iface in ifaces {
+        if iface.is_loopback() || !is_physical_interface(&iface.name) {
+            continue;
+        }
+        if let if_addrs::IfAddr::V4(v4_if) = iface.addr {
+            if is_filtered_virtual_v4(v4_if.ip) || !is_private_v4(v4_if.ip) {
+                continue;
+            }
+            let broadcast = v4_if
+                .broadcast
+                .unwrap_or_else(|| compute_subnet_broadcast(v4_if.ip, v4_if.netmask));
+            if !out.iter().any(|n: &PhysicalLanNic| n.ip == v4_if.ip) {
+                out.push(PhysicalLanNic {
+                    name: iface.name,
+                    ip: v4_if.ip,
+                    broadcast,
+                });
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

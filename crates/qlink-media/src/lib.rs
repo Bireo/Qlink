@@ -6,5 +6,6 @@
 pub mod audio;
 pub mod fec;
 pub mod governor;
+pub mod pacer;
 pub mod pipeline;
 pub mod telemetry;

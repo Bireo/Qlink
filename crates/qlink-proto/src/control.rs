@@ -357,6 +357,21 @@ pub struct HostStatus {
     pub hw_cursor_omitted_active: bool,
 }
 
+/// Phase 2.2: Coordinates seamless Relay <-> P2P physical path promotion on an existing QUIC session.
+#[derive(Clone, PartialEq, Message)]
+pub struct SwitchPath {
+    #[prost(uint64, tag = "1")]
+    pub epoch: u64,
+    /// 0 = Lan, 1 = Direct, 2 = P2p, 3 = RelayUdp, 4 = RelayWs
+    #[prost(uint32, tag = "2")]
+    pub route_kind: u32,
+    #[prost(string, tag = "3")]
+    pub peer_addr: String,
+    /// Dual-send overlap window in milliseconds (default 200ms).
+    #[prost(uint32, tag = "4")]
+    pub overlap_ms: u32,
+}
+
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum ControlPayload {
     #[prost(message, tag = "10")]
@@ -383,6 +398,8 @@ pub enum ControlPayload {
     HostCommand(HostCommand),
     #[prost(message, tag = "21")]
     HostStatus(HostStatus),
+    #[prost(message, tag = "22")]
+    SwitchPath(SwitchPath),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -391,7 +408,7 @@ pub struct ControlMessage {
     pub seq: u64,
     #[prost(uint64, tag = "2")]
     pub ts_ms: u64,
-    #[prost(oneof = "ControlPayload", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21")]
+    #[prost(oneof = "ControlPayload", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22")]
     pub payload: Option<ControlPayload>,
 }
 

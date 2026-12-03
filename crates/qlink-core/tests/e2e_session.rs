@@ -953,3 +953,518 @@ async fn red_team_ultra_stress_relay_assist_fps_latency_quality_churn() {
 
     host_agent.abort();
 }
+
+/// Phase 2.2 Red-Team Ultra-Stress E2E:
+/// 1. Starts live E2EE QUIC video session over Pure UDP Relay (`RELAY_VIRTUAL_PEER_V4`).
+/// 2. Promotes LIVE Relay -> Direct P2P via 3 consecutive verified HMAC probes + `SwitchPath` +
+///    200ms dual-send overlap + `Governor::on_path_switched()` with ZERO QUIC drop & `< 150ms` gap!
+/// 3. Physically BLACKHOLES the active Direct P2P path (ZERO signaling!) and verifies Viewer's
+///    `PathMigrationController` (>400ms) + Host's `MuxUdpSocket` unilaterally self-rescue back onto
+///    UDP Relay via authenticated `[0x03 | token]` envelope WITHOUT dropping the QUIC stream!
+/// 4. Verifies Make-Before-Break dual-QUIC hot takeover opens a fresh session & receives IDR BEFORE
+///    tearing down the stalled session!
+#[tokio::test]
+async fn red_team_phase2_live_quic_relay_to_p2p_promotion_blackhole_self_rescue_and_mbb() {
+    use qlink_net::mux::PhysicalTarget;
+    use std::net::SocketAddr;
+    use std::time::Instant;
+
+    let (bound, _hub_handles) = start_hub(HubArgs {
+        ws_bind: "127.0.0.1:0".parse().unwrap(),
+        stun_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_bind: "127.0.0.1:0".parse().unwrap(),
+        public_host: "127.0.0.1".into(),
+        relay_max_mbps: 200,
+    })
+    .await
+    .expect("start hub");
+    let hub_ws_url = format!("ws://{}/ws", bound.ws_addr);
+
+    let host_id = DeviceIdentity::generate();
+    let viewer_id = DeviceIdentity::generate();
+    let (peer_tx, mut peer_rx) = mpsc::channel(4);
+    let host_agent = tokio::spawn(run_host_agent(
+        host_id.clone(),
+        HostAgentConfig {
+            hub_ws_url: hub_ws_url.clone(),
+            hostname: "phase2-migration-host".into(),
+            os_name: "windows".into(),
+            p2p_grace: Duration::from_millis(800),
+        },
+        peer_tx,
+    ));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Stage A: Connect via Pure UDP Relay (force_relay=true) so session begins on RELAY_VIRTUAL_PEER_V4!
+    let mut viewer = ViewerSession::connect(
+        &viewer_id,
+        ViewerConnectOptions {
+            hub_ws_url: hub_ws_url.clone(),
+            stun_addr: Some(bound.stun_addr),
+            target_device_id: host_id.device_id.clone(),
+            force_relay: true,
+            p2p_grace: Duration::from_millis(800),
+        },
+    )
+    .await
+    .expect("initial Pure UDP Relay connect must succeed");
+    let host_peer = tokio::time::timeout(Duration::from_secs(5), peer_rx.recv())
+        .await
+        .unwrap()
+        .expect("host must accept initial Relay peer");
+
+    assert!(viewer.path.route.is_relay());
+    assert!(matches!(
+        viewer.mux_handle().alias_snapshot().unwrap().active,
+        PhysicalTarget::UdpRelay(_)
+    ));
+    assert!(matches!(
+        host_peer.mux_handle().alias_snapshot().unwrap().active,
+        PhysicalTarget::UdpRelay(_)
+    ));
+
+    let video_sender = host_peer.video_sender();
+    let mut video_rx = viewer.take_video_rx();
+    let payload_kf = vec![0x5Au8; 16 * 1024];
+    let payload_pf = vec![0xA5u8; 6 * 1024];
+
+    // Confirm baseline video frames flow over Pure UDP Relay
+    for fid in 1..=5u32 {
+        video_sender
+            .send_video_frame_paced(
+                if fid == 1 { &payload_kf } else { &payload_pf },
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id: fid,
+                    rtp_ts_90k: fid * 1500,
+                    keyframe: fid == 1,
+                    new_frame: true,
+                },
+            )
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(2), video_rx.recv())
+            .await
+            .unwrap()
+            .expect("relay baseline frame must arrive");
+        assert_eq!(got.frame_id, fid);
+    }
+
+    // Stage B: LIVE Relay -> Direct P2P Hot Promotion (3 consecutive HMAC probes + 200ms dual-send + SwitchPath!)
+    let host_direct_addr = SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        host_peer.mux_handle().local_addr().port(),
+    );
+    let t_promo = Instant::now();
+    let promoted = viewer
+        .try_promote_relay_to_p2p_now(&[host_direct_addr], Duration::from_millis(250))
+        .await
+        .expect("promotion probe must not error");
+    let (promoted_addr, epoch) = promoted.expect("3 consecutive HMAC probes must promote Relay -> Direct P2P!");
+    let promo_ms = t_promo.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(promoted_addr.port(), host_direct_addr.port());
+    assert!(epoch >= 1);
+
+    // Wait briefly for Host control reader to process SwitchPath & flip Host alias too
+    let switch_deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < switch_deadline {
+        if matches!(
+            host_peer.mux_handle().alias_snapshot().unwrap().active,
+            PhysicalTarget::Direct(_)
+        ) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        matches!(
+            viewer.mux_handle().alias_snapshot().unwrap().active,
+            PhysicalTarget::Direct(_)
+        ),
+        "Viewer alias must be Direct P2P after promotion"
+    );
+    assert!(
+        matches!(
+            host_peer.mux_handle().alias_snapshot().unwrap().active,
+            PhysicalTarget::Direct(_)
+        ),
+        "Host alias must be Direct P2P after SwitchPath"
+    );
+
+    // Stream 20 frames across and past the 200ms dual-send overlap window -> ZERO disconnect, <150ms gap!
+    let mut max_gap_ms = 0.0f64;
+    let mut prev_rx = Instant::now();
+    for fid in 6..=25u32 {
+        video_sender
+            .send_video_frame_paced(
+                if fid == 6 { &payload_kf } else { &payload_pf },
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id: fid,
+                    rtp_ts_90k: fid * 1500,
+                    keyframe: fid == 6,
+                    new_frame: true,
+                },
+            )
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(2), video_rx.recv())
+            .await
+            .unwrap()
+            .expect("promoted P2P frame must arrive seamlessly");
+        let gap = prev_rx.elapsed().as_secs_f64() * 1000.0;
+        if fid > 6 {
+            max_gap_ms = max_gap_ms.max(gap);
+        }
+        prev_rx = Instant::now();
+        assert_eq!(got.frame_id, fid);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        max_gap_ms < 150.0,
+        "Relay -> P2P hot promotion interruption must stay < 150ms (got {max_gap_ms:.1}ms)"
+    );
+
+    // Stage C: Physically BLACKHOLE the active Direct P2P path (ZERO signaling!)
+    // Wait until the 200ms promotion overlap window is definitely expired, then point BOTH sides'
+    // Direct target to an unreachable blackhole UDP port so Direct P2P drops 100% of packets!
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let blackhole_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let blackhole_addr = blackhole_sock.local_addr().unwrap();
+    viewer
+        .mux_handle()
+        .switch_alias_with_dual_send(PhysicalTarget::Direct(blackhole_addr), Duration::ZERO);
+    host_peer
+        .mux_handle()
+        .switch_alias_with_dual_send(PhysicalTarget::Direct(blackhole_addr), Duration::ZERO);
+
+    let t_blackhole = Instant::now();
+    // Keep Host sending periodic keyframes/frames while Viewer's >400ms watchdog triggers unilateral
+    // Token self-rescue and Host's MuxUdpSocket automatically flips back to Relay on inbound 0x03!
+    let mut rescued_frame_id = None;
+    let rescue_deadline = Instant::now() + Duration::from_millis(2000);
+    let mut next_fid = 26u32;
+    while Instant::now() < rescue_deadline {
+        let _ = video_sender
+            .send_video_frame_paced(
+                &payload_kf,
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id: next_fid,
+                    rtp_ts_90k: next_fid * 1500,
+                    keyframe: true,
+                    new_frame: true,
+                },
+            )
+            .await;
+        next_fid += 1;
+        // Also send a tiny viewer mouse datagram so Viewer transmits an authenticated [0x03 | token | quic]
+        // the instant Viewer's 400ms blackhole watchdog flips Viewer back to UDP Relay!
+        let _ = viewer.send_mouse_abs_fast(0.5, 0.5);
+
+        if let Ok(Some(frame)) = tokio::time::timeout(Duration::from_millis(45), video_rx.recv()).await {
+            if frame.frame_id >= 26
+                && matches!(
+                    viewer.mux_handle().alias_snapshot().unwrap().active,
+                    PhysicalTarget::UdpRelay(_)
+                )
+                && matches!(
+                    host_peer.mux_handle().alias_snapshot().unwrap().active,
+                    PhysicalTarget::UdpRelay(_)
+                )
+            {
+                rescued_frame_id = Some(frame.frame_id);
+                break;
+            }
+        }
+    }
+    let rescue_ms = t_blackhole.elapsed().as_secs_f64() * 1000.0;
+    let host_alias_after = host_peer.mux_handle().alias_snapshot().unwrap();
+    let viewer_alias_after = viewer.mux_handle().alias_snapshot().unwrap();
+    println!(
+        "[PHASE 2.2 HOT-MIGRATION] relay->p2p_promo={promo_ms:.1}ms max_gap={max_gap_ms:.1}ms blackhole_unilateral_rescue={rescue_ms:.1}ms rescued_fid={rescued_frame_id:?} host_auto_rescued={} viewer_rescued={}",
+        host_alias_after.rescued_to_relay, viewer_alias_after.rescued_to_relay
+    );
+    assert!(
+        rescued_frame_id.is_some(),
+        "Live QUIC session must unilaterally self-rescue back onto UDP Relay without dropping! (host={:?}, viewer={:?})",
+        host_alias_after.active,
+        viewer_alias_after.active
+    );
+    assert!(
+        host_alias_after.rescued_to_relay && viewer_alias_after.rescued_to_relay,
+        "Both Viewer watchdog and Host inbound 0x03 Token auto-flip must engage with zero signaling"
+    );
+    assert!(
+        rescue_ms < 1200.0,
+        "Unilateral blackhole self-rescue must converge rapidly (400ms detect + rescue), took {rescue_ms:.1}ms"
+    );
+    assert!(
+        viewer.conn.close_reason().is_none(),
+        "Original QUIC connection must stay 100% alive across promotion + blackhole rescue"
+    );
+
+    // Stage D: Make-Before-Break dual-QUIC hot takeover (open replacement QUIC & verify first IDR BEFORE closing old!)
+    let mut replacement = ViewerSession::connect(
+        &viewer_id,
+        ViewerConnectOptions {
+            hub_ws_url: hub_ws_url.clone(),
+            stun_addr: Some(bound.stun_addr),
+            target_device_id: host_id.device_id.clone(),
+            force_relay: false,
+            p2p_grace: Duration::from_millis(800),
+        },
+    )
+    .await
+    .expect("Make-Before-Break replacement QUIC must connect while old session is still open");
+    let replacement_host = tokio::time::timeout(Duration::from_secs(5), peer_rx.recv())
+        .await
+        .unwrap()
+        .expect("Host must accept Make-Before-Break replacement session");
+    replacement_host
+        .send_video_frame(
+            &payload_kf,
+            FrameMeta {
+                codec: 2,
+                display_index: 0,
+                frame_id: 1,
+                rtp_ts_90k: 1500,
+                keyframe: true,
+                new_frame: true,
+            },
+        )
+        .unwrap();
+    let mbb_first = tokio::time::timeout(Duration::from_secs(2), replacement.recv_video_frame())
+        .await
+        .unwrap()
+        .expect("Replacement QUIC must deliver first IDR BEFORE tearing down old session");
+    assert_eq!(mbb_first.frame_id, 1);
+    assert!(
+        viewer.conn.close_reason().is_none(),
+        "Old session was still alive until replacement delivered first IDR (true Make-Before-Break!)"
+    );
+
+    viewer.close();
+    host_peer.close();
+    replacement.close();
+    replacement_host.close();
+    host_agent.abort();
+}
+
+/// Phase 2.3 Red-Team Ultra-Stress E2E:
+/// - ZERO `qlink-hub` running!
+/// - Multi-NIC HMAC-blinded LAN discovery resolves same-account peer in `< 500ms`.
+/// - Wire-capture privacy audit proves ZERO plaintext `device_id` / `account_secret` / `assist_code`
+///   and non-repeatable fresh CSPRNG nonces.
+/// - Manual `LAN IP:Port + Assist Code` rejects wrong code, accepts valid code, unlocks **DF-PMTU 1410B**
+///   live over QUIC, and streams 40/40 `0x11` video frames + 20/20 fast discrete inputs with 0% loss!
+#[tokio::test]
+async fn red_team_phase2_zero_hub_blinded_lan_discovery_privacy_audit_manual_direct_and_df_pmtu_1410() {
+    use qlink_core::host::HostDirectLanListener;
+    use qlink_media::fec::FrameTelemetryV2;
+    use qlink_net::lan_discovery::{
+        build_blinded_beacon, derive_lan_account_key, discover_lan_peers, parse_direct_lan_target,
+        LAN_BEACON_LEN, LAN_KIND_QUERY,
+    };
+    use qlink_proto::control::KeyEvent;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::time::Instant;
+
+    let host_id = DeviceIdentity::generate();
+    let viewer_id = DeviceIdentity::generate();
+    let account_secret = b"qlink-phase2-zero-hub-offline-account-secret-2026".to_vec();
+    let assist_code = "QLK-8899".to_string();
+
+    let (peer_tx, mut peer_rx) = mpsc::channel(4);
+    let listener = HostDirectLanListener::bind(
+        host_id.clone(),
+        0,
+        Some(account_secret.clone()),
+        Some(0),
+        Ipv4Addr::LOCALHOST,
+        assist_code.clone(),
+        peer_tx,
+    )
+    .await
+    .expect("zero-Hub HostDirectLanListener must bind cleanly");
+
+    let host_quic_port = listener.local_quic_addr().port();
+    let disc_port = listener.discovery_addr().unwrap().port();
+    let disc_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), disc_port);
+
+    // 1. Privacy Wire-Capture Audit: capture raw UDP beacon replies directly off the wire!
+    let sniffer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let acct_key = derive_lan_account_key(&account_secret);
+    let q1 = build_blinded_beacon(&acct_key, LAN_KIND_QUERY, 0);
+    let q2 = build_blinded_beacon(&acct_key, LAN_KIND_QUERY, 0);
+    assert_ne!(q1, q2, "consecutive query beacons must have unlinkable fresh nonces");
+
+    sniffer.send_to(&q1, disc_target).await.unwrap();
+    let mut cap1 = [0u8; 128];
+    let (n1, _) = tokio::time::timeout(Duration::from_millis(300), sniffer.recv_from(&mut cap1))
+        .await
+        .unwrap()
+        .unwrap();
+    sniffer.send_to(&q2, disc_target).await.unwrap();
+    let mut cap2 = [0u8; 128];
+    let (n2, _) = tokio::time::timeout(Duration::from_millis(300), sniffer.recv_from(&mut cap2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n1, LAN_BEACON_LEN);
+    assert_eq!(n2, LAN_BEACON_LEN);
+    assert_ne!(&cap1[..n1], &cap2[..n2], "advertiser ANNOUNCE must rotate nonce every reply");
+    for forbidden in [
+        host_id.device_id.as_bytes(),
+        account_secret.as_slice(),
+        assist_code.as_bytes(),
+    ] {
+        assert!(
+            !cap1[..n1].windows(4).any(|w| forbidden.windows(4).any(|f| w == f)),
+            "captured LAN beacon leaked plaintext bytes!"
+        );
+    }
+
+    // 2. Zero-Hub same-account discovery completes in < 500ms; wrong account sees nothing
+    let wrong_peers = discover_lan_peers(
+        b"wrong-account-key",
+        disc_port,
+        Duration::from_millis(120),
+        &[disc_target],
+    )
+    .await
+    .unwrap();
+    assert!(wrong_peers.is_empty());
+
+    let t_disc = Instant::now();
+    let found = discover_lan_peers(
+        &account_secret,
+        disc_port,
+        Duration::from_millis(450),
+        &[disc_target],
+    )
+    .await
+    .unwrap();
+    let disc_ms = t_disc.elapsed().as_secs_f64() * 1000.0;
+    assert!(disc_ms < 500.0, "Zero-Hub discovery must finish < 500ms, took {disc_ms:.1}ms");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].quic_addr.port(), host_quic_port);
+
+    // 3. Manual LAN IP:Port + Assist Code: wrong assist code MUST be rejected!
+    let bad_target = parse_direct_lan_target(&format!("127.0.0.1:{host_quic_port}"), "WRONG-999").unwrap();
+    let bad_viewer = ViewerSession::connect_direct_lan(&viewer_id, bad_target)
+        .await
+        .expect("QUIC transport opens before server closes on bad auth");
+    // Host must reject and close the connection without delivering a HostPeer!
+    let closed_reason = tokio::time::timeout(Duration::from_millis(500), bad_viewer.conn.closed()).await;
+    assert!(closed_reason.is_ok(), "wrong assist code must be immediately closed by Host");
+    assert!(peer_rx.try_recv().is_err(), "rejected peer must never enter HostPeer queue");
+
+    // 4. Valid Zero-Hub Direct LAN Connect + DF-PMTU 1410B + 40/40 Video + 20/20 Ordered Input!
+    let t_conn = Instant::now();
+    let good_target = parse_direct_lan_target(&format!("127.0.0.1:{host_quic_port}"), &assist_code).unwrap();
+    let mut viewer = ViewerSession::connect_direct_lan(&viewer_id, good_target)
+        .await
+        .expect("valid Zero-Hub Direct LAN connect must succeed");
+    let mut host_peer = tokio::time::timeout(Duration::from_secs(2), peer_rx.recv())
+        .await
+        .unwrap()
+        .expect("Host must accept authenticated Direct LAN peer");
+    let conn_ms = t_conn.elapsed().as_secs_f64() * 1000.0;
+    let negotiated_mtu = host_peer.max_shard_payload();
+    assert!(
+        (1380..=qlink_net::pmtu::PMTU_VERIFIED_SHARD_PAYLOAD).contains(&negotiated_mtu),
+        "DF-PMTU verified LAN QUIC must unlock ~1400..1410B shard payload (got {negotiated_mtu}B)"
+    );
+
+    let _input_acc = host_peer.spawn_input_v2_acceptor();
+    viewer.enable_fast_input_v2().await.unwrap();
+    let mut fast_in_rx = host_peer.take_fast_input_rx();
+    let sender = host_peer.video_sender();
+    let mut video_rx = viewer.take_video_rx();
+
+    // Send 40 v2 `0x11` frames using 1410B shards + 20 discrete keys concurrently
+    let kf = vec![0x3Cu8; 60 * 1024];
+    let pf = vec![0xC3u8; 18 * 1024];
+    for i in 0..20u32 {
+        viewer
+            .send_input(InputEvent {
+                event: Some(InputKind::Key(KeyEvent {
+                    vk_code: 0x41 + (i % 26),
+                    scan_code: 0x1E,
+                    pressed: i % 2 == 0,
+                    extended: false,
+                    input_seq: 0,
+                })),
+            })
+            .await
+            .unwrap();
+    }
+    let mut rx_frames = 0u32;
+    for fid in 1..=40u32 {
+        let is_kf = fid == 1 || fid % 20 == 0;
+        let shards = sender
+            .send_video_frame_v2_paced(
+                if is_kf { &kf } else { &pf },
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id: fid,
+                    rtp_ts_90k: fid * 1500,
+                    keyframe: is_kf,
+                    new_frame: true,
+                },
+                FrameTelemetryV2 {
+                    protocol_v2: true,
+                    extra_flags: 0x20,
+                    cap_delta_10us: 120,
+                    enc_delta_10us: 260,
+                    send_ts_ms_low: fid as u16,
+                },
+            )
+            .await
+            .unwrap();
+        if is_kf {
+            // 60KB @ ~1394B shard + 18% startup IDR FEC = 45 data + 9 parity = 54 shards (vs 67 shards at 1100B = -19.4%!)
+            assert!(shards <= 56, "DF-PMTU must cut 60KB IDR shard count vs 67@1100B (got {shards})");
+        }
+        let got = tokio::time::timeout(Duration::from_secs(2), video_rx.recv())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "Zero-Hub LAN timeout on fid={fid} shards={shards} negotiated_mtu={negotiated_mtu} host_max_dg={:?} viewer_max_dg={:?} pacer_stats={:?} host_closed={:?} viewer_closed={:?}",
+                    host_peer.conn.max_datagram_size(),
+                    viewer.conn.max_datagram_size(),
+                    host_peer.pacer_stats(),
+                    host_peer.conn.close_reason(),
+                    viewer.conn.close_reason(),
+                )
+            })
+            .expect("Zero-Hub LAN frame must arrive intact");
+        assert_eq!(got.frame_id, fid);
+        assert!(got.protocol_v2);
+        rx_frames += 1;
+    }
+
+    let mut rx_keys = 0u32;
+    while rx_keys < 20 {
+        let ev = tokio::time::timeout(Duration::from_secs(2), fast_in_rx.recv())
+            .await
+            .unwrap()
+            .expect("fast input must arrive over Zero-Hub Direct LAN");
+        assert!(matches!(ev.event, Some(InputKind::Key(_))));
+        rx_keys += 1;
+    }
+
+    println!(
+        "[PHASE 2.3 ZERO-HUB LAN + DF-PMTU] discovery={disc_ms:.1}ms direct_connect={conn_ms:.1}ms df_pmtu_shard={negotiated_mtu}B frames={rx_frames}/40 keys={rx_keys}/20"
+    );
+    assert_eq!(rx_frames, 40);
+    assert_eq!(rx_keys, 20);
+    viewer.close();
+    host_peer.close();
+    drop(listener);
+}

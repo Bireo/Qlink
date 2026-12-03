@@ -7,13 +7,17 @@
 //! Receiving ANY `K` shards out of `K + M` reconstructs the full frame in 0 RTT!
 
 use bytes::Bytes;
-use qlink_proto::media::{VideoShardHeader, FLAG_KEYFRAME, FLAG_NEW_FRAME};
+use qlink_proto::media::{NackShardsDatagram, VideoShardHeader, FLAG_KEYFRAME, FLAG_NEW_FRAME};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 /// Max payload per shard (even number; + 22-byte header = 1122 bytes, safely below 1200-byte QUIC MTU
 /// while cutting UDP/QUIC PPS & encryption header overhead by ~15% on LAN and cross-network P2P).
 pub const MAX_SHARD_PAYLOAD: usize = 1100;
+/// Safe fallback shard payload when LAN DF-PMTU probe fails (1140B + 28B v2 header = 1168B < 1200B QUIC MTU).
+pub const SAFE_FALLBACK_SHARD_PAYLOAD: usize = 1140;
+/// Verified LAN DF-PMTU shard payload (1410B + 28B v2 header = 1438B < 1500B Ethernet MTU, ~20% fewer shards).
+pub const LAN_PMTU_SHARD_PAYLOAD: usize = 1410;
 /// Maximum shards per frame supported by this framing (prevents OOM from malformed headers).
 pub const MAX_TOTAL_SHARDS: usize = 2048;
 /// Reassembly timeout for P-frames before declaring a frame unrecoverable and requesting IDR.
@@ -25,6 +29,8 @@ const KEYFRAME_EXPIRE: Duration = Duration::from_millis(320);
 const REORDER_GRACE: Duration = Duration::from_millis(12);
 /// Maximum number of completed newer P-frames held while an older keyframe or P-frame finishes.
 const MAX_DEFERRED_P_FRAMES: usize = 6;
+/// Strict R9 RTT threshold above which P-frame NACK is suppressed (only IDR keyframe NACK allowed).
+pub const PFRAME_NACK_MAX_RTT_MS: f64 = 40.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct FrameMeta {
@@ -47,10 +53,20 @@ pub struct FrameTelemetryV2 {
     pub send_ts_ms_low: u16,
 }
 
-/// Computes `(data_shards, parity_shards, shard_len)` for a frame.
+/// Computes `(data_shards, parity_shards, shard_len)` for a frame using default `MAX_SHARD_PAYLOAD`.
 pub fn plan_shards(frame_len: usize, parity_ratio: f32) -> (usize, usize, usize) {
+    plan_shards_with_mtu(frame_len, parity_ratio, MAX_SHARD_PAYLOAD)
+}
+
+/// Computes `(data_shards, parity_shards, shard_len)` for a frame with an explicit negotiated shard payload ceiling.
+pub fn plan_shards_with_mtu(
+    frame_len: usize,
+    parity_ratio: f32,
+    max_shard_payload: usize,
+) -> (usize, usize, usize) {
+    let clamped_mtu = (max_shard_payload.clamp(512, 1420)) & !1;
     let effective_len = frame_len.max(2);
-    let data_shards = effective_len.div_ceil(MAX_SHARD_PAYLOAD).max(1);
+    let data_shards = effective_len.div_ceil(clamped_mtu).max(1);
     let raw_shard_len = effective_len.div_ceil(data_shards).max(2);
     // reed-solomon-simd requires shard byte length to be an even non-zero multiple of 2.
     let shard_len = if raw_shard_len % 2 == 1 {
@@ -79,10 +95,21 @@ pub fn encode_frame_v2(
     v2: FrameTelemetryV2,
     parity_ratio: f32,
 ) -> Result<Vec<Bytes>, String> {
+    encode_frame_v2_with_mtu(frame, meta, v2, parity_ratio, MAX_SHARD_PAYLOAD)
+}
+
+/// Encodes one compressed video frame with optional v2 `0x11` telemetry and DF-PMTU shard payload size.
+pub fn encode_frame_v2_with_mtu(
+    frame: &[u8],
+    meta: FrameMeta,
+    v2: FrameTelemetryV2,
+    parity_ratio: f32,
+    max_shard_payload: usize,
+) -> Result<Vec<Bytes>, String> {
     if frame.is_empty() {
         return Err("cannot FEC-encode an empty frame".into());
     }
-    let (k, m, shard_len) = plan_shards(frame.len(), parity_ratio);
+    let (k, m, shard_len) = plan_shards_with_mtu(frame.len(), parity_ratio, max_shard_payload);
     if k + m > MAX_TOTAL_SHARDS {
         return Err(format!("frame too large for FEC ({k}+{m} shards)"));
     }
@@ -156,12 +183,18 @@ pub struct FecOutput {
     pub dropped_frames: u32,
     pub fec_recovered_shards: u32,
     pub need_idr: bool,
+    /// Phase 2.1: Time-budget gated selective shard NACK datagrams (`0x24`, 14 bytes each).
+    pub nack_requests: Vec<NackShardsDatagram>,
 }
 
 struct FrameAssembly {
     meta: VideoShardHeader,
     shard_len: usize,
     created_at: Instant,
+    last_shard_at: Instant,
+    highest_shard_seen: usize,
+    nack_sent_at: Option<Instant>,
+    nack_rounds: u8,
     data: BTreeMap<usize, Bytes>,
     parity: BTreeMap<usize, Bytes>,
 }
@@ -173,6 +206,8 @@ struct FrameAssembly {
 ///   NEVER evicts the pending keyframe (preventing infinite IDR loss spirals over Wi-Fi/5G).
 /// - Short out-of-order P-frame arrivals (within `REORDER_GRACE`) are reordered cleanly.
 /// - A newly completed keyframe immediately supersedes all older incomplete/deferred frames.
+/// - Phase 2.1: Emits strict R9 time-budget gated `0x24` selective shard NACKs for low-RTT P-frames
+///   (`< 40ms`) and high-value IDR keyframes (`2.5×RTT`), never wasting bandwidth on unrescuable frames.
 pub struct FecDecoder {
     pending: BTreeMap<u32, FrameAssembly>,
     deferred_p_frames: BTreeMap<u32, (ReconstructedFrame, Instant)>,
@@ -181,8 +216,10 @@ pub struct FecDecoder {
     /// dependent P-frame is dropped until a complete IDR keyframe resets the reference chain.
     /// Eliminates H.264 macroblock garbling / green corruption ("画面乱码") on all 3 platforms!
     broken_chain: bool,
-    /// RTT-adaptive reorder grace window (12ms on LAN, up to 35ms on WAN/5G P2P).
+    /// RTT-adaptive reorder grace window (12ms on LAN, up to 50ms on WAN/5G P2P).
     reorder_grace: Duration,
+    /// Live smoothed RTT in milliseconds (0.0 when unknown).
+    rtt_ms: f64,
 }
 
 impl Default for FecDecoder {
@@ -199,16 +236,121 @@ impl FecDecoder {
             last_completed_frame: None,
             broken_chain: false,
             reorder_grace: REORDER_GRACE,
+            rtt_ms: 0.0,
         }
     }
 
-    /// Updates the reorder grace window from live QUIC RTT so cross-network P2P/5G jitter
-    /// (15–50ms) never triggers spurious reference-chain breaks and IDR storms.
+    /// Updates the reorder grace window and R9 NACK time-budget gate from live QUIC RTT so cross-network
+    /// P2P/5G jitter never triggers spurious reference-chain breaks or wasteful high-RTT P-frame NACKs.
     pub fn set_rtt_ms(&mut self, rtt_ms: f64) {
         if rtt_ms.is_finite() && rtt_ms >= 0.0 {
-            let ms = (rtt_ms * 0.25).clamp(REORDER_GRACE.as_millis() as f64, 50.0) as u64;
+            self.rtt_ms = rtt_ms;
+            let ms = (rtt_ms * 0.28).clamp(REORDER_GRACE.as_millis() as f64, 50.0) as u64;
             self.reorder_grace = Duration::from_millis(ms);
         }
+    }
+
+    fn keyframe_expire_limit(&self) -> Duration {
+        KEYFRAME_EXPIRE
+    }
+
+    fn pframe_effective_grace(&self, assembly: &FrameAssembly) -> Duration {
+        if assembly.nack_sent_at.is_some() && self.rtt_ms > 0.0 && self.rtt_ms < PFRAME_NACK_MAX_RTT_MS {
+            let nack_ms = (self.rtt_ms * 1.65).clamp(self.reorder_grace.as_millis() as f64, 60.0) as u64;
+            Duration::from_millis(nack_ms)
+        } else {
+            self.reorder_grace
+        }
+    }
+
+    /// Strict R9 Time-Budget Gate: builds a 14B `0x24` NACK only when the retransmitted shard can arrive
+    /// in time to save the frame.
+    fn maybe_build_nack(
+        assembly: &mut FrameAssembly,
+        now: Instant,
+        rtt_ms: f64,
+        reorder_grace: Duration,
+        force_tail_check: bool,
+    ) -> Option<NackShardsDatagram> {
+        let max_rounds = if rtt_ms < 10.0 { 3 } else { 2 };
+        if !rtt_ms.is_finite() || rtt_ms <= 0.0 || assembly.nack_rounds >= max_rounds {
+            return None;
+        }
+        let k = usize::from(assembly.meta.data_shards);
+        let m = usize::from(assembly.meta.parity_shards);
+        let total_received = assembly.data.len() + assembly.parity.len();
+        if total_received >= k {
+            return None;
+        }
+        let is_kf = assembly.meta.is_keyframe();
+
+        // Cooldown between NACK rounds for the same frame (~1.1 RTT, clamped 4..35ms so LAN 2nd-round tail rescue works!).
+        let cooldown = Duration::from_secs_f64((rtt_ms * 1.1).clamp(4.0, 35.0) / 1000.0);
+        if assembly
+            .nack_sent_at
+            .is_some_and(|t| now.saturating_duration_since(t) < cooldown)
+        {
+            return None;
+        }
+
+        // R9 Time-Budget Gate:
+        let age_ms = now.saturating_duration_since(assembly.created_at).as_secs_f64() * 1000.0;
+        let predicted_arrival_ms = age_ms + rtt_ms * 1.2;
+        if is_kf {
+            let kf_budget_ms = (rtt_ms * 2.5).max(KEYFRAME_EXPIRE.as_millis() as f64);
+            if predicted_arrival_ms >= kf_budget_ms {
+                return None;
+            }
+        } else {
+            // Strict R9 gate: NEVER send P-frame NACK when RTT >= 40ms!
+            if rtt_ms >= PFRAME_NACK_MAX_RTT_MS {
+                return None;
+            }
+            // Account for OS timer tick granularity (up to 15.6ms on Windows) + 1.2*RTT while staying well below FRAME_EXPIRE (120ms).
+            let p_budget_ms = (rtt_ms * 1.65 + 18.0)
+                .max(reorder_grace.as_millis() as f64 + 18.0)
+                .clamp(35.0, 85.0);
+            if predicted_arrival_ms >= p_budget_ms {
+                return None;
+            }
+        }
+
+        // Decide whether we have concrete evidence of unrecoverable loss beyond FEC parity:
+        let seen_span = assembly.highest_shard_seen + 1;
+        let observed_holes = seen_span.saturating_sub(total_received);
+        let tail_arrived = assembly.highest_shard_seen + 1 >= k + m;
+        let holes_exceed_parity = observed_holes > m;
+        let tail_stalled = force_tail_check
+            && now.saturating_duration_since(assembly.last_shard_at) >= Duration::from_millis(6);
+
+        if !(tail_arrived || holes_exceed_parity || tail_stalled) {
+            return None;
+        }
+
+        // Request only genuinely missing data shards:
+        // - If tail arrived or stalled, scan `0..k` up to `deficit + 1`.
+        // - If triggered early mid-frame (`holes_exceed_parity`), ONLY scan `0..k.min(highest_shard_seen)`
+        //   so in-flight shards ahead of `highest_shard_seen` are NEVER falsely NACKed!
+        let (scan_end, want) = if tail_arrived || tail_stalled {
+            let deficit = k.saturating_sub(total_received);
+            (k, (deficit + 1).min(48))
+        } else {
+            let confirmed_excess = observed_holes.saturating_sub(m);
+            (k.min(assembly.highest_shard_seen), (confirmed_excess + 1).clamp(1, 48))
+        };
+        let mut missing = Vec::with_capacity(want);
+        for idx in 0..scan_end {
+            if !assembly.data.contains_key(&idx) {
+                missing.push(idx as u16);
+                if missing.len() >= want {
+                    break;
+                }
+            }
+        }
+        let nack = NackShardsDatagram::from_missing_indices(assembly.meta.frame_id, is_kf, &missing)?;
+        assembly.nack_sent_at = Some(now);
+        assembly.nack_rounds = assembly.nack_rounds.saturating_add(1);
+        Some(nack)
     }
 
     fn oldest_pending_id(&self) -> Option<u32> {
@@ -295,6 +437,10 @@ impl FecDecoder {
             meta: hdr,
             shard_len: payload.len(),
             created_at: now,
+            last_shard_at: now,
+            highest_shard_seen: idx,
+            nack_sent_at: None,
+            nack_rounds: 0,
             data: BTreeMap::new(),
             parity: BTreeMap::new(),
         });
@@ -307,6 +453,11 @@ impl FecDecoder {
             return out;
         }
 
+        entry.last_shard_at = now;
+        if idx > entry.highest_shard_seen {
+            entry.highest_shard_seen = idx;
+        }
+
         if idx < k {
             entry.data.entry(idx).or_insert(payload);
         } else {
@@ -314,6 +465,14 @@ impl FecDecoder {
         }
 
         let total_received = entry.data.len() + entry.parity.len();
+        if total_received < k {
+            let rtt_ms = self.rtt_ms;
+            let reorder_grace = self.reorder_grace;
+            if let Some(nack) = Self::maybe_build_nack(entry, now, rtt_ms, reorder_grace, false) {
+                out.nack_requests.push(nack);
+            }
+            return out;
+        }
         if total_received >= k {
             let assembly = self.pending.remove(&hdr.frame_id).unwrap();
             if let Some((frame, recovered_shards)) = Self::finish(assembly, now) {
@@ -351,15 +510,15 @@ impl FecDecoder {
                     return out;
                 }
 
-                // Check older pending P-frames: evict only those past reorder_grace (or if deferred queue is full).
-                let grace = self.reorder_grace;
+                // Check older pending P-frames: evict only those past effective reorder_grace (or if deferred queue is full).
                 let evictable_p: Vec<u32> = self
                     .pending
                     .iter()
                     .filter(|(&id, a)| {
+                        let eff_grace = self.pframe_effective_grace(a);
                         id < frame.frame_id
                             && !a.meta.is_keyframe()
-                            && (now.saturating_duration_since(a.created_at) >= grace
+                            && (now.saturating_duration_since(a.created_at) >= eff_grace
                                 || self.deferred_p_frames.len() >= MAX_DEFERRED_P_FRAMES)
                     })
                     .map(|(&id, _)| id)
@@ -392,20 +551,21 @@ impl FecDecoder {
 
     /// Expires frames that waited past `FRAME_EXPIRE` (or `KEYFRAME_EXPIRE` for keyframes,
     /// or `REORDER_GRACE` for P-frames holding back newer completed P-frames, or deferred P-frames
-    /// stuck behind a totally-lost missing frame_id gap).
+    /// stuck behind a totally-lost missing frame_id gap), and emits tail-loss R9 gated NACKs.
     pub fn expire(&mut self, now: Instant) -> FecOutput {
         let mut out = FecOutput::default();
         let newest_deferred = self.deferred_p_frames.keys().next_back().copied();
         let grace = self.reorder_grace;
+        let kf_expire = self.keyframe_expire_limit();
         let expired: Vec<(u32, bool)> = self
             .pending
             .iter()
             .filter_map(|(&id, a)| {
                 let is_kf = a.meta.is_keyframe();
                 let limit = if is_kf {
-                    KEYFRAME_EXPIRE
+                    kf_expire
                 } else if newest_deferred.is_some_and(|d| d > id) {
-                    grace
+                    self.pframe_effective_grace(a)
                 } else {
                     FRAME_EXPIRE
                 };
@@ -425,6 +585,14 @@ impl FecDecoder {
             // Any expired frame (keyframe OR reference P-frame) breaks the H.264 dependency chain!
             self.break_chain(&mut out);
             return out;
+        }
+
+        // Check surviving pending frames for tail-loss NACK eligibility (R9 time-budget gated).
+        let rtt_ms = self.rtt_ms;
+        for assembly in self.pending.values_mut() {
+            if let Some(nack) = Self::maybe_build_nack(assembly, now, rtt_ms, grace, true) {
+                out.nack_requests.push(nack);
+            }
         }
 
         // Also catch total-loss frame_id gaps (all shards of frame N lost in flight so N never entered `pending`):
@@ -886,5 +1054,106 @@ mod tests {
             emitted.extend(out.completed.into_iter().map(|f| f.frame_id));
         }
         assert_eq!(emitted, vec![2, 3]);
+    }
+
+    #[test]
+    fn phase2_r9_time_budget_nack_gate_rescues_low_rtt_pframe_and_suppresses_high_rtt_pframe() {
+        let kf = vec![0x11u8; 16_000];
+        let p2 = vec![0x22u8; 8_000];
+        let s_kf = encode_frame(&kf, FrameMeta { codec: 1, display_index: 0, frame_id: 1, rtp_ts_90k: 1000, keyframe: true, new_frame: true }, 0.15).unwrap();
+        let s_p2 = encode_frame(&p2, FrameMeta { codec: 1, display_index: 0, frame_id: 2, rtp_ts_90k: 2500, keyframe: false, new_frame: true }, 0.0).unwrap();
+        assert!(s_p2.len() >= 8);
+
+        // Case A: Low RTT (25ms < 40ms) -> dropping shard #2 of P#2 MUST emit a 14B 0x24 NACK and rescue cleanly!
+        let mut dec_low = FecDecoder::new();
+        dec_low.set_rtt_ms(25.0);
+        let t0 = Instant::now();
+        for s in &s_kf {
+            dec_low.push_datagram(s.clone(), t0);
+        }
+        let mut nacks = Vec::new();
+        for (i, s) in s_p2.iter().enumerate() {
+            if i == 2 {
+                continue; // simulate dropped shard
+            }
+            let out = dec_low.push_datagram(s.clone(), t0 + Duration::from_millis(3));
+            nacks.extend(out.nack_requests);
+        }
+        assert_eq!(nacks.len(), 1, "low-RTT (25ms) P-frame missing 1 shard must emit 0x24 NACK");
+        assert_eq!(nacks[0].frame_id, 2);
+        assert_eq!(nacks[0].missing_indices(), vec![2]);
+        // Retransmitted shard arrives 1 RTT (25ms) later -> completes P#2 with zero IDR storm!
+        let rescue = dec_low.push_datagram(s_p2[2].clone(), t0 + Duration::from_millis(28));
+        assert!(!rescue.need_idr);
+        assert_eq!(rescue.completed.len(), 1);
+        assert_eq!(rescue.completed[0].data.as_ref(), p2.as_slice());
+
+        // Case B: High RTT (60ms >= 40ms) -> R9 gate MUST suppress P-frame NACK, but ALLOW IDR Keyframe NACK!
+        let mut dec_high = FecDecoder::new();
+        dec_high.set_rtt_ms(150.0);
+        let mut kf_nacks = Vec::new();
+        // Drop more shards than parity on IDR keyframe (skip first 4 data shards when parity = 3)
+        for (i, s) in s_kf.iter().enumerate() {
+            if i < 4 {
+                continue;
+            }
+            let out = dec_high.push_datagram(s.clone(), t0 + Duration::from_millis(5));
+            kf_nacks.extend(out.nack_requests);
+        }
+        assert_eq!(kf_nacks.len(), 1, "high-RTT IDR keyframe MUST still emit NACK within 2.5xRTT budget");
+        assert!(kf_nacks[0].is_keyframe());
+        // Deliver missing IDR shards 150ms later -> IDR rescued cleanly!
+        let mut kf_done = false;
+        for idx in kf_nacks[0].missing_indices() {
+            let out = dec_high.push_datagram(s_kf[idx as usize].clone(), t0 + Duration::from_millis(160));
+            if !out.completed.is_empty() {
+                kf_done = true;
+            }
+        }
+        assert!(kf_done, "IDR keyframe must survive 150ms RTT via NACK rescue");
+
+        // Now send P#2 with missing shard at 150ms RTT -> P-frame NACK MUST be strictly suppressed!
+        let mut p_nacks = Vec::new();
+        for (i, s) in s_p2.iter().enumerate() {
+            if i == 2 {
+                continue;
+            }
+            let out = dec_high.push_datagram(s.clone(), t0 + Duration::from_millis(180));
+            p_nacks.extend(out.nack_requests);
+        }
+        let exp = dec_high.expire(t0 + Duration::from_millis(195));
+        p_nacks.extend(exp.nack_requests);
+        assert!(p_nacks.is_empty(), "R9 gate must strictly suppress P-frame NACK when RTT >= 40ms");
+    }
+
+    #[test]
+    fn phase2_df_pmtu_1410_reduces_shard_count_and_roundtrips() {
+        let frame = vec![0x5Au8; 60_000];
+        let meta = FrameMeta {
+            codec: 1,
+            display_index: 0,
+            frame_id: 99,
+            rtp_ts_90k: 9000,
+            keyframe: true,
+            new_frame: true,
+        };
+        let s_default = encode_frame_v2_with_mtu(&frame, meta, FrameTelemetryV2 { protocol_v2: true, ..Default::default() }, 0.0, MAX_SHARD_PAYLOAD).unwrap();
+        let s_lan_1410 = encode_frame_v2_with_mtu(&frame, meta, FrameTelemetryV2 { protocol_v2: true, ..Default::default() }, 0.0, LAN_PMTU_SHARD_PAYLOAD).unwrap();
+        assert!(
+            s_lan_1410.len() * 100 <= s_default.len() * 82,
+            "1410B PMTU should cut shard count by ~20% (default={}, lan_1410={})",
+            s_default.len(),
+            s_lan_1410.len()
+        );
+        let mut dec = FecDecoder::new();
+        let now = Instant::now();
+        let mut out_frame = None;
+        for s in s_lan_1410 {
+            let out = dec.push_datagram(s, now);
+            if let Some(f) = out.completed.into_iter().next() {
+                out_frame = Some(f);
+            }
+        }
+        assert_eq!(out_frame.unwrap().data.as_ref(), frame.as_slice());
     }
 }

@@ -4,6 +4,7 @@
 //! (LAN -> Public IPv6 -> IPv4 P2P -> Relay Backup), establishes E2EE mutual-auth QUIC,
 //! reconstructs RS-FEC video frames in 0 RTT, and reports telemetry + IDR requests.
 
+use crate::host::compute_lan_auth_mac;
 use crate::input_order::STREAM_INPUT_V2;
 use crate::stream_io::{read_control, write_control};
 use anyhow::{anyhow, Result};
@@ -13,12 +14,18 @@ use qlink_net::connector::{
     gather_candidates_with_report, race_free_first_with_assist, RouteKind, WonPath,
 };
 use qlink_net::identity::DeviceIdentity;
+use qlink_net::lan_discovery::DirectLanTarget;
+use qlink_net::migration::{
+    run_p2p_promotion_probe_burst, MigrationAction, PathMigrationConfig, PathMigrationController,
+};
 use qlink_net::mux::{
-    bind_mux_socket, normalize_target, MuxHandle, RelayRoute, WsRelayRoute, RELAY_VIRTUAL_PEER_V4,
+    bind_mux_socket, normalize_target, unwrap_v4_mapped, DemuxPacket, MuxHandle, PhysicalTarget,
+    RelayRoute, WsRelayRoute, RELAY_VIRTUAL_PEER_V4,
 };
 use qlink_net::signaling::{connect_signaling, SignalClientEvent};
 use qlink_proto::control::{
-    ControlMessage, ControlPayload, InputEvent, InputKind, RequestIdr, TelemetryFeedback,
+    AuthResponse, ControlMessage, ControlPayload, InputEvent, InputKind, RequestIdr, SwitchPath,
+    TelemetryFeedback,
 };
 use qlink_proto::media::{
     FastDiscreteInputDatagram, FastMouseDatagram, FastMouseRelDatagram, FastWheelDatagram,
@@ -54,6 +61,9 @@ pub struct ViewerSession {
     _endpoint: quinn::Endpoint,
     _mux: MuxHandle,
     _ws_pump: Option<tokio::task::AbortHandle>,
+    _bg_promoter: Option<tokio::task::AbortHandle>,
+    probe_rx: Arc<tokio::sync::Mutex<Option<mpsc::Receiver<DemuxPacket>>>>,
+    probe_key: [u8; 32],
     control_tx: mpsc::Sender<ControlMessage>,
     control_rx: mpsc::Receiver<ControlMessage>,
     input_v2_tx: Arc<Mutex<Option<mpsc::Sender<ControlMessage>>>>,
@@ -71,6 +81,9 @@ pub struct ViewerSession {
 impl Drop for ViewerSession {
     fn drop(&mut self) {
         if let Some(h) = self._ws_pump.take() {
+            h.abort();
+        }
+        if let Some(h) = self._bg_promoter.take() {
             h.abort();
         }
     }
@@ -283,14 +296,22 @@ impl ViewerSession {
         )
         .await?;
 
-        // Keep answering Host PINGs for 2s so Host exits its race immediately too!
+        let remote_direct_candidates: Vec<SocketAddr> = resp
+            .candidates
+            .iter()
+            .filter(|c| c.kind_enum().is_free_direct_or_p2p())
+            .filter_map(|c| c.addr.parse::<SocketAddr>().ok())
+            .collect();
+
+        // Keep answering Host's late PINGs DURING QUIC handshake so Host exits its race immediately
+        // (zero handshake race stalls), then reclaim `probe_rx` cleanly for Phase 2.2 Relay -> P2P promotion!
+        let (stop_ping_tx, mut stop_ping_rx) = tokio::sync::oneshot::channel::<()>();
         let mux_bg = mux_handle.clone();
         let mut probe_rx_bg = channels.probe_rx;
-        tokio::spawn(async move {
-            let end = tokio::time::Instant::now() + Duration::from_secs(2);
+        let ping_responder = tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = tokio::time::sleep_until(end) => break,
+                    _ = &mut stop_ping_rx => break,
                     pkt = probe_rx_bg.recv() => {
                         let Some(pkt) = pkt else { break };
                         if let Some((0x01, nonce)) = qlink_net::connector::verify_probe(&pkt.data, &probe_key) {
@@ -300,6 +321,7 @@ impl ViewerSession {
                     }
                 }
             }
+            probe_rx_bg
         });
 
         let has_relay_backup = resp.relay_grant.is_some() || mux_handle.has_ws_relay();
@@ -365,6 +387,7 @@ impl ViewerSession {
             }
             Err(e) => {
                 ws_pump.abort();
+                ping_responder.abort();
                 return Err(e);
             }
         };
@@ -376,14 +399,44 @@ impl ViewerSession {
             None
         };
 
+        // Reclaim `probe_rx` from the handshake late-PING responder for Phase 2.2 Relay -> P2P promotion.
+        let _ = stop_ping_tx.send(());
+        let reclaimed_probe_rx = ping_responder.await.ok();
+        let probe_rx_slot = Arc::new(tokio::sync::Mutex::new(reclaimed_probe_rx));
+
+        // Phase 2.2: Arm Logical Peer Alias table on MuxHandle so Relay -> P2P hot promotion
+        // and >400ms unilateral Relay Token blackhole self-rescue operate transparently beneath `quinn`.
+        let armed_relay = mux_handle.relay_route().or_else(|| {
+            resp.relay_grant.as_ref().and_then(|grant| {
+                let server_addr = grant.relay_udp_addr.parse::<SocketAddr>().ok()?;
+                let token = <[u8; 16]>::try_from(grant.session_token.as_slice()).ok()?;
+                Some(RelayRoute {
+                    server_addr,
+                    session_token: token,
+                    virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                })
+            })
+        });
+        let actual_remote = unwrap_v4_mapped(conn.remote_address());
+        let initial_physical = if actual_remote == RELAY_VIRTUAL_PEER_V4 {
+            if let Some(ref r) = armed_relay {
+                PhysicalTarget::UdpRelay(r.clone())
+            } else {
+                PhysicalTarget::WsRelay
+            }
+        } else {
+            PhysicalTarget::Direct(actual_remote)
+        };
+        mux_handle.set_logical_peer_alias(actual_remote, initial_physical, armed_relay);
+
         // Open Control Stream 0 (explicit QUIC priority = 0; Bi-Stream 2 Input = +10; File Transfer = -10)
         let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await?;
         let _ = ctrl_send.set_priority(0);
         let (out_tx, mut out_rx) = mpsc::channel::<ControlMessage>(256);
         let (in_tx, in_rx) = mpsc::channel::<ControlMessage>(128);
-        // 4-slot keyframe-priority receiver queue: absorbs brief decode/UI jitter without
+        // 6-slot keyframe-priority receiver queue: absorbs brief decode/OS scheduler jitter without
         // triggering false IDR storms, while fresh keyframes still evict stale frames immediately.
-        let (video_tx, video_rx) = qlink_media::pipeline::frame_queue::<ReconstructedFrame>(4);
+        let (video_tx, video_rx) = qlink_media::pipeline::frame_queue::<ReconstructedFrame>(6);
         let (audio_tx, audio_rx) = mpsc::channel::<AudioDatagram>(8);
         let latency = Arc::new(Mutex::new(SegmentedLatencyTracker::default()));
 
@@ -403,12 +456,15 @@ impl ViewerSession {
             }
         });
 
-        // Spawn QUIC Datagram + RS-FEC reassembler + 200ms Telemetry feedback task
+        // Spawn QUIC Datagram + RS-FEC reassembler + Phase 2.1 R9 gated 0x24 NACK + Phase 2.2 blackhole watchdog
         let dg_conn = conn.clone();
         let fb_tx = out_tx.clone();
         let dg_latency = latency.clone();
+        let dg_mux = mux_handle.clone();
         tokio::spawn(async move {
             let mut decoder = FecDecoder::new();
+            decoder.set_rtt_ms(dg_conn.rtt().as_secs_f64() * 1000.0);
+            let mut migration_ctrl = PathMigrationController::new(PathMigrationConfig::default());
             let mono_origin = Instant::now();
             let mut tick = tokio::time::interval(Duration::from_millis(10));
             let mut last_fb = Instant::now();
@@ -460,6 +516,10 @@ impl ViewerSession {
                         }
                         rx_pkts = rx_pkts.saturating_add(1);
                         let out = decoder.push_datagram(bytes, Instant::now());
+                        // Phase 2.1: Immediately dispatch 14B 0x24 R9-gated selective shard NACKs!
+                        for nack in out.nack_requests {
+                            let _ = dg_conn.send_datagram(nack.encode());
+                        }
                         fec_rec = fec_rec.saturating_add(out.fec_recovered_shards);
                         net_dropped_frames = net_dropped_frames.saturating_add(out.dropped_frames);
                         if out.need_idr && last_idr_req.elapsed() >= idr_cooldown(&dg_conn) {
@@ -519,6 +579,27 @@ impl ViewerSession {
                     _ = tick.tick() => {
                         decoder.set_rtt_ms(dg_conn.rtt().as_secs_f64() * 1000.0);
                         let out = decoder.expire(Instant::now());
+                        for nack in out.nack_requests {
+                            let _ = dg_conn.send_datagram(nack.encode());
+                        }
+                        // Phase 2.2: Unilateral <600ms P2P blackhole self-rescue watchdog!
+                        match migration_ctrl.evaluate_health(&dg_mux) {
+                            MigrationAction::UnilateralRelayRescue { relay, epoch } => {
+                                tracing::warn!(
+                                    epoch,
+                                    relay = %relay.server_addr,
+                                    "Viewer P2P blackhole >400ms: unilateral Relay Token self-rescue triggered"
+                                );
+                                let _ = dg_mux.register_with_relay(relay.server_addr, relay.session_token).await;
+                            }
+                            MigrationAction::TriggerMakeBeforeBreakReconnect { silent_ms } => {
+                                tracing::warn!(
+                                    silent_ms,
+                                    "Sustained >3s path silence: Make-Before-Break hot takeover recommended"
+                                );
+                            }
+                            _ => {}
+                        }
                         net_dropped_frames = net_dropped_frames.saturating_add(out.dropped_frames);
                         for frame in out.completed {
                             if frame.keyframe {
@@ -613,6 +694,69 @@ impl ViewerSession {
             "Viewer connected via E2EE QUIC"
         );
 
+        // Phase 2.2: Background Relay -> P2P Promotion Engine (`10s -> 30s -> 60s` exponential HMAC probes,
+        // 3 consecutive wins -> 200ms dual-send overlap + SwitchPath, zero stream interruption!).
+        let bg_promoter_handle = if won.route == RouteKind::RelayBackup
+            && !opts.force_relay
+            && !remote_direct_candidates.is_empty()
+        {
+            let prom_mux = mux_handle.clone();
+            let prom_rx_slot = probe_rx_slot.clone();
+            let prom_ctrl_tx = out_tx.clone();
+            let prom_cands = remote_direct_candidates.clone();
+            Some(
+                tokio::spawn(async move {
+                    let mut ctrl = PathMigrationController::new(PathMigrationConfig::default());
+                    loop {
+                        let wait = ctrl.next_probe_interval();
+                        tokio::time::sleep(wait).await;
+                        let mut guard = prom_rx_slot.lock().await;
+                        let Some(rx) = guard.as_mut() else {
+                            break;
+                        };
+                        if let Some((peer_addr, epoch)) = run_p2p_promotion_probe_burst(
+                            &prom_mux,
+                            rx,
+                            &probe_key,
+                            &prom_cands,
+                            &mut ctrl,
+                            Duration::from_millis(250),
+                        )
+                        .await
+                        {
+                            let overlap_ms = ctrl.config().dual_send_overlap.as_millis() as u32;
+                            let route_kind = match peer_addr {
+                                SocketAddr::V4(v4) if v4.ip().is_private() || v4.ip().is_loopback() => 0,
+                                _ => 2,
+                            };
+                            let _ = prom_ctrl_tx
+                                .send(ControlMessage {
+                                    seq: 0,
+                                    ts_ms: now_ms(),
+                                    payload: Some(ControlPayload::SwitchPath(SwitchPath {
+                                        epoch,
+                                        route_kind,
+                                        peer_addr: peer_addr.to_string(),
+                                        overlap_ms,
+                                    })),
+                                })
+                                .await;
+                            tracing::info!(
+                                epoch,
+                                peer = %peer_addr,
+                                overlap_ms,
+                                "Background Relay -> P2P hot promotion succeeded!"
+                            );
+                            break;
+                        }
+                    }
+                })
+                .abort_handle(),
+            )
+        } else {
+            None
+        };
+
         Ok(Self {
             session_id,
             path: won,
@@ -620,6 +764,9 @@ impl ViewerSession {
             _endpoint: endpoint,
             _mux: mux_handle,
             _ws_pump: ws_pump_handle,
+            _bg_promoter: bg_promoter_handle,
+            probe_rx: probe_rx_slot,
+            probe_key,
             control_tx: out_tx,
             control_rx: in_rx,
             input_v2_tx: Arc::new(Mutex::new(None)),
@@ -638,6 +785,273 @@ impl ViewerSession {
     /// Shared 10us-resolution segmented latency tracker (also fed by Viewer decoder & presenter).
     pub fn latency_tracker(&self) -> Arc<Mutex<SegmentedLatencyTracker>> {
         self.latency.clone()
+    }
+
+    pub fn mux_handle(&self) -> MuxHandle {
+        self._mux.clone()
+    }
+
+    /// Coordinates a seamless Relay -> P2P hot path promotion with `overlap_ms` dual-send overlap.
+    pub async fn send_switch_path(
+        &self,
+        epoch: u64,
+        route_kind: u32,
+        peer_addr: SocketAddr,
+        overlap_ms: u32,
+    ) -> Result<()> {
+        self.send_control(ControlPayload::SwitchPath(SwitchPath {
+            epoch,
+            route_kind,
+            peer_addr: peer_addr.to_string(),
+            overlap_ms,
+        }))
+        .await
+    }
+
+    /// Phase 2.2: Immediately executes a 3-round authenticated HMAC probe burst against `candidates`
+    /// on the live QUIC socket; if 3 consecutive replies win, engages 200ms dual-send overlap and sends
+    /// `SwitchPath` to promote the live Relay session to direct P2P with zero stream interruption!
+    pub async fn try_promote_relay_to_p2p_now(
+        &self,
+        candidates: &[SocketAddr],
+        per_round_timeout: Duration,
+    ) -> Result<Option<(SocketAddr, u64)>> {
+        let mut ctrl = PathMigrationController::new(PathMigrationConfig::default());
+        let mut guard = self.probe_rx.lock().await;
+        let Some(rx) = guard.as_mut() else {
+            return Ok(None);
+        };
+        if let Some((peer_addr, epoch)) = run_p2p_promotion_probe_burst(
+            &self._mux,
+            rx,
+            &self.probe_key,
+            candidates,
+            &mut ctrl,
+            per_round_timeout,
+        )
+        .await
+        {
+            let overlap_ms = ctrl.config().dual_send_overlap.as_millis() as u32;
+            let route_kind = match peer_addr {
+                SocketAddr::V4(v4) if v4.ip().is_private() || v4.ip().is_loopback() => 0,
+                _ => 2,
+            };
+            // Viewer's own local UDP socket address is what Host should direct-send to!
+            let viewer_direct_addr = match peer_addr {
+                SocketAddr::V4(v4) if v4.ip().is_loopback() => {
+                    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), self._mux.local_addr().port())
+                }
+                _ => self._mux.local_addr(),
+            };
+            self.send_switch_path(epoch, route_kind, viewer_direct_addr, overlap_ms)
+                .await?;
+            return Ok(Some((peer_addr, epoch)));
+        }
+        Ok(None)
+    }
+
+    /// Phase 2.3: Zero-Hub Offline Direct LAN E2EE QUIC Connection (`LAN IP:Port + Assist Code`).
+    ///
+    /// Probes DF-flag PMTU first (unlocking `1410B` shards when supported, safe `1140B` fallback otherwise),
+    /// connects directly over E2EE TLS 1.3 QUIC with ZERO Hub / internet connectivity, and authenticates
+    /// via keyed-BLAKE3 Assist-Code challenge-response.
+    pub async fn connect_direct_lan(
+        identity: &DeviceIdentity,
+        target: DirectLanTarget,
+    ) -> Result<Self> {
+        let pmtu = qlink_net::pmtu::probe_lan_pmtu(target.addr, Duration::from_millis(100)).await;
+        let initial_mtu = if pmtu.df_verified {
+            if target.addr.is_ipv6() { 1452 } else { 1472 }
+        } else {
+            1200
+        };
+
+        let (mux_sock, mux_handle, _ch) = bind_mux_socket(0)?;
+        let client_cfg = identity.quic_client_config_with_mtu(None, initial_mtu)?;
+        let runtime = quinn::default_runtime().ok_or_else(|| anyhow!("no async runtime"))?;
+        let mut ep_cfg = quinn::EndpointConfig::default();
+        ep_cfg.max_udp_payload_size(initial_mtu)?;
+        let endpoint = quinn::Endpoint::new_with_abstract_socket(
+            ep_cfg,
+            None,
+            Arc::new(mux_sock),
+            runtime,
+        )?;
+
+        let remote_norm = normalize_target(mux_handle.local_addr(), target.addr);
+        let connecting = endpoint.connect_with(client_cfg, remote_norm, "qlink.local")?;
+        let conn = tokio::time::timeout(Duration::from_secs(5), connecting)
+            .await
+            .map_err(|_| anyhow!("Direct LAN QUIC handshake timed out"))??;
+
+        let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await?;
+        let _ = ctrl_send.set_priority(0);
+        // Write 1-byte stream trigger (`0x01`) so QUIC materializes the Bi-Stream immediately for Host's `accept_bi()`.
+        ctrl_send.write_all(&[0x01]).await?;
+
+        // Complete zero-Hub keyed-BLAKE3 Assist-Code challenge-response
+        let challenge = tokio::time::timeout(Duration::from_secs(5), read_control(&mut ctrl_recv))
+            .await
+            .map_err(|_| anyhow!("Direct LAN auth challenge timed out"))??
+            .ok_or_else(|| anyhow!("Host closed before auth challenge"))?;
+        let nonce = match challenge.payload {
+            Some(ControlPayload::AuthChallenge(ch)) => ch.nonce,
+            _ => return Err(anyhow!("unexpected handshake message from direct LAN Host")),
+        };
+        let mac = compute_lan_auth_mac(&target.assist_code, &nonce);
+        write_control(
+            &mut ctrl_send,
+            &ControlMessage {
+                seq: 0,
+                ts_ms: now_ms(),
+                payload: Some(ControlPayload::AuthResponse(AuthResponse {
+                    proof_hex: hex::encode(mac),
+                })),
+            },
+        )
+        .await?;
+
+        let (out_tx, mut out_rx) = mpsc::channel::<ControlMessage>(256);
+        let (in_tx, in_rx) = mpsc::channel::<ControlMessage>(128);
+        let (video_tx, video_rx) = qlink_media::pipeline::frame_queue::<ReconstructedFrame>(4);
+        let (audio_tx, audio_rx) = mpsc::channel::<AudioDatagram>(8);
+        let latency = Arc::new(Mutex::new(SegmentedLatencyTracker::default()));
+
+        tokio::spawn(async move {
+            while let Some(msg) = out_rx.recv().await {
+                if write_control(&mut ctrl_send, &msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Ok(Some(msg)) = read_control(&mut ctrl_recv).await {
+                if in_tx.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let dg_conn = conn.clone();
+        let fb_tx = out_tx.clone();
+        let dg_latency = latency.clone();
+        tokio::spawn(async move {
+            let mut decoder = FecDecoder::new();
+            decoder.set_rtt_ms(dg_conn.rtt().as_secs_f64() * 1000.0);
+            let mono_origin = Instant::now();
+            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            let mut last_idr_req = Instant::now();
+            let mut last_frame_id: u32 = 0;
+
+            let _ = fb_tx.try_send(ControlMessage {
+                seq: 0,
+                ts_ms: now_ms(),
+                payload: Some(ControlPayload::RequestIdr(RequestIdr {
+                    last_received_frame_id: 0,
+                })),
+            });
+
+            loop {
+                tokio::select! {
+                    dg = dg_conn.read_datagram() => {
+                        let Ok(bytes) = dg else { break; };
+                        if let Some((ahdr, apayload)) = qlink_proto::media::AudioPacketHeader::decode(bytes.clone()) {
+                            let _ = audio_tx.try_send(AudioDatagram {
+                                kind: ahdr.kind,
+                                seq: ahdr.seq,
+                                timestamp_48k: ahdr.timestamp_48k,
+                                payload: apayload,
+                            });
+                            continue;
+                        }
+                        let out = decoder.push_datagram(bytes, Instant::now());
+                        for nack in out.nack_requests {
+                            let _ = dg_conn.send_datagram(nack.encode());
+                        }
+                        if out.need_idr && last_idr_req.elapsed() >= Duration::from_millis(80) {
+                            last_idr_req = Instant::now();
+                            let _ = fb_tx.try_send(ControlMessage {
+                                seq: 0,
+                                ts_ms: now_ms(),
+                                payload: Some(ControlPayload::RequestIdr(RequestIdr {
+                                    last_received_frame_id: last_frame_id,
+                                })),
+                            });
+                        }
+                        for frame in out.completed {
+                            last_frame_id = frame.frame_id;
+                            let recv_mono_low = (mono_origin.elapsed().as_millis() & 0xFFFF) as u16;
+                            let rtt_ms = dg_conn.rtt().as_secs_f32() * 1000.0;
+                            if let Ok(mut lt) = dg_latency.lock() {
+                                lt.record_host_and_net(
+                                    frame.protocol_v2,
+                                    frame.cap_delta_10us,
+                                    frame.enc_delta_10us,
+                                    frame.send_ts_ms_low,
+                                    recv_mono_low,
+                                    frame.fec_span_ms,
+                                    rtt_ms,
+                                );
+                            }
+                            let keyframe = frame.keyframe;
+                            if matches!(
+                                video_tx.push(frame, keyframe),
+                                qlink_media::pipeline::PushOutcome::Closed
+                            ) {
+                                return;
+                            }
+                        }
+                    }
+                    _ = tick.tick() => {
+                        decoder.set_rtt_ms(dg_conn.rtt().as_secs_f64() * 1000.0);
+                        let out = decoder.expire(Instant::now());
+                        for nack in out.nack_requests {
+                            let _ = dg_conn.send_datagram(nack.encode());
+                        }
+                        for frame in out.completed {
+                            last_frame_id = frame.frame_id;
+                            let keyframe = frame.keyframe;
+                            if matches!(
+                                video_tx.push(frame, keyframe),
+                                qlink_media::pipeline::PushOutcome::Closed
+                            ) {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let rtt_ms = conn.rtt().as_secs_f64() * 1000.0;
+        Ok(Self {
+            session_id: format!("lan-direct-{}", now_ms()),
+            path: WonPath {
+                route: RouteKind::LanDirect,
+                peer_addr: target.addr,
+                rtt_ms,
+                hotspot_link: false,
+            },
+            conn,
+            _endpoint: endpoint,
+            _mux: mux_handle,
+            _ws_pump: None,
+            _bg_promoter: None,
+            probe_rx: Arc::new(tokio::sync::Mutex::new(None)),
+            probe_key: [0u8; 32],
+            control_tx: out_tx,
+            control_rx: in_rx,
+            input_v2_tx: Arc::new(Mutex::new(None)),
+            fast_input_v2_active: AtomicBool::new(false),
+            video_rx,
+            audio_rx,
+            latency,
+            seq: AtomicU64::new(1),
+            mouse_seq: AtomicU32::new(1),
+            input_seq: AtomicU32::new(1),
+            rel_seq: AtomicU32::new(1),
+            wheel_seq: AtomicU32::new(1),
+        })
     }
 
     /// Opens dedicated high-priority QUIC `Bi-Stream 2 (+10)` (`STREAM_INPUT_V2 = 0x04`) and enables

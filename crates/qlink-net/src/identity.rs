@@ -114,6 +114,15 @@ impl DeviceIdentity {
 
     /// Builds a QUIC `ServerConfig` (Host side) with optional exact Viewer Ed25519 key pinning.
     pub fn quic_server_config(&self, allowed_viewer_pubkey: Option<[u8; 32]>) -> Result<quinn::ServerConfig> {
+        self.quic_server_config_with_mtu(allowed_viewer_pubkey, 1200)
+    }
+
+    /// Builds a QUIC `ServerConfig` with an explicit initial MTU (`1200..=1472`, used for DF-PMTU verified LAN).
+    pub fn quic_server_config_with_mtu(
+        &self,
+        allowed_viewer_pubkey: Option<[u8; 32]>,
+        initial_mtu: u16,
+    ) -> Result<quinn::ServerConfig> {
         let (cert, key) = self.build_tls_cert_and_key()?;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let verifier: Arc<dyn ClientCertVerifier> = Arc::new(PinnedEd25519Verifier {
@@ -128,16 +137,26 @@ impl DeviceIdentity {
 
         let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
         let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
-        server_cfg.transport_config(Arc::new(low_latency_transport()?));
+        server_cfg.transport_config(Arc::new(low_latency_transport_with_mtu(initial_mtu)?));
         Ok(server_cfg)
     }
 
     /// Builds a QUIC `ClientConfig` (Viewer side) pinning the exact Host Ed25519 public key.
     pub fn quic_client_config(&self, expected_host_pubkey: [u8; 32]) -> Result<quinn::ClientConfig> {
+        self.quic_client_config_with_mtu(Some(expected_host_pubkey), 1200)
+    }
+
+    /// Builds a QUIC `ClientConfig` with optional pubkey pinning (None only for zero-Hub LAN assist-code auth)
+    /// and explicit initial MTU (`1200..=1472`, unlocked when LAN DF-PMTU probe passes).
+    pub fn quic_client_config_with_mtu(
+        &self,
+        expected_host_pubkey: Option<[u8; 32]>,
+        initial_mtu: u16,
+    ) -> Result<quinn::ClientConfig> {
         let (cert, key) = self.build_tls_cert_and_key()?;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let verifier = Arc::new(PinnedEd25519Verifier {
-            expected_pubkey: Some(expected_host_pubkey),
+            expected_pubkey: expected_host_pubkey,
             provider: provider.clone(),
         });
         let mut tls = rustls::ClientConfig::builder_with_provider(provider)
@@ -149,7 +168,7 @@ impl DeviceIdentity {
 
         let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
         let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
-        client_cfg.transport_config(Arc::new(low_latency_transport()?));
+        client_cfg.transport_config(Arc::new(low_latency_transport_with_mtu(initial_mtu)?));
         Ok(client_cfg)
     }
 }
@@ -164,15 +183,18 @@ const MEDIA_INITIAL_WINDOW: u64 = 256 * 1024;
 /// regrows it slowly, so on Wi-Fi a single lost packet makes datagrams queue in the
 /// send buffer and latency climbs. BBR paces to the measured bottleneck bandwidth and
 /// does not collapse its window on random (non-congestive) loss, which RS-FEC already covers.
-fn low_latency_transport() -> Result<quinn::TransportConfig> {
+fn low_latency_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     // 30s idle timeout + 2.5s keepalive prevents spurious disconnects across aggressive
     // carrier CGNAT / Wi-Fi roaming / brief Windows sleep-resume jitter.
     transport.max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into()?));
     transport.keep_alive_interval(Some(std::time::Duration::from_millis(2500)));
     transport.initial_rtt(std::time::Duration::from_millis(20));
-    transport.initial_mtu(1200);
+    let mtu = initial_mtu.clamp(1200, 1472);
+    transport.initial_mtu(mtu);
     transport.min_mtu(1200);
+    // DF-PMTU is already verified externally via OS `IP_DONTFRAGMENT` probe (`pmtu::probe_lan_pmtu`);
+    // keeping Quinn's internal DPLPMTUD disabled prevents spurious mid-stream MTU dips & probe jitter.
     transport.mtu_discovery_config(None);
     transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
     transport.datagram_send_buffer_size(2 * 1024 * 1024);

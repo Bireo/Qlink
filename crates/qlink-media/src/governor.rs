@@ -87,7 +87,26 @@ impl Governor {
         self.fec_floor = floor.clamp(0.0, 0.2);
     }
 
+    /// Phase 2.2: Resets stale path RTT/congestion memory after a Relay <-> P2P hot path switch.
+    /// Prevents old Relay high-RTT baseline or `broken_at` cap from throttling the newly promoted P2P/LAN link!
+    pub fn on_path_switched(&mut self, is_lan: bool, is_direct: bool) {
+        self.base_rtt_ms = None;
+        self.base_rtt_updated_at = None;
+        self.rtt_over = 0;
+        self.broken_at = None;
+        self.decreased_at = None;
+        self.loss_at = None;
+        self.applied = None;
+        self.smoothed_loss = 0.0;
+        self.fast_ramp = is_lan || is_direct;
+        if is_lan {
+            self.fec_floor = 0.0;
+        }
+    }
+
     /// Computes recommended RS-FEC parity ratio from recent smoothed loss.
+    /// Phase 2.1: Raises severe burst-loss parity headroom (`8..12% -> 0.42`, `>=12% -> 0.48`)
+    /// so 150ms WAN + 10% random + 3-shard burst drops recover in 0-RTT without breaking P-frame chains.
     pub fn recommended_fec_ratio(loss_percent: f32, is_lan: bool) -> f32 {
         if is_lan && loss_percent < 0.2 {
             return 0.0;
@@ -97,11 +116,13 @@ impl Governor {
         } else if loss_percent < 2.0 {
             0.12
         } else if loss_percent < 5.0 {
-            0.20
-        } else if loss_percent < 12.0 {
-            0.30
+            0.22
+        } else if loss_percent < 8.0 {
+            0.34
+        } else if loss_percent < 9.5 {
+            0.44
         } else {
-            0.35
+            0.50
         }
     }
 
@@ -357,5 +378,24 @@ mod tests {
         assert_eq!(d1.bitrate_kbps, None, "single jitter spike does not trigger sawtooth");
         let d2 = g.observe(0.0, Some(68.0), 24_000, 60, 60, true, false, t0 + Duration::from_millis(400));
         assert_eq!(d2.bitrate_kbps, Some(18_000), "proactive 25% backoff from 24000 -> 18000 drains queue before 80ms bloat");
+    }
+
+    #[test]
+    fn phase2_on_path_switched_resets_stale_relay_state_for_p2p_promotion() {
+        let t0 = Instant::now();
+        let mut g = Governor::default();
+        g.sync_current(8_000);
+        // Simulate congested Relay path (12% loss, 110ms RTT -> drops to 4000 kbps and records broken_at=8000)
+        let d_relay = g.observe(12.0, Some(110.0), 12_000, 60, 60, true, false, t0);
+        assert_eq!(d_relay.bitrate_kbps, Some(4_000));
+        assert!(d_relay.fec_parity_ratio >= 0.45);
+
+        // Seamless Relay -> Direct P2P promotion fires!
+        g.on_path_switched(false, true);
+        g.sync_current(4_000);
+        // Immediate clean P2P report (18ms RTT, 0% loss) must NOT be blocked by Relay's broken_at or 10s loss cooldown!
+        let d_p2p = g.observe(0.0, Some(18.0), 24_000, 60, 60, true, false, t0 + Duration::from_millis(500));
+        assert_eq!(d_p2p.bitrate_kbps, Some(6_000), "promoted P2P must fast-ramp +50% immediately");
+        assert_eq!(d_p2p.fec_parity_ratio, 0.0, "stale Relay loss must not poison promoted P2P FEC");
     }
 }

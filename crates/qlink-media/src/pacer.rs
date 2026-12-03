@@ -1,0 +1,669 @@
+//! Phase 2.1: Dedicated OS Micro-Pacer Thread + Fixed-Budget RetransmitRing + NACK Preemption Queue.
+//!
+//! Eliminates Tokio executor jitter and 15.6ms Windows default timer granularity from video shard pacing:
+//! - Runs on a single persistent elevated-priority OS thread (never blocks Tokio workers, zero per-frame spawn).
+//! - Uses Win32 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` + short spin tail for sub-millisecond dispersion.
+//! - Maintains a bounded `RetransmitRing` (120ms for P-frames, up to 480ms for IDR keyframes, 4 MiB cap).
+//! - Preempts regular video shards immediately when a 14B `0x24` `NackShardsDatagram` arrives.
+//! - Bypasses pacing sleep completely on LAN or ultra-low RTT (`< 15ms`) links while still populating the cache.
+
+use bytes::Bytes;
+use qlink_proto::media::NackShardsDatagram;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// P-frame shard cache TTL (120ms fixed ring window).
+pub const PFRAME_RETRANSMIT_TTL: Duration = Duration::from_millis(120);
+/// Minimum IDR keyframe shard cache TTL (320ms, scales up to 480ms under high RTT).
+pub const KEYFRAME_RETRANSMIT_TTL: Duration = Duration::from_millis(320);
+/// Hard memory cap for the sender retransmit ring (4 MiB).
+pub const DEFAULT_RING_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum queued regular video shards before dropping stale tail shards to prevent sender bloat.
+const MAX_PACED_QUEUE_SHARDS: usize = 512;
+/// Minimum per-shard retransmission cooldown to prevent duplicate NACK amplification.
+const SHARD_NACK_COOLDOWN: Duration = Duration::from_millis(12);
+
+#[derive(Clone)]
+struct CachedShard {
+    payload: Bytes,
+    last_resent_at: Option<Instant>,
+}
+
+struct CachedFrame {
+    expires_at: Instant,
+    byte_len: usize,
+    shards: Vec<CachedShard>,
+}
+
+/// Bounded sender-side shard cache indexed by `(frame_id, shard_index)`.
+pub struct RetransmitRing {
+    frames: BTreeMap<u32, CachedFrame>,
+    total_bytes: usize,
+    max_bytes: usize,
+}
+
+impl Default for RetransmitRing {
+    fn default() -> Self {
+        Self::new(DEFAULT_RING_MAX_BYTES)
+    }
+}
+
+impl RetransmitRing {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            frames: BTreeMap::new(),
+            total_bytes: 0,
+            max_bytes: max_bytes.max(64 * 1024),
+        }
+    }
+
+    pub fn evict_expired(&mut self, now: Instant) {
+        let expired_ids: Vec<u32> = self
+            .frames
+            .iter()
+            .filter_map(|(&id, f)| if now >= f.expires_at { Some(id) } else { None })
+            .collect();
+        for id in expired_ids {
+            if let Some(f) = self.frames.remove(&id) {
+                self.total_bytes = self.total_bytes.saturating_sub(f.byte_len);
+            }
+        }
+    }
+
+    pub fn insert_frame(
+        &mut self,
+        frame_id: u32,
+        is_keyframe: bool,
+        shards: &[Bytes],
+        rtt_ms: f64,
+        now: Instant,
+    ) {
+        self.evict_expired(now);
+        if shards.is_empty() {
+            return;
+        }
+        let ttl = if is_keyframe {
+            let scaled_ms = if rtt_ms.is_finite() && rtt_ms > 0.0 {
+                (rtt_ms * 2.8).clamp(KEYFRAME_RETRANSMIT_TTL.as_millis() as f64, 480.0) as u64
+            } else {
+                KEYFRAME_RETRANSMIT_TTL.as_millis() as u64
+            };
+            Duration::from_millis(scaled_ms)
+        } else {
+            PFRAME_RETRANSMIT_TTL
+        };
+
+        let byte_len: usize = shards.iter().map(|s| s.len()).sum();
+        if byte_len > self.max_bytes {
+            return;
+        }
+        if let Some(prev) = self.frames.remove(&frame_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.byte_len);
+        }
+        while self.total_bytes + byte_len > self.max_bytes {
+            let Some(&oldest_id) = self.frames.keys().next() else {
+                break;
+            };
+            if let Some(evicted) = self.frames.remove(&oldest_id) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.byte_len);
+            }
+        }
+
+        let cached = CachedFrame {
+            expires_at: now + ttl,
+            byte_len,
+            shards: shards
+                .iter()
+                .map(|b| CachedShard {
+                    payload: b.clone(),
+                    last_resent_at: None,
+                })
+                .collect(),
+        };
+        self.total_bytes += byte_len;
+        self.frames.insert(frame_id, cached);
+    }
+
+    /// Resolves missing shards for a `0x24` NACK datagram, enforcing per-shard resend cooldown.
+    pub fn lookup_nack(&mut self, nack: &NackShardsDatagram, now: Instant) -> Vec<Bytes> {
+        self.evict_expired(now);
+        let Some(frame) = self.frames.get_mut(&nack.frame_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for idx in nack.missing_indices() {
+            let Some(slot) = frame.shards.get_mut(idx as usize) else {
+                continue;
+            };
+            if slot
+                .last_resent_at
+                .is_some_and(|t| now.saturating_duration_since(t) < SHARD_NACK_COOLDOWN)
+            {
+                continue;
+            }
+            slot.last_resent_at = Some(now);
+            out.push(slot.payload.clone());
+        }
+        out
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PacerStats {
+    pub frames_enqueued: u64,
+    pub shards_sent: u64,
+    pub nack_shards_sent: u64,
+    pub lan_bypass_frames: u64,
+    pub dropped_queue_overflow: u64,
+}
+
+struct PacedShard {
+    payload: Bytes,
+    release_at: Instant,
+    is_keyframe: bool,
+}
+
+struct PacerShared {
+    shutdown: bool,
+    high_prio_nack: VecDeque<Bytes>,
+    paced_queue: VecDeque<PacedShard>,
+    last_release_at: Option<Instant>,
+    retransmit_ring: RetransmitRing,
+    stats: PacerStats,
+}
+
+/// Callback invoked by the Micro-Pacer to emit one QUIC datagram payload.
+pub type DatagramSink = Arc<dyn Fn(Bytes) + Send + Sync>;
+
+/// Dedicated persistent OS Micro-Pacer thread with NACK preemption and bounded retransmit ring.
+pub struct MicroPacer {
+    shared: Arc<(Mutex<PacerShared>, Condvar)>,
+    sink: DatagramSink,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl MicroPacer {
+    /// Spawns one persistent elevated-priority OS thread that paces shards into `sink`.
+    pub fn new(sink: DatagramSink) -> Self {
+        let shared = Arc::new((
+            Mutex::new(PacerShared {
+                shutdown: false,
+                high_prio_nack: VecDeque::with_capacity(64),
+                paced_queue: VecDeque::with_capacity(MAX_PACED_QUEUE_SHARDS),
+                last_release_at: None,
+                retransmit_ring: RetransmitRing::default(),
+                stats: PacerStats::default(),
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = shared.clone();
+        let worker_sink = sink.clone();
+        let worker = std::thread::Builder::new()
+            .name("qlink-micro-pacer".to_string())
+            .spawn(move || pacer_thread_main(worker_shared, worker_sink))
+            .expect("spawn qlink-micro-pacer OS thread");
+        Self {
+            shared,
+            sink,
+            worker: Some(worker),
+        }
+    }
+
+    /// Computes pacing dispersion span (2..6ms for P-frames, 2.5..8ms for large IDR keyframes) at 1.35x wire bitrate.
+    pub fn compute_spread_window(total_bytes: usize, wire_kbps: u32, is_keyframe: bool) -> Duration {
+        let target_bps = (wire_kbps.max(1_000) as f64) * 1000.0 * 1.35;
+        let raw_ms = (total_bytes as f64 * 8.0) / target_bps * 1000.0;
+        let clamped_ms = if is_keyframe {
+            raw_ms.clamp(2.5, 8.0)
+        } else {
+            raw_ms.clamp(2.0, 6.0)
+        };
+        Duration::from_secs_f64(clamped_ms / 1000.0)
+    }
+
+    /// Enqueues one FEC-encoded video frame for sending (non-blocking for Tokio workers!).
+    ///
+    /// - Always records shards into `RetransmitRing` so incoming `0x24` NACKs can rescue lost shards.
+    /// - LAN or ultra-low RTT (`< 15ms`) bypasses pacing sleep directly when queues are clear.
+    /// - Higher-RTT links smoothly disperse shards across `2..6ms` (up to `8ms` for large keyframes).
+    pub fn enqueue_frame(
+        &self,
+        frame_id: u32,
+        is_keyframe: bool,
+        shards: Vec<Bytes>,
+        wire_kbps: u32,
+        rtt_ms: f64,
+        is_lan: bool,
+    ) {
+        if shards.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let low_rtt_bypass = is_lan || (rtt_ms.is_finite() && rtt_ms > 0.0 && rtt_ms < 15.0);
+
+        let (lock, cv) = &*self.shared;
+        let direct_send_shards: Option<Vec<Bytes>> = {
+            let mut st = lock.lock().unwrap();
+            st.retransmit_ring
+                .insert_frame(frame_id, is_keyframe, &shards, rtt_ms, now);
+            st.stats.frames_enqueued += 1;
+
+            if low_rtt_bypass && st.paced_queue.is_empty() && st.high_prio_nack.is_empty() {
+                st.stats.lan_bypass_frames += 1;
+                st.stats.shards_sent += shards.len() as u64;
+                Some(shards)
+            } else {
+                let total_bytes: usize = shards.iter().map(|s| s.len()).sum();
+                let spread = if shards.len() <= 1 || low_rtt_bypass {
+                    Duration::ZERO
+                } else {
+                    Self::compute_spread_window(total_bytes, wire_kbps, is_keyframe)
+                };
+                let step = if shards.len() > 1 && !spread.is_zero() {
+                    spread / (shards.len() as u32)
+                } else {
+                    Duration::ZERO
+                };
+                // Avoid piling up behind very old timestamps; anchor at max(now, last_release_at) capped to +4ms.
+                let base = match st.last_release_at {
+                    Some(prev) if prev > now => prev.min(now + Duration::from_millis(4)),
+                    _ => now,
+                };
+
+                // Bound queue depth: drop oldest non-keyframe shards on extreme overload.
+                let needed = st.paced_queue.len() + shards.len();
+                if needed > MAX_PACED_QUEUE_SHARDS {
+                    let excess = needed - MAX_PACED_QUEUE_SHARDS;
+                    let mut dropped = 0usize;
+                    while dropped < excess {
+                        if let Some(front) = st.paced_queue.front() {
+                            if front.is_keyframe && !is_keyframe {
+                                break;
+                            }
+                        }
+                        if st.paced_queue.pop_front().is_some() {
+                            dropped += 1;
+                            st.stats.dropped_queue_overflow += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+
+                let mut last_ts = base;
+                for (i, payload) in shards.into_iter().enumerate() {
+                    let release_at = base + step.saturating_mul(i as u32);
+                    last_ts = release_at;
+                    st.paced_queue.push_back(PacedShard {
+                        payload,
+                        release_at,
+                        is_keyframe,
+                    });
+                }
+                st.last_release_at = Some(last_ts + step);
+                cv.notify_one();
+                None
+            }
+        };
+
+        // Direct 0-sleep fast path outside mutex lock!
+        if let Some(fast_shards) = direct_send_shards {
+            for shard in fast_shards {
+                (self.sink)(shard);
+            }
+        }
+    }
+
+    /// Records a frame's shards in `RetransmitRing` when the caller emits shards directly on a
+    /// low-RTT LAN fast path with cooperative async yields (preserves 0x24 NACK rescue & stats).
+    pub fn record_lan_fast_frame(
+        &self,
+        frame_id: u32,
+        is_keyframe: bool,
+        shards: &[Bytes],
+        rtt_ms: f64,
+    ) {
+        if shards.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let (lock, _) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        st.retransmit_ring
+            .insert_frame(frame_id, is_keyframe, shards, rtt_ms, now);
+        st.stats.frames_enqueued += 1;
+        st.stats.lan_bypass_frames += 1;
+        st.stats.shards_sent += shards.len() as u64;
+    }
+
+    /// Handles an incoming 14-byte `0x24` `NackShardsDatagram`.
+    /// Queues matching cached shards into the highest-priority preemption queue (0 sleep).
+    pub fn handle_nack(&self, nack: NackShardsDatagram) -> usize {
+        let now = Instant::now();
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        let shards = st.retransmit_ring.lookup_nack(&nack, now);
+        let count = shards.len();
+        if count > 0 {
+            for s in shards {
+                st.high_prio_nack.push_back(s);
+            }
+            cv.notify_one();
+        }
+        count
+    }
+
+    pub fn stats(&self) -> PacerStats {
+        let (lock, _) = &*self.shared;
+        lock.lock().unwrap().stats
+    }
+
+    pub fn cached_frames(&self) -> usize {
+        let (lock, _) = &*self.shared;
+        lock.lock().unwrap().retransmit_ring.frame_count()
+    }
+}
+
+impl Drop for MicroPacer {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.shared;
+            let mut st = lock.lock().unwrap();
+            st.shutdown = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn pacer_thread_main(shared: Arc<(Mutex<PacerShared>, Condvar)>, sink: DatagramSink) {
+    let mut waiter = HiResWaiter::new();
+    waiter.elevate_current_thread();
+
+    let (lock, cv) = &*shared;
+    loop {
+        let next_action = {
+            let mut st = lock.lock().unwrap();
+            loop {
+                // 1. Highest priority: preempt regular pacing immediately for NACK retransmits!
+                if let Some(nack_pkt) = st.high_prio_nack.pop_front() {
+                    st.stats.nack_shards_sent += 1;
+                    st.stats.shards_sent += 1;
+                    break PacerAction::SendNow(nack_pkt);
+                }
+                if st.shutdown {
+                    break PacerAction::Exit;
+                }
+                // 2. Check next scheduled video shard.
+                if let Some(front) = st.paced_queue.front() {
+                    let now = Instant::now();
+                    if now >= front.release_at {
+                        let item = st.paced_queue.pop_front().unwrap();
+                        st.stats.shards_sent += 1;
+                        break PacerAction::SendNow(item.payload);
+                    }
+                    let wait_for = front.release_at.saturating_duration_since(now);
+                    // For short waits (<= 1.5ms), release lock and use HiResWaiter to avoid OS condvar jitter;
+                    // for longer waits, park on Condvar so an incoming NACK wakes us instantaneously!
+                    if wait_for <= Duration::from_micros(1500) {
+                        break PacerAction::WaitUntil(front.release_at);
+                    }
+                    let (guard, _) = cv
+                        .wait_timeout(st, wait_for.saturating_sub(Duration::from_micros(600)))
+                        .unwrap();
+                    st = guard;
+                    continue;
+                }
+                // 3. Idle: park completely on Condvar (0% CPU).
+                st = cv.wait(st).unwrap();
+            }
+        };
+
+        match next_action {
+            PacerAction::Exit => break,
+            PacerAction::SendNow(pkt) => (sink)(pkt),
+            PacerAction::WaitUntil(deadline) => {
+                waiter.wait_until(deadline);
+            }
+        }
+    }
+}
+
+enum PacerAction {
+    Exit,
+    SendNow(Bytes),
+    WaitUntil(Instant),
+}
+
+/// Cross-platform high-resolution waiter.
+/// On Windows, uses `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)` + short spin tail.
+struct HiResWaiter {
+    #[cfg(windows)]
+    timer_handle: isize,
+}
+
+#[cfg(windows)]
+mod win_hires {
+    pub const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    pub const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+    pub const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+    pub const INFINITE: u32 = 0xFFFF_FFFF;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetCurrentThread() -> isize;
+        pub fn SetThreadPriority(h_thread: isize, n_priority: i32) -> i32;
+        pub fn CreateWaitableTimerExW(
+            lp_timer_attributes: *const core::ffi::c_void,
+            lp_timer_name: *const u16,
+            dw_flags: u32,
+            dw_desired_access: u32,
+        ) -> isize;
+        pub fn SetWaitableTimer(
+            h_timer: isize,
+            lp_due_time: *const i64,
+            l_period: i32,
+            pfn_completion_routine: *const core::ffi::c_void,
+            lp_arg_to_completion_routine: *const core::ffi::c_void,
+            f_resume: i32,
+        ) -> i32;
+        pub fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        pub fn CloseHandle(h_object: isize) -> i32;
+    }
+}
+
+impl HiResWaiter {
+    fn new() -> Self {
+        #[cfg(windows)]
+        {
+            let h = unsafe {
+                win_hires::CreateWaitableTimerExW(
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    win_hires::CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    win_hires::TIMER_ALL_ACCESS,
+                )
+            };
+            Self { timer_handle: h }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+
+    fn elevate_current_thread(&self) {
+        #[cfg(windows)]
+        unsafe {
+            let cur = win_hires::GetCurrentThread();
+            let _ = win_hires::SetThreadPriority(cur, win_hires::THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+    }
+
+    fn wait_until(&mut self, deadline: Instant) {
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let rem = deadline.saturating_duration_since(now);
+            if rem > Duration::from_micros(300) {
+                let sleep_us = rem.as_micros().saturating_sub(200) as i64;
+                #[cfg(windows)]
+                if self.timer_handle != 0 && sleep_us > 0 {
+                    // Relative negative time in 100-nanosecond intervals.
+                    let due_100ns = -(sleep_us * 10);
+                    let ok = unsafe {
+                        win_hires::SetWaitableTimer(
+                            self.timer_handle,
+                            &due_100ns,
+                            0,
+                            core::ptr::null(),
+                            core::ptr::null(),
+                            0,
+                        )
+                    };
+                    if ok != 0 {
+                        unsafe {
+                            win_hires::WaitForSingleObject(self.timer_handle, win_hires::INFINITE);
+                        }
+                        continue;
+                    }
+                }
+                if rem > Duration::from_millis(2) {
+                    std::thread::sleep(Duration::from_millis(1));
+                } else {
+                    std::thread::yield_now();
+                }
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HiResWaiter {
+    fn drop(&mut self) {
+        if self.timer_handle != 0 {
+            unsafe {
+                win_hires::CloseHandle(self.timer_handle);
+            }
+            self.timer_handle = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn retransmit_ring_enforces_ttl_cooldown_and_memory_budget() {
+        let mut ring = RetransmitRing::new(64 * 1024);
+        let t0 = Instant::now();
+        let shards: Vec<Bytes> = (0..6u8).map(|i| Bytes::from(vec![i; 1000])).collect();
+        ring.insert_frame(10, false, &shards, 25.0, t0);
+        assert_eq!(ring.frame_count(), 1);
+        assert_eq!(ring.total_bytes(), 6000);
+
+        // NACK shards 1 and 4
+        let nack = NackShardsDatagram::from_missing_indices(10, false, &[1, 4]).unwrap();
+        let first = ring.lookup_nack(&nack, t0 + Duration::from_millis(20));
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0][0], 1);
+        assert_eq!(first[1][0], 4);
+
+        // Duplicate NACK within cooldown (5ms later) must be suppressed
+        let dup = ring.lookup_nack(&nack, t0 + Duration::from_millis(25));
+        assert!(dup.is_empty(), "duplicate NACK within cooldown must be suppressed");
+
+        // Expired after 120ms P-frame TTL
+        let expired = ring.lookup_nack(&nack, t0 + Duration::from_millis(125));
+        assert!(expired.is_empty(), "P-frame shards must expire after 120ms");
+        assert_eq!(ring.frame_count(), 0);
+    }
+
+    #[test]
+    fn micro_pacer_preempts_regular_shards_for_nack_and_smoothly_paces_wan() {
+        let received = Arc::new(Mutex::new(Vec::<(u8, Instant)>::new()));
+        let rx_clone = received.clone();
+        let pacer = MicroPacer::new(Arc::new(move |pkt: Bytes| {
+            rx_clone.lock().unwrap().push((pkt[0], Instant::now()));
+        }));
+
+        // Enqueue a WAN frame (12 shards @ 100ms RTT, 12 Mbps -> spread ~2..6ms)
+        let f1_shards: Vec<Bytes> = (0..12u8).map(|i| Bytes::from(vec![i; 1100])).collect();
+        pacer.enqueue_frame(1, false, f1_shards, 12_000, 100.0, false);
+
+        // Enqueue a second frame immediately behind it
+        let f2_shards: Vec<Bytes> = (20..32u8).map(|i| Bytes::from(vec![i; 1100])).collect();
+        pacer.enqueue_frame(2, false, f2_shards, 12_000, 100.0, false);
+
+        // Fire a NACK for shard #3 of frame 1 while frame 2 is still queued
+        let nack = NackShardsDatagram::from_missing_indices(1, false, &[3]).unwrap();
+        let queued = pacer.handle_nack(nack);
+        assert_eq!(queued, 1);
+
+        // Wait up to 80ms for all 25 packets (12 + 12 + 1 NACK) to drain
+        let deadline = Instant::now() + Duration::from_millis(80);
+        while Instant::now() < deadline {
+            if received.lock().unwrap().len() >= 25 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let log = received.lock().unwrap();
+        assert_eq!(log.len(), 25, "all 24 paced shards + 1 NACK retransmit must be delivered");
+        // Verify NACK shard (marker 3 appearing twice) preempted before the tail of frame 2 (marker 31)
+        let nack_positions: Vec<usize> = log
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, (tag, _))| if *tag == 3 { Some(pos) } else { None })
+            .collect();
+        assert_eq!(nack_positions.len(), 2);
+        assert!(
+            nack_positions[1] < 24,
+            "NACK retransmit must preempt queued tail shards (got pos={})",
+            nack_positions[1]
+        );
+
+        let stats = pacer.stats();
+        assert_eq!(stats.nack_shards_sent, 1);
+        assert_eq!(stats.shards_sent, 25);
+    }
+
+    #[test]
+    fn micro_pacer_lan_bypass_has_zero_sleep_and_populates_ring() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let c2 = count.clone();
+        let pacer = MicroPacer::new(Arc::new(move |_| {
+            c2.fetch_add(1, Ordering::Relaxed);
+        }));
+        let t0 = Instant::now();
+        let shards: Vec<Bytes> = (0..10u8).map(|i| Bytes::from(vec![i; 1100])).collect();
+        pacer.enqueue_frame(42, false, shards, 40_000, 1.2, true);
+        let elapsed = t0.elapsed();
+        assert_eq!(count.load(Ordering::Relaxed), 10);
+        assert!(
+            elapsed < Duration::from_millis(5),
+            "LAN bypass must execute with zero pacing sleep, took {elapsed:?}"
+        );
+        assert_eq!(pacer.cached_frames(), 1, "LAN bypass still populates RetransmitRing");
+        assert_eq!(pacer.stats().lan_bypass_frames, 1);
+    }
+}

@@ -9,8 +9,11 @@
 pub mod connector;
 pub mod diag;
 pub mod identity;
+pub mod lan_discovery;
+pub mod migration;
 pub mod mux;
 pub mod nic;
+pub mod pmtu;
 pub mod signaling;
 pub mod stun;
 pub mod upnp;

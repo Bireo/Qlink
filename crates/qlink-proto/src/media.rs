@@ -15,7 +15,7 @@ pub const MEDIA_AUDIO_ADPCM: u8 = 0x21;
 pub const MEDIA_MIC_ADPCM: u8 = 0x22;
 /// Viewer -> Host 0-RTT unreliable absolute mouse position datagram (13 bytes, zero HOL blocking).
 pub const MEDIA_INPUT_MOUSE_ABS: u8 = 0x23;
-/// Reserved for Phase 2 selective shard NACK (`0x24`).
+/// Viewer -> Host selective shard NACK datagram (14 bytes, Phase 2.1 time-budget gated hybrid NACK).
 pub const MEDIA_NACK_SHARDS: u8 = 0x24;
 /// Viewer -> Host 0-RTT unreliable relative mouse delta datagram (13 bytes, RawInput FPS/3D lock).
 pub const MEDIA_INPUT_MOUSE_REL: u8 = 0x25;
@@ -449,6 +449,103 @@ impl FastDiscreteInputDatagram {
     }
 }
 
+/// Phase 2.1: Compact 14-byte selective shard NACK datagram (`0x24`).
+///
+/// Layout (14 bytes total):
+/// `[0]      kind (0x24)`
+/// `[1..5]   frame_id (u32 BE)`
+/// `[5..7]   base_shard (u16 BE)` — lowest missing shard index in this bitmap
+/// `[7..13]  missing_mask_48 (6 bytes BE)` — bit `i` (0..48) set means shard `base_shard + i` is missing
+/// `[13]     flags (bit0 = keyframe)`
+pub const NACK_SHARDS_LEN: usize = 14;
+pub const NACK_FLAG_KEYFRAME: u8 = 0x01;
+const NACK_MASK_48_BITS: u64 = (1u64 << 48) - 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NackShardsDatagram {
+    pub frame_id: u32,
+    pub base_shard: u16,
+    /// Lower 48 bits encode missing shards relative to `base_shard`.
+    pub missing_mask_48: u64,
+    pub flags: u8,
+}
+
+impl NackShardsDatagram {
+    pub fn is_keyframe(&self) -> bool {
+        (self.flags & NACK_FLAG_KEYFRAME) != 0
+    }
+
+    /// Builds a `NackShardsDatagram` from sorted or unsorted missing shard indices (covers up to 48-shard span).
+    pub fn from_missing_indices(frame_id: u32, is_keyframe: bool, missing: &[u16]) -> Option<Self> {
+        let base_shard = *missing.iter().min()?;
+        let mut mask = 0u64;
+        for &idx in missing {
+            let delta = idx.saturating_sub(base_shard) as u32;
+            if delta < 48 {
+                mask |= 1u64 << delta;
+            }
+        }
+        if mask == 0 {
+            return None;
+        }
+        Some(Self {
+            frame_id,
+            base_shard,
+            missing_mask_48: mask,
+            flags: if is_keyframe { NACK_FLAG_KEYFRAME } else { 0 },
+        })
+    }
+
+    /// Expands the 48-bit bitmap into concrete missing shard indices.
+    pub fn missing_indices(&self) -> Vec<u16> {
+        let mut out = Vec::new();
+        let mut mask = self.missing_mask_48 & NACK_MASK_48_BITS;
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as u16;
+            if let Some(idx) = self.base_shard.checked_add(bit) {
+                out.push(idx);
+            }
+            mask &= mask - 1;
+        }
+        out
+    }
+
+    pub fn encode(&self) -> Bytes {
+        let mask = self.missing_mask_48 & NACK_MASK_48_BITS;
+        let mask_be = mask.to_be_bytes();
+        let mut buf = BytesMut::with_capacity(NACK_SHARDS_LEN);
+        buf.put_u8(MEDIA_NACK_SHARDS);
+        buf.put_u32(self.frame_id);
+        buf.put_u16(self.base_shard);
+        // Put lower 6 bytes (48 bits) in big-endian order.
+        buf.put_slice(&mask_be[2..8]);
+        buf.put_u8(self.flags);
+        buf.freeze()
+    }
+
+    pub fn decode(mut data: Bytes) -> Option<Self> {
+        if data.len() != NACK_SHARDS_LEN || data[0] != MEDIA_NACK_SHARDS {
+            return None;
+        }
+        let _kind = data.get_u8();
+        let frame_id = data.get_u32();
+        let base_shard = data.get_u16();
+        let mut mask_be = [0u8; 8];
+        data.copy_to_slice(&mut mask_be[2..8]);
+        let missing_mask_48 = u64::from_be_bytes(mask_be);
+        let flags = data.get_u8();
+        if missing_mask_48 == 0 {
+            return None;
+        }
+        Some(Self {
+            frame_id,
+            base_shard,
+            missing_mask_48,
+            flags,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,5 +647,28 @@ mod tests {
         // input_seq == 0 must be rejected on fast discrete companion datagram
         let bad_seq = FastDiscreteInputDatagram::key(0, 0x41, 0x1E, true, false);
         assert!(FastDiscreteInputDatagram::decode(bad_seq.encode()).is_none());
+    }
+
+    #[test]
+    fn nack_shards_datagram_roundtrip_and_rejection() {
+        let missing = [10u16, 11, 14, 57];
+        let nack = NackShardsDatagram::from_missing_indices(777, true, &missing).unwrap();
+        let raw = nack.encode();
+        assert_eq!(raw.len(), NACK_SHARDS_LEN);
+        assert_eq!(raw[0], MEDIA_NACK_SHARDS);
+        let dec = NackShardsDatagram::decode(raw).unwrap();
+        assert_eq!(dec, nack);
+        assert!(dec.is_keyframe());
+        assert_eq!(dec.missing_indices(), vec![10, 11, 14, 57]);
+
+        // Empty mask and wrong lengths must be rejected
+        let zero_mask = NackShardsDatagram {
+            frame_id: 1,
+            base_shard: 0,
+            missing_mask_48: 0,
+            flags: 0,
+        };
+        assert!(NackShardsDatagram::decode(zero_mask.encode()).is_none());
+        assert!(NackShardsDatagram::decode(Bytes::from_static(&[MEDIA_NACK_SHARDS; 13])).is_none());
     }
 }
