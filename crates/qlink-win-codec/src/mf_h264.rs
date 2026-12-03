@@ -9,24 +9,29 @@ use anyhow::{anyhow, Result};
 use std::sync::Once;
 use windows::core::{Interface, GUID, VARIANT};
 use windows::Win32::Foundation::{E_NOTIMPL, RECT};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D::{
+    D3D11_SRV_DIMENSION_TEXTURE2D, D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0,
+};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
-    ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
-    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1,
+    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11_TEX2D_VPIV,
-    D3D11_TEX2D_VPOV,
+    D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
+    D3D11_TEX2D_SRV, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM,
+    DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::*;
@@ -1073,13 +1078,30 @@ pub fn create_shared_video_d3d11_device() -> Result<SharedD3d11Device> {
     }
 }
 
-/// Zero-copy decoded BGRA VRAM texture produced by DXVA + `ID3D11VideoProcessor`.
+/// Pixel format of a zero-copy decoded GPU VRAM surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuSurfaceFormat {
+    /// Own 3-slot `DXGI_FORMAT_NV12` SRV ring (`R8_UNORM` Y + `R8G8_UNORM` UV):
+    /// saves 62.5% VRAM bandwidth vs BGRA and immediately releases the DXVA DPB texture! (R3)
+    Nv12,
+    /// Legacy fallback 3-slot `DXGI_FORMAT_B8G8R8A8_UNORM` VRAM ring (`ID3D11VideoProcessor`).
+    Bgra,
+}
+
+/// Zero-copy decoded VRAM surface produced by DXVA -> 3-slot NV12 SRV ring (primary) or
+/// 3-slot BGRA ring (legacy fallback).
 /// Safe to pass across threads when created on a multithread-protected `SharedD3d11Device`.
 #[derive(Clone)]
 pub struct GpuDecodedSurface {
     pub width: u32,
     pub height: u32,
+    pub format: GpuSurfaceFormat,
+    /// Color flags from `0x11` header (e.g. `FLAG_BT709_FULL`).
+    pub color_flags: u8,
     texture: ID3D11Texture2D,
+    y_srv: Option<ID3D11ShaderResourceView>,
+    uv_srv: Option<ID3D11ShaderResourceView>,
+    bgra_srv: Option<ID3D11ShaderResourceView>,
 }
 
 unsafe impl Send for GpuDecodedSurface {}
@@ -1090,10 +1112,157 @@ impl GpuDecodedSurface {
         &self.texture
     }
 
-    /// Stable COM pointer identity used by Direct2D 1.1 to cache `ID2D1Bitmap1` wrappers
-    /// per ring-buffer slot (zero per-frame COM object allocation!).
+    pub fn is_nv12(&self) -> bool {
+        self.format == GpuSurfaceFormat::Nv12
+    }
+
+    pub fn y_srv(&self) -> Option<&ID3D11ShaderResourceView> {
+        self.y_srv.as_ref()
+    }
+
+    pub fn uv_srv(&self) -> Option<&ID3D11ShaderResourceView> {
+        self.uv_srv.as_ref()
+    }
+
+    pub fn bgra_srv(&self) -> Option<&ID3D11ShaderResourceView> {
+        self.bgra_srv.as_ref()
+    }
+
+    pub fn with_color_flags(mut self, color_flags: u8) -> Self {
+        self.color_flags = color_flags;
+        self
+    }
+
+    /// Stable COM pointer identity used to cache per-ring-slot GPU wrappers
+    /// (zero per-frame COM object allocation!).
     pub fn raw_ptr(&self) -> usize {
         self.texture.as_raw() as usize
+    }
+}
+
+struct Nv12SrvSlot {
+    tex: ID3D11Texture2D,
+    y_srv: ID3D11ShaderResourceView,
+    uv_srv: ID3D11ShaderResourceView,
+}
+
+/// Own 3-slot NV12 SRV VRAM ring (R3):
+/// Copies each decoded DXVA DPB subresource via `CopySubresourceRegion` into a shader-readable
+/// NV12 texture (1.5 B/px vs 4 B/px BGRA = 62.5% less VRAM bandwidth) so the DXVA DPB sample
+/// is released IMMEDIATELY and the dedicated presentation thread can sample Y + UV in a single shader pass!
+struct GpuNv12Ring {
+    ctx: ID3D11DeviceContext,
+    slots: Vec<Nv12SrvSlot>,
+    ring_cursor: usize,
+    dst_w: u32,
+    dst_h: u32,
+}
+
+impl GpuNv12Ring {
+    unsafe fn new(
+        dev: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Result<Self> {
+        let w = (dst_w & !1).max(2);
+        let h = (dst_h & !1).max(2);
+        let td = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let y_srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8_UNORM,
+            ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                },
+            },
+        };
+        let uv_srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8_UNORM,
+            ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                },
+            },
+        };
+
+        let mut slots = Vec::with_capacity(GPU_DECODE_RING_SLOTS);
+        for _ in 0..GPU_DECODE_RING_SLOTS {
+            let mut tex = None;
+            dev.CreateTexture2D(&td, None, Some(&mut tex))?;
+            let tex = tex.ok_or_else(|| anyhow!("CreateTexture2D(NV12 SRV) returned None"))?;
+            let mut y_srv = None;
+            dev.CreateShaderResourceView(&tex, Some(&y_srv_desc), Some(&mut y_srv))?;
+            let y_srv = y_srv.ok_or_else(|| anyhow!("CreateShaderResourceView(NV12 Y) returned None"))?;
+            let mut uv_srv = None;
+            dev.CreateShaderResourceView(&tex, Some(&uv_srv_desc), Some(&mut uv_srv))?;
+            let uv_srv = uv_srv.ok_or_else(|| anyhow!("CreateShaderResourceView(NV12 UV) returned None"))?;
+            slots.push(Nv12SrvSlot { tex, y_srv, uv_srv });
+        }
+
+        Ok(Self {
+            ctx: ctx.clone(),
+            slots,
+            ring_cursor: 0,
+            dst_w: w,
+            dst_h: h,
+        })
+    }
+
+    unsafe fn copy_from_dxva(
+        &mut self,
+        dxva_tex: &ID3D11Texture2D,
+        subresource: u32,
+    ) -> GpuDecodedSurface {
+        let slot_idx = self.ring_cursor;
+        self.ring_cursor = (self.ring_cursor + 1) % self.slots.len();
+        let slot = &self.slots[slot_idx];
+        let src_box = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: self.dst_w,
+            bottom: self.dst_h,
+            back: 1,
+        };
+        self.ctx.CopySubresourceRegion(
+            &slot.tex,
+            0,
+            0,
+            0,
+            0,
+            dxva_tex,
+            subresource,
+            Some(&src_box),
+        );
+        self.ctx.Flush();
+        GpuDecodedSurface {
+            width: self.dst_w,
+            height: self.dst_h,
+            format: GpuSurfaceFormat::Nv12,
+            color_flags: 0,
+            texture: slot.tex.clone(),
+            y_srv: Some(slot.y_srv.clone()),
+            uv_srv: Some(slot.uv_srv.clone()),
+            bgra_srv: None,
+        }
     }
 }
 
@@ -1122,8 +1291,12 @@ struct GpuNv12ToBgra {
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
     /// 3-slot VRAM BGRA ring buffer (`RENDER_TARGET | SHADER_RESOURCE`) so the decoder never
-    /// overwrites the texture currently sampled by Direct2D 1.1 on the UI thread!
-    bgra_ring: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    /// overwrites the texture currently sampled by the presenter thread!
+    bgra_ring: Vec<(
+        ID3D11Texture2D,
+        ID3D11VideoProcessorOutputView,
+        Option<ID3D11ShaderResourceView>,
+    )>,
     ring_cursor: usize,
     bgra_staging: ID3D11Texture2D,
     src_w: u32,
@@ -1211,7 +1384,9 @@ impl GpuNv12ToBgra {
             )?;
             let bgra_rt_view = bgra_rt_view
                 .ok_or_else(|| anyhow!("CreateVideoProcessorOutputView returned None"))?;
-            bgra_ring.push((bgra_rt, bgra_rt_view));
+            let mut bgra_srv = None;
+            let _ = dev.CreateShaderResourceView(&bgra_rt, None, Some(&mut bgra_srv));
+            bgra_ring.push((bgra_rt, bgra_rt_view, bgra_srv));
         }
 
         rt_desc.Usage = D3D11_USAGE_STAGING;
@@ -1244,7 +1419,7 @@ impl GpuNv12ToBgra {
         &mut self,
         nv12_tex: &ID3D11Texture2D,
         subresource: u32,
-    ) -> Result<ID3D11Texture2D> {
+    ) -> Result<(ID3D11Texture2D, Option<ID3D11ShaderResourceView>)> {
         let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
             ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -1280,7 +1455,7 @@ impl GpuNv12ToBgra {
 
         let slot = self.ring_cursor;
         self.ring_cursor = (self.ring_cursor + 1) % self.bgra_ring.len();
-        let (ref out_tex, ref out_view) = self.bgra_ring[slot];
+        let (ref out_tex, ref out_view, ref out_srv) = self.bgra_ring[slot];
 
         let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
@@ -1300,9 +1475,9 @@ impl GpuNv12ToBgra {
             .VideoProcessorBlt(&self.processor, out_view, 0, &streams);
         let _drop_in_view = std::mem::ManuallyDrop::take(&mut streams[0].pInputSurface);
         blt_res?;
-        // Submit immediately to GPU command queue so Direct2D on the UI thread sees it right away
+        // Submit immediately to GPU command queue so presenter thread sees it right away
         self.ctx.Flush();
-        Ok(out_tex.clone())
+        Ok((out_tex.clone(), out_srv.clone()))
     }
 
     unsafe fn convert_nv12_surface_to_bgra(
@@ -1311,7 +1486,7 @@ impl GpuNv12ToBgra {
         subresource: u32,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        let bgra_rt = self.convert_nv12_surface_to_vram(nv12_tex, subresource)?;
+        let (bgra_rt, _) = self.convert_nv12_surface_to_vram(nv12_tex, subresource)?;
         self.ctx.CopyResource(&self.bgra_staging, &bgra_rt);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         self.ctx
@@ -1343,7 +1518,10 @@ pub struct MfH264Decoder {
     d3d_device: Option<ID3D11Device>,
     d3d_context: Option<ID3D11DeviceContext>,
     _dxgi_manager: Option<IMFDXGIDeviceManager>,
+    gpu_nv12_ring: Option<GpuNv12Ring>,
     gpu_nv12_to_bgra: Option<GpuNv12ToBgra>,
+    prefer_nv12_srv: bool,
+    nv12_srv_unsupported: bool,
     pub name: String,
     pub is_hardware: bool,
     pub width: u32,
@@ -1395,6 +1573,17 @@ impl MfH264Decoder {
         self.d3d_device
             .as_ref()
             .map(|d| SharedD3d11Device::from_device(d.clone()))
+    }
+
+    /// Controls whether `decode_annex_b_zero_copy` prefers the 3-slot NV12 SRV ring (default `true`,
+    /// saving 62.5% VRAM bandwidth for single-pass HLSL shader presentation) or forces the legacy
+    /// `GpuNv12ToBgra` 3-slot BGRA ring (e.g. for legacy D2D-only fallback).
+    pub fn set_prefer_nv12_srv(&mut self, enable: bool) {
+        self.prefer_nv12_srv = enable;
+    }
+
+    pub fn is_nv12_srv_active(&self) -> bool {
+        self.prefer_nv12_srv && !self.nv12_srv_unsupported && self.gpu_nv12_ring.is_some()
     }
 
     unsafe fn configure_mft(
@@ -1483,7 +1672,10 @@ impl MfH264Decoder {
             d3d_device,
             d3d_context,
             _dxgi_manager: dxgi_manager,
+            gpu_nv12_ring: None,
             gpu_nv12_to_bgra: None,
+            prefer_nv12_srv: true,
+            nv12_srv_unsupported: false,
             name,
             is_hardware,
             width: 0,
@@ -1684,6 +1876,40 @@ impl MfH264Decoder {
         let subres = dxgi_buf.GetSubresourceIndex().ok()?;
         let mut td = D3D11_TEXTURE2D_DESC::default();
         tex.GetDesc(&mut td);
+
+        // Primary path (R3): CopySubresourceRegion DXVA DPB -> own 3-slot NV12 SRV ring!
+        // Saves 62.5% VRAM bandwidth vs BGRA and immediately returns the DXVA DPB sample.
+        if self.prefer_nv12_srv && !self.nv12_srv_unsupported && td.Format == DXGI_FORMAT_NV12 {
+            let need_nv12_rebuild = self
+                .gpu_nv12_ring
+                .as_ref()
+                .is_none_or(|r| r.dst_w != (self.width & !1).max(2) || r.dst_h != (self.height & !1).max(2));
+            if need_nv12_rebuild {
+                match GpuNv12Ring::new(dev, ctx, self.width, self.height) {
+                    Ok(ring) => {
+                        tracing::info!(
+                            width = ring.dst_w,
+                            height = ring.dst_h,
+                            "DXVA 3-slot NV12 SRV ring active (zero VideoProcessorBlt, -62.5% VRAM BW)"
+                        );
+                        self.gpu_nv12_ring = Some(ring);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "GPU does not support NV12 SRV views; falling back to 3-slot BGRA ring"
+                        );
+                        self.nv12_srv_unsupported = true;
+                        self.gpu_nv12_ring = None;
+                    }
+                }
+            }
+            if let Some(ref mut ring) = self.gpu_nv12_ring {
+                return Some(ring.copy_from_dxva(&tex, subres));
+            }
+        }
+
+        // Legacy fallback path: 3-slot BGRA ring via ID3D11VideoProcessor
         let need_rebuild = self.gpu_nv12_to_bgra.as_ref().is_none_or(|c| {
             c.src_w != td.Width
                 || c.src_h != td.Height
@@ -1702,11 +1928,16 @@ impl MfH264Decoder {
             .ok();
         }
         let conv = self.gpu_nv12_to_bgra.as_mut()?;
-        let bgra_tex = conv.convert_nv12_surface_to_vram(&tex, subres).ok()?;
+        let (bgra_tex, bgra_srv) = conv.convert_nv12_surface_to_vram(&tex, subres).ok()?;
         Some(GpuDecodedSurface {
             width: self.width,
             height: self.height,
+            format: GpuSurfaceFormat::Bgra,
+            color_flags: 0,
             texture: bgra_tex,
+            y_srv: None,
+            uv_srv: None,
+            bgra_srv,
         })
     }
 

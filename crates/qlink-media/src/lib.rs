@@ -7,3 +7,4 @@ pub mod audio;
 pub mod fec;
 pub mod governor;
 pub mod pipeline;
+pub mod telemetry;

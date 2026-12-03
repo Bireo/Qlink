@@ -4,9 +4,11 @@
 //! (LAN -> Public IPv6 -> IPv4 P2P -> Relay Backup), establishes E2EE mutual-auth QUIC,
 //! reconstructs RS-FEC video frames in 0 RTT, and reports telemetry + IDR requests.
 
+use crate::input_order::STREAM_INPUT_V2;
 use crate::stream_io::{read_control, write_control};
 use anyhow::{anyhow, Result};
 use qlink_media::fec::{FecDecoder, ReconstructedFrame};
+use qlink_media::telemetry::SegmentedLatencyTracker;
 use qlink_net::connector::{
     gather_candidates_with_report, race_free_first_with_assist, RouteKind, WonPath,
 };
@@ -16,14 +18,16 @@ use qlink_net::mux::{
 };
 use qlink_net::signaling::{connect_signaling, SignalClientEvent};
 use qlink_proto::control::{
-    ControlMessage, ControlPayload, InputEvent, RequestIdr, TelemetryFeedback,
+    ControlMessage, ControlPayload, InputEvent, InputKind, RequestIdr, TelemetryFeedback,
 };
-use qlink_proto::media::FastMouseDatagram;
+use qlink_proto::media::{
+    FastDiscreteInputDatagram, FastMouseDatagram, FastMouseRelDatagram, FastWheelDatagram,
+};
 use qlink_proto::signaling::{ConnectRequest, SignalBody, SignalEnvelope};
 use rand::RngCore;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
@@ -52,10 +56,16 @@ pub struct ViewerSession {
     _ws_pump: Option<tokio::task::AbortHandle>,
     control_tx: mpsc::Sender<ControlMessage>,
     control_rx: mpsc::Receiver<ControlMessage>,
+    input_v2_tx: Arc<Mutex<Option<mpsc::Sender<ControlMessage>>>>,
+    fast_input_v2_active: AtomicBool,
     video_rx: qlink_media::pipeline::FrameQueueRx<ReconstructedFrame>,
     audio_rx: mpsc::Receiver<AudioDatagram>,
+    latency: Arc<Mutex<SegmentedLatencyTracker>>,
     seq: AtomicU64,
     mouse_seq: AtomicU32,
+    input_seq: AtomicU32,
+    rel_seq: AtomicU32,
+    wheel_seq: AtomicU32,
 }
 
 impl Drop for ViewerSession {
@@ -366,14 +376,16 @@ impl ViewerSession {
             None
         };
 
-        // Open Control Stream 0
+        // Open Control Stream 0 (explicit QUIC priority = 0; Bi-Stream 2 Input = +10; File Transfer = -10)
         let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await?;
+        let _ = ctrl_send.set_priority(0);
         let (out_tx, mut out_rx) = mpsc::channel::<ControlMessage>(256);
         let (in_tx, in_rx) = mpsc::channel::<ControlMessage>(128);
         // 4-slot keyframe-priority receiver queue: absorbs brief decode/UI jitter without
         // triggering false IDR storms, while fresh keyframes still evict stale frames immediately.
         let (video_tx, video_rx) = qlink_media::pipeline::frame_queue::<ReconstructedFrame>(4);
         let (audio_tx, audio_rx) = mpsc::channel::<AudioDatagram>(8);
+        let latency = Arc::new(Mutex::new(SegmentedLatencyTracker::default()));
 
         tokio::spawn(async move {
             while let Some(msg) = out_rx.recv().await {
@@ -394,8 +406,10 @@ impl ViewerSession {
         // Spawn QUIC Datagram + RS-FEC reassembler + 200ms Telemetry feedback task
         let dg_conn = conn.clone();
         let fb_tx = out_tx.clone();
+        let dg_latency = latency.clone();
         tokio::spawn(async move {
             let mut decoder = FecDecoder::new();
+            let mono_origin = Instant::now();
             let mut tick = tokio::time::interval(Duration::from_millis(10));
             let mut last_fb = Instant::now();
             let mut last_idr_req = Instant::now();
@@ -464,6 +478,21 @@ impl ViewerSession {
                             }
                             last_frame_id = frame.frame_id;
                             frames_in_window += 1;
+                            {
+                                let recv_mono_low = (mono_origin.elapsed().as_millis() & 0xFFFF) as u16;
+                                let rtt_ms = dg_conn.rtt().as_secs_f32() * 1000.0;
+                                if let Ok(mut lt) = dg_latency.lock() {
+                                    lt.record_host_and_net(
+                                        frame.protocol_v2,
+                                        frame.cap_delta_10us,
+                                        frame.enc_delta_10us,
+                                        frame.send_ts_ms_low,
+                                        recv_mono_low,
+                                        frame.fec_span_ms,
+                                        rtt_ms,
+                                    );
+                                }
+                            }
                             // Non-blocking push: NEVER stall the QUIC datagram reader when decoder hiccups!
                             // Note: local queue overflow requests an IDR for decoder recovery, but does NOT
                             // inflate `net_dropped_frames` so Governor won't halve LAN bitrate!
@@ -537,6 +566,10 @@ impl ViewerSession {
                                 };
                                 (net_dropped_frames as f32 / denom as f32 * 100.0).clamp(0.0, 100.0)
                             };
+                            let snap = dg_latency
+                                .lock()
+                                .map(|lt| lt.snapshot())
+                                .unwrap_or_default();
                             let _ = fb_tx.try_send(ControlMessage {
                                 seq: 0,
                                 ts_ms: now_ms(),
@@ -547,8 +580,18 @@ impl ViewerSession {
                                     fec_recovered_packets: fec_rec,
                                     loss_percent,
                                     rtt_ms,
-                                    jitter_ms: 0.0,
+                                    jitter_ms: snap.present_jitter_p99_ms,
                                     rendered_fps: frames_in_window * 5,
+                                    cap_p50_ms: snap.cap_p50_ms,
+                                    cap_p99_ms: snap.cap_p99_ms,
+                                    enc_p50_ms: snap.enc_p50_ms,
+                                    enc_p99_ms: snap.enc_p99_ms,
+                                    net_fec_p50_ms: snap.net_fec_p50_ms,
+                                    net_fec_p99_ms: snap.net_fec_p99_ms,
+                                    dec_p50_ms: snap.dec_p50_ms,
+                                    dec_p99_ms: snap.dec_p99_ms,
+                                    present_p50_ms: snap.present_p50_ms,
+                                    present_p99_ms: snap.present_p99_ms,
                                 })),
                             });
                             rx_pkts = 0;
@@ -579,11 +622,77 @@ impl ViewerSession {
             _ws_pump: ws_pump_handle,
             control_tx: out_tx,
             control_rx: in_rx,
+            input_v2_tx: Arc::new(Mutex::new(None)),
+            fast_input_v2_active: AtomicBool::new(false),
             video_rx,
             audio_rx,
+            latency,
             seq: AtomicU64::new(1),
             mouse_seq: AtomicU32::new(1),
+            input_seq: AtomicU32::new(1),
+            rel_seq: AtomicU32::new(1),
+            wheel_seq: AtomicU32::new(1),
         })
+    }
+
+    /// Shared 10us-resolution segmented latency tracker (also fed by Viewer decoder & presenter).
+    pub fn latency_tracker(&self) -> Arc<Mutex<SegmentedLatencyTracker>> {
+        self.latency.clone()
+    }
+
+    /// Opens dedicated high-priority QUIC `Bi-Stream 2 (+10)` (`STREAM_INPUT_V2 = 0x04`) and enables
+    /// 0-RTT companion datagrams (`0x27`) for discrete keys & mouse clicks (R8).
+    /// Idempotent: calling more than once is a no-op once active.
+    pub async fn enable_fast_input_v2(&self) -> Result<()> {
+        if self.fast_input_v2_active.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let (mut send, _recv) = self.conn.open_bi().await?;
+        let _ = send.set_priority(10);
+        send.write_all(&[STREAM_INPUT_V2]).await?;
+        let (tx, mut rx) = mpsc::channel::<ControlMessage>(512);
+        tokio::spawn(async move {
+            let _keep_recv = _recv;
+            while let Some(msg) = rx.recv().await {
+                if write_control(&mut send, &msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+        if let Ok(mut guard) = self.input_v2_tx.lock() {
+            *guard = Some(tx);
+        }
+        self.fast_input_v2_active.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn is_fast_input_v2_active(&self) -> bool {
+        self.fast_input_v2_active.load(Ordering::Acquire)
+    }
+
+    fn next_nonzero(counter: &AtomicU32) -> u32 {
+        loop {
+            let v = counter.fetch_add(1, Ordering::Relaxed);
+            if v != 0 {
+                return v;
+            }
+        }
+    }
+
+    /// Sends a 13-byte 0-RTT unreliable relative mouse delta datagram (`0x25`) for RawInput FPS lock.
+    pub fn send_mouse_rel_fast(&self, dx: i32, dy: i32) -> Result<()> {
+        let seq = Self::next_nonzero(&self.rel_seq);
+        let pkt = FastMouseRelDatagram { seq, dx, dy }.encode();
+        self.conn.send_datagram(pkt)?;
+        Ok(())
+    }
+
+    /// Sends a 9-byte 0-RTT unreliable sub-detent wheel datagram (`0x26`) preserving raw `i16` trackpad deltas.
+    pub fn send_wheel_fast(&self, dx: i16, dy: i16) -> Result<()> {
+        let seq = Self::next_nonzero(&self.wheel_seq);
+        let pkt = FastWheelDatagram { seq, dx, dy }.encode();
+        self.conn.send_datagram(pkt)?;
+        Ok(())
     }
 
     pub fn take_audio_rx(&mut self) -> Option<mpsc::Receiver<AudioDatagram>> {
@@ -644,7 +753,49 @@ impl ViewerSession {
         self.send_mouse_abs_fast_with_seq(seq, x, y)
     }
 
-    pub async fn send_input(&self, input: InputEvent) -> Result<()> {
+    pub async fn send_input(&self, mut input: InputEvent) -> Result<()> {
+        let v2_tx = if self.fast_input_v2_active.load(Ordering::Acquire) {
+            self.input_v2_tx.lock().ok().and_then(|g| g.clone())
+        } else {
+            None
+        };
+        if let Some(ref tx) = v2_tx {
+            // R8: Stamp strict monotonic `input_seq` and fire 0-RTT companion datagram (`0x27`)
+            // alongside reliable high-priority Bi-Stream 2 (+10) for discrete keys & mouse clicks!
+            match input.event {
+                Some(InputKind::Key(ref mut k)) => {
+                    let seq = Self::next_nonzero(&self.input_seq);
+                    k.input_seq = seq;
+                    let dg = FastDiscreteInputDatagram::key(
+                        seq,
+                        k.vk_code,
+                        k.scan_code as u16,
+                        k.pressed,
+                        k.extended,
+                    );
+                    let _ = self.conn.send_datagram(dg.encode());
+                }
+                Some(InputKind::MouseButton(ref mut b)) => {
+                    let seq = Self::next_nonzero(&self.input_seq);
+                    b.input_seq = seq;
+                    let dg = FastDiscreteInputDatagram::mouse_button(seq, b.button, b.pressed);
+                    let _ = self.conn.send_datagram(dg.encode());
+                }
+                _ => {}
+            }
+            let msg = ControlMessage {
+                seq: self.seq.fetch_add(1, Ordering::Relaxed),
+                ts_ms: now_ms(),
+                payload: Some(ControlPayload::Input(input)),
+            };
+            if tx.send(msg).await.is_ok() {
+                return Ok(());
+            }
+            // If Bi-Stream 2 closed unexpectedly, fall back gracefully to Control Stream 0.
+            self.fast_input_v2_active.store(false, Ordering::Release);
+            return Err(anyhow!("viewer input v2 stream closed"));
+        }
+
         let msg = ControlMessage {
             seq: self.seq.fetch_add(1, Ordering::Relaxed),
             ts_ms: now_ms(),

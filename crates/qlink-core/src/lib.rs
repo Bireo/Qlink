@@ -4,6 +4,7 @@
 //! and exported via UniFFI to Android (Kotlin/Compose) and iOS (Swift/SwiftUI) in Phase 2.
 
 pub mod host;
+pub mod input_order;
 pub mod stream_io;
 pub mod viewer;
 

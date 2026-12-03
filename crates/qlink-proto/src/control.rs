@@ -33,6 +33,21 @@ pub struct Hello {
     pub max_width: u32,
     #[prost(uint32, tag = "7")]
     pub max_height: u32,
+    /// Protocol version negotiation: 0/1 = legacy (0x10 video header), 2 = v2.2 (0x11 telemetry + fast input v2).
+    #[prost(uint32, tag = "8")]
+    pub protocol_version: u32,
+    /// Viewer supports native Win32 hardware cursor passthrough when Host sets `FLAG_CURSOR_OMITTED`.
+    #[prost(bool, tag = "9")]
+    pub supports_hw_cursor_passthrough: bool,
+    /// Viewer supports single-pass NV12 SRV + BT.709 + CAS shader presentation.
+    #[prost(bool, tag = "10")]
+    pub supports_nv12_srv_shader: bool,
+    /// Viewer supports dedicated high-priority Bi-Stream 2 (+10) + 0-RTT ordered input datagrams (`0x25..0x27`).
+    #[prost(bool, tag = "11")]
+    pub supports_fast_input_v2: bool,
+    /// Viewer has verified hardware HEVC 4:4:4 decoding support (R13 gate).
+    #[prost(bool, tag = "12")]
+    pub hevc_444_decode: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -61,6 +76,12 @@ pub struct KeyEvent {
     pub scan_code: u32,
     #[prost(bool, tag = "3")]
     pub pressed: bool,
+    /// Win32 extended-key flag (`(lParam >> 24) & 1`) for exact Right-Alt / Right-Ctrl / Nav-cluster typing.
+    #[prost(bool, tag = "4")]
+    pub extended: bool,
+    /// Monotonic input sequence shared with `0x27` 0-RTT companion datagrams (0 = legacy/unsequenced).
+    #[prost(uint32, tag = "5")]
+    pub input_seq: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -88,6 +109,9 @@ pub struct MouseButton {
     pub button: u32,
     #[prost(bool, tag = "2")]
     pub pressed: bool,
+    /// Monotonic input sequence shared with `0x27` 0-RTT companion datagrams (0 = legacy/unsequenced).
+    #[prost(uint32, tag = "3")]
+    pub input_seq: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -194,6 +218,27 @@ pub struct TelemetryFeedback {
     pub jitter_ms: f32,
     #[prost(uint32, tag = "8")]
     pub rendered_fps: u32,
+    /// v2.2 10us-resolution segmented pipeline latency P50/P99 (milliseconds).
+    #[prost(float, tag = "9")]
+    pub cap_p50_ms: f32,
+    #[prost(float, tag = "10")]
+    pub cap_p99_ms: f32,
+    #[prost(float, tag = "11")]
+    pub enc_p50_ms: f32,
+    #[prost(float, tag = "12")]
+    pub enc_p99_ms: f32,
+    #[prost(float, tag = "13")]
+    pub net_fec_p50_ms: f32,
+    #[prost(float, tag = "14")]
+    pub net_fec_p99_ms: f32,
+    #[prost(float, tag = "15")]
+    pub dec_p50_ms: f32,
+    #[prost(float, tag = "16")]
+    pub dec_p99_ms: f32,
+    #[prost(float, tag = "17")]
+    pub present_p50_ms: f32,
+    #[prost(float, tag = "18")]
+    pub present_p99_ms: f32,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -246,6 +291,8 @@ pub enum HostActionKind {
     SetResolution = 12,
     LaunchApp = 13,
     SetCursorVisible = 14,
+    /// Release every held key and mouse button immediately (Viewer focus loss / escape hotkey).
+    ReleaseAllInput = 15,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -296,6 +343,18 @@ pub struct HostStatus {
     pub encoder_name: String,
     #[prost(bool, tag = "17")]
     pub encoder_hw: bool,
+    /// v2.2 protocol & capability advertisement (0/1 = legacy, 2 = v2.2).
+    #[prost(uint32, tag = "18")]
+    pub protocol_version: u32,
+    /// Host supports hardware cursor omission (DXGI or gated WGC `SetIsCursorCaptureEnabled(false)`).
+    #[prost(bool, tag = "19")]
+    pub supports_hw_cursor_passthrough: bool,
+    /// Host supports dedicated high-priority Bi-Stream 2 (+10) & ordered 0-RTT fast input (`0x25..0x27`).
+    #[prost(bool, tag = "20")]
+    pub supports_fast_input_v2: bool,
+    /// True when Host is currently omitting cursor from the active video stream (`FLAG_CURSOR_OMITTED`).
+    #[prost(bool, tag = "21")]
+    pub hw_cursor_omitted_active: bool,
 }
 
 #[derive(Clone, PartialEq, prost::Oneof)]

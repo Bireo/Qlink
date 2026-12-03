@@ -6,6 +6,9 @@
 //!   -> Windows Media Foundation Low-Latency H.264 Decoder -> Native Win32 Interactive GUI Window
 //!   + Real-time Mouse / Wheel / Keyboard Remote Control & Live HUD Title Bar.
 
+mod hw_cursor;
+#[cfg(windows)]
+mod presenter;
 mod window;
 
 use anyhow::Result;
@@ -198,8 +201,13 @@ async fn main() -> Result<()> {
 
     let (input_tx, mut input_rx) = mpsc::channel::<InputEvent>(256);
     let fast_mouse = std::sync::Arc::new(window::FastMouseCoalescer::default());
+    let (fast_rel_tx, mut fast_rel_rx) = mpsc::channel::<(i32, i32)>(256);
+    let (fast_wheel_tx, mut fast_wheel_rx) = mpsc::channel::<(i16, i16)>(128);
     let (closed_tx, mut closed_rx) = oneshot::channel::<()>();
     let (shortcut_tx, mut shortcut_rx) = mpsc::channel::<window::ViewerShortcutAction>(32);
+    let active_latency_slot: std::sync::Arc<
+        std::sync::Mutex<Option<std::sync::Arc<std::sync::Mutex<qlink_media::telemetry::SegmentedLatencyTracker>>>>,
+    > = std::sync::Arc::new(std::sync::Mutex::new(None));
 
     let keymap_cfg: window::ViewerKeymapConfig = args
         .keymap_json
@@ -232,9 +240,12 @@ async fn main() -> Result<()> {
             args.view_only,
             input_tx.clone(),
             fast_mouse.clone(),
+            fast_rel_tx.clone(),
+            fast_wheel_tx.clone(),
             shortcut_tx.clone(),
             keymap_cfg,
             shared_d3d11.clone(),
+            None,
             closed_tx,
         ))
     } else {
@@ -418,6 +429,8 @@ async fn main() -> Result<()> {
     }
 
     drop(input_tx);
+    drop(fast_rel_tx);
+    drop(fast_wheel_tx);
     drop(shortcut_tx);
 
     // Dedicated OS thread for GPU DXVA Media Foundation H.264 decoding with 4-slot keyframe-priority queue
@@ -428,6 +441,7 @@ async fn main() -> Result<()> {
     let dec_ms_tenths_for_dec = dec_ms_tenths.clone();
     let decoder_reset_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let decoder_reset_for_dec = decoder_reset_flag.clone();
+    let latency_slot_for_dec = active_latency_slot.clone();
     #[cfg(windows)]
     let gui_for_dec = gui.clone();
     #[cfg(windows)]
@@ -490,18 +504,40 @@ async fn main() -> Result<()> {
                             waiting_keyframe = false;
                         }
                         let dec_t0 = Instant::now();
+                        let frame_flags = unit.flags;
+                        let cursor_omitted = (frame_flags & qlink_proto::media::FLAG_CURSOR_OMITTED) != 0;
+                        if let Some(ref w) = gui_for_dec {
+                            w.set_host_cursor_omitted(cursor_omitted);
+                            // Prefer 3-slot NV12 SRV ring when Single-Pass HLSL Presenter is active;
+                            // automatically select legacy 3-slot BGRA ring on D2D-only fallback!
+                            let prefer_nv12 = w.is_nv12_shader_active() || last_size == (0, 0);
+                            dec.set_prefer_nv12_srv(prefer_nv12);
+                        }
                         let use_zero_copy = shared_d3d11_for_dec.is_some()
                             && gui_for_dec.as_ref().is_some_and(|w| w.is_dxgi_zero_copy() || last_size == (0, 0));
                         if use_zero_copy {
                             match dec.decode_annex_b_zero_copy(&unit.data, unit.rtp_ts_90k, &mut recycle_bgra) {
                                 Ok(pics) => {
-                                    let ms_tenths = (dec_t0.elapsed().as_secs_f64() * 10_000.0)
-                                        .round()
-                                        .clamp(1.0, 5000.0) as u32;
+                                    let dec_ms = dec_t0.elapsed().as_secs_f32() * 1000.0;
+                                    let ms_tenths = (dec_ms * 10.0).round().clamp(1.0, 5000.0) as u32;
                                     let prev = dec_ms_tenths_for_dec.load(std::sync::atomic::Ordering::Relaxed);
                                     let smooth = if prev == 0 { ms_tenths } else { (prev * 3 + ms_tenths) / 4 };
                                     dec_ms_tenths_for_dec.store(smooth, std::sync::atomic::Ordering::Relaxed);
-                                    pics.into_iter().last()
+                                    if let Ok(slot) = latency_slot_for_dec.lock() {
+                                        if let Some(ref lt) = *slot {
+                                            if let Ok(mut g) = lt.lock() {
+                                                g.record_decode_ms(dec_ms);
+                                            }
+                                        }
+                                    }
+                                    pics.into_iter().last().map(|out| match out {
+                                        qlink_win_codec::mf_h264::DecodedOutput::Gpu(s) => {
+                                            qlink_win_codec::mf_h264::DecodedOutput::Gpu(
+                                                s.with_color_flags(frame_flags),
+                                            )
+                                        }
+                                        cpu => cpu,
+                                    })
                                 }
                                 Err(e) => {
                                     tracing::warn!(error = %e, "H.264 zero-copy decode error; requesting IDR");
@@ -616,10 +652,32 @@ async fn main() -> Result<()> {
     } else {
         session.path.route.label().to_string()
     };
+    let session_latency = session.latency_tracker();
+    if let Ok(mut slot) = active_latency_slot.lock() {
+        *slot = Some(session_latency.clone());
+    }
     #[cfg(windows)]
     if let Some(ref w) = gui {
+        w.set_latency_tracker(session_latency.clone());
         w.set_connection_status("正在加载桌面画面...");
     }
+    // Phase 1.1 + 1.2 + 1.4: Advertise v2.2 capabilities in `Hello` immediately after QUIC connects!
+    let _ = session
+        .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
+            client_version: "2.2.0".into(),
+            platform: "windows".into(),
+            codecs: vec![VideoCodec::H264 as i32],
+            supports_444: false,
+            max_fps: 144,
+            max_width: 3840,
+            max_height: 2160,
+            protocol_version: 2,
+            supports_hw_cursor_passthrough: true,
+            supports_nv12_srv_shader: true,
+            supports_fast_input_v2: true,
+            hevc_444_decode: false,
+        }))
+        .await;
     println!("============================================================");
     println!("  CONNECTED TO  : {}", target);
     println!("  ROUTE         : {}", route_label);
@@ -875,6 +933,10 @@ async fn main() -> Result<()> {
                    enc_hw: bool| {
         #[cfg(windows)]
         if let Some(ref w) = gui_opt {
+            let snap = session_latency
+                .lock()
+                .map(|lt| lt.snapshot())
+                .unwrap_or_default();
             w.update_ui_state(window::ViewerUiState {
                 view_only,
                 muted,
@@ -905,6 +967,19 @@ async fn main() -> Result<()> {
                 elapsed_secs: session_started.elapsed().as_secs(),
                 host_encoder: enc_name.to_string(),
                 host_encoder_hw: enc_hw,
+                cap_p50_ms: snap.cap_p50_ms,
+                cap_p99_ms: snap.cap_p99_ms,
+                enc_p50_ms: snap.enc_p50_ms,
+                enc_p99_ms: snap.enc_p99_ms,
+                net_fec_p50_ms: snap.net_fec_p50_ms,
+                net_fec_p99_ms: snap.net_fec_p99_ms,
+                dec_p50_ms: snap.dec_p50_ms,
+                dec_p99_ms: snap.dec_p99_ms,
+                present_p50_ms: snap.present_p50_ms,
+                present_p99_ms: snap.present_p99_ms,
+                present_jitter_p99_ms: snap.present_jitter_p99_ms,
+                hw_cursor_active: w.is_hw_cursor_active(),
+                mouse_locked: w.is_mouse_locked(),
             });
         }
     };
@@ -982,6 +1057,7 @@ async fn main() -> Result<()> {
     }
 
     let mut host_supports_fast_mouse = false;
+    let mut host_supports_fast_input_v2 = false;
     let mut pending_tail_mouse: Option<(u32, f32, f32)> = None;
     let mut last_reliable_mouse_sent = Instant::now() - Duration::from_secs(1);
     let tail_sleep = tokio::time::sleep(Duration::from_secs(86400));
@@ -1029,6 +1105,28 @@ async fn main() -> Result<()> {
             }
             Some((mseq, mts, mpayload)) = mic_rx.recv() => {
                 let _ = session.send_mic_packet(mseq, mts, &mpayload);
+            }
+            Some((dx, dy)) = fast_rel_rx.recv(), if !live_view_only => {
+                if host_supports_fast_input_v2 {
+                    let _ = session.send_mouse_rel_fast(dx, dy);
+                } else {
+                    let _ = session.send_input(InputEvent {
+                        event: Some(qlink_proto::control::InputKind::MouseRel(
+                            qlink_proto::control::MouseMoveRel { dx, dy },
+                        )),
+                    }).await;
+                }
+            }
+            Some((dx, dy)) = fast_wheel_rx.recv(), if !live_view_only => {
+                if host_supports_fast_input_v2 {
+                    let _ = session.send_wheel_fast(dx, dy);
+                } else {
+                    let _ = session.send_input(InputEvent {
+                        event: Some(qlink_proto::control::InputKind::MouseWheel(
+                            qlink_proto::control::MouseWheel { dx: dx as i32, dy: dy as i32 },
+                        )),
+                    }).await;
+                }
             }
             _ = &mut tail_sleep, if pending_tail_mouse.is_some() && !live_view_only => {
                 if let Some((seq, mx, my)) = pending_tail_mouse.take() {
@@ -1187,7 +1285,7 @@ async fn main() -> Result<()> {
                         if !live_view_only {
                             for (vk, down) in [(0x5Bu32, true), (0x09, true), (0x09, false), (0x5B, false)] {
                                 let _ = session.send_input(InputEvent {
-                                    event: Some(InputKind::Key(KeyEvent { vk_code: vk, scan_code: 0, pressed: down })),
+                                    event: Some(InputKind::Key(KeyEvent { vk_code: vk, scan_code: 0, pressed: down, extended: vk == 0x5B, input_seq: 0 })),
                                 }).await;
                             }
                         }
@@ -1196,7 +1294,7 @@ async fn main() -> Result<()> {
                         if !live_view_only {
                             for (vk, down) in [(0x5Bu32, true), (0x44, true), (0x44, false), (0x5B, false)] {
                                 let _ = session.send_input(InputEvent {
-                                    event: Some(InputKind::Key(KeyEvent { vk_code: vk, scan_code: 0, pressed: down })),
+                                    event: Some(InputKind::Key(KeyEvent { vk_code: vk, scan_code: 0, pressed: down, extended: vk == 0x5B, input_seq: 0 })),
                                 }).await;
                             }
                         }
@@ -1388,7 +1486,7 @@ async fn main() -> Result<()> {
                         if !live_view_only {
                             for (vk, down) in [(0x12u32, true), (0x09, true), (0x09, false), (0x12, false)] {
                                 let _ = session.send_input(InputEvent {
-                                    event: Some(InputKind::Key(KeyEvent { vk_code: vk, scan_code: 0, pressed: down })),
+                                    event: Some(InputKind::Key(KeyEvent { vk_code: vk, scan_code: 0, pressed: down, extended: false, input_seq: 0 })),
                                 }).await;
                             }
                         }
@@ -1407,6 +1505,21 @@ async fn main() -> Result<()> {
                     }
                     ViewerShortcutAction::ToggleAnnotate => {
                         show_net_hud = !show_net_hud;
+                    }
+                    ViewerShortcutAction::ReleaseAllInput => {
+                        if !live_view_only {
+                            let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
+                                action: HostActionKind::ReleaseAllInput as i32,
+                                enabled: true,
+                                arg: String::new(),
+                            })).await;
+                        }
+                    }
+                    ViewerShortcutAction::ToggleMouseLock => {
+                        #[cfg(windows)]
+                        if let Some(ref w) = gui {
+                            w.toggle_mouse_lock();
+                        }
                     }
                 }
                 push_ui(
@@ -1507,6 +1620,13 @@ async fn main() -> Result<()> {
                             .await;
                         }
                         host_supports_fast_mouse = st.supports_fast_mouse;
+                        host_supports_fast_input_v2 = st.supports_fast_input_v2 || st.protocol_version >= 2;
+                        if host_supports_fast_input_v2 && !session.is_fast_input_v2_active() {
+                            match session.enable_fast_input_v2().await {
+                                Ok(()) => tracing::info!("Opened dedicated high-priority QUIC Bi-Stream 2 (+10) + 0-RTT ordered input channel"),
+                                Err(e) => tracing::warn!(error = %e, "Failed to open Bi-Stream 2 input channel; staying on Control Stream 0"),
+                            }
+                        }
                         host_active_display = st.active_display;
                         host_privacy_active = st.privacy_screen_active;
                         host_muted_active = st.host_muted;
@@ -1648,6 +1768,10 @@ async fn main() -> Result<()> {
 
     drop(active_forwards);
     session.close();
+    #[cfg(windows)]
+    if let Some(ref w) = gui {
+        w.unlock_mouse_if_locked();
+    }
 
     if switch_relay_requested && !user_closed_window {
         reconnect_attempts = 0;

@@ -6,6 +6,8 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 /// Media datagram kind tag (first byte inside a QUIC Datagram).
 pub const MEDIA_VIDEO_SHARD: u8 = 0x10;
+/// v2.2 Video FEC shard datagram with 10us segmented telemetry & extended capability flags (28B header).
+pub const MEDIA_VIDEO_SHARD_V2: u8 = 0x11;
 pub const MEDIA_AUDIO_OPUS: u8 = 0x20;
 /// 48kHz stereo IMA-ADPCM (4:1 compression, self-contained 20ms frame = 968B < 1200B MTU).
 pub const MEDIA_AUDIO_ADPCM: u8 = 0x21;
@@ -13,12 +15,28 @@ pub const MEDIA_AUDIO_ADPCM: u8 = 0x21;
 pub const MEDIA_MIC_ADPCM: u8 = 0x22;
 /// Viewer -> Host 0-RTT unreliable absolute mouse position datagram (13 bytes, zero HOL blocking).
 pub const MEDIA_INPUT_MOUSE_ABS: u8 = 0x23;
+/// Reserved for Phase 2 selective shard NACK (`0x24`).
+pub const MEDIA_NACK_SHARDS: u8 = 0x24;
+/// Viewer -> Host 0-RTT unreliable relative mouse delta datagram (13 bytes, RawInput FPS/3D lock).
+pub const MEDIA_INPUT_MOUSE_REL: u8 = 0x25;
+/// Viewer -> Host 0-RTT unreliable sub-detent wheel datagram (9 bytes, raw i16 WHEEL_DELTA).
+pub const MEDIA_INPUT_WHEEL: u8 = 0x26;
+/// Viewer -> Host 0-RTT companion datagram for discrete key / mouse-button events (14 bytes, ordered via input_seq).
+pub const MEDIA_INPUT_DISCRETE: u8 = 0x27;
 
-/// Flags for `VideoShardHeader`.
+/// Flags for `VideoShardHeader` (`0x10` uses bits 0..1; `0x11` additionally uses bits 2..5).
 pub const FLAG_KEYFRAME: u8 = 0x01;
 pub const FLAG_NEW_FRAME: u8 = 0x02;
+/// BT.709 Full Range (0..255) instead of BT.709 Studio Range (16..235).
+pub const FLAG_BT709_FULL: u8 = 0x04;
+/// True 4:4:4 chroma subsampling.
+pub const FLAG_CHROMA_444: u8 = 0x08;
+/// Intra-refresh slice encoded.
+pub const FLAG_INTRA_REFRESH: u8 = 0x10;
+/// Host omitted cursor from the video frame; Viewer must render native HW cursor passthrough.
+pub const FLAG_CURSOR_OMITTED: u8 = 0x20;
 
-/// Fixed 20-byte header carried by every Video FEC shard datagram:
+/// Fixed 22-byte v1 header carried by `0x10` Video FEC shard datagrams (100% mobile-compatible):
 /// `[0] kind (0x10)`
 /// `[1] codec (VideoCodec as u8)`
 /// `[2] flags (bit0=keyframe, bit1=new_frame)`
@@ -28,10 +46,29 @@ pub const FLAG_NEW_FRAME: u8 = 0x02;
 /// `[12..14] shard_index (u16 BE)` (0..data_shards are data, data_shards..data+parity are FEC parity)
 /// `[14..16] data_shards (u16 BE)`
 /// `[16..18] parity_shards (u16 BE)`
-/// `[18..20] frame_len_lo / reserved` -> wait: full `frame_len` needs u32! Let's make it 22 bytes so 4K IDR frames (>64KB) fit cleanly!
+/// `[18..22] frame_byte_len (u32 BE)`
 pub const VIDEO_SHARD_HEADER_LEN: usize = 22;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Fixed 28-byte v2 header carried by `0x11` Video FEC shard datagrams:
+/// `[0..22]` identical layout with `kind = 0x11` and extended `flags` (bits 2..5)
+/// `[22..24] cap_delta_10us (u16 BE)` — capture latency in 10us steps (`0..655.35ms`, zero 65.5ms overflow)
+/// `[24..26] enc_delta_10us (u16 BE)` — convert+encode latency in 10us steps (`0..655.35ms`)
+/// `[26..28] send_ts_ms_low (u16 BE)` — host monotonic send clock mod 65536ms (for skew-safe jitter filter)
+pub const VIDEO_SHARD_V2_HEADER_LEN: usize = 28;
+
+/// Converts microseconds to saturating 10us steps (`0..=65535`, covering `0..655.35ms`).
+#[inline]
+pub fn us_to_10us(us: u64) -> u16 {
+    (us / 10).min(u16::MAX as u64) as u16
+}
+
+/// Converts 10us steps back to milliseconds.
+#[inline]
+pub fn steps_10us_to_ms(steps: u16) -> f32 {
+    steps as f32 * 0.01
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VideoShardHeader {
     pub codec: u8,
     pub flags: u8,
@@ -42,14 +79,24 @@ pub struct VideoShardHeader {
     pub data_shards: u16,
     pub parity_shards: u16,
     pub frame_byte_len: u32,
+    /// True if decoded from or intended for `0x11` (v2) wire framing.
+    pub protocol_v2: bool,
+    /// Capture latency in 10us steps (`0..655.35ms`).
+    pub cap_delta_10us: u16,
+    /// Convert + encode latency in 10us steps (`0..655.35ms`).
+    pub enc_delta_10us: u16,
+    /// Host monotonic send timestamp mod 65536ms.
+    pub send_ts_ms_low: u16,
 }
 
 impl VideoShardHeader {
+    /// Encodes legacy 22-byte `0x10` wire header (strictly compatible with v1 / mobile viewers).
     pub fn encode(&self, payload: &[u8]) -> Bytes {
         let mut buf = BytesMut::with_capacity(VIDEO_SHARD_HEADER_LEN + payload.len());
         buf.put_u8(MEDIA_VIDEO_SHARD);
         buf.put_u8(self.codec);
-        buf.put_u8(self.flags);
+        // Strip v2-only flag bits on legacy 0x10 wire format so older clients see clean bits 0..1.
+        buf.put_u8(self.flags & (FLAG_KEYFRAME | FLAG_NEW_FRAME));
         buf.put_u8(self.display_index);
         buf.put_u32(self.frame_id);
         buf.put_u32(self.rtp_ts_90k);
@@ -61,10 +108,55 @@ impl VideoShardHeader {
         buf.freeze()
     }
 
+    /// Encodes 28-byte `0x11` v2 wire header with 10us segmented telemetry and full flag byte.
+    pub fn encode_v2(&self, payload: &[u8]) -> Bytes {
+        let mut buf = BytesMut::with_capacity(VIDEO_SHARD_V2_HEADER_LEN + payload.len());
+        buf.put_u8(MEDIA_VIDEO_SHARD_V2);
+        buf.put_u8(self.codec);
+        buf.put_u8(self.flags);
+        buf.put_u8(self.display_index);
+        buf.put_u32(self.frame_id);
+        buf.put_u32(self.rtp_ts_90k);
+        buf.put_u16(self.shard_index);
+        buf.put_u16(self.data_shards);
+        buf.put_u16(self.parity_shards);
+        buf.put_u32(self.frame_byte_len);
+        buf.put_u16(self.cap_delta_10us);
+        buf.put_u16(self.enc_delta_10us);
+        buf.put_u16(self.send_ts_ms_low);
+        buf.put_slice(payload);
+        buf.freeze()
+    }
+
+    /// Encodes using `0x11` when `self.protocol_v2` is true, else `0x10`.
+    pub fn encode_auto(&self, payload: &[u8]) -> Bytes {
+        if self.protocol_v2 {
+            self.encode_v2(payload)
+        } else {
+            self.encode(payload)
+        }
+    }
+
     pub fn decode(mut data: Bytes) -> Option<(Self, Bytes)> {
-        if data.len() < VIDEO_SHARD_HEADER_LEN || data[0] != MEDIA_VIDEO_SHARD {
+        if data.is_empty() {
             return None;
         }
+        let kind = data[0];
+        let is_v2 = match kind {
+            MEDIA_VIDEO_SHARD => {
+                if data.len() < VIDEO_SHARD_HEADER_LEN {
+                    return None;
+                }
+                false
+            }
+            MEDIA_VIDEO_SHARD_V2 => {
+                if data.len() < VIDEO_SHARD_V2_HEADER_LEN {
+                    return None;
+                }
+                true
+            }
+            _ => return None,
+        };
         let _kind = data.get_u8();
         let codec = data.get_u8();
         let flags = data.get_u8();
@@ -75,6 +167,11 @@ impl VideoShardHeader {
         let data_shards = data.get_u16();
         let parity_shards = data.get_u16();
         let frame_byte_len = data.get_u32();
+        let (cap_delta_10us, enc_delta_10us, send_ts_ms_low) = if is_v2 {
+            (data.get_u16(), data.get_u16(), data.get_u16())
+        } else {
+            (0, 0, 0)
+        };
         Some((
             Self {
                 codec,
@@ -86,6 +183,10 @@ impl VideoShardHeader {
                 data_shards,
                 parity_shards,
                 frame_byte_len,
+                protocol_v2: is_v2,
+                cap_delta_10us,
+                enc_delta_10us,
+                send_ts_ms_low,
             },
             data,
         ))
@@ -93,6 +194,14 @@ impl VideoShardHeader {
 
     pub fn is_keyframe(&self) -> bool {
         self.flags & FLAG_KEYFRAME != 0
+    }
+
+    pub fn is_cursor_omitted(&self) -> bool {
+        self.flags & FLAG_CURSOR_OMITTED != 0
+    }
+
+    pub fn is_bt709_full(&self) -> bool {
+        self.flags & FLAG_BT709_FULL != 0
     }
 }
 
@@ -182,6 +291,164 @@ impl FastMouseDatagram {
     }
 }
 
+/// Fixed 13-byte 0-RTT unreliable relative mouse delta datagram (RawInput FPS / 3D mouse lock):
+/// `[0] kind (0x25) | [1..5] seq (u32 BE) | [5..9] dx (i32 BE) | [9..13] dy (i32 BE)`
+pub const FAST_MOUSE_REL_LEN: usize = 13;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FastMouseRelDatagram {
+    pub seq: u32,
+    pub dx: i32,
+    pub dy: i32,
+}
+
+impl FastMouseRelDatagram {
+    pub fn encode(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(FAST_MOUSE_REL_LEN);
+        buf.put_u8(MEDIA_INPUT_MOUSE_REL);
+        buf.put_u32(self.seq);
+        buf.put_i32(self.dx);
+        buf.put_i32(self.dy);
+        buf.freeze()
+    }
+
+    pub fn decode(mut data: Bytes) -> Option<Self> {
+        if data.len() != FAST_MOUSE_REL_LEN || data[0] != MEDIA_INPUT_MOUSE_REL {
+            return None;
+        }
+        let _kind = data.get_u8();
+        let seq = data.get_u32();
+        let dx = data.get_i32();
+        let dy = data.get_i32();
+        // Guard against absurd spoofed deltas
+        if dx.abs() > 32767 || dy.abs() > 32767 {
+            return None;
+        }
+        Some(Self { seq, dx, dy })
+    }
+}
+
+/// Fixed 9-byte 0-RTT unreliable sub-detent wheel datagram (preserves raw i16 WHEEL_DELTA for trackpads):
+/// `[0] kind (0x26) | [1..5] seq (u32 BE) | [5..7] dx (i16 BE) | [7..9] dy (i16 BE)`
+pub const FAST_WHEEL_LEN: usize = 9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FastWheelDatagram {
+    pub seq: u32,
+    pub dx: i16,
+    pub dy: i16,
+}
+
+impl FastWheelDatagram {
+    pub fn encode(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(FAST_WHEEL_LEN);
+        buf.put_u8(MEDIA_INPUT_WHEEL);
+        buf.put_u32(self.seq);
+        buf.put_i16(self.dx);
+        buf.put_i16(self.dy);
+        buf.freeze()
+    }
+
+    pub fn decode(mut data: Bytes) -> Option<Self> {
+        if data.len() != FAST_WHEEL_LEN || data[0] != MEDIA_INPUT_WHEEL {
+            return None;
+        }
+        let _kind = data.get_u8();
+        let seq = data.get_u32();
+        let dx = data.get_i16();
+        let dy = data.get_i16();
+        Some(Self { seq, dx, dy })
+    }
+}
+
+/// Fixed 14-byte 0-RTT companion datagram for discrete key / mouse-button events:
+/// `[0] kind (0x27) | [1..5] input_seq (u32 BE) | [5] ev_type (1=Key, 2=MouseButton) |`
+/// `[6] flags (bit0=pressed, bit1=extended) | [7..11] code (u32 BE) | [11..13] scan_code (u16 BE) | [13] reserved`
+///
+/// Sent alongside the reliable `Bi-Stream 2 (+10)` copy; Host's strictly ordered `input_seq`
+/// deduplication window injects in 0-RTT when contiguous and falls back to the reliable stream
+/// without ever reordering or duplicating!
+pub const FAST_DISCRETE_INPUT_LEN: usize = 14;
+pub const DISCRETE_KIND_KEY: u8 = 1;
+pub const DISCRETE_KIND_MOUSE_BUTTON: u8 = 2;
+pub const DISCRETE_FLAG_PRESSED: u8 = 0x01;
+pub const DISCRETE_FLAG_EXTENDED: u8 = 0x02;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FastDiscreteInputDatagram {
+    pub input_seq: u32,
+    pub ev_type: u8,
+    pub pressed: bool,
+    pub extended: bool,
+    pub code: u32,
+    pub scan_code: u16,
+}
+
+impl FastDiscreteInputDatagram {
+    pub fn key(input_seq: u32, vk_code: u32, scan_code: u16, pressed: bool, extended: bool) -> Self {
+        Self {
+            input_seq,
+            ev_type: DISCRETE_KIND_KEY,
+            pressed,
+            extended,
+            code: vk_code,
+            scan_code,
+        }
+    }
+
+    pub fn mouse_button(input_seq: u32, button: u32, pressed: bool) -> Self {
+        Self {
+            input_seq,
+            ev_type: DISCRETE_KIND_MOUSE_BUTTON,
+            pressed,
+            extended: false,
+            code: button,
+            scan_code: 0,
+        }
+    }
+
+    pub fn encode(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(FAST_DISCRETE_INPUT_LEN);
+        let flags = (if self.pressed { DISCRETE_FLAG_PRESSED } else { 0 })
+            | (if self.extended { DISCRETE_FLAG_EXTENDED } else { 0 });
+        buf.put_u8(MEDIA_INPUT_DISCRETE);
+        buf.put_u32(self.input_seq);
+        buf.put_u8(self.ev_type);
+        buf.put_u8(flags);
+        buf.put_u32(self.code);
+        buf.put_u16(self.scan_code);
+        buf.put_u8(0);
+        buf.freeze()
+    }
+
+    pub fn decode(mut data: Bytes) -> Option<Self> {
+        if data.len() != FAST_DISCRETE_INPUT_LEN || data[0] != MEDIA_INPUT_DISCRETE {
+            return None;
+        }
+        let _kind = data.get_u8();
+        let input_seq = data.get_u32();
+        let ev_type = data.get_u8();
+        if ev_type != DISCRETE_KIND_KEY && ev_type != DISCRETE_KIND_MOUSE_BUTTON {
+            return None;
+        }
+        if input_seq == 0 {
+            return None;
+        }
+        let flags = data.get_u8();
+        let code = data.get_u32();
+        let scan_code = data.get_u16();
+        let _reserved = data.get_u8();
+        Some(Self {
+            input_seq,
+            ev_type,
+            pressed: (flags & DISCRETE_FLAG_PRESSED) != 0,
+            extended: (flags & DISCRETE_FLAG_EXTENDED) != 0,
+            code,
+            scan_code,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,5 +471,84 @@ mod tests {
         bad.put_f32(f32::NAN);
         bad.put_f32(0.5);
         assert!(FastMouseDatagram::decode(bad.freeze()).is_none());
+    }
+
+    #[test]
+    fn video_shard_v1_and_v2_header_compat_and_10us_range() {
+        // v1 (0x10) must stay exactly 22B and strip v2-only flag bits
+        let h_v1 = VideoShardHeader {
+            codec: 1,
+            flags: FLAG_KEYFRAME | FLAG_NEW_FRAME | FLAG_CURSOR_OMITTED | FLAG_BT709_FULL,
+            display_index: 0,
+            frame_id: 77,
+            rtp_ts_90k: 90000,
+            shard_index: 2,
+            data_shards: 5,
+            parity_shards: 2,
+            frame_byte_len: 5000,
+            protocol_v2: false,
+            cap_delta_10us: 123,
+            enc_delta_10us: 456,
+            send_ts_ms_low: 789,
+        };
+        let wire_v1 = h_v1.encode(b"abcd");
+        assert_eq!(wire_v1.len(), VIDEO_SHARD_HEADER_LEN + 4);
+        assert_eq!(wire_v1[0], MEDIA_VIDEO_SHARD);
+        let (dec_v1, pl_v1) = VideoShardHeader::decode(wire_v1).unwrap();
+        assert!(!dec_v1.protocol_v2);
+        assert_eq!(dec_v1.flags, FLAG_KEYFRAME | FLAG_NEW_FRAME);
+        assert_eq!(dec_v1.cap_delta_10us, 0);
+        assert_eq!(&pl_v1[..], b"abcd");
+
+        // v2 (0x11) must be exactly 28B and cover >65.5ms without u16 us overflow (R5!)
+        let cap_120ms = us_to_10us(120_340); // 120.34ms -> 12034
+        let enc_250ms = us_to_10us(250_000); // 250.00ms -> 25000
+        let h_v2 = VideoShardHeader {
+            protocol_v2: true,
+            cap_delta_10us: cap_120ms,
+            enc_delta_10us: enc_250ms,
+            send_ts_ms_low: 65531,
+            ..h_v1
+        };
+        let wire_v2 = h_v2.encode_v2(b"wxyz");
+        assert_eq!(wire_v2.len(), VIDEO_SHARD_V2_HEADER_LEN + 4);
+        assert_eq!(wire_v2[0], MEDIA_VIDEO_SHARD_V2);
+        let (dec_v2, pl_v2) = VideoShardHeader::decode(wire_v2).unwrap();
+        assert!(dec_v2.protocol_v2);
+        assert!(dec_v2.is_cursor_omitted());
+        assert!(dec_v2.is_bt709_full());
+        assert_eq!(dec_v2.cap_delta_10us, 12034);
+        assert_eq!(dec_v2.enc_delta_10us, 25000);
+        assert_eq!(dec_v2.send_ts_ms_low, 65531);
+        assert!((steps_10us_to_ms(dec_v2.cap_delta_10us) - 120.34).abs() < 0.02);
+        assert_eq!(&pl_v2[..], b"wxyz");
+
+        // Truncated 0x11 (22..27 bytes) must be rejected cleanly
+        let short_v2 = Bytes::from(vec![MEDIA_VIDEO_SHARD_V2; 25]);
+        assert!(VideoShardHeader::decode(short_v2).is_none());
+    }
+
+    #[test]
+    fn fast_v2_input_datagrams_roundtrip_and_bounds() {
+        let rel = FastMouseRelDatagram { seq: 9, dx: -45, dy: 120 };
+        assert_eq!(FastMouseRelDatagram::decode(rel.encode()), Some(rel));
+        let bad_rel = FastMouseRelDatagram { seq: 10, dx: 999_999, dy: 0 };
+        assert!(FastMouseRelDatagram::decode(bad_rel.encode()).is_none());
+
+        // Trackpad sub-detent wheel (-17 vertical, +7 horizontal) preserved losslessly
+        let wh = FastWheelDatagram { seq: 11, dx: 7, dy: -17 };
+        assert_eq!(FastWheelDatagram::decode(wh.encode()), Some(wh));
+
+        let dk = FastDiscreteInputDatagram::key(101, 0x26, 0x48, true, true);
+        let dec_dk = FastDiscreteInputDatagram::decode(dk.encode()).unwrap();
+        assert_eq!(dec_dk, dk);
+
+        let db = FastDiscreteInputDatagram::mouse_button(102, 1, false);
+        let dec_db = FastDiscreteInputDatagram::decode(db.encode()).unwrap();
+        assert_eq!(dec_db, db);
+
+        // input_seq == 0 must be rejected on fast discrete companion datagram
+        let bad_seq = FastDiscreteInputDatagram::key(0, 0x41, 0x1E, true, false);
+        assert!(FastDiscreteInputDatagram::decode(bad_seq.encode()).is_none());
     }
 }

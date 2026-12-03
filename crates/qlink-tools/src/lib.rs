@@ -21,6 +21,8 @@ use std::sync::Arc;
 pub const STREAM_PORT_FORWARD: u8 = 0x01;
 pub const STREAM_TERMINAL: u8 = 0x02;
 pub const STREAM_FILE_TRANSFER: u8 = 0x03;
+/// Dedicated high-priority (+10) v2.2 input Bi-Stream handled by `qlink-core::host`.
+pub const STREAM_INPUT_V2: u8 = 0x04;
 
 /// Shared daemon-level context for Host tool streams.
 ///
@@ -61,6 +63,19 @@ pub fn spawn_host_tool_dispatcher(
     conn: quinn::Connection,
     ctx: Arc<ToolHostContext>,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_host_tool_dispatcher_with_input(conn, ctx, None)
+}
+
+/// Like [`spawn_host_tool_dispatcher`], additionally forwarding v2.2 dedicated high-priority
+/// input Bi-Streams (`STREAM_INPUT_V2 = 0x04`) to `on_input_stream` so a single `accept_bi`
+/// loop owns all auxiliary streams cleanly without racing!
+pub fn spawn_host_tool_dispatcher_with_input(
+    conn: quinn::Connection,
+    ctx: Arc<ToolHostContext>,
+    on_input_stream: Option<
+        Arc<dyn Fn(quinn::SendStream, quinn::RecvStream) + Send + Sync + 'static>,
+    >,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             let (mut send, mut recv) = match conn.accept_bi().await {
@@ -71,6 +86,7 @@ pub fn spawn_host_tool_dispatcher(
                 }
             };
             let ctx = ctx.clone();
+            let on_input = on_input_stream.clone();
             tokio::spawn(async move {
                 let mut kind = [0u8; 1];
                 if let Err(e) = recv.read_exact(&mut kind).await {
@@ -79,6 +95,7 @@ pub fn spawn_host_tool_dispatcher(
                 }
                 let res: Result<()> = match kind[0] {
                     STREAM_PORT_FORWARD => {
+                        let _ = send.set_priority(-5);
                         if !ctx.allow_port_forward {
                             let _ = port_forward::write_connect_err(&mut send, "port forwarding disabled on host").await;
                             return;
@@ -86,6 +103,7 @@ pub fn spawn_host_tool_dispatcher(
                         port_forward::handle_host_stream(send, recv).await
                     }
                     STREAM_TERMINAL => {
+                        let _ = send.set_priority(-2);
                         if !ctx.allow_remote_shell {
                             let _ = terminal::write_error_frame(&mut send, "remote terminal disabled on host").await;
                             return;
@@ -93,11 +111,21 @@ pub fn spawn_host_tool_dispatcher(
                         terminal::handle_host_stream(send, recv, ctx.terminals.clone()).await
                     }
                     STREAM_FILE_TRANSFER => {
+                        // R8: Bulk file transfer runs at lowest QUIC stream priority (-10).
+                        let _ = send.set_priority(-10);
                         if !ctx.allow_file_transfer {
                             let _ = file_transfer::write_error_response(&mut send, "file transfer disabled on host").await;
                             return;
                         }
                         file_transfer::handle_host_stream(send, recv, ctx.file_root.as_deref()).await
+                    }
+                    STREAM_INPUT_V2 => {
+                        // R8: Dedicated v2.2 Input Bi-Stream runs at highest QUIC stream priority (+10).
+                        let _ = send.set_priority(10);
+                        if let Some(handler) = on_input {
+                            handler(send, recv);
+                        }
+                        Ok(())
                     }
                     other => {
                         tracing::warn!(stream_type = other, "unknown QUIC tool stream type");

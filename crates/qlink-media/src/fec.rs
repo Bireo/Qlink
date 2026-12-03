@@ -36,6 +36,17 @@ pub struct FrameMeta {
     pub new_frame: bool,
 }
 
+/// Optional v2.2 per-frame telemetry & extended flags encoded into `0x11` headers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameTelemetryV2 {
+    pub protocol_v2: bool,
+    /// Additional flag bits (`FLAG_BT709_FULL | FLAG_CHROMA_444 | FLAG_INTRA_REFRESH | FLAG_CURSOR_OMITTED`).
+    pub extra_flags: u8,
+    pub cap_delta_10us: u16,
+    pub enc_delta_10us: u16,
+    pub send_ts_ms_low: u16,
+}
+
 /// Computes `(data_shards, parity_shards, shard_len)` for a frame.
 pub fn plan_shards(frame_len: usize, parity_ratio: f32) -> (usize, usize, usize) {
     let effective_len = frame_len.max(2);
@@ -56,8 +67,18 @@ pub fn plan_shards(frame_len: usize, parity_ratio: f32) -> (usize, usize, usize)
     (data_shards, parity_shards, shard_len)
 }
 
-/// Encodes one compressed video frame into QUIC Datagram payloads (K data + M parity).
+/// Encodes one compressed video frame into QUIC Datagram payloads (K data + M parity) using v1 `0x10` headers.
 pub fn encode_frame(frame: &[u8], meta: FrameMeta, parity_ratio: f32) -> Result<Vec<Bytes>, String> {
+    encode_frame_v2(frame, meta, FrameTelemetryV2::default(), parity_ratio)
+}
+
+/// Encodes one compressed video frame with optional v2 `0x11` telemetry & capability flags.
+pub fn encode_frame_v2(
+    frame: &[u8],
+    meta: FrameMeta,
+    v2: FrameTelemetryV2,
+    parity_ratio: f32,
+) -> Result<Vec<Bytes>, String> {
     if frame.is_empty() {
         return Err("cannot FEC-encode an empty frame".into());
     }
@@ -85,7 +106,8 @@ pub fn encode_frame(frame: &[u8], meta: FrameMeta, parity_ratio: f32) -> Result<
     };
 
     let flags = (if meta.keyframe { FLAG_KEYFRAME } else { 0 })
-        | (if meta.new_frame { FLAG_NEW_FRAME } else { 0 });
+        | (if meta.new_frame { FLAG_NEW_FRAME } else { 0 })
+        | (if v2.protocol_v2 { v2.extra_flags } else { 0 });
 
     let mut out = Vec::with_capacity(k + m);
     for (idx, shard) in data_shards.iter().chain(parity_shards.iter()).enumerate() {
@@ -99,8 +121,12 @@ pub fn encode_frame(frame: &[u8], meta: FrameMeta, parity_ratio: f32) -> Result<
             data_shards: k as u16,
             parity_shards: m as u16,
             frame_byte_len: frame.len() as u32,
+            protocol_v2: v2.protocol_v2,
+            cap_delta_10us: v2.cap_delta_10us,
+            enc_delta_10us: v2.enc_delta_10us,
+            send_ts_ms_low: v2.send_ts_ms_low,
         };
-        out.push(header.encode(shard));
+        out.push(header.encode_auto(shard));
     }
     Ok(out)
 }
@@ -114,6 +140,14 @@ pub struct ReconstructedFrame {
     pub keyframe: bool,
     pub recovered_by_fec: bool,
     pub data: Bytes,
+    /// Full wire flag byte (`FLAG_BT709_FULL`, `FLAG_CURSOR_OMITTED`, etc.).
+    pub flags: u8,
+    pub protocol_v2: bool,
+    pub cap_delta_10us: u16,
+    pub enc_delta_10us: u16,
+    pub send_ts_ms_low: u16,
+    /// Span from first shard arrival to frame completion (FEC reassembly + pacing time).
+    pub fec_span_ms: f32,
 }
 
 #[derive(Default, Debug)]
@@ -282,7 +316,7 @@ impl FecDecoder {
         let total_received = entry.data.len() + entry.parity.len();
         if total_received >= k {
             let assembly = self.pending.remove(&hdr.frame_id).unwrap();
-            if let Some((frame, recovered_shards)) = Self::finish(assembly) {
+            if let Some((frame, recovered_shards)) = Self::finish(assembly, now) {
                 out.fec_recovered_shards += recovered_shards;
 
                 if frame.keyframe {
@@ -419,11 +453,15 @@ impl FecDecoder {
         out
     }
 
-    fn finish(assembly: FrameAssembly) -> Option<(ReconstructedFrame, u32)> {
+    fn finish(assembly: FrameAssembly, completed_at: Instant) -> Option<(ReconstructedFrame, u32)> {
         let k = usize::from(assembly.meta.data_shards);
         let m = usize::from(assembly.meta.parity_shards);
         let frame_len = assembly.meta.frame_byte_len as usize;
         let shard_len = assembly.shard_len;
+        let fec_span_ms = completed_at
+            .saturating_duration_since(assembly.created_at)
+            .as_secs_f32()
+            * 1000.0;
 
         // Fast path: all K original data shards arrived intact -> zero RS math!
         if assembly.data.len() == k {
@@ -441,6 +479,12 @@ impl FecDecoder {
                     keyframe: assembly.meta.is_keyframe(),
                     recovered_by_fec: false,
                     data: Bytes::from(full),
+                    flags: assembly.meta.flags,
+                    protocol_v2: assembly.meta.protocol_v2,
+                    cap_delta_10us: assembly.meta.cap_delta_10us,
+                    enc_delta_10us: assembly.meta.enc_delta_10us,
+                    send_ts_ms_low: assembly.meta.send_ts_ms_low,
+                    fec_span_ms,
                 },
                 0,
             ));
@@ -472,6 +516,12 @@ impl FecDecoder {
                 keyframe: assembly.meta.is_keyframe(),
                 recovered_by_fec: true,
                 data: Bytes::from(full),
+                flags: assembly.meta.flags,
+                protocol_v2: assembly.meta.protocol_v2,
+                cap_delta_10us: assembly.meta.cap_delta_10us,
+                enc_delta_10us: assembly.meta.enc_delta_10us,
+                send_ts_ms_low: assembly.meta.send_ts_ms_low,
+                fec_span_ms,
             },
             missing_data,
         ))

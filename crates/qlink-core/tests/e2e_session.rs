@@ -239,6 +239,262 @@ async fn run_e2e(force_relay: bool, expected_route: RouteKind) {
     host_agent.abort();
 }
 
+/// Phase 1 Red-Team Ultra-High-Stress E2E Verification:
+/// - v1 `0x10` backward compatibility (R4)
+/// - v2 `0x11` 10us segmented telemetry (`>65.5ms` cap_delta_10us zero-overflow R5) + `FLAG_CURSOR_OMITTED | FLAG_BT709_FULL`
+/// - `TelemetryFeedback` segmented P50/P99 feedback loop over real E2EE QUIC
+/// - Dedicated `Bi-Stream 2 (+10)` + 0-RTT companion datagrams (`0x27`) + RawInput relative mouse (`0x25`)
+///   + raw i16 sub-detent trackpad wheel (`0x26`): 600 discrete inputs + 300 motion/wheel datagrams ->
+///   asserts 600/600 EXACT strict causal order (0 drop, 0 duplicate, 0 reorder)!
+#[tokio::test]
+async fn red_team_v2_phase1_ultra_stress_0x11_telemetry_bistream2_ordered_input_and_v1_compat() {
+    let (bound, _hub_handle) = start_hub(HubArgs {
+        ws_bind: "127.0.0.1:0".parse().unwrap(),
+        stun_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_bind: "127.0.0.1:0".parse().unwrap(),
+        public_host: "127.0.0.1".into(),
+        relay_max_mbps: 100,
+    })
+    .await
+    .unwrap();
+    let hub_ws_url = format!("ws://{}/ws", bound.ws_addr);
+    let host_id = DeviceIdentity::generate();
+    let viewer_id = DeviceIdentity::generate();
+    let target_device_id = host_id.device_id.clone();
+
+    let (peer_tx, mut peer_rx) = mpsc::channel(4);
+    let host_agent = tokio::spawn(run_host_agent(
+        host_id,
+        HostAgentConfig {
+            hub_ws_url: hub_ws_url.clone(),
+            hostname: "RedTeam-Phase1-Host".into(),
+            os_name: "windows".into(),
+            p2p_grace: Duration::from_millis(600),
+        },
+        peer_tx,
+    ));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut viewer = ViewerSession::connect(
+        &viewer_id,
+        ViewerConnectOptions {
+            hub_ws_url,
+            stun_addr: Some(bound.stun_addr),
+            target_device_id,
+            force_relay: false,
+            p2p_grace: Duration::from_millis(600),
+        },
+    )
+    .await
+    .expect("ViewerSession::connect");
+
+    let mut host_peer = tokio::time::timeout(Duration::from_secs(5), peer_rx.recv())
+        .await
+        .expect("host accept timeout")
+        .expect("host peer");
+
+    let input_v2_acceptor = host_peer.spawn_input_v2_acceptor();
+    let mut host_fast_input_rx = host_peer.take_fast_input_rx();
+
+    // 1. Verify v1 (0x10) backward compatibility for mobile/v1 viewers (R4)
+    let v1_payload = vec![0x55u8; 4096];
+    host_peer
+        .send_video_frame(
+            &v1_payload,
+            FrameMeta {
+                codec: 1,
+                display_index: 0,
+                frame_id: 1,
+                rtp_ts_90k: 90_000,
+                keyframe: true,
+                new_frame: true,
+            },
+        )
+        .expect("send v1 frame");
+    let got_v1 = tokio::time::timeout(Duration::from_secs(3), viewer.recv_video_frame())
+        .await
+        .expect("recv v1 timeout")
+        .expect("v1 frame");
+    assert_eq!(got_v1.frame_id, 1);
+    assert!(!got_v1.protocol_v2, "v1 0x10 frame must report protocol_v2=false");
+    assert_eq!(got_v1.data.as_ref(), v1_payload.as_slice());
+
+    // 2. Blast 120 v2 (0x11) frames carrying 10us telemetry (>65.5ms cap_delta test R5) + extended flags!
+    let cap_120ms = qlink_proto::media::us_to_10us(120_340); // 120.34ms -> 12034 (would overflow u16 us!)
+    let enc_2ms = qlink_proto::media::us_to_10us(2_150); // 2.15ms -> 215
+    let extra_flags = qlink_proto::media::FLAG_CURSOR_OMITTED | qlink_proto::media::FLAG_BT709_FULL;
+    let sender = host_peer.video_sender();
+    let v2_send_task = tokio::spawn(async move {
+        let mono = std::time::Instant::now();
+        for fid in 2u32..=121 {
+            let mut payload = vec![(fid & 0xFF) as u8; 3200];
+            payload[0] = 0x00;
+            payload[1] = 0x00;
+            payload[2] = 0x00;
+            payload[3] = 0x01;
+            let meta = FrameMeta {
+                codec: 1,
+                display_index: 0,
+                frame_id: fid,
+                rtp_ts_90k: fid * 750,
+                keyframe: fid == 2 || fid % 20 == 0,
+                new_frame: true,
+            };
+            let v2 = qlink_media::fec::FrameTelemetryV2 {
+                protocol_v2: true,
+                extra_flags,
+                cap_delta_10us: cap_120ms,
+                enc_delta_10us: enc_2ms,
+                send_ts_ms_low: (mono.elapsed().as_millis() & 0xFFFF) as u16,
+            };
+            sender.send_video_frame_v2_paced(&payload, meta, v2).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(8)).await;
+        }
+    });
+
+    // Simulate Viewer decoding & presenting so segmented tracker populates Dec & Present too!
+    let tracker = viewer.latency_tracker();
+    let mut v2_received = 0u32;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while v2_received < 120 && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(f)) = tokio::time::timeout(Duration::from_millis(200), viewer.recv_video_frame()).await {
+            assert!(f.protocol_v2, "v2 0x11 frame must report protocol_v2=true");
+            assert_eq!(f.cap_delta_10us, cap_120ms, "cap_delta_10us must preserve 120.34ms without overflow");
+            assert_eq!(f.enc_delta_10us, enc_2ms);
+            assert_ne!(f.flags & qlink_proto::media::FLAG_CURSOR_OMITTED, 0);
+            assert_ne!(f.flags & qlink_proto::media::FLAG_BT709_FULL, 0);
+            if let Ok(mut lt) = tracker.lock() {
+                lt.record_decode_ms(1.35);
+                lt.record_present_ms(0.45, Some(0.32));
+            }
+            v2_received += 1;
+        }
+    }
+    v2_send_task.await.unwrap();
+    assert!(
+        v2_received >= 115,
+        "expected >=115/120 v2 0x11 frames on LAN loopback, got {v2_received}"
+    );
+
+    // Wait for 200ms TelemetryFeedback on Host and verify segmented P50/P99 fields arrived non-zero!
+    let mut got_segmented_fb = false;
+    let fb_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < fb_deadline {
+        if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(250), host_peer.recv_control()).await {
+            if let Some(ControlPayload::Telemetry(t)) = msg.payload {
+                if t.cap_p50_ms > 100.0 && t.enc_p50_ms > 1.5 && t.dec_p50_ms > 1.0 && t.present_p50_ms > 0.2 {
+                    eprintln!(
+                        "[RED-TEAM 0x11 TELEMETRY] cap={:.2}/{:.2}ms enc={:.2}/{:.2}ms net_fec={:.2}/{:.2}ms dec={:.2}/{:.2}ms pres={:.2}/{:.2}ms jitter={:.2}ms",
+                        t.cap_p50_ms, t.cap_p99_ms, t.enc_p50_ms, t.enc_p99_ms,
+                        t.net_fec_p50_ms, t.net_fec_p99_ms, t.dec_p50_ms, t.dec_p99_ms,
+                        t.present_p50_ms, t.present_p99_ms, t.jitter_ms
+                    );
+                    got_segmented_fb = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(got_segmented_fb, "Host MUST receive non-zero segmented 10us P50/P99 TelemetryFeedback!");
+
+    // 3. Enable Bi-Stream 2 (+10) + 0-RTT companion datagrams (0x27) + RawInput (0x25) + Trackpad wheel (0x26)!
+    viewer.enable_fast_input_v2().await.expect("enable Bi-Stream 2 (+10)");
+    assert!(viewer.is_fast_input_v2_active());
+
+    let input_t0 = std::time::Instant::now();
+    // Blast 500 discrete key events (alternating extended=true/false) + 100 mouse button events
+    // + 100 RawInput relative mouse deltas + 100 sub-detent trackpad wheel ticks!
+    for i in 1u32..=500 {
+        let vk = 0x41 + (i % 26);
+        let ext = i % 3 == 0;
+        viewer
+            .send_input(qlink_proto::control::InputEvent {
+                event: Some(qlink_proto::control::InputKind::Key(
+                    qlink_proto::control::KeyEvent {
+                        vk_code: vk,
+                        scan_code: 0x1E + (i % 10),
+                        pressed: i % 2 == 1,
+                        extended: ext,
+                        input_seq: 0, // stamped automatically by ViewerSession!
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        if i <= 100 {
+            viewer.send_mouse_rel_fast(-13, 27).unwrap();
+            viewer.send_wheel_fast(-17, 23).unwrap();
+        }
+    }
+    for i in 1u32..=100 {
+        viewer
+            .send_input(qlink_proto::control::InputEvent {
+                event: Some(qlink_proto::control::InputKind::MouseButton(
+                    qlink_proto::control::MouseButton {
+                        button: 1 + (i % 3),
+                        pressed: i % 2 == 1,
+                        input_seq: 0,
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+    }
+
+    let mut discrete_seqs = Vec::with_capacity(600);
+    let mut rel_count = 0u32;
+    let mut wheel_subdetent_count = 0u32;
+    let inp_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while (discrete_seqs.len() < 600 || rel_count < 80 || wheel_subdetent_count < 80)
+        && tokio::time::Instant::now() < inp_deadline
+    {
+        match tokio::time::timeout(Duration::from_millis(100), host_fast_input_rx.recv()).await {
+            Ok(Some(ev)) => match ev.event {
+                Some(qlink_proto::control::InputKind::Key(k)) => {
+                    assert_eq!(k.extended, k.input_seq % 3 == 0, "extended flag corrupted at seq {}", k.input_seq);
+                    discrete_seqs.push(k.input_seq);
+                }
+                Some(qlink_proto::control::InputKind::MouseButton(b)) => {
+                    discrete_seqs.push(b.input_seq);
+                }
+                Some(qlink_proto::control::InputKind::MouseRel(r)) => {
+                    assert_eq!((r.dx, r.dy), (-13, 27));
+                    rel_count += 1;
+                }
+                Some(qlink_proto::control::InputKind::MouseWheel(w)) => {
+                    assert_eq!((w.dx, w.dy), (-17, 23), "sub-detent trackpad wheel truncated!");
+                    wheel_subdetent_count += 1;
+                }
+                _ => {}
+            },
+            _ => break,
+        }
+    }
+    let input_elapsed_ms = input_t0.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "[RED-TEAM BI-STREAM2+0RTT INPUT] discrete={}/600 rel={}/100 subdetent_wheel={}/100 total_elapsed={:.2}ms",
+        discrete_seqs.len(),
+        rel_count,
+        wheel_subdetent_count,
+        input_elapsed_ms
+    );
+
+    assert_eq!(discrete_seqs.len(), 600, "MUST receive all 600/600 discrete inputs with 0 loss & 0 duplicates!");
+    for (idx, &s) in discrete_seqs.iter().enumerate() {
+        assert_eq!(s, (idx + 1) as u32, "strict causal ordering violated at index {idx}!");
+    }
+    assert!(rel_count >= 90, "expected >=90/100 0-RTT RawInput relative mouse datagrams, got {rel_count}");
+    assert!(
+        wheel_subdetent_count >= 90,
+        "expected >=90/100 0-RTT sub-detent wheel datagrams, got {wheel_subdetent_count}"
+    );
+
+    input_v2_acceptor.abort();
+    viewer.close();
+    host_peer.close();
+    host_agent.abort();
+}
+
 #[tokio::test]
 async fn e2e_free_lan_direct_quic_and_fec() {
     run_e2e(false, RouteKind::LanDirect).await;

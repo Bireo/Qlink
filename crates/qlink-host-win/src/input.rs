@@ -5,7 +5,8 @@ use std::collections::HashSet;
 
 #[derive(Default)]
 pub struct WinInputInjector {
-    held_vks: HashSet<u16>,
+    /// Tracks held `(vk, scan_code, extended)` so `release_all()` releases the exact extended flags (zero stuck keys).
+    held_keys: HashSet<(u16, u16, bool)>,
     held_mouse_buttons: HashSet<u32>,
     target_monitor_rect: Option<(i32, i32, u32, u32)>,
 }
@@ -34,21 +35,21 @@ impl WinInputInjector {
         }
     }
 
-    /// Releases every held key and mouse button when a Viewer disconnects abruptly.
+    /// Releases every held key and mouse button when a Viewer disconnects or loses focus.
     pub fn release_all(&mut self) {
-        let vks: Vec<u16> = self.held_vks.drain().collect();
+        let keys: Vec<(u16, u16, bool)> = self.held_keys.drain().collect();
         let btns: Vec<u32> = self.held_mouse_buttons.drain().collect();
         #[cfg(windows)]
         {
-            for vk in vks {
-                let _ = send_vk(vk, 0, false);
+            for (vk, scan, extended) in keys {
+                let _ = send_vk(vk, scan, extended, false);
             }
             for btn in btns {
                 let _ = send_mouse_button(btn, false);
             }
         }
         #[cfg(not(windows))]
-        let _ = (vks, btns);
+        let _ = (keys, btns);
     }
 
     #[cfg(windows)]
@@ -56,12 +57,14 @@ impl WinInputInjector {
         match kind {
             InputKind::Key(k) => {
                 let vk = k.vk_code as u16;
+                let scan = k.scan_code as u16;
+                let extended = k.extended || is_extended_vk(vk);
                 if k.pressed {
-                    self.held_vks.insert(vk);
+                    self.held_keys.insert((vk, scan, extended));
                 } else {
-                    self.held_vks.remove(&vk);
+                    self.held_keys.retain(|&(hvk, _, hext)| !(hvk == vk && hext == extended));
                 }
-                send_vk(vk, k.scan_code as u16, k.pressed)
+                send_vk(vk, scan, extended, k.pressed)
             }
             InputKind::MouseAbs(m) => send_mouse_abs_on_monitor(
                 m.x.clamp(0.0, 1.0),
@@ -106,7 +109,7 @@ fn is_extended_vk(vk: u16) -> bool {
 }
 
 #[cfg(windows)]
-fn send_vk(vk: u16, scan: u16, pressed: bool) -> bool {
+fn send_vk(vk: u16, scan: u16, extended: bool, pressed: bool) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     let resolved_scan = if scan != 0 {
         scan
@@ -114,7 +117,7 @@ fn send_vk(vk: u16, scan: u16, pressed: bool) -> bool {
         unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 }
     };
     let mut flags = KEYBD_EVENT_FLAGS(0);
-    if is_extended_vk(vk) {
+    if extended {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
     if !pressed {
@@ -340,23 +343,23 @@ fn send_unicode_text(text: &str) {
                     let _ = chars.next();
                 }
                 flush_unicode_units(&mut units);
-                send_vk(0x0D, 0, true);
-                send_vk(0x0D, 0, false);
+                send_vk(0x0D, 0, false, true);
+                send_vk(0x0D, 0, false, false);
             }
             '\n' => {
                 flush_unicode_units(&mut units);
-                send_vk(0x0D, 0, true);
-                send_vk(0x0D, 0, false);
+                send_vk(0x0D, 0, false, true);
+                send_vk(0x0D, 0, false, false);
             }
             '\t' => {
                 flush_unicode_units(&mut units);
-                send_vk(0x09, 0, true);
-                send_vk(0x09, 0, false);
+                send_vk(0x09, 0, false, true);
+                send_vk(0x09, 0, false, false);
             }
             '\x08' => {
                 flush_unicode_units(&mut units);
-                send_vk(0x08, 0, true);
-                send_vk(0x08, 0, false);
+                send_vk(0x08, 0, false, true);
+                send_vk(0x08, 0, false, false);
             }
             _ => {
                 let mut buf = [0u16; 2];

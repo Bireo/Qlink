@@ -1007,7 +1007,11 @@ pub unsafe extern "C" fn qlink_client_send_mouse_button(
 ) {
     push_input(
         client,
-        InputKind::MouseButton(MouseButton { button, pressed }),
+        InputKind::MouseButton(MouseButton {
+            button,
+            pressed,
+            input_seq: 0,
+        }),
     );
 }
 
@@ -1029,6 +1033,8 @@ pub unsafe extern "C" fn qlink_client_send_key(
             vk_code,
             scan_code,
             pressed,
+            extended: false,
+            input_seq: 0,
         }),
     );
 }

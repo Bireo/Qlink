@@ -531,6 +531,9 @@ pub async fn handle_host_stream(
 
 async fn open_file_stream(conn: &quinn::Connection) -> Result<(quinn::SendStream, quinn::RecvStream)> {
     let (mut send, recv) = conn.open_bi().await?;
+    // R8: Bulk file transfer runs at lowest QUIC stream priority (-10) so it NEVER starves
+    // high-priority Input (+10) or Control (0) streams!
+    let _ = send.set_priority(-10);
     send.write_all(&[STREAM_FILE_TRANSFER]).await?;
     Ok((send, recv))
 }

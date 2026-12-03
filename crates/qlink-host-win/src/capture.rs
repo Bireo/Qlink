@@ -98,6 +98,19 @@ impl WinCapturer {
         matches!(self, Self::Gdi(_))
     }
 
+    /// Hard gate for R7 native hardware cursor passthrough:
+    /// - DXGI Desktop Duplication always keeps hardware pointer separate from the desktop texture.
+    /// - WGC ONLY omits the cursor when `SetIsCursorCaptureEnabled(false)` returned `Ok(())`!
+    ///   (Older Windows 10 builds return `E_NOTIMPL`/`Err`; returning `false` here prevents double cursor!)
+    /// - GDI `BitBlt` (without `CAPTUREBLT`) does not bake the hardware mouse cursor.
+    pub fn supports_cursor_omission(&self) -> bool {
+        match self {
+            Self::Dxgi(_) => true,
+            Self::Wgc(w) => w.cursor_capture_disabled,
+            Self::Gdi(_) => true,
+        }
+    }
+
     pub fn mode_label(&self) -> &'static str {
         match self {
             Self::Dxgi(_) => "DXGI",
@@ -328,6 +341,9 @@ impl DxgiCapturer {
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     return Ok(DxgiAcquireOutcome::Timeout);
                 }
+                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                    return Err(anyhow!("DXGI_ERROR_ACCESS_LOST: {e}"));
+                }
                 Err(e) => return Err(anyhow!("DXGI AcquireNextFrame failed: {e}")),
             }
 
@@ -446,6 +462,8 @@ pub struct WgcCapturer {
     pub origin_y: i32,
     pub width: u32,
     pub height: u32,
+    /// Hard gate (R7): true ONLY when `SetIsCursorCaptureEnabled(false)` succeeded (`Ok(())`).
+    pub cursor_capture_disabled: bool,
 }
 
 #[cfg(windows)]
@@ -604,9 +622,18 @@ impl WgcCapturer {
             let session = frame_pool
                 .CreateCaptureSession(&item)
                 .map_err(|e| anyhow!("WGC CreateCaptureSession failed: {e}"))?;
-            // Hide yellow capture border (Win11 / Win10 2104+) & let Qlink own cursor compositing
+            // Hide yellow capture border (Win11 / Win10 2104+) & check hard gate for R7 HW cursor omission!
             let _ = session.SetIsBorderRequired(false);
-            let _ = session.SetIsCursorCaptureEnabled(false);
+            let cursor_capture_disabled = match session.SetIsCursorCaptureEnabled(false) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "WGC SetIsCursorCaptureEnabled(false) unsupported on this Windows build; disabling HW cursor omission (R7 gate)"
+                    );
+                    false
+                }
+            };
 
             let frame_signal = std::sync::Arc::new((std::sync::Mutex::new(0u64), std::sync::Condvar::new()));
             let sig_clone = frame_signal.clone();
@@ -643,6 +670,7 @@ impl WgcCapturer {
                 origin_y,
                 width: cap_w.max(width.min(cap_w)),
                 height: cap_h.max(height.min(cap_h)),
+                cursor_capture_disabled,
             })
         }
     }

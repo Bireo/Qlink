@@ -89,6 +89,10 @@ pub enum ViewerShortcutAction {
     LaunchSettings,
     RebootHost,
     ShutdownHost,
+    /// Release all held keys/buttons on Host (Viewer focus loss / escape hotkey).
+    ReleaseAllInput,
+    /// Toggle RawInput mouse lock mode for Fullscreen Exclusive Games (escaped via Ctrl+Alt+Shift).
+    ToggleMouseLock,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -122,6 +126,20 @@ pub struct ViewerUiState {
     pub elapsed_secs: u64,
     pub host_encoder: String,
     pub host_encoder_hw: bool,
+    /// v2.2 10us-resolution segmented latency P50/P99 (ms)
+    pub cap_p50_ms: f32,
+    pub cap_p99_ms: f32,
+    pub enc_p50_ms: f32,
+    pub enc_p99_ms: f32,
+    pub net_fec_p50_ms: f32,
+    pub net_fec_p99_ms: f32,
+    pub dec_p50_ms: f32,
+    pub dec_p99_ms: f32,
+    pub present_p50_ms: f32,
+    pub present_p99_ms: f32,
+    pub present_jitter_p99_ms: f32,
+    pub hw_cursor_active: bool,
+    pub mouse_locked: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -343,7 +361,9 @@ mod win_impl {
     const WM_APP_TITLE: u32 = WM_APP + 2;
     const WM_APP_CURSOR: u32 = WM_APP + 3;
     const WM_APP_UI_SYNC: u32 = WM_APP + 4;
+    const WM_APP_TOGGLE_LOCK: u32 = WM_APP + 5;
     const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+    const WM_MOUSEHWHEEL_MSG: u32 = 0x020E;
     const TIMER_ANIM: usize = 1;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -571,7 +591,11 @@ mod win_impl {
         dwrite: IDWriteFactory,
         round_stroke: Option<ID2D1StrokeStyle>,
         shared_d3d11: Option<SharedD3d11Device>,
-        // Primary DXGI 1.1 + Direct2D 1.1 Zero-Copy GPU SwapChain pipeline (2K/4K @ 144 FPS)
+        latency: Option<Arc<Mutex<qlink_media::telemetry::SegmentedLatencyTracker>>>,
+        // v2.2 Primary Path (Phase 1.3): Dedicated MMCSS D3D11 Single-Pass Presentation Thread
+        // (Waitable FLIP_DISCARD + NV12 SRV + Lanczos + CAS + Offscreen Transparent UI Texture)
+        presenter: Option<crate::presenter::DedicatedPresenter>,
+        // Secondary DXGI 1.1 + Direct2D 1.1 Zero-Copy GPU SwapChain pipeline (fallback if shader compiler missing)
         d2d_device: Option<ID2D1Device>,
         d2d_dc: Option<ID2D1DeviceContext>,
         swap_chain: Option<IDXGISwapChain1>,
@@ -589,7 +613,10 @@ mod win_impl {
     }
 
     impl D2dRenderer {
-        fn new(shared_d3d11: Option<SharedD3d11Device>) -> Option<Self> {
+        fn new(
+            shared_d3d11: Option<SharedD3d11Device>,
+            latency: Option<Arc<Mutex<qlink_media::telemetry::SegmentedLatencyTracker>>>,
+        ) -> Option<Self> {
             unsafe {
                 let factory1: ID2D1Factory1 =
                     D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
@@ -610,6 +637,8 @@ mod win_impl {
                     dwrite,
                     round_stroke,
                     shared_d3d11,
+                    latency,
+                    presenter: None,
                     d2d_device: None,
                     d2d_dc: None,
                     swap_chain: None,
@@ -627,8 +656,12 @@ mod win_impl {
             }
         }
 
+        fn is_nv12_shader_presenter(&self) -> bool {
+            self.presenter.as_ref().is_some_and(|p| p.is_active()) && self.d2d_dc.is_some()
+        }
+
         fn is_dxgi_zero_copy(&self) -> bool {
-            self.d2d_dc.is_some() && self.swap_chain.is_some()
+            self.is_nv12_shader_presenter() || (self.d2d_dc.is_some() && self.swap_chain.is_some())
         }
 
         fn has_video_bitmap(&self) -> bool {
@@ -687,6 +720,40 @@ mod win_impl {
             dc.SetDpi(96.0, 96.0);
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+            let Ok(brush) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None) else {
+                return false;
+            };
+
+            // Phase 1.3 Primary Path: Dedicated MMCSS D3D11 Single-Pass Presentation Thread
+            // (Waitable FLIP_DISCARD + NV12 SRV + Lanczos + CAS + Offscreen Transparent UI Texture)!
+            match crate::presenter::DedicatedPresenter::spawn(
+                shared,
+                hwnd,
+                w,
+                h,
+                self.latency.clone(),
+            ) {
+                Ok(pres) => {
+                    self.d2d_device = Some(d2d_dev);
+                    self.d2d_dc = Some(dc);
+                    self.presenter = Some(pres);
+                    self.swap_chain = None;
+                    self.swap_target = None;
+                    self.swap_size = (w, h);
+                    self.brush = Some(brush);
+                    self.gpu_bmp_cache.clear();
+                    self.active_gpu_bmp = None;
+                    self.video_bmp = None;
+                    self.video_bmp_size = (0, 0);
+                    return true;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "Dedicated D3D11 Single-Pass Presenter unavailable; falling back to DXGI+D2D1 SwapChain"
+                    );
+                }
+            }
 
             let Ok(adapter) = dxgi_dev.GetAdapter() else {
                 return false;
@@ -732,9 +799,6 @@ mod win_impl {
                 },
             };
             let Ok(sc) = dxgi_factory2.CreateSwapChainForHwnd(d3d, hwnd, &desc, None, None) else {
-                return false;
-            };
-            let Ok(brush) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None) else {
                 return false;
             };
             self.d2d_device = Some(d2d_dev);
@@ -804,6 +868,14 @@ mod win_impl {
             if w == 0 || h == 0 {
                 return;
             }
+            if let Some(ref pres) = self.presenter {
+                if pres.resize(w, h) {
+                    self.swap_size = (w, h);
+                } else {
+                    self.invalidate_device();
+                }
+                return;
+            }
             unsafe {
                 if self.d2d_dc.is_some() && self.swap_chain.is_some() {
                     if self.swap_size == (w, h) && self.swap_target.is_some() {
@@ -844,6 +916,7 @@ mod win_impl {
                     dc.SetTarget(None);
                 }
             }
+            self.presenter = None;
             self.gpu_bmp_cache.clear();
             self.active_gpu_bmp = None;
             self.swap_target = None;
@@ -1031,11 +1104,21 @@ mod win_impl {
         nudge_pill: Mutex<Option<(String, Instant)>>,
         has_frame: AtomicBool,
         dxgi_zero_copy_active: AtomicBool,
+        nv12_shader_active: AtomicBool,
         ui_state: Mutex<ViewerUiState>,
         cursor_shape_id: Mutex<u64>,
         cursor_visible: AtomicBool,
+        /// True when Host is sending `FLAG_CURSOR_OMITTED` in `0x11` headers (R7 gate passed).
+        host_cursor_omitted: AtomicBool,
+        /// True when Viewer is actively rendering a native Win32 hardware `HCURSOR` (0ms lag).
+        hw_cursor_active: AtomicBool,
+        hw_cursor: Mutex<crate::hw_cursor::win::HwCursorCache>,
+        raw_input_lock: Mutex<crate::hw_cursor::win::RawInputLockGuard>,
+        mouse_locked: AtomicBool,
         input_tx: mpsc::Sender<InputEvent>,
         fast_mouse: Arc<FastMouseCoalescer>,
+        fast_rel_tx: mpsc::Sender<(i32, i32)>,
+        fast_wheel_tx: mpsc::Sender<(i16, i16)>,
         shortcut_tx: mpsc::Sender<ViewerShortcutAction>,
         keymap: ViewerKeymapConfig,
         local_only_chords: Vec<ParsedChord>,
@@ -1059,28 +1142,88 @@ mod win_impl {
             let _ = self.present_recycle(width, height, bgra);
         }
 
-        /// Zero-copy VRAM presentation: passes the DXVA/VideoProcessor `ID3D11Texture2D`
-        /// directly to Direct2D 1.1 with zero PCIe readback and zero CPU upload!
+        /// Zero-copy VRAM presentation: submits decoded `GpuDecodedSurface` (`Nv12` SRV or `Bgra`)
+        /// directly to the dedicated MMCSS D3D11 Presentation Thread (0ms `WM_PAINT` wait!).
         pub fn present_gpu(&self, surface: GpuDecodedSurface) {
+            let scale_fill = self
+                .state
+                .interact
+                .lock()
+                .map(|ov| ov.scale_fill)
+                .unwrap_or(false);
+            let was_has_frame = self.state.has_frame.swap(true, Ordering::AcqRel);
             if let Ok(mut fb) = self.state.frame.lock() {
                 fb.width = surface.width;
                 fb.height = surface.height;
-                fb.gpu_surface = Some(surface);
-                fb.bgra.clear();
-                fb.dirty = true;
+                if !self.state.nv12_shader_active.load(Ordering::Acquire) {
+                    fb.gpu_surface = Some(surface.clone());
+                    fb.bgra.clear();
+                    fb.dirty = true;
+                }
             }
-            self.state.has_frame.store(true, Ordering::Release);
-            let h = self.state.hwnd.load(Ordering::Acquire);
-            if h != 0 {
-                unsafe {
-                    let _ = PostMessageW(HWND(h as *mut _), WM_APP_FRAME, WPARAM(0), LPARAM(0));
+            let submitted_to_presenter = if let Ok(d2d) = self.state.d2d.lock() {
+                if let Some(ref r) = *d2d {
+                    if let Some(ref pres) = r.presenter {
+                        if pres.is_active() {
+                            pres.submit_gpu_surface(surface, scale_fill);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            // Only wake WM_PAINT on the VERY FIRST frame transition (to clear Connecting Spinner
+            // off the offscreen UI layer) OR when running on the legacy D2D fallback path!
+            if !submitted_to_presenter || !was_has_frame {
+                let h = self.state.hwnd.load(Ordering::Acquire);
+                if h != 0 {
+                    unsafe {
+                        let _ = PostMessageW(HWND(h as *mut _), WM_APP_FRAME, WPARAM(0), LPARAM(0));
+                    }
                 }
             }
         }
 
-        /// Swaps a newly decoded BGRA frame into the window buffer and returns the previous
-        /// `Vec<u8>` so the decoder thread can reuse its 14–33 MB heap allocation with zero churn.
+        /// Swaps a newly decoded BGRA frame into the dedicated presenter (or legacy buffer),
+        /// returning the previous `Vec<u8>` for zero-allocation recycling.
         pub fn present_recycle(&self, width: u32, height: u32, bgra: Vec<u8>) -> Option<Vec<u8>> {
+            let scale_fill = self
+                .state
+                .interact
+                .lock()
+                .map(|ov| ov.scale_fill)
+                .unwrap_or(false);
+            let was_has_frame = self.state.has_frame.swap(true, Ordering::AcqRel);
+            if let Ok(d2d) = self.state.d2d.lock() {
+                if let Some(ref r) = *d2d {
+                    if let Some(ref pres) = r.presenter {
+                        if pres.is_active() {
+                            if let Ok(mut fb) = self.state.frame.lock() {
+                                fb.width = width;
+                                fb.height = height;
+                            }
+                            let old = pres.submit_cpu_bgra(width, height, bgra, scale_fill);
+                            if !was_has_frame {
+                                let h = self.state.hwnd.load(Ordering::Acquire);
+                                if h != 0 {
+                                    unsafe {
+                                        let _ = PostMessageW(HWND(h as *mut _), WM_APP_FRAME, WPARAM(0), LPARAM(0));
+                                    }
+                                }
+                            }
+                            return old;
+                        }
+                    }
+                }
+            }
             let recycled = if let Ok(mut fb) = self.state.frame.lock() {
                 fb.width = width;
                 fb.height = height;
@@ -1091,7 +1234,6 @@ mod win_impl {
             } else {
                 None
             };
-            self.state.has_frame.store(true, Ordering::Release);
             let h = self.state.hwnd.load(Ordering::Acquire);
             if h != 0 {
                 unsafe {
@@ -1103,6 +1245,63 @@ mod win_impl {
 
         pub fn is_dxgi_zero_copy(&self) -> bool {
             self.state.dxgi_zero_copy_active.load(Ordering::Acquire)
+        }
+
+        pub fn is_nv12_shader_active(&self) -> bool {
+            self.state.nv12_shader_active.load(Ordering::Acquire)
+        }
+
+        pub fn is_hw_cursor_active(&self) -> bool {
+            self.state.hw_cursor_active.load(Ordering::Acquire)
+        }
+
+        pub fn is_mouse_locked(&self) -> bool {
+            self.state.mouse_locked.load(Ordering::Acquire)
+        }
+
+        pub fn set_host_cursor_omitted(&self, omitted: bool) {
+            let prev = self
+                .state
+                .host_cursor_omitted
+                .swap(omitted, Ordering::AcqRel);
+            if prev != omitted {
+                let h = self.state.hwnd.load(Ordering::Acquire);
+                if h != 0 {
+                    unsafe {
+                        let _ = PostMessageW(HWND(h as *mut _), WM_APP_CURSOR, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        }
+
+        pub fn toggle_mouse_lock(&self) {
+            let h = self.state.hwnd.load(Ordering::Acquire);
+            if h != 0 {
+                unsafe {
+                    let _ = PostMessageW(HWND(h as *mut _), WM_APP_TOGGLE_LOCK, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+
+        pub fn unlock_mouse_if_locked(&self) {
+            if let Ok(mut guard) = self.state.raw_input_lock.lock() {
+                guard.unlock();
+            }
+            self.state.mouse_locked.store(false, Ordering::Release);
+        }
+
+        pub fn set_latency_tracker(
+            &self,
+            tracker: Arc<Mutex<qlink_media::telemetry::SegmentedLatencyTracker>>,
+        ) {
+            if let Ok(mut d2d) = self.state.d2d.lock() {
+                if let Some(ref mut r) = *d2d {
+                    r.latency = Some(tracker.clone());
+                    if let Some(ref pres) = r.presenter {
+                        pres.set_latency_tracker(tracker);
+                    }
+                }
+            }
         }
 
         pub fn toggle_sidebar(&self) {
@@ -1159,6 +1358,16 @@ mod win_impl {
         }
 
         pub fn clear_frame_for_reconnect(&self, status: impl Into<String>) {
+            self.unlock_mouse_if_locked();
+            self.state.host_cursor_omitted.store(false, Ordering::Release);
+            self.state.hw_cursor_active.store(false, Ordering::Release);
+            if let Ok(d2d) = self.state.d2d.lock() {
+                if let Some(ref r) = *d2d {
+                    if let Some(ref pres) = r.presenter {
+                        pres.clear_video();
+                    }
+                }
+            }
             if let Ok(mut fb) = self.state.frame.lock() {
                 fb.width = 0;
                 fb.height = 0;
@@ -1201,6 +1410,9 @@ mod win_impl {
             self.state
                 .cursor_visible
                 .store(shape.visible, Ordering::Release);
+            if let Ok(mut hc) = self.state.hw_cursor.lock() {
+                hc.update_shape(shape);
+            }
             let h = self.state.hwnd.load(Ordering::Acquire);
             if h != 0 {
                 unsafe {
@@ -1219,15 +1431,19 @@ mod win_impl {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_viewer_window(
         initial_title: String,
         initial_status: String,
         view_only: bool,
         input_tx: mpsc::Sender<InputEvent>,
         fast_mouse: Arc<FastMouseCoalescer>,
+        fast_rel_tx: mpsc::Sender<(i32, i32)>,
+        fast_wheel_tx: mpsc::Sender<(i16, i16)>,
         shortcut_tx: mpsc::Sender<ViewerShortcutAction>,
         keymap: ViewerKeymapConfig,
         shared_d3d11: Option<SharedD3d11Device>,
+        latency: Option<Arc<Mutex<qlink_media::telemetry::SegmentedLatencyTracker>>>,
         closed_tx: tokio::sync::oneshot::Sender<()>,
     ) -> ViewerWindowHandle {
         let local_only_chords: Vec<ParsedChord> = keymap
@@ -1285,11 +1501,19 @@ mod win_impl {
             nudge_pill: Mutex::new(None),
             has_frame: AtomicBool::new(false),
             dxgi_zero_copy_active: AtomicBool::new(false),
+            nv12_shader_active: AtomicBool::new(false),
             ui_state: Mutex::new(initial_ui),
             cursor_shape_id: Mutex::new(0),
             cursor_visible: AtomicBool::new(true),
+            host_cursor_omitted: AtomicBool::new(false),
+            hw_cursor_active: AtomicBool::new(false),
+            hw_cursor: Mutex::new(crate::hw_cursor::win::HwCursorCache::default()),
+            raw_input_lock: Mutex::new(crate::hw_cursor::win::RawInputLockGuard::default()),
+            mouse_locked: AtomicBool::new(false),
             input_tx,
             fast_mouse,
+            fast_rel_tx,
+            fast_wheel_tx,
             shortcut_tx,
             keymap,
             local_only_chords,
@@ -1306,7 +1530,7 @@ mod win_impl {
         std::thread::Builder::new()
             .name("qlink-viewer-d2d".into())
             .spawn(move || {
-                run_message_loop(initial_title, thread_state, shared_d3d11);
+                run_message_loop(initial_title, thread_state, shared_d3d11, latency);
                 let _ = closed_tx.send(());
             })
             .expect("spawn Win32 Direct2D viewer thread");
@@ -1347,11 +1571,12 @@ mod win_impl {
         initial_title: String,
         state: Arc<SharedState>,
         shared_d3d11: Option<SharedD3d11Device>,
+        latency: Option<Arc<Mutex<qlink_media::telemetry::SegmentedLatencyTracker>>>,
     ) {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             if let Ok(mut g) = state.d2d.lock() {
-                *g = D2dRenderer::new(shared_d3d11);
+                *g = D2dRenderer::new(shared_d3d11, latency);
             }
 
             let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -1644,8 +1869,18 @@ mod win_impl {
                 toggle_fullscreen(hwnd, state);
             }
             UiHitId::ToggleScaleFill => {
-                if let Ok(mut ov) = state.interact.lock() {
+                let next_fill = if let Ok(mut ov) = state.interact.lock() {
                     ov.scale_fill = !ov.scale_fill;
+                    ov.scale_fill
+                } else {
+                    false
+                };
+                if let Ok(d2d) = state.d2d.lock() {
+                    if let Some(ref r) = *d2d {
+                        if let Some(ref pres) = r.presenter {
+                            pres.set_scale_fill(next_fill);
+                        }
+                    }
                 }
             }
             UiHitId::Scale100 => send_sc(ViewerShortcutAction::SetScale100),
@@ -2321,11 +2556,16 @@ mod win_impl {
                 return;
             }
             let dxgi_zc = renderer.is_dxgi_zero_copy();
+            let nv12_shader = renderer.is_nv12_shader_presenter();
             state.dxgi_zero_copy_active.store(dxgi_zc, Ordering::Release);
+            state.nv12_shader_active.store(nv12_shader, Ordering::Release);
             renderer.ensure_fonts(s);
 
-            // Zero-contention frame swap: prefer zero-copy DXGI VRAM surface (0 bytes copied!),
-            // falling back cleanly to recycled CPU BGRA buffer when DXVA is unavailable.
+            // Zero-contention frame swap:
+            // - When Dedicated D3D11 Single-Pass Presenter is active (`nv12_shader == true`), video
+            //   frames bypass WM_PAINT completely (submitted straight to the MMCSS Present thread!),
+            //   so `paint_window` paints ONLY the cached offscreen transparent UI layer! (R2)
+            // - On legacy D2D fallback, upload/bind video surface directly to D2D.
             let mut has_video = false;
             let mut fw = 0u32;
             let mut fh = 0u32;
@@ -2334,12 +2574,14 @@ mod win_impl {
             if let Ok(mut fb) = state.frame.lock() {
                 fw = fb.width;
                 fh = fb.height;
-                has_video = fw > 0
+                has_video = state.has_frame.load(Ordering::Acquire)
+                    && fw > 0
                     && fh > 0
-                    && (fb.gpu_surface.is_some()
+                    && (nv12_shader
+                        || fb.gpu_surface.is_some()
                         || !fb.bgra.is_empty()
                         || renderer.has_video_bitmap());
-                if fb.dirty && fw > 0 && fh > 0 {
+                if !nv12_shader && fb.dirty && fw > 0 && fh > 0 {
                     if let Some(ref surf) = fb.gpu_surface {
                         gpu_surf_to_bind = Some(surf.clone());
                         fb.dirty = false;
@@ -2377,6 +2619,18 @@ mod win_impl {
                 .map(|g| g.clone())
                 .unwrap_or_else(|_| "正在连接服务器...".into());
 
+            // In Single-Pass Presenter mode, bind the offscreen transparent UI texture as D2D target!
+            if nv12_shader {
+                let bound = match (&renderer.presenter, &renderer.d2d_dc) {
+                    (Some(pres), Some(dc)) => pres.begin_offscreen_ui_paint(dc),
+                    _ => false,
+                };
+                if !bound {
+                    let _ = EndPaint(hwnd, &ps);
+                    return;
+                }
+            }
+
             let (Some(rt), Some(brush)) = (renderer.render_target(), renderer.brush.clone()) else {
                 let _ = EndPaint(hwnd, &ps);
                 return;
@@ -2389,7 +2643,12 @@ mod win_impl {
             };
 
             rt.BeginDraw();
-            rt.Clear(Some(&rgba(0, 0, 0, 1.0)));
+            // Offscreen UI texture clears to transparent (alpha=0) when video is active so video shows cleanly underneath!
+            if nv12_shader && has_video {
+                rt.Clear(Some(&rgba(0, 0, 0, 0.0)));
+            } else {
+                rt.Clear(Some(&rgba(0, 0, 0, 1.0)));
+            }
 
             let mut ov = state.interact.lock().unwrap_or_else(|e| e.into_inner());
             ov.hit_boxes.clear();
@@ -2420,6 +2679,9 @@ mod win_impl {
                 ov.hit_boxes.push(HitBox { rect: btn_rc, id: UiHitId::ConnectingExit });
             } else {
                 // ==================== 1. GPU-Sharpened Remote Desktop Video ====================
+                // When Dedicated Single-Pass D3D11 Presenter is active, video + Lanczos + CAS
+                // are rendered directly by the MMCSS Presentation Thread (zero D2D video draw here!).
+                if !nv12_shader {
                 let vr = compute_video_rect(cw, ch, fw, fh, ov.scale_fill);
                 let active_bmp: Option<ID2D1Bitmap> = renderer
                     .active_gpu_bmp
@@ -2457,6 +2719,7 @@ mod win_impl {
                             None,
                         );
                     }
+                }
                 }
 
                 // ==================== 2. Top-Left Click-to-Toggle Network Telemetry HUD ====================
@@ -2522,10 +2785,30 @@ mod win_impl {
                             "{}×{} · {}",
                             live_w,
                             live_h,
-                            if dxgi_zc { "H.264 · DXGI" } else { "H.264" }
+                            if nv12_shader {
+                                "NV12+CAS"
+                            } else if dxgi_zc {
+                                "H.264 · DXGI"
+                            } else {
+                                "H.264"
+                            }
                         ));
-                        lines.push(format!("已用流量 {}", format_bytes_mb(ui.bytes_rx_total)));
-                        let hw = 204.0 * s;
+                        if ui.cap_p50_ms > 0.0 || ui.enc_p50_ms > 0.0 || ui.dec_p50_ms > 0.0 {
+                            lines.push(format!(
+                                "采{:.1} 编{:.1} 网{:.1} 解{:.1} 呈{:.1}ms",
+                                ui.cap_p50_ms,
+                                ui.enc_p50_ms,
+                                ui.net_fec_p50_ms,
+                                ui.dec_p50_ms,
+                                ui.present_p50_ms
+                            ));
+                        }
+                        lines.push(format!(
+                            "流量 {} · {}",
+                            format_bytes_mb(ui.bytes_rx_total),
+                            if ui.hw_cursor_active { "硬件光标0ms" } else { "虚拟光标" }
+                        ));
+                        let hw = 228.0 * s;
                         let hh = pad_y * 2.0 + lh * lines.len() as f32;
                         let hrc = d2d_rect(m, m, m + hw, m + hh);
                         fill_rrect(&rt, &brush, hrc, 10.0 * s, hud_bg);
@@ -3251,25 +3534,28 @@ mod win_impl {
                                 } else {
                                     "软件编码".to_string()
                                 };
-                                let pipe_label = format!(
-                                    "{} · {}",
-                                    enc_tag,
-                                    if dxgi_zc { "DXGI 零拷贝" } else { "D2D" }
-                                );
+                                let pipe_label = if nv12_shader {
+                                    format!("{} · NV12+CAS", if ui.host_encoder_hw { "硬编" } else { "H.264" })
+                                } else if dxgi_zc {
+                                    format!("{} · DXGI", enc_tag)
+                                } else {
+                                    format!("{} · D2D", enc_tag)
+                                };
                                 let kvs = [
                                     ("连接线路", if ui.route_label.is_empty() { "直连".into() } else { ui.route_label.clone() }),
                                     ("编解码管线", pipe_label),
                                     ("网络延迟", format!("{:.1} ms", ui.rtt_ms)),
-                                    ("端到端帧耗", format!("{:.1} ms", ui.frame_delay_ms)),
-                                    ("丢包率", format!("{:.1}%", ui.loss_pct)),
-                                    ("当前帧率", format!("{:.0} FPS", ui.fps)),
-                                    ("实时码率", format!("{:.2} Mbps", ui.mbps)),
-                                    ("画面分辨率", format!("{} × {}", live_w, live_h)),
-                                    ("连接时长", format_duration(ui.elapsed_secs)),
-                                    ("已用流量", format_bytes_mb(ui.bytes_rx_total)),
-                                    ("FEC 恢复", format!("{} 帧", ui.fec_frames)),
+                                    ("采集 Cap", format!("{:.1} / {:.1} ms", ui.cap_p50_ms, ui.cap_p99_ms)),
+                                    ("编码 Enc", format!("{:.1} / {:.1} ms", ui.enc_p50_ms, ui.enc_p99_ms)),
+                                    ("网络+FEC", format!("{:.1} / {:.1} ms", ui.net_fec_p50_ms, ui.net_fec_p99_ms)),
+                                    ("解码 Dec", format!("{:.1} / {:.1} ms", ui.dec_p50_ms, ui.dec_p99_ms)),
+                                    ("呈现 Pres", format!("{:.1}/{:.1}ms ±{:.1}", ui.present_p50_ms, ui.present_p99_ms, ui.present_jitter_p99_ms)),
+                                    ("光标模式", if ui.mouse_locked { "锁鼠 (C+A+S退出)".into() } else if ui.hw_cursor_active { "硬件光标 (0ms)".into() } else { "D2D 虚拟光标".into() }),
+                                    ("丢包率", format!("{:.1}% · FEC {}", ui.loss_pct, ui.fec_frames)),
+                                    ("当前帧率", format!("{:.0} FPS · {:.1}M", ui.fps, ui.mbps)),
+                                    ("画面分辨率", format!("{}×{} · {}", live_w, live_h, format_bytes_mb(ui.bytes_rx_total))),
                                 ];
-                                let kh = 27.5 * s;
+                                let kh = 24.5 * s;
                                 fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + kh * kvs.len() as f32), 11.0 * s, card_bg);
                                 for (i, (k, v)) in kvs.iter().enumerate() {
                                     let ry = y + i as f32 * kh;
@@ -3292,9 +3578,13 @@ mod win_impl {
                     }
                 }
 
-                // ==================== 5. Unified Direct2D Virtual Mouse Cursor ====================
-                // Active by default on Desktop (matching Mobile)! Hidden in Watch-Only mode or over sidebar/HUD.
+                // ==================== 5. Unified Direct2D Virtual Mouse Cursor (Fallback Only!) ====================
+                // Phase 1.2 + R7: Completely skipped when Native Win32 Hardware Cursor Passthrough is active (0ms lag)!
+                let hw_cur_on = state.hw_cursor_active.load(Ordering::Acquire);
+                let mouse_locked = state.mouse_locked.load(Ordering::Acquire);
                 if !ui.view_only
+                    && !hw_cur_on
+                    && !mouse_locked
                     && ov.mouse_in_client
                     && !is_over_overlay(&ov, ov.mouse_x, ov.mouse_y)
                     && state.cursor_visible.load(Ordering::Relaxed)
@@ -3317,8 +3607,72 @@ mod win_impl {
 
             drop(ov);
 
-            renderer.end_draw_and_present(&rt);
+            if nv12_shader {
+                if rt.EndDraw(None, None).is_err() {
+                    renderer.invalidate_device();
+                } else if let (Some(ref pres), Some(ref dc)) = (&renderer.presenter, &renderer.d2d_dc) {
+                    pres.end_offscreen_ui_paint(dc);
+                }
+            } else {
+                renderer.end_draw_and_present(&rt);
+            }
             let _ = EndPaint(hwnd, &ps);
+        }
+    }
+
+    /// Phase 1.2 + R7: Applies native Win32 hardware `HCURSOR` (0ms visual lag) ONLY when
+    /// pointer is inside `video_rect`, not over UI, not view-only, not RawInput-locked, and
+    /// Host confirmed cursor omission (`FLAG_CURSOR_OMITTED`). Returns `true` if HW cursor active.
+    unsafe fn apply_native_hw_cursor(hwnd: HWND, state: &SharedState, x: f32, y: f32) -> bool {
+        if !state.host_cursor_omitted.load(Ordering::Acquire)
+            || state.mouse_locked.load(Ordering::Acquire)
+            || !state.has_frame.load(Ordering::Acquire)
+        {
+            state.hw_cursor_active.store(false, Ordering::Release);
+            return false;
+        }
+        let view_only = state.ui_state.lock().map(|u| u.view_only).unwrap_or(false);
+        if view_only {
+            state.hw_cursor_active.store(false, Ordering::Release);
+            return false;
+        }
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let cw = (rc.right - rc.left).max(1) as f32;
+        let ch = (rc.bottom - rc.top).max(1) as f32;
+        let (fw, fh) = state
+            .frame
+            .lock()
+            .map(|fb| (fb.width, fb.height))
+            .unwrap_or((0, 0));
+        if fw == 0 || fh == 0 {
+            state.hw_cursor_active.store(false, Ordering::Release);
+            return false;
+        }
+        let fill = state.interact.lock().map(|ov| ov.scale_fill).unwrap_or(false);
+        let vr = compute_video_rect(cw, ch, fw, fh, fill);
+        if !pt_in_d2d(vr, x, y) {
+            state.hw_cursor_active.store(false, Ordering::Release);
+            return false;
+        }
+        let resolved = state.hw_cursor.lock().ok().and_then(|mut hc| {
+            hc.resolve_hcursor(vr.right - vr.left, vr.bottom - vr.top, fw, fh)
+        });
+        match resolved {
+            Some(opt_hc) => {
+                if let Some(hc) = opt_hc {
+                    SetCursor(hc);
+                } else {
+                    SetCursor(None);
+                }
+                state.hw_cursor_active.store(true, Ordering::Release);
+                true
+            }
+            None => {
+                // Oversized cursor (>64x64) or creation error: smooth fallback!
+                state.hw_cursor_active.store(false, Ordering::Release);
+                false
+            }
         }
     }
 
@@ -3396,13 +3750,29 @@ mod win_impl {
                     if let Some(state) = get_state(hwnd) {
                         let view_only = state.ui_state.lock().map(|u| u.view_only).unwrap_or(false);
                         let has_frame = state.has_frame.load(Ordering::Relaxed);
-                        let (in_client, over_ui, hovered) = state
+                        let (in_client, over_ui, hovered, mx, my) = state
                             .interact
                             .lock()
-                            .map(|ov| (ov.mouse_in_client, is_over_overlay(&ov, ov.mouse_x, ov.mouse_y), ov.hovered))
-                            .unwrap_or((false, false, UiHitId::None));
+                            .map(|ov| {
+                                (
+                                    ov.mouse_in_client,
+                                    is_over_overlay(&ov, ov.mouse_x, ov.mouse_y),
+                                    ov.hovered,
+                                    ov.mouse_x,
+                                    ov.mouse_y,
+                                )
+                            })
+                            .unwrap_or((false, false, UiHitId::None, 0.0, 0.0));
+                        if state.mouse_locked.load(Ordering::Acquire) {
+                            SetCursor(None);
+                            return LRESULT(1);
+                        }
                         if has_frame && !view_only && in_client && !over_ui {
-                            // Hide native local Win32 cursor — render crisp unified Direct2D Virtual Cursor instead!
+                            // Phase 1.2 + R7: Prefer 0ms native Win32 hardware cursor when gated!
+                            if apply_native_hw_cursor(hwnd, state, mx, my) {
+                                return LRESULT(1);
+                            }
+                            // Fallback: hide local cursor and render unified Direct2D Virtual Cursor
                             SetCursor(None);
                             return LRESULT(1);
                         } else if hovered != UiHitId::None {
@@ -3423,17 +3793,137 @@ mod win_impl {
                     if let Some(state) = get_state(hwnd) {
                         let has_frame = state.has_frame.load(Ordering::Relaxed);
                         let shape_id = state.cursor_shape_id.lock().map(|g| *g).unwrap_or(0);
-                        // Tick smooth animation during connecting OR while animated Wait(3)/AppStarting(11) cursor is shown
-                        if !has_frame || shape_id == 3 || shape_id == 11 {
+                        let hw_cur = state.hw_cursor_active.load(Ordering::Acquire);
+                        // Tick smooth animation during connecting OR while animated virtual cursor is shown
+                        if !has_frame || (!hw_cur && (shape_id == 3 || shape_id == 11)) {
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                     }
                 }
                 return LRESULT(0);
             }
-            WM_APP_FRAME | WM_APP_UI_SYNC | WM_APP_CURSOR => {
+            WM_APP_FRAME | WM_APP_UI_SYNC => {
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
+            }
+            WM_APP_CURSOR => {
+                if let Some(state) = get_state(hwnd) {
+                    let (in_client, over_ui, mx, my) = state
+                        .interact
+                        .lock()
+                        .map(|ov| {
+                            (
+                                ov.mouse_in_client,
+                                is_over_overlay(&ov, ov.mouse_x, ov.mouse_y),
+                                ov.mouse_x,
+                                ov.mouse_y,
+                            )
+                        })
+                        .unwrap_or((false, false, 0.0, 0.0));
+                    let was_hw = state.hw_cursor_active.load(Ordering::Acquire);
+                    let now_hw = if in_client && !over_ui {
+                        apply_native_hw_cursor(hwnd, state, mx, my)
+                    } else {
+                        false
+                    };
+                    // Repaint UI only when virtual cursor fallback is active or transitioning modes!
+                    if !now_hw || !was_hw {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_APP_TOGGLE_LOCK => {
+                if let Some(state) = get_state(hwnd) {
+                    let currently_locked = state.mouse_locked.load(Ordering::Acquire);
+                    if currently_locked {
+                        if let Ok(mut g) = state.raw_input_lock.lock() {
+                            g.unlock();
+                        }
+                        state.mouse_locked.store(false, Ordering::Release);
+                        let _ = state.shortcut_tx.try_send(ViewerShortcutAction::ReleaseAllInput);
+                        if let Ok(mut slot) = state.nudge_pill.lock() {
+                            *slot = Some((
+                                "已释放游戏锁鼠模式".to_string(),
+                                Instant::now() + Duration::from_secs(3),
+                            ));
+                        }
+                    } else if state.has_frame.load(Ordering::Acquire) {
+                        let mut cr = RECT::default();
+                        let _ = GetClientRect(hwnd, &mut cr);
+                        let mut tl = POINT { x: cr.left, y: cr.top };
+                        let mut br = POINT { x: cr.right, y: cr.bottom };
+                        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut tl);
+                        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut br);
+                        let screen_rc = RECT {
+                            left: tl.x,
+                            top: tl.y,
+                            right: br.x,
+                            bottom: br.y,
+                        };
+                        let locked = state
+                            .raw_input_lock
+                            .lock()
+                            .map(|mut g| g.lock(hwnd, screen_rc))
+                            .unwrap_or(false);
+                        state.mouse_locked.store(locked, Ordering::Release);
+                        if locked {
+                            if let Ok(mut slot) = state.nudge_pill.lock() {
+                                *slot = Some((
+                                    "游戏锁鼠已开启 · 按 Ctrl+Alt+Shift 随时退出".to_string(),
+                                    Instant::now() + Duration::from_secs(5),
+                                ));
+                            }
+                        }
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                return LRESULT(0);
+            }
+            WM_INPUT => {
+                if let Some(state) = get_state(hwnd) {
+                    if state.mouse_locked.load(Ordering::Acquire)
+                        && state.has_frame.load(Ordering::Acquire)
+                    {
+                        let view_only = state.ui_state.lock().map(|u| u.view_only).unwrap_or(false);
+                        if !view_only {
+                            if let Some((dx, dy)) =
+                                crate::hw_cursor::win::RawInputLockGuard::decode_wm_input_mouse(
+                                    lparam.0,
+                                )
+                            {
+                                let _ = state.fast_rel_tx.try_send((dx, dy));
+                            }
+                        }
+                    }
+                }
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            WM_KILLFOCUS => {
+                if let Some(state) = get_state(hwnd) {
+                    // R8 + Remote Office Typing: focus loss ALWAYS unlocks mouse & releases all remote keys!
+                    if state.mouse_locked.swap(false, Ordering::AcqRel) {
+                        if let Ok(mut g) = state.raw_input_lock.lock() {
+                            g.unlock();
+                        }
+                    }
+                    let _ = state.shortcut_tx.try_send(ViewerShortcutAction::ReleaseAllInput);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                return LRESULT(0);
+            }
+            WM_ACTIVATEAPP => {
+                if wparam.0 == 0 {
+                    if let Some(state) = get_state(hwnd) {
+                        if state.mouse_locked.swap(false, Ordering::AcqRel) {
+                            if let Ok(mut g) = state.raw_input_lock.lock() {
+                                g.unlock();
+                            }
+                        }
+                        let _ = state.shortcut_tx.try_send(ViewerShortcutAction::ReleaseAllInput);
+                    }
+                }
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             WM_APP_TITLE => {
                 if let Some(state) = get_state(hwnd) {
@@ -3509,21 +3999,27 @@ mod win_impl {
                         }
                     }
 
-                    // Coalesced 0-RTT mouse transport + <=125Hz cursor repaint cap!
-                    // Eliminates 1000Hz gaming-mouse UI thread starvation & QUIC control-stream HOL blocking.
+                    // Coalesced 0-RTT mouse transport + gated 0ms native Win32 HW cursor passthrough!
+                    // When native HW cursor is active (R7), the 8ms virtual cursor repaint loop is 100% eliminated!
                     let view_only = state.ui_state.lock().map(|u| u.view_only).unwrap_or(false);
-                    if !handled_by_ui && !view_only && state.has_frame.load(Ordering::Relaxed) {
+                    if state.mouse_locked.load(Ordering::Acquire) {
+                        // RawInput WM_INPUT handles relative deltas while locked; keep local cursor hidden.
                         SetCursor(None);
-                        if let Ok(mut ov) = state.interact.lock() {
-                            if ov.last_cursor_paint.elapsed() >= Duration::from_millis(8) {
-                                ov.last_cursor_paint = Instant::now();
-                                need_repaint = true;
+                    } else if !handled_by_ui && !view_only && state.has_frame.load(Ordering::Relaxed) {
+                        if !apply_native_hw_cursor(hwnd, state, x, y) {
+                            SetCursor(None);
+                            if let Ok(mut ov) = state.interact.lock() {
+                                if ov.last_cursor_paint.elapsed() >= Duration::from_millis(8) {
+                                    ov.last_cursor_paint = Instant::now();
+                                    need_repaint = true;
+                                }
                             }
                         }
                         if let Some((nx, ny)) = client_to_norm(hwnd, state, lparam) {
                             state.fast_mouse.set(nx, ny);
                         }
                     } else if handled_by_ui {
+                        state.hw_cursor_active.store(false, Ordering::Release);
                         let hov = state.interact.lock().map(|ov| ov.hovered).unwrap_or(UiHitId::None);
                         let cur_id = if hov != UiHitId::None { IDC_HAND } else { IDC_ARROW };
                         if let Ok(cur) = LoadCursorW(None, cur_id) {
@@ -3589,9 +4085,15 @@ mod win_impl {
                             });
                         }
                         let _ = state.input_tx.try_send(InputEvent {
-                            event: Some(InputKind::MouseButton(MouseButton { button: 1, pressed: true })),
+                            event: Some(InputKind::MouseButton(MouseButton {
+                                button: 1,
+                                pressed: true,
+                                input_seq: 0,
+                            })),
                         });
-                        let _ = InvalidateRect(hwnd, None, false);
+                        if !state.hw_cursor_active.load(Ordering::Acquire) {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                     }
                 }
                 return LRESULT(0);
@@ -3627,9 +4129,15 @@ mod win_impl {
                     let view_only = state.ui_state.lock().map(|u| u.view_only).unwrap_or(false);
                     if (was_remote_left_down || !over_ui) && !view_only && state.has_frame.load(Ordering::Relaxed) {
                         let _ = state.input_tx.try_send(InputEvent {
-                            event: Some(InputKind::MouseButton(MouseButton { button: 1, pressed: false })),
+                            event: Some(InputKind::MouseButton(MouseButton {
+                                button: 1,
+                                pressed: false,
+                                input_seq: 0,
+                            })),
                         });
-                        let _ = InvalidateRect(hwnd, None, false);
+                        if !state.hw_cursor_active.load(Ordering::Acquire) {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                     }
                 }
                 return LRESULT(0);
@@ -3654,7 +4162,7 @@ mod win_impl {
                     let view_only = state.ui_state.lock().map(|u| u.view_only).unwrap_or(false);
                     // Always deliver button-up releases so dragging over HUD/rail never sticks a remote button
                     if (!pressed || !over_ui) && !view_only && state.has_frame.load(Ordering::Relaxed) {
-                        if !over_ui {
+                        if !over_ui && !state.mouse_locked.load(Ordering::Acquire) {
                             if let Some((nx, ny)) = client_to_norm(hwnd, state, lparam) {
                                 let _ = state.fast_mouse.take();
                                 let _ = state.input_tx.try_send(InputEvent {
@@ -3663,14 +4171,20 @@ mod win_impl {
                             }
                         }
                         let _ = state.input_tx.try_send(InputEvent {
-                            event: Some(InputKind::MouseButton(MouseButton { button, pressed })),
+                            event: Some(InputKind::MouseButton(MouseButton {
+                                button,
+                                pressed,
+                                input_seq: 0,
+                            })),
                         });
-                        let _ = InvalidateRect(hwnd, None, false);
+                        if !state.hw_cursor_active.load(Ordering::Acquire) {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                     }
                 }
                 return LRESULT(0);
             }
-            WM_MOUSEWHEEL => {
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL_MSG => {
                 if let Some(state) = get_state(hwnd) {
                     let over_ui = state
                         .interact
@@ -3679,10 +4193,24 @@ mod win_impl {
                         .unwrap_or(false);
                     let view_only = state.ui_state.lock().map(|u| u.view_only).unwrap_or(false);
                     if !over_ui && !view_only && state.has_frame.load(Ordering::Relaxed) {
-                        let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                        let _ = state.input_tx.try_send(InputEvent {
-                            event: Some(InputKind::MouseWheel(MouseWheel { dx: 0, dy: delta })),
-                        });
+                        // Phase 1.4 Trackpad Gestures: preserve exact raw i16 sub-detent WHEEL_DELTA
+                        // for both vertical (WM_MOUSEWHEEL) & horizontal (WM_MOUSEHWHEEL) gestures!
+                        let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                        if delta != 0 {
+                            let (dx, dy) = if msg == WM_MOUSEHWHEEL_MSG {
+                                (delta, 0i16)
+                            } else {
+                                (0i16, delta)
+                            };
+                            if state.fast_wheel_tx.try_send((dx, dy)).is_err() {
+                                let _ = state.input_tx.try_send(InputEvent {
+                                    event: Some(InputKind::MouseWheel(MouseWheel {
+                                        dx: dx as i32,
+                                        dy: dy as i32,
+                                    })),
+                                });
+                            }
+                        }
                     }
                 }
                 return LRESULT(0);
@@ -3692,11 +4220,36 @@ mod win_impl {
                     let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
                     let raw_vk = wparam.0 as u32;
                     let scan = ((lparam.0 >> 16) & 0xFF) as u32;
+                    let extended = ((lparam.0 >> 24) & 1) != 0;
                     let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0;
                     let alt = (GetAsyncKeyState(0x12) as u16 & 0x8000) != 0;
                     let shift = (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0;
                     let win = ((GetAsyncKeyState(0x5B) as u16 & 0x8000) != 0)
                         || ((GetAsyncKeyState(0x5C) as u16 & 0x8000) != 0);
+
+                    // R8 Hard Escape Hotkey: `Ctrl+Alt+Shift` ALWAYS unlocks RawInput mouse lock & releases held keys!
+                    if pressed && ctrl && alt && shift {
+                        if state.mouse_locked.swap(false, Ordering::AcqRel) {
+                            if let Ok(mut g) = state.raw_input_lock.lock() {
+                                g.unlock();
+                            }
+                            let _ = state.shortcut_tx.try_send(ViewerShortcutAction::ReleaseAllInput);
+                            if let Ok(mut slot) = state.nudge_pill.lock() {
+                                *slot = Some((
+                                    "已通过 Ctrl+Alt+Shift 释放鼠标锁定与按键".to_string(),
+                                    Instant::now() + Duration::from_secs(4),
+                                ));
+                            }
+                            let _ = InvalidateRect(hwnd, None, false);
+                            return LRESULT(0);
+                        }
+                    }
+
+                    // Ctrl+Alt+L toggles Fullscreen-Game RawInput Mouse Lock cleanly
+                    if pressed && ctrl && alt && !shift && !win && raw_vk == 0x4C {
+                        let _ = PostMessageW(hwnd, WM_APP_TOGGLE_LOCK, WPARAM(0), LPARAM(0));
+                        return LRESULT(0);
+                    }
 
                     if pressed && raw_vk == 0x7A {
                         // F11 toggles fullscreen cleanly (Esc is preserved for the remote PC!)
@@ -3722,13 +4275,29 @@ mod win_impl {
                     if !view_only && state.has_frame.load(Ordering::Relaxed) {
                         let vk = remap_modifier_vk(raw_vk, &state.keymap);
                         let _ = state.input_tx.try_send(InputEvent {
-                            event: Some(InputKind::Key(KeyEvent { vk_code: vk, scan_code: scan, pressed })),
+                            event: Some(InputKind::Key(KeyEvent {
+                                vk_code: vk,
+                                scan_code: scan,
+                                pressed,
+                                extended,
+                                input_seq: 0,
+                            })),
                         });
                     }
                 }
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                if let Some(state) = get_state(hwnd) {
+                    if let Ok(mut g) = state.raw_input_lock.lock() {
+                        g.unlock();
+                    }
+                    state.mouse_locked.store(false, Ordering::Release);
+                    // Deterministically stop DedicatedPresenter & release IDXGISwapChain1 BEFORE HWND teardown!
+                    if let Ok(mut d2d) = state.d2d.lock() {
+                        *d2d = None;
+                    }
+                }
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
@@ -3804,6 +4373,8 @@ mod tests {
         )
         .expect("NVENC 2K");
         let mut dec = MfH264Decoder::new_with_d3d11(Some(&shared)).expect("DXVA shared decoder");
+        // Explicitly test the legacy BGRA fallback path here (v2.2 NV12 SRV + Single-Pass Shader is tested below!)
+        dec.set_prefer_nv12_srv(false);
         assert!(dec.is_hardware, "DXVA hardware decoder must attach to shared D3D11 device");
 
         // Build real Direct2D 1.1 Device + DeviceContext + Offscreen VRAM Target on the EXACT SAME D3D11 device!

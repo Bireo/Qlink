@@ -420,6 +420,36 @@ impl FrameCursorOverlay {
         self.pending_shape.take()
     }
 
+    /// Returns true if the current cursor shape is eligible for native Win32 hardware cursor
+    /// passthrough on Viewer (R7: bounded to <= 64x64 so giant/custom game cursors smoothly
+    /// fall back to VRAM baking!).
+    pub fn cursor_eligible_for_hw_passthrough(&self) -> bool {
+        if !self.cur_visible {
+            return true;
+        }
+        self.cached_w > 0
+            && self.cached_h > 0
+            && self.cached_w <= 64
+            && self.cached_h <= 64
+            && !self.cached_bgra.is_empty()
+    }
+
+    /// Forces the current cursor shape to be re-emitted on the next `take_shape_update()`
+    /// (used right after Viewer v2 `Hello` negotiates `hw_cursor_passthrough`).
+    pub fn force_resend_shape(&mut self) {
+        if self.cached_w > 0 && self.cached_h > 0 {
+            self.pending_shape = Some(qlink_proto::control::CursorShape {
+                shape_id: self.cached_kind,
+                width: self.cached_w,
+                height: self.cached_h,
+                hot_x: self.cached_hot_x,
+                hot_y: self.cached_hot_y,
+                visible: self.cur_visible,
+                rgba_or_png: self.cached_bgra.clone(),
+            });
+        }
+    }
+
     /// Alpha-blends the cached Windows cursor onto `dst` (BGRA, `width x height`, `stride` bytes/row).
     pub fn composite_onto(
         &self,

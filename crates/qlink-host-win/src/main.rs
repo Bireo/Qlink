@@ -206,6 +206,7 @@ struct InputQueueState {
     latest_mouse: Option<(u32, f32, f32)>,
     discrete: std::collections::VecDeque<qlink_proto::control::InputEvent>,
     target_monitor: Option<(i32, i32, u32, u32)>,
+    release_all: bool,
     closed: bool,
 }
 
@@ -226,23 +227,36 @@ impl InputWorkerHandle {
             let mut last_desktop_refresh = Instant::now() - Duration::from_secs(5);
 
             loop {
-                let (mouse_opt, discrete_ev, mon_opt, closed) = {
+                let (mouse_opt, discrete_ev, mon_opt, do_release_all, closed) = {
                     let (lock, cv) = &*worker_state;
                     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    while st.latest_mouse.is_none() && st.discrete.is_empty() && !st.closed {
+                    while st.latest_mouse.is_none()
+                        && st.discrete.is_empty()
+                        && !st.release_all
+                        && !st.closed
+                    {
                         st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
                     }
                     let mon = st.target_monitor.take();
-                    // Drain discrete causal events (clicks/keys/wheels) FIFO, applying any pending
-                    // latest mouse move first if no discrete MouseAbs is immediately queued.
-                    if let Some(ev) = st.discrete.pop_front() {
-                        (None, Some(ev), mon, st.closed)
+                    let rel_all = std::mem::take(&mut st.release_all);
+                    if rel_all {
+                        st.discrete.clear();
+                        (None, None, mon, true, st.closed)
+                    } else if let Some(ev) = st.discrete.pop_front() {
+                        (None, Some(ev), mon, false, st.closed)
                     } else {
-                        (st.latest_mouse.take(), None, mon, st.closed)
+                        (st.latest_mouse.take(), None, mon, false, st.closed)
                     }
                 };
                 if let Some(rect) = mon_opt {
                     injector.set_target_monitor(rect);
+                }
+                if do_release_all {
+                    injector.release_all();
+                    if closed {
+                        break;
+                    }
+                    continue;
                 }
                 let mut injected_ok = true;
                 if let Some((seq, x, y)) = mouse_opt {
@@ -311,6 +325,14 @@ impl InputWorkerHandle {
             if st.discrete.len() < 256 {
                 st.discrete.push_back(ev);
             }
+            cv.notify_one();
+        }
+    }
+
+    fn release_all(&self) {
+        let (lock, cv) = &*self.state;
+        if let Ok(mut st) = lock.lock() {
+            st.release_all = true;
             cv.notify_one();
         }
     }
@@ -528,6 +550,9 @@ struct EncodedUnit {
     keyframe: bool,
     completed_at: Instant,
     capture_started: Instant,
+    cap_delta_10us: u16,
+    enc_delta_10us: u16,
+    extra_flags: u8,
 }
 
 async fn serve_peer(
@@ -646,8 +671,10 @@ async fn serve_peer(
                             }
                         }
                     }
-                } else if matches!(msg.payload, Some(ControlPayload::HostCommand(_)))
-                    && early_controls.len() < 16
+                } else if matches!(
+                    msg.payload,
+                    Some(ControlPayload::HostCommand(_) | ControlPayload::Hello(_))
+                ) && early_controls.len() < 16
                 {
                     early_controls.push_back(msg);
                 }
@@ -755,7 +782,11 @@ async fn serve_peer(
     } else {
         tool_ctx
     };
-    let tool_dispatcher = qlink_tools::spawn_host_tool_dispatcher(peer.conn.clone(), tool_ctx);
+    let tool_dispatcher = qlink_tools::spawn_host_tool_dispatcher_with_input(
+        peer.conn.clone(),
+        tool_ctx,
+        Some(peer.input_v2_handler()),
+    );
     // Direct keyframe-priority bounded queue between capture/encode worker and async QUIC sender
     // (4 slots absorb brief encode/network bursts without triggering false IDR storms while
     // keyframes still supersede stale frames immediately).
@@ -769,7 +800,13 @@ async fn serve_peer(
         peer.close_handle(),
     );
     let mut fast_mouse_rx = peer.take_fast_mouse_rx();
+    let mut fast_input_rx = peer.take_fast_input_rx();
     let force_idr_flag = Arc::new(AtomicBool::new(true));
+    // v2.2 capability negotiation flags (updated upon receiving Viewer `Hello`):
+    let peer_protocol_v2 = Arc::new(AtomicBool::new(false));
+    let peer_hw_cursor_passthrough = Arc::new(AtomicBool::new(false));
+    let hw_cursor_omitted_active = Arc::new(AtomicBool::new(false));
+    let resend_cursor_flag = Arc::new(AtomicBool::new(false));
     // LAN with Auto Quality: start high (20 Mbps) instead of waiting ~10 s for the ramp-up.
     let start_kbps = if cfg.auto_quality && peer.path.route.is_lan() {
         cfg.bitrate_kbps.max(20_000)
@@ -818,6 +855,9 @@ async fn serve_peer(
     let worker_max_h = max_encode_h.clone();
     let worker_scale_pct = user_scale_pct.clone();
     let worker_show_cursor = show_native_cursor.clone();
+    let worker_hw_cursor_peer = peer_hw_cursor_passthrough.clone();
+    let worker_hw_cursor_omitted = hw_cursor_omitted_active.clone();
+    let worker_resend_cursor = resend_cursor_flag.clone();
 
     // Dedicated OS thread owns DXGI + Media Foundation COM objects cleanly
     std::thread::spawn(move || {
@@ -838,6 +878,9 @@ async fn serve_peer(
             worker_max_h,
             worker_scale_pct,
             worker_show_cursor,
+            worker_hw_cursor_peer,
+            worker_hw_cursor_omitted,
+            worker_resend_cursor,
             cursor_tx,
             stream_state_tx,
         );
@@ -858,6 +901,9 @@ async fn serve_peer(
             worker_max_h,
             worker_scale_pct,
             worker_show_cursor,
+            worker_hw_cursor_peer,
+            worker_hw_cursor_omitted,
+            worker_resend_cursor,
             cursor_tx,
             stream_state_tx,
         );
@@ -909,8 +955,10 @@ async fn serve_peer(
     let video_stop = stop.clone();
     let video_disp_idx = target_display.clone();
     let video_idr = force_idr_flag.clone();
+    let video_proto_v2 = peer_protocol_v2.clone();
     let video_tx_task = tokio::spawn(async move {
         let mut timeline = WallClockTimeline::default();
+        let mono_origin = Instant::now();
         let mut frame_id = 1u32;
         let mut dropping = false;
         let mut sent_frames = 0u64;
@@ -936,7 +984,17 @@ async fn serve_peer(
                 keyframe: ready.keyframe,
                 new_frame: true,
             };
-            match video_sender.send_video_frame_paced(&ready.data, meta).await {
+            let v2 = qlink_media::fec::FrameTelemetryV2 {
+                protocol_v2: video_proto_v2.load(Ordering::Acquire),
+                extra_flags: ready.extra_flags,
+                cap_delta_10us: ready.cap_delta_10us,
+                enc_delta_10us: ready.enc_delta_10us,
+                send_ts_ms_low: (mono_origin.elapsed().as_millis() & 0xFFFF) as u16,
+            };
+            match video_sender
+                .send_video_frame_v2_paced(&ready.data, meta, v2)
+                .await
+            {
                 Ok(0) => {
                     dropping = true;
                     video_idr.store(true, Ordering::Release);
@@ -987,6 +1045,10 @@ async fn serve_peer(
             active_height: st_now.height,
             encoder_name: st_now.encoder_name.clone(),
             encoder_hw: st_now.encoder_hw,
+            protocol_version: 2,
+            supports_hw_cursor_passthrough: true,
+            supports_fast_input_v2: true,
+            hw_cursor_omitted_active: hw_cursor_omitted_active.load(Ordering::Acquire),
         }
     };
 
@@ -1020,6 +1082,21 @@ async fn serve_peer(
                             }
                         }
                         input_worker.push_fast_mouse(seq, mx, my);
+                    }
+                    continue;
+                }
+                Some(fast_ev) = fast_input_rx.recv() => {
+                    if let Some(qlink_proto::control::InputKind::Gamepad(ref g)) = fast_ev.event {
+                        if cfg.gamepad_enabled {
+                            let _ = gamepad_tx.send(g.clone());
+                        }
+                    } else {
+                        if let Ok(rect) = active_monitor_rect.lock() {
+                            if rect.2 > 0 && rect.3 > 0 {
+                                input_worker.set_monitor(*rect);
+                            }
+                        }
+                        input_worker.push_discrete(fast_ev);
                     }
                     continue;
                 }
@@ -1079,6 +1156,34 @@ async fn serve_peer(
         };
         let Some(msg) = next_ctrl else { break };
         match msg.payload {
+                    Some(ControlPayload::Hello(h)) => {
+                        let v2 = h.protocol_version >= 2;
+                        peer_protocol_v2.store(v2, Ordering::Release);
+                        peer_hw_cursor_passthrough
+                            .store(v2 && h.supports_hw_cursor_passthrough, Ordering::Release);
+                        if v2 && h.supports_hw_cursor_passthrough {
+                            resend_cursor_flag.store(true, Ordering::Release);
+                        }
+                        force_idr_flag.store(true, Ordering::Release);
+                        tracing::info!(
+                            client = %h.client_version,
+                            platform = %h.platform,
+                            protocol_version = h.protocol_version,
+                            hw_cursor = h.supports_hw_cursor_passthrough,
+                            nv12_srv = h.supports_nv12_srv_shader,
+                            fast_input_v2 = h.supports_fast_input_v2,
+                            "Negotiated Viewer capabilities"
+                        );
+                        let st_now = stream_state_rx.borrow().clone();
+                        let _ = peer
+                            .send_control(qlink_proto::control::ControlMessage {
+                                seq: ctrl_seq,
+                                ts_ms: 0,
+                                payload: Some(ControlPayload::HostStatus(build_host_status(&st_now))),
+                            })
+                            .await;
+                        ctrl_seq = ctrl_seq.wrapping_add(1);
+                    }
                     Some(ControlPayload::Input(ev)) => {
                         if let Some(qlink_proto::control::InputKind::Gamepad(ref g)) = ev.event {
                             if cfg.gamepad_enabled {
@@ -1200,6 +1305,9 @@ async fn serve_peer(
                             HostActionKind::SetCursorVisible => {
                                 show_native_cursor.store(cmd.enabled, Ordering::Relaxed);
                                 force_idr_flag.store(true, Ordering::Release);
+                            }
+                            HostActionKind::ReleaseAllInput => {
+                                input_worker.release_all();
                             }
                             HostActionKind::Unspecified => {
                                 // Dynamic quality/FPS/bitrate/auto/scale command from Viewer settings drawer:
@@ -1390,6 +1498,9 @@ fn run_win_capture_encode_loop(
     max_encode_h: Arc<AtomicU32>,
     user_scale_pct: Arc<AtomicU32>,
     show_native_cursor: Arc<AtomicBool>,
+    peer_hw_cursor_passthrough: Arc<AtomicBool>,
+    hw_cursor_omitted_active: Arc<AtomicBool>,
+    resend_cursor_flag: Arc<AtomicBool>,
     cursor_tx: mpsc::Sender<qlink_proto::control::CursorShape>,
     stream_state_tx: watch::Sender<ActiveStreamState>,
 ) {
@@ -1827,8 +1938,29 @@ fn run_win_capture_encode_loop(
                         } else {
                             input_desktop = desktop::InputDesktop::new().ok();
                         }
-                        waiter.sleep_for(Duration::from_millis(120));
-                        if let Ok(new_cap) = capture::WinCapturer::open(active_disp) {
+                        // Phase 1.4 Fullscreen Exclusive Games: rapid 10ms -> 20ms -> 40ms DXGI reopen
+                        // before falling back to WGC/GDI so fullscreen mode switches recover in milliseconds!
+                        let mut reopened: Option<capture::WinCapturer> = None;
+                        if err_msg.contains("DXGI_ERROR_ACCESS_LOST") {
+                            for delay_ms in [10u64, 20, 40] {
+                                waiter.sleep_for(Duration::from_millis(delay_ms));
+                                if let Ok(dxgi) = capture::DxgiCapturer::open(active_disp) {
+                                    tracing::info!(
+                                        delay_ms,
+                                        adapter = %dxgi.adapter_name,
+                                        "Fast-recovered DXGI capture after DXGI_ERROR_ACCESS_LOST"
+                                    );
+                                    reopened = Some(capture::WinCapturer::Dxgi(dxgi));
+                                    break;
+                                }
+                            }
+                        } else {
+                            waiter.sleep_for(Duration::from_millis(80));
+                        }
+                        if reopened.is_none() {
+                            reopened = capture::WinCapturer::open(active_disp).ok();
+                        }
+                        if let Some(new_cap) = reopened {
                             capturer = new_cap;
                             update_capture_label(&capturer);
                             cur_rect = capturer.rect();
@@ -1961,7 +2093,15 @@ fn run_win_capture_encode_loop(
             },
         };
 
+        let capture_done = Instant::now();
+        let cap_delta_10us = qlink_proto::media::us_to_10us(
+            capture_done.saturating_duration_since(capture_started).as_micros() as u64,
+        );
+
         let cursor_changed = cursor_overlay.poll();
+        if resend_cursor_flag.swap(false, Ordering::AcqRel) {
+            cursor_overlay.force_resend_shape();
+        }
         if let Some(shape) = cursor_overlay.take_shape_update() {
             let _ = cursor_tx.try_send(shape);
         }
@@ -1969,7 +2109,22 @@ fn run_win_capture_encode_loop(
         // Snappy 333ms keepalive keeps stream alive & telemetry smooth even on static desktops
         let keepalive_due = last_emit.elapsed() >= Duration::from_millis(333);
         let draw_cursor = show_native_cursor.load(Ordering::Relaxed);
-        if !captured && !(cursor_changed && draw_cursor) && !want_idr && !keepalive_due {
+        // Phase 1.2 + R7 Hard Gate: omit cursor from video frame ONLY when:
+        // 1) Viewer negotiated v2 `hw_cursor_passthrough`
+        // 2) Capturer verified cursor omission (`DXGI` / `GDI` / WGC `SetIsCursorCaptureEnabled(false) == Ok(())`)
+        // 3) Cursor shape is <= 64x64 (oversized custom game cursors smoothly fall back to VRAM baking)
+        let hw_cursor_omit = draw_cursor
+            && peer_hw_cursor_passthrough.load(Ordering::Acquire)
+            && capturer.supports_cursor_omission()
+            && cursor_overlay.cursor_eligible_for_hw_passthrough();
+        hw_cursor_omitted_active.store(hw_cursor_omit, Ordering::Release);
+        let bake_cursor = draw_cursor && !hw_cursor_omit;
+        let extra_flags = if hw_cursor_omit {
+            qlink_proto::media::FLAG_CURSOR_OMITTED
+        } else {
+            0
+        };
+        if !captured && !(cursor_changed && bake_cursor) && !want_idr && !keepalive_due {
             continue;
         }
 
@@ -1983,9 +2138,10 @@ fn run_win_capture_encode_loop(
 
         let do_idr = force_idr.swap(false, Ordering::AcqRel) || wait_idr_after_drop;
         cadence.started(capture_started, frame_interval);
+        let encode_started = Instant::now();
         let encode_res = if used_vram_path {
             let gpu = gpu_converter.as_ref().unwrap();
-            let cursor_opt = if draw_cursor {
+            let cursor_opt = if bake_cursor {
                 cursor_overlay.current_cursor_for_monitor(cur_rect.0, cur_rect.1)
             } else {
                 None
@@ -2026,7 +2182,7 @@ fn run_win_capture_encode_loop(
             let Some(ref mut frame) = last_frame else {
                 continue;
             };
-            let saved_patch = if draw_cursor {
+            let saved_patch = if bake_cursor {
                 cursor_overlay.composite_with_patch(
                     &mut frame.bgra,
                     frame.width,
@@ -2048,6 +2204,9 @@ fn run_win_capture_encode_loop(
         match encode_res {
             Ok(packets) => {
                 let completed_at = Instant::now();
+                let enc_delta_10us = qlink_proto::media::us_to_10us(
+                    completed_at.saturating_duration_since(encode_started).as_micros() as u64,
+                );
                 let produced = !packets.is_empty();
                 for pkt in packets {
                     let keyframe = pkt.keyframe;
@@ -2065,6 +2224,9 @@ fn run_win_capture_encode_loop(
                             keyframe,
                             completed_at,
                             capture_started,
+                            cap_delta_10us,
+                            enc_delta_10us,
+                            extra_flags,
                         },
                         keyframe,
                     ) {

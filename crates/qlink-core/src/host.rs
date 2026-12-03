@@ -4,9 +4,10 @@
 //! runs Free-First 4-tier hole-punching, accepts mutually-authenticated E2EE QUIC peers,
 //! streams RS-FEC video datagrams paced by `Governor`, and dispatches incoming control/input.
 
+use crate::input_order::{DiscreteInputSequencer, STREAM_INPUT_V2};
 use crate::stream_io::{read_control, write_control};
 use anyhow::{anyhow, Result};
-use qlink_media::fec::{encode_frame, FrameMeta};
+use qlink_media::fec::{encode_frame_v2, FrameMeta, FrameTelemetryV2};
 use qlink_media::governor::{auto_ceiling_for, Governor, GovernorDecision};
 use qlink_net::connector::{
     gather_candidates_with_report, race_free_first_with_assist, RouteKind, WonPath,
@@ -17,8 +18,10 @@ use qlink_net::mux::{
     RELAY_VIRTUAL_PEER_V4,
 };
 use qlink_net::signaling::{connect_signaling, SignalClientEvent};
-use qlink_proto::control::{ControlMessage, ControlPayload};
-use qlink_proto::media::FastMouseDatagram;
+use qlink_proto::control::{ControlMessage, ControlPayload, InputEvent, InputKind, MouseMoveRel, MouseWheel};
+use qlink_proto::media::{
+    FastDiscreteInputDatagram, FastMouseDatagram, FastMouseRelDatagram, FastWheelDatagram,
+};
 use qlink_proto::signaling::{
     ConnectRequest, ConnectResponse, RegisterHost, RelayGrant, SignalBody, SignalEnvelope,
 };
@@ -66,6 +69,9 @@ pub struct HostPeer {
     control_rx: mpsc::Receiver<ControlMessage>,
     mic_rx: mpsc::Receiver<crate::viewer::AudioDatagram>,
     fast_mouse_rx: watch::Receiver<Option<(u32, f32, f32)>>,
+    fast_input_tx: mpsc::Sender<InputEvent>,
+    fast_input_rx: mpsc::Receiver<InputEvent>,
+    discrete_seq: Arc<Mutex<DiscreteInputSequencer>>,
     governor: Arc<Mutex<Governor>>,
     fec_ratio: Arc<Mutex<f32>>,
     idr_requested: Arc<std::sync::atomic::AtomicBool>,
@@ -139,6 +145,17 @@ impl HostVideoSender {
 
     /// Returns `Ok(0)` when the frame was skipped (send backlog or PMTU dip); caller must force an IDR.
     pub async fn send_video_frame_paced(&self, frame: &[u8], meta: FrameMeta) -> Result<usize> {
+        self.send_video_frame_v2_paced(frame, meta, FrameTelemetryV2::default())
+            .await
+    }
+
+    /// Sends one compressed video frame with optional `0x11` v2 telemetry & extended capability flags.
+    pub async fn send_video_frame_v2_paced(
+        &self,
+        frame: &[u8],
+        meta: FrameMeta,
+        v2: FrameTelemetryV2,
+    ) -> Result<usize> {
         let queued = QUIC_DGRAM_SEND_BUF_BYTES.saturating_sub(self.conn.datagram_send_buffer_space());
         if !meta.keyframe && queued > self.backlog_limit() {
             return Ok(0);
@@ -154,7 +171,7 @@ impl HostVideoSender {
         } else {
             base_ratio
         };
-        let shards = encode_frame(frame, meta, ratio).map_err(|e| anyhow!(e))?;
+        let shards = encode_frame_v2(frame, meta, v2, ratio).map_err(|e| anyhow!(e))?;
         let count = shards.len();
         let wire_bytes: usize = shards.iter().map(|s| s.len()).sum();
 
@@ -259,6 +276,60 @@ impl HostPeer {
         std::mem::replace(&mut self.fast_mouse_rx, dummy)
     }
 
+    /// Takes ownership of the dedicated high-priority v2 input receiver fed by `Bi-Stream 2 (+10)`
+    /// and ordered 0-RTT input datagrams (`0x25` relative mouse, `0x26` sub-detent wheel, `0x27` discrete keys/clicks).
+    pub fn take_fast_input_rx(&mut self) -> mpsc::Receiver<InputEvent> {
+        let (_tx, dummy) = mpsc::channel(1);
+        std::mem::replace(&mut self.fast_input_rx, dummy)
+    }
+
+    /// Returns a handler closure for `STREAM_INPUT_V2 (0x04)` to register with `qlink-tools`'s
+    /// unified `accept_bi` dispatcher so tool streams and high-priority input streams never race.
+    pub fn input_v2_handler(
+        &self,
+    ) -> Arc<dyn Fn(quinn::SendStream, quinn::RecvStream) + Send + Sync + 'static> {
+        let tx = self.fast_input_tx.clone();
+        let seq = self.discrete_seq.clone();
+        Arc::new(move |send, mut recv| {
+            let _ = send.set_priority(10);
+            let tx = tx.clone();
+            let seq = seq.clone();
+            tokio::spawn(async move {
+                let _keep_send_alive = send;
+                while let Ok(Some(msg)) = read_control(&mut recv).await {
+                    if let Some(ControlPayload::Input(ev)) = msg.payload {
+                        let ready = {
+                            let mut guard = seq.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.push_reliable(ev)
+                        };
+                        for out_ev in ready {
+                            if tx.send(out_ev).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        })
+    }
+
+    /// Standalone acceptor for `STREAM_INPUT_V2 (0x04)` when `qlink-tools` is not mounted (e.g. unit/E2E tests).
+    pub fn spawn_input_v2_acceptor(&self) -> tokio::task::JoinHandle<()> {
+        let conn = self.conn.clone();
+        let handler = self.input_v2_handler();
+        tokio::spawn(async move {
+            while let Ok((send, mut recv)) = conn.accept_bi().await {
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut tag = [0u8; 1];
+                    if recv.read_exact(&mut tag).await.is_ok() && tag[0] == STREAM_INPUT_V2 {
+                        handler(send, recv);
+                    }
+                });
+            }
+        })
+    }
+
     pub fn close_handle(&self) -> HostPeerCloseHandle {
         HostPeerCloseHandle(self.conn.clone())
     }
@@ -266,13 +337,22 @@ impl HostPeer {
     /// Keyframes always receive a minimum 18% RS-FEC parity floor so the first frame / IDR
     /// survives transient Wi-Fi, 5G, or initial-burst packet loss in 0 RTT!
     pub fn send_video_frame(&self, frame: &[u8], meta: FrameMeta) -> Result<usize> {
+        self.send_video_frame_v2(frame, meta, FrameTelemetryV2::default())
+    }
+
+    pub fn send_video_frame_v2(
+        &self,
+        frame: &[u8],
+        meta: FrameMeta,
+        v2: FrameTelemetryV2,
+    ) -> Result<usize> {
         let base_ratio = *self.fec_ratio.lock().unwrap();
         let ratio = if meta.keyframe {
             base_ratio.max(0.18)
         } else {
             base_ratio
         };
-        let shards = encode_frame(frame, meta, ratio).map_err(|e| anyhow!(e))?;
+        let shards = encode_frame_v2(frame, meta, v2, ratio).map_err(|e| anyhow!(e))?;
         let count = shards.len();
         for shard in shards {
             match self.conn.send_datagram(shard) {
@@ -296,7 +376,8 @@ impl HostPeer {
         } else {
             base_ratio
         };
-        let shards = encode_frame(frame, meta, ratio).map_err(|e| anyhow!(e))?;
+        let shards = encode_frame_v2(frame, meta, FrameTelemetryV2::default(), ratio)
+            .map_err(|e| anyhow!(e))?;
         let count = shards.len();
         let burst = if self.path.route == RouteKind::LanDirect {
             usize::MAX
@@ -803,19 +884,30 @@ async fn accept_peer_session(
         tokio::time::timeout(Duration::from_secs(5), conn.accept_bi())
             .await
             .map_err(|_| anyhow!("timed out waiting for Viewer control stream"))??;
+    // R8: Explicit QUIC stream priority: Control Stream 0 = 0, Bi-Stream 2 Input = +10, File Transfer = -10.
+    let _ = ctrl_send.set_priority(0);
 
     let (out_tx, mut out_rx) = mpsc::channel::<ControlMessage>(128);
     let (in_tx, in_rx) = mpsc::channel::<ControlMessage>(256);
     let (mic_tx, mic_rx) = mpsc::channel::<crate::viewer::AudioDatagram>(64);
     let (fast_mouse_tx, fast_mouse_rx) = watch::channel::<Option<(u32, f32, f32)>>(None);
+    let (fast_input_tx, fast_input_rx) = mpsc::channel::<InputEvent>(1024);
+    let discrete_seq = Arc::new(Mutex::new(DiscreteInputSequencer::default()));
     let idr_requested = Arc::new(std::sync::atomic::AtomicBool::new(true));
 
     // Bidirectional incoming QUIC Datagram receiver:
     // - `MEDIA_INPUT_MOUSE_ABS (0x23)`: 0-RTT unreliable absolute mouse position (zero HOL blocking!)
-    // - `MEDIA_MIC_ADPCM (0x22)`: remote microphone audio
+    // - `MEDIA_INPUT_MOUSE_REL (0x25)`: 0-RTT unreliable relative mouse delta (RawInput FPS/3D lock)
+    // - `MEDIA_INPUT_WHEEL     (0x26)`: 0-RTT unreliable raw i16 sub-detent wheel (trackpad gestures)
+    // - `MEDIA_INPUT_DISCRETE  (0x27)`: 0-RTT companion discrete key/button ordered by `discrete_seq`
+    // - `MEDIA_MIC_ADPCM       (0x22)`: remote microphone audio
     let dg_conn = conn.clone();
+    let dg_input_tx = fast_input_tx.clone();
+    let dg_discrete_seq = discrete_seq.clone();
     tokio::spawn(async move {
         let mut last_mouse_seq: Option<u32> = None;
+        let mut last_rel_seq: Option<u32> = None;
+        let mut last_wheel_seq: Option<u32> = None;
         while let Ok(dgram) = dg_conn.read_datagram().await {
             if let Some(m) = FastMouseDatagram::decode(dgram.clone()) {
                 let is_newer = match last_mouse_seq {
@@ -826,6 +918,54 @@ async fn accept_peer_session(
                     last_mouse_seq = Some(m.seq);
                     // Latest-wins overwrite: NEVER drops newest coordinates when receiver is busy!
                     let _ = fast_mouse_tx.send(Some((m.seq, m.x, m.y)));
+                }
+                continue;
+            }
+            if let Some(rel) = FastMouseRelDatagram::decode(dgram.clone()) {
+                let is_newer = match last_rel_seq {
+                    None => true,
+                    Some(prev) => rel.seq != prev && rel.seq.wrapping_sub(prev) < 0x8000_0000,
+                };
+                if is_newer {
+                    last_rel_seq = Some(rel.seq);
+                    let _ = dg_input_tx.try_send(InputEvent {
+                        event: Some(InputKind::MouseRel(MouseMoveRel {
+                            dx: rel.dx,
+                            dy: rel.dy,
+                        })),
+                    });
+                }
+                continue;
+            }
+            if let Some(wh) = FastWheelDatagram::decode(dgram.clone()) {
+                let is_newer = match last_wheel_seq {
+                    None => true,
+                    Some(prev) => wh.seq != prev && wh.seq.wrapping_sub(prev) < 0x8000_0000,
+                };
+                if is_newer {
+                    last_wheel_seq = Some(wh.seq);
+                    let _ = dg_input_tx.try_send(InputEvent {
+                        event: Some(InputKind::MouseWheel(MouseWheel {
+                            dx: wh.dx as i32,
+                            dy: wh.dy as i32,
+                        })),
+                    });
+                }
+                continue;
+            }
+            if let Some(disc) = FastDiscreteInputDatagram::decode(dgram.clone()) {
+                // Red-Team Backpressure Invariant (R8): NEVER advance `DiscreteInputSequencer` unless
+                // `dg_input_tx` has guaranteed headroom for a full reorder-window flush (>= 65 slots)!
+                // Under extreme consumer backpressure, skipping the unreliable 0x27 datagram lets the
+                // reliable Bi-Stream 2 (+10) `.send().await` deliver every key/click with 0% loss!
+                if dg_input_tx.capacity() >= 65 {
+                    let ready = {
+                        let mut guard = dg_discrete_seq.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.push_datagram(disc)
+                    };
+                    for ev in ready {
+                        let _ = dg_input_tx.send(ev).await;
+                    }
                 }
                 continue;
             }
@@ -853,10 +993,31 @@ async fn accept_peer_session(
 
     // Control stream reader
     let idr_flag = idr_requested.clone();
+    let ctrl_discrete_seq = discrete_seq.clone();
     tokio::spawn(async move {
         while let Ok(Some(msg)) = read_control(&mut ctrl_recv).await {
             if matches!(msg.payload, Some(ControlPayload::RequestIdr(_))) {
                 idr_flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            if let Some(ControlPayload::Input(ev)) = msg.payload {
+                let ready = {
+                    let mut guard = ctrl_discrete_seq.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.push_reliable(ev)
+                };
+                for out_ev in ready {
+                    if in_tx
+                        .send(ControlMessage {
+                            seq: msg.seq,
+                            ts_ms: msg.ts_ms,
+                            payload: Some(ControlPayload::Input(out_ev)),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                continue;
             }
             if in_tx.send(msg).await.is_err() {
                 break;
@@ -895,6 +1056,9 @@ async fn accept_peer_session(
         control_rx: in_rx,
         mic_rx,
         fast_mouse_rx,
+        fast_input_tx,
+        fast_input_rx,
+        discrete_seq,
         governor: Arc::new(Mutex::new(governor)),
         fec_ratio: Arc::new(Mutex::new(if cellular_link { 0.10 } else { 0.08 })),
         idr_requested,
