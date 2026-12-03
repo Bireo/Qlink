@@ -2603,8 +2603,11 @@ fn append_update_chunk(file_name: String, chunk_base64: String) -> Result<u64, S
     Ok(f.metadata().map(|m| m.len()).unwrap_or(0))
 }
 
+// NOTE: must be `async` — creating a WebviewWindow inside a *synchronous* Tauri command deadlocks
+// on Windows (the command runs on the main/event-loop thread that `build()` waits on), which left
+// the main window hidden and the updater window never shown ("auto-update does nothing").
 #[tauri::command]
-fn launch_standalone_updater(
+async fn launch_standalone_updater(
     app: AppHandle,
     state: State<'_, AppState>,
     manifest: serde_json::Value,
@@ -2617,16 +2620,14 @@ fn launch_standalone_updater(
         dark,
     });
 
-    // Immediately hide/close the main Qlink window so ONLY the standalone update mini-window is shown
-    if let Some(main_win) = app.get_webview_window("main") {
-        let _ = main_win.hide();
-    }
-
     if let Some(existing) = app.get_webview_window("updater") {
         apply_window_theme_chrome(&existing, dark);
         let _ = existing.show();
         let _ = existing.unminimize();
         let _ = existing.set_focus();
+        if let Some(main_win) = app.get_webview_window("main") {
+            let _ = main_win.hide();
+        }
         return Ok(());
     }
 
@@ -2646,11 +2647,19 @@ fn launch_standalone_updater(
         .center()
         .visible(false)
         .build()
-        .map_err(|e| format!("创建独立更新窗口失败: {e}"))?;
+        .map_err(|e| {
+            *lock_unpoisoned(&state.pending_update) = None;
+            format!("创建独立更新窗口失败: {e}")
+        })?;
 
     apply_window_theme_chrome(&win, dark);
     let _ = win.show();
     let _ = win.set_focus();
+    // Hide the main window ONLY after the updater mini-window really exists, so a failure can
+    // never leave the user with no visible window.
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.hide();
+    }
     Ok(())
 }
 
@@ -2660,7 +2669,7 @@ fn get_pending_update_task(state: State<'_, AppState>) -> Option<PendingUpdateTa
 }
 
 #[tauri::command]
-fn cancel_updater_and_restore_main(
+async fn cancel_updater_and_restore_main(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {

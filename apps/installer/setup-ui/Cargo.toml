@@ -1,6 +1,6 @@
 [package]
 name = "qlink-setup-ui"
-version = "1.1.8"
+version = "1.1.7"
 edition = "2021"
 description = "Qlink Unified Installer, Updater & Uninstaller UI (Tauri 2)"
 
