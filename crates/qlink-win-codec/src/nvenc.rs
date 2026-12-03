@@ -808,9 +808,10 @@ impl VideoEncoder for NvencEncoder {
         let mut reconf = NV_ENC_RECONFIGURE_PARAMS {
             version: NV_ENC_RECONFIGURE_PARAMS_VER,
             reInitEncodeParams: st_guard.init_params,
-            // bit 0 = resetEncoder (immediately re-seeds hardware CBR VBV bucket to new Mbps in <0.5ms!),
-            // bit 1 = forceIDR = 0 (no forced IDR bandwidth spike unless caller requests one).
-            flags: 1,
+            // bit 0 = resetEncoder = 0, bit 1 = forceIDR = 0:
+            // Seamless mid-GOP hardware CBR rate-control update WITHOUT invalidating DPB references!
+            // (Setting resetEncoder=1 with forceIDR=0 violates NVENC spec and corrupts subsequent P-frames.)
+            flags: 0,
         };
         let rc = unsafe { reconf_fn(self.encoder, &mut reconf) };
         if rc == NV_ENC_SUCCESS {
@@ -1121,5 +1122,104 @@ mod tests {
             1000.0 / avg_444_ms.max(0.01),
             enc444.spatial_aq_active()
         );
+    }
+
+    /// Regression test for v1.1.5 freeze bugs:
+    /// 1. `set_bitrate_kbps` (`flags=0`, no invalid resetEncoder-without-IDR) preserves valid DPB.
+    /// 2. Mid-stream `force_idr=true` on frame 15 WITH `intra_refresh=true` emits a genuine decodable
+    ///    IDR with VPS/SPS/PPS that a freshly-flushed DXVA decoder immediately decodes.
+    /// 3. Rendered/decoded pixels ACTUALLY change when input frame color changes (Red -> Blue)!
+    #[test]
+    fn regression_v116_nvenc_reconfig_midstream_idr_and_pixel_change_hevc_and_h264() {
+        if probe_nvenc_driver_version().is_none() {
+            return;
+        }
+        let Some(dev) = create_nvidia_d3d11_device() else {
+            return;
+        };
+        let shared = crate::mf_h264::SharedD3d11Device::from_device(dev.clone());
+        let (w, h) = (640u32, 360u32);
+        let gpu = GpuConverter::new_bt709(w, h, w, h, Some(&dev)).unwrap();
+
+        let make_solid = |b: u8, g: u8, r: u8| -> Vec<u8> {
+            let mut v = vec![0u8; (w * h * 4) as usize];
+            for px in v.chunks_exact_mut(4) {
+                px[0] = b;
+                px[1] = g;
+                px[2] = r;
+                px[3] = 255;
+            }
+            v
+        };
+        let red_bgra = make_solid(20, 20, 230);
+        let blue_bgra = make_solid(230, 30, 20);
+
+        for codec in [VideoCodecKind::H264, VideoCodecKind::Hevc] {
+            let mut enc = NvencEncoder::new_on_d3d11(
+                &dev,
+                NvencEncoderOptions {
+                    codec,
+                    width: w,
+                    height: h,
+                    fps: 60,
+                    bitrate_kbps: 10_000,
+                    chroma: NvencChromaMode::Yuv420,
+                    full_range_bt709: false,
+                    enable_intra_refresh: true,
+                    enable_spatial_aq: true,
+                },
+            )
+            .expect("NVENC ULL init");
+            let mut dec = crate::codec::open_video_decoder_for_codec(codec, Some(&shared))
+                .expect("DXVA decoder init");
+
+            let mut recycle = None;
+            let mut red_pixel = None;
+            let mut blue_pixel = None;
+            let mut midstream_idr_ok = false;
+
+            for f in 0..25u32 {
+                if f == 8 {
+                    assert!(enc.set_bitrate_kbps(4_000), "mid-GOP bitrate reconfig must succeed");
+                }
+                if f == 15 {
+                    // Simulate Viewer losing packet & flushing decoder, requesting a mid-stream IDR!
+                    dec.flush();
+                }
+                let src = if f < 15 { &red_bgra } else { &blue_bgra };
+                gpu.upload_desktop_bgra(src, (w * 4) as usize).unwrap();
+                let nv12 = gpu.render_desktop_to_nv12_surface(None).unwrap();
+                let pkts = enc.encode_d3d11_texture(&nv12, f == 0 || f == 15).unwrap();
+                assert!(!pkts.is_empty(), "{:?} frame {f} must produce output", codec);
+                if f == 15 {
+                    midstream_idr_ok = pkts[0].keyframe && codec.is_keyframe(&pkts[0].data);
+                    assert!(
+                        midstream_idr_ok,
+                        "{:?} mid-stream force_idr with intra_refresh=true MUST emit a genuine IDR keyframe!",
+                        codec
+                    );
+                }
+                let frames = dec
+                    .decode_annex_b_with_recycle(&pkts[0].data, (f + 1) * 1500, &mut recycle)
+                    .expect("decode must not fail after bitrate reconfig or mid-stream IDR");
+                if let Some(pic) = frames.last() {
+                    let mid = ((h / 2 * w + w / 2) * 4) as usize;
+                    let bgr = (pic.bgra[mid], pic.bgra[mid + 1], pic.bgra[mid + 2]);
+                    if f == 12 {
+                        red_pixel = Some(bgr);
+                    } else if f >= 16 {
+                        blue_pixel = Some(bgr);
+                    }
+                }
+            }
+            let (rb, rg, rr) = red_pixel.expect("must decode red frame after bitrate reconfig");
+            let (bb, bg, br) = blue_pixel.expect("must decode blue frame after mid-stream flush + IDR");
+            println!(
+                "[REGRESSION {:?}] midstream_idr={midstream_idr_ok} red_bgr=({rb},{rg},{rr}) -> blue_bgr=({bb},{bg},{br})",
+                codec
+            );
+            assert!(rr > 180 && rb < 70, "{:?} expected red pixel, got ({rb},{rg},{rr})", codec);
+            assert!(bb > 180 && br < 70, "{:?} expected blue pixel after IDR, got ({bb},{bg},{br})", codec);
+        }
     }
 }

@@ -583,24 +583,23 @@ pub unsafe extern "C" fn qlink_client_connect(
             let mut ctrl_rx = session.take_control_rx();
             let session = Arc::new(session);
 
-            // Phase 3A.2: Advertise Mobile hardware decode codecs (HEVC -> H.264) in `Hello`
-            // asynchronously so `video_rx` starts draining immediately with zero connect stall!
+            // Advertise ONLY codecs supported by the native Android (`MediaCodec` AVC) and
+            // iOS (`CMVideoFormatDescriptionCreateFromH264ParameterSets`) decoders!
+            // Advertising HEVC before native mobile HEVC decoders exist causes Host to stream
+            // H.265 NALUs that Android/iOS H.264 decoders drop 100%, freezing video at high FPS.
             // Keep `supports_hw_cursor_passthrough: false` so Host bakes cursor into video for mobile.
             {
                 let hello_session = session.clone();
                 rt_handle.spawn(async move {
                     let _ = hello_session
                         .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
-                            client_version: "2.2.0-mobile".into(),
+                            client_version: "2.2.1-mobile".into(),
                             platform: if cfg!(target_os = "ios") {
                                 "ios".into()
                             } else {
                                 "android".into()
                             },
-                            codecs: vec![
-                                qlink_proto::control::VideoCodec::H265 as i32,
-                                qlink_proto::control::VideoCodec::H264 as i32,
-                            ],
+                            codecs: vec![qlink_proto::control::VideoCodec::H264 as i32],
                             supports_444: false,
                             max_fps: 120,
                             max_width: 2560,
@@ -608,7 +607,7 @@ pub unsafe extern "C" fn qlink_client_connect(
                             protocol_version: 2,
                             supports_hw_cursor_passthrough: false,
                             supports_nv12_srv_shader: false,
-                            supports_fast_input_v2: true,
+                            supports_fast_input_v2: false,
                             hevc_444_decode: false,
                             requested_role: qlink_proto::control::SessionRole::Controller as i32,
                             sender_name: "mobile-viewer".into(),
@@ -869,6 +868,12 @@ pub unsafe extern "C" fn qlink_client_connect(
                             }
                         }
                         for frame in batch {
+                            if frame.codec != qlink_proto::control::VideoCodec::H264 as u8 {
+                                // Mobile native decoders currently accept H.264 only; ignore any transient
+                                // non-H.264 frame so mobile decoders never choke or freeze on H.265 NALUs.
+                                let _ = task_cmd_tx.try_send(OutboundCmd::RequestIdr);
+                                continue;
+                            }
                             frames += 1;
                             let flen = frame.data.len() as u64;
                             bytes += flen;

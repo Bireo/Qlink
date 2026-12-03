@@ -331,29 +331,36 @@ async fn main() -> Result<()> {
     let mut true_color_444 = false;
     let mut scale_pct_sel: u32 = 100;
 
-    // Optional parent IPC stdin reader (receives compact nudge capsule prompts from Qlink Desktop)
+    // Optional parent IPC stdin reader (receives compact nudge capsule prompts from Qlink Desktop).
+    // IMPORTANT: MUST use a plain OS thread (NOT `tokio::io::stdin()` / `spawn_blocking`!), because
+    // `tokio::io::stdin()` blocks inside Win32 `ReadFile` forever and prevents `#[tokio::main]` from
+    // exiting while the parent keeps `child.stdin` open, creating a zombie viewer & stuck "被控中"!
     #[cfg(windows)]
     if args.ipc_stdin {
         if let Some(gui_ipc) = gui.clone() {
-            tokio::spawn(async move {
-                use tokio::io::AsyncBufReadExt;
-                let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                        if val.get("type").and_then(|v| v.as_str()) == Some("nudge") {
-                            let from = val
-                                .get("from_name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("另一台设备");
-                            gui_ipc.show_nudge_pill(format!("{from} 想控制此设备"));
+            let _ = std::thread::Builder::new()
+                .name("qlink-ipc-stdin".into())
+                .spawn(move || {
+                    use std::io::BufRead;
+                    let stdin = std::io::stdin();
+                    let mut reader = std::io::BufReader::new(stdin.lock());
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                                if val.get("type").and_then(|v| v.as_str()) == Some("nudge") {
+                                    let from = val
+                                        .get("from_name")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("另一台设备");
+                                    gui_ipc.show_nudge_pill(format!("{from} 想控制此设备"));
+                                }
+                            }
                         }
+                        line.clear();
                     }
-                }
-            });
+                });
         }
     }
 
@@ -448,6 +455,8 @@ async fn main() -> Result<()> {
     let (hud_res_tx, mut hud_res_rx) = mpsc::channel::<(u32, u32)>(8);
     let dec_ms_tenths = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let dec_ms_tenths_for_dec = dec_ms_tenths.clone();
+    let decoded_frames_counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let decoded_frames_for_dec = decoded_frames_counter.clone();
     let decoder_reset_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let decoder_reset_for_dec = decoder_reset_flag.clone();
     let latency_slot_for_dec = active_latency_slot.clone();
@@ -473,6 +482,11 @@ async fn main() -> Result<()> {
                 };
             let mut scheduler = BatchDecodeScheduler::<ReconstructedFrame>::default();
             let mut waiting_keyframe = true;
+            let mut last_kf_idr_req = Instant::now() - Duration::from_secs(2);
+            let mut fed_since_output: u32 = 0;
+            let mut last_output_at = Instant::now();
+            let mut zero_copy_stalls: u32 = 0;
+            let mut force_cpu_decode = false;
             let mut last_size = (0u32, 0u32);
             #[cfg(windows)]
             let mut recycle_bgra: Option<Vec<u8>> = None;
@@ -484,6 +498,8 @@ async fn main() -> Result<()> {
             while let Some(first) = rt_dec.block_on(dec_in_rx.recv()) {
                 if decoder_reset_for_dec.swap(false, std::sync::atomic::Ordering::AcqRel) {
                     waiting_keyframe = true;
+                    fed_since_output = 0;
+                    last_output_at = Instant::now();
                     #[cfg(windows)]
                     if let Some(dec) = decoder.as_mut() {
                         dec.flush();
@@ -495,10 +511,12 @@ async fn main() -> Result<()> {
                 }
                 if overflowed {
                     waiting_keyframe = true;
+                    fed_since_output = 0;
                     #[cfg(windows)]
                     if let Some(dec) = decoder.as_mut() {
                         dec.flush();
                     }
+                    last_kf_idr_req = Instant::now();
                     let _ = idr_req_tx.try_send(0);
                 }
 
@@ -520,11 +538,13 @@ async fn main() -> Result<()> {
                             );
                             match qlink_win_codec::codec::open_video_decoder_for_codec(
                                 incoming_codec,
-                                shared_d3d11_for_dec.as_ref(),
+                                if force_cpu_decode { None } else { shared_d3d11_for_dec.as_ref() },
                             ) {
                                 Ok(new_dec) => {
                                     decoder = Some(new_dec);
                                     waiting_keyframe = true;
+                                    fed_since_output = 0;
+                                    last_output_at = Instant::now();
                                 }
                                 Err(e) => {
                                     tracing::error!(
@@ -539,9 +559,17 @@ async fn main() -> Result<()> {
                         let dec = decoder.as_mut()?;
                         if waiting_keyframe {
                             if !unit.keyframe {
+                                // Actively re-request IDR every 350ms while waiting for a keyframe so
+                                // infinite-GOP / Intra-Refresh Hosts NEVER leave Viewer frozen at high FPS!
+                                if last_kf_idr_req.elapsed() >= Duration::from_millis(350) {
+                                    last_kf_idr_req = Instant::now();
+                                    let _ = idr_req_tx.try_send(unit.frame_id);
+                                }
                                 return None;
                             }
                             waiting_keyframe = false;
+                            fed_since_output = 0;
+                            last_output_at = Instant::now();
                         }
                         let dec_t0 = Instant::now();
                         let frame_flags = unit.flags;
@@ -553,9 +581,10 @@ async fn main() -> Result<()> {
                             let prefer_nv12 = w.is_nv12_shader_active() || last_size == (0, 0);
                             dec.set_prefer_nv12_srv(prefer_nv12);
                         }
-                        let use_zero_copy = shared_d3d11_for_dec.is_some()
+                        let use_zero_copy = !force_cpu_decode
+                            && shared_d3d11_for_dec.is_some()
                             && gui_for_dec.as_ref().is_some_and(|w| w.is_dxgi_zero_copy() || last_size == (0, 0));
-                        if use_zero_copy {
+                        let decoded_opt = if use_zero_copy {
                             match dec.decode_annex_b_zero_copy(&unit.data, unit.rtp_ts_90k, &mut recycle_bgra) {
                                 Ok(pics) => {
                                     let dec_ms = dec_t0.elapsed().as_secs_f32() * 1000.0;
@@ -583,6 +612,7 @@ async fn main() -> Result<()> {
                                     tracing::warn!(codec = incoming_codec.label(), error = %e, "Zero-copy decode error; requesting IDR");
                                     waiting_keyframe = true;
                                     dec.flush();
+                                    last_kf_idr_req = Instant::now();
                                     let _ = idr_req_tx.try_send(unit.frame_id);
                                     None
                                 }
@@ -602,13 +632,53 @@ async fn main() -> Result<()> {
                                     tracing::warn!(codec = incoming_codec.label(), error = %e, "Decode error; requesting IDR");
                                     waiting_keyframe = true;
                                     dec.flush();
+                                    last_kf_idr_req = Instant::now();
                                     let _ = idr_req_tx.try_send(unit.frame_id);
                                     None
                                 }
                             }
+                        };
+
+                        if decoded_opt.is_some() {
+                            fed_since_output = 0;
+                            zero_copy_stalls = 0;
+                            last_output_at = Instant::now();
+                        } else {
+                            fed_since_output = fed_since_output.saturating_add(1);
+                            if fed_since_output >= 25 && last_output_at.elapsed() >= Duration::from_millis(1500) {
+                                tracing::warn!(
+                                    codec = incoming_codec.label(),
+                                    fed_since_output,
+                                    use_zero_copy,
+                                    "Decoder produced 0 outputs for >1.5s; flushing & requesting fresh IDR"
+                                );
+                                dec.flush();
+                                waiting_keyframe = true;
+                                fed_since_output = 0;
+                                last_output_at = Instant::now();
+                                last_kf_idr_req = Instant::now();
+                                let _ = idr_req_tx.try_send(unit.frame_id);
+                                if use_zero_copy {
+                                    zero_copy_stalls = zero_copy_stalls.saturating_add(1);
+                                    if zero_copy_stalls >= 2 {
+                                        tracing::warn!(
+                                            codec = incoming_codec.label(),
+                                            "Zero-copy DXVA decoder stalled twice; falling back to CPU decode path"
+                                        );
+                                        force_cpu_decode = true;
+                                        decoder = qlink_win_codec::codec::open_video_decoder_for_codec(
+                                            incoming_codec,
+                                            None,
+                                        )
+                                        .ok();
+                                    }
+                                }
+                            }
                         }
+                        decoded_opt
                     });
                     if let Some(out) = newest {
+                        decoded_frames_for_dec.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let sz = out.dimensions();
                         if sz != last_size {
                             last_size = sz;
@@ -1100,10 +1170,12 @@ async fn main() -> Result<()> {
         let (auto_i, br) = match quality_idx {
             1 => (0, 5_000),
             2 => (0, 16_000),
-            3 => (0, 32_000),
+            3 => (0, init_bitrate.max(26_000)),
             _ => (1, init_bitrate),
         };
-        let chroma = if true_color_444 || quality_idx == 3 { "444" } else { "420" };
+        // Only request HEVC 4:4:4 when user explicitly enabled "真彩 4:4:4" (`true_color_444 == true`).
+        // Never silently hijack high-bitrate 4:2:0 presets into 4:4:4 + 1.35x bitrate inflation!
+        let chroma = if true_color_444 { "444" } else { "420" };
         let quality_arg = format!(
             "quality:auto={},fps={},bitrate={},chroma={},scale={}",
             auto_i, target_fps, br, chroma, scale_pct.clamp(50, 100)
@@ -1698,7 +1770,7 @@ async fn main() -> Result<()> {
                 let _ = session.send_control(ControlPayload::Annotation(ann)).await;
             }
             Some(last_id) = idr_req_rx.recv() => {
-                if last_idr_sent.elapsed() >= Duration::from_millis(600) {
+                if last_idr_sent.elapsed() >= Duration::from_millis(350) {
                     last_idr_sent = Instant::now();
                     let _ = session.send_control(ControlPayload::RequestIdr(RequestIdr {
                         last_received_frame_id: last_id,
@@ -1920,7 +1992,9 @@ async fn main() -> Result<()> {
                     if session_started.elapsed() >= Duration::from_secs(15) {
                         reconnect_attempts = 0;
                     }
-                    let fps = frames as f64 / secs;
+                    let decoded_in_window = decoded_frames_counter.swap(0, std::sync::atomic::Ordering::Relaxed);
+                    let display_frames = if args.headless { frames } else { decoded_in_window };
+                    let fps = display_frames as f64 / secs;
                     let mbps = (bytes as f64 * 8.0) / (secs * 1_000_000.0);
                     let rtt = session.conn.rtt().as_secs_f64() * 1000.0;
                     let dec_ms = dec_ms_tenths.load(std::sync::atomic::Ordering::Relaxed) as f64 / 10.0;
@@ -2021,6 +2095,12 @@ async fn main() -> Result<()> {
     #[cfg(windows)]
     if let Some(w) = gui {
         w.request_close();
+    }
+    // Brief grace so QUIC CONNECTION_CLOSE reaches Host cleanly, then exit deterministically
+    // so detached OS threads (clipboard / stdin IPC / WASAPI / XInput) can NEVER leave a zombie process!
+    if !is_one_shot_cli && !args.headless {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        std::process::exit(0);
     }
     Ok(())
 }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { listen } from "@tauri-apps/api/event";
 import {
   Bell,
   Bookmark,
@@ -53,6 +54,7 @@ import {
   hubUnbindDevice,
   hubUpdateDevice,
   hubUpdateProfile,
+  IncomingHostSession,
   InstalledDesktopApp,
   LocalDeviceInfo,
   native,
@@ -672,6 +674,196 @@ export default function App() {
   const [nudgingId, setNudgingId] = useState<string | null>(null);
   const trackedViewersRef = useRef<Set<string>>(new Set());
 
+  // Live incoming remote-control sessions on THIS PC ("本机被控中")
+  const [incomingHostSessions, setIncomingHostSessions] = useState<IncomingHostSession[]>([]);
+  const [controlledExpanded, setControlledExpanded] = useState(false);
+  const [disconnectingIncoming, setDisconnectingIncoming] = useState(false);
+  const [controlledNowMs, setControlledNowMs] = useState(() => Date.now());
+  const prevIncomingCountRef = useRef(0);
+
+  // Sync local 9-digit short_id to Tauri backend so anti-self-control blocks even short-ID attempts
+  useEffect(() => {
+    if (selfDevice?.short_id) {
+      void native.setLocalShortId(selfDevice.short_id).catch(() => {});
+    }
+  }, [selfDevice?.short_id]);
+
+  // Listen to real-time QLINK_HOST_EVENT updates from qlink-host-win + fallback poll
+  useEffect(() => {
+    if (!user) {
+      setIncomingHostSessions([]);
+      return;
+    }
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+    void native
+      .getIncomingHostSessions()
+      .then((list) => {
+        if (!disposed) setIncomingHostSessions(list);
+      })
+      .catch(() => {});
+    void listen<IncomingHostSession[]>("host-incoming-sessions", (ev) => {
+      if (!disposed && Array.isArray(ev.payload)) {
+        setIncomingHostSessions(ev.payload);
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    const iv = setInterval(() => {
+      void native
+        .getIncomingHostSessions()
+        .then((list) => {
+          if (!disposed) setIncomingHostSessions(list);
+        })
+        .catch(() => {});
+    }, 2500);
+    return () => {
+      disposed = true;
+      clearInterval(iv);
+      if (unlisten) unlisten();
+    };
+  }, [user]);
+
+  const canonicalId = useCallback(
+    (raw?: string | null) => (raw || "").replace(/[\s-]+/g, "").toUpperCase(),
+    []
+  );
+
+  const isSelfTarget = useCallback(
+    (targetId?: string | null) => {
+      const t = canonicalId(targetId);
+      if (!t) return false;
+      const localFull = canonicalId(localInfo?.device_id);
+      const localShort = canonicalId(selfDevice?.short_id);
+      return (Boolean(localFull) && t === localFull) || (Boolean(localShort) && t === localShort);
+    },
+    [canonicalId, localInfo?.device_id, selfDevice?.short_id]
+  );
+
+  const activeIncomingControllers = useMemo(() => {
+    type ControllerEntry = {
+      viewer_device_id: string;
+      name: string;
+      os_name: string;
+      same_account: boolean;
+      connected_at_ms: number;
+    };
+    const byId = new Map<string, ControllerEntry>();
+    for (const s of incomingHostSessions) {
+      const matched = devices.find(
+        (d) => canonicalId(d.device_id) === canonicalId(s.viewer_device_id)
+      );
+      const friendly =
+        matched?.alias ||
+        matched?.hostname ||
+        (s.sender_name && s.sender_name !== s.viewer_device_id
+          ? s.sender_name
+          : selfDevice?.controlled_by_id &&
+              canonicalId(selfDevice.controlled_by_id) === canonicalId(s.viewer_device_id) &&
+              selfDevice.controlled_by_name
+            ? selfDevice.controlled_by_name
+            : s.sender_name || "远程控制设备");
+      byId.set(s.viewer_device_id, {
+        viewer_device_id: s.viewer_device_id,
+        name: friendly,
+        os_name: matched?.os_name || (friendly.toLowerCase().includes("iphone") || friendly.toLowerCase().includes("ipad") ? "ios" : friendly.toLowerCase().includes("android") ? "android" : "windows"),
+        same_account: s.same_account || Boolean(matched),
+        connected_at_ms: s.connected_at_ms || Date.now(),
+      });
+    }
+    if (
+      byId.size === 0 &&
+      selfDevice?.in_control &&
+      selfDevice.controlled_by_id &&
+      !isSelfTarget(selfDevice.controlled_by_id)
+    ) {
+      const matched = devices.find(
+        (d) => canonicalId(d.device_id) === canonicalId(selfDevice.controlled_by_id)
+      );
+      const friendly =
+        matched?.alias || matched?.hostname || selfDevice.controlled_by_name || "远程控制设备";
+      byId.set(selfDevice.controlled_by_id, {
+        viewer_device_id: selfDevice.controlled_by_id,
+        name: friendly,
+        os_name: matched?.os_name || (friendly.toLowerCase().includes("iphone") || friendly.toLowerCase().includes("ipad") ? "ios" : friendly.toLowerCase().includes("android") ? "android" : "windows"),
+        same_account: Boolean(matched),
+        connected_at_ms: selfDevice.control_since_ms || Date.now(),
+      });
+    }
+    return Array.from(byId.values());
+  }, [incomingHostSessions, devices, selfDevice, canonicalId, isSelfTarget]);
+
+  const isLocalControlled = activeIncomingControllers.length > 0;
+
+  useEffect(() => {
+    const count = activeIncomingControllers.length;
+    if (count > 0 && prevIncomingCountRef.current === 0) {
+      setControlledExpanded(true);
+      setControlledNowMs(Date.now());
+    } else if (count === 0 && prevIncomingCountRef.current > 0) {
+      setControlledExpanded(false);
+    }
+    prevIncomingCountRef.current = count;
+  }, [activeIncomingControllers.length]);
+
+  useEffect(() => {
+    if (!isLocalControlled) return;
+    setControlledNowMs(Date.now());
+    const iv = setInterval(() => setControlledNowMs(Date.now()), 1000);
+    return () => clearInterval(iv);
+  }, [isLocalControlled]);
+
+  const formatElapsedClock = (sinceMs: number) => {
+    const secs = Math.max(0, Math.floor((controlledNowMs - sinceMs) / 1000));
+    const h = Math.floor(secs / 3600);
+    const m = Math.floor((secs % 3600) / 60);
+    const s = secs % 60;
+    return [h, m, s].map((v) => String(v).padStart(2, "0")).join(":");
+  };
+
+  const handleForceDisconnectIncoming = useCallback(
+    async (viewerDeviceId?: string) => {
+      if (disconnectingIncoming) return;
+      setDisconnectingIncoming(true);
+      try {
+        await native.disconnectIncomingControl(viewerDeviceId).catch(() => false);
+        if (token && localInfo?.device_id) {
+          await hubControlSession(
+            prefs.hubHttp,
+            token,
+            localInfo.device_id,
+            "force_disconnect",
+            localInfo.device_id,
+            localDisplayName
+          ).catch(() => {});
+        }
+        const remaining = await native.getIncomingHostSessions().catch(() => []);
+        setIncomingHostSessions(remaining);
+        if (remaining.length === 0) {
+          setControlledExpanded(false);
+        }
+        void refreshDevices(false);
+        showToast("已断开远程控制");
+        pushNotice("已断开远程控制", "本机已主动终止外部远控会话", "info");
+      } catch (e: unknown) {
+        showToast(`断开失败: ${String(e)}`);
+      } finally {
+        setDisconnectingIncoming(false);
+      }
+    },
+    [
+      disconnectingIncoming,
+      token,
+      localInfo?.device_id,
+      prefs.hubHttp,
+      localDisplayName,
+      refreshDevices,
+      showToast,
+      pushNotice,
+    ]
+  );
+
   const isControlledByOther = useCallback(
     (d?: AccountDevice | null) =>
       Boolean(
@@ -712,6 +904,11 @@ export default function App() {
     [token, localInfo?.device_id, localDisplayName, nudgingId, prefs.hubHttp, showToast, refreshDevices]
   );
 
+  const devicesRef = useRef<AccountDevice[]>([]);
+  useEffect(() => {
+    devicesRef.current = devices;
+  }, [devices]);
+
   // Maintain active control-session lease & deliver incoming nudge capsules to live qlink-viewer-win windows
   useEffect(() => {
     if (!user || !token || !localInfo?.device_id) return;
@@ -730,6 +927,29 @@ export default function App() {
               prefsRef.current.hubHttp,
               token,
               prevId,
+              "release",
+              localInfo.device_id,
+              localDisplayName
+            )
+              .then(() => void refreshDevices(false))
+              .catch(() => {});
+          }
+        }
+
+        // Self-heal any stale Hub control leases attributed to THIS device when no local viewer window exists
+        // (e.g. after a crash, hard kill, or app restart) so devices never stay stuck showing "被控中".
+        for (const dev of devicesRef.current) {
+          if (
+            dev.in_control &&
+            dev.controlled_by_id &&
+            canonicalId(dev.controlled_by_id) === canonicalId(localInfo.device_id) &&
+            !activeSet.has(dev.device_id) &&
+            !trackedViewersRef.current.has(dev.device_id)
+          ) {
+            void hubControlSession(
+              prefsRef.current.hubHttp,
+              token,
+              dev.device_id,
               "release",
               localInfo.device_id,
               localDisplayName
@@ -759,12 +979,13 @@ export default function App() {
       } catch {}
     };
 
+    void syncActiveViewers();
     const iv = setInterval(() => void syncActiveViewers(), 2000);
     return () => {
       cancelled = true;
       clearInterval(iv);
     };
-  }, [user, token, localInfo?.device_id, localDisplayName, refreshDevices]);
+  }, [user, token, localInfo?.device_id, localDisplayName, refreshDevices, canonicalId]);
 
   // Clipboard Remote-Assist Invite Detection
   const checkClipboardForInvite = useCallback(async () => {
@@ -915,7 +1136,17 @@ export default function App() {
       showToast(idCheck.error);
       return;
     }
+    if (isSelfTarget(idCheck.value)) {
+      showToast("不能远程控制本机设备");
+      return;
+    }
+    const existingViewers = await native.getActiveViewerTargets().catch(() => []);
+    if (existingViewers.length > 0) {
+      showToast("当前已有正在进行的远程控制会话（仅支持一对一远控），请先断开当前会话");
+      return;
+    }
     setConnectingId(idCheck.value);
+    let acquiredLease = false;
     try {
       // Acquire exclusive control lease before spawning viewer (blocks Device C if A is controlling B!)
       if (token && localInfo?.device_id) {
@@ -926,14 +1157,17 @@ export default function App() {
           "acquire",
           localInfo.device_id,
           localDisplayName
-        ).catch(() => null);
+        );
         if (lease && lease.busy) {
           showToast(
-            `设备正在被「${lease.controlled_by_name || "另一台设备"}」控制中，可点击「提醒对方」`
+            lease.controlled_by_name
+              ? `设备正在被「${lease.controlled_by_name}」控制中，可点击「提醒对方」`
+              : lease.error || "当前设备繁忙（仅支持一对一远控）"
           );
           void refreshDevices(false);
           return;
         }
+        acquiredLease = Boolean(lease?.ok);
       }
       const mergedForwards = [...forwardSpecs, ...(opts?.extraForwards || [])];
       await native.launchViewer({
@@ -979,6 +1213,16 @@ export default function App() {
       showToast(`正在启动${modeLabel}...`);
       pushNotice(`已发起${modeLabel}`, `目标设备：${formatShortId(idCheck.value)}`, "info");
     } catch (e: unknown) {
+      if (acquiredLease && token && localInfo?.device_id) {
+        void hubControlSession(
+          prefs.hubHttp,
+          token,
+          idCheck.value,
+          "release",
+          localInfo.device_id,
+          localDisplayName
+        ).catch(() => {});
+      }
       showToast(`连接失败: ${String(e)}`);
     } finally {
       setTimeout(() => setConnectingId((cur) => (cur === idCheck.value ? null : cur)), 900);
@@ -1010,6 +1254,10 @@ export default function App() {
         void handleEnterDesktop(dev.device_id);
         showToast(`正在连接并打开 ${item.name}`);
       }
+      return;
+    }
+    if (isSelfTarget(dev.device_id)) {
+      showToast("不能远程控制本机设备");
       return;
     }
     if (item.kind === "desktop") {
@@ -1291,9 +1539,127 @@ export default function App() {
       ) : (
         /* Integrated Apple macOS-style Full-Height Split Shell (920 x 680) */
         <div
-          className="qdesk-body integrated"
+          className={`qdesk-body integrated ${isLocalControlled && controlledExpanded ? "controlled-expanded-shell" : ""}`}
           onClick={() => activePopover && setActivePopover(null)}
         >
+          {isLocalControlled && controlledExpanded ? (
+            /* ==================== EXPANDED "本机被控中" FULL MANAGEMENT SCREEN ==================== */
+            <div className="controlled-full-wrap">
+              <header className="qdesk-stage-topbar controlled-full-topbar" data-tauri-drag-region>
+                <div className="sidebar-brand-bar inline-brand" data-tauri-drag-region>
+                  <QlinkBrandSvg size={22} variant={resolvedTheme} animated={false} />
+                  <span className="sidebar-brand-title">Qlink</span>
+                </div>
+                <div className="stage-topbar-spacer" data-tauri-drag-region />
+                {renderTopUtilityControls()}
+              </header>
+
+              <div className="controlled-full-scroll">
+                <section className="controlled-hero-banner">
+                  <button
+                    type="button"
+                    className="controlled-collapse-btn"
+                    title="收起到侧边栏"
+                    onClick={() => setControlledExpanded(false)}
+                  >
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                      <polyline points="4 14 10 14 10 20" />
+                      <polyline points="20 10 14 10 14 4" />
+                      <line x1="14" y1="10" x2="21" y2="3" />
+                      <line x1="3" y1="21" x2="10" y2="14" />
+                    </svg>
+                  </button>
+
+                  <div className="controlled-hero-watermark" aria-hidden="true">
+                    <svg width="150" height="120" viewBox="0 0 150 120" fill="none">
+                      <rect x="26" y="18" width="98" height="70" rx="12" stroke="rgba(255,255,255,0.22)" strokeWidth="10" />
+                      <path d="M52 104H98" stroke="rgba(255,255,255,0.22)" strokeWidth="10" strokeLinecap="round" />
+                      <path d="M36 52C52 52 65 39 65 23" stroke="rgba(255,255,255,0.22)" strokeWidth="9" strokeLinecap="round" />
+                      <path d="M36 72C63 72 85 50 85 23" stroke="rgba(255,255,255,0.22)" strokeWidth="9" strokeLinecap="round" />
+                    </svg>
+                  </div>
+
+                  <div className="controlled-hero-left">
+                    <div className="controlled-hero-title-row">
+                      <h1>本机被控中</h1>
+                      <span className="controlled-hero-timer">
+                        {formatElapsedClock(
+                          Math.min(...activeIncomingControllers.map((c) => c.connected_at_ms))
+                        )}
+                      </span>
+                    </div>
+                    <p className="controlled-hero-sub">
+                      当前有 {activeIncomingControllers.length} 台设备正在控制此电脑
+                    </p>
+                  </div>
+
+                  <div className="controlled-hero-right">
+                    <button
+                      type="button"
+                      className="controlled-disconnect-all-btn"
+                      disabled={disconnectingIncoming}
+                      onClick={() => void handleForceDisconnectIncoming()}
+                    >
+                      {disconnectingIncoming ? "正在断开..." : "断开所有远控"}
+                    </button>
+                  </div>
+                </section>
+
+                <section className="controlled-device-section">
+                  <div className="controlled-section-heading">
+                    {activeIncomingControllers.every((c) => c.same_account)
+                      ? "本账号设备"
+                      : "正在控制本机的设备"}
+                  </div>
+                  <div className="controlled-device-list">
+                    {activeIncomingControllers.map((ctrl) => {
+                      const isMobile =
+                        ctrl.os_name.toLowerCase().includes("ios") ||
+                        ctrl.os_name.toLowerCase().includes("iphone") ||
+                        ctrl.os_name.toLowerCase().includes("ipad") ||
+                        ctrl.os_name.toLowerCase().includes("android");
+                      return (
+                        <div key={ctrl.viewer_device_id} className="controlled-device-card">
+                          <div className="controlled-device-card-left">
+                            <div className="controlled-device-icon">
+                              {isMobile ? (
+                                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                                  <rect x="6" y="2.5" width="12" height="19" rx="2.8" />
+                                  <line x1="11" y1="18" x2="13" y2="18" />
+                                </svg>
+                              ) : (
+                                <Monitor size={23} />
+                              )}
+                            </div>
+                            <div className="controlled-device-meta">
+                              <div className="controlled-device-name">{ctrl.name}</div>
+                              <div className="controlled-device-sub">
+                                <span className="controlled-mode-tag">
+                                  {ctrl.same_account ? "远程控制" : "远程协助"}
+                                </span>
+                                <span className="controlled-duration-text">
+                                  连接时长 {formatElapsedClock(ctrl.connected_at_ms)}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            className="controlled-disconnect-one-btn"
+                            disabled={disconnectingIncoming}
+                            onClick={() => void handleForceDisconnectIncoming(ctrl.viewer_device_id)}
+                          >
+                            断开远控
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              </div>
+            </div>
+          ) : (
+            <>
           {/* Left Full-Height Translucent Sidebar */}
           <aside className="uu-sidebar">
             <div className="sidebar-brand-bar" data-tauri-drag-region>
@@ -1304,6 +1670,32 @@ export default function App() {
               />
               <span className="sidebar-brand-title">Qlink</span>
             </div>
+
+            {isLocalControlled && (
+              <button
+                type="button"
+                className="controlled-sidebar-card"
+                onClick={() => setControlledExpanded(true)}
+                title="点击展开查看被控详情并可断开远控"
+              >
+                <span className="controlled-sidebar-expand" aria-hidden="true">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                    <polyline points="15 3 21 3 21 9" />
+                    <line x1="10" y1="14" x2="21" y2="3" />
+                  </svg>
+                </span>
+                <div className="controlled-sidebar-watermark" aria-hidden="true">
+                  <svg width="64" height="52" viewBox="0 0 64 52" fill="none">
+                    <rect x="10" y="6" width="46" height="34" rx="6" stroke="rgba(255,255,255,0.22)" strokeWidth="4.5" />
+                    <path d="M14 26C24 26 32 18 32 8" stroke="rgba(255,255,255,0.22)" strokeWidth="4" strokeLinecap="round" />
+                  </svg>
+                </div>
+                <div className="controlled-sidebar-title">本机被控中</div>
+                <div className="controlled-sidebar-sub">
+                  当前有 {activeIncomingControllers.length} 台设备正在控制此电脑
+                </div>
+              </button>
+            )}
 
             <div className="sidebar-scroll">
               {/* Group: 我的设备 */}
@@ -1483,13 +1875,17 @@ export default function App() {
                         const isNudging = nudgingId === activeDevice.device_id;
                         return (
                           <div
-                            className={`hero-wallpaper ${activeDevice.online ? "" : "offline"}`}
-                            onClick={() =>
-                              activeDevice.online &&
-                              !busyOther &&
-                              !isLaunching &&
-                              void handleEnterDesktop(activeDevice.device_id)
-                            }
+                            className={`hero-wallpaper ${activeDevice.online ? "" : "offline"} ${isSelfDev ? "is-self-device" : ""}`}
+                            onClick={() => {
+                              if (isSelfDev) {
+                                if (isLocalControlled) setControlledExpanded(true);
+                                else showToast("本机设备不支持自己控制自己");
+                                return;
+                              }
+                              if (activeDevice.online && !busyOther && !isLaunching) {
+                                void handleEnterDesktop(activeDevice.device_id);
+                              }
+                            }}
                           >
                             {wallpaper && (
                               <>
@@ -1509,7 +1905,26 @@ export default function App() {
                               </>
                             )}
 
-                            {busyOther ? (
+                            {isSelfDev ? (
+                              isLocalControlled ? (
+                                <button
+                                  className="enter-desktop-cta"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setControlledExpanded(true);
+                                  }}
+                                >
+                                  <Monitor size={13} />
+                                  <span>本机被控中 · 查看并管理</span>
+                                  <ChevronRight size={14} />
+                                </button>
+                              ) : (
+                                <span className="enter-desktop-cta busy-label">
+                                  <Monitor size={13} />
+                                  <span>本机设备 · 不支持自己控制自己</span>
+                                </span>
+                              )
+                            ) : busyOther ? (
                               <div className="hero-busy-group" onClick={(e) => e.stopPropagation()}>
                                 <span className="enter-desktop-cta busy-label">
                                   <span className="dot-busy" />
@@ -1575,7 +1990,8 @@ export default function App() {
                       <div className="hero-action-strip">
                         <button
                           className="hero-action-btn"
-                          disabled={!activeDevice.online}
+                          disabled={!activeDevice.online || activeDevice.device_id === localInfo?.device_id}
+                          title={activeDevice.device_id === localInfo?.device_id ? "本机设备不支持自控" : undefined}
                           onClick={() => {
                             setFileTransferDeviceId(activeDevice.device_id);
                             setRoute({ kind: "files", deviceId: activeDevice.device_id });
@@ -1586,7 +2002,8 @@ export default function App() {
                         </button>
                         <button
                           className="hero-action-btn"
-                          disabled={!activeDevice.online}
+                          disabled={!activeDevice.online || activeDevice.device_id === localInfo?.device_id}
+                          title={activeDevice.device_id === localInfo?.device_id ? "本机设备不支持自控" : undefined}
                           onClick={() =>
                             void handleEnterDesktop(activeDevice.device_id, {
                               viewOnly: true,
@@ -1598,7 +2015,8 @@ export default function App() {
                         </button>
                         <button
                           className="hero-action-btn"
-                          disabled={!activeDevice.online}
+                          disabled={!activeDevice.online || activeDevice.device_id === localInfo?.device_id}
+                          title={activeDevice.device_id === localInfo?.device_id ? "本机设备不支持自控" : undefined}
                           onClick={() =>
                             void native
                               .launchRemoteShell(
@@ -1617,6 +2035,7 @@ export default function App() {
                         </button>
                         <button
                           className={`hero-action-btn ${forwardSpecs.length > 0 ? "has-badge" : ""}`}
+                          disabled={activeDevice.device_id === localInfo?.device_id}
                           onClick={() => setShowForwardsModal(true)}
                         >
                           <Network size={14.5} />
@@ -1627,7 +2046,8 @@ export default function App() {
                         </button>
                         <button
                           className={`hero-action-btn more-cta ${showMoreToolsModal ? "active" : ""}`}
-                          title="展开更多远控功能"
+                          disabled={activeDevice.device_id === localInfo?.device_id}
+                          title={activeDevice.device_id === localInfo?.device_id ? "本机设备不支持自控" : "展开更多远控功能"}
                           onClick={() => setShowMoreToolsModal(true)}
                         >
                           <Sparkles size={14.5} />
@@ -2515,6 +2935,8 @@ export default function App() {
               </div>
             </main>
           </div>
+            </>
+          )}
         </div>
       )}
 

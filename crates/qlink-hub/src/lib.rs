@@ -107,6 +107,7 @@ impl PendingSession {
 
 #[derive(Clone)]
 struct WsRelayTunnel {
+    target_device_id: String,
     viewer_tx: mpsc::Sender<WsOutFrame>,
     host_tx: mpsc::Sender<WsOutFrame>,
     last_active: Instant,
@@ -624,6 +625,12 @@ async fn register_handler(
                 );
             }
         };
+        if target.channel == OtpChannel::Sms {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "手机号登录与注册暂已下线，请使用邮箱注册" })),
+            );
+        }
         if let Err(e) = state
             .otp_store
             .verify_and_consume(&target.normalized, OtpPurpose::Login, otp_code)
@@ -681,6 +688,12 @@ async fn send_code_handler(
             );
         }
     };
+    if target.channel == OtpChannel::Sms {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "手机号登录暂已下线，请使用邮箱登录" })),
+        );
+    }
     let (code, expires_in_sec) = match state.otp_store.issue(&target.normalized, purpose) {
         Ok(v) => v,
         Err(e) => {
@@ -733,6 +746,12 @@ async fn login_code_handler(
             );
         }
     };
+    if target.channel == OtpChannel::Sms {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "手机号登录暂已下线，请使用邮箱登录" })),
+        );
+    }
     if let Err(e) = state
         .otp_store
         .verify_and_consume(&target.normalized, OtpPurpose::Login, &req.code)
@@ -778,6 +797,12 @@ async fn reset_password_handler(
             );
         }
     };
+    if target.channel == OtpChannel::Sms {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "手机号验证暂已下线，请使用邮箱重置密码" })),
+        );
+    }
     if let Err(e) = state
         .otp_store
         .verify_and_consume(&target.normalized, OtpPurpose::Reset, &req.code)
@@ -830,6 +855,12 @@ async fn verify_bind_handler(
             );
         }
     };
+    if target.channel == OtpChannel::Sms {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "手机号绑定暂已下线，请绑定邮箱" })),
+        );
+    }
     if let Err(e) = state
         .otp_store
         .verify_and_consume(&target.normalized, OtpPurpose::Bind, &req.code)
@@ -1433,20 +1464,48 @@ async fn control_session_handler(
     axum::extract::Path(device_id): axum::extract::Path<String>,
     Json(body): Json<ControlSessionBody>,
 ) -> impl IntoResponse {
-    if let Err(err) = require_account(&state, &headers) {
-        return err;
-    }
-    let target_id = device_id.trim().to_string();
-    let ctrl_id = body.controller_device_id.unwrap_or_default().trim().chars().take(96).collect::<String>();
+    let user = match require_account(&state, &headers) {
+        Ok(u) => u,
+        Err(err) => return err,
+    };
+    let raw_target_id = device_id.trim().to_string();
+    let raw_ctrl_id = body.controller_device_id.unwrap_or_default().trim().chars().take(96).collect::<String>();
+    let target_id = state.accounts.resolve_device_id(&raw_target_id);
+    let ctrl_id = state.accounts.resolve_device_id(&raw_ctrl_id);
     let ctrl_name_raw = body.controller_name.unwrap_or_default().trim().chars().take(64).collect::<String>();
     let ctrl_name = if ctrl_name_raw.is_empty() { "另一台设备".to_string() } else { ctrl_name_raw };
     let action = body.action.unwrap_or_else(|| "heartbeat".to_string()).trim().to_lowercase();
-    if target_id.is_empty() || ctrl_id.is_empty() {
+    if target_id.is_empty() || (ctrl_id.is_empty() && action != "force_disconnect") {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "缺少设备标识" })));
     }
     let now_ms = now_unix_ms();
     let mut leases = state.control_leases.write().await;
     leases.retain(|_, v| now_ms.saturating_sub(v.updated_at_ms) <= CONTROL_LEASE_TTL_MS);
+
+    if action == "force_disconnect" {
+        let owns_target = state
+            .accounts
+            .devices_for_account(&user.id)
+            .iter()
+            .any(|d| d.device_id == target_id);
+        let is_self_host = !ctrl_id.is_empty() && ctrl_id == target_id;
+        if !owns_target && !is_self_host {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "无权断开此设备的远程控制" })));
+        }
+        leases.remove(&target_id);
+        drop(leases);
+        state.control_nudges.write().await.remove(&target_id);
+        state
+            .ws_relay_tunnels
+            .write()
+            .await
+            .retain(|_, t| t.target_device_id != target_id);
+        return (StatusCode::OK, Json(serde_json::json!({ "ok": true, "in_control": false, "nudges": [] })));
+    }
+
+    if target_id == ctrl_id {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "不能远程控制本机设备" })));
+    }
 
     if action == "release" {
         if leases.get(&target_id).is_some_and(|l| l.controller_device_id == ctrl_id) {
@@ -1456,6 +1515,7 @@ async fn control_session_handler(
         return (StatusCode::OK, Json(serde_json::json!({ "ok": true, "in_control": false, "nudges": [] })));
     }
 
+    // Strict 1-to-1 (incoming): reject if target is already controlled by a different device
     if let Some(existing) = leases.get(&target_id) {
         if existing.controller_device_id != ctrl_id {
             return (
@@ -1465,10 +1525,26 @@ async fn control_session_handler(
                     "busy": true,
                     "controlled_by_id": existing.controller_device_id,
                     "controlled_by_name": existing.controller_name,
-                    "error": format!("该设备正在被「{}」控制中", existing.controller_name),
+                    "error": format!("该设备正在被「{}」控制中（仅支持一对一远控）", existing.controller_name),
                 })),
             );
         }
+    }
+
+    // Strict 1-to-1 (outgoing): reject if this controller already holds an active lease on another target
+    if let Some((other_target, _)) = leases
+        .iter()
+        .find(|(tid, l)| l.controller_device_id == ctrl_id && **tid != target_id)
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "busy": true,
+                "active_target_id": other_target,
+                "error": "当前设备正在控制其他设备，远控仅支持一对一，请先断开当前会话",
+            })),
+        );
     }
 
     let started_at_ms = leases.get(&target_id).map(|l| l.started_at_ms).unwrap_or(now_ms);
@@ -1809,6 +1885,19 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                     continue;
                 }
                 req.target_device_id = state.accounts.resolve_device_id(&req.target_device_id);
+                let viewer_canonical = state.accounts.resolve_device_id(&req.viewer_device_id);
+                // Hard anti-self-control gate at signaling layer (blocks short-ID, device-ID & pubkey self-dial)
+                if req.target_device_id == req.viewer_device_id || req.target_device_id == viewer_canonical {
+                    let _ = tx.try_send(WsOutFrame::Signal(SignalEnvelope::wrap(
+                        SignalBody::ConnectResponse(ConnectResponse {
+                            session_id: req.session_id,
+                            accepted: false,
+                            error: "不能远程控制本机设备".into(),
+                            ..Default::default()
+                        }),
+                    )));
+                    continue;
+                }
                 if !state.accounts.device_allows_control(&req.target_device_id) {
                     let _ = tx.try_send(WsOutFrame::Signal(SignalEnvelope::wrap(
                         SignalBody::ConnectResponse(ConnectResponse {
@@ -1835,6 +1924,56 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                         .await;
                     continue;
                 };
+                if host.device_id == req.viewer_device_id || host.device_id == viewer_canonical {
+                    let _ = tx.try_send(WsOutFrame::Signal(SignalEnvelope::wrap(
+                        SignalBody::ConnectResponse(ConnectResponse {
+                            session_id: req.session_id,
+                            accepted: false,
+                            error: "不能远程控制本机设备".into(),
+                            ..Default::default()
+                        }),
+                    )));
+                    continue;
+                }
+                // Hard 1-to-1 signaling gate: prevents bypassing HTTP control-session leases via direct WS!
+                {
+                    let now_ms = now_unix_ms();
+                    let mut leases = state.control_leases.write().await;
+                    leases.retain(|_, v| now_ms.saturating_sub(v.updated_at_ms) <= CONTROL_LEASE_TTL_MS);
+                    if let Some(existing) = leases.get(&req.target_device_id) {
+                        if existing.controller_device_id != req.viewer_device_id
+                            && existing.controller_device_id != viewer_canonical
+                        {
+                            let _ = tx.try_send(WsOutFrame::Signal(SignalEnvelope::wrap(
+                                SignalBody::ConnectResponse(ConnectResponse {
+                                    session_id: req.session_id,
+                                    accepted: false,
+                                    error: format!(
+                                        "该设备正在被「{}」控制中（仅支持一对一远控）",
+                                        existing.controller_name
+                                    ),
+                                    ..Default::default()
+                                }),
+                            )));
+                            continue;
+                        }
+                    }
+                    if leases.iter().any(|(tid, l)| {
+                        (l.controller_device_id == req.viewer_device_id
+                            || l.controller_device_id == viewer_canonical)
+                            && *tid != req.target_device_id
+                    }) {
+                        let _ = tx.try_send(WsOutFrame::Signal(SignalEnvelope::wrap(
+                            SignalBody::ConnectResponse(ConnectResponse {
+                                session_id: req.session_id,
+                                accepted: false,
+                                error: "当前设备正在控制其他设备（仅支持一对一远控）".into(),
+                                ..Default::default()
+                            }),
+                        )));
+                        continue;
+                    }
+                }
 
                 // Authoritatively stamp same-account trust so devices under the same logged-in
                 // Qlink account connect with 1 click (UU-Remote-style zero-friction control).
@@ -1911,6 +2050,7 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                         state.ws_relay_tunnels.write().await.insert(
                             resp.session_id.clone(),
                             WsRelayTunnel {
+                                target_device_id: session.target_device_id.clone(),
                                 viewer_tx: viewer_tx.clone(),
                                 host_tx: tx.clone(),
                                 last_active: Instant::now(),
@@ -1971,8 +2111,18 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
     writer.abort();
     if let Some(dev_id) = registered_device_id {
         let mut hosts = state.hosts.write().await;
-        if hosts.get(&dev_id).is_some_and(|host| host.tx.same_channel(&tx)) {
+        let removed_active = if hosts.get(&dev_id).is_some_and(|host| host.tx.same_channel(&tx)) {
             hosts.remove(&dev_id);
+            true
+        } else {
+            false
+        };
+        drop(hosts);
+        if removed_active {
+            // Clear stale control lease immediately when the controlled Host disconnects/restarts
+            // so its device card never stays stuck showing "被控中".
+            state.control_leases.write().await.remove(&dev_id);
+            state.control_nudges.write().await.remove(&dev_id);
         }
         tracing::info!(device_id = %dev_id, "Host disconnected");
     }

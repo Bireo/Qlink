@@ -35,22 +35,15 @@ interface LoginViewProps {
   onToast: (msg: string) => void;
 }
 
-function detectChannel(raw: string): "email" | "sms" {
-  return raw.includes("@") ? "email" : "sms";
-}
-
-function validatePhoneOrEmail(raw: string): string | null {
+function validateEmailOnly(raw: string): string | null {
   const v = raw.trim();
-  if (!v) return "请输入手机号或邮箱";
-  if (v.includes("@")) {
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) {
-      return "请输入有效的邮箱地址";
-    }
-    return null;
-  }
+  if (!v) return "请输入邮箱地址";
   const digits = v.replace(/[\s-]/g, "");
-  if (!/^(1[3-9]\d{9}|\+[1-9]\d{7,14})$/.test(digits)) {
-    return "请输入有效的手机号或邮箱";
+  if (/^(1[3-9]\d{9}|\+[1-9]\d{7,14})$/.test(digits)) {
+    return "手机号登录暂已下线，请使用邮箱登录";
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) {
+    return "请输入有效的邮箱地址";
   }
   return null;
 }
@@ -161,26 +154,22 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
   const handleSendCode = async () => {
     const trimmed = account.trim();
-    const invalid = validatePhoneOrEmail(trimmed);
+    const invalid = validateEmailOnly(trimmed);
     if (invalid) {
       setError(invalid);
       return;
     }
-    const channel = detectChannel(trimmed);
     setError(null);
     setSentHint(null);
     setSendingOtp(true);
     try {
       const res = await hubSendCode(hubHttp, trimmed, {
-        channel,
+        channel: "email",
         purpose: mode === "reset" ? "reset" : "login",
       });
       setCooldown(60);
       const targetText = res.masked_target || trimmed;
-      const msg =
-        res.channel === "email"
-          ? `验证码已发送至邮箱 ${targetText}`
-          : `短信验证码已发送至 ${targetText}`;
+      const msg = `验证码已发送至邮箱 ${targetText}`;
       setSentHint(msg);
       onToast(msg);
     } catch (err: unknown) {
@@ -202,7 +191,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
     const trimmed = account.trim();
 
     if (mode === "otp") {
-      const invalid = validatePhoneOrEmail(trimmed);
+      const invalid = validateEmailOnly(trimmed);
       if (invalid) {
         setError(invalid);
         return;
@@ -213,7 +202,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
       }
       setBusy(true);
       try {
-        const res = await hubLoginCode(base, trimmed, code.trim(), detectChannel(trimmed));
+        const res = await hubLoginCode(base, trimmed, code.trim(), "email");
         onSuccess(res.token, res.user);
       } catch (err: unknown) {
         setError(err instanceof Error ? err.message : "登录失败，请检查验证码");
@@ -224,7 +213,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
     }
 
     if (mode === "register") {
-      const invalid = validatePhoneOrEmail(trimmed);
+      const invalid = validateEmailOnly(trimmed);
       if (invalid) {
         setError(invalid);
         return;
@@ -241,7 +230,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
       try {
         const res = await hubRegister(base, trimmed, password, undefined, {
           code: code.trim(),
-          channel: detectChannel(trimmed),
+          channel: "email",
         });
         onToast("账号创建成功，欢迎使用 Qlink");
         onSuccess(res.token, res.user);
@@ -255,7 +244,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
     if (mode === "password") {
       if (!trimmed) {
-        setError("请输入手机号、邮箱或用户名");
+        setError("请输入邮箱或用户名");
         return;
       }
       if (!password) {
@@ -275,7 +264,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
     }
 
     // mode === "reset"
-    const invalid = validatePhoneOrEmail(trimmed);
+    const invalid = validateEmailOnly(trimmed);
     if (invalid) {
       setError(invalid);
       return;
@@ -320,12 +309,12 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
   const subheading =
     mode === "register"
-      ? "使用手机号或邮箱注册 Qlink"
+      ? "使用邮箱注册 Qlink"
       : mode === "password"
-        ? "使用账号密码继续"
+        ? "使用邮箱或账号密码继续"
         : mode === "reset"
-          ? "验证手机号或邮箱后设置新密码"
-          : "使用手机号或邮箱继续";
+          ? "验证邮箱后设置新密码"
+          : "使用邮箱验证码登录";
 
   const primaryLabel =
     mode === "register"
@@ -427,10 +416,10 @@ export const LoginView: React.FC<LoginViewProps> = ({
               <div className="login-grouped-card">
                 <div className="login-grouped-row">
                   <input
-                    type="text"
+                    type={mode === "password" ? "text" : "email"}
                     autoComplete="username"
                     placeholder={
-                      mode === "password" ? "手机号、邮箱或用户名" : "手机号或邮箱"
+                      mode === "password" ? "邮箱或用户名" : "请输入邮箱地址"
                     }
                     value={account}
                     onChange={(e) => {
@@ -667,7 +656,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
               ) : (
                 <>
                   <p>Qlink 高度重视您的数据安全与个人隐私，坚持最小化收集原则。</p>
-                  <p><strong>1. 账号信息</strong>：仅在您登录与验证身份时收集手机号或邮箱及加密后的密码摘要，用于账号鉴权与设备绑定。</p>
+                  <p><strong>1. 账号信息</strong>：仅在您登录与验证身份时收集邮箱及加密后的密码摘要，用于账号鉴权与设备绑定。</p>
                   <p><strong>2. 远程会话数据</strong>：屏幕画面、音频、键鼠指令与文件传输均采用端到端安全通道传输，服务器不留存任何屏幕画面或剪贴板明文。</p>
                   <p><strong>3. 权限控制</strong>：您可随时在「安全设置」中解绑设备、关闭被控服务或注销会话。</p>
                 </>

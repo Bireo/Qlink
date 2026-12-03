@@ -1169,6 +1169,7 @@ dependencies = [
  "qlink-proto",
  "quinn",
  "rand 0.8.8",
+ "serde_json",
  "tokio",
  "tracing",
 ]
@@ -1183,6 +1184,7 @@ dependencies = [
  "directories",
  "qlink-advanced",
  "qlink-core",
+ "qlink-hub",
  "qlink-media",
  "qlink-net",
  "qlink-proto",

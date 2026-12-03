@@ -1028,10 +1028,10 @@ struct IOSRemoteWorkspaceShell: View {
                 }
             }
 
-            // Compact Top-Center Control Request Capsule ("C 想控制此设备")
+            // Compact Top-Center Control Request Capsule ("C 想控制此设备" + 一键断开远控)
             if let nudge = store.controlNudgeBanner {
                 VStack {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         Circle()
                             .fill(Color.orange)
                             .frame(width: 6.5, height: 6.5)
@@ -1039,6 +1039,18 @@ struct IOSRemoteWorkspaceShell: View {
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
+                        Button {
+                            store.controlNudgeBanner = nil
+                            onExit()
+                        } label: {
+                            Text("断开远控")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(Color.red.opacity(0.9), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
                         Button {
                             withAnimation(.easeOut(duration: 0.18)) {
                                 store.controlNudgeBanner = nil

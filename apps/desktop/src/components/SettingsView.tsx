@@ -1419,32 +1419,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div className="set-item">
                 <div className="set-item-left">
                   <span className="set-icon">
-                    <Smartphone size={17} />
-                  </span>
-                  <div className="set-meta">
-                    <div className="set-title">绑定手机号</div>
-                    <div className="set-sub">
-                      {user.phone
-                        ? `${user.phone}${user.phone_verified ? " · 已验证" : ""}`
-                        : "未绑定"}
-                    </div>
-                  </div>
-                </div>
-                <button
-                  className="btn btn-sm"
-                  onClick={() => {
-                    setBindChannel(bindChannel === "sms" ? null : "sms");
-                    setBindTarget(user.phone || "");
-                    setBindCode("");
-                  }}
-                >
-                  {user.phone_verified ? "更换" : "验证绑定"}
-                </button>
-              </div>
-
-              <div className="set-item">
-                <div className="set-item-left">
-                  <span className="set-icon">
                     <Mail size={17} />
                   </span>
                   <div className="set-meta">

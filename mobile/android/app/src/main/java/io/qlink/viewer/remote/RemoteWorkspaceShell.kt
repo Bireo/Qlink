@@ -944,7 +944,7 @@ fun RemoteWorkspaceShell(
                     Row(
                         modifier = Modifier.padding(start = 11.dp, end = 7.dp, top = 5.5.dp, bottom = 5.5.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Box(
                             modifier = Modifier
@@ -959,7 +959,24 @@ fun RemoteWorkspaceShell(
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
+                        Surface(
+                            onClick = {
+                                controller.controlNudgeBanner = null
+                                onExit()
+                            },
+                            shape = CircleShape,
+                            color = Color(0xE6EF4444),
+                        ) {
+                            Text(
+                                text = "断开远控",
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.5.dp),
+                            )
+                        }
                         Box(
                             modifier = Modifier
                                 .size(18.dp)

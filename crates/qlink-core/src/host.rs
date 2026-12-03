@@ -665,6 +665,29 @@ async fn accept_peer_session(
         .clone()
         .try_into()
         .map_err(|_| anyhow!("invalid viewer public key"))?;
+    let canon = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace() && *c != '-')
+            .flat_map(|c| c.to_uppercase())
+            .collect()
+    };
+    if viewer_pubkey == identity.public_key_bytes()
+        || canon(&req.viewer_device_id) == canon(&identity.device_id)
+    {
+        let _ = sig_tx
+            .send(SignalEnvelope::wrap(SignalBody::ConnectResponse(
+                ConnectResponse {
+                    session_id: req.session_id.clone(),
+                    accepted: false,
+                    error: "不能远程控制本机设备".into(),
+                    host_public_key: Vec::new(),
+                    candidates: Vec::new(),
+                    relay_grant: None,
+                },
+            )))
+            .await;
+        return Err(anyhow!("self-control connection rejected at host"));
+    }
     let probe_key: [u8; 32] = req
         .probe_key
         .clone()
@@ -1209,6 +1232,7 @@ impl HostDirectLanListener {
         let discovery_addr = advertiser.as_ref().map(|a| a.local_addr());
 
         let task_mux = mux_handle.clone();
+        let host_pubkey = identity.public_key_bytes();
         let task = tokio::spawn(async move {
             while let Some(incoming) = endpoint.accept().await {
                 let peer_tx = peer_tx.clone();
@@ -1216,9 +1240,15 @@ impl HostDirectLanListener {
                 let ep_clone = endpoint.clone();
                 let mux_clone = task_mux.clone();
                 tokio::spawn(async move {
-                    if let Err(e) =
-                        accept_direct_lan_connection(incoming, ep_clone, mux_clone, assist, peer_tx)
-                            .await
+                    if let Err(e) = accept_direct_lan_connection(
+                        incoming,
+                        ep_clone,
+                        mux_clone,
+                        assist,
+                        host_pubkey,
+                        peer_tx,
+                    )
+                    .await
                     {
                         tracing::debug!(error = %e, "Direct LAN peer rejected or disconnected");
                     }
@@ -1254,11 +1284,16 @@ async fn accept_direct_lan_connection(
     endpoint: quinn::Endpoint,
     mux_handle: MuxHandle,
     assist_code: String,
+    host_pubkey: [u8; 32],
     peer_tx: mpsc::Sender<HostPeer>,
 ) -> Result<()> {
     let conn = tokio::time::timeout(Duration::from_secs(5), incoming)
         .await
         .map_err(|_| anyhow!("direct LAN QUIC handshake timed out"))??;
+    if qlink_net::identity::extract_peer_ed25519_pubkey(&conn) == Some(host_pubkey) {
+        conn.close(1u32.into(), b"self-control rejected");
+        return Err(anyhow!("direct LAN self-control connection rejected"));
+    }
     let peer_addr = unwrap_v4_mapped(conn.remote_address());
 
     let (mut ctrl_send, mut ctrl_recv) =

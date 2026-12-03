@@ -673,11 +673,19 @@ export async function hubUnbindDevice(
   }
 }
 
+export interface IncomingHostSession {
+  session_id: string;
+  viewer_device_id: string;
+  sender_name: string;
+  same_account: boolean;
+  connected_at_ms: number;
+}
+
 export async function hubControlSession(
   hubHttp: string,
   token: string,
   targetDeviceId: string,
-  action: "acquire" | "heartbeat" | "release",
+  action: "acquire" | "heartbeat" | "release" | "force_disconnect",
   controllerDeviceId: string,
   controllerName: string
 ): Promise<ControlSessionResult> {
@@ -761,6 +769,10 @@ export const native = {
   stopLocalHub: () => invoke<void>("stop_local_hub"),
   startHostDaemon: (opts: HostLaunchOptions) => invoke<void>("start_host_daemon", { opts }),
   stopHostDaemon: () => invoke<void>("stop_host_daemon"),
+  setLocalShortId: (shortId: string) => invoke<void>("set_local_short_id", { shortId }),
+  getIncomingHostSessions: () => invoke<IncomingHostSession[]>("get_incoming_host_sessions"),
+  disconnectIncomingControl: (viewerDeviceId?: string) =>
+    invoke<boolean>("disconnect_incoming_control", { viewerDeviceId: viewerDeviceId ?? null }),
   launchViewer: (opts: ViewerLaunchOptions) => invoke<void>("launch_viewer", { opts }),
   getActiveViewerTargets: () => invoke<string[]>("get_active_viewer_targets"),
   notifyViewerNudge: (targetDeviceId: string, fromName: string) =>

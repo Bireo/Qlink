@@ -244,6 +244,14 @@ pub fn extract_ed25519_pubkey_from_cert(cert_der: &[u8]) -> Option<[u8; 32]> {
     cert_der.get(start..end)?.try_into().ok()
 }
 
+/// Extracts the 32-byte raw Ed25519 public key from a connected QUIC peer's TLS certificate.
+pub fn extract_peer_ed25519_pubkey(conn: &quinn::Connection) -> Option<[u8; 32]> {
+    let any = conn.peer_identity()?;
+    let certs = any.downcast_ref::<Vec<CertificateDer<'static>>>()?;
+    let first = certs.first()?;
+    extract_ed25519_pubkey_from_cert(first.as_ref())
+}
+
 #[derive(Debug)]
 struct PinnedEd25519Verifier {
     expected_pubkey: Option<[u8; 32]>,

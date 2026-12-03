@@ -38,6 +38,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
+fn canonical_device_id(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .flat_map(|c| c.to_uppercase())
+        .collect()
+}
+
+fn peer_cert_pubkey(conn: &quinn::Connection) -> Option<[u8; 32]> {
+    qlink_net::identity::extract_peer_ed25519_pubkey(conn)
+}
+
 #[derive(Clone)]
 pub struct ViewerConnectOptions {
     pub hub_ws_url: String,
@@ -113,6 +124,9 @@ impl ViewerSession {
                     let non_retryable = msg.contains("权限")
                         || msg.contains("拒绝")
                         || msg.contains("不在线")
+                        || msg.contains("本机")
+                        || msg.contains("一对一")
+                        || msg.contains("控制中")
                         || msg.contains("rejected")
                         || msg.contains("offline");
                     let retryable = attempt == 0
@@ -141,6 +155,9 @@ impl ViewerSession {
         opts: ViewerConnectOptions,
         relay_assist: bool,
     ) -> Result<Self> {
+        if canonical_device_id(&opts.target_device_id) == canonical_device_id(&identity.device_id) {
+            return Err(anyhow!("不能远程控制本机设备"));
+        }
         let (sig_tx, mut sig_rx) = connect_signaling(&opts.hub_ws_url).await?;
         let (mux_sock, mux_handle, mut channels) = bind_mux_socket(0)?;
 
@@ -259,6 +276,9 @@ impl ViewerSession {
             .clone()
             .try_into()
             .map_err(|_| anyhow!("invalid host Ed25519 public key"))?;
+        if host_pubkey == identity.public_key_bytes() {
+            return Err(anyhow!("不能远程控制本机设备"));
+        }
 
         // Pump incoming WS relay datagrams in background while QUIC & race run
         let ws_mux = mux_handle.clone();
@@ -884,6 +904,10 @@ impl ViewerSession {
         let conn = tokio::time::timeout(Duration::from_secs(5), connecting)
             .await
             .map_err(|_| anyhow!("Direct LAN QUIC handshake timed out"))??;
+        if peer_cert_pubkey(&conn) == Some(identity.public_key_bytes()) {
+            conn.close(1u32.into(), b"self-control rejected");
+            return Err(anyhow!("不能远程控制本机设备"));
+        }
 
         let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await?;
         let _ = ctrl_send.set_priority(0);

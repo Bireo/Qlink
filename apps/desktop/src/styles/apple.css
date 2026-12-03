@@ -4693,3 +4693,330 @@ button:hover .qsvg-wave,
 .btn-nudge:hover:not(:disabled) {
   background: rgba(255, 159, 10, 0.24);
 }
+
+/* ==================== Host "本机被控中" Sidebar Card & Expanded Management Screen ==================== */
+.controlled-sidebar-card {
+  position: relative;
+  margin: 0 10px 10px;
+  padding: 13px 13px 14px;
+  border-radius: 11px;
+  border: 1px solid rgba(56, 139, 255, 0.45);
+  background: linear-gradient(135deg, #277eff 0%, #3a8eff 55%, #4d9cff 100%);
+  color: #ffffff;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  box-shadow: 0 6px 18px rgba(37, 117, 255, 0.26);
+  transition: transform 0.18s var(--ease-spring), box-shadow 0.18s ease, filter 0.18s ease;
+  flex-shrink: 0;
+}
+
+.controlled-sidebar-card:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 9px 22px rgba(37, 117, 255, 0.34);
+  filter: brightness(1.03);
+}
+
+.controlled-sidebar-card:active {
+  transform: scale(0.985);
+}
+
+.controlled-sidebar-expand {
+  position: absolute;
+  top: 9px;
+  right: 9px;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(255, 255, 255, 0.92);
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.controlled-sidebar-watermark {
+  position: absolute;
+  right: -4px;
+  bottom: -6px;
+  pointer-events: none;
+  opacity: 0.9;
+}
+
+.controlled-sidebar-title {
+  position: relative;
+  z-index: 1;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: 0.01em;
+}
+
+.controlled-sidebar-sub {
+  position: relative;
+  z-index: 1;
+  margin-top: 6px;
+  font-size: 11.5px;
+  line-height: 1.38;
+  color: rgba(255, 255, 255, 0.9);
+}
+
+.qdesk-body.integrated.controlled-expanded-shell {
+  display: flex;
+  flex-direction: column;
+}
+
+.controlled-full-wrap {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background: var(--bg-app);
+}
+
+.controlled-full-topbar {
+  padding-left: 14px;
+}
+
+.sidebar-brand-bar.inline-brand {
+  height: auto;
+  padding: 0;
+  margin: 0;
+}
+
+.controlled-full-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 12px 24px;
+}
+
+.controlled-hero-banner {
+  position: relative;
+  border-radius: 12px;
+  padding: 34px 36px 32px;
+  background: linear-gradient(135deg, #2577ff 0%, #3486ff 56%, #4495ff 100%);
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  overflow: hidden;
+  box-shadow: 0 10px 28px rgba(37, 117, 255, 0.22);
+}
+
+.controlled-collapse-btn {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: none;
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 2;
+  transition: background 0.16s ease, transform 0.16s ease;
+}
+
+.controlled-collapse-btn:hover {
+  background: rgba(255, 255, 255, 0.26);
+  transform: scale(1.04);
+}
+
+.controlled-hero-watermark {
+  position: absolute;
+  right: 118px;
+  bottom: -14px;
+  pointer-events: none;
+  opacity: 0.9;
+}
+
+.controlled-hero-left {
+  position: relative;
+  z-index: 1;
+}
+
+.controlled-hero-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+
+.controlled-hero-title-row h1 {
+  margin: 0;
+  font-size: 28px;
+  font-weight: 700;
+  line-height: 1.2;
+  color: #ffffff;
+}
+
+.controlled-hero-timer {
+  font-size: 26px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  color: #ffffff;
+}
+
+.controlled-hero-sub {
+  margin: 12px 0 0;
+  font-size: 14px;
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.controlled-hero-right {
+  position: relative;
+  z-index: 2;
+  flex-shrink: 0;
+}
+
+.controlled-disconnect-all-btn {
+  height: 36px;
+  padding: 0 20px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  background: #ffffff;
+  color: #1d1d1f;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.14);
+  transition: transform 0.16s ease, box-shadow 0.16s ease, opacity 0.16s ease;
+}
+
+.controlled-disconnect-all-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.2);
+}
+
+.controlled-disconnect-all-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.controlled-device-section {
+  max-width: 820px;
+  margin: 24px auto 0;
+  padding: 0 18px;
+}
+
+.controlled-section-heading {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-bottom: 12px;
+}
+
+.controlled-device-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.controlled-device-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 20px;
+  border-radius: 10px;
+  border: 1px solid var(--border-card);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-xs);
+}
+
+.controlled-device-card-left {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+
+.controlled-device-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 11px;
+  background: linear-gradient(145deg, #2d8aff 0%, #1d70f8 100%);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-shadow: 0 4px 12px rgba(37, 117, 255, 0.24);
+}
+
+.controlled-device-meta {
+  min-width: 0;
+}
+
+.controlled-device-name {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.controlled-device-sub {
+  margin-top: 5px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.controlled-mode-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-card);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.controlled-duration-text {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.controlled-disconnect-one-btn {
+  height: 32px;
+  padding: 0 18px;
+  border-radius: 6px;
+  border: 1px solid var(--border-card);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 0.16s ease, color 0.16s ease, background 0.16s ease;
+}
+
+.controlled-disconnect-one-btn:hover:not(:disabled) {
+  border-color: #ef4444;
+  color: #ef4444;
+  background: rgba(239, 68, 68, 0.06);
+}
+
+.controlled-disconnect-one-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.hero-wallpaper.is-self-device {
+  cursor: default;
+}

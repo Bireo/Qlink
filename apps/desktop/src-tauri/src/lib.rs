@@ -3,8 +3,8 @@ use qlink_net::nic::gather_physical_candidates;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
-use tauri::{AppHandle, Manager, RunEvent, State};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -18,11 +18,49 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct IncomingHostSession {
+    session_id: String,
+    viewer_device_id: String,
+    sender_name: String,
+    same_account: bool,
+    connected_at_ms: u64,
+}
+
+fn canonical_device_id(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .flat_map(|c| c.to_uppercase())
+        .collect()
+}
+
+fn is_self_target_id(local_device_id: &str, local_short_id: &str, target_id: &str) -> bool {
+    let t = canonical_device_id(target_id);
+    if t.is_empty() {
+        return false;
+    }
+    if t == canonical_device_id(local_device_id) {
+        return true;
+    }
+    let short_c = canonical_device_id(local_short_id);
+    !short_c.is_empty() && t == short_c
+}
+
+fn ensure_not_self_target(state: &AppState, target_id: &str) -> Result<(), String> {
+    let short_id = lock_unpoisoned(&state.local_short_id).clone();
+    if is_self_target_id(&state.identity.device_id, &short_id, target_id) {
+        return Err("不能远程控制本机设备".into());
+    }
+    Ok(())
+}
+
 struct AppState {
     identity: DeviceIdentity,
     identity_path: PathBuf,
+    local_short_id: Mutex<String>,
     assist_code: Mutex<String>,
     host_proc: Mutex<Option<Child>>,
+    incoming_sessions: Arc<Mutex<Vec<IncomingHostSession>>>,
     hub_proc: Mutex<Option<Child>>,
     viewer_procs: Mutex<std::collections::HashMap<String, Child>>,
     prevent_sleep: Mutex<bool>,
@@ -1751,17 +1789,106 @@ fn start_host_daemon(
         cmd.env("QLINK_PROXY_URL", proxy);
     }
 
-    let child = cmd
+    cmd.arg("--ipc-stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动本机被控核心失败: {e}"))?;
     assign_child_to_kill_job(&child);
+    lock_unpoisoned(&state.incoming_sessions).clear();
+    let _ = app.emit("host-incoming-sessions", Vec::<IncomingHostSession>::new());
+    if let Some(stdout) = child.stdout.take() {
+        let sessions_arc = state.incoming_sessions.clone();
+        let app_clone = app.clone();
+        std::thread::Builder::new()
+            .name("qlink-host-stdout".into())
+            .spawn(move || {
+                use std::io::BufRead;
+                for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if let Some(payload) = line.strip_prefix("QLINK_HOST_EVENT:") {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) {
+                            if val.get("type").and_then(|t| t.as_str()) == Some("sessions") {
+                                if let Some(arr) = val.get("sessions") {
+                                    if let Ok(list) = serde_json::from_value::<Vec<IncomingHostSession>>(arr.clone()) {
+                                        *lock_unpoisoned(&sessions_arc) = list.clone();
+                                        let _ = app_clone.emit("host-incoming-sessions", list);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                lock_unpoisoned(&sessions_arc).clear();
+                let _ = app_clone.emit("host-incoming-sessions", Vec::<IncomingHostSession>::new());
+            })
+            .ok();
+    }
     *lock_unpoisoned(&state.host_proc) = Some(child);
     Ok(())
 }
 
 #[tauri::command]
-fn stop_host_daemon(state: State<'_, AppState>) {
+fn stop_host_daemon(app: AppHandle, state: State<'_, AppState>) {
     kill_child(&state.host_proc);
+    lock_unpoisoned(&state.incoming_sessions).clear();
+    let _ = app.emit("host-incoming-sessions", Vec::<IncomingHostSession>::new());
+}
+
+#[tauri::command]
+fn set_local_short_id(state: State<'_, AppState>, short_id: String) {
+    *lock_unpoisoned(&state.local_short_id) = short_id.trim().to_string();
+}
+
+#[tauri::command]
+fn get_incoming_host_sessions(state: State<'_, AppState>) -> Vec<IncomingHostSession> {
+    let host_alive = {
+        let mut hp = lock_unpoisoned(&state.host_proc);
+        match hp.as_mut() {
+            Some(ch) => matches!(ch.try_wait(), Ok(None)),
+            None => false,
+        }
+    };
+    if !host_alive {
+        lock_unpoisoned(&state.incoming_sessions).clear();
+        return Vec::new();
+    }
+    lock_unpoisoned(&state.incoming_sessions).clone()
+}
+
+#[tauri::command]
+fn disconnect_incoming_control(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    viewer_device_id: Option<String>,
+) -> Result<bool, String> {
+    use std::io::Write;
+    let mut hp = lock_unpoisoned(&state.host_proc);
+    let Some(child) = hp.as_mut() else {
+        lock_unpoisoned(&state.incoming_sessions).clear();
+        let _ = app.emit("host-incoming-sessions", Vec::<IncomingHostSession>::new());
+        return Ok(false);
+    };
+    if !matches!(child.try_wait(), Ok(None)) {
+        lock_unpoisoned(&state.incoming_sessions).clear();
+        let _ = app.emit("host-incoming-sessions", Vec::<IncomingHostSession>::new());
+        return Ok(false);
+    }
+    let cmd_json = match viewer_device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(vid) => serde_json::json!({ "type": "disconnect_viewer", "viewer_id": vid }).to_string(),
+        None => serde_json::json!({ "type": "disconnect_all" }).to_string(),
+    };
+    if let Some(ref mut stdin) = child.stdin {
+        writeln!(stdin, "{cmd_json}").map_err(|e| format!("发送断开远控指令失败: {e}"))?;
+        let _ = stdin.flush();
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[tauri::command]
@@ -1772,6 +1899,14 @@ fn launch_viewer(
 ) -> Result<(), String> {
     let ws_url = validate_ws_url(&opts.hub_ws_url)?;
     let target_id = validate_device_id(&opts.target_device_id)?;
+    ensure_not_self_target(&state, &target_id)?;
+    {
+        let mut procs = lock_unpoisoned(&state.viewer_procs);
+        procs.retain(|_, ch| matches!(ch.try_wait(), Ok(None)));
+        if !procs.is_empty() {
+            return Err("当前已有正在进行的远程控制会话（仅支持一对一远控），请先断开当前会话".into());
+        }
+    }
     let assist_code = validate_optional_assist_code(&opts.assist_code)?;
     let keymap_json = validate_optional_keymap_json(&opts.keymap_json)?;
     let proxy_url = validate_optional_proxy_url(&opts.proxy_url)?;
@@ -1848,6 +1983,10 @@ fn launch_viewer(
     {
         let mut procs = lock_unpoisoned(&state.viewer_procs);
         procs.retain(|_, ch| matches!(ch.try_wait(), Ok(None)));
+        if let Some(mut prev) = procs.remove(&target_id) {
+            let _ = prev.kill();
+            let _ = prev.wait();
+        }
         procs.insert(target_id, child);
     }
     Ok(())
@@ -1897,6 +2036,7 @@ fn launch_remote_shell(
 ) -> Result<(), String> {
     let ws_url = validate_ws_url(&hub_ws_url)?;
     let target_id = validate_device_id(&target_device_id)?;
+    ensure_not_self_target(&state, &target_id)?;
     let safe_session = validate_session_id(&session_id)?;
     let safe_code = validate_optional_assist_code(&assist_code)?;
     let safe_proxy = validate_optional_proxy_url(&proxy_url)?;
@@ -1949,6 +2089,7 @@ async fn remote_list_dir(
 ) -> Result<Vec<RemoteDirEntry>, String> {
     let ws_url = validate_ws_url(&hub_ws_url)?.to_string();
     let target_id = validate_device_id(&target_device_id)?;
+    ensure_not_self_target(&state, &target_id)?;
     let safe_dir = validate_path_arg(&remote_dir, "远端目录路径")?;
     let safe_code = validate_optional_assist_code(&assist_code)?;
     let safe_proxy = validate_optional_proxy_url(&proxy_url)?;
@@ -2017,6 +2158,7 @@ async fn remote_download_file(
 ) -> Result<String, String> {
     let ws_url = validate_ws_url(&hub_ws_url)?.to_string();
     let target_id = validate_device_id(&target_device_id)?;
+    ensure_not_self_target(&state, &target_id)?;
     let safe_remote = validate_path_arg(&remote_path, "远端文件路径")?;
     let safe_local = validate_path_arg(&local_path, "本地文件路径")?;
     let safe_code = validate_optional_assist_code(&assist_code)?;
@@ -2072,6 +2214,7 @@ async fn remote_upload_file(
 ) -> Result<String, String> {
     let ws_url = validate_ws_url(&hub_ws_url)?.to_string();
     let target_id = validate_device_id(&target_device_id)?;
+    ensure_not_self_target(&state, &target_id)?;
     let safe_local = validate_path_arg(&local_path, "本地文件路径")?;
     let safe_remote = validate_path_arg(&remote_path, "远端文件路径")?;
     let safe_code = validate_optional_assist_code(&assist_code)?;
@@ -2125,6 +2268,7 @@ async fn remote_lock_host(
 ) -> Result<(), String> {
     let ws_url = validate_ws_url(&hub_ws_url)?.to_string();
     let target_id = validate_device_id(&target_device_id)?;
+    ensure_not_self_target(&state, &target_id)?;
     let safe_code = validate_optional_assist_code(&assist_code)?;
     let safe_proxy = validate_optional_proxy_url(&proxy_url)?;
     let bin = resolve_companion_bin(&app, "qlink-viewer-win")?;
@@ -2412,9 +2556,16 @@ fn commit_and_launch_update(
         }
     }
 
-    // Stop helper daemons so NSIS installer can overwrite cleanly without file locks
+    // Stop helper daemons & viewer windows so NSIS installer can overwrite cleanly without file locks
     kill_child(&state.host_proc);
     kill_child(&state.hub_proc);
+    {
+        let mut procs = lock_unpoisoned(&state.viewer_procs);
+        for (_, mut ch) in procs.drain() {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+    }
 
     #[cfg(windows)]
     {
@@ -2451,8 +2602,10 @@ pub fn run() {
     let state = AppState {
         identity,
         identity_path,
+        local_short_id: Mutex::new(String::new()),
         assist_code: Mutex::new(assist_code),
         host_proc: Mutex::new(None),
+        incoming_sessions: Arc::new(Mutex::new(Vec::new())),
         hub_proc: Mutex::new(None),
         viewer_procs: Mutex::new(std::collections::HashMap::new()),
         prevent_sleep: Mutex::new(false),
@@ -2500,6 +2653,9 @@ pub fn run() {
             stop_local_hub,
             start_host_daemon,
             stop_host_daemon,
+            set_local_short_id,
+            get_incoming_host_sessions,
+            disconnect_incoming_control,
             launch_viewer,
             get_active_viewer_targets,
             notify_viewer_nudge,
@@ -2526,6 +2682,11 @@ pub fn run() {
             let st = app_handle.state::<AppState>();
             kill_child(&st.host_proc);
             kill_child(&st.hub_proc);
+            let mut procs = lock_unpoisoned(&st.viewer_procs);
+            for (_, mut ch) in procs.drain() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
         }
     });
 }
@@ -2651,6 +2812,18 @@ mod red_team_tests {
         assert!(validate_close_action_value("exec").is_err());
 
         assert!(ensure_safe_user_folder(r"C:\Windows\System32\QlinkEvil").is_err());
+    }
+
+    #[test]
+    fn red_team_blocks_self_control_by_device_id_and_short_id() {
+        let local_dev = "QLK-ABCD-1234-EFGH";
+        let local_short = "123456789";
+        assert!(is_self_target_id(local_dev, local_short, "QLK-ABCD-1234-EFGH"));
+        assert!(is_self_target_id(local_dev, local_short, "qlk abcd-1234 efgh"));
+        assert!(is_self_target_id(local_dev, local_short, "123 456 789"));
+        assert!(is_self_target_id(local_dev, local_short, "123-456-789"));
+        assert!(!is_self_target_id(local_dev, local_short, "QLK-OTHER-9999-ZZZZ"));
+        assert!(!is_self_target_id(local_dev, local_short, "987654321"));
     }
 
     #[test]

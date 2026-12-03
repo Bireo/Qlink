@@ -585,7 +585,6 @@ struct PresentShared {
     swap_size: (u32, u32),
     allow_tearing: bool,
     waitable_handle: isize,
-    pipeline: SinglePassShaderPipeline,
     // Latest submitted video frame & presentation params
     gpu_surface: Option<GpuDecodedSurface>,
     cpu_bgra: Option<(u32, u32, Vec<u8>)>,
@@ -601,9 +600,61 @@ struct PresentShared {
 
 unsafe impl Send for PresentShared {}
 
+/// Lightweight lock-decoupled submit handle for the decode thread: submits GPU/CPU frames
+/// straight into `DedicatedPresenter` WITHOUT ever acquiring `SharedState::d2d` (zero WM_PAINT contention!).
+#[derive(Clone)]
+pub struct PresenterSubmitHandle {
+    shared: Arc<(Mutex<PresentShared>, Condvar)>,
+    active: Arc<AtomicBool>,
+}
+
+impl PresenterSubmitHandle {
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub fn submit_gpu_surface(&self, surface: GpuDecodedSurface, scale_fill: bool) {
+        let (lock, cv) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            st.gpu_surface = Some(surface);
+            st.cpu_bgra = None;
+            st.has_cpu_uploaded = false;
+            st.scale_fill = scale_fill;
+            st.frame_seq = st.frame_seq.wrapping_add(1);
+            cv.notify_one();
+        }
+    }
+
+    pub fn submit_cpu_bgra(&self, width: u32, height: u32, bgra: Vec<u8>, scale_fill: bool) -> Option<Vec<u8>> {
+        let (lock, cv) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            let old = st.cpu_bgra.replace((width, height, bgra)).map(|(_, _, b)| b);
+            st.gpu_surface = None;
+            st.scale_fill = scale_fill;
+            st.frame_seq = st.frame_seq.wrapping_add(1);
+            cv.notify_one();
+            return old;
+        }
+        None
+    }
+
+    pub fn clear_video(&self) {
+        let (lock, cv) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            st.gpu_surface = None;
+            st.cpu_bgra = None;
+            st.has_cpu_uploaded = false;
+            st.frame_seq = st.frame_seq.wrapping_add(1);
+            cv.notify_one();
+        }
+    }
+}
+
 /// Dedicated High-Priority D3D11 Presentation Engine Handle.
 pub struct DedicatedPresenter {
     shared: Arc<(Mutex<PresentShared>, Condvar)>,
+    /// Serializes ONLY SwapChain `Present` vs `ResizeBuffers` — NEVER held across UI/decode metadata locks!
+    swapchain_op_lock: Arc<Mutex<()>>,
     active: Arc<AtomicBool>,
     thread_handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -685,7 +736,6 @@ impl DedicatedPresenter {
             swap_size: (w, h),
             allow_tearing,
             waitable_handle,
-            pipeline,
             gpu_surface: None,
             cpu_bgra: None,
             has_cpu_uploaded: false,
@@ -702,15 +752,17 @@ impl DedicatedPresenter {
         }
 
         let shared = Arc::new((Mutex::new(state), Condvar::new()));
+        let swapchain_op_lock = Arc::new(Mutex::new(()));
         let active = Arc::new(AtomicBool::new(true));
         let worker_shared = shared.clone();
+        let worker_swap_lock = swapchain_op_lock.clone();
         let worker_active = active.clone();
 
         let thread_handle = std::thread::Builder::new()
             .name("qlink-d3d11-present".into())
             .spawn(move || {
                 qlink_win_codec::timer::boost_media_thread_priority();
-                Self::present_thread_loop(worker_shared, worker_active);
+                Self::present_thread_loop(worker_shared, worker_swap_lock, worker_active, pipeline);
             })?;
 
         tracing::info!(
@@ -723,9 +775,17 @@ impl DedicatedPresenter {
 
         Ok(Self {
             shared,
+            swapchain_op_lock,
             active,
             thread_handle: Some(thread_handle),
         })
+    }
+
+    pub fn submit_handle(&self) -> PresenterSubmitHandle {
+        PresenterSubmitHandle {
+            shared: self.shared.clone(),
+            active: self.active.clone(),
+        }
     }
 
     unsafe fn create_size_dependent_resources(st: &mut PresentShared, w: u32, h: u32) -> Result<()> {
@@ -819,12 +879,17 @@ impl DedicatedPresenter {
         }
     }
 
-    /// Mutex-protected `WM_SIZE` resize: drops SwapChain RTV & offscreen UI texture cleanly,
-    /// calls `ResizeBuffers`, and recreates both targets atomically (R2).
+    /// Mutex-protected `WM_SIZE` resize: serializes strictly against SwapChain `Present` via
+    /// `swapchain_op_lock`, drops SwapChain RTV & offscreen UI texture cleanly, calls `ResizeBuffers`,
+    /// and recreates both targets atomically (R2).
     pub fn resize(&self, width: u32, height: u32) -> bool {
         if width == 0 || height == 0 {
             return false;
         }
+        let _swap_guard = self
+            .swapchain_op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (lock, cv) = &*self.shared;
         let Ok(mut st) = lock.lock() else {
             return false;
@@ -859,6 +924,7 @@ impl DedicatedPresenter {
 
     /// Submits a zero-copy decoded GPU surface (`Nv12` SRV or `Bgra` fallback) straight to the
     /// dedicated presentation thread (0ms UI-thread `WM_PAINT` wait!).
+    #[allow(dead_code)]
     pub fn submit_gpu_surface(&self, surface: GpuDecodedSurface, scale_fill: bool) {
         let (lock, cv) = &*self.shared;
         if let Ok(mut st) = lock.lock() {
@@ -872,6 +938,7 @@ impl DedicatedPresenter {
     }
 
     /// Submits a CPU BGRA fallback frame to the dedicated presentation thread (recycling previous Vec).
+    #[allow(dead_code)]
     pub fn submit_cpu_bgra(&self, width: u32, height: u32, bgra: Vec<u8>, scale_fill: bool) -> Option<Vec<u8>> {
         let (lock, cv) = &*self.shared;
         if let Ok(mut st) = lock.lock() {
@@ -885,6 +952,7 @@ impl DedicatedPresenter {
         None
     }
 
+    #[allow(dead_code)]
     pub fn clear_video(&self) {
         let (lock, cv) = &*self.shared;
         if let Ok(mut st) = lock.lock() {
@@ -934,7 +1002,9 @@ impl DedicatedPresenter {
 
     fn present_thread_loop(
         shared: Arc<(Mutex<PresentShared>, Condvar)>,
+        swapchain_op_lock: Arc<Mutex<()>>,
         active: Arc<AtomicBool>,
+        mut pipeline: SinglePassShaderPipeline,
     ) {
         let mut last_frame_seq = 0u64;
         let mut last_ui_seq = 0u64;
@@ -957,7 +1027,7 @@ impl DedicatedPresenter {
                 break;
             }
 
-            // Wait OUTSIDE the mutex on DXGI 1.3 FrameLatencyWaitableObject ONLY when not in
+            // Wait OUTSIDE any mutex on DXGI 1.3 FrameLatencyWaitableObject ONLY when not in
             // immediate `ALLOW_TEARING` mode: in `Present(0, ALLOW_TEARING)`, waiting on the
             // VSync-retired waitable handle introduces periodic beat-slip stalls! (R2)
             if waitable_handle != 0 && !allow_tearing {
@@ -971,8 +1041,11 @@ impl DedicatedPresenter {
             }
 
             let t0 = Instant::now();
-            let presented_video: bool;
-            let present_ok = {
+            // Serialize ONLY against `WM_SIZE` ResizeBuffers, while keeping `shared.lock()` held
+            // for <10us (NEVER across `draw_pass` or `swap_chain.Present`!) so UI `WM_PAINT` and
+            // Decode `submit_gpu_surface` NEVER stall or invert locks against D3D11/DXGI!
+            let _swap_guard = swapchain_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let snapshot = {
                 let (lock, _) = &*shared;
                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                 if st.closed {
@@ -982,55 +1055,103 @@ impl DedicatedPresenter {
                 last_frame_seq = st.frame_seq;
                 last_ui_seq = st.ui_seq;
 
-                if let Some((cw, ch, bgra)) = st.cpu_bgra.take() {
-                    if st.pipeline.upload_cpu_bgra(cw, ch, &bgra).is_ok() {
-                        st.has_cpu_uploaded = true;
-                    }
-                }
-                let (dst_w, dst_h) = st.swap_size;
-                let (fw, fh) = if let Some(ref s) = st.gpu_surface {
-                    (s.width, s.height)
-                } else if st.has_cpu_uploaded {
-                    st.pipeline.cpu_bgra_size
+                let pending_cpu = st.cpu_bgra.take();
+                let gpu_surface = st.gpu_surface.clone();
+                let ui_srv = if st.has_ui_layer {
+                    st.ui_srv[st.ui_front].clone()
                 } else {
-                    (0, 0)
+                    None
                 };
-                presented_video = is_video_update && fw > 0 && fh > 0;
-                let vr = Self::compute_video_rect_px(dst_w as f32, dst_h as f32, fw, fh, st.scale_fill);
-                if let Some(ref rtv) = st.backbuffer_rtv {
-                    let draw_ok = unsafe {
-                        st.pipeline
-                            .draw_pass(
-                                rtv,
-                                dst_w,
-                                dst_h,
-                                vr,
-                                st.gpu_surface.as_ref(),
-                                st.has_cpu_uploaded,
-                                if st.has_ui_layer {
-                                    st.ui_srv[st.ui_front].as_ref()
-                                } else {
-                                    None
-                                },
-                                st.cas_sharpness,
-                                None,
-                            )
-                            .is_ok()
-                    };
-                    if draw_ok {
-                        let pflags = if st.allow_tearing {
-                            DXGI_PRESENT_ALLOW_TEARING
-                        } else {
-                            DXGI_PRESENT(0)
-                        };
-                        unsafe { st.swap_chain.Present(0, pflags).is_ok() }
-                    } else {
-                        false
-                    }
-                } else {
-                    true
-                }
+                let rtv = st.backbuffer_rtv.clone();
+                let swap_chain = st.swap_chain.clone();
+                let swap_size = st.swap_size;
+                let scale_fill = st.scale_fill;
+                let cas_sharpness = st.cas_sharpness;
+                let tearing = st.allow_tearing;
+                let has_cpu = st.has_cpu_uploaded;
+                let latency = st.latency.clone();
+                (
+                    is_video_update,
+                    pending_cpu,
+                    gpu_surface,
+                    ui_srv,
+                    rtv,
+                    swap_chain,
+                    swap_size,
+                    scale_fill,
+                    cas_sharpness,
+                    tearing,
+                    has_cpu,
+                    latency,
+                )
             };
+
+            let (
+                is_video_update,
+                pending_cpu,
+                gpu_surface,
+                ui_srv,
+                backbuffer_rtv,
+                swap_chain,
+                (dst_w, dst_h),
+                scale_fill,
+                cas_sharpness,
+                tearing,
+                mut has_cpu_uploaded,
+                lat_opt,
+            ) = snapshot;
+
+            if let Some((cw, ch, bgra)) = pending_cpu {
+                if pipeline.upload_cpu_bgra(cw, ch, &bgra).is_ok() {
+                    has_cpu_uploaded = true;
+                    let (lock, _) = &*shared;
+                    if let Ok(mut st) = lock.lock() {
+                        if st.gpu_surface.is_none() {
+                            st.has_cpu_uploaded = true;
+                        }
+                    }
+                }
+            }
+
+            let (fw, fh) = if let Some(ref s) = gpu_surface {
+                (s.width, s.height)
+            } else if has_cpu_uploaded {
+                pipeline.cpu_bgra_size
+            } else {
+                (0, 0)
+            };
+            let presented_video = is_video_update && fw > 0 && fh > 0;
+            let vr = Self::compute_video_rect_px(dst_w as f32, dst_h as f32, fw, fh, scale_fill);
+            let present_ok = if let Some(ref rtv) = backbuffer_rtv {
+                let draw_ok = unsafe {
+                    pipeline
+                        .draw_pass(
+                            rtv,
+                            dst_w,
+                            dst_h,
+                            vr,
+                            gpu_surface.as_ref(),
+                            has_cpu_uploaded,
+                            ui_srv.as_ref(),
+                            cas_sharpness,
+                            None,
+                        )
+                        .is_ok()
+                };
+                if draw_ok {
+                    let pflags = if tearing {
+                        DXGI_PRESENT_ALLOW_TEARING
+                    } else {
+                        DXGI_PRESENT(0)
+                    };
+                    unsafe { swap_chain.Present(0, pflags).is_ok() }
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            drop(_swap_guard);
 
             if !present_ok {
                 tracing::warn!("Dedicated D3D11 Present failed (device lost?)");
@@ -1060,10 +1181,6 @@ impl DedicatedPresenter {
                     None
                 };
                 last_present_at = Some(now);
-                let lat_opt = {
-                    let (lock, _) = &*shared;
-                    lock.lock().ok().and_then(|st| st.latency.clone())
-                };
                 if let Some(lt) = lat_opt {
                     if let Ok(mut g) = lt.lock() {
                         g.record_present_ms(present_ms, jitter_opt);

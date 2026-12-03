@@ -564,11 +564,29 @@ struct RemoteDesktopView: View {
             bridge.connect(hubUrl: wsUrl, targetId: targetId, forceRelay: effectiveRelay)
 
             // Maintain exclusive control lease & listen for incoming nudge capsules ("C 想控制此设备")
+            // Only heartbeat while genuinely connected (never hold a stale lease after disconnect/error!).
             controlLeaseTask?.cancel()
             controlLeaseTask = Task {
+                var everConnected = false
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                     guard !Task.isCancelled, !tok.isEmpty, !ctrlId.isEmpty else { break }
+                    let connectedNow = await MainActor.run { bridge.isConnected }
+                    if connectedNow {
+                        everConnected = true
+                    } else if everConnected {
+                        _ = await HubAccountClient.controlSession(
+                            hubHttp: hub,
+                            token: tok,
+                            targetDeviceId: targetId,
+                            action: "release",
+                            controllerDeviceId: ctrlId,
+                            controllerName: ctrlName
+                        )
+                        break
+                    } else {
+                        continue
+                    }
                     if let res = await HubAccountClient.controlSession(
                         hubHttp: hub,
                         token: tok,
@@ -860,8 +878,17 @@ private struct IOSLoginView: View {
     @State private var countdown = 0
     @State private var sentHint: String?
 
-    private var detectedChannel: String {
-        identifier.trimmingCharacters(in: .whitespacesAndNewlines).contains("@") ? "email" : "sms"
+    private func validateEmailOnly(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "请输入邮箱地址" }
+        let digits = trimmed.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "-", with: "")
+        if digits.range(of: #"^(1[3-9]\d{9}|\+[1-9]\d{7,14})$"#, options: .regularExpression) != nil {
+            return "手机号登录暂已下线，请使用邮箱登录"
+        }
+        guard trimmed.range(of: #"^[^\s@]+@[^\s@]+\.[^\s@]+$"#, options: .regularExpression) != nil else {
+            return "请输入有效的邮箱地址"
+        }
+        return nil
     }
 
     var body: some View {
@@ -879,8 +906,8 @@ private struct IOSLoginView: View {
                                 .foregroundStyle(qTextPrimary)
                             Text(
                                 resetMode
-                                    ? "输入手机号或邮箱重置密码"
-                                    : (modeOtp ? "使用手机号或邮箱继续" : (isRegister ? "创建 Qlink 账号" : "使用账号密码继续"))
+                                    ? "输入邮箱重置密码"
+                                    : (modeOtp ? "使用邮箱验证码继续" : (isRegister ? "使用邮箱创建 Qlink 账号" : "使用邮箱或账号密码继续"))
                             )
                             .font(.system(size: 14.5))
                             .foregroundStyle(qTextSecondary)
@@ -891,7 +918,7 @@ private struct IOSLoginView: View {
                         // Unified Crisp White Grouped Card with Hairline Dividers (Image 6)
                         VStack(spacing: 0) {
                             TextField(
-                                modeOtp || resetMode ? "手机号或邮箱" : "手机号、邮箱或账号",
+                                modeOtp || resetMode || isRegister ? "请输入邮箱地址" : "邮箱或账号",
                                 text: $identifier
                             )
                             .font(.system(size: 16))
@@ -1088,15 +1115,14 @@ private struct IOSLoginView: View {
 
     private func sendOtp() async {
         let id = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !id.isEmpty else { onToast("请输入手机号或邮箱"); return }
+        if let err = validateEmailOnly(id) { onToast(err); return }
         busy = true
         defer { busy = false }
         do {
-            let ch = detectedChannel
-            let res = try await HubAccountClient.sendCode(hubHttp: hubHttp, identifier: id, channel: ch, purpose: resetMode ? "reset" : "login")
+            let res = try await HubAccountClient.sendCode(hubHttp: hubHttp, identifier: id, channel: "email", purpose: resetMode ? "reset" : "login")
             countdown = 60
             withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                sentHint = "验证码已发送至 \(res.masked_target ?? id)"
+                sentHint = "验证码已发送至邮箱 \(res.masked_target ?? id)"
             }
         } catch {
             onToast(error.localizedDescription)
@@ -1108,7 +1134,11 @@ private struct IOSLoginView: View {
             guard agreed else { onToast("请先同意用户协议与隐私政策"); return }
         }
         let id = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !id.isEmpty else { onToast("请输入手机号或邮箱"); return }
+        if resetMode || modeOtp || isRegister {
+            if let err = validateEmailOnly(id) { onToast(err); return }
+        } else {
+            guard !id.isEmpty else { onToast("请输入邮箱或账号"); return }
+        }
         busy = true
         defer { busy = false }
         do {
@@ -1119,7 +1149,7 @@ private struct IOSLoginView: View {
                 onLoggedIn(tok, usr)
             } else if modeOtp {
                 guard otpCode.count == 6 else { onToast("请输入 6 位验证码"); return }
-                let (tok, usr) = try await HubAccountClient.loginCode(hubHttp: hubHttp, identifier: id, code: otpCode, channel: detectedChannel)
+                let (tok, usr) = try await HubAccountClient.loginCode(hubHttp: hubHttp, identifier: id, code: otpCode, channel: "email")
                 onLoggedIn(tok, usr)
             } else {
                 guard password.count >= 6 else { onToast("密码至少 6 位"); return }
@@ -2651,7 +2681,23 @@ private struct IOSProfileTab: View {
     let onToast: (String) -> Void
     let onLogout: () -> Void
 
-    @State private var openSection: String? = nil // "account" | "prefs" | "network"
+    private enum ProfileSubPage: String, Identifiable {
+        case account, prefs, qualityPreset, network, gestures, storage, about
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .account: return "账号与安全"
+            case .prefs: return "远控偏好"
+            case .qualityPreset: return "画质与性能预设"
+            case .network: return "网络与本机"
+            case .gestures: return "操控与手势指南"
+            case .storage: return "缓存与存储管理"
+            case .about: return "关于 Qlink"
+            }
+        }
+    }
+
+    @State private var activeSubPage: ProfileSubPage? = nil
     @State private var serverDraft = ""
     @State private var displayDraft = ""
     @State private var editNameOpen = false
@@ -2724,560 +2770,19 @@ private struct IOSProfileTab: View {
     }
 
     var body: some View {
-        ScrollView(showsIndicators: false) {
-            VStack(spacing: 16) {
-                // Top-right Apple-style floating "编辑" capsule button (matching Image 2)
-                HStack {
-                    Spacer()
-                    Button {
-                        displayDraft = displayName
-                        bioDraft = user?.bio ?? ""
-                        avatarDraft = user?.avatar ?? ""
-                        editingPersonalInfo = true
-                        showPersonalInfoSheet = true
-                    } label: {
-                        Text("编辑")
-                            .font(.system(size: 14.5, weight: .medium))
-                            .foregroundStyle(qTextPrimary)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 8)
-                            .background(Color.white, in: Capsule())
-                            .shadow(color: Color.black.opacity(0.05), radius: 8, y: 2)
-                    }
-                    .buttonStyle(AppleSpringButtonStyle())
-                }
-                .padding(.top, 6)
-
-                // Centered Hero Avatar + Name + Email + Role Badge (exact Image 2 hierarchy)
-                VStack(spacing: 10) {
-                    Button {
-                        displayDraft = displayName
-                        bioDraft = user?.bio ?? ""
-                        avatarDraft = user?.avatar ?? ""
-                        editingPersonalInfo = false
-                        showPersonalInfoSheet = true
-                    } label: {
-                        ZStack {
-                            Circle()
-                                .fill(Color.white)
-                                .frame(width: 92, height: 92)
-                                .shadow(color: Color.black.opacity(0.08), radius: 16, y: 6)
-                            if let av = user?.avatar, !av.isEmpty {
-                                Text(av).font(.system(size: 42))
-                            } else {
-                                QlinkLogoView(size: 62)
-                            }
-                        }
-                    }
-                    .buttonStyle(AppleSpringButtonStyle())
-
-                    Text(displayName.isEmpty ? "Qlink" : displayName)
-                        .font(.system(size: 26, weight: .bold, design: .rounded))
-                        .foregroundStyle(qTextPrimary)
-                        .padding(.top, 2)
-
-                    HStack(spacing: 8) {
-                        Text(user?.bio?.isEmpty == false ? user!.bio! : username)
-                            .font(.system(size: 14))
-                            .foregroundStyle(qTextSecondary)
-                            .lineLimit(1)
-                        Text(user?.isAdminAccount == true ? "管理员" : "个人版")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(user?.isAdminAccount == true ? Color(red: 0.25, green: 0.34, blue: 0.48) : qTextSecondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color(red: 0.91, green: 0.93, blue: 0.96), in: Capsule())
-                    }
-                }
-                .padding(.bottom, 6)
-
-                // Card 1: 账号与安全 (single clean Apple card matching Image 2)
-                accordionCard(
-                    id: "account",
-                    icon: "person.badge.shield.checkmark",
-                    iconBg: Color(red: 0.94, green: 0.95, blue: 0.97),
-                    title: "账号与安全",
-                    subtitle: (user?.phone_verified == true || user?.email_verified == true) ? "已绑定验证" : "昵称、手机、邮箱与密码",
-                    inlineTrailingValue: (user?.phone_verified == true || user?.email_verified == true) ? "已绑定验证" : nil
-                ) {
-                    VStack(spacing: 12) {
-                        Button {
-                            displayDraft = displayName
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { editNameOpen.toggle() }
-                        } label: {
-                            HStack {
-                                Text("昵称").font(.subheadline).foregroundStyle(qTextPrimary)
-                                Spacer()
-                                Text(displayName).font(.caption).foregroundStyle(qTextSecondary)
-                                Text(editNameOpen ? "收起" : "修改").font(.caption.weight(.medium)).foregroundStyle(qBrandBlue)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        if editNameOpen {
-                            HStack(spacing: 8) {
-                                TextField("输入昵称", text: $displayDraft)
-                                    .padding(10)
-                                    .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 10))
-                                Button("保存") {
-                                    Task {
-                                        busy = true
-                                        defer { busy = false }
-                                        do {
-                                            let u = try await HubAccountClient.updateProfile(hubHttp: hubHttp, token: token, displayName: displayDraft)
-                                            onUserUpdated(u, nil)
-                                            withAnimation { editNameOpen = false }
-                                            onToast("已更新")
-                                        } catch { onToast(error.localizedDescription) }
-                                    }
-                                }
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 9)
-                                .background(qBrandBlue, in: Capsule())
-                                .disabled(busy || displayDraft.trimmingCharacters(in: .whitespaces).isEmpty)
-                            }
-                        }
-
-                        Divider()
-
-                        Button {
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                                bindChannel = bindChannel == "sms" ? nil : "sms"
-                                bindTarget = user?.phone ?? ""
-                                bindCode = ""
-                            }
-                        } label: {
-                            HStack {
-                                Text("手机号").font(.subheadline).foregroundStyle(qTextPrimary)
-                                Spacer()
-                                Text((user?.phone?.isEmpty == false) ? user!.phone! : "未绑定")
-                                    .font(.caption).foregroundStyle(qTextSecondary)
-                                Text((user?.phone_verified == true) ? "更换" : "绑定")
-                                    .font(.caption.weight(.medium)).foregroundStyle(qBrandBlue)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        Divider()
-
-                        Button {
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                                bindChannel = bindChannel == "email" ? nil : "email"
-                                bindTarget = user?.email ?? ""
-                                bindCode = ""
-                            }
-                        } label: {
-                            HStack {
-                                Text("邮箱").font(.subheadline).foregroundStyle(qTextPrimary)
-                                Spacer()
-                                Text((user?.email?.isEmpty == false) ? user!.email! : "未绑定")
-                                    .font(.caption).foregroundStyle(qTextSecondary)
-                                Text((user?.email_verified == true) ? "更换" : "绑定")
-                                    .font(.caption.weight(.medium)).foregroundStyle(qBrandBlue)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        if let ch = bindChannel {
-                            VStack(spacing: 8) {
-                                HStack(spacing: 8) {
-                                    TextField(ch == "sms" ? "手机号" : "邮箱地址", text: $bindTarget)
-                                        .textInputAutocapitalization(.never)
-                                        .autocorrectionDisabled()
-                                        .padding(10)
-                                        .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 10))
-                                    Button(bindCooldown > 0 ? "\(bindCooldown)s" : "发码") {
-                                        Task {
-                                            busy = true
-                                            defer { busy = false }
-                                            do {
-                                                _ = try await HubAccountClient.sendBindCode(hubHttp: hubHttp, token: token, target: bindTarget, channel: ch)
-                                                bindCooldown = 60
-                                                onToast("验证码已发送")
-                                            } catch { onToast(error.localizedDescription) }
-                                        }
-                                    }
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(qBrandBlue)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 9)
-                                    .background(qBrandBlueSoft, in: Capsule())
-                                    .disabled(busy || bindCooldown > 0 || bindTarget.isEmpty)
-                                }
-                                HStack(spacing: 8) {
-                                    TextField("6 位验证码", text: $bindCode)
-                                        .keyboardType(.numberPad)
-                                        .padding(10)
-                                        .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 10))
-                                    Button("确认") {
-                                        Task {
-                                            busy = true
-                                            defer { busy = false }
-                                            do {
-                                                let u = try await HubAccountClient.verifyBind(hubHttp: hubHttp, token: token, target: bindTarget, code: bindCode, channel: ch)
-                                                onUserUpdated(u, nil)
-                                                withAnimation { bindChannel = nil; bindCode = "" }
-                                                onToast("验证成功")
-                                            } catch { onToast(error.localizedDescription) }
-                                        }
-                                    }
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 9)
-                                    .background(qBrandBlue, in: Capsule())
-                                    .disabled(busy || bindCode.count != 6)
-                                }
-                            }
-                        }
-
-                        Divider()
-
-                        Button {
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { pwOpen.toggle() }
-                        } label: {
-                            HStack {
-                                Text("修改密码").font(.subheadline).foregroundStyle(qTextPrimary)
-                                Spacer()
-                                Text(pwOpen ? "收起" : "设置").font(.caption.weight(.medium)).foregroundStyle(qBrandBlue)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        if pwOpen {
-                            VStack(spacing: 8) {
-                                SecureField("当前密码", text: $curPw)
-                                    .padding(10)
-                                    .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 10))
-                                SecureField("新密码（至少 6 位）", text: $newPw)
-                                    .padding(10)
-                                    .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 10))
-                                Button("确认修改") {
-                                    Task {
-                                        busy = true
-                                        defer { busy = false }
-                                        do {
-                                            let (ntok, nusr) = try await HubAccountClient.changePassword(hubHttp: hubHttp, token: token, currentPassword: curPw, newPassword: newPw)
-                                            onUserUpdated(nusr, ntok)
-                                            curPw = ""; newPw = ""
-                                            withAnimation { pwOpen = false }
-                                            onToast("密码已修改")
-                                        } catch { onToast(error.localizedDescription) }
-                                    }
-                                }
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 40)
-                                .background(qBrandBlue, in: RoundedRectangle(cornerRadius: 11))
-                                .disabled(busy || curPw.isEmpty || newPw.count < 6)
-                            }
-                        }
-
-                        Divider()
-
-                        Button {
-                            Task {
-                                do {
-                                    try await HubAccountClient.logoutAll(hubHttp: hubHttp, token: token)
-                                    onLogout()
-                                    onToast("已下线全部设备")
-                                } catch { onToast(error.localizedDescription) }
-                            }
-                        } label: {
-                            HStack {
-                                Text("下线全部登录设备").font(.subheadline).foregroundStyle(Color.red)
-                                Spacer()
-                                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(qTextSecondary)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                // Card 2: Core Remote Preferences & Quality & Network (Grouped Apple Card matching Image 2)
-                VStack(spacing: 0) {
-                    groupedAccordionRow(
-                        id: "prefs",
-                        icon: "slider.horizontal.3",
-                        title: "远控偏好",
-                        subtitle: "网络显示、虚拟鼠标与声音"
-                    ) {
-                        VStack(spacing: 10) {
-                            Toggle("显示详细网络状态", isOn: $showHud).font(.subheadline).tint(qBrandBlue)
-                            Divider()
-                            Toggle("显示虚拟鼠标按键", isOn: $showMouseButtons).font(.subheadline).tint(qBrandBlue)
-                            Divider()
-                            Toggle("默认静音进入", isOn: $defaultMuted).font(.subheadline).tint(qBrandBlue)
-                            Divider()
-                            Toggle("双向剪贴板同步", isOn: $prefClipboardSync).font(.subheadline).tint(qBrandBlue)
-                            Divider()
-                            Toggle("保持屏幕常亮", isOn: $keepScreenAwake).font(.subheadline).tint(qBrandBlue)
-                        }
-                    }
-
-                    Divider().padding(.leading, 64)
-
-                    groupedAccordionRow(
-                        id: "quality_preset",
-                        icon: "sparkles.tv",
-                        title: "画质与性能预设",
-                        subtitle: "\(prefQualityLabel)画质 · \(prefTargetFps) FPS\(prefTrueColor ? " · 真彩" : "")"
-                    ) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text("默认画质档位").font(.caption.weight(.medium)).foregroundStyle(qTextSecondary)
-                            Picker("默认画质", selection: $prefQualityPreset) {
-                                Text("自动").tag(0)
-                                Text("流畅").tag(1)
-                                Text("高清").tag(2)
-                                Text("原画").tag(3)
-                            }
-                            .pickerStyle(.segmented)
-
-                            Text("默认帧率上限").font(.caption.weight(.medium)).foregroundStyle(qTextSecondary)
-                            Picker("默认帧率", selection: $prefTargetFps) {
-                                Text("30帧").tag(30)
-                                Text("60帧").tag(60)
-                                Text("90帧").tag(90)
-                                Text("144帧").tag(144)
-                            }
-                            .pickerStyle(.segmented)
-
-                            Divider()
-                            Toggle("默认开启真彩模式 (4:4:4)", isOn: $prefTrueColor)
-                                .font(.subheadline)
-                                .tint(qBrandBlue)
-                            Text("预设将在下次发起远程控制时自动生效，会话内也可随时在工具栏调整。")
-                                .font(.caption2)
-                                .foregroundStyle(qTextSecondary)
-                        }
-                    }
-
-                    Divider().padding(.leading, 64)
-
-                    groupedAccordionRow(
-                        id: "network",
-                        icon: "globe",
-                        title: "网络与本机",
-                        subtitle: health != nil ? "节点在线 · \(health!.latencyMs) ms" : "直连与 P2P 优先"
-                    ) {
-                        VStack(alignment: .leading, spacing: 11) {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("服务器节点").font(.subheadline).foregroundStyle(qTextPrimary)
-                                    if let health {
-                                        Text("在线 · \(health.latencyMs) ms").font(.caption).foregroundStyle(Color(red: 0.08, green: 0.50, blue: 0.24))
-                                    } else if user?.isAdminAccount != true {
-                                        Text("官方加速节点 · P2P 优先").font(.caption).foregroundStyle(qTextSecondary)
-                                    }
-                                }
-                                Spacer()
-                                Button("测速") {
-                                    Task {
-                                        do {
-                                            let h = try await HubAccountClient.health(hubHttp: hubHttp)
-                                            health = h
-                                            onToast("节点在线，延迟 \(h.latencyMs) ms")
-                                        } catch { onToast("节点连接失败") }
-                                    }
-                                }
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(qBrandBlue)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(qBrandBlueSoft, in: Capsule())
-
-                                // Req 9: Only administrator (3347567186@qq.com) can view or modify server node URL
-                                if user?.isAdminAccount == true {
-                                    Button(serverOpen ? "收起" : "编辑") {
-                                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { serverOpen.toggle() }
-                                    }
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(qTextSecondary)
-                                }
-                            }
-
-                            if serverOpen && user?.isAdminAccount == true {
-                                TextField("https://8.156.41.13", text: $serverDraft)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                    .padding(10)
-                                    .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 10))
-                                HStack {
-                                    Button("默认") { serverDraft = HubAccountClient.defaultHubHttp }
-                                        .font(.caption)
-                                        .foregroundStyle(qBrandBlue)
-                                    Spacer()
-                                    Button("保存") {
-                                        hubHttp = serverDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                                        withAnimation { serverOpen = false }
-                                        onSavedHub()
-                                    }
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 7)
-                                    .background(qBrandBlue, in: Capsule())
-                                }
-                            }
-
-                            Divider()
-                            row("本机名称", UIDevice.current.name)
-                            Divider()
-                            Button {
-                                if !localDeviceId.isEmpty {
-                                    UIPasteboard.general.string = localDeviceId
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    onToast("已复制设备标识")
-                                }
-                            } label: {
-                                row("设备标识", localDeviceId.isEmpty ? "---" : localDeviceId)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
-
-                // Card 3: Mobile Utilities (QR Auth / Touch Guide / Cache / About)
-                VStack(spacing: 0) {
-                    Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        onScanQr()
-                    } label: {
-                        HStack(spacing: 14) {
-                            Image(systemName: "qrcode.viewfinder")
-                                .font(.system(size: 16.5, weight: .medium))
-                                .foregroundStyle(qTextPrimary)
-                                .frame(width: 38, height: 38)
-                                .background(Color(red: 0.94, green: 0.95, blue: 0.97), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("扫码授权登录")
-                                    .font(.system(size: 15.5, weight: .semibold))
-                                    .foregroundStyle(qTextPrimary)
-                                Text("快速扫描电脑端二维码完成安全登录")
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(qTextSecondary)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(Color(white: 0.68))
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 14)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-
-                    Divider().padding(.leading, 64)
-
-                    groupedAccordionRow(
-                        id: "gestures",
-                        icon: "hand.point.up.left",
-                        title: "操控与手势指南",
-                        subtitle: "单指点击、双指右键、双指缩放与滚动"
-                    ) {
-                        VStack(alignment: .leading, spacing: 9) {
-                            row("单指轻点", "鼠标左键单击")
-                            Divider()
-                            row("双指轻点 / 长按", "鼠标右键菜单")
-                            Divider()
-                            row("双指上下滑动", "页面平滑滚轮")
-                            Divider()
-                            row("双指捏合", "自由缩放远端画面")
-                            Divider()
-                            row("画质 → 使用中转改善网络", "优先辅助 P2P 打洞提速，仅本局生效")
-                        }
-                    }
-
-                    Divider().padding(.leading, 64)
-
-                    groupedAccordionRow(
-                        id: "storage",
-                        icon: "internaldrive",
-                        title: "缓存与存储管理",
-                        subtitle: "临时下载与运行缓存",
-                        inlineTrailingValue: cacheSizeText
-                    ) {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("临时文件占用：\(cacheSizeText)")
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(qTextPrimary)
-                                Text("清理不会影响账号登录状态与远控偏好设置。")
-                                    .font(.caption)
-                                    .foregroundStyle(qTextSecondary)
-                            }
-                            Spacer()
-                            Button("一键清理") { clearTempCache() }
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(qBrandBlue, in: Capsule())
-                        }
-                    }
-
-                    Divider().padding(.leading, 64)
-
-                    groupedAccordionRow(
-                        id: "about",
-                        icon: "info.circle",
-                        title: "关于 Qlink",
-                        subtitle: "端到端加密 · QUIC + RS-FEC 低延迟引擎",
-                        inlineTrailingValue: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.5")"
-                    ) {
-                        VStack(alignment: .leading, spacing: 9) {
-                            row("客户端版本", "iOS v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.5")")
-                            Divider()
-                            row("系统环境", "iOS \(UIDevice.current.systemVersion)")
-                            Divider()
-                            row("加密协议", "Ed25519 + TLS 1.3 QUIC")
-                            Divider()
-                            row("网络架构", "LAN / IPv6 / P2P 打洞 / 中转热备")
-                        }
-                    }
-                }
-                .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
-
-                // Independent Clean Logout Capsule Card (matching Image 2)
-                Button {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    showLogoutConfirm = true
-                } label: {
-                    Text("退出登录")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(Color(red: 0.78, green: 0.22, blue: 0.20))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 54)
-                        .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                        .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
-                }
-                .buttonStyle(AppleSpringButtonStyle())
-                .padding(.top, 2)
+        ZStack {
+            if let page = activeSubPage {
+                profileSubPageView(page)
+                    .transition(.asymmetric(
+                        insertion: .move(edge: .trailing).combined(with: .opacity),
+                        removal: .move(edge: .trailing).combined(with: .opacity)
+                    ))
+            } else {
+                profileMainView
+                    .transition(.opacity)
             }
-            .padding(.horizontal, 18)
-            .padding(.bottom, 28)
         }
+        .animation(.spring(response: 0.30, dampingFraction: 0.88), value: activeSubPage)
         .onAppear {
             serverDraft = hubHttp
             computeCacheSize()
@@ -3417,11 +2922,6 @@ private struct IOSProfileTab: View {
                                 Text(user?.email?.isEmpty == false ? user!.email! : "未绑定").foregroundStyle(qTextPrimary)
                             }
                             HStack {
-                                Text("绑定手机").foregroundStyle(qTextSecondary)
-                                Spacer()
-                                Text(user?.phone?.isEmpty == false ? user!.phone! : "未绑定").foregroundStyle(qTextPrimary)
-                            }
-                            HStack {
                                 Text("个性签名").foregroundStyle(qTextSecondary)
                                 Spacer()
                                 Text(user?.bio?.isEmpty == false ? user!.bio! : "未设置")
@@ -3480,134 +2980,650 @@ private struct IOSProfileTab: View {
         }
     }
 
-    @ViewBuilder
-    private func accordionCard<Content: View>(
-        id: String,
-        icon: String,
-        iconBg: Color,
-        title: String,
-        subtitle: String,
-        inlineTrailingValue: String? = nil,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        let isOpen = openSection == id
-        VStack(spacing: 0) {
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-                    openSection = isOpen ? nil : id
-                }
-            } label: {
-                HStack(spacing: 14) {
-                    Image(systemName: icon)
-                        .font(.system(size: 16.5, weight: .medium))
-                        .foregroundStyle(qTextPrimary)
-                        .frame(width: 38, height: 38)
-                        .background(iconBg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(title)
-                            .font(.system(size: 15.5, weight: .semibold))
+    private var profileMainView: some View {
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 16) {
+                // Top-right Apple-style floating "编辑" capsule button
+                HStack {
+                    Spacer()
+                    Button {
+                        displayDraft = displayName
+                        bioDraft = user?.bio ?? ""
+                        avatarDraft = user?.avatar ?? ""
+                        editingPersonalInfo = true
+                        showPersonalInfoSheet = true
+                    } label: {
+                        Text("编辑")
+                            .font(.system(size: 14.5, weight: .medium))
                             .foregroundStyle(qTextPrimary)
-                        if inlineTrailingValue == nil {
-                            Text(subtitle)
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(qTextSecondary)
-                                .lineLimit(1)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 8)
+                            .background(Color.white, in: Capsule())
+                            .shadow(color: Color.black.opacity(0.05), radius: 8, y: 2)
+                    }
+                    .buttonStyle(AppleSpringButtonStyle())
+                }
+                .padding(.top, 6)
+
+                // Centered Hero Avatar + Name + Email + Role Badge
+                VStack(spacing: 10) {
+                    Button {
+                        displayDraft = displayName
+                        bioDraft = user?.bio ?? ""
+                        avatarDraft = user?.avatar ?? ""
+                        editingPersonalInfo = false
+                        showPersonalInfoSheet = true
+                    } label: {
+                        ZStack {
+                            Circle()
+                                .fill(Color.white)
+                                .frame(width: 92, height: 92)
+                                .shadow(color: Color.black.opacity(0.08), radius: 16, y: 6)
+                            if let av = user?.avatar, !av.isEmpty {
+                                Text(av).font(.system(size: 42))
+                            } else {
+                                QlinkLogoView(size: 62)
+                            }
                         }
                     }
-                    Spacer(minLength: 8)
-                    if let val = inlineTrailingValue {
-                        Text(val)
+                    .buttonStyle(AppleSpringButtonStyle())
+
+                    Text(displayName.isEmpty ? "Qlink" : displayName)
+                        .font(.system(size: 26, weight: .bold, design: .rounded))
+                        .foregroundStyle(qTextPrimary)
+                        .padding(.top, 2)
+
+                    HStack(spacing: 8) {
+                        Text(user?.bio?.isEmpty == false ? user!.bio! : username)
                             .font(.system(size: 14))
                             .foregroundStyle(qTextSecondary)
                             .lineLimit(1)
+                        Text(user?.isAdminAccount == true ? "管理员" : "个人版")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(user?.isAdminAccount == true ? Color(red: 0.25, green: 0.34, blue: 0.48) : qTextSecondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color(red: 0.91, green: 0.93, blue: 0.96), in: Capsule())
                     }
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(Color(white: 0.68))
-                        .rotationEffect(.degrees(isOpen ? 90 : 0))
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+                .padding(.bottom, 6)
 
-            if isOpen {
-                VStack(spacing: 0) {
-                    Divider().padding(.horizontal, 16)
-                    content()
-                        .padding(16)
+                // Card 1: 账号与安全 (opens dedicated secondary page)
+                navEntryCard(
+                    icon: "person.badge.shield.checkmark",
+                    title: "账号与安全",
+                    subtitle: user?.email_verified == true ? nil : "昵称、邮箱验证与密码",
+                    trailingValue: user?.email_verified == true ? "已绑定验证" : nil
+                ) {
+                    activeSubPage = .account
                 }
-                .transition(.opacity.combined(with: .move(edge: .top)))
+
+                // Card 2: Core Remote Preferences & Quality & Network (Grouped Apple Card)
+                VStack(spacing: 0) {
+                    navEntryRow(
+                        icon: "slider.horizontal.3",
+                        title: "远控偏好",
+                        subtitle: "网络显示、虚拟鼠标与声音"
+                    ) { activeSubPage = .prefs }
+
+                    Divider().padding(.leading, 64)
+
+                    navEntryRow(
+                        icon: "sparkles.tv",
+                        title: "画质与性能预设",
+                        subtitle: "\(prefQualityLabel)画质 · \(prefTargetFps) FPS\(prefTrueColor ? " · 真彩" : "")"
+                    ) { activeSubPage = .qualityPreset }
+
+                    Divider().padding(.leading, 64)
+
+                    navEntryRow(
+                        icon: "globe",
+                        title: "网络与本机",
+                        subtitle: health != nil ? "节点在线 · \(health!.latencyMs) ms" : "直连与 P2P 优先"
+                    ) { activeSubPage = .network }
+                }
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+
+                // Card 3: Mobile Utilities (QR Auth / Touch Guide / Cache / About)
+                VStack(spacing: 0) {
+                    navEntryRow(
+                        icon: "qrcode.viewfinder",
+                        title: "扫码授权登录",
+                        subtitle: "快速扫描电脑端二维码完成安全登录"
+                    ) { onScanQr() }
+
+                    Divider().padding(.leading, 64)
+
+                    navEntryRow(
+                        icon: "hand.point.up.left",
+                        title: "操控与手势指南",
+                        subtitle: "单指点击、双指右键、双指缩放与滚动"
+                    ) { activeSubPage = .gestures }
+
+                    Divider().padding(.leading, 64)
+
+                    navEntryRow(
+                        icon: "internaldrive",
+                        title: "缓存与存储管理",
+                        subtitle: "临时下载与运行缓存",
+                        trailingValue: cacheSizeText
+                    ) { activeSubPage = .storage }
+
+                    Divider().padding(.leading, 64)
+
+                    navEntryRow(
+                        icon: "info.circle",
+                        title: "关于 Qlink",
+                        subtitle: "端到端加密 · QUIC + RS-FEC 低延迟引擎",
+                        trailingValue: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.6")"
+                    ) { activeSubPage = .about }
+                }
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+
+                // Independent Clean Logout Capsule Card
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    showLogoutConfirm = true
+                } label: {
+                    Text("退出登录")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.78, green: 0.22, blue: 0.20))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 54)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+                }
+                .buttonStyle(AppleSpringButtonStyle())
+                .padding(.top, 2)
             }
+            .padding(.horizontal, 18)
+            .padding(.bottom, 28)
         }
-        .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
     }
 
     @ViewBuilder
-    private func groupedAccordionRow<Content: View>(
-        id: String,
+    private func profileSubPageView(_ page: ProfileSubPage) -> some View {
+        VStack(spacing: 0) {
+            // Unified Qlink Secondary Navigation Top Bar
+            HStack {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    activeSubPage = nil
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text("返回")
+                            .font(.system(size: 15, weight: .medium))
+                    }
+                    .foregroundStyle(qTextPrimary)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
+                    .background(Color.white, in: Capsule())
+                    .shadow(color: Color.black.opacity(0.05), radius: 8, y: 2)
+                }
+                .buttonStyle(AppleSpringButtonStyle())
+
+                Spacer()
+
+                Text(page.title)
+                    .font(.system(size: 17, weight: .bold, design: .rounded))
+                    .foregroundStyle(qTextPrimary)
+
+                Spacer()
+
+                // Balance spacing for centered title
+                Color.clear.frame(width: 66, height: 34)
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 8)
+            .padding(.bottom, 12)
+
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 16) {
+                    switch page {
+                    case .account:
+                        subPageCard {
+                            VStack(spacing: 12) {
+                                Button {
+                                    displayDraft = displayName
+                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { editNameOpen.toggle() }
+                                } label: {
+                                    HStack {
+                                        Text("昵称").font(.subheadline).foregroundStyle(qTextPrimary)
+                                        Spacer()
+                                        Text(displayName).font(.caption).foregroundStyle(qTextSecondary)
+                                        Text(editNameOpen ? "收起" : "修改").font(.caption.weight(.medium)).foregroundStyle(qBrandBlue)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if editNameOpen {
+                                    HStack(spacing: 8) {
+                                        TextField("输入昵称", text: $displayDraft)
+                                            .padding(10)
+                                            .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 10))
+                                        Button("保存") {
+                                            Task {
+                                                busy = true
+                                                defer { busy = false }
+                                                do {
+                                                    let u = try await HubAccountClient.updateProfile(hubHttp: hubHttp, token: token, displayName: displayDraft)
+                                                    onUserUpdated(u, nil)
+                                                    withAnimation { editNameOpen = false }
+                                                    onToast("已更新")
+                                                } catch { onToast(error.localizedDescription) }
+                                            }
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 9)
+                                        .background(qBrandBlue, in: Capsule())
+                                        .disabled(busy || displayDraft.trimmingCharacters(in: .whitespaces).isEmpty)
+                                    }
+                                }
+
+                                Divider()
+
+                                Button {
+                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                                        bindChannel = bindChannel == "email" ? nil : "email"
+                                        bindTarget = user?.email ?? ""
+                                        bindCode = ""
+                                    }
+                                } label: {
+                                    HStack {
+                                        Text("邮箱").font(.subheadline).foregroundStyle(qTextPrimary)
+                                        Spacer()
+                                        Text((user?.email?.isEmpty == false) ? user!.email! : "未绑定")
+                                            .font(.caption).foregroundStyle(qTextSecondary)
+                                        Text((user?.email_verified == true) ? "更换" : "绑定")
+                                            .font(.caption.weight(.medium)).foregroundStyle(qBrandBlue)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if bindChannel == "email" {
+                                    VStack(spacing: 8) {
+                                        HStack(spacing: 8) {
+                                            TextField("邮箱地址", text: $bindTarget)
+                                                .textInputAutocapitalization(.never)
+                                                .autocorrectionDisabled()
+                                                .keyboardType(.emailAddress)
+                                                .padding(10)
+                                                .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 10))
+                                            Button(bindCooldown > 0 ? "\(bindCooldown)s" : "发码") {
+                                                Task {
+                                                    busy = true
+                                                    defer { busy = false }
+                                                    do {
+                                                        _ = try await HubAccountClient.sendBindCode(hubHttp: hubHttp, token: token, target: bindTarget, channel: "email")
+                                                        bindCooldown = 60
+                                                        onToast("验证码已发送至邮箱")
+                                                    } catch { onToast(error.localizedDescription) }
+                                                }
+                                            }
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(qBrandBlue)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 9)
+                                            .background(qBrandBlueSoft, in: Capsule())
+                                            .disabled(busy || bindCooldown > 0 || bindTarget.isEmpty)
+                                        }
+                                        HStack(spacing: 8) {
+                                            TextField("6 位验证码", text: $bindCode)
+                                                .keyboardType(.numberPad)
+                                                .padding(10)
+                                                .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 10))
+                                            Button("确认") {
+                                                Task {
+                                                    busy = true
+                                                    defer { busy = false }
+                                                    do {
+                                                        let u = try await HubAccountClient.verifyBind(hubHttp: hubHttp, token: token, target: bindTarget, code: bindCode, channel: "email")
+                                                        onUserUpdated(u, nil)
+                                                        withAnimation { bindChannel = nil; bindCode = "" }
+                                                        onToast("邮箱验证成功")
+                                                    } catch { onToast(error.localizedDescription) }
+                                                }
+                                            }
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 9)
+                                            .background(qBrandBlue, in: Capsule())
+                                            .disabled(busy || bindCode.count != 6)
+                                        }
+                                    }
+                                }
+
+                                Divider()
+
+                                Button {
+                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { pwOpen.toggle() }
+                                } label: {
+                                    HStack {
+                                        Text("修改密码").font(.subheadline).foregroundStyle(qTextPrimary)
+                                        Spacer()
+                                        Text(pwOpen ? "收起" : "设置").font(.caption.weight(.medium)).foregroundStyle(qBrandBlue)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if pwOpen {
+                                    VStack(spacing: 8) {
+                                        SecureField("当前密码", text: $curPw)
+                                            .padding(10)
+                                            .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 10))
+                                        SecureField("新密码（至少 6 位）", text: $newPw)
+                                            .padding(10)
+                                            .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 10))
+                                        Button("确认修改") {
+                                            Task {
+                                                busy = true
+                                                defer { busy = false }
+                                                do {
+                                                    let (ntok, nusr) = try await HubAccountClient.changePassword(hubHttp: hubHttp, token: token, currentPassword: curPw, newPassword: newPw)
+                                                    onUserUpdated(nusr, ntok)
+                                                    curPw = ""; newPw = ""
+                                                    withAnimation { pwOpen = false }
+                                                    onToast("密码已修改")
+                                                } catch { onToast(error.localizedDescription) }
+                                            }
+                                        }
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 40)
+                                        .background(qBrandBlue, in: RoundedRectangle(cornerRadius: 11))
+                                        .disabled(busy || curPw.isEmpty || newPw.count < 6)
+                                    }
+                                }
+                            }
+                        }
+
+                        subPageCard {
+                            Button {
+                                Task {
+                                    do {
+                                        try await HubAccountClient.logoutAll(hubHttp: hubHttp, token: token)
+                                        onLogout()
+                                        onToast("已下线全部设备")
+                                    } catch { onToast(error.localizedDescription) }
+                                }
+                            } label: {
+                                HStack {
+                                    Text("下线全部登录设备").font(.subheadline.weight(.medium)).foregroundStyle(Color.red)
+                                    Spacer()
+                                    Image(systemName: "chevron.right").font(.caption2).foregroundStyle(qTextSecondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                    case .prefs:
+                        subPageCard {
+                            VStack(spacing: 12) {
+                                Toggle("显示详细网络状态", isOn: $showHud).font(.subheadline).tint(qBrandBlue)
+                                Divider()
+                                Toggle("显示虚拟鼠标按键", isOn: $showMouseButtons).font(.subheadline).tint(qBrandBlue)
+                                Divider()
+                                Toggle("默认静音进入", isOn: $defaultMuted).font(.subheadline).tint(qBrandBlue)
+                                Divider()
+                                Toggle("双向剪贴板同步", isOn: $prefClipboardSync).font(.subheadline).tint(qBrandBlue)
+                                Divider()
+                                Toggle("保持屏幕常亮", isOn: $keepScreenAwake).font(.subheadline).tint(qBrandBlue)
+                            }
+                        }
+
+                    case .qualityPreset:
+                        subPageCard {
+                            VStack(alignment: .leading, spacing: 14) {
+                                Text("默认画质档位").font(.caption.weight(.semibold)).foregroundStyle(qTextSecondary)
+                                Picker("默认画质", selection: $prefQualityPreset) {
+                                    Text("自动").tag(0)
+                                    Text("流畅").tag(1)
+                                    Text("高清").tag(2)
+                                    Text("原画").tag(3)
+                                }
+                                .pickerStyle(.segmented)
+
+                                Text("默认帧率上限").font(.caption.weight(.semibold)).foregroundStyle(qTextSecondary)
+                                Picker("默认帧率", selection: $prefTargetFps) {
+                                    Text("30帧").tag(30)
+                                    Text("60帧").tag(60)
+                                    Text("90帧").tag(90)
+                                    Text("144帧").tag(144)
+                                }
+                                .pickerStyle(.segmented)
+
+                                Divider()
+                                Toggle("默认开启真彩模式 (4:4:4)", isOn: $prefTrueColor)
+                                    .font(.subheadline)
+                                    .tint(qBrandBlue)
+                                Text("预设将在下次发起远程控制时自动生效，会话内也可随时在工具栏调整。")
+                                    .font(.caption)
+                                    .foregroundStyle(qTextSecondary)
+                            }
+                        }
+
+                    case .network:
+                        subPageCard {
+                            VStack(alignment: .leading, spacing: 12) {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("服务器节点").font(.subheadline.weight(.medium)).foregroundStyle(qTextPrimary)
+                                        if let health {
+                                            Text("在线 · \(health.latencyMs) ms").font(.caption).foregroundStyle(Color(red: 0.08, green: 0.50, blue: 0.24))
+                                        } else if user?.isAdminAccount != true {
+                                            Text("官方加速节点 · P2P 优先").font(.caption).foregroundStyle(qTextSecondary)
+                                        }
+                                    }
+                                    Spacer()
+                                    Button("测速") {
+                                        Task {
+                                            do {
+                                                let h = try await HubAccountClient.health(hubHttp: hubHttp)
+                                                health = h
+                                                onToast("节点在线，延迟 \(h.latencyMs) ms")
+                                            } catch { onToast("节点连接失败") }
+                                        }
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(qBrandBlue)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(qBrandBlueSoft, in: Capsule())
+
+                                    if user?.isAdminAccount == true {
+                                        Button(serverOpen ? "收起" : "编辑") {
+                                            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { serverOpen.toggle() }
+                                        }
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(qTextSecondary)
+                                    }
+                                }
+
+                                if serverOpen && user?.isAdminAccount == true {
+                                    TextField("https://8.156.41.13", text: $serverDraft)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                        .padding(10)
+                                        .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 10))
+                                    HStack {
+                                        Button("默认") { serverDraft = HubAccountClient.defaultHubHttp }
+                                            .font(.caption)
+                                            .foregroundStyle(qBrandBlue)
+                                        Spacer()
+                                        Button("保存") {
+                                            hubHttp = serverDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                                            withAnimation { serverOpen = false }
+                                            onSavedHub()
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 7)
+                                        .background(qBrandBlue, in: Capsule())
+                                    }
+                                }
+
+                                Divider()
+                                row("本机名称", UIDevice.current.name)
+                                Divider()
+                                Button {
+                                    if !localDeviceId.isEmpty {
+                                        UIPasteboard.general.string = localDeviceId
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        onToast("已复制设备标识")
+                                    }
+                                } label: {
+                                    row("设备标识", localDeviceId.isEmpty ? "---" : localDeviceId)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                    case .gestures:
+                        subPageCard {
+                            VStack(alignment: .leading, spacing: 11) {
+                                row("单指轻点", "鼠标左键单击")
+                                Divider()
+                                row("双指轻点 / 长按", "鼠标右键菜单")
+                                Divider()
+                                row("双指上下滑动", "页面平滑滚轮")
+                                Divider()
+                                row("双指捏合", "自由缩放远端画面")
+                                Divider()
+                                row("画质 → 使用中转改善网络", "优先辅助 P2P 打洞提速，仅本局生效")
+                            }
+                        }
+
+                    case .storage:
+                        subPageCard {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("临时文件占用：\(cacheSizeText)")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(qTextPrimary)
+                                    Text("清理不会影响账号登录状态与远控偏好设置。")
+                                        .font(.caption)
+                                        .foregroundStyle(qTextSecondary)
+                                }
+                                Spacer()
+                                Button("一键清理") { clearTempCache() }
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(qBrandBlue, in: Capsule())
+                            }
+                        }
+
+                    case .about:
+                        subPageCard {
+                            VStack(alignment: .leading, spacing: 11) {
+                                row("客户端版本", "iOS v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.6")")
+                                Divider()
+                                row("系统环境", "iOS \(UIDevice.current.systemVersion)")
+                                Divider()
+                                row("加密协议", "Ed25519 + TLS 1.3 QUIC")
+                                Divider()
+                                row("网络架构", "LAN / IPv6 / P2P 打洞 / 中转热备")
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 28)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func subPageCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+    }
+
+    @ViewBuilder
+    private func navEntryCard(
         icon: String,
         title: String,
-        subtitle: String,
-        inlineTrailingValue: String? = nil,
-        @ViewBuilder content: () -> Content
+        subtitle: String? = nil,
+        trailingValue: String? = nil,
+        action: @escaping () -> Void
     ) -> some View {
-        let isOpen = openSection == id
-        VStack(spacing: 0) {
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-                    openSection = isOpen ? nil : id
-                }
-            } label: {
-                HStack(spacing: 14) {
-                    Image(systemName: icon)
-                        .font(.system(size: 16.5, weight: .medium))
+        navEntryRow(icon: icon, title: title, subtitle: subtitle, trailingValue: trailingValue, action: action)
+            .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+    }
+
+    @ViewBuilder
+    private func navEntryRow(
+        icon: String,
+        title: String,
+        subtitle: String? = nil,
+        trailingValue: String? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            action()
+        } label: {
+            HStack(spacing: 14) {
+                Image(systemName: icon)
+                    .font(.system(size: 16.5, weight: .medium))
+                    .foregroundStyle(qTextPrimary)
+                    .frame(width: 38, height: 38)
+                    .background(Color(red: 0.94, green: 0.95, blue: 0.97), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 15.5, weight: .semibold))
                         .foregroundStyle(qTextPrimary)
-                        .frame(width: 38, height: 38)
-                        .background(Color(red: 0.94, green: 0.95, blue: 0.97), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(title)
-                            .font(.system(size: 15.5, weight: .semibold))
-                            .foregroundStyle(qTextPrimary)
-                        Text(subtitle)
+                    if let sub = subtitle, !sub.isEmpty {
+                        Text(sub)
                             .font(.system(size: 12.5))
                             .foregroundStyle(qTextSecondary)
                             .lineLimit(1)
                     }
-                    Spacer(minLength: 8)
-                    if let val = inlineTrailingValue {
-                        Text(val)
-                            .font(.system(size: 13.5))
-                            .foregroundStyle(qTextSecondary)
-                            .lineLimit(1)
-                    }
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(Color(white: 0.68))
-                        .rotationEffect(.degrees(isOpen ? 90 : 0))
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if isOpen {
-                VStack(spacing: 0) {
-                    Divider().padding(.horizontal, 16)
-                    content()
-                        .padding(16)
+                Spacer(minLength: 8)
+                if let val = trailingValue {
+                    Text(val)
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(qTextSecondary)
+                        .lineLimit(1)
                 }
-                .transition(.opacity.combined(with: .move(edge: .top)))
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Color(white: 0.68))
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 
     private func row(_ k: String, _ v: String) -> some View {

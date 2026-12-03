@@ -14,10 +14,28 @@
 
 use qlink_proto::control::{ControlRoleRequest, ControlRoleUpdate, SessionRole};
 use qlink_tools::SessionToolPermissions;
+use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct HostSessionSummary {
+    pub session_id: String,
+    pub viewer_device_id: String,
+    pub sender_name: String,
+    pub same_account: bool,
+    pub connected_at_ms: u64,
+}
 
 struct SessionRecord {
     #[allow(dead_code)]
@@ -25,6 +43,7 @@ struct SessionRecord {
     viewer_device_id: String,
     sender_name: String,
     same_account: bool,
+    connected_at_ms: u64,
     role: SessionRole,
     perms: Arc<SessionToolPermissions>,
     role_tx: watch::Sender<ControlRoleUpdate>,
@@ -72,6 +91,7 @@ impl HostSessionHub {
     /// 1. Replaces any stale zombie session from the **same** `viewer_device_id` (`NET-10` <10ms release).
     /// 2. Allows **different** devices to coexist concurrently (1 Controller + N Viewers, `INP-15`/`COMBO-03`).
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn join_session(
         &self,
         session_id: String,
@@ -134,6 +154,7 @@ impl HostSessionHub {
                     viewer_device_id,
                     sender_name,
                     same_account,
+                    connected_at_ms: now_unix_ms(),
                     role: assign_role,
                     perms,
                     role_tx,
@@ -161,6 +182,224 @@ impl HostSessionHub {
             }
         }
         (my_update, rx)
+    }
+
+    /// Returns an active session owned by a DIFFERENT `viewer_device_id`, if any.
+    pub fn active_other_viewer(&self, viewer_device_id: &str) -> Option<HostSessionSummary> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.sessions
+            .values()
+            .find(|rec| rec.viewer_device_id != viewer_device_id)
+            .map(|rec| HostSessionSummary {
+                session_id: rec.session_id.clone(),
+                viewer_device_id: rec.viewer_device_id.clone(),
+                sender_name: rec.sender_name.clone(),
+                same_account: rec.same_account,
+                connected_at_ms: rec.connected_at_ms,
+            })
+    }
+
+    /// Strict 1-to-1 exclusive join (zero multi-viewer / hijack backdoor):
+    /// - Same `viewer_device_id` reconnecting cleanly replaces its own stale session.
+    /// - ANY different `viewer_device_id` while another session is active is immediately rejected!
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_join_exclusive(
+        &self,
+        session_id: String,
+        viewer_device_id: String,
+        sender_name: String,
+        same_account: bool,
+        requested_role: SessionRole,
+        perms: Arc<SessionToolPermissions>,
+        on_demote: Arc<dyn Fn() + Send + Sync>,
+        stop_flag: Arc<std::sync::atomic::AtomicBool>,
+        close_handle: Option<qlink_core::host::HostPeerCloseHandle>,
+    ) -> Result<(ControlRoleUpdate, watch::Receiver<ControlRoleUpdate>), HostSessionSummary> {
+        let mut stale_to_close: Vec<(
+            Arc<std::sync::atomic::AtomicBool>,
+            Option<qlink_core::host::HostPeerCloseHandle>,
+            Arc<dyn Fn() + Send + Sync>,
+        )> = Vec::new();
+        let outcome = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+
+            // Reject ANY different device while a remote session is already active (strict 1-to-1!)
+            if let Some(other) = g
+                .sessions
+                .values()
+                .find(|rec| rec.viewer_device_id != viewer_device_id)
+            {
+                return Err(HostSessionSummary {
+                    session_id: other.session_id.clone(),
+                    viewer_device_id: other.viewer_device_id.clone(),
+                    sender_name: other.sender_name.clone(),
+                    same_account: other.same_account,
+                    connected_at_ms: other.connected_at_ms,
+                });
+            }
+
+            // Preempt any stale session from the exact same `viewer_device_id` (reconnect / relay toggle)
+            let stale_sids: Vec<String> = g
+                .sessions
+                .iter()
+                .filter(|(sid, rec)| rec.viewer_device_id == viewer_device_id && *sid != &session_id)
+                .map(|(sid, _)| sid.clone())
+                .collect();
+            let preserved_connected_at = stale_sids
+                .iter()
+                .filter_map(|sid| g.sessions.get(sid).map(|r| r.connected_at_ms))
+                .min();
+            for old_sid in stale_sids {
+                if let Some(old) = g.sessions.remove(&old_sid) {
+                    if g.controller_session_id.as_deref() == Some(old_sid.as_str()) {
+                        g.controller_session_id = None;
+                    }
+                    old.perms.set_controller(false);
+                    stale_to_close.push((old.stop_flag, old.close_handle, old.on_demote));
+                }
+            }
+
+            let assign_role = if requested_role == SessionRole::Viewer {
+                SessionRole::Viewer
+            } else {
+                g.lease_epoch = g.lease_epoch.saturating_add(1);
+                g.controller_session_id = Some(session_id.clone());
+                SessionRole::Controller
+            };
+            perms.set_controller(assign_role == SessionRole::Controller);
+
+            let placeholder = ControlRoleUpdate {
+                role: assign_role as i32,
+                controller_device_id: String::new(),
+                controller_name: String::new(),
+                viewer_count: 0,
+                lease_epoch: g.lease_epoch,
+                reason: "joined".into(),
+            };
+            let (role_tx, role_rx) = watch::channel(placeholder);
+
+            g.sessions.insert(
+                session_id.clone(),
+                SessionRecord {
+                    session_id: session_id.clone(),
+                    viewer_device_id,
+                    sender_name,
+                    same_account,
+                    connected_at_ms: preserved_connected_at.unwrap_or_else(now_unix_ms),
+                    role: assign_role,
+                    perms,
+                    role_tx,
+                    on_demote,
+                    stop_flag,
+                    close_handle,
+                },
+            );
+
+            Self::broadcast_locked(&g, "session_joined");
+            let mine = g
+                .sessions
+                .get(&session_id)
+                .map(|s| s.role_tx.borrow().clone())
+                .unwrap();
+            (mine, role_rx)
+        };
+
+        for (old_stop, old_close, old_demote) in stale_to_close {
+            old_demote();
+            old_stop.store(true, Ordering::Release);
+            if let Some(h) = old_close {
+                h.close(b"replaced by newer session");
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Snapshot of all live incoming remote sessions for Host UI ("本机被控中").
+    pub fn active_sessions_snapshot(&self) -> Vec<HostSessionSummary> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<HostSessionSummary> = g
+            .sessions
+            .values()
+            .map(|rec| HostSessionSummary {
+                session_id: rec.session_id.clone(),
+                viewer_device_id: rec.viewer_device_id.clone(),
+                sender_name: rec.sender_name.clone(),
+                same_account: rec.same_account,
+                connected_at_ms: rec.connected_at_ms,
+            })
+            .collect();
+        out.sort_by_key(|s| s.connected_at_ms);
+        out
+    }
+
+    /// Immediately severs ALL active incoming remote sessions (host-side "断开所有远控").
+    pub fn disconnect_all(&self) -> usize {
+        let mut to_close: Vec<(
+            Arc<std::sync::atomic::AtomicBool>,
+            Option<qlink_core::host::HostPeerCloseHandle>,
+            Arc<dyn Fn() + Send + Sync>,
+        )> = Vec::new();
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<String> = g.sessions.keys().cloned().collect();
+            for sid in keys {
+                if let Some(old) = g.sessions.remove(&sid) {
+                    old.perms.set_controller(false);
+                    to_close.push((old.stop_flag, old.close_handle, old.on_demote));
+                }
+            }
+            if !to_close.is_empty() {
+                g.controller_session_id = None;
+                g.lease_epoch = g.lease_epoch.saturating_add(1);
+            }
+        }
+        let count = to_close.len();
+        for (stop, close_h, demote) in to_close {
+            demote();
+            stop.store(true, Ordering::Release);
+            if let Some(h) = close_h {
+                h.close(b"disconnected by host");
+            }
+        }
+        count
+    }
+
+    /// Immediately severs active remote session(s) for a specific `viewer_device_id`.
+    pub fn disconnect_viewer(&self, viewer_device_id: &str) -> bool {
+        let mut to_close: Vec<(
+            Arc<std::sync::atomic::AtomicBool>,
+            Option<qlink_core::host::HostPeerCloseHandle>,
+            Arc<dyn Fn() + Send + Sync>,
+        )> = Vec::new();
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let sids: Vec<String> = g
+                .sessions
+                .iter()
+                .filter(|(_, rec)| rec.viewer_device_id == viewer_device_id)
+                .map(|(sid, _)| sid.clone())
+                .collect();
+            for sid in sids {
+                if let Some(old) = g.sessions.remove(&sid) {
+                    old.perms.set_controller(false);
+                    if g.controller_session_id.as_deref() == Some(sid.as_str()) {
+                        g.controller_session_id = None;
+                        g.lease_epoch = g.lease_epoch.saturating_add(1);
+                    }
+                    to_close.push((old.stop_flag, old.close_handle, old.on_demote));
+                }
+            }
+            Self::broadcast_locked(&g, "host_disconnected");
+        }
+        let killed = !to_close.is_empty();
+        for (stop, close_h, demote) in to_close {
+            demote();
+            stop.store(true, Ordering::Release);
+            if let Some(h) = close_h {
+                h.close(b"disconnected by host");
+            }
+        }
+        killed
     }
 
     /// Updates `sender_name` and optionally steps down if `Hello.requested_role == Viewer`.
@@ -567,5 +806,87 @@ mod tests {
         let mixed = MultiVoiceMixer::mix_pcm_slices(&[&a, &b]);
         assert_eq!(mixed.len(), 160);
         assert!(mixed.iter().all(|&s| s == i16::MAX));
+    }
+
+    #[test]
+    fn red_team_strict_one_to_one_blocks_second_device_and_host_force_disconnect_severs() {
+        let hub = HostSessionHub::new();
+        let stop_a = Arc::new(AtomicBool::new(false));
+        let demoted_a = Arc::new(AtomicBool::new(false));
+        let demoted_a_cb = demoted_a.clone();
+        let perms_a = SessionToolPermissions::new(false);
+        let (upd_a, _rx_a) = hub
+            .try_join_exclusive(
+                "sess-1".into(),
+                "DEV-A".into(),
+                "iPhone 15 Pro".into(),
+                true,
+                SessionRole::Unspecified,
+                perms_a.clone(),
+                Arc::new(move || demoted_a_cb.store(true, Ordering::Release)),
+                stop_a.clone(),
+                None,
+            )
+            .expect("first controller must be accepted");
+        assert_eq!(upd_a.role, SessionRole::Controller as i32);
+        assert_eq!(hub.active_sessions_snapshot().len(), 1);
+
+        // Second different device trying to sneak in (even as Viewer!) -> HARD REJECTED!
+        let perms_b = SessionToolPermissions::new(false);
+        let err = hub
+            .try_join_exclusive(
+                "sess-2".into(),
+                "DEV-B".into(),
+                "Sneaky-PC".into(),
+                true,
+                SessionRole::Viewer,
+                perms_b.clone(),
+                Arc::new(|| {}),
+                Arc::new(AtomicBool::new(false)),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.viewer_device_id, "DEV-A");
+        assert!(!perms_b.is_controller());
+        assert_eq!(hub.active_sessions_snapshot().len(), 1);
+
+        // Same device reconnecting -> succeeds and cleanly replaces stale session
+        let stop_a2 = Arc::new(AtomicBool::new(false));
+        let perms_a2 = SessionToolPermissions::new(false);
+        hub.try_join_exclusive(
+            "sess-1-reconn".into(),
+            "DEV-A".into(),
+            "iPhone 15 Pro".into(),
+            true,
+            SessionRole::Unspecified,
+            perms_a2.clone(),
+            Arc::new(|| {}),
+            stop_a2.clone(),
+            None,
+        )
+        .expect("same device reconnect must succeed");
+        assert!(stop_a.load(Ordering::Acquire), "old stale session must be stopped");
+        assert!(demoted_a.load(Ordering::Acquire), "old stale session must release held input");
+
+        // Host clicks "断开所有远控" -> immediately terminates active session & releases input!
+        let killed = hub.disconnect_all();
+        assert_eq!(killed, 1);
+        assert!(stop_a2.load(Ordering::Acquire));
+        assert!(!perms_a2.is_controller());
+        assert!(hub.active_sessions_snapshot().is_empty());
+
+        // Now DEV-B is cleanly allowed in!
+        hub.try_join_exclusive(
+            "sess-3".into(),
+            "DEV-B".into(),
+            "PC-B".into(),
+            true,
+            SessionRole::Unspecified,
+            perms_b.clone(),
+            Arc::new(|| {}),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .expect("after host disconnect, next controller can connect");
     }
 }

@@ -102,6 +102,19 @@ struct Args {
     /// Require remote assistance code challenge even for same-account peers ("code" connect mode)
     #[arg(long, default_value_t = false)]
     require_assist_code: bool,
+    /// Enable JSON-line stdin/stdout IPC for Desktop Host UI (live incoming sessions + force disconnect)
+    #[arg(long, default_value_t = false)]
+    ipc_stdin: bool,
+}
+
+fn emit_host_sessions_event() {
+    let sessions = session_hub::HostSessionHub::global().active_sessions_snapshot();
+    if let Ok(json) = serde_json::to_string(&serde_json::json!({
+        "type": "sessions",
+        "sessions": sessions,
+    })) {
+        println!("QLINK_HOST_EVENT:{json}");
+    }
 }
 
 #[cfg(windows)]
@@ -464,6 +477,44 @@ async fn main() -> Result<()> {
         require_assist_code: args.require_assist_code,
     };
 
+    if args.ipc_stdin {
+        emit_host_sessions_event();
+        std::thread::Builder::new()
+            .name("qlink-host-ipc-stdin".into())
+            .spawn(|| {
+                use std::io::BufRead;
+                let stdin = std::io::stdin();
+                for line in stdin.lock().lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                        match val.get("type").and_then(|v| v.as_str()) {
+                            Some("disconnect_all") => {
+                                let n = session_hub::HostSessionHub::global().disconnect_all();
+                                tracing::info!(disconnected = n, "Host UI requested disconnect_all");
+                                emit_host_sessions_event();
+                            }
+                            Some("disconnect_viewer") => {
+                                if let Some(vid) = val.get("viewer_id").and_then(|v| v.as_str()) {
+                                    let ok = session_hub::HostSessionHub::global()
+                                        .disconnect_viewer(vid.trim());
+                                    tracing::info!(viewer = %vid, disconnected = ok, "Host UI requested disconnect_viewer");
+                                    emit_host_sessions_event();
+                                }
+                            }
+                            Some("query_sessions") => {
+                                emit_host_sessions_event();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            })
+            .ok();
+    }
+
     while let Some(peer) = peer_rx.recv().await {
         tracing::info!(
             session = %peer.session_id,
@@ -538,6 +589,61 @@ async fn serve_peer(
     same_account_only: bool,
 ) {
     let mut ctrl_seq = 1u64;
+
+    // Security (Anti-Self-Control): a desktop host must NEVER allow controlling itself.
+    let canon_id = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace() && *c != '-')
+            .flat_map(|c| c.to_uppercase())
+            .collect()
+    };
+    if canon_id(&peer.viewer_device_id) == canon_id(&host_device_id) {
+        tracing::warn!(viewer = %peer.viewer_device_id, "Rejected self-control peer at host daemon");
+        let _ = peer
+            .send_control(qlink_proto::control::ControlMessage {
+                seq: ctrl_seq,
+                ts_ms: 0,
+                payload: Some(ControlPayload::HostStatus(
+                    qlink_proto::control::HostStatus {
+                        auth_accepted: false,
+                        auth_message: "不能远程控制本机设备".into(),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await;
+        peer.close();
+        return;
+    }
+
+    // Security (Strict 1-to-1): reject any second device before auth/capture if another controller is active!
+    if let Some(active) =
+        session_hub::HostSessionHub::global().active_other_viewer(&peer.viewer_device_id)
+    {
+        tracing::warn!(
+            incoming_viewer = %peer.viewer_device_id,
+            active_viewer = %active.viewer_device_id,
+            "Rejected concurrent viewer (strict 1-to-1 remote control enforced)"
+        );
+        let _ = peer
+            .send_control(qlink_proto::control::ControlMessage {
+                seq: ctrl_seq,
+                ts_ms: 0,
+                payload: Some(ControlPayload::HostStatus(
+                    qlink_proto::control::HostStatus {
+                        auth_accepted: false,
+                        auth_message: format!(
+                            "该设备正在被「{}」控制中（仅支持一对一远控）",
+                            active.sender_name
+                        ),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await;
+        peer.close();
+        return;
+    }
 
     // Security: when host disables external remote assistance, hard-reject all non-same-account peers
     if same_account_only && !peer.same_account {
@@ -749,12 +855,12 @@ async fn serve_peer(
     let stop = Arc::new(AtomicBool::new(false));
     let session_perms = qlink_tools::SessionToolPermissions::new(false);
 
-    // Join process-wide 1-Controller + N-Viewers session coordinator (`INP-15/16`, `VIEW-06/07`, `COMBO-03`)
+    // Join process-wide STRICT 1-to-1 exclusive session coordinator (zero multi-viewer/hijack backdoors!)
     let (initial_role_update, mut role_rx) = {
         let demote_input = input_worker.clone();
         let demote_gp = gamepad_tx.clone();
         let gp_enabled = cfg.gamepad_enabled;
-        session_hub::HostSessionHub::global().join_session(
+        match session_hub::HostSessionHub::global().try_join_exclusive(
             peer.session_id.clone(),
             peer.viewer_device_id.clone(),
             peer.viewer_device_id.clone(),
@@ -769,7 +875,38 @@ async fn serve_peer(
             }),
             stop.clone(),
             Some(peer.close_handle()),
-        )
+        ) {
+            Ok(pair) => {
+                emit_host_sessions_event();
+                pair
+            }
+            Err(active) => {
+                tracing::warn!(
+                    incoming_viewer = %peer.viewer_device_id,
+                    active_viewer = %active.viewer_device_id,
+                    "Rejected concurrent viewer during exclusive join (strict 1-to-1)"
+                );
+                let _ = peer
+                    .send_control(qlink_proto::control::ControlMessage {
+                        seq: ctrl_seq,
+                        ts_ms: 0,
+                        payload: Some(ControlPayload::HostStatus(
+                            qlink_proto::control::HostStatus {
+                                auth_accepted: false,
+                                auth_message: format!(
+                                    "该设备正在被「{}」控制中（仅支持一对一远控）",
+                                    active.sender_name
+                                ),
+                                ..Default::default()
+                            },
+                        )),
+                    })
+                    .await;
+                input_worker.shutdown();
+                peer.close();
+                return;
+            }
+        }
     };
 
     // Phase 3 + INP-16 + VIEW-03: Accept auxiliary QUIC Bi-Streams with protocol-layer role enforcement.
@@ -803,7 +940,9 @@ async fn serve_peer(
     let resend_cursor_flag = Arc::new(AtomicBool::new(false));
     let negotiated_codec = Arc::new(AtomicU8::new(VideoCodec::H264 as u8));
     let peer_hevc_444_cap = Arc::new(AtomicBool::new(false));
-    let user_allow_444 = Arc::new(AtomicBool::new(true));
+    // Default to 4:2:0 (faster, smaller IDRs, universal DXVA NV12 SRV zero-copy) until Viewer
+    // explicitly opts into "真彩 4:4:4" (`quality:chroma=444`).
+    let user_allow_444 = Arc::new(AtomicBool::new(false));
     let peer_hevc_444_decode = Arc::new(AtomicBool::new(false));
     // LAN with Auto Quality: start high (20 Mbps) instead of waiting ~10 s for the ramp-up.
     let start_kbps = if cfg.auto_quality && peer.path.route.is_lan() {
@@ -1241,6 +1380,7 @@ async fn serve_peer(
                         if let Some(role_upd) = session_hub::HostSessionHub::global()
                             .apply_hello_metadata(&peer.session_id, &h.sender_name, req_role)
                         {
+                            emit_host_sessions_event();
                             let _ = peer
                                 .send_control(qlink_proto::control::ControlMessage {
                                     seq: ctrl_seq,
@@ -1667,6 +1807,7 @@ async fn serve_peer(
     stop.store(true, Ordering::Release);
     overlay_mgr.clear_sender(&peer.viewer_device_id);
     session_hub::HostSessionHub::global().leave_session(&peer.session_id);
+    emit_host_sessions_event();
     video_tx_task.abort();
     tool_dispatcher.abort();
     input_worker.shutdown();
@@ -1889,8 +2030,9 @@ impl VramEncodeWorker {
                     }
                     let encode_started = Instant::now();
 
-                    let encode_res = if encoder.is_chroma_444() && !slot.meta.cursor_baked_needed {
-                        // Phase 3B True HEVC 4:4:4 zero-subsampling path: direct BGRA8 VRAM -> NVENC ASIC!
+                    let encode_res = if encoder.is_chroma_444() {
+                        // Phase 3B True HEVC 4:4:4 zero-subsampling path: ALWAYS feed BGRA8 VRAM -> NVENC ASIC!
+                        // (Never route a 4:4:4 ARGB NVENC encoder into the NV12 4:2:0 branch, which rejects NV12.)
                         let res = encoder.encode_bgra_d3d11_texture(slot.texture(), do_idr);
                         drop(slot);
                         res
@@ -2630,8 +2772,11 @@ fn run_win_capture_encode_loop(
             let _ = cursor_tx.try_send(shape);
         }
         let draw_cursor = show_native_cursor.load(Ordering::Relaxed);
-        let hw_cursor_omit = draw_cursor
-            && peer_hw_cursor_passthrough.load(Ordering::Acquire)
+        // R7 Hardware Cursor Passthrough: active whenever Viewer supports HW cursor passthrough,
+        // capturer omits the cursor from the captured desktop frame (DXGI or WGC with
+        // SetIsCursorCaptureEnabled(false)), and current cursor is <=64x64 eligible.
+        // Must NOT be gated by `draw_cursor`, because Controller sets `show_native_cursor = false`!
+        let hw_cursor_omit = peer_hw_cursor_passthrough.load(Ordering::Acquire)
             && capturer.supports_cursor_omission()
             && cursor_overlay.cursor_eligible_for_hw_passthrough();
         hw_cursor_omitted_active.store(hw_cursor_omit, Ordering::Release);

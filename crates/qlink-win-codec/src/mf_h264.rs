@@ -1644,6 +1644,7 @@ pub struct MfH264Decoder {
     stride: usize,
     out_buf_size: u32,
     mft_provides_samples: bool,
+    is_ayuv: bool,
 }
 
 impl MfH264Decoder {
@@ -1836,6 +1837,7 @@ impl MfH264Decoder {
             stride: 0,
             out_buf_size: 1920 * 1088 * 3 / 2,
             mft_provides_samples: false,
+            is_ayuv: false,
         };
         dec.select_nv12_output()?;
         dec.mft
@@ -1867,6 +1869,7 @@ impl MfH264Decoder {
         let (mt, is_ayuv) = chosen
             .or_else(|| ayuv_candidate.map(|m| (m, true)))
             .ok_or_else(|| anyhow!("Video decoder did not offer NV12 or AYUV output"))?;
+        self.is_ayuv = is_ayuv;
 
         self.mft.SetOutputType(0, &mt, 0)?;
         if let Ok(packed) = mt.GetUINT64(&MF_MT_FRAME_SIZE) {
@@ -2186,9 +2189,67 @@ impl MfH264Decoder {
             }
         }
 
-        // Software / non-DXGI fallback (zero redundant clone!)
+        // Software / non-DXGI fallback (supports both NV12 4:2:0 and AYUV 4:4:4 cleanly!)
         let buf = sample.ConvertToContiguousBuffer()?;
         let coded_h = self.coded_height.max(self.height) as usize;
+        if self.is_ayuv {
+            // AYUV memory layout per pixel (4 bytes): [V, U, Y, A] (BT.709 Studio)
+            let convert_ayuv_rows = |src: &[u8], stride: usize, w: u32, h: u32, out: &mut Vec<u8>| {
+                out.resize((w as usize) * (h as usize) * 4, 255);
+                for y in 0..h as usize {
+                    let row = &src[y * stride..y * stride + (w as usize) * 4];
+                    let dst = &mut out[y * (w as usize) * 4..(y + 1) * (w as usize) * 4];
+                    for (px_in, px_out) in row.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                        let v = (px_in[0] as f32 - 128.0) * (255.0 / 224.0);
+                        let u = (px_in[1] as f32 - 128.0) * (255.0 / 224.0);
+                        let yv = (px_in[2] as f32 - 16.0) * (255.0 / 219.0);
+                        let r = (yv + 1.5748 * v).round().clamp(0.0, 255.0) as u8;
+                        let g = (yv - 0.187324 * u - 0.468124 * v).round().clamp(0.0, 255.0) as u8;
+                        let b = (yv + 1.8556 * u).round().clamp(0.0, 255.0) as u8;
+                        px_out[0] = b;
+                        px_out[1] = g;
+                        px_out[2] = r;
+                        px_out[3] = 255;
+                    }
+                }
+            };
+            if let Ok(buf2d) = buf.cast::<IMF2DBuffer>() {
+                let mut scan0 = std::ptr::null_mut();
+                let mut pitch = 0i32;
+                if buf2d.Lock2D(&mut scan0, &mut pitch).is_ok() {
+                    let stride = pitch.unsigned_abs() as usize;
+                    if stride >= (self.width as usize) * 4 {
+                        let slice = std::slice::from_raw_parts(scan0, stride * (self.height as usize));
+                        let mut bgra = take_bgra(recycle);
+                        convert_ayuv_rows(slice, stride, self.width, self.height, &mut bgra);
+                        let _ = buf2d.Unlock2D();
+                        return Ok(Some(DecodedFrame {
+                            width: self.width,
+                            height: self.height,
+                            bgra,
+                        }));
+                    }
+                    let _ = buf2d.Unlock2D();
+                }
+            }
+            let mut ptr = std::ptr::null_mut();
+            let mut cur_len = 0u32;
+            buf.Lock(&mut ptr, None, Some(&mut cur_len))?;
+            let stride = self.stride.max((self.width as usize) * 4);
+            let slice = std::slice::from_raw_parts(ptr, cur_len as usize);
+            if stride * (self.height as usize) <= slice.len() {
+                let mut bgra = take_bgra(recycle);
+                convert_ayuv_rows(slice, stride, self.width, self.height, &mut bgra);
+                buf.Unlock()?;
+                return Ok(Some(DecodedFrame {
+                    width: self.width,
+                    height: self.height,
+                    bgra,
+                }));
+            }
+            buf.Unlock()?;
+            return Ok(None);
+        }
         // Try IMF2DBuffer first for exact pitch, else fall back to contiguous Lock
         if let Ok(buf2d) = buf.cast::<IMF2DBuffer>() {
             let mut scan0 = std::ptr::null_mut();

@@ -316,7 +316,7 @@ mod win_impl {
         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
         D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
         D2D1_BITMAP_PROPERTIES, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
-        D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+        D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_MULTI_THREADED,
         D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES,
         D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LINE_JOIN_ROUND,
         D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
@@ -387,6 +387,8 @@ mod win_impl {
         RailToggleDrawer,
         RailHide,
         HudToggleCompact,
+        NudgeDisconnect,
+        NudgeDismiss,
         DrawerBack,
         DrawerCollapse,
         WatchExit,
@@ -620,7 +622,7 @@ mod win_impl {
         ) -> Option<Self> {
             unsafe {
                 let factory1: ID2D1Factory1 =
-                    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
+                    D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None).ok()?;
                 let factory: ID2D1Factory = factory1.cast().ok()?;
                 let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
                 let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
@@ -1133,6 +1135,7 @@ mod win_impl {
         hwnd: AtomicIsize,
         started_at: Instant,
         interact: Mutex<OverlayInteract>,
+        presenter_submit: Mutex<Option<crate::presenter::PresenterSubmitHandle>>,
         d2d: Mutex<Option<D2dRenderer>>,
     }
 
@@ -1166,15 +1169,11 @@ mod win_impl {
                     fb.dirty = true;
                 }
             }
-            let submitted_to_presenter = if let Ok(d2d) = self.state.d2d.lock() {
-                if let Some(ref r) = *d2d {
-                    if let Some(ref pres) = r.presenter {
-                        if pres.is_active() {
-                            pres.submit_gpu_surface(surface, scale_fill);
-                            true
-                        } else {
-                            false
-                        }
+            let submitted_to_presenter = if let Ok(slot) = self.state.presenter_submit.lock() {
+                if let Some(ref pres) = *slot {
+                    if pres.is_active() {
+                        pres.submit_gpu_surface(surface, scale_fill);
+                        true
                     } else {
                         false
                     }
@@ -1207,25 +1206,23 @@ mod win_impl {
                 .map(|ov| ov.scale_fill)
                 .unwrap_or(false);
             let was_has_frame = self.state.has_frame.swap(true, Ordering::AcqRel);
-            if let Ok(d2d) = self.state.d2d.lock() {
-                if let Some(ref r) = *d2d {
-                    if let Some(ref pres) = r.presenter {
-                        if pres.is_active() {
-                            if let Ok(mut fb) = self.state.frame.lock() {
-                                fb.width = width;
-                                fb.height = height;
-                            }
-                            let old = pres.submit_cpu_bgra(width, height, bgra, scale_fill);
-                            if !was_has_frame {
-                                let h = self.state.hwnd.load(Ordering::Acquire);
-                                if h != 0 {
-                                    unsafe {
-                                        let _ = PostMessageW(HWND(h as *mut _), WM_APP_FRAME, WPARAM(0), LPARAM(0));
-                                    }
+            if let Ok(slot) = self.state.presenter_submit.lock() {
+                if let Some(ref pres) = *slot {
+                    if pres.is_active() {
+                        if let Ok(mut fb) = self.state.frame.lock() {
+                            fb.width = width;
+                            fb.height = height;
+                        }
+                        let old = pres.submit_cpu_bgra(width, height, bgra, scale_fill);
+                        if !was_has_frame {
+                            let h = self.state.hwnd.load(Ordering::Acquire);
+                            if h != 0 {
+                                unsafe {
+                                    let _ = PostMessageW(HWND(h as *mut _), WM_APP_FRAME, WPARAM(0), LPARAM(0));
                                 }
                             }
-                            return old;
                         }
+                        return old;
                     }
                 }
             }
@@ -1378,11 +1375,9 @@ mod win_impl {
             self.unlock_mouse_if_locked();
             self.state.host_cursor_omitted.store(false, Ordering::Release);
             self.state.hw_cursor_active.store(false, Ordering::Release);
-            if let Ok(d2d) = self.state.d2d.lock() {
-                if let Some(ref r) = *d2d {
-                    if let Some(ref pres) = r.presenter {
-                        pres.clear_video();
-                    }
+            if let Ok(slot) = self.state.presenter_submit.lock() {
+                if let Some(ref pres) = *slot {
+                    pres.clear_video();
                 }
             }
             if let Ok(mut fb) = self.state.frame.lock() {
@@ -1398,7 +1393,7 @@ mod win_impl {
 
         pub fn show_nudge_pill(&self, text: impl Into<String>) {
             if let Ok(mut slot) = self.state.nudge_pill.lock() {
-                *slot = Some((text.into(), Instant::now() + Duration::from_secs(6)));
+                *slot = Some((text.into(), Instant::now() + Duration::from_secs(12)));
             }
             let h = self.state.hwnd.load(Ordering::Acquire);
             if h != 0 {
@@ -1545,6 +1540,7 @@ mod win_impl {
             hwnd: AtomicIsize::new(0),
             started_at: Instant::now(),
             interact: Mutex::new(OverlayInteract::default()),
+            presenter_submit: Mutex::new(None),
             d2d: Mutex::new(None),
         });
 
@@ -1796,9 +1792,14 @@ mod win_impl {
         };
         match id {
             UiHitId::None => {}
-            UiHitId::ConnectingExit | UiHitId::WatchExit | UiHitId::ExitSession => unsafe {
+            UiHitId::ConnectingExit | UiHitId::WatchExit | UiHitId::ExitSession | UiHitId::NudgeDisconnect => unsafe {
                 let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             },
+            UiHitId::NudgeDismiss => {
+                if let Ok(mut slot) = state.nudge_pill.lock() {
+                    *slot = None;
+                }
+            }
             UiHitId::FabToggle => {
                 let view_only = state.ui_state.lock().map(|u| u.view_only).unwrap_or(false);
                 if let Ok(mut ov) = state.interact.lock() {
@@ -2574,8 +2575,19 @@ mod win_impl {
                 return;
             };
             if !renderer.ensure_target(hwnd, cw_u, ch_u) {
+                if let Ok(mut ps_slot) = state.presenter_submit.lock() {
+                    *ps_slot = None;
+                }
                 let _ = EndPaint(hwnd, &ps);
                 return;
+            }
+            if let Ok(mut ps_slot) = state.presenter_submit.lock() {
+                let next_handle = renderer.presenter.as_ref().map(|p| p.submit_handle());
+                match (&*ps_slot, &next_handle) {
+                    (None, Some(_)) | (Some(_), None) => *ps_slot = next_handle,
+                    (Some(cur), Some(_)) if !cur.is_active() => *ps_slot = next_handle,
+                    _ => {}
+                }
             }
             let dxgi_zc = renderer.is_dxgi_zero_copy();
             let nv12_shader = renderer.is_nv12_shader_presenter();
@@ -2889,14 +2901,17 @@ mod win_impl {
                     None
                 });
                 if let Some((nudge_txt, alpha)) = active_nudge {
-                    let est_w = (nudge_txt.chars().count() as f32 * 11.5 + 42.0) * s;
-                    let nw = est_w.clamp(164.0 * s, (cw - 80.0 * s).max(164.0 * s));
-                    let nh = 28.0 * s;
+                    let disc_w = 68.0 * s;
+                    let close_w = 22.0 * s;
+                    let text_w = (nudge_txt.chars().count() as f32 * 11.5 + 28.0) * s;
+                    let nw = (text_w + disc_w + close_w + 18.0 * s)
+                        .clamp(248.0 * s, (cw - 60.0 * s).max(248.0 * s));
+                    let nh = 34.0 * s;
                     let nx = (cw - nw) * 0.5;
                     let ny = 12.0 * s;
                     let nrc = d2d_rect(nx, ny, nx + nw, ny + nh);
-                    fill_rrect(&rt, &brush, nrc, nh * 0.5, rgba(20, 22, 30, 0.90 * alpha));
-                    stroke_rrect(&rt, &brush, nrc, nh * 0.5, rgba(255, 179, 64, 0.55 * alpha), 1.0 * s);
+                    fill_rrect(&rt, &brush, nrc, nh * 0.5, rgba(20, 22, 30, 0.92 * alpha));
+                    stroke_rrect(&rt, &brush, nrc, nh * 0.5, rgba(255, 179, 64, 0.58 * alpha), 1.0 * s);
                     brush.SetColor(&rgba(255, 159, 10, alpha));
                     rt.FillEllipse(
                         &D2D1_ELLIPSE {
@@ -2906,15 +2921,59 @@ mod win_impl {
                         },
                         &brush,
                     );
+                    let close_rc = d2d_rect(
+                        nrc.right - close_w - 6.0 * s,
+                        nrc.top + 5.0 * s,
+                        nrc.right - 6.0 * s,
+                        nrc.bottom - 5.0 * s,
+                    );
+                    let disc_rc = d2d_rect(
+                        close_rc.left - disc_w - 6.0 * s,
+                        nrc.top + 4.0 * s,
+                        close_rc.left - 6.0 * s,
+                        nrc.bottom - 4.0 * s,
+                    );
                     draw_text(
                         &rt,
                         &brush,
                         &fonts.body_bold,
                         &nudge_txt,
-                        d2d_rect(nrc.left + 24.0 * s, nrc.top, nrc.right - 12.0 * s, nrc.bottom),
+                        d2d_rect(nrc.left + 24.0 * s, nrc.top, disc_rc.left - 8.0 * s, nrc.bottom),
                         rgba(248, 250, 255, 0.96 * alpha),
                         DWRITE_TEXT_ALIGNMENT_LEADING,
                     );
+                    let disc_bg = if ov.hovered == UiHitId::NudgeDisconnect {
+                        rgba(255, 69, 58, 0.98 * alpha)
+                    } else {
+                        rgba(239, 68, 68, 0.88 * alpha)
+                    };
+                    fill_rrect(&rt, &brush, disc_rc, (nh - 8.0 * s) * 0.5, disc_bg);
+                    draw_text(
+                        &rt,
+                        &brush,
+                        &fonts.sub,
+                        "断开远控",
+                        disc_rc,
+                        rgba(255, 255, 255, 0.98 * alpha),
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                    );
+                    ov.hit_boxes.push(HitBox { rect: disc_rc, id: UiHitId::NudgeDisconnect });
+
+                    let close_color = if ov.hovered == UiHitId::NudgeDismiss {
+                        rgba(255, 255, 255, 0.95 * alpha)
+                    } else {
+                        rgba(255, 255, 255, 0.65 * alpha)
+                    };
+                    draw_text(
+                        &rt,
+                        &brush,
+                        &fonts.sub,
+                        "×",
+                        close_rc,
+                        close_color,
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                    );
+                    ov.hit_boxes.push(HitBox { rect: close_rc, id: UiHitId::NudgeDismiss });
                 }
 
                 // ==================== 3. Watch-Only Mode Top-Right Minimal Pills ====================
@@ -4385,12 +4444,33 @@ mod win_impl {
                 }
                 return LRESULT(0);
             }
+            WM_CLOSE => {
+                if let Some(state) = get_state(hwnd) {
+                    if let Ok(mut g) = state.raw_input_lock.lock() {
+                        g.unlock();
+                    }
+                    state.mouse_locked.store(false, Ordering::Release);
+                    if let Ok(mut ps_slot) = state.presenter_submit.lock() {
+                        *ps_slot = None;
+                    }
+                    // Stop DedicatedPresenter cleanly BEFORE DestroyWindow so DXGI Present()
+                    // never races with HWND teardown!
+                    if let Ok(mut d2d) = state.d2d.lock() {
+                        *d2d = None;
+                    }
+                }
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+                return LRESULT(0);
+            }
             WM_DESTROY => {
                 if let Some(state) = get_state(hwnd) {
                     if let Ok(mut g) = state.raw_input_lock.lock() {
                         g.unlock();
                     }
                     state.mouse_locked.store(false, Ordering::Release);
+                    if let Ok(mut ps_slot) = state.presenter_submit.lock() {
+                        *ps_slot = None;
+                    }
                     // Deterministically stop DedicatedPresenter & release IDXGISwapChain1 BEFORE HWND teardown!
                     if let Ok(mut d2d) = state.d2d.lock() {
                         *d2d = None;
