@@ -3242,10 +3242,10 @@ private struct IOSProfileTab: View {
                         icon: "info.circle",
                         title: "关于 Qlink",
                         subtitle: "端到端加密 · QUIC + RS-FEC 低延迟引擎",
-                        inlineTrailingValue: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.4")"
+                        inlineTrailingValue: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.5")"
                     ) {
                         VStack(alignment: .leading, spacing: 9) {
-                            row("客户端版本", "iOS v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.4")")
+                            row("客户端版本", "iOS v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.5")")
                             Divider()
                             row("系统环境", "iOS \(UIDevice.current.systemVersion)")
                             Divider()

@@ -1560,7 +1560,7 @@ async fn nudge_device_handler(
     )
 }
 
-pub const LATEST_CLIENT_VERSION: &str = "1.1.4";
+pub const LATEST_CLIENT_VERSION: &str = "1.1.5";
 
 fn load_update_manifest() -> Option<serde_json::Value> {
     let path = std::env::var("QLINK_UPDATE_MANIFEST_FILE")
