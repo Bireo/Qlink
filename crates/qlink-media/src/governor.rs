@@ -211,8 +211,8 @@ impl Governor {
             let can_decrease = self
                 .decreased_at
                 .is_none_or(|at| now.duration_since(at) >= gate);
-            self.decreased_at = Some(now);
             if reduced != current && can_decrease {
+                self.decreased_at = Some(now);
                 self.applied = Some(now);
                 self.cap = Some(reduced);
                 return GovernorDecision {
@@ -220,6 +220,9 @@ impl Governor {
                     fps: None,
                     fec_parity_ratio,
                 };
+            }
+            if current <= FLOOR_KBPS {
+                self.decreased_at = Some(now);
             }
             if fps_adapt_enabled && current <= FLOOR_KBPS {
                 let next_down = FPS_LADDER.iter().filter(|&&s| s < current_fps).max().copied();
@@ -397,5 +400,24 @@ mod tests {
         let d_p2p = g.observe(0.0, Some(18.0), 24_000, 60, 60, true, false, t0 + Duration::from_millis(500));
         assert_eq!(d_p2p.bitrate_kbps, Some(6_000), "promoted P2P must fast-ramp +50% immediately");
         assert_eq!(d_p2p.fec_parity_ratio, 0.0, "stale Relay loss must not poison promoted P2P FEC");
+    }
+
+    #[test]
+    fn red_team_sustained_loss_with_1s_telemetry_never_starves_repeated_backoff() {
+        let mut t = Instant::now();
+        let mut g = Governor::default();
+        g.sync_current(30_000);
+        let mut cur = 30_000u32;
+        for _ in 0..20 {
+            t += Duration::from_secs(1);
+            let d = g.observe(22.0, Some(220.0), 30_000, 60, 60, false, false, t);
+            if let Some(k) = d.bitrate_kbps {
+                cur = k;
+            }
+        }
+        assert!(
+            cur <= 2_000,
+            "1s telemetry under sustained 22% loss must continue halving every 3s down toward FLOOR_KBPS, stuck at {cur}"
+        );
     }
 }

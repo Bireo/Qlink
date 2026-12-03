@@ -156,7 +156,7 @@ fn is_windows_reserved_name(segment: &str) -> bool {
 /// Hardened against `../`, `..\`, UNC (`\\host\share`), absolute paths, reserved Windows device names,
 /// NUL bytes, and symlink/junction escapes (`FILE-05`, `FILE-06`, `VIEW-03`).
 /// Supports friendly mobile shortcuts (`""`, `"DESKTOP"`, `"DOWNLOADS"`, `"DOCUMENTS"`, `"~"`).
-fn resolve_host_path(requested: &str, file_root: Option<&Path>) -> Result<PathBuf> {
+pub fn resolve_host_path(requested: &str, file_root: Option<&Path>) -> Result<PathBuf> {
     if requested.contains('\0') {
         return Err(anyhow!("invalid NUL byte in path rejected"));
     }

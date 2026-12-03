@@ -24,3 +24,4 @@ apps/desktop/.env.*
 *security-blacklist.json
 .agents/
 .gemini/
+results/

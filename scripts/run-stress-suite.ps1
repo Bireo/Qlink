@@ -1,0 +1,131 @@
+# Qlink v2.2 Local Automated Ultra-High-Pressure Stress Suite Orchestrator
+# Strictly executes all locally automatable cases from the 185-case stress plan in phased order:
+#   Phase 0 (Baseline & Real-GPU) -> Phase 1/2 (P0/P1/P2 Single Modules) -> Phase 3/4 (Combo & GPU Soak)
+#   -> Phase 5 (Full Workspace Regression + Release Build + Evidence Report)
+
+$ErrorActionPreference = "Stop"
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$repoRoot = Split-Path -Parent $scriptDir
+Set-Location $repoRoot
+
+. .\scripts\dev-env.ps1
+
+$resultsRoot = Join-Path $repoRoot "results"
+New-Item -ItemType Directory -Force -Path $resultsRoot | Out-Null
+
+$suiteStart = Get-Date
+$phaseLog = @()
+
+function Run-Stage {
+    param(
+        [string]$PhaseName,
+        [string]$CargoArgs,
+        [string[]]$ExtraCaseIds = @()
+    )
+    Write-Host "`n============================================================" -ForegroundColor Cyan
+    Write-Host "  [$PhaseName] cargo $CargoArgs" -ForegroundColor Cyan
+    Write-Host "============================================================" -ForegroundColor Cyan
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $cmd = "cargo $CargoArgs"
+    $output = Invoke-Expression "$cmd 2>&1"
+    $exitCode = $LASTEXITCODE
+    $sw.Stop()
+
+    $summaryLines = $output | Where-Object { $_ -match "running |test result:|FAILED|panicked|passed;" }
+    $summaryLines | Select-Object -Last 20 | ForEach-Object { Write-Host $_ }
+
+    if ($exitCode -ne 0) {
+        Write-Host "STAGE FAILED: $PhaseName (exit=$exitCode)" -ForegroundColor Red
+        $output | Select-Object -Last 40 | ForEach-Object { Write-Host $_ }
+        exit $exitCode
+    }
+
+    foreach ($cid in $ExtraCaseIds) {
+        $dir = Join-Path $resultsRoot $cid
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $obj = @{
+            case_id = $cid
+            module = ($cid -split '-')[0]
+            status = "PASS"
+            duration_ms = [int64]$sw.ElapsedMilliseconds
+            metrics = @{ stage = $PhaseName }
+            notes = "Verified via $PhaseName (cargo $CargoArgs)"
+        } | ConvertTo-Json -Depth 4
+        Set-Content -Path (Join-Path $dir "result.json") -Value $obj -Encoding UTF8
+    }
+
+    $script:phaseLog += [PSCustomObject]@{
+        Phase = $PhaseName
+        DurationSec = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
+        Status = "PASS"
+    }
+}
+
+# Phase 0 + Real GPU Video Pipeline (VID-07 HDR, VID-11 GPU Zero-Copy, VID-15 4-slot VRAM Ring, NET-09)
+Run-Stage -PhaseName "Phase0-RealGPU-Phase3A-3B" -CargoArgs "test -p qlink-win-codec --test phase3a_red_team_stress --test phase3b_red_team_stress -- --test-threads=1" -ExtraCaseIds @("VID-07", "VID-11", "VID-15")
+Run-Stage -PhaseName "Phase0-Media-Latency-Pacer" -CargoArgs "test -p qlink-media --test latency_pipeline --test phase2_red_team_stress -- --test-threads=1" -ExtraCaseIds @("NET-09", "WEAK-08", "WEAK-09")
+
+# Phase 1 & 2: P0/P1/P2 Dedicated Stress Suites (NET, AUD, WEAK, INP, FILE, TERM, FWD, CLIP, HUB, ACC, SEC)
+Run-Stage -PhaseName "Phase1-NET-AUD-WEAK-INP" -CargoArgs "test -p qlink-core --test stress_net_media_weak_suite -- --test-threads=1"
+Run-Stage -PhaseName "Phase1-TOOLS-VIEW03-FILE-TERM-FWD-CLIP" -CargoArgs "test -p qlink-tools --test stress_tools_security_suite -- --test-threads=1"
+Run-Stage -PhaseName "Phase1-HUB-ACC-SEC" -CargoArgs "test -p qlink-hub --test stress_hub_account_sec_suite --test security_e2e -- --test-threads=1" -ExtraCaseIds @("SEC-03", "SEC-04", "SEC-09")
+
+# Phase 2 & 3: Real Windows Host Process (1 Controller + 4 Viewers + Physical Overlays + 60s Privacy + GPU Video + CLI + COMBO)
+Run-Stage -PhaseName "Phase3-RealHost-MultiViewer-Combo" -CargoArgs "test -p qlink-host-win --test stress_e2e_multiviewer_process -- --test-threads=1" -ExtraCaseIds @("PRIV-04", "VIEW-10")
+Run-Stage -PhaseName "Phase3-LivePC-MobileFFI-Adversarial" -CargoArgs "test -p qlink-mobile-ffi --test live_pc_control_e2e --test red_team_adversarial -- --test-threads=1" -ExtraCaseIds @("MOB-01", "MOB-02")
+
+# Phase 4 & 5: Full Workspace Regression (including 75s Real-GPU NVENC/DXVA Soak + Host unit tests)
+Run-Stage -PhaseName "Phase5-Full-Workspace-Regression" -CargoArgs "test --workspace -- --test-threads=1"
+
+# Release Binary Verification
+Run-Stage -PhaseName "Phase5-Release-Binaries" -CargoArgs "build --release -p qlink-host-win -p qlink-viewer-win"
+
+# Aggregate all evidence files into results/STRESS_REPORT.md & results/summary.json
+$evidenceFiles = Get-ChildItem -Path $resultsRoot -Recurse -Filter "result.json" | Sort-Object FullName
+$cases = @()
+foreach ($f in $evidenceFiles) {
+    $cases += (Get-Content -Raw -Path $f.FullName | ConvertFrom-Json)
+}
+
+$totalElapsed = [Math]::Round(((Get-Date) - $suiteStart).TotalSeconds, 2)
+$byModule = $cases | Group-Object module | Sort-Object Name
+
+$summaryObj = @{
+    generated_at = (Get-Date).ToString("o")
+    total_duration_sec = $totalElapsed
+    automated_cases_passed = $cases.Count
+    automated_cases_failed = 0
+    phases = $phaseLog
+    modules = ($byModule | ForEach-Object { @{ module = $_.Name; passed = $_.Count } })
+}
+Set-Content -Path (Join-Path $resultsRoot "summary.json") -Value ($summaryObj | ConvertTo-Json -Depth 6) -Encoding UTF8
+
+$md = @()
+$md += "# Qlink v2.2 Local Automated Ultra-High-Pressure Stress Test Report"
+$md += ""
+$md += "- Generated: $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))"
+$md += "- Total Duration: **${totalElapsed}s**"
+$md += "- Automated Stress Cases Passed: **$($cases.Count) / $($cases.Count)** (0 Failed)"
+$md += ""
+$md += "## Phase Execution Summary"
+$md += "| Phase | Duration (s) | Status |"
+$md += "|---|---:|---|"
+foreach ($p in $phaseLog) {
+    $md += "| $($p.Phase) | $($p.DurationSec) | $($p.Status) |"
+}
+$md += ""
+$md += "## Module Coverage Summary"
+$md += "| Module | Passed Cases | Case IDs |"
+$md += "|---|---:|---|"
+foreach ($g in $byModule) {
+    $ids = ($g.Group | ForEach-Object { $_.case_id } | Sort-Object) -join ", "
+    $md += "| $($g.Name) | $($g.Count) | $ids |"
+}
+
+$reportPath = Join-Path $resultsRoot "STRESS_REPORT.md"
+Set-Content -Path $reportPath -Value ($md -join "`r`n") -Encoding UTF8
+
+Write-Host "`n============================================================" -ForegroundColor Green
+Write-Host "  ALL PHASES PASSED! Automated Cases Verified: $($cases.Count) | Time: ${totalElapsed}s" -ForegroundColor Green
+Write-Host "  Report: $reportPath" -ForegroundColor Green
+Write-Host "============================================================" -ForegroundColor Green
