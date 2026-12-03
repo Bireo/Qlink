@@ -327,6 +327,7 @@ private fun QlinkAndroidRoot(
 
     // Navigation state
     var activeTab by remember { mutableIntStateOf(0) } // 0=设备 1=协助 2=文件 3=我的
+    var profileSubPage by remember { mutableStateOf<String?>(null) }
     var selectedDevice by remember { mutableStateOf<AccountDevice?>(null) }
     var showQrScanner by remember { mutableStateOf(false) }
     var pendingQrAuth by remember { mutableStateOf<QrScanInfo?>(null) }
@@ -816,6 +817,7 @@ private fun QlinkAndroidRoot(
                 showQrScanner ||
                 pendingQrAuth != null ||
                 selectedDevice != null ||
+                (activeTab == 3 && profileSubPage != null) ||
                 activeTab != 0
             )
     ) {
@@ -830,6 +832,7 @@ private fun QlinkAndroidRoot(
                 if (q != null) scope.launch { runCatching { HubAccountClient.qrCancel(hubHttp, authToken, q.qrId) } }
             }
             selectedDevice != null -> selectedDevice = null
+            activeTab == 3 && profileSubPage != null -> profileSubPage = null
             activeTab != 0 -> activeTab = 0
         }
     }
@@ -1190,6 +1193,8 @@ private fun QlinkAndroidRoot(
                                             persistSession(newTok ?: authToken, updated)
                                         },
                                         onScanQr = { showQrScanner = true },
+                                        activeSubPage = profileSubPage,
+                                        onChangeSubPage = { profileSubPage = it },
                                         onToast = ::showToast,
                                         onLogout = { logout() }
                                     )
@@ -1199,7 +1204,10 @@ private fun QlinkAndroidRoot(
 
                         FloatingPillTabBar(
                             activeTab = activeTab,
-                            onSelectTab = { idx -> activeTab = idx },
+                            onSelectTab = { idx ->
+                                if (idx != 3) profileSubPage = null
+                                activeTab = idx
+                            },
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .navigationBarsPadding()
@@ -3640,12 +3648,13 @@ private fun ProfileTab(
     onUpdateHub: (String) -> Unit,
     onUserUpdated: (AccountUser, String?) -> Unit,
     onScanQr: () -> Unit,
+    activeSubPage: String?,
+    onChangeSubPage: (String?) -> Unit,
     onToast: (String) -> Unit,
     onLogout: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
-    var activeSubPage by remember { mutableStateOf<String?>(null) }
     var serverDraft by remember(hubHttp) { mutableStateOf(hubHttp) }
     var displayDraft by remember(user?.displayName) { mutableStateOf(user?.displayName.orEmpty()) }
     var editNameOpen by remember { mutableStateOf(false) }
@@ -3708,10 +3717,6 @@ private fun ProfileTab(
             delay(1000)
             bindCooldown -= 1
         }
-    }
-
-    BackHandler(enabled = activeSubPage != null) {
-        activeSubPage = null
     }
 
     val subPageTitle = when (activeSubPage) {
@@ -3841,7 +3846,7 @@ private fun ProfileTab(
                         title = "账号与安全",
                         subtitle = if (user?.emailVerified == true) null else "昵称、邮箱验证与密码",
                         trailingValue = if (user?.emailVerified == true) "已绑定验证" else null,
-                        onClick = { activeSubPage = "account" },
+                        onClick = { onChangeSubPage("account") },
                     )
                 }
 
@@ -3857,21 +3862,21 @@ private fun ProfileTab(
                             icon = Icons.Rounded.Tune,
                             title = "远控偏好",
                             subtitle = "网络显示、虚拟鼠标与声音",
-                            onClick = { activeSubPage = "prefs" },
+                            onClick = { onChangeSubPage("prefs") },
                         )
                         HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
                         ProfileNavRow(
                             icon = Icons.Rounded.HighQuality,
                             title = "画质与性能预设",
                             subtitle = "${prefQualityLabel}画质 · $prefTargetFps FPS" + if (prefTrueColor) " · 真彩" else "",
-                            onClick = { activeSubPage = "quality_preset" },
+                            onClick = { onChangeSubPage("quality_preset") },
                         )
                         HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
                         ProfileNavRow(
                             icon = Icons.Rounded.Public,
                             title = "网络与本机",
                             subtitle = healthInfo?.let { "节点在线 · ${it.latencyMs} ms" } ?: "直连与 P2P 优先",
-                            onClick = { activeSubPage = "network" },
+                            onClick = { onChangeSubPage("network") },
                         )
                     }
                 }
@@ -3895,7 +3900,7 @@ private fun ProfileTab(
                             icon = Icons.Rounded.TouchApp,
                             title = "操控与手势指南",
                             subtitle = "单指点击、双指右键、双指缩放与滚动",
-                            onClick = { activeSubPage = "gestures" },
+                            onClick = { onChangeSubPage("gestures") },
                         )
                         HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
                         ProfileNavRow(
@@ -3903,7 +3908,7 @@ private fun ProfileTab(
                             title = "缓存与存储管理",
                             subtitle = "临时下载与运行缓存",
                             trailingValue = cacheSizeText,
-                            onClick = { activeSubPage = "storage" },
+                            onClick = { onChangeSubPage("storage") },
                         )
                         HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
                         ProfileNavRow(
@@ -3911,7 +3916,7 @@ private fun ProfileTab(
                             title = "关于 Qlink",
                             subtitle = "端到端加密 · QUIC + RS-FEC 低延迟引擎",
                             trailingValue = "v$appVersionName",
-                            onClick = { activeSubPage = "about" },
+                            onClick = { onChangeSubPage("about") },
                         )
                     }
                 }
@@ -3932,15 +3937,26 @@ private fun ProfileTab(
             }
         } else {
             // ==================== UNIFIED SECONDARY SETTINGS PAGE ====================
-            Column(modifier = Modifier.fillMaxSize()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 18.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Surface(
-                        onClick = { activeSubPage = null },
+            var swipeBackOffsetPx by remember(page) { mutableFloatStateOf(0f) }
+            val animatedSwipeOffset by animateFloatAsState(
+                targetValue = swipeBackOffsetPx,
+                animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                label = "profile_subpage_swipe_back",
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { translationX = animatedSwipeOffset.coerceAtLeast(0f) },
+            ) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Surface(
+                            onClick = { onChangeSubPage(null) },
                         shape = CircleShape,
                         color = CardWhite,
                         shadowElevation = 2.dp,
@@ -4482,6 +4498,38 @@ private fun ProfileTab(
                     }
                     Spacer(Modifier.height(16.dp))
                 }
+            }
+                // Dedicated left-edge interactive swipe-back strip (never intercepts inner scroll/switches/sliders)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .width(28.dp)
+                        .fillMaxHeight()
+                        .zIndex(5f)
+                        .pointerInput(page) {
+                            var totalDragX = 0f
+                            val triggerPx = 88.dp.toPx()
+                            detectHorizontalDragGestures(
+                                onDragStart = { totalDragX = 0f },
+                                onHorizontalDrag = { _, dragAmount ->
+                                    totalDragX = (totalDragX + dragAmount).coerceAtLeast(0f)
+                                    swipeBackOffsetPx = totalDragX
+                                },
+                                onDragEnd = {
+                                    if (totalDragX > triggerPx) {
+                                        swipeBackOffsetPx = 0f
+                                        onChangeSubPage(null)
+                                    } else {
+                                        swipeBackOffsetPx = 0f
+                                    }
+                                },
+                                onDragCancel = {
+                                    totalDragX = 0f
+                                    swipeBackOffsetPx = 0f
+                                },
+                            )
+                        }
+                )
             }
         }
     }

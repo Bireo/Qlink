@@ -51,7 +51,10 @@ pub async fn resolve_relay_addr(spec: &str) -> Option<SocketAddr> {
         return None;
     }
     let is_usable = |sa: &SocketAddr| {
-        sa.port() != 0 && !sa.ip().is_unspecified() && !sa.ip().is_multicast()
+        sa.port() != 0
+            && !sa.ip().is_unspecified()
+            && !sa.ip().is_multicast()
+            && !is_vpn_fake_ip(sa)
     };
     if let Ok(sa) = trimmed.parse::<SocketAddr>() {
         return is_usable(&sa).then_some(sa);
@@ -273,7 +276,12 @@ fn is_vpn_fake_ip(sa: &SocketAddr) -> bool {
             let [a, b, ..] = v4.octets();
             a == 198 && (b == 18 || b == 19)
         }
-        IpAddr::V6(_) => false,
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            // Reject RFC 5180 benchmarking (2001:2::/48) & Clash/Mihomo ULA Fake-IPv6 (fc00::/7)
+            (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000)
+                || (segs[0] & 0xfe00) == 0xfc00
+        }
     }
 }
 
@@ -587,8 +595,6 @@ pub async fn gather_candidates_with_report(
 
     let is_loopback_stun = stun_server.is_some_and(|sa| sa.ip().is_loopback());
     let (stun_report, upnp_mapping) = if let Some(sa) = stun_server {
-        // DNS is part of the STUN branch: router discovery can start immediately even when
-        // public DNS is slow. Keep the full WAN fallback budgets on isolated Wi-Fi networks.
         let stun_fut = async {
             let servers = if is_loopback_stun {
                 vec![sa]
@@ -613,14 +619,18 @@ pub async fn gather_candidates_with_report(
         };
         tokio::join!(stun_fut, upnp_fut)
     } else {
-        (
-            StunReport {
-                nat_type: NatType::Unknown,
-                mapped_addrs: Vec::new(),
-                observations: Vec::new(),
-            },
-            None,
-        )
+        // Never silently skip STUN/UPnP when `stun_server` is None (e.g. mobile hostname didn't
+        // pre-parse): if we have non-loopback local IPs or public network access, probe defaults!
+        let servers = resolve_stun_pool(None, DEFAULT_PUBLIC_STUN_HOSTS).await;
+        let stun_fut = stun_discover_detailed(
+            mux,
+            stun_rx,
+            &servers,
+            &local_ips,
+            Duration::from_millis(950),
+        );
+        let upnp_fut = upnp::discover_and_map_udp(local_port, 600, Duration::from_millis(650));
+        tokio::join!(stun_fut, upnp_fut)
     };
 
     let upnp_mapped = upnp_mapping.map(|m| m.external_addr);
@@ -1417,7 +1427,9 @@ pub async fn race_free_first_with_assist(
         let token_res = <[u8; 16]>::try_from(grant.session_token.as_slice());
         match (resolved_addr, token_res) {
             (Some(server_addr), Ok(token)) => {
-                mux.set_ws_relay(None);
+                // Keep `ws_relay` armed until the QUIC handshake actually succeeds on UDP Relay:
+                // if UDP 3479 is firewalled or blocked by carrier NAT, Viewer/Host will hot-fallback
+                // to Tier 3B WebSocket E2EE Relay without timing out!
                 mux.set_relay_route(Some(RelayRoute {
                     server_addr,
                     session_token: token,

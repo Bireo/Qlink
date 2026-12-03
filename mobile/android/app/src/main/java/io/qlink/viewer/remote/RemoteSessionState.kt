@@ -14,9 +14,10 @@ import org.json.JSONObject
 
 enum class ControlInputMode { TOUCH, MOUSE_POINTER }
 enum class QualityPreset(val label: String, val subLabel: String, val bitrateKbps: Int, val isAuto: Boolean) {
-    AUTO("自动", "--", 8000, true),
-    HD("高清", "8M", 8000, false),
-    UHD("超清", "14M", 14000, false),
+    AUTO("自动", "--", 12000, true),
+    SMOOTH("流畅", "5M", 5000, false),
+    HD("高清", "12M", 12000, false),
+    UHD("超清", "20M", 20000, false),
     ORIGINAL("原画", "30M", 30000, false),
 }
 enum class PrivacyMode(val code: Int, val label: String) {
@@ -103,6 +104,7 @@ class RemoteSessionController(
     // Top quick actions
     var soundEnabled by mutableStateOf(true)
     var viewOnly by mutableStateOf(false)
+    var annotateMode by mutableStateOf(false)
 
     // Input & Keymap toggles
     var keymapEnabled by mutableStateOf(prefs.getBoolean("keymap_enabled", false))

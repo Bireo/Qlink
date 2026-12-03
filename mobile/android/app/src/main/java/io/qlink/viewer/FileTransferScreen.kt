@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -14,6 +15,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -24,9 +28,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -65,6 +73,7 @@ fun AndroidFileTransferScreen(
     onToast: (String) -> Unit,
 ) {
     val ctx = LocalContext.current
+    val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
 
     val onlineComputers = remember(devices, localDeviceId) {
@@ -75,8 +84,8 @@ fun AndroidFileTransferScreen(
     val activeDeviceId = remember(lockedTargetId, selectedTargetId, onlineComputers) {
         when {
             !lockedTargetId.isNullOrBlank() -> lockedTargetId
-            selectedTargetId.isNotBlank() -> selectedTargetId
-            else -> onlineComputers.firstOrNull()?.deviceId ?: ""
+            selectedTargetId.isNotBlank() && onlineComputers.any { it.deviceId == selectedTargetId } -> selectedTargetId
+            else -> ""
         }
     }
     val activeDeviceName = remember(lockedTargetName, activeDeviceId, devices) {
@@ -88,8 +97,10 @@ fun AndroidFileTransferScreen(
     var subTab by remember { mutableIntStateOf(0) } // 0=远程电脑 1=本地已下载
     var currentPath by remember { mutableStateOf("DESKTOP") }
     var resolvedPath by remember { mutableStateOf("") }
+    var searchQuery by remember { mutableStateOf("") }
     var entries by remember { mutableStateOf<List<RemoteFileEntry>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
+    var loadSeq by remember { mutableIntStateOf(0) }
     var busyText by remember { mutableStateOf<String?>(null) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var localFiles by remember { mutableStateOf<List<File>>(emptyList()) }
@@ -107,14 +118,23 @@ fun AndroidFileTransferScreen(
         return if (base.endsWith("\\") || base.endsWith("/")) base + name else "$base\\$name"
     }
 
-    fun loadDir(path: String) {
-        if (activeDeviceId.isBlank()) return
+    fun loadDir(path: String, clearExisting: Boolean = false, overrideTargetId: String? = null) {
+        val targetId = overrideTargetId ?: activeDeviceId
+        if (targetId.isBlank()) return
+        val reqSeq = ++loadSeq
+        if (clearExisting) {
+            entries = emptyList()
+            resolvedPath = ""
+        }
         scope.launch {
             loading = true
             errorMsg = null
             val wsUrl = HubAccountClient.httpToWs(hubHttp)
             val raw = withContext(Dispatchers.IO) {
-                nativeClient.fileList(wsUrl, activeDeviceId, path, false)
+                nativeClient.fileList(wsUrl, targetId, path, false)
+            }
+            if (loadSeq != reqSeq || activeDeviceId != targetId) {
+                return@launch
             }
             runCatching {
                 val obj = JSONObject(raw)
@@ -143,6 +163,62 @@ fun AndroidFileTransferScreen(
                 errorMsg = it.message ?: "解析目录失败"
             }
             loading = false
+        }
+    }
+
+    fun resolveSearchPath(raw: String): String? {
+        val q = raw.trim().replace('/', '\\')
+        if (q.isEmpty()) return null
+        return when (q.uppercase()) {
+            "DESKTOP", "桌面" -> "DESKTOP"
+            "DOWNLOADS", "下载" -> "DOWNLOADS"
+            "DOCUMENTS", "文档" -> "DOCUMENTS"
+            "DRIVES", "磁盘", "此电脑" -> "DRIVES"
+            else -> when {
+                q.length == 2 && q[0].isLetter() && q[1] == ':' -> "${q.uppercase()}\\"
+                q.length >= 3 && q[0].isLetter() && q[1] == ':' && q[2] == '\\' -> q
+                q.contains('\\') -> joinWinPath(resolvedPath, q.trimStart('\\'))
+                else -> null
+            }
+        }
+    }
+
+    fun submitPathSearch() {
+        val q = searchQuery.trim()
+        if (q.isEmpty() || activeDeviceId.isBlank()) {
+            focusManager.clearFocus()
+            return
+        }
+        val directPath = resolveSearchPath(q)
+        if (directPath != null) {
+            focusManager.clearFocus()
+            currentPath = directPath
+            searchQuery = ""
+            loadDir(directPath, clearExisting = true)
+            return
+        }
+        val exactDir = entries.firstOrNull { it.isDir && it.name.equals(q, ignoreCase = true) }
+        if (exactDir != null) {
+            focusManager.clearFocus()
+            val next = joinWinPath(resolvedPath, exactDir.name)
+            currentPath = next
+            searchQuery = ""
+            loadDir(next, clearExisting = true)
+            return
+        }
+        focusManager.clearFocus()
+    }
+
+    val filteredEntries = remember(entries, searchQuery, resolvedPath) {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) {
+            entries
+        } else {
+            val normQ = q.replace('/', '\\')
+            entries.filter { e ->
+                e.name.contains(q, ignoreCase = true) ||
+                    joinWinPath(resolvedPath, e.name).contains(normQ, ignoreCase = true)
+            }
         }
     }
 
@@ -223,7 +299,14 @@ fun AndroidFileTransferScreen(
     LaunchedEffect(activeDeviceId) {
         refreshLocalFiles()
         if (activeDeviceId.isNotBlank()) {
-            loadDir(currentPath)
+            loadDir(currentPath, clearExisting = true, overrideTargetId = activeDeviceId)
+        } else {
+            loadSeq += 1
+            entries = emptyList()
+            resolvedPath = ""
+            errorMsg = null
+            searchQuery = ""
+            loading = false
         }
     }
 
@@ -422,7 +505,7 @@ fun AndroidFileTransferScreen(
                     }
                 }
             }
-        } else if (activeDeviceId.isBlank()) {
+        } else if (lockedTargetId == null && onlineComputers.isEmpty()) {
             Surface(shape = RoundedCornerShape(20.dp), color = Color.White, modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(28.dp),
@@ -435,8 +518,8 @@ fun AndroidFileTransferScreen(
                 }
             }
         } else {
-            // Device Selector Chips (when multiple online PCs and not locked)
-            if (lockedTargetId == null && onlineComputers.size > 1) {
+            // Device Selector Chips: click computer name to select & browse, click again to deselect
+            if (lockedTargetId == null && onlineComputers.isNotEmpty()) {
                 Row(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -444,16 +527,164 @@ fun AndroidFileTransferScreen(
                     onlineComputers.forEach { dev ->
                         val sel = dev.deviceId == activeDeviceId
                         Surface(
+                            onClick = {
+                                focusManager.clearFocus()
+                                if (sel) {
+                                    loadSeq += 1
+                                    selectedTargetId = ""
+                                    searchQuery = ""
+                                    entries = emptyList()
+                                    resolvedPath = ""
+                                    errorMsg = null
+                                    loading = false
+                                } else {
+                                    currentPath = "DESKTOP"
+                                    searchQuery = ""
+                                    entries = emptyList()
+                                    resolvedPath = ""
+                                    errorMsg = null
+                                    selectedTargetId = dev.deviceId
+                                }
+                            },
                             shape = RoundedCornerShape(999.dp),
                             color = if (sel) FtBrandBlue else Color.White,
-                            modifier = Modifier.clickable {
-                                selectedTargetId = dev.deviceId
-                                currentPath = "DESKTOP"
-                                loadDir("DESKTOP")
+                            border = if (sel) null else BorderStroke(0.5.dp, Color(0x16000000)),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(if (sel) Color(0xFF86EFAC) else Color(0xFF34C759))
+                                )
+                                Text(
+                                    dev.label,
+                                    color = if (sel) Color.White else FtTextPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
                             }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+
+            if (activeDeviceId.isBlank()) {
+                Surface(shape = RoundedCornerShape(20.dp), color = Color.White, modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(28.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.Computer, contentDescription = null, tint = FtBrandBlue, modifier = Modifier.size(34.dp))
+                        Text("请选择一台在线电脑", color = FtTextPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text("点击上方电脑名称选中查看文件，再次点击可取消选择", color = FtTextSecondary, fontSize = 12.5.sp)
+                    }
+                }
+            } else {
+                // Compact Capsule Search Bar (filter files or jump directly to remote PC path)
+                val looksLikePath = remember(searchQuery) { resolveSearchPath(searchQuery) != null }
+                Surface(
+                    shape = CircleShape,
+                    color = Color.White,
+                    border = BorderStroke(0.5.dp, Color(0x18000000)),
+                    modifier = Modifier.fillMaxWidth().height(36.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxSize().padding(start = 12.dp, end = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = FtTextSecondary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Box(
+                            modifier = Modifier.weight(1f),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            if (searchQuery.isEmpty()) {
+                                Text(
+                                    "搜索文件或输入路径 (如 D:\\Work)",
+                                    color = Color(0x996E6E73),
+                                    fontSize = 12.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            BasicTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                singleLine = true,
+                                textStyle = TextStyle(
+                                    color = FtTextPrimary,
+                                    fontSize = 12.5.sp,
+                                ),
+                                cursorBrush = SolidColor(FtBrandBlue),
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                keyboardActions = KeyboardActions(onSearch = { submitPathSearch() }),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        if (looksLikePath) {
+                            Surface(
+                                onClick = { submitPathSearch() },
+                                shape = CircleShape,
+                                color = FtBrandBlue,
+                            ) {
+                                Text(
+                                    "前往",
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(
+                                onClick = { searchQuery = "" },
+                                modifier = Modifier.size(24.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Cancel,
+                                    contentDescription = "清除",
+                                    tint = Color(0x886E6E73),
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+
+                // Quick Locations
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("桌面" to "DESKTOP", "下载" to "DOWNLOADS", "文档" to "DOCUMENTS", "磁盘" to "DRIVES").forEach { (title, key) ->
+                        val sel = currentPath.equals(key, ignoreCase = true)
+                        Surface(
+                            onClick = {
+                                focusManager.clearFocus()
+                                searchQuery = ""
+                                currentPath = key
+                                loadDir(key, clearExisting = true)
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (sel) FtBrandBlue else Color.White,
                         ) {
                             Text(
-                                dev.label,
+                                title,
                                 color = if (sel) Color.White else FtTextPrimary,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -462,145 +693,145 @@ fun AndroidFileTransferScreen(
                         }
                     }
                 }
+
                 Spacer(Modifier.height(8.dp))
-            }
 
-            // Quick Locations
-            Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                listOf("桌面" to "DESKTOP", "下载" to "DOWNLOADS", "文档" to "DOCUMENTS", "磁盘" to "DRIVES").forEach { (title, key) ->
-                    val sel = currentPath.equals(key, ignoreCase = true)
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = if (sel) FtBrandBlue else Color.White,
-                        modifier = Modifier.clickable {
-                            currentPath = key
-                            loadDir(key)
-                        }
-                    ) {
-                        Text(
-                            title,
-                            color = if (sel) Color.White else FtTextPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        )
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(8.dp))
-
-            // Breadcrumb & Back
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                IconButton(
-                    onClick = { navigateUp() },
-                    enabled = resolvedPath.isNotBlank() && resolvedPath != "DRIVES",
-                    modifier = Modifier.size(28.dp).clip(CircleShape).background(Color(0x1A007AFF))
+                // Breadcrumb & Back
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "上级", tint = FtBrandBlue, modifier = Modifier.size(15.dp))
-                }
-                Text(
-                    resolvedPath.ifBlank { activeDeviceName },
-                    color = FtTextSecondary,
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            Spacer(Modifier.height(8.dp))
-
-            when {
-                loading && entries.isEmpty() -> {
-                    Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            CircularProgressIndicator(color = FtBrandBlue)
-                            Text("正在读取 $activeDeviceName...", color = FtTextSecondary, fontSize = 12.5.sp)
-                        }
-                    }
-                }
-                errorMsg != null && entries.isEmpty() -> {
-                    Surface(shape = RoundedCornerShape(18.dp), color = Color.White, modifier = Modifier.fillMaxWidth()) {
-                        Column(
-                            modifier = Modifier.padding(24.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Icon(Icons.Rounded.Warning, contentDescription = null, tint = Color(0xFFFF9500), modifier = Modifier.size(30.dp))
-                            Text(errorMsg ?: "", color = FtTextSecondary, fontSize = 12.5.sp)
-                            Button(
-                                onClick = { loadDir(currentPath) },
-                                shape = RoundedCornerShape(999.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = FtBrandBlue)
-                            ) { Text("重试") }
-                        }
-                    }
-                }
-                else -> {
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = Color.White,
-                        modifier = Modifier.fillMaxWidth().weight(1f)
+                    IconButton(
+                        onClick = {
+                            searchQuery = ""
+                            navigateUp()
+                        },
+                        enabled = resolvedPath.isNotBlank() && resolvedPath != "DRIVES",
+                        modifier = Modifier.size(28.dp).clip(CircleShape).background(Color(0x1A007AFF))
                     ) {
-                        if (entries.isEmpty()) {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Text("此文件夹为空", color = FtTextSecondary, fontSize = 13.sp)
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "上级", tint = FtBrandBlue, modifier = Modifier.size(15.dp))
+                    }
+                    Text(
+                        resolvedPath.ifBlank { activeDeviceName },
+                        color = FtTextSecondary,
+                        fontSize = 11.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Spacer(Modifier.height(8.dp))
+
+                when {
+                    loading && entries.isEmpty() -> {
+                        Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                CircularProgressIndicator(color = FtBrandBlue)
+                                Text("正在读取 $activeDeviceName...", color = FtTextSecondary, fontSize = 12.5.sp)
                             }
-                        } else {
-                            LazyColumn(modifier = Modifier.fillMaxSize()) {
-                                items(entries, key = { "${it.isDir}:${it.name}" }) { entry ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable(enabled = busyText == null) {
-                                                if (entry.isDir) {
-                                                    val next = joinWinPath(resolvedPath, entry.name)
-                                                    currentPath = next
-                                                    loadDir(next)
-                                                } else {
-                                                    downloadEntry(entry)
-                                                }
-                                            }
-                                            .padding(horizontal = 14.dp, vertical = 11.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        }
+                    }
+                    errorMsg != null && entries.isEmpty() -> {
+                        Surface(shape = RoundedCornerShape(18.dp), color = Color.White, modifier = Modifier.fillMaxWidth()) {
+                            Column(
+                                modifier = Modifier.padding(24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(Icons.Rounded.Warning, contentDescription = null, tint = Color(0xFFFF9500), modifier = Modifier.size(30.dp))
+                                Text(errorMsg ?: "", color = FtTextSecondary, fontSize = 12.5.sp)
+                                Button(
+                                    onClick = { loadDir(currentPath) },
+                                    shape = RoundedCornerShape(999.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = FtBrandBlue)
+                                ) { Text("重试") }
+                            }
+                        }
+                    }
+                    else -> {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = Color.White,
+                            modifier = Modifier.fillMaxWidth().weight(1f)
+                        ) {
+                            if (filteredEntries.isEmpty()) {
+                                Box(Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
-                                        Icon(
-                                            if (entry.isDir) Icons.Rounded.Folder else Icons.Rounded.InsertDriveFile,
-                                            contentDescription = null,
-                                            tint = if (entry.isDir) FtBrandBlue else FtTextSecondary,
-                                            modifier = Modifier.size(22.dp)
+                                        Text(
+                                            if (searchQuery.isBlank()) "此文件夹为空" else "未找到匹配「${searchQuery.trim()}」的文件",
+                                            color = FtTextSecondary,
+                                            fontSize = 13.sp,
                                         )
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(entry.name, color = FtTextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            if (!entry.isDir) {
-                                                Text(formatFileSize(entry.size), color = FtTextSecondary, fontSize = 11.5.sp)
+                                        val directJump = resolveSearchPath(searchQuery)
+                                        if (directJump != null) {
+                                            TextButton(onClick = {
+                                                focusManager.clearFocus()
+                                                currentPath = directJump
+                                                searchQuery = ""
+                                                loadDir(directJump, clearExisting = true)
+                                            }) {
+                                                Text("按路径直接打开", color = FtBrandBlue, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                                             }
                                         }
-                                        Icon(
-                                            if (entry.isDir) Icons.AutoMirrored.Rounded.KeyboardArrowRight else Icons.Rounded.DownloadForOffline,
-                                            contentDescription = null,
-                                            tint = if (entry.isDir) Color(0x886E6E73) else FtBrandBlue,
-                                            modifier = Modifier.size(18.dp)
-                                        )
                                     }
-                                    HorizontalDivider(color = Color(0x10000000), modifier = Modifier.padding(start = 48.dp))
+                                }
+                            } else {
+                                LazyColumn(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentPadding = PaddingValues(bottom = if (onClose == null) 96.dp else 16.dp),
+                                ) {
+                                    items(filteredEntries, key = { "${it.isDir}:${it.name}" }) { entry ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable(enabled = busyText == null) {
+                                                    if (entry.isDir) {
+                                                        val next = joinWinPath(resolvedPath, entry.name)
+                                                        searchQuery = ""
+                                                        currentPath = next
+                                                        loadDir(next)
+                                                    } else {
+                                                        downloadEntry(entry)
+                                                    }
+                                                }
+                                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            Icon(
+                                                if (entry.isDir) Icons.Rounded.Folder else Icons.Rounded.InsertDriveFile,
+                                                contentDescription = null,
+                                                tint = if (entry.isDir) FtBrandBlue else FtTextSecondary,
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(entry.name, color = FtTextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                if (!entry.isDir) {
+                                                    Text(formatFileSize(entry.size), color = FtTextSecondary, fontSize = 11.5.sp)
+                                                }
+                                            }
+                                            Icon(
+                                                if (entry.isDir) Icons.AutoMirrored.Rounded.KeyboardArrowRight else Icons.Rounded.DownloadForOffline,
+                                                contentDescription = null,
+                                                tint = if (entry.isDir) Color(0x886E6E73) else FtBrandBlue,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        HorizontalDivider(color = Color(0x10000000), modifier = Modifier.padding(start = 48.dp))
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                Spacer(Modifier.height(10.dp))
             }
-            Spacer(Modifier.height(10.dp))
         }
     }
 }

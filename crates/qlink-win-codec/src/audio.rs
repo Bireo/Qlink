@@ -2,8 +2,8 @@
 //! Re-exports the cross-platform pure-Rust IMA-ADPCM codec from `qlink-media`.
 
 pub use qlink_media::audio::{
-    decode_stereo_adpcm, encode_stereo_adpcm, AUDIO_CHANNELS, AUDIO_FRAME_SAMPLES,
-    AUDIO_SAMPLE_RATE,
+    decode_stereo_adpcm, encode_stereo_adpcm, StereoAdpcmEncoder, AUDIO_CHANNELS,
+    AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE,
 };
 
 #[cfg(windows)]
@@ -106,13 +106,22 @@ mod wasapi {
                 let fmt = pcm_48k_stereo_format();
                 let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                     | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                // 160ms shared render ring + 40ms silence pre-fill eliminates underrun crackles
+                // and burst packet drops on Wi-Fi / P2P jitter while staying low-latency!
                 client
-                    .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 800_000, 0, &fmt, None)
+                    .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1_600_000, 0, &fmt, None)
                     .map_err(|e| anyhow!("WASAPI Player Initialize failed: {e}"))?;
                 let buffer_frames = client.GetBufferSize()?;
                 let render: IAudioRenderClient = client.GetService()?;
+                let prefill = (AUDIO_SAMPLE_RATE / 25).min(buffer_frames / 2); // ~40ms silence jitter cushion
+                if prefill > 0 {
+                    if let Ok(ptr) = render.GetBuffer(prefill) {
+                        std::ptr::write_bytes(ptr, 0, (prefill as usize) * (AUDIO_CHANNELS as usize) * 2);
+                        let _ = render.ReleaseBuffer(prefill, 0);
+                    }
+                }
                 client.Start()?;
-                tracing::info!(buffer_frames, "WASAPI audio playback started (48kHz stereo)");
+                tracing::info!(buffer_frames, prefill, "WASAPI audio playback started (48kHz stereo)");
                 Ok(Self {
                     client,
                     render,
@@ -127,7 +136,35 @@ mod wasapi {
                 return Ok(());
             }
             unsafe {
-                let padding = self.client.GetCurrentPadding()?;
+                // Wait briefly (up to ~24ms) if a short network burst temporarily filled the ring,
+                // instead of dropping a 20ms audio chunk mid-waveform (which caused clicks/tearing!).
+                let mut padding = self.client.GetCurrentPadding()?;
+                // Cap max buffered audio to ~110ms (5280 frames) so playback latency never drifts.
+                let soft_cap = self.buffer_frames.min(5280).max(frames_wanted);
+                if padding + frames_wanted > soft_cap {
+                    for _ in 0..6 {
+                        std::thread::sleep(std::time::Duration::from_millis(4));
+                        padding = self.client.GetCurrentPadding()?;
+                        if padding + frames_wanted <= soft_cap {
+                            break;
+                        }
+                    }
+                }
+                // Re-cushion gently with 20ms silence if ring completely drained during network stall
+                if padding == 0 && self.buffer_frames >= frames_wanted * 2 {
+                    let cushion = (AUDIO_SAMPLE_RATE / 50).min(self.buffer_frames - frames_wanted);
+                    if cushion > 0 {
+                        if let Ok(zptr) = self.render.GetBuffer(cushion) {
+                            std::ptr::write_bytes(
+                                zptr,
+                                0,
+                                (cushion as usize) * (AUDIO_CHANNELS as usize) * 2,
+                            );
+                            let _ = self.render.ReleaseBuffer(cushion, 0);
+                        }
+                        padding = self.client.GetCurrentPadding()?;
+                    }
+                }
                 let available = self.buffer_frames.saturating_sub(padding);
                 if available < frames_wanted {
                     return Ok(());

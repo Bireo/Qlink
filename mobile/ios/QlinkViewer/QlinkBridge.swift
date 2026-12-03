@@ -533,6 +533,20 @@ final class QlinkBridge: ObservableObject {
         arg.withCString { qlink_client_send_host_command(h, action, enabled, $0) }
     }
 
+    func sendAnnotationStroke(strokeId: UInt64, colorArgb: UInt32 = 0xFFFF_3B5C, thickness: Float = 4.0, pointsXy: [Float]) {
+        guard let h = handle, pointsXy.count >= 2 else { return }
+        pointsXy.withUnsafeBufferPointer { buf in
+            if let ptr = buf.baseAddress {
+                qlink_client_send_annotation_stroke(h, strokeId, colorArgb, thickness, ptr, pointsXy.count / 2)
+            }
+        }
+    }
+
+    func clearAnnotations() {
+        guard let h = handle else { return }
+        qlink_client_clear_annotations(h)
+    }
+
     /// Tells the Windows Host whether to burn the native Windows cursor into video frames.
     /// Virtual mouse mode sets `false` (only local Windows-styled virtual cursor is shown);
     /// Watch-only & direct-touch modes set `true` (native Windows cursor shown).

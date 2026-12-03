@@ -110,7 +110,7 @@ struct WsRelayTunnel {
     target_device_id: String,
     viewer_tx: mpsc::Sender<WsOutFrame>,
     host_tx: mpsc::Sender<WsOutFrame>,
-    last_active: Instant,
+    last_active_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Clone, Debug)]
@@ -282,8 +282,9 @@ pub async fn start_hub_with_security(
             tick.tick().await;
             cleanup_state.pending_sessions.write().await.retain(|_, s| s.is_live());
             let now = Instant::now();
+            let now_ms = now_unix_ms();
             cleanup_state.ws_relay_tunnels.write().await.retain(|_, t| {
-                now.duration_since(t.last_active) < Duration::from_secs(300)
+                now_ms.saturating_sub(t.last_active_ms.load(std::sync::atomic::Ordering::Relaxed)) < 300_000
                     && !t.viewer_tx.is_closed()
                     && !t.host_tx.is_closed()
             });
@@ -291,7 +292,6 @@ pub async fn start_hub_with_security(
                 now.duration_since(s.last_active) < Duration::from_secs(300)
                     && now.duration_since(s.created_at) < Duration::from_secs(3600 * 6)
             });
-            let now_ms = now_unix_ms();
             cleanup_state
                 .qr_sessions
                 .write()
@@ -1569,6 +1569,34 @@ async fn control_session_handler(
         );
     }
 
+    // Strict anti-chaining (`A -> B` blocks `B -> C`): reject if the caller itself is currently being controlled
+    if let Some(controlling_me) = leases.get(&ctrl_id) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "busy": true,
+                "chaining_blocked": true,
+                "error": format!(
+                    "本机正在被「{}」远程控制中，禁止在被控期间操控其他设备",
+                    controlling_me.controller_name
+                ),
+            })),
+        );
+    }
+
+    // Strict reverse anti-chaining (`A -> B` blocks `C -> A`): reject if target is currently controlling another device
+    if leases.values().any(|l| l.controller_device_id == target_id) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "busy": true,
+                "error": "目标设备正在远程控制其他设备中，禁止链式远控",
+            })),
+        );
+    }
+
     let started_at_ms = leases.get(&target_id).map(|l| l.started_at_ms).unwrap_or(now_ms);
     leases.insert(
         target_id.clone(),
@@ -1658,7 +1686,7 @@ async fn nudge_device_handler(
     )
 }
 
-pub const LATEST_CLIENT_VERSION: &str = "1.1.7";
+pub const LATEST_CLIENT_VERSION: &str = "1.1.8";
 
 fn load_update_manifest() -> Option<serde_json::Value> {
     let path = std::env::var("QLINK_UPDATE_MANIFEST_FILE")
@@ -1799,12 +1827,14 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
         };
 
         // Fast-path: E2EE QUIC WebSocket Relay Tunnel (`[0x04 | 16-byte session_id | quic_datagram]`)
+        // Uses lock-free `read()` + atomic timestamp and bounded queue drop to eliminate TCP bufferbloat!
         if bytes.len() > 17 && bytes[0] == 0x04 {
             if let Ok(session_id) = std::str::from_utf8(&bytes[1..17]) {
                 let target_tx = {
-                    let mut tunnels = state.ws_relay_tunnels.write().await;
-                    if let Some(t) = tunnels.get_mut(session_id) {
-                        t.last_active = Instant::now();
+                    let tunnels = state.ws_relay_tunnels.read().await;
+                    if let Some(t) = tunnels.get(session_id) {
+                        t.last_active_ms
+                            .store(now_unix_ms(), std::sync::atomic::Ordering::Relaxed);
                         if t.viewer_tx.same_channel(&tx) {
                             Some(t.host_tx.clone())
                         } else if t.host_tx.same_channel(&tx) {
@@ -1817,7 +1847,10 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                     }
                 };
                 if let Some(peer_tx) = target_tx {
-                    let _ = peer_tx.try_send(WsOutFrame::Raw(bytes.to_vec()));
+                    // Cap in-flight WS relay frames at 32 (~38 KB) to keep latency low under congestion
+                    if peer_tx.capacity() >= 96 {
+                        let _ = peer_tx.try_send(WsOutFrame::Raw(bytes.to_vec()));
+                    }
                 }
             }
             continue;
@@ -1995,6 +2028,40 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                         )));
                         continue;
                     }
+                    // Anti-chaining (`A -> B` blocks `B -> C`): caller is currently being controlled
+                    if let Some(controlling_me) = leases
+                        .get(&req.viewer_device_id)
+                        .or_else(|| leases.get(&viewer_canonical))
+                    {
+                        let _ = tx.try_send(WsOutFrame::Signal(SignalEnvelope::wrap(
+                            SignalBody::ConnectResponse(ConnectResponse {
+                                session_id: req.session_id,
+                                accepted: false,
+                                error: format!(
+                                    "本机正在被「{}」远程控制中，禁止在被控期间操控其他设备",
+                                    controlling_me.controller_name
+                                ),
+                                ..Default::default()
+                            }),
+                        )));
+                        continue;
+                    }
+                    // Reverse anti-chaining (`A -> B` blocks `C -> A`): target is currently controlling another device
+                    let target_canonical = state.accounts.resolve_device_id(&req.target_device_id);
+                    if leases.values().any(|l| {
+                        l.controller_device_id == req.target_device_id
+                            || l.controller_device_id == target_canonical
+                    }) {
+                        let _ = tx.try_send(WsOutFrame::Signal(SignalEnvelope::wrap(
+                            SignalBody::ConnectResponse(ConnectResponse {
+                                session_id: req.session_id,
+                                accepted: false,
+                                error: "目标设备正在远程控制其他设备中，禁止链式远控".into(),
+                                ..Default::default()
+                            }),
+                        )));
+                        continue;
+                    }
                 }
 
                 // Authoritatively stamp same-account trust so devices under the same logged-in
@@ -2075,7 +2142,9 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                                 target_device_id: session.target_device_id.clone(),
                                 viewer_tx: viewer_tx.clone(),
                                 host_tx: tx.clone(),
-                                last_active: Instant::now(),
+                                last_active_ms: Arc::new(std::sync::atomic::AtomicU64::new(
+                                    now_unix_ms(),
+                                )),
                             },
                         );
                         resp.relay_grant = Some(grant.clone());

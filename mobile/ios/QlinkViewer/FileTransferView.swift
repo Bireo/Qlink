@@ -16,8 +16,10 @@ struct IOSFileTransferView: View {
     @State private var selectedTargetId: String = ""
     @State private var currentPath: String = "DESKTOP"
     @State private var resolvedPath: String = ""
+    @State private var searchQuery: String = ""
     @State private var entries: [RemoteDirEntry] = []
     @State private var loading = false
+    @State private var loadSeq: Int = 0
     @State private var busyText: String? = nil
     @State private var errorMsg: String? = nil
     @State private var subTab = 0 // 0=远程电脑 1=本地已下载
@@ -36,8 +38,20 @@ struct IOSFileTransferView: View {
 
     private var activeDeviceId: String {
         if let locked = lockedTargetId, !locked.isEmpty { return locked }
-        if !selectedTargetId.isEmpty { return selectedTargetId }
-        return onlineComputers.first?.device_id ?? ""
+        if !selectedTargetId.isEmpty, onlineComputers.contains(where: { $0.device_id == selectedTargetId }) {
+            return selectedTargetId
+        }
+        return ""
+    }
+
+    private var filteredEntries: [RemoteDirEntry] {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return entries }
+        let normQ = q.replacingOccurrences(of: "/", with: "\\")
+        return entries.filter { entry in
+            entry.name.localizedCaseInsensitiveContains(q) ||
+                joinWinPath(base: resolvedPath, name: entry.name).localizedCaseInsensitiveContains(normQ)
+        }
     }
 
     private var activeDeviceName: String {
@@ -142,17 +156,17 @@ struct IOSFileTransferView: View {
         .background(bgCanvas.ignoresSafeArea())
         .onAppear {
             refreshLocalFiles()
-            if selectedTargetId.isEmpty, let first = onlineComputers.first {
-                selectedTargetId = first.device_id
-            }
             if !activeDeviceId.isEmpty {
                 Task { await loadRemoteDir(currentPath) }
             }
         }
         .onChange(of: devices.count) { _ in
-            if selectedTargetId.isEmpty, let first = onlineComputers.first {
-                selectedTargetId = first.device_id
-                Task { await loadRemoteDir("DESKTOP") }
+            if !selectedTargetId.isEmpty && !onlineComputers.contains(where: { $0.device_id == selectedTargetId }) {
+                selectedTargetId = ""
+                entries = []
+                resolvedPath = ""
+                searchQuery = ""
+                errorMsg = nil
             }
         }
         .fileImporter(
@@ -178,7 +192,7 @@ struct IOSFileTransferView: View {
 
     @ViewBuilder
     private var remoteBrowserBody: some View {
-        if activeDeviceId.isEmpty {
+        if lockedTargetId == nil && onlineComputers.isEmpty {
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 12) {
                     Image(systemName: "folder.badge.questionmark")
@@ -199,19 +213,36 @@ struct IOSFileTransferView: View {
                 .padding(.top, 10)
             }
         } else {
-            // Device Selector Chips (when multiple online PCs and not locked)
-            if lockedTargetId == nil && onlineComputers.count > 1 {
+            // Device Selector Chips: tap computer name to select & browse, tap again to deselect
+            if lockedTargetId == nil && !onlineComputers.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(onlineComputers) { dev in
                             let sel = dev.device_id == activeDeviceId
                             Button {
-                                selectedTargetId = dev.device_id
-                                currentPath = "DESKTOP"
-                                Task { await loadRemoteDir("DESKTOP") }
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                if sel {
+                                    loadSeq += 1
+                                    selectedTargetId = ""
+                                    searchQuery = ""
+                                    entries = []
+                                    resolvedPath = ""
+                                    errorMsg = nil
+                                    loading = false
+                                } else {
+                                    selectedTargetId = dev.device_id
+                                    currentPath = "DESKTOP"
+                                    searchQuery = ""
+                                    entries = []
+                                    resolvedPath = ""
+                                    errorMsg = nil
+                                    Task { await loadRemoteDir("DESKTOP", clearExisting: true, overrideTargetId: dev.device_id) }
+                                }
                             } label: {
                                 HStack(spacing: 5) {
-                                    Circle().fill(Color.green).frame(width: 6, height: 6)
+                                    Circle()
+                                        .fill(sel ? Color(red: 0.53, green: 0.94, blue: 0.67) : Color.green)
+                                        .frame(width: 6, height: 6)
                                     Text(dev.displayLabel)
                                         .font(.caption.weight(.semibold))
                                 }
@@ -219,6 +250,10 @@ struct IOSFileTransferView: View {
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 6)
                                 .background(sel ? brandBlue : Color.white, in: Capsule())
+                                .overlay(
+                                    Capsule()
+                                        .stroke(Color.black.opacity(sel ? 0 : 0.08), lineWidth: 0.5)
+                                )
                             }
                             .buttonStyle(.plain)
                         }
@@ -228,128 +263,204 @@ struct IOSFileTransferView: View {
                 .padding(.bottom, 8)
             }
 
-            // Quick Location Shortcuts (桌面 / 下载 / 文档 / 磁盘)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    quickLocChip("桌面", "DESKTOP", icon: "desktopcomputer")
-                    quickLocChip("下载", "DOWNLOADS", icon: "arrow.down.circle")
-                    quickLocChip("文档", "DOCUMENTS", icon: "doc.text")
-                    quickLocChip("磁盘", "DRIVES", icon: "internaldrive")
-                }
-                .padding(.horizontal, 16)
-            }
-            .padding(.bottom, 8)
-
-            // Current Path Bar + Parent Up
-            HStack(spacing: 8) {
-                Button {
-                    navigateUp()
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(brandBlue)
-                        .frame(width: 28, height: 28)
-                        .background(brandBlue.opacity(0.10), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .disabled(resolvedPath.isEmpty || resolvedPath == "DRIVES")
-
-                Text(resolvedPath.isEmpty ? activeDeviceName : resolvedPath)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(textSecondary)
-                    .lineLimit(1)
-                    .truncationMode(.head)
-                Spacer()
-            }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 8)
-
-            if loading && entries.isEmpty {
-                Spacer()
-                ProgressView("正在读取 \(activeDeviceName)...")
-                    .font(.footnote)
-                Spacer()
-            } else if let err = errorMsg, entries.isEmpty {
+            if activeDeviceId.isEmpty {
                 ScrollView(showsIndicators: false) {
-                    VStack(spacing: 12) {
-                        Image(systemName: "exclamationmark.triangle")
-                            .font(.system(size: 30))
-                            .foregroundStyle(.orange)
-                        Text(err)
+                    VStack(spacing: 10) {
+                        Image(systemName: "desktopcomputer")
+                            .font(.system(size: 34))
+                            .foregroundStyle(brandBlue)
+                        Text("请选择一台在线电脑")
+                            .font(.headline)
+                            .foregroundStyle(textPrimary)
+                        Text("点击上方电脑名称选中查看文件，再次点击可取消选择")
                             .font(.footnote)
                             .foregroundStyle(textSecondary)
                             .multilineTextAlignment(.center)
-                        Button("重试") {
-                            Task { await loadRemoteDir(currentPath) }
-                        }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 8)
-                        .background(brandBlue, in: Capsule())
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(24)
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .padding(28)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                     .padding(.horizontal, 16)
+                    .padding(.top, 6)
                 }
             } else {
-                ScrollView(showsIndicators: false) {
-                    LazyVStack(spacing: 0) {
-                        if entries.isEmpty {
-                            Text("此文件夹为空")
+                // Compact Capsule Search Bar (filter files or jump directly to remote PC path)
+                HStack(spacing: 7) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(textSecondary)
+                    TextField("搜索文件或输入路径 (如 D:\\Work)", text: $searchQuery)
+                        .font(.system(size: 13))
+                        .foregroundStyle(textPrimary)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                        .submitLabel(.search)
+                        .onSubmit { submitPathSearch() }
+                    if resolveSearchPath(searchQuery) != nil {
+                        Button("前往") {
+                            submitPathSearch()
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(brandBlue, in: Capsule())
+                        .buttonStyle(.plain)
+                    }
+                    if !searchQuery.isEmpty {
+                        Button {
+                            searchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 15))
+                                .foregroundStyle(textSecondary.opacity(0.6))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 36)
+                .background(Color.white, in: Capsule())
+                .overlay(Capsule().stroke(Color.black.opacity(0.08), lineWidth: 0.5))
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+
+                // Quick Location Shortcuts (桌面 / 下载 / 文档 / 磁盘)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        quickLocChip("桌面", "DESKTOP", icon: "desktopcomputer")
+                        quickLocChip("下载", "DOWNLOADS", icon: "arrow.down.circle")
+                        quickLocChip("文档", "DOCUMENTS", icon: "doc.text")
+                        quickLocChip("磁盘", "DRIVES", icon: "internaldrive")
+                    }
+                    .padding(.horizontal, 16)
+                }
+                .padding(.bottom, 8)
+
+                // Current Path Bar + Parent Up
+                HStack(spacing: 8) {
+                    Button {
+                        searchQuery = ""
+                        navigateUp()
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(brandBlue)
+                            .frame(width: 28, height: 28)
+                            .background(brandBlue.opacity(0.10), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(resolvedPath.isEmpty || resolvedPath == "DRIVES")
+
+                    Text(resolvedPath.isEmpty ? activeDeviceName : resolvedPath)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+
+                if loading && entries.isEmpty {
+                    Spacer()
+                    ProgressView("正在读取 \(activeDeviceName)...")
+                        .font(.footnote)
+                    Spacer()
+                } else if let err = errorMsg, entries.isEmpty {
+                    ScrollView(showsIndicators: false) {
+                        VStack(spacing: 12) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.system(size: 30))
+                                .foregroundStyle(.orange)
+                            Text(err)
                                 .font(.footnote)
                                 .foregroundStyle(textSecondary)
-                                .padding(28)
-                        } else {
-                            ForEach(entries) { entry in
-                                Button {
-                                    if entry.is_dir {
-                                        let nextPath = joinWinPath(base: resolvedPath, name: entry.name)
-                                        currentPath = nextPath
-                                        Task { await loadRemoteDir(nextPath) }
-                                    } else {
-                                        Task { await downloadEntry(entry) }
-                                    }
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        Image(systemName: entry.is_dir ? "folder.fill" : iconForFile(entry.name))
-                                            .font(.system(size: 20))
-                                            .foregroundStyle(entry.is_dir ? brandBlue : textSecondary)
-                                            .frame(width: 30)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(entry.name)
-                                                .font(.subheadline.weight(.medium))
-                                                .foregroundStyle(textPrimary)
-                                                .lineLimit(1)
-                                            if !entry.is_dir {
-                                                Text(formatBytes(entry.size))
-                                                    .font(.caption2)
-                                                    .foregroundStyle(textSecondary)
-                                            }
+                                .multilineTextAlignment(.center)
+                            Button("重试") {
+                                Task { await loadRemoteDir(currentPath) }
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 8)
+                            .background(brandBlue, in: Capsule())
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(24)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .padding(.horizontal, 16)
+                    }
+                } else {
+                    ScrollView(showsIndicators: false) {
+                        LazyVStack(spacing: 0) {
+                            if filteredEntries.isEmpty {
+                                VStack(spacing: 8) {
+                                    Text(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "此文件夹为空" : "未找到匹配「\(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines))」的文件")
+                                        .font(.footnote)
+                                        .foregroundStyle(textSecondary)
+                                    if let direct = resolveSearchPath(searchQuery) {
+                                        Button("按路径直接打开") {
+                                            currentPath = direct
+                                            searchQuery = ""
+                                            Task { await loadRemoteDir(direct, clearExisting: true) }
                                         }
-                                        Spacer()
-                                        Image(systemName: entry.is_dir ? "chevron.right" : "arrow.down.circle")
-                                            .font(.system(size: 14, weight: .medium))
-                                            .foregroundStyle(entry.is_dir ? textSecondary.opacity(0.6) : brandBlue)
+                                        .font(.footnote.weight(.semibold))
+                                        .foregroundStyle(brandBlue)
                                     }
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 11)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
-                                .disabled(busyText != nil)
+                                .padding(28)
+                            } else {
+                                ForEach(filteredEntries) { entry in
+                                    Button {
+                                        if entry.is_dir {
+                                            let nextPath = joinWinPath(base: resolvedPath, name: entry.name)
+                                            searchQuery = ""
+                                            currentPath = nextPath
+                                            Task { await loadRemoteDir(nextPath) }
+                                        } else {
+                                            Task { await downloadEntry(entry) }
+                                        }
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            Image(systemName: entry.is_dir ? "folder.fill" : iconForFile(entry.name))
+                                                .font(.system(size: 20))
+                                                .foregroundStyle(entry.is_dir ? brandBlue : textSecondary)
+                                                .frame(width: 30)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(entry.name)
+                                                    .font(.subheadline.weight(.medium))
+                                                    .foregroundStyle(textPrimary)
+                                                    .lineLimit(1)
+                                                if !entry.is_dir {
+                                                    Text(formatBytes(entry.size))
+                                                        .font(.caption2)
+                                                        .foregroundStyle(textSecondary)
+                                                }
+                                            }
+                                            Spacer()
+                                            Image(systemName: entry.is_dir ? "chevron.right" : "arrow.down.circle")
+                                                .font(.system(size: 14, weight: .medium))
+                                                .foregroundStyle(entry.is_dir ? textSecondary.opacity(0.6) : brandBlue)
+                                        }
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 11)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(busyText != nil)
 
-                                if entry.id != entries.last?.id {
-                                    Divider().padding(.leading, 56)
+                                    if entry.id != filteredEntries.last?.id {
+                                        Divider().padding(.leading, 56)
+                                    }
                                 }
                             }
                         }
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 100)
                     }
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 100)
                 }
             }
         }
@@ -440,8 +551,9 @@ struct IOSFileTransferView: View {
     private func quickLocChip(_ title: String, _ key: String, icon: String) -> some View {
         let active = currentPath.uppercased() == key
         return Button {
+            searchQuery = ""
             currentPath = key
-            Task { await loadRemoteDir(key) }
+            Task { await loadRemoteDir(key, clearExisting: true) }
         } label: {
             Label(title, systemImage: icon)
                 .font(.caption.weight(.semibold))
@@ -451,6 +563,46 @@ struct IOSFileTransferView: View {
                 .background(active ? brandBlue : Color.white, in: Capsule())
         }
         .buttonStyle(.plain)
+    }
+
+    private func resolveSearchPath(_ raw: String) -> String? {
+        let q = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "/", with: "\\")
+        guard !q.isEmpty else { return nil }
+        switch q.uppercased() {
+        case "DESKTOP", "桌面": return "DESKTOP"
+        case "DOWNLOADS", "下载": return "DOWNLOADS"
+        case "DOCUMENTS", "文档": return "DOCUMENTS"
+        case "DRIVES", "磁盘", "此电脑": return "DRIVES"
+        default:
+            let chars = Array(q)
+            if chars.count == 2, chars[0].isLetter, chars[1] == ":" {
+                return q.uppercased() + "\\"
+            }
+            if chars.count >= 3, chars[0].isLetter, chars[1] == ":", chars[2] == "\\" {
+                return q
+            }
+            if q.contains("\\") {
+                return joinWinPath(base: resolvedPath, name: q.trimmingCharacters(in: CharacterSet(charactersIn: "\\")))
+            }
+            return nil
+        }
+    }
+
+    private func submitPathSearch() {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, !activeDeviceId.isEmpty else { return }
+        if let direct = resolveSearchPath(q) {
+            currentPath = direct
+            searchQuery = ""
+            Task { await loadRemoteDir(direct, clearExisting: true) }
+            return
+        }
+        if let exactDir = entries.first(where: { $0.is_dir && $0.name.caseInsensitiveCompare(q) == .orderedSame }) {
+            let next = joinWinPath(base: resolvedPath, name: exactDir.name)
+            currentPath = next
+            searchQuery = ""
+            Task { await loadRemoteDir(next, clearExisting: true) }
+        }
     }
 
     private func segmentPill(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
@@ -466,24 +618,39 @@ struct IOSFileTransferView: View {
         .buttonStyle(.plain)
     }
 
-    private func loadRemoteDir(_ path: String) async {
-        guard !activeDeviceId.isEmpty else { return }
+    @MainActor
+    private func loadRemoteDir(_ path: String, clearExisting: Bool = false, overrideTargetId: String? = nil) async {
+        let targetId = overrideTargetId ?? activeDeviceId
+        guard !targetId.isEmpty else { return }
+        loadSeq += 1
+        let reqSeq = loadSeq
+        if clearExisting {
+            entries = []
+            resolvedPath = ""
+        }
         loading = true
         errorMsg = nil
         do {
             let wsUrl = HubAccountClient.httpToWs(hubHttp)
             let listing = try await bridge.listRemoteDir(
                 hubUrl: wsUrl,
-                targetId: activeDeviceId,
+                targetId: targetId,
                 remotePath: path,
                 forceRelay: false
             )
+            guard loadSeq == reqSeq, activeDeviceId == targetId else {
+                return
+            }
             resolvedPath = listing.path
             entries = listing.entries
         } catch {
-            errorMsg = error.localizedDescription
+            if loadSeq == reqSeq, activeDeviceId == targetId {
+                errorMsg = error.localizedDescription
+            }
         }
-        loading = false
+        if loadSeq == reqSeq {
+            loading = false
+        }
     }
 
     private func downloadEntry(_ entry: RemoteDirEntry) async {

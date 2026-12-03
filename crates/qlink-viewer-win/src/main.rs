@@ -395,10 +395,11 @@ async fn main() -> Result<()> {
             #[cfg(windows)]
             {
                 use qlink_win_codec::audio::{
-                    encode_stereo_adpcm, WasapiMicCapture, AUDIO_FRAME_SAMPLES,
+                    StereoAdpcmEncoder, WasapiMicCapture, AUDIO_FRAME_SAMPLES,
                 };
                 let mut cap: Option<WasapiMicCapture> = None;
                 let mut pcm_buf: Vec<i16> = Vec::with_capacity(AUDIO_FRAME_SAMPLES * 4);
+                let mut mic_adpcm = StereoAdpcmEncoder::new();
                 let frame_samples = AUDIO_FRAME_SAMPLES * 2;
                 let mut seq = 1u32;
                 let mut ts_48k = 0u32;
@@ -408,6 +409,7 @@ async fn main() -> Result<()> {
                     {
                         cap = None;
                         pcm_buf.clear();
+                        mic_adpcm.reset();
                         std::thread::sleep(Duration::from_millis(60));
                         continue;
                     }
@@ -426,7 +428,7 @@ async fn main() -> Result<()> {
                         let _ = c.drain_samples(&mut pcm_buf);
                         while pcm_buf.len() >= frame_samples {
                             let frame: Vec<i16> = pcm_buf.drain(..frame_samples).collect();
-                            let encoded = encode_stereo_adpcm(&frame);
+                            let encoded = mic_adpcm.encode_packet(&frame);
                             if mic_tx.try_send((seq, ts_48k, encoded)).is_err() {
                                 break;
                             }
@@ -1170,7 +1172,8 @@ async fn main() -> Result<()> {
         let (auto_i, br) = match quality_idx {
             1 => (0, 5_000),
             2 => (0, 16_000),
-            3 => (0, init_bitrate.max(26_000)),
+            3 => (0, init_bitrate.max(32_000)),
+            4 => (0, 45_000),
             _ => (1, init_bitrate),
         };
         // Only request HEVC 4:4:4 when user explicitly enabled "真彩 4:4:4" (`true_color_444 == true`).
@@ -1519,16 +1522,18 @@ async fn main() -> Result<()> {
                     ViewerShortcutAction::SetQualityAuto
                     | ViewerShortcutAction::SetQualitySmooth
                     | ViewerShortcutAction::SetQualityHd
-                    | ViewerShortcutAction::SetQualityOriginal => {
+                    | ViewerShortcutAction::SetQualityOriginal
+                    | ViewerShortcutAction::SetQuality4k => {
                         let (idx, auto_i, bitrate, default_scale) = match act {
                             ViewerShortcutAction::SetQualityAuto => (0, 1, 20000, 100),
                             ViewerShortcutAction::SetQualitySmooth => (1, 0, 5000, 75),
                             ViewerShortcutAction::SetQualityHd => (2, 0, 16000, 100),
-                            _ => (3, 0, 32000, 100),
+                            ViewerShortcutAction::SetQualityOriginal => (3, 0, 32000, 100),
+                            _ => (4, 0, 45000, 100),
                         };
                         quality_idx = idx;
                         scale_pct_sel = default_scale;
-                        let chroma = if true_color_444 || idx == 3 { "444" } else { "420" };
+                        let chroma = if true_color_444 { "444" } else { "420" };
                         let arg = format!(
                             "quality:auto={},fps={},bitrate={},chroma={},scale={}",
                             auto_i, target_fps_sel, bitrate, chroma, scale_pct_sel

@@ -13,7 +13,7 @@ use qlink_media::pacer::{MicroPacer, PacerStats};
 use qlink_net::connector::{
     gather_candidates_with_report, race_free_first_with_assist, RouteKind, WonPath,
 };
-use qlink_net::identity::DeviceIdentity;
+use qlink_net::identity::{DeviceIdentity, QUIC_DGRAM_SEND_BUF_BYTES};
 use qlink_net::lan_discovery::LanBeaconAdvertiser;
 use qlink_net::mux::{
     bind_mux_socket, normalize_target, unwrap_v4_mapped, MuxHandle, PhysicalTarget, WsRelayRoute,
@@ -101,8 +101,6 @@ impl Drop for HostPeer {
     }
 }
 
-const QUIC_DGRAM_SEND_BUF_BYTES: usize = 1024 * 1024;
-
 fn compute_backlog_limit(
     route: RouteKind,
     hotspot_link: bool,
@@ -112,21 +110,28 @@ fn compute_backlog_limit(
     now: Instant,
 ) -> usize {
     let base = if route == RouteKind::LanDirect {
-        320 * 1024
+        448 * 1024
     } else {
-        // 30 ms of wire bitrate = kbps * 125 B/s * 0.030 s = kbps * 30 / 8 bytes
-        let dynamic_30ms = ((kbps as usize).saturating_mul(30) / 8).clamp(64 * 1024, 224 * 1024);
+        // 45 ms of wire bitrate absorbs VBR high-detail frames without spurious P-frame drops
+        let dynamic_45ms = ((kbps as usize).saturating_mul(45) / 8).clamp(96 * 1024, 320 * 1024);
         match route {
-            RouteKind::RelayBackup => dynamic_30ms.min(128 * 1024),
-            _ if hotspot_link => dynamic_30ms.min(160 * 1024),
-            _ => dynamic_30ms,
+            // Relay shares WAN/ECS bottleneck: keep send queue strictly bounded (<=96 KB)
+            // so bufferbloat can NEVER snowball into multi-second latency spikes!
+            RouteKind::RelayBackup => dynamic_45ms.min(96 * 1024),
+            _ if hotspot_link => dynamic_45ms.min(224 * 1024),
+            _ => dynamic_45ms,
         }
     };
     let fps_clamped = fps.clamp(15, 144) as u64;
     let grace = Duration::from_millis(((2000 / fps_clamped).clamp(25, 80)) as u64);
+    let max_cap = if route == RouteKind::RelayBackup {
+        192 * 1024
+    } else {
+        512 * 1024
+    };
     if let Some((idr_at, idr_bytes)) = last_idr {
         if now.saturating_duration_since(idr_at) <= grace {
-            return base.max(idr_bytes.saturating_add(64 * 1024)).min(512 * 1024);
+            return base.max(idr_bytes.saturating_add(64 * 1024)).min(max_cap);
         }
     }
     base
@@ -525,8 +530,8 @@ pub async fn run_host_agent(
         match run_host_once(&identity, &cfg, &peer_tx).await {
             Ok(()) => return Ok(()),
             Err(e) => {
-                tracing::warn!(error = %e, "Host signaling disconnected; reconnecting in 3s");
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                tracing::warn!(error = %e, "Host signaling disconnected; reconnecting in 1.2s");
+                tokio::time::sleep(Duration::from_millis(1200)).await;
             }
         }
     }
@@ -769,6 +774,38 @@ async fn accept_peer_session(
     // can strand the Viewer on UDP when the grant echo arrives after 40ms.
     let relay_grant = await_relay_grant(grant_rx).await?;
 
+    // Pre-register UDP Relay immediately in background (zero blocking!) when a valid non-Fake-IP
+    // UDP Relay exists, so if Viewer wins a stale PONG and hot-falls back to UDP Relay at 3.2s
+    // while Host is still inside its 4.5s race, Host is ALREADY registered and accepts in 1 RTT!
+    let pre_reg_handle = if !req.force_relay {
+        relay_grant.as_ref().map(|grant| {
+            let reg_mux = mux_handle.clone();
+            let reg_addr_spec = grant.relay_udp_addr.clone();
+            let reg_token = grant.session_token.clone();
+            tokio::spawn(async move {
+                if let (Some(server_addr), Ok(token)) = (
+                    qlink_net::connector::resolve_relay_addr(&reg_addr_spec).await,
+                    <[u8; 16]>::try_from(reg_token.as_slice()),
+                ) {
+                    if reg_mux.relay_route().is_none() {
+                        reg_mux.set_relay_route(Some(qlink_net::mux::RelayRoute {
+                            server_addr,
+                            session_token: token,
+                            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                        }));
+                    }
+                    for _ in 0..2 {
+                        let _ = reg_mux.register_with_relay(server_addr, token).await;
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                }
+            })
+            .abort_handle()
+        })
+    } else {
+        None
+    };
+
     // Symmetric Convergence: run P2P hole-punching CONCURRENTLY with `endpoint.accept()`!
     // If Viewer already won P2P (or fell back to WS Relay) and sent its QUIC Initial while Host's
     // PONG was lost on the wire, Host accepts immediately in 0ms instead of hanging 4.5s and path-splitting!
@@ -835,6 +872,9 @@ async fn accept_peer_session(
             .abort_handle(),
         );
 
+        if let Some(h) = pre_reg_handle {
+            h.abort();
+        }
         match outcome {
             RaceOrAccept::EarlyConn(c) => {
                 let actual_remote = unwrap_v4_mapped(c.remote_address());
@@ -956,7 +996,11 @@ async fn accept_peer_session(
     };
     let actual_remote = unwrap_v4_mapped(conn.remote_address());
     let initial_physical = if actual_remote == RELAY_VIRTUAL_PEER_V4 {
-        if let Some(ref r) = armed_relay {
+        if let Some(r) = mux_handle.relay_route() {
+            PhysicalTarget::UdpRelay(r)
+        } else if mux_handle.has_ws_relay() {
+            PhysicalTarget::WsRelay
+        } else if let Some(ref r) = armed_relay {
             PhysicalTarget::UdpRelay(r.clone())
         } else {
             PhysicalTarget::WsRelay
@@ -1617,9 +1661,9 @@ mod relay_negotiation_tests {
     #[test]
     fn red_team_post_idr_backlog_grace_prevents_self_oscillating_idr_storm() {
         let t0 = Instant::now();
-        // Normal cross-network P2P at 12 Mbps, 60fps: tight 30ms backlog ceiling (64 KiB floor)
+        // Normal cross-network P2P at 12 Mbps, 60fps: 45ms VBR backlog ceiling (96 KiB floor)
         let steady = compute_backlog_limit(RouteKind::Ipv4P2p, false, 12_000, 60, None, t0);
-        assert_eq!(steady, 64 * 1024);
+        assert_eq!(steady, 96 * 1024);
         // Right after emitting a 200 KiB IDR, P1 arriving 16ms later sees grace ceiling = 264 KiB
         // so P1 is NOT dropped by the IDR's own in-flight bytes!
         let during_grace = compute_backlog_limit(
@@ -1631,7 +1675,7 @@ mod relay_negotiation_tests {
             t0 + Duration::from_millis(16),
         );
         assert_eq!(during_grace, 264 * 1024);
-        // After grace window expires (2 frames @ 60fps = 33ms), tight low-latency ceiling resumes!
+        // After grace window expires (2 frames @ 60fps = 33ms), steady low-latency ceiling resumes!
         let after_grace = compute_backlog_limit(
             RouteKind::Ipv4P2p,
             false,
@@ -1640,6 +1684,6 @@ mod relay_negotiation_tests {
             Some((t0, 200 * 1024)),
             t0 + Duration::from_millis(60),
         );
-        assert_eq!(after_grace, 64 * 1024);
+        assert_eq!(after_grace, 96 * 1024);
     }
 }

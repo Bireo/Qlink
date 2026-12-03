@@ -117,28 +117,35 @@ impl ViewerSession {
     ) -> Result<Self> {
         let mut last_err = None;
         for attempt in 0..2 {
-            match Self::connect_once(identity, opts.clone(), relay_assist).await {
+            // If first attempt hits a transient timeout (e.g. cold mobile NAT/STUN/Host signaling recovery),
+            // automatically promote attempt 2 to `relay_assist = true` so the user connects on the first tap
+            // without ever having to wait for and manually tap "Reconnect".
+            let attempt_relay_assist = relay_assist || attempt > 0;
+            match Self::connect_once(identity, opts.clone(), attempt_relay_assist).await {
                 Ok(session) => return Ok(session),
                 Err(e) => {
                     let msg = e.to_string();
+                    let low = msg.to_ascii_lowercase();
                     let non_retryable = msg.contains("权限")
                         || msg.contains("拒绝")
                         || msg.contains("不在线")
                         || msg.contains("本机")
                         || msg.contains("一对一")
                         || msg.contains("控制中")
-                        || msg.contains("rejected")
-                        || msg.contains("offline");
+                        || low.contains("rejected")
+                        || low.contains("offline");
                     let retryable = attempt == 0
                         && !non_retryable
                         && (msg.contains("超时")
-                            || msg.contains("timed out")
+                            || low.contains("timed out")
+                            || low.contains("timeout")
                             || msg.contains("信令连接已断开")
                             || msg.contains("信令连接已关闭")
                             || msg.contains("QUIC endpoint closed")
-                            || msg.contains("signaling WS"));
+                            || msg.contains("QUIC handshake")
+                            || msg.contains("signaling"));
                     if retryable {
-                        tracing::warn!(attempt = attempt + 1, error = %msg, "Transient connect failure; retrying once in 350ms");
+                        tracing::warn!(attempt = attempt + 1, error = %msg, "Transient connect failure; retrying once with relay-assist in 350ms");
                         last_err = Some(e);
                         tokio::time::sleep(Duration::from_millis(350)).await;
                         continue;
@@ -178,32 +185,10 @@ impl ViewerSession {
         let stun_addr = match opts.stun_addr {
             Some(sa) => Some(sa),
             None if is_loopback_hub => None,
-            None => {
-                // Default public STUN fallback for automatic free IPv4 P2P NAT hole-punching
-                // (filters out Clash/VPN Fake-IP 198.18.0.0/15 addresses).
-                let mut resolved = None;
-                for candidate in ["stun.miwifi.com:3478", "stun.cloudflare.com:3478"] {
-                    if let Ok(Ok(mut iter)) = tokio::time::timeout(
-                        Duration::from_millis(800),
-                        tokio::net::lookup_host(candidate),
-                    )
-                    .await
-                    {
-                        if let Some(sa) = iter.find(|a| match a.ip() {
-                            std::net::IpAddr::V4(v4) => {
-                                let [o0, o1, ..] = v4.octets();
-                                !(o0 == 198 && (o1 == 18 || o1 == 19))
-                            }
-                            _ => false,
-                        }) {
-                            resolved = Some(sa);
-                            break;
-                        }
-                    }
-                }
-                // Direct-IP fallback ensures Clash/Mihomo Fake-IP DNS never disables STUN + UPnP!
-                resolved.or_else(|| "111.206.174.2:3478".parse().ok())
-            }
+            // Pass a direct-IP STUN anchor straight into `gather_candidates_with_report`, which
+            // already resolves `DEFAULT_PUBLIC_STUN_HOSTS` concurrently alongside UPnP IGD (0ms
+            // extra sequential DNS stall on cold mobile first connect!).
+            None => "111.206.174.2:3478".parse().ok(),
         };
 
         let cand_report =
@@ -345,19 +330,25 @@ impl ViewerSession {
         });
 
         let has_relay_backup = resp.relay_grant.is_some() || mux_handle.has_ws_relay();
-        let direct_timeout = if won.route != RouteKind::RelayBackup && has_relay_backup {
+        let udp_relay_has_ws_backup =
+            won.route == RouteKind::RelayBackup && mux_handle.relay_route().is_some() && mux_handle.has_ws_relay();
+        let first_timeout = if won.route != RouteKind::RelayBackup && has_relay_backup {
             // Fast 3.2s direct handshake timeout: if Windows Firewall or asymmetric NAT drops QUIC
             // after probe PONG, immediately hot-fallback to Relay instead of hanging 10s & failing!
             Duration::from_millis(3200)
+        } else if udp_relay_has_ws_backup {
+            // Fast 3.2s UDP Relay timeout when WebSocket Relay is armed as Tier 3B safety net:
+            // if carrier/firewall blocks UDP 3479, immediately hot-fallback to HTTPS/WSS Relay!
+            Duration::from_millis(3200)
         } else {
-            Duration::from_secs(9)
+            Duration::from_secs(8)
         };
 
         let client_cfg = identity.quic_client_config(host_pubkey)?;
         let connect_addr = normalize_target(mux_handle.local_addr(), won.peer_addr);
         let first_try = async {
             let connecting = endpoint.connect_with(client_cfg.clone(), connect_addr, "qlink.local")?;
-            tokio::time::timeout(direct_timeout, connecting)
+            tokio::time::timeout(first_timeout, connecting)
                 .await
                 .map_err(|_| anyhow!("QUIC handshake timed out"))?
                 .map_err(|e| anyhow!("QUIC handshake failed: {e}"))
@@ -366,10 +357,24 @@ impl ViewerSession {
 
         let conn = match first_try {
             Ok(c) => {
-                if won.route != RouteKind::RelayBackup {
+                if won.route != RouteKind::RelayBackup || mux_handle.relay_route().is_some() {
                     mux_handle.set_ws_relay(None);
                 }
                 c
+            }
+            Err(udp_err) if udp_relay_has_ws_backup => {
+                tracing::warn!(
+                    error = %udp_err,
+                    "UDP Relay QUIC handshake stalled (port 3479 likely blocked); hot-falling back to Tier 3B WebSocket Relay"
+                );
+                mux_handle.set_relay_route(None);
+                won.route = RouteKind::RelayBackup;
+                won.peer_addr = RELAY_VIRTUAL_PEER_V4;
+                let relay_addr = normalize_target(mux_handle.local_addr(), RELAY_VIRTUAL_PEER_V4);
+                let connecting = endpoint.connect_with(client_cfg, relay_addr, "qlink.local")?;
+                tokio::time::timeout(Duration::from_secs(6), connecting)
+                    .await
+                    .map_err(|_| anyhow!("QUIC WebSocket relay fallback handshake timed out"))??
             }
             Err(direct_err) if won.route != RouteKind::RelayBackup && has_relay_backup => {
                 tracing::warn!(
@@ -384,7 +389,6 @@ impl ViewerSession {
                         qlink_net::connector::resolve_relay_addr(&grant.relay_udp_addr).await,
                         <[u8; 16]>::try_from(grant.session_token.as_slice()),
                     ) {
-                        mux_handle.set_ws_relay(None);
                         mux_handle.set_relay_route(Some(RelayRoute {
                             server_addr,
                             session_token: token,
@@ -403,10 +407,43 @@ impl ViewerSession {
                 won.route = RouteKind::RelayBackup;
                 won.peer_addr = RELAY_VIRTUAL_PEER_V4;
                 let relay_addr = normalize_target(mux_handle.local_addr(), RELAY_VIRTUAL_PEER_V4);
-                let connecting = endpoint.connect_with(client_cfg, relay_addr, "qlink.local")?;
-                tokio::time::timeout(Duration::from_secs(8), connecting)
-                    .await
-                    .map_err(|_| anyhow!("QUIC relay fallback handshake timed out"))??
+                let udp_timeout = if armed_udp && mux_handle.has_ws_relay() {
+                    Duration::from_millis(3200)
+                } else {
+                    Duration::from_secs(7)
+                };
+                let udp_try = async {
+                    let connecting = endpoint.connect_with(client_cfg.clone(), relay_addr, "qlink.local")?;
+                    tokio::time::timeout(udp_timeout, connecting)
+                        .await
+                        .map_err(|_| anyhow!("QUIC relay fallback handshake timed out"))?
+                        .map_err(|e| anyhow!("QUIC relay fallback handshake failed: {e}"))
+                }
+                .await;
+                match udp_try {
+                    Ok(c) => {
+                        if armed_udp {
+                            mux_handle.set_ws_relay(None);
+                        }
+                        c
+                    }
+                    Err(udp_err) if armed_udp && mux_handle.has_ws_relay() => {
+                        tracing::warn!(
+                            error = %udp_err,
+                            "UDP Relay fallback stalled; escalating to Tier 3B WebSocket Relay"
+                        );
+                        mux_handle.set_relay_route(None);
+                        let connecting = endpoint.connect_with(client_cfg, relay_addr, "qlink.local")?;
+                        tokio::time::timeout(Duration::from_secs(6), connecting)
+                            .await
+                            .map_err(|_| anyhow!("QUIC WebSocket relay fallback handshake timed out"))??
+                    }
+                    Err(e) => {
+                        ws_pump.abort();
+                        ping_responder.abort();
+                        return Err(e);
+                    }
+                }
             }
             Err(e) => {
                 ws_pump.abort();
@@ -450,7 +487,11 @@ impl ViewerSession {
         };
         let actual_remote = unwrap_v4_mapped(conn.remote_address());
         let initial_physical = if actual_remote == RELAY_VIRTUAL_PEER_V4 {
-            if let Some(ref r) = armed_relay {
+            if let Some(r) = mux_handle.relay_route() {
+                PhysicalTarget::UdpRelay(r)
+            } else if mux_handle.has_ws_relay() {
+                PhysicalTarget::WsRelay
+            } else if let Some(ref r) = armed_relay {
                 PhysicalTarget::UdpRelay(r.clone())
             } else {
                 PhysicalTarget::WsRelay

@@ -7,14 +7,16 @@ enum IOSControlInputMode: String { case touch, mousePointer }
 
 enum IOSQualityPreset: Int, CaseIterable, Identifiable {
     case auto = 0
-    case hd = 1
-    case uhd = 2
-    case original = 3
+    case smooth = 1
+    case hd = 2
+    case uhd = 3
+    case original = 4
 
     var id: Int { rawValue }
     var label: String {
         switch self {
         case .auto: return "自动"
+        case .smooth: return "流畅"
         case .hd: return "高清"
         case .uhd: return "超清"
         case .original: return "原画"
@@ -23,16 +25,18 @@ enum IOSQualityPreset: Int, CaseIterable, Identifiable {
     var subLabel: String {
         switch self {
         case .auto: return "--"
-        case .hd: return "8M"
-        case .uhd: return "14M"
+        case .smooth: return "5M"
+        case .hd: return "12M"
+        case .uhd: return "20M"
         case .original: return "30M"
         }
     }
     var bitrateKbps: Int {
         switch self {
-        case .auto: return 8000
-        case .hd: return 8000
-        case .uhd: return 14000
+        case .auto: return 12000
+        case .smooth: return 5000
+        case .hd: return 12000
+        case .uhd: return 20000
         case .original: return 30000
         }
     }
@@ -113,6 +117,7 @@ final class RemoteSessionStore: ObservableObject {
     @Published var customBitrateKbps: Double
     @Published var trueColor444: Bool
     @Published var forceRelayBoost = false
+    @Published var annotateMode = false
 
     // Screen
     @Published var selectedResolution = "FOLLOW_HOST"

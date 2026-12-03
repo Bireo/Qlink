@@ -178,7 +178,10 @@ impl Governor {
         } else {
             0
         };
-        let severe_loss = loss_percent >= CONGESTION_LOSS_PERCENT;
+        let severe_rtt = rtt_ms.is_some_and(|r| {
+            r >= 260.0 || (base > 0.0 && r >= base + 120.0)
+        });
+        let severe_loss = loss_percent >= CONGESTION_LOSS_PERCENT || severe_rtt;
         let soft_congested =
             loss_percent >= SOFT_LOSS_PERCENT || self.rtt_over >= RTT_CONFIRMATIONS;
         let congested = severe_loss || soft_congested;

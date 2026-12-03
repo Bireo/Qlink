@@ -113,6 +113,14 @@ class QlinkNative(identityPath: String?) {
     fun sendHostCommand(action: Int, enabled: Boolean, arg: String = "") {
         if (isReady()) nativeSendHostCommand(handle, action, enabled, arg)
     }
+    fun sendAnnotationStroke(strokeId: Long, colorArgb: Int, thickness: Float, pointsXy: FloatArray) {
+        if (isReady() && pointsXy.size >= 2) {
+            nativeSendAnnotationStroke(handle, strokeId, colorArgb, thickness, pointsXy)
+        }
+    }
+    fun clearAnnotations() {
+        if (isReady()) nativeClearAnnotations(handle)
+    }
 
     fun fileList(hubUrl: String, targetId: String, remotePath: String, forceRelay: Boolean = false): String {
         if (!isReady()) return "{\"error\":\"底层通信引擎未就绪\"}"
@@ -233,6 +241,8 @@ class QlinkNative(identityPath: String?) {
     private external fun nativeSendMicPcm(handle: Long, pcm: ShortArray)
     private external fun nativeRequestIdr(handle: Long)
     private external fun nativeSendHostCommand(handle: Long, action: Int, enabled: Boolean, arg: String)
+    private external fun nativeSendAnnotationStroke(handle: Long, strokeId: Long, colorArgb: Int, thickness: Float, pointsXy: FloatArray)
+    private external fun nativeClearAnnotations(handle: Long)
     private external fun nativeFileList(handle: Long, hubUrl: String, targetId: String, remotePath: String, forceRelay: Boolean): String
     private external fun nativeFileDownload(handle: Long, hubUrl: String, targetId: String, remotePath: String, localPath: String, forceRelay: Boolean): String
     private external fun nativeFileUpload(handle: Long, hubUrl: String, targetId: String, localPath: String, remotePath: String, forceRelay: Boolean): String

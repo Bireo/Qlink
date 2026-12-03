@@ -79,34 +79,85 @@ impl AdpcmState {
     }
 }
 
+/// Estimates a clean starting IMA-ADPCM step index from the initial sample slope so even
+/// stateless single-packet encoding never suffers 50Hz slope-overload tearing at packet boundaries.
+fn estimate_initial_index(s0: i16, s1: i16) -> i32 {
+    let slope = (i32::from(s1) - i32::from(s0)).abs();
+    if slope <= 7 {
+        return 0;
+    }
+    for (idx, &step) in STEP_TABLE.iter().enumerate() {
+        if step >= slope {
+            return (idx as i32).clamp(0, 88);
+        }
+    }
+    88
+}
+
+/// Stateful stereo IMA-ADPCM encoder that carries forward `left_index` / `right_index` across
+/// consecutive 20ms packets while still writing the exact starting predictor + step index into
+/// every packet's self-contained 8-byte wire header (100% wire-compatible & loss-resilient!).
+#[derive(Clone, Copy, Default)]
+pub struct StereoAdpcmEncoder {
+    left_index: i32,
+    right_index: i32,
+    primed: bool,
+}
+
+impl StereoAdpcmEncoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.left_index = 0;
+        self.right_index = 0;
+        self.primed = false;
+    }
+
+    pub fn encode_packet(&mut self, pcm: &[i16]) -> Vec<u8> {
+        if pcm.len() < 2 {
+            return Vec::new();
+        }
+        let frames = pcm.len() / 2;
+        if !self.primed && frames >= 2 {
+            self.left_index = estimate_initial_index(pcm[0], pcm[2]);
+            self.right_index = estimate_initial_index(pcm[1], pcm[3]);
+            self.primed = true;
+        }
+        let start_l = self.left_index.clamp(0, 88);
+        let start_r = self.right_index.clamp(0, 88);
+        let mut out = Vec::with_capacity(8 + frames.saturating_sub(1));
+        let mut left = AdpcmState {
+            predictor: i32::from(pcm[0]),
+            index: start_l,
+        };
+        let mut right = AdpcmState {
+            predictor: i32::from(pcm[1]),
+            index: start_r,
+        };
+        out.extend_from_slice(&pcm[0].to_le_bytes());
+        out.push(start_l as u8);
+        out.push(0);
+        out.extend_from_slice(&pcm[1].to_le_bytes());
+        out.push(start_r as u8);
+        out.push(0);
+
+        for f in 1..frames {
+            let nl = left.encode_nibble(pcm[f * 2]);
+            let nr = right.encode_nibble(pcm[f * 2 + 1]);
+            out.push((nl & 0x0F) | ((nr & 0x0F) << 4));
+        }
+        self.left_index = left.index.clamp(0, 88);
+        self.right_index = right.index.clamp(0, 88);
+        out
+    }
+}
+
 /// Encodes interleaved stereo i16 PCM (`[L0, R0, L1, R1, ...]`) into a self-contained IMA-ADPCM packet.
 pub fn encode_stereo_adpcm(pcm: &[i16]) -> Vec<u8> {
-    if pcm.len() < 2 {
-        return Vec::new();
-    }
-    let frames = pcm.len() / 2;
-    let mut out = Vec::with_capacity(8 + frames.saturating_sub(1));
-    let mut left = AdpcmState {
-        predictor: i32::from(pcm[0]),
-        index: 0,
-    };
-    let mut right = AdpcmState {
-        predictor: i32::from(pcm[1]),
-        index: 0,
-    };
-    out.extend_from_slice(&pcm[0].to_le_bytes());
-    out.push(0);
-    out.push(0);
-    out.extend_from_slice(&pcm[1].to_le_bytes());
-    out.push(0);
-    out.push(0);
-
-    for f in 1..frames {
-        let nl = left.encode_nibble(pcm[f * 2]);
-        let nr = right.encode_nibble(pcm[f * 2 + 1]);
-        out.push((nl & 0x0F) | ((nr & 0x0F) << 4));
-    }
-    out
+    let mut enc = StereoAdpcmEncoder::new();
+    enc.encode_packet(pcm)
 }
 
 /// Decodes a self-contained stereo IMA-ADPCM packet back into interleaved stereo i16 PCM.
@@ -169,5 +220,57 @@ mod tests {
             .sum::<f64>()
             / pcm.len() as f64;
         assert!(mse.sqrt() < 1200.0);
+    }
+
+    #[test]
+    fn stateful_adpcm_encoder_preserves_step_index_across_packets_without_boundary_tearing() {
+        // Generate 4 consecutive 20ms packets (80ms) of a strong 1kHz/1.5kHz stereo signal
+        // where hardcoding index=0 at packet start would cause severe slope-overload tearing.
+        let total_frames = AUDIO_FRAME_SAMPLES * 4;
+        let mut full_pcm = Vec::with_capacity(total_frames * 2);
+        for i in 0..total_frames {
+            let t = i as f32 / AUDIO_SAMPLE_RATE as f32;
+            let l = ((t * 1000.0 * std::f32::consts::TAU).sin() * 24_000.0) as i16;
+            let r = ((t * 1500.0 * std::f32::consts::TAU).sin() * 22_000.0) as i16;
+            full_pcm.push(l);
+            full_pcm.push(r);
+        }
+
+        let mut enc = StereoAdpcmEncoder::new();
+        let mut decoded_all = Vec::with_capacity(full_pcm.len());
+        let mut pkt_indices = Vec::new();
+        for chunk in full_pcm.chunks(AUDIO_FRAME_SAMPLES * 2) {
+            let pkt = enc.encode_packet(chunk);
+            // Packet header bytes [2] and [6] store starting L/R step indices.
+            pkt_indices.push((pkt[2], pkt[6]));
+            let dec = decode_stereo_adpcm(&pkt).expect("valid adpcm packet");
+            decoded_all.extend_from_slice(&dec);
+        }
+
+        assert_eq!(decoded_all.len(), full_pcm.len());
+        // Packets 2..4 must carry forward a non-zero adapted step index (not reset to 0).
+        for &(li, ri) in &pkt_indices[1..] {
+            assert!(li > 20, "expected carried-forward left index > 20, got {li}");
+            assert!(ri > 20, "expected carried-forward right index > 20, got {ri}");
+        }
+
+        // Check boundary error across the first 16 samples of packet #2 (the exact region
+        // where resetting index=0 used to produce 50Hz audible tearing clicks).
+        let boundary_start = AUDIO_FRAME_SAMPLES * 2;
+        let boundary_end = boundary_start + 32;
+        let boundary_mse: f64 = full_pcm[boundary_start..boundary_end]
+            .iter()
+            .zip(decoded_all[boundary_start..boundary_end].iter())
+            .map(|(&a, &b)| {
+                let d = f64::from(a) - f64::from(b);
+                d * d
+            })
+            .sum::<f64>()
+            / 32.0;
+        assert!(
+            boundary_mse.sqrt() < 1600.0,
+            "packet boundary RMS error too high (slope-overload click): {}",
+            boundary_mse.sqrt()
+        );
     }
 }

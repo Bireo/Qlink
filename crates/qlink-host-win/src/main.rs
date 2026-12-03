@@ -1702,11 +1702,12 @@ async fn serve_peer(
                                     let br_now = target_bitrate.load(Ordering::Relaxed);
                                     let fps_now = target_fps.load(Ordering::Relaxed);
                                     let scale_pct = user_scale_pct.load(Ordering::Relaxed);
-                                    let (cap_w, cap_h) = if requested_444 || br_now >= 14_000 {
-                                        (3840u32, 2160u32)
-                                    } else {
-                                        (cfg.max_width.max(1920), cfg.max_height.max(1080))
-                                    };
+                                    // Always honor native resolution ceiling (up to 4K) when scale=100% instead of
+                                    // silently crushing 2K/4K displays to 1080p whenever bitrate < 14 Mbps!
+                                    let (cap_w, cap_h) = (
+                                        cfg.max_width.max(3840),
+                                        cfg.max_height.max(2160),
+                                    );
                                     max_encode_w.store(cap_w, Ordering::Release);
                                     max_encode_h.store(cap_h, Ordering::Release);
                                     // Avoid redundant encoder rebuild + double/triple IDR burst when Viewer's
@@ -1893,7 +1894,9 @@ fn open_negotiated_video_encoder(
         dev,
         allow_sw_fallback,
         enable_hevc_444,
-        true,
+        // Disable periodic 2s intra-refresh sweep (RS-FEC + NACK + on-demand IDR handle loss
+        // cleanly without periodic VBV-overflow "sharp -> blurry -> sharp" breathing!).
+        false,
         false,
     )
 }
@@ -2798,17 +2801,11 @@ fn run_win_capture_encode_loop(
             }
         }
 
-        // VSync-aligned DXGI pacing: wake 2ms early before `AcquireNextFrame`
+        // Exact fixed-phase capture pacing: sleep full remaining cadence interval so 60Hz stays
+        // locked at 60.0fps instead of waking 2ms early on 144Hz/165Hz panels (~68-70fps overshoot!).
         let delay = cadence.delay(Instant::now());
         if !delay.is_zero() {
-            let sleep_dur = if !capturer.is_gdi() && cur_fps >= 45 {
-                delay.saturating_sub(Duration::from_millis(2))
-            } else {
-                delay
-            };
-            if !sleep_dur.is_zero() {
-                waiter.sleep_for(sleep_dur);
-            }
+            waiter.sleep_for(delay);
         }
         let capture_started = Instant::now();
         let wait_ms = frame_interval.as_millis().clamp(1, 8) as u32;
@@ -3294,7 +3291,7 @@ fn run_win_capture_encode_loop(
 
 #[cfg(windows)]
 fn run_win_audio_loop(tx: mpsc::Sender<(u32, u32, Vec<u8>)>, stop: Arc<AtomicBool>) {
-    use qlink_win_codec::audio::{encode_stereo_adpcm, WasapiLoopback, AUDIO_FRAME_SAMPLES};
+    use qlink_win_codec::audio::{StereoAdpcmEncoder, WasapiLoopback, AUDIO_FRAME_SAMPLES};
     let loopback = match WasapiLoopback::open() {
         Ok(l) => l,
         Err(e) => {
@@ -3304,8 +3301,10 @@ fn run_win_audio_loop(tx: mpsc::Sender<(u32, u32, Vec<u8>)>, stop: Arc<AtomicBoo
     };
     let frame_i16 = AUDIO_FRAME_SAMPLES * 2;
     let mut pcm_accum: Vec<i16> = Vec::with_capacity(frame_i16 * 4);
+    let mut adpcm = StereoAdpcmEncoder::new();
     let mut seq = 1u32;
     let mut ts_48k = 0u32;
+    let mut silent_tail_frames = 0u32;
 
     while !stop.load(Ordering::Relaxed) && !tx.is_closed() {
         if loopback.drain_samples(&mut pcm_accum).is_err() {
@@ -3313,11 +3312,19 @@ fn run_win_audio_loop(tx: mpsc::Sender<(u32, u32, Vec<u8>)>, stop: Arc<AtomicBoo
         }
         while pcm_accum.len() >= frame_i16 {
             let chunk: Vec<i16> = pcm_accum.drain(..frame_i16).collect();
-            // Skip transmitting dead silence to save bandwidth & CPU
+            // Send 4 trailing silence frames (~80ms) before pausing transmission so the
+            // receiver's audio buffer drains smoothly without tail-cutoff clicks!
             let silent = chunk.iter().all(|&s| s.unsigned_abs() < 4);
-            if !silent {
-                let encoded = encode_stereo_adpcm(&chunk);
+            if silent {
+                silent_tail_frames = silent_tail_frames.saturating_add(1);
+            } else {
+                silent_tail_frames = 0;
+            }
+            if silent_tail_frames <= 4 {
+                let encoded = adpcm.encode_packet(&chunk);
                 let _ = tx.try_send((seq, ts_48k, encoded));
+            } else {
+                adpcm.reset();
             }
             seq = seq.wrapping_add(1);
             ts_48k = ts_48k.wrapping_add(AUDIO_FRAME_SAMPLES as u32);

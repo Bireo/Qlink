@@ -15,7 +15,7 @@ class LowLatencyAudioPlayer {
 
     private var track: AudioTrack? = null
     private val queueLock = Object()
-    private val queue = ArrayDeque<PcmChunk>(6)
+    private val queue = ArrayDeque<PcmChunk>(8)
     private val running = AtomicBoolean(false)
     private var worker: Thread? = null
 
@@ -23,7 +23,8 @@ class LowLatencyAudioPlayer {
         if (pcm.isEmpty()) return
         ensureStarted()
         synchronized(queueLock) {
-            if (queue.size >= 4) {
+            // Keep at most ~120ms (6x 20ms chunks) queued so latency stays tight without dropping jitter bursts
+            if (queue.size >= 6) {
                 queue.pollFirst()
             }
             queue.addLast(PcmChunk(sampleRate, channels, pcm))
@@ -55,7 +56,9 @@ class LowLatencyAudioPlayer {
             if (chunk == null) continue
             runCatching {
                 val t = track ?: createTrack(chunk.sampleRate, chunk.channels).also { track = it }
-                val written = t.write(chunk.pcm, 0, chunk.pcm.size, AudioTrack.WRITE_NON_BLOCKING)
+                // Use WRITE_BLOCKING on this dedicated playback thread so AudioTrack NEVER
+                // truncates half of a 20ms PCM chunk into digital tearing!
+                val written = t.write(chunk.pcm, 0, chunk.pcm.size, AudioTrack.WRITE_BLOCKING)
                 if (written == AudioTrack.ERROR_DEAD_OBJECT) {
                     releaseTrack()
                 }
@@ -69,6 +72,8 @@ class LowLatencyAudioPlayer {
     private fun createTrack(sampleRate: Int, channels: Int): AudioTrack {
         val chMask = if (channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
         val minBuf = AudioTrack.getMinBufferSize(sampleRate, chMask, AudioFormat.ENCODING_PCM_16BIT)
+        // ~80ms buffer (15360B @ 48kHz stereo 16-bit) absorbs mobile Wi-Fi/5G jitter cleanly
+        val targetBuf = maxOf(minBuf * 2, 15360)
         val audio = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -85,7 +90,7 @@ class LowLatencyAudioPlayer {
             )
             .setTransferMode(AudioTrack.MODE_STREAM)
             .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-            .setBufferSizeInBytes(minBuf.coerceAtLeast(4096))
+            .setBufferSizeInBytes(targetBuf)
             .build()
         audio.play()
         return audio

@@ -1161,9 +1161,17 @@ export default function App() {
       showToast("不能远程控制本机设备");
       return;
     }
+    if (incomingHostSessions.length > 0) {
+      const holder =
+        incomingHostSessions[0]?.sender_name ||
+        incomingHostSessions[0]?.viewer_device_id ||
+        "另一台设备";
+      showToast(`本机正在被「${holder}」远程控制中，禁止在被控期间操控其他设备`);
+      return;
+    }
     const existingViewers = await native.getActiveViewerTargets().catch(() => []);
     if (existingViewers.length > 0) {
-      showToast("当前已有正在进行的远程控制会话（仅支持一对一远控），请先断开当前会话");
+      showToast("当前已有正在进行的远程控制会话（含最小化窗口），请先退出当前远控后再操控其他设备");
       return;
     }
     setConnectingId(idCheck.value);
@@ -1181,9 +1189,10 @@ export default function App() {
         );
         if (lease && lease.busy) {
           showToast(
-            lease.controlled_by_name
-              ? `设备正在被「${lease.controlled_by_name}」控制中，可点击「提醒对方」`
-              : lease.error || "当前设备繁忙（仅支持一对一远控）"
+            lease.error ||
+              (lease.controlled_by_name
+                ? `设备正在被「${lease.controlled_by_name}」控制中，可点击「提醒对方」`
+                : "当前设备繁忙（仅支持一对一远控）")
           );
           void refreshDevices(false);
           return;

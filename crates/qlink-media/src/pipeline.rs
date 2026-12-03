@@ -25,7 +25,15 @@ impl FrameCadence {
     }
 
     pub fn started(&mut self, now: Instant, interval: Duration) {
-        self.next = now + interval;
+        // Fixed-phase pacing: advance from the previous deadline so tiny wakeup jitter never
+        // accumulates into 40-55fps drift, while re-anchoring cleanly after idle gaps (>1 interval)
+        // so we never emit a catch-up burst above target FPS!
+        let candidate = self.next + interval;
+        if candidate <= now || candidate > now + interval * 2 {
+            self.next = now + interval;
+        } else {
+            self.next = candidate;
+        }
     }
 }
 

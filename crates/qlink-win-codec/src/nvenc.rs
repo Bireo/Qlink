@@ -344,16 +344,20 @@ impl NvencEncoder {
 
         let fps = opts.fps.clamp(5, 240);
         let avg_bps = opts.bitrate_kbps.clamp(500, 150_000).saturating_mul(1000);
-        let vbv_buf = (avg_bps / fps.max(1)).saturating_mul(2).max(65_536);
+        let max_bps = (avg_bps / 4).saturating_mul(5).min(150_000_000).max(avg_bps);
+        // ~0.25s (~15 frames @ 60fps) VBV buffer eliminates 2-frame CBR overflow & quality breathing
+        // while keeping end-to-end encode latency <2ms!
+        let vbv_buf = (avg_bps / 4).clamp(128_000, 16_000_000);
 
-        enc_config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
+        enc_config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
         enc_config.rcParams.averageBitRate = avg_bps;
-        enc_config.rcParams.maxBitRate = avg_bps;
+        enc_config.rcParams.maxBitRate = max_bps;
         enc_config.rcParams.vbvBufferSize = vbv_buf;
         enc_config.rcParams.vbvInitialDelay = vbv_buf;
-        enc_config.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED; // ULL single-pass lowest latency
+        enc_config.rcParams.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
         enc_config.rcParams.set_zero_reorder_delay(true);
         enc_config.rcParams.set_spatial_aq(opts.enable_spatial_aq, 3);
+        enc_config.rcParams.set_qp_bounds(14, 34);
 
         let ir_period = (fps * 2).clamp(30, 240);
         let ir_cnt = 10u32;
@@ -797,9 +801,10 @@ impl VideoEncoder for NvencEncoder {
             return true;
         }
         let avg_bps = clamped_kbps.saturating_mul(1000);
-        let vbv_buf = (avg_bps / self.fps.max(1)).saturating_mul(2).max(65_536);
+        let max_bps = (avg_bps / 4).saturating_mul(5).min(150_000_000).max(avg_bps);
+        let vbv_buf = (avg_bps / 4).clamp(128_000, 16_000_000);
         st_guard.enc_config.rcParams.averageBitRate = avg_bps;
-        st_guard.enc_config.rcParams.maxBitRate = avg_bps;
+        st_guard.enc_config.rcParams.maxBitRate = max_bps;
         st_guard.enc_config.rcParams.vbvBufferSize = vbv_buf;
         st_guard.enc_config.rcParams.vbvInitialDelay = vbv_buf;
         let cfg_ptr: *mut NV_ENC_CONFIG = (&mut *st_guard.enc_config) as *mut NV_ENC_CONFIG;

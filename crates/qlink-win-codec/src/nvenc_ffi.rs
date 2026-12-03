@@ -332,6 +332,21 @@ impl NV_ENC_RC_PARAMS {
             self.flags &= !(1 << 9);
         }
     }
+
+    #[inline]
+    pub fn set_qp_bounds(&mut self, min_qp: u32, max_qp: u32) {
+        self.flags |= (1 << 0) | (1 << 1); // enableMinQP | enableMaxQP
+        self.minQP = NV_ENC_QP {
+            qpInterP: min_qp,
+            qpInterB: min_qp,
+            qpIntra: min_qp,
+        };
+        self.maxQP = NV_ENC_QP {
+            qpInterP: max_qp,
+            qpInterB: max_qp,
+            qpIntra: max_qp,
+        };
+    }
 }
 
 /// `NV_ENC_CONFIG_H264_VUI_PARAMETERS` (also used as `NV_ENC_CONFIG_HEVC_VUI_PARAMETERS`, 96 bytes).

@@ -2703,6 +2703,8 @@ private struct IOSProfileTab: View {
     }
 
     @State private var activeSubPage: ProfileSubPage? = nil
+    @State private var subPageDragOffset: CGFloat = 0
+    @State private var isEdgeSwipingSubPage = false
     @State private var serverDraft = ""
     @State private var displayDraft = ""
     @State private var editNameOpen = false
@@ -2776,15 +2778,45 @@ private struct IOSProfileTab: View {
 
     var body: some View {
         ZStack {
+            profileMainView
+                .allowsHitTesting(activeSubPage == nil)
+                .opacity(activeSubPage == nil ? 1 : max(0.35, min(1, 0.35 + (subPageDragOffset / 320.0) * 0.65)))
+                .offset(x: activeSubPage == nil ? 0 : min(0, -28 + (subPageDragOffset / 320.0) * 28))
+
             if let page = activeSubPage {
                 profileSubPageView(page)
-                    .transition(.asymmetric(
-                        insertion: .move(edge: .trailing).combined(with: .opacity),
-                        removal: .move(edge: .trailing).combined(with: .opacity)
-                    ))
-            } else {
-                profileMainView
-                    .transition(.opacity)
+                    .background(qBgCanvas.ignoresSafeArea())
+                    .shadow(color: Color.black.opacity(subPageDragOffset > 2 ? 0.14 : 0), radius: 14, x: -4, y: 0)
+                    .offset(x: max(0, subPageDragOffset))
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 10, coordinateSpace: .local)
+                            .onChanged { value in
+                                if !isEdgeSwipingSubPage {
+                                    guard value.startLocation.x < 56,
+                                          value.translation.width > 0,
+                                          value.translation.width > abs(value.translation.height) * 1.15 else { return }
+                                    isEdgeSwipingSubPage = true
+                                }
+                                subPageDragOffset = max(0, value.translation.width)
+                            }
+                            .onEnded { value in
+                                guard isEdgeSwipingSubPage else { return }
+                                isEdgeSwipingSubPage = false
+                                let shouldPop = subPageDragOffset > 80 || value.predictedEndTranslation.width > 160
+                                if shouldPop {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                        activeSubPage = nil
+                                        subPageDragOffset = 0
+                                    }
+                                } else {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                        subPageDragOffset = 0
+                                    }
+                                }
+                            }
+                    )
+                    .transition(.move(edge: .trailing))
             }
         }
         .animation(.spring(response: 0.30, dampingFraction: 0.88), value: activeSubPage)
@@ -3157,7 +3189,11 @@ private struct IOSProfileTab: View {
             HStack {
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    activeSubPage = nil
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        subPageDragOffset = 0
+                        isEdgeSwipingSubPage = false
+                        activeSubPage = nil
+                    }
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "chevron.left")

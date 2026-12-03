@@ -178,6 +178,10 @@ impl DeviceIdentity {
 /// spike before BBR converges; on 1ms LAN, BBR opens cwnd within a couple of RTTs (<5ms).
 const MEDIA_INITIAL_WINDOW: u64 = 96 * 1024;
 
+/// Shared QUIC datagram send buffer size. Exported so `HostVideoSender` computes exact queued
+/// backlog (`QUIC_DGRAM_SEND_BUF_BYTES - conn.datagram_send_buffer_space()`) with zero drift!
+pub const QUIC_DGRAM_SEND_BUF_BYTES: usize = 2 * 1024 * 1024;
+
 /// Shared QUIC transport tuning for Host and Viewer.
 ///
 /// Uses BBR instead of the default Cubic. Cubic halves its window on any loss and then
@@ -200,7 +204,7 @@ fn low_latency_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportCo
     // keeping Quinn's internal DPLPMTUD disabled prevents spurious mid-stream MTU dips & probe jitter.
     transport.mtu_discovery_config(None);
     transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
-    transport.datagram_send_buffer_size(2 * 1024 * 1024);
+    transport.datagram_send_buffer_size(QUIC_DGRAM_SEND_BUF_BYTES);
     let mut bbr = quinn::congestion::BbrConfig::default();
     bbr.initial_window(MEDIA_INITIAL_WINDOW);
     transport.congestion_controller_factory(Arc::new(bbr));

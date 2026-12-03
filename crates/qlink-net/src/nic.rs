@@ -538,9 +538,55 @@ pub fn local_on_phone_hotspot() -> bool {
     detect_phone_hotspot().is_some()
 }
 
+/// Zero-packet OS route probe fallback for platforms where `getifaddrs()` / `NETLINK_ROUTE`
+/// is restricted by SELinux (notably Android 11+ / API 30+). Connecting an unconnected UDP
+/// socket sends ZERO packets on the wire and asks the kernel routing table for the real source
+/// Wi-Fi LAN IPv4 / hotspot IPv4 / global IPv6 address.
+pub fn probe_route_local_ips() -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    let v4_targets = [
+        "192.168.1.1:80",
+        "192.168.0.1:80",
+        "10.0.0.1:80",
+        "172.16.0.1:80",
+        "223.5.5.5:53",
+    ];
+    for target in v4_targets {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(SocketAddr::V4(local)) = sock.local_addr() {
+                    let ip = *local.ip();
+                    if !ip.is_loopback()
+                        && !ip.is_unspecified()
+                        && !ip.is_link_local()
+                        && !is_filtered_virtual_v4(ip)
+                        && !out.contains(&IpAddr::V4(ip))
+                    {
+                        out.push(IpAddr::V4(ip));
+                    }
+                }
+            }
+        }
+    }
+    let v6_targets = ["[2400:3200::1]:53", "[2606:4700:4700::1111]:53"];
+    for target in v6_targets {
+        if let Ok(sock) = std::net::UdpSocket::bind("[::]:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(SocketAddr::V6(local)) = sock.local_addr() {
+                    let ip = *local.ip();
+                    if is_public_v6(ip) && !out.contains(&IpAddr::V6(ip)) {
+                        out.push(IpAddr::V6(ip));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// `true` if any PHYSICAL NIC owns a globally routable IPv6 address (most phone hotspots do NOT).
 pub fn local_has_public_v6() -> bool {
-    if_addrs::get_if_addrs()
+    let from_ifaces = if_addrs::get_if_addrs()
         .map(|ifaces| {
             ifaces.into_iter().any(|i| {
                 !i.is_loopback()
@@ -548,31 +594,52 @@ pub fn local_has_public_v6() -> bool {
                     && matches!(i.ip(), IpAddr::V6(v6) if is_public_v6(v6))
             })
         })
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if from_ifaces {
+        return true;
+    }
+    probe_route_local_ips()
+        .into_iter()
+        .any(|ip| matches!(ip, IpAddr::V6(v6) if is_public_v6(v6)))
 }
 
 /// Gathers Tier 0 (LAN IPv4/IPv6) and Tier 1 (Public IPv6) candidates from physical NICs only.
+/// Automatically falls back to zero-packet OS UDP route probing on Android 11+ where SELinux
+/// blocks `getifaddrs()` / `NETLINK_ROUTE`, unlocking LAN Direct & IPv6 P2P on modern phones!
 pub fn gather_physical_candidates(local_port: u16) -> Vec<Candidate> {
-    let Ok(ifaces) = if_addrs::get_if_addrs() else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    for iface in ifaces {
-        if iface.is_loopback() || !is_physical_interface(&iface.name) {
-            continue;
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            if iface.is_loopback() || !is_physical_interface(&iface.name) {
+                continue;
+            }
+            let ip = iface.ip();
+            let kind = match ip {
+                IpAddr::V4(v4) if is_filtered_virtual_v4(v4) => continue,
+                IpAddr::V4(v4) if is_private_v4(v4) => CandidateKind::LanV4,
+                IpAddr::V4(v4) if !v4.is_link_local() && !v4.is_unspecified() => CandidateKind::SrflxV4,
+                IpAddr::V6(v6) if is_public_v6(v6) => CandidateKind::PublicV6,
+                IpAddr::V6(v6) if is_ula_v6(v6) => CandidateKind::LanV6,
+                _ => continue,
+            };
+            let addr = SocketAddr::new(ip, local_port).to_string();
+            if !out.iter().any(|c: &Candidate| c.addr == addr) {
+                out.push(Candidate::new(kind, addr));
+            }
         }
-        let ip = iface.ip();
-        let kind = match ip {
-            IpAddr::V4(v4) if is_filtered_virtual_v4(v4) => continue,
-            IpAddr::V4(v4) if is_private_v4(v4) => CandidateKind::LanV4,
-            IpAddr::V4(v4) if !v4.is_link_local() && !v4.is_unspecified() => CandidateKind::SrflxV4,
-            IpAddr::V6(v6) if is_public_v6(v6) => CandidateKind::PublicV6,
-            IpAddr::V6(v6) if is_ula_v6(v6) => CandidateKind::LanV6,
-            _ => continue,
-        };
-        let addr = SocketAddr::new(ip, local_port).to_string();
-        if !out.iter().any(|c: &Candidate| c.addr == addr) {
-            out.push(Candidate::new(kind, addr));
+    }
+    if out.is_empty() {
+        for ip in probe_route_local_ips() {
+            let kind = match ip {
+                IpAddr::V4(v4) if is_private_v4(v4) => CandidateKind::LanV4,
+                IpAddr::V4(_) => CandidateKind::SrflxV4,
+                IpAddr::V6(v6) if is_public_v6(v6) => CandidateKind::PublicV6,
+                IpAddr::V6(_) => CandidateKind::LanV6,
+            };
+            let addr = SocketAddr::new(ip, local_port).to_string();
+            if !out.iter().any(|c: &Candidate| c.addr == addr) {
+                out.push(Candidate::new(kind, addr));
+            }
         }
     }
     out.sort_by(|a, b| b.priority.cmp(&a.priority));
@@ -738,5 +805,18 @@ mod tests {
             assert!(!is_filtered_virtual_v4(*gw), "VPN gateway leaked: {gw}");
         }
         println!("[HOTSPOT GATEWAYS DISCOVERED] {:?}", gws);
+    }
+
+    #[test]
+    fn probe_route_local_ips_filters_loopback_unspecified_and_virtual_ips() {
+        let probed = probe_route_local_ips();
+        for ip in &probed {
+            assert!(!ip.is_loopback(), "loopback leaked: {ip}");
+            assert!(!ip.is_unspecified(), "unspecified leaked: {ip}");
+            match ip {
+                IpAddr::V4(v4) => assert!(!is_filtered_virtual_v4(*v4), "virtual/fake IPv4 leaked: {v4}"),
+                IpAddr::V6(v6) => assert!(is_public_v6(*v6), "non-public IPv6 leaked: {v6}"),
+            }
+        }
     }
 }

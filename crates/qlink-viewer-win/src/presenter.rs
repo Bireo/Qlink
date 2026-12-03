@@ -590,6 +590,7 @@ struct PresentShared {
     ui_painting_slot: usize,
     swap_size: (u32, u32),
     allow_tearing: bool,
+    vsync_enabled: bool,
     waitable_handle: isize,
     // Latest submitted video frame & presentation params
     gpu_surface: Option<GpuDecodedSurface>,
@@ -730,6 +731,7 @@ impl DedicatedPresenter {
             ui_painting_slot: 1,
             swap_size: (w, h),
             allow_tearing,
+            vsync_enabled: true,
             waitable_handle,
             gpu_surface: None,
             cpu_bgra: None,
@@ -789,6 +791,14 @@ impl DedicatedPresenter {
     /// never interleaves GPU pipeline state with the Present thread's HLSL shader pass.
     pub fn lock_d3d_context(&self) -> std::sync::MutexGuard<'_, ()> {
         self.d3d_ctx_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_vsync(&self, enabled: bool) {
+        let (lock, cv) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            st.vsync_enabled = enabled;
+            cv.notify_one();
+        }
     }
 
     pub fn submit_handle(&self) -> PresenterSubmitHandle {
@@ -1027,7 +1037,7 @@ impl DedicatedPresenter {
         let mut ema_interval_ms: f32 = 0.0;
 
         loop {
-            let (waitable_handle, allow_tearing, closed) = {
+            let (waitable_handle, allow_tearing, vsync_now, closed) = {
                 let (lock, cv) = &*shared;
                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                 while st.frame_seq == last_frame_seq && st.ui_seq == last_ui_seq && !st.closed {
@@ -1036,16 +1046,15 @@ impl DedicatedPresenter {
                         .unwrap_or_else(|e| e.into_inner());
                     st = g;
                 }
-                (st.waitable_handle, st.allow_tearing, st.closed)
+                (st.waitable_handle, st.allow_tearing, st.vsync_enabled, st.closed)
             };
             if closed {
                 break;
             }
 
-            // Wait OUTSIDE any mutex on DXGI 1.3 FrameLatencyWaitableObject ONLY when not in
-            // immediate `ALLOW_TEARING` mode: in `Present(0, ALLOW_TEARING)`, waiting on the
-            // VSync-retired waitable handle introduces periodic beat-slip stalls! (R2)
-            if waitable_handle != 0 && !allow_tearing {
+            // When VSync (`Present(1, 0)`) is enabled, DXGI Present itself paces cleanly to the
+            // display VBlank without 4ms waitable-object beat-slip; only wait when VSync is off.
+            if waitable_handle != 0 && !allow_tearing && !vsync_now {
                 unsafe {
                     let _ = WaitForSingleObjectEx(
                         HANDLE(waitable_handle as *mut core::ffi::c_void),
@@ -1083,6 +1092,7 @@ impl DedicatedPresenter {
                 let scale_fill = st.scale_fill;
                 let cas_sharpness = st.cas_sharpness;
                 let tearing = st.allow_tearing;
+                let vsync_enabled = st.vsync_enabled;
                 let has_cpu = st.has_cpu_uploaded;
                 let latency = st.latency.clone();
                 (
@@ -1096,6 +1106,7 @@ impl DedicatedPresenter {
                     scale_fill,
                     cas_sharpness,
                     tearing,
+                    vsync_enabled,
                     has_cpu,
                     latency,
                 )
@@ -1112,6 +1123,7 @@ impl DedicatedPresenter {
                 scale_fill,
                 cas_sharpness,
                 tearing,
+                vsync_enabled,
                 mut has_cpu_uploaded,
                 lat_opt,
             ) = snapshot;
@@ -1165,12 +1177,13 @@ impl DedicatedPresenter {
                     }
                 };
                 if draw_ok {
-                    let pflags = if tearing {
+                    let sync_interval = if vsync_enabled { 1 } else { 0 };
+                    let pflags = if !vsync_enabled && tearing {
                         DXGI_PRESENT_ALLOW_TEARING
                     } else {
                         DXGI_PRESENT(0)
                     };
-                    unsafe { swap_chain.Present(0, pflags).is_ok() }
+                    unsafe { swap_chain.Present(sync_interval, pflags).is_ok() }
                 } else {
                     false
                 }

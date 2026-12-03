@@ -10,11 +10,12 @@
 use qlink_core::viewer::{ViewerConnectOptions, ViewerSession};
 use qlink_core::{DeviceIdentity, RouteKind};
 use qlink_media::audio::{
-    decode_stereo_adpcm, encode_stereo_adpcm, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE,
+    decode_stereo_adpcm, StereoAdpcmEncoder, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE,
 };
 use qlink_proto::control::{
-    ClipboardSync, ControlPayload, GamepadState, InputEvent, InputKind, KeyEvent, MouseButton,
-    MouseMoveAbs, MouseMoveRel, MouseWheel, RequestIdr, TextInput,
+    AnnotationEvent, AnnotationOp, AnnotationPoint, ClipboardSync, ControlPayload, GamepadState,
+    InputEvent, InputKind, KeyEvent, MouseButton, MouseMoveAbs, MouseMoveRel, MouseWheel,
+    RequestIdr, TextInput,
 };
 use qlink_proto::media::MEDIA_AUDIO_ADPCM;
 use std::collections::HashMap;
@@ -68,6 +69,7 @@ unsafe impl Sync for QlinkCallbacks {}
 enum OutboundCmd {
     Input(InputEvent),
     HostCommand(qlink_proto::control::HostCommand),
+    Annotation(AnnotationEvent),
     AuthResponse(qlink_proto::control::AuthResponse),
     Clipboard(String),
     MicPcm(Vec<i16>),
@@ -354,6 +356,16 @@ pub unsafe extern "C" fn qlink_client_create(identity_path_utf8: *const c_char) 
         None => DeviceIdentity::generate(),
     };
 
+    // Warm public STUN DNS cache asynchronously at client creation so the very first mobile
+    // connection starts with 0ms DNS latency instead of cold-resolving on the critical path.
+    rt.spawn(async {
+        let _ = qlink_net::connector::resolve_stun_pool(
+            None,
+            qlink_net::connector::DEFAULT_PUBLIC_STUN_HOSTS,
+        )
+        .await;
+    });
+
     Box::into_raw(Box::new(QlinkClient {
         rt,
         identity,
@@ -500,9 +512,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
     let Some(target_device_id) = read_c_str(target_device_id).filter(|s| !s.is_empty()) else {
         return -3;
     };
-    let stun_addr = read_c_str(stun_addr_opt)
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse().ok());
+    let stun_addr_spec = read_c_str(stun_addr_opt).filter(|s| !s.is_empty());
 
     // Stop any previous session cleanly: release `client.active` lock BEFORE invalidating `live_cb`
     // so an in-flight callback calling `qlink_client_request_idr` / `send_*` can NEVER AB-BA deadlock!
@@ -553,6 +563,12 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 );
             }
 
+            // Resolve STUN hostname (e.g. "stun.miwifi.com:3478") via DNS so mobile P2P never
+            // silently drops the caller's STUN server!
+            let stun_addr = match stun_addr_spec.as_deref() {
+                Some(spec) => qlink_net::connector::resolve_relay_addr(spec).await,
+                None => None,
+            };
             let effective_relay_assist = relay_assist && !force_relay;
             let session = ViewerSession::connect_with_relay_assist(
                 &identity,
@@ -652,6 +668,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let outbound_task = rt_handle.spawn(async move {
                 let mut rx = tx_cmd_rx.lock().await;
                 let mut mic_seq = 1u32;
+                let mut mic_adpcm = StereoAdpcmEncoder::new();
                 let mut clip_seq = 1u64;
                 let mut last_idr_sent = Instant::now() - Duration::from_secs(2);
                 let mut pending_tail: Option<(u32, f32, f32)> = None;
@@ -694,6 +711,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 Some(OutboundCmd::HostCommand(hc)) => {
                                     let _ = tx_session.send_control(ControlPayload::HostCommand(hc)).await;
                                 }
+                                Some(OutboundCmd::Annotation(ann)) => {
+                                    let _ = tx_session.send_control(ControlPayload::Annotation(ann)).await;
+                                }
                                 Some(OutboundCmd::AuthResponse(resp)) => {
                                     let _ = tx_session.send_control(ControlPayload::AuthResponse(resp)).await;
                                 }
@@ -706,7 +726,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                     })).await;
                                 }
                                 Some(OutboundCmd::MicPcm(pcm)) => {
-                                    let adpcm = encode_stereo_adpcm(&pcm);
+                                    let adpcm = mic_adpcm.encode_packet(&pcm);
                                     let ts_48k = mic_seq.wrapping_mul(960);
                                     let _ = tx_session.send_mic_packet(mic_seq, ts_48k, &adpcm);
                                     mic_seq = mic_seq.wrapping_add(1);
@@ -1164,6 +1184,76 @@ pub unsafe extern "C" fn qlink_client_send_host_command(
             action,
             enabled,
             arg,
+        }),
+    );
+}
+
+/// Sends a screen annotation stroke (works in Watch-Only and Controller modes) with interleaved
+/// normalized `[x0, y0, x1, y1, ...]` coordinates (`point_count` points = `point_count * 2` floats).
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_send_annotation_stroke(
+    client: *mut QlinkClient,
+    stroke_id: u64,
+    color_argb: u32,
+    thickness: f32,
+    points_xy: *const f32,
+    point_count: usize,
+) {
+    if client.is_null() || points_xy.is_null() || point_count == 0 {
+        return;
+    }
+    let count = point_count.min(256);
+    let raw = std::slice::from_raw_parts(points_xy, count * 2);
+    let mut points = Vec::with_capacity(count);
+    for i in 0..count {
+        let x = raw[i * 2];
+        let y = raw[i * 2 + 1];
+        if x.is_finite() && y.is_finite() {
+            points.push(AnnotationPoint {
+                x: x.clamp(0.0, 1.0),
+                y: y.clamp(0.0, 1.0),
+            });
+        }
+    }
+    if points.is_empty() {
+        return;
+    }
+    let client = &*client;
+    try_send_cmd(
+        client,
+        OutboundCmd::Annotation(AnnotationEvent {
+            op: AnnotationOp::Stroke as i32,
+            sender_id: String::new(),
+            sender_name: String::new(),
+            display_index: 0,
+            stroke_id,
+            color_argb,
+            thickness: thickness.clamp(1.0, 24.0),
+            ttl_ms: 8000,
+            points,
+        }),
+    );
+}
+
+/// Clears all screen annotations drawn by this viewer on the remote Host screen.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_clear_annotations(client: *mut QlinkClient) {
+    if client.is_null() {
+        return;
+    }
+    let client = &*client;
+    try_send_cmd(
+        client,
+        OutboundCmd::Annotation(AnnotationEvent {
+            op: AnnotationOp::ClearSender as i32,
+            sender_id: String::new(),
+            sender_name: String::new(),
+            display_index: 0,
+            stroke_id: 0,
+            color_argb: 0,
+            thickness: 0.0,
+            ttl_ms: 0,
+            points: Vec::new(),
         }),
     );
 }

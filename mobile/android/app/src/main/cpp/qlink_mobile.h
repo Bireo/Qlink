@@ -152,6 +152,17 @@ void qlink_client_send_mic_pcm(QlinkClient *client, const int16_t *pcm, size_t s
 #define QLINK_HOST_ACTION_LAUNCH_APP         13
 void qlink_client_send_host_command(QlinkClient *client, int32_t action, bool enabled, const char *arg_utf8);
 
+/* Screen annotations (supported in Watch-Only & Controller modes; points_xy has point_count*2 floats in 0..1) */
+void qlink_client_send_annotation_stroke(
+    QlinkClient *client,
+    uint64_t stroke_id,
+    uint32_t color_argb,
+    float thickness,
+    const float *points_xy,
+    size_t point_count
+);
+void qlink_client_clear_annotations(QlinkClient *client);
+
 /* Resumable BLAKE3-verified File Transfer over dedicated QUIC Bi-Stream (0x03). Call off UI thread. */
 int32_t qlink_client_file_list(
     QlinkClient *client,

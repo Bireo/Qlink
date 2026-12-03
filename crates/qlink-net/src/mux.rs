@@ -691,6 +691,14 @@ impl AsyncUdpSocket for MuxUdpSocket {
                 if !ws_active {
                     continue;
                 }
+                // Auto-align handshake replies: if the peer fell back to WS Relay while we still
+                // had a pre-armed UDP Relay route, clear `self.relay` so `try_send` replies over
+                // the exact same WS Relay tunnel instead of splitting across unreachable UDP 3479.
+                if self.peer_alias.read().unwrap().is_none()
+                    && self.relay.read().unwrap().is_some()
+                {
+                    *self.relay.write().unwrap() = None;
+                }
                 let n = data.len().min(bufs[0].len());
                 bufs[0][..n].copy_from_slice(&data[..n]);
                 let addr = normalize_target(local_addr, RELAY_VIRTUAL_PEER_V4);

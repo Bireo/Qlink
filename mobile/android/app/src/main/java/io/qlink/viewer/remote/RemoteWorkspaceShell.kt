@@ -48,6 +48,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -57,6 +58,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material3.*
@@ -166,6 +168,7 @@ fun RemoteWorkspaceShell(
             controller.showTerminalModal -> controller.showTerminalModal = false
             controller.showPortForwardModal -> controller.showPortForwardModal = false
             controller.showGuideOverlay -> controller.showGuideOverlay = false
+            controller.annotateMode -> controller.annotateMode = false
             controller.showKeymapEditor -> controller.showKeymapEditor = false
             controller.showKeyboard -> controller.showKeyboard = false
             controller.showDrawer -> controller.showDrawer = false
@@ -593,8 +596,82 @@ fun RemoteWorkspaceShell(
                 )
             }
 
-            // Req 14: Watch-Only Mode minimal controls ONLY — Exit, Rotate Screen, and Toolbar
-            if (!isInAndroidPip && controller.viewOnly && !controller.showDrawer && !controller.showKeymapEditor && isConnected && hasFirstVideoFrame) {
+            // Screen Annotation Drawing Overlay (Watch-Only & Controller modes)
+            var annStrokeSeq by remember { mutableStateOf(1L) }
+            val annStrokes = remember { mutableStateListOf<List<Offset>>() }
+            val currentStroke = remember { mutableStateListOf<Offset>() }
+            if (!isInAndroidPip && controller.annotateMode && isConnected && hasFirstVideoFrame && !controller.showDrawer && !controller.showKeymapEditor) {
+                androidx.compose.foundation.Canvas(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectDragGestures(
+                                onDragStart = { start ->
+                                    annStrokeSeq += 1L
+                                    currentStroke.clear()
+                                    val nx = (start.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                    val ny = (start.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                    currentStroke.add(Offset(nx, ny))
+                                    controller.nativeClient.sendAnnotationStroke(
+                                        annStrokeSeq,
+                                        0xFFFF3B5C.toInt(),
+                                        4f,
+                                        floatArrayOf(nx, ny),
+                                    )
+                                },
+                                onDragEnd = {
+                                    if (currentStroke.isNotEmpty()) {
+                                        annStrokes.add(currentStroke.toList())
+                                        currentStroke.clear()
+                                    }
+                                },
+                                onDragCancel = {
+                                    currentStroke.clear()
+                                },
+                            ) { change, _ ->
+                                change.consume()
+                                val nx = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                val ny = (change.position.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                val last = currentStroke.lastOrNull()
+                                if (last == null || kotlin.math.hypot((nx - last.x).toDouble(), (ny - last.y).toDouble()) >= 0.004) {
+                                    currentStroke.add(Offset(nx, ny))
+                                    if (currentStroke.size <= 160) {
+                                        val flat = FloatArray(currentStroke.size * 2)
+                                        for (i in currentStroke.indices) {
+                                            flat[i * 2] = currentStroke[i].x
+                                            flat[i * 2 + 1] = currentStroke[i].y
+                                        }
+                                        controller.nativeClient.sendAnnotationStroke(
+                                            annStrokeSeq,
+                                            0xFFFF3B5C.toInt(),
+                                            4f,
+                                            flat,
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                ) {
+                    val strokeColor = Color(0xFFFF3B5C)
+                    fun drawNormStroke(pts: List<Offset>) {
+                        if (pts.size < 2) return
+                        for (i in 0 until pts.size - 1) {
+                            drawLine(
+                                color = strokeColor,
+                                start = Offset(pts[i].x * size.width, pts[i].y * size.height),
+                                end = Offset(pts[i + 1].x * size.width, pts[i + 1].y * size.height),
+                                strokeWidth = 6f,
+                                cap = androidx.compose.ui.graphics.StrokeCap.Round,
+                            )
+                        }
+                    }
+                    annStrokes.forEach(::drawNormStroke)
+                    drawNormStroke(currentStroke)
+                }
+            }
+
+            // Req 14: Watch-Only Mode minimal controls — Annotate, Clear, Rotate Screen, and Exit!
+            if (!isInAndroidPip && (controller.viewOnly || controller.annotateMode) && !controller.showDrawer && !controller.showKeymapEditor && isConnected && hasFirstVideoFrame) {
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
@@ -603,31 +680,73 @@ fun RemoteWorkspaceShell(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Surface(
-                        onClick = ::toggleOrientation,
+                        onClick = {
+                            controller.annotateMode = !controller.annotateMode
+                            if (!controller.annotateMode) {
+                                currentStroke.clear()
+                                annStrokes.clear()
+                            } else {
+                                controller.inlineToast = "已开启屏幕批注，在画面滑动即可标注"
+                            }
+                        },
                         shape = CircleShape,
-                        color = Color(0xDC24262B),
+                        color = if (controller.annotateMode) RemoteColors.PrimaryBlue else Color(0xDC24262B),
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Icon(Icons.Rounded.ScreenRotation, contentDescription = "旋转屏幕", tint = Color.White, modifier = Modifier.size(14.dp))
-                            Text("旋转屏幕", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            Icon(Icons.Rounded.Edit, contentDescription = "屏幕批注", tint = Color.White, modifier = Modifier.size(14.dp))
+                            Text(if (controller.annotateMode) "关闭批注" else "批注", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
-                    Surface(
-                        onClick = onExit,
-                        shape = CircleShape,
-                        color = RemoteColors.DangerRed,
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    if (controller.annotateMode) {
+                        Surface(
+                            onClick = {
+                                annStrokes.clear()
+                                currentStroke.clear()
+                                controller.nativeClient.clearAnnotations()
+                            },
+                            shape = CircleShape,
+                            color = Color(0xDC24262B),
                         ) {
-                            Icon(Icons.Rounded.Close, contentDescription = "退出", tint = Color.White, modifier = Modifier.size(14.dp))
-                            Text("退出", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("清除", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                    if (controller.viewOnly) {
+                        Surface(
+                            onClick = ::toggleOrientation,
+                            shape = CircleShape,
+                            color = Color(0xDC24262B),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(Icons.Rounded.ScreenRotation, contentDescription = "旋转屏幕", tint = Color.White, modifier = Modifier.size(14.dp))
+                                Text("旋转屏幕", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        Surface(
+                            onClick = onExit,
+                            shape = CircleShape,
+                            color = RemoteColors.DangerRed,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "退出", tint = Color.White, modifier = Modifier.size(14.dp))
+                                Text("退出", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
                         }
                     }
                 }

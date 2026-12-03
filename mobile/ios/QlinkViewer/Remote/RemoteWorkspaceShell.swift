@@ -237,6 +237,9 @@ struct IOSRemoteWorkspaceShell: View {
     @State private var drawerDismissing: Bool = false
     @State private var drawerDismissToken: UInt64 = 0
     @State private var showExitConfirm: Bool = false
+    @State private var annStrokeSeq: UInt64 = 1
+    @State private var annStrokes: [[CGPoint]] = []
+    @State private var currentAnnStroke: [CGPoint] = []
 
     private func openDrawerSmoothly() {
         drawerDismissToken &+= 1
@@ -943,39 +946,133 @@ struct IOSRemoteWorkspaceShell: View {
                     }
                 }
 
-                // Req 14: Watch-Only Mode minimal controls ONLY — Exit, Rotate Screen, and Toolbar!
-                if store.viewOnly && !store.showDrawer && !store.showKeymapEditor && bridge.isConnected && bridge.hasFirstVideoFrame {
+                // Screen Annotation Drawing Overlay (Watch-Only & Controller modes)
+                if store.annotateMode && !store.showDrawer && !store.showKeymapEditor && bridge.isConnected && bridge.hasFirstVideoFrame {
+                    GeometryReader { annGeo in
+                        Canvas { ctx, size in
+                            let strokeColor = Color(red: 1.0, green: 0.23, blue: 0.36)
+                            func drawNorm(_ pts: [CGPoint]) {
+                                guard pts.count >= 2 else { return }
+                                var path = Path()
+                                path.move(to: CGPoint(x: pts[0].x * size.width, y: pts[0].y * size.height))
+                                for pt in pts.dropFirst() {
+                                    path.addLine(to: CGPoint(x: pt.x * size.width, y: pt.y * size.height))
+                                }
+                                ctx.stroke(path, with: .color(strokeColor), style: StrokeStyle(lineWidth: 3.5, lineCap: .round, lineJoin: .round))
+                            }
+                            for s in annStrokes { drawNorm(s) }
+                            drawNorm(currentAnnStroke)
+                        }
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { value in
+                                    let w = max(1, annGeo.size.width)
+                                    let h = max(1, annGeo.size.height)
+                                    let nx = min(1, max(0, value.location.x / w))
+                                    let ny = min(1, max(0, value.location.y / h))
+                                    let pt = CGPoint(x: nx, y: ny)
+                                    if currentAnnStroke.isEmpty {
+                                        annStrokeSeq &+= 1
+                                        currentAnnStroke.append(pt)
+                                        bridge.sendAnnotationStroke(strokeId: annStrokeSeq, pointsXy: [Float(nx), Float(ny)])
+                                    } else if let last = currentAnnStroke.last,
+                                              hypot(nx - last.x, ny - last.y) >= 0.004,
+                                              currentAnnStroke.count < 160 {
+                                        currentAnnStroke.append(pt)
+                                        var flat: [Float] = []
+                                        flat.reserveCapacity(currentAnnStroke.count * 2)
+                                        for p in currentAnnStroke {
+                                            flat.append(Float(p.x))
+                                            flat.append(Float(p.y))
+                                        }
+                                        bridge.sendAnnotationStroke(strokeId: annStrokeSeq, pointsXy: flat)
+                                    }
+                                }
+                                .onEnded { _ in
+                                    if !currentAnnStroke.isEmpty {
+                                        annStrokes.append(currentAnnStroke)
+                                        currentAnnStroke.removeAll()
+                                    }
+                                }
+                        )
+                    }
+                    .ignoresSafeArea()
+                }
+
+                // Req 14: Watch-Only Mode minimal controls — Annotate, Clear, Rotate Screen, and Exit!
+                if (store.viewOnly || store.annotateMode) && !store.showDrawer && !store.showKeymapEditor && bridge.isConnected && bridge.hasFirstVideoFrame {
                     VStack {
                         HStack {
                             Spacer()
                             HStack(spacing: 8) {
-                                Button(action: toggleOrientation) {
+                                Button {
+                                    store.annotateMode.toggle()
+                                    if !store.annotateMode {
+                                        currentAnnStroke.removeAll()
+                                        annStrokes.removeAll()
+                                    } else {
+                                        store.showTransientToast("已开启屏幕批注，在画面滑动即可标注")
+                                    }
+                                } label: {
                                     HStack(spacing: 4) {
-                                        Image(systemName: "rotate.right")
+                                        Image(systemName: "pencil.tip.crop.circle")
                                             .font(.system(size: 13, weight: .semibold))
-                                        Text("旋转屏幕")
+                                        Text(store.annotateMode ? "关闭批注" : "批注")
                                             .font(.system(size: 12, weight: .semibold))
                                     }
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 11)
                                     .frame(height: 34)
-                                    .background(Color(white: 0.16).opacity(0.86), in: Capsule())
+                                    .background((store.annotateMode ? RemotePalette.primaryBlue : Color(white: 0.16)).opacity(0.9), in: Capsule())
                                 }
                                 .buttonStyle(.plain)
 
-                                Button(action: onExit) {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "xmark")
-                                            .font(.system(size: 12, weight: .bold))
-                                        Text("退出")
+                                if store.annotateMode {
+                                    Button {
+                                        annStrokes.removeAll()
+                                        currentAnnStroke.removeAll()
+                                        bridge.clearAnnotations()
+                                    } label: {
+                                        Text("清除")
                                             .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 11)
+                                            .frame(height: 34)
+                                            .background(Color(white: 0.16).opacity(0.86), in: Capsule())
                                     }
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 11)
-                                    .frame(height: 34)
-                                    .background(RemotePalette.dangerRed.opacity(0.88), in: Capsule())
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
+
+                                if store.viewOnly {
+                                    Button(action: toggleOrientation) {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "rotate.right")
+                                                .font(.system(size: 13, weight: .semibold))
+                                            Text("旋转屏幕")
+                                                .font(.system(size: 12, weight: .semibold))
+                                        }
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 11)
+                                        .frame(height: 34)
+                                        .background(Color(white: 0.16).opacity(0.86), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button(action: onExit) {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 12, weight: .bold))
+                                            Text("退出")
+                                                .font(.system(size: 12, weight: .semibold))
+                                        }
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 11)
+                                        .frame(height: 34)
+                                        .background(RemotePalette.dangerRed.opacity(0.88), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
                             .padding(.trailing, 12)
                             .padding(.top, 10)
@@ -1165,6 +1262,10 @@ struct IOSRemoteWorkspaceShell: View {
         ) {
             if store.showGuideOverlay {
                 store.showGuideOverlay = false
+            } else if store.annotateMode {
+                store.annotateMode = false
+                currentAnnStroke.removeAll()
+                annStrokes.removeAll()
             } else if store.showKeyboard {
                 withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
                     store.showKeyboard = false

@@ -67,6 +67,7 @@ pub enum ViewerShortcutAction {
     SetQualitySmooth,
     SetQualityHd,
     SetQualityOriginal,
+    SetQuality4k,
     SetFps30,
     SetFps60,
     SetFps90,
@@ -434,6 +435,11 @@ mod win_impl {
         QualitySmooth,
         QualityHd,
         QualityOriginal,
+        Quality4k,
+        ToggleVsync,
+        ToggleAnnotate,
+        ClearAnnotations,
+        ToggleMouseLock,
         Fps30,
         Fps60,
         Fps120,
@@ -990,19 +996,20 @@ mod win_impl {
             self.rt = None;
         }
 
-        fn end_draw_and_present(&mut self, rt: &ID2D1RenderTarget) {
+        fn end_draw_and_present(&mut self, rt: &ID2D1RenderTarget, vsync: bool) {
             unsafe {
                 if rt.EndDraw(None, None).is_err() {
                     self.invalidate_device();
                     return;
                 }
                 if let Some(ref sc) = self.swap_chain {
-                    let flags = if self.swap_allow_tearing {
+                    let sync_interval = if vsync { 1 } else { 0 };
+                    let flags = if !vsync && self.swap_allow_tearing {
                         DXGI_PRESENT_ALLOW_TEARING
                     } else {
                         DXGI_PRESENT(0)
                     };
-                    if sc.Present(0, flags).is_err() {
+                    if sc.Present(sync_interval, flags).is_err() {
                         self.invalidate_device();
                     }
                 }
@@ -1188,6 +1195,7 @@ mod win_impl {
         local_only_chords: Vec<ParsedChord>,
         fn_chords: Vec<(ParsedChord, ViewerShortcutAction)>,
         fullscreen: AtomicBool,
+        vsync_enabled: AtomicBool,
         saved_rect: Mutex<Option<RECT>>,
         hwnd: AtomicIsize,
         started_at: Instant,
@@ -1593,6 +1601,7 @@ mod win_impl {
             local_only_chords,
             fn_chords,
             fullscreen: AtomicBool::new(false),
+            vsync_enabled: AtomicBool::new(true),
             saved_rect: Mutex::new(None),
             hwnd: AtomicIsize::new(0),
             started_at: Instant::now(),
@@ -2013,6 +2022,36 @@ mod win_impl {
             UiHitId::QualitySmooth => send_sc(ViewerShortcutAction::SetQualitySmooth),
             UiHitId::QualityHd => send_sc(ViewerShortcutAction::SetQualityHd),
             UiHitId::QualityOriginal => send_sc(ViewerShortcutAction::SetQualityOriginal),
+            UiHitId::Quality4k => send_sc(ViewerShortcutAction::SetQuality4k),
+            UiHitId::ToggleVsync => {
+                let next = !state.vsync_enabled.load(Ordering::Acquire);
+                state.vsync_enabled.store(next, Ordering::Release);
+                if let Ok(d2d) = state.d2d.lock() {
+                    if let Some(ref r) = *d2d {
+                        if let Some(ref p) = r.presenter {
+                            p.set_vsync(next);
+                        }
+                    }
+                }
+            }
+            UiHitId::ToggleAnnotate => send_sc(ViewerShortcutAction::ToggleAnnotate),
+            UiHitId::ClearAnnotations => {
+                let disp = state.ui_state.lock().map(|u| u.active_display).unwrap_or(0);
+                let _ = state.annotation_tx.try_send(qlink_proto::control::AnnotationEvent {
+                    op: qlink_proto::control::AnnotationOp::ClearSender as i32,
+                    sender_id: String::new(),
+                    sender_name: String::new(),
+                    display_index: disp,
+                    stroke_id: 0,
+                    color_argb: 0,
+                    thickness: 0.0,
+                    ttl_ms: 0,
+                    points: Vec::new(),
+                });
+            }
+            UiHitId::ToggleMouseLock => unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_TOGGLE_LOCK, WPARAM(0), LPARAM(0));
+            },
             UiHitId::Fps30 => send_sc(ViewerShortcutAction::SetFps30),
             UiHitId::Fps60 => send_sc(ViewerShortcutAction::SetFps60),
             UiHitId::Fps120 => send_sc(ViewerShortcutAction::SetFps120),
@@ -2663,10 +2702,21 @@ mod win_impl {
             }
             if let Ok(mut ps_slot) = state.presenter_submit.lock() {
                 let next_handle = renderer.presenter.as_ref().map(|p| p.submit_handle());
-                match (&*ps_slot, &next_handle) {
-                    (None, Some(_)) | (Some(_), None) => *ps_slot = next_handle,
-                    (Some(cur), Some(_)) if !cur.is_active() => *ps_slot = next_handle,
-                    _ => {}
+                let replaced = match (&*ps_slot, &next_handle) {
+                    (None, Some(_)) | (Some(_), None) => {
+                        *ps_slot = next_handle;
+                        true
+                    }
+                    (Some(cur), Some(_)) if !cur.is_active() => {
+                        *ps_slot = next_handle;
+                        true
+                    }
+                    _ => false,
+                };
+                if replaced {
+                    if let Some(ref p) = renderer.presenter {
+                        p.set_vsync(state.vsync_enabled.load(Ordering::Acquire));
+                    }
                 }
             }
             let dxgi_zc = renderer.is_dxgi_zero_copy();
@@ -2973,6 +3023,78 @@ mod win_impl {
                         ov.hud_rect = hrc;
                         ov.hit_boxes.push(HitBox { rect: hrc, id: UiHitId::HudToggleCompact });
                     }
+                }
+
+                // ==================== 2a. Watch-Only / Screen Annotation Top-Right Quick Pill ====================
+                let annotate_active_now = state.annotate_mode.load(Ordering::Acquire);
+                if ui.view_only || annotate_active_now {
+                    let pill_h = 30.0 * s;
+                    let pill_y = 12.0 * s;
+                    let mut right_edge = cw - 14.0 * s;
+                    if annotate_active_now {
+                        let clr_w = 74.0 * s;
+                        let clr_rc = d2d_rect(right_edge - clr_w, pill_y, right_edge, pill_y + pill_h);
+                        fill_rrect(
+                            &rt,
+                            &brush,
+                            clr_rc,
+                            pill_h * 0.5,
+                            if ov.hovered == UiHitId::ClearAnnotations {
+                                rgba(235, 68, 64, 0.92)
+                            } else {
+                                rgba(36, 38, 46, 0.88)
+                            },
+                        );
+                        stroke_rrect(&rt, &brush, clr_rc, pill_h * 0.5, rgba(255, 255, 255, 0.14), 1.0 * s);
+                        draw_text(
+                            &rt,
+                            &brush,
+                            &fonts.body,
+                            "清除批注",
+                            clr_rc,
+                            rgba(255, 255, 255, 0.95),
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                        );
+                        ov.hit_boxes.push(HitBox { rect: clr_rc, id: UiHitId::ClearAnnotations });
+                        right_edge = clr_rc.left - 8.0 * s;
+                    }
+                    let ann_w = if annotate_active_now { 104.0 * s } else { 88.0 * s };
+                    let ann_rc = d2d_rect(right_edge - ann_w, pill_y, right_edge, pill_y + pill_h);
+                    fill_rrect(
+                        &rt,
+                        &brush,
+                        ann_rc,
+                        pill_h * 0.5,
+                        if annotate_active_now {
+                            rgba(0, 122, 255, 0.92)
+                        } else if ov.hovered == UiHitId::ToggleAnnotate {
+                            rgba(46, 50, 62, 0.92)
+                        } else {
+                            rgba(24, 26, 33, 0.86)
+                        },
+                    );
+                    stroke_rrect(
+                        &rt,
+                        &brush,
+                        ann_rc,
+                        pill_h * 0.5,
+                        if annotate_active_now {
+                            rgba(120, 190, 255, 0.72)
+                        } else {
+                            rgba(255, 255, 255, 0.14)
+                        },
+                        1.0 * s,
+                    );
+                    draw_text(
+                        &rt,
+                        &brush,
+                        &fonts.body_bold,
+                        if annotate_active_now { "批注中 · 关闭" } else { "屏幕批注" },
+                        ann_rc,
+                        rgba(255, 255, 255, 0.96),
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                    );
+                    ov.hit_boxes.push(HitBox { rect: ann_rc, id: UiHitId::ToggleAnnotate });
                 }
 
                 // ==================== 2b. Compact Top-Center Control Request Capsule ("C 想控制此设备") ====================
@@ -3311,11 +3433,19 @@ mod win_impl {
                         draw_tile(3, y, UiHitId::ToggleViewMode, IconKind::Eye, "仅观看", ui.view_only, false, &mut push_hit);
                         y += tile_h + tile_gap;
 
-                        // Row 2 (hidden in Watch-Only mode): 切换屏幕 | 隐私防窥 | 文件目录 | 最小化
+                        // Row 2: Controller shows 切换屏幕 | 隐私防窥 | 文件目录 | 最小化;
+                        // Watch-Only shows 屏幕批注 | 清除批注 | 文件目录 | 最小化!
                         if !ui.view_only && y + tile_h <= bottom_limit {
                             let disp_lbl = if ui.display_count > 1 { format!("切屏{}/{}", ui.active_display + 1, ui.display_count) } else { "切换屏幕".into() };
                             draw_tile(0, y, UiHitId::NextScreen, IconKind::Displays, &disp_lbl, false, false, &mut push_hit);
                             draw_tile(1, y, UiHitId::TogglePrivacy, IconKind::Shield, "隐私防窥", ui.privacy_active, false, &mut push_hit);
+                            draw_tile(2, y, UiHitId::OpenFiles, IconKind::Folder, "文件目录", false, false, &mut push_hit);
+                            draw_tile(3, y, UiHitId::MinimizeWindow, IconKind::Minimize, "最小化", false, false, &mut push_hit);
+                            y += tile_h + 12.0 * s;
+                        } else if ui.view_only && y + tile_h <= bottom_limit {
+                            let ann_on = state.annotate_mode.load(Ordering::Acquire);
+                            draw_tile(0, y, UiHitId::ToggleAnnotate, IconKind::Sliders, if ann_on { "关闭批注" } else { "屏幕批注" }, ann_on, false, &mut push_hit);
+                            draw_tile(1, y, UiHitId::ClearAnnotations, IconKind::Refresh, "清除批注", false, false, &mut push_hit);
                             draw_tile(2, y, UiHitId::OpenFiles, IconKind::Folder, "文件目录", false, false, &mut push_hit);
                             draw_tile(3, y, UiHitId::MinimizeWindow, IconKind::Minimize, "最小化", false, false, &mut push_hit);
                             y += tile_h + 12.0 * s;
@@ -3367,6 +3497,7 @@ mod win_impl {
                             1 => "流畅",
                             2 => "高清",
                             3 => "原画",
+                            4 => "4K",
                             _ => "自动",
                         };
                         let q_val = format!("{} · {} FPS", q_name, ui.target_fps);
@@ -3467,7 +3598,7 @@ mod win_impl {
                                 }
                                 y += seg_h + 10.0 * s;
 
-                                // Quality Preset Segmented Bar (Exact Mobile 4-slot layout: 自动 / 流畅 / 高清 / 原画)
+                                // Quality Preset Segmented Bar (5-slot: 自动 / 流畅 / 高清 / 原画 / 4K)
                                 let q_seg_h = 44.0 * s;
                                 fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + q_seg_h), 10.0 * s, card_bg);
                                 let q_opts = [
@@ -3475,10 +3606,12 @@ mod win_impl {
                                     (UiHitId::QualitySmooth, "流畅", "5M", 1u8),
                                     (UiHitId::QualityHd, "高清", "16M", 2u8),
                                     (UiHitId::QualityOriginal, "原画", "32M", 3u8),
+                                    (UiHitId::Quality4k, "4K", "45M", 4u8),
                                 ];
+                                let qw_seg = (in_w - 6.0 * s) / q_opts.len() as f32;
                                 for (i, (id, lbl, sub, idx)) in q_opts.iter().enumerate() {
-                                    let x0 = in_l + 3.0 * s + i as f32 * fw_seg;
-                                    let qrc = d2d_rect(x0, y + 3.0 * s, x0 + fw_seg, y + q_seg_h - 3.0 * s);
+                                    let x0 = in_l + 3.0 * s + i as f32 * qw_seg;
+                                    let qrc = d2d_rect(x0, y + 3.0 * s, x0 + qw_seg, y + q_seg_h - 3.0 * s);
                                     let sel = ui.quality_idx == *idx;
                                     if sel {
                                         fill_rrect(&rt, &brush, qrc, 8.0 * s, accent);
@@ -3495,10 +3628,11 @@ mod win_impl {
                                     1 => 38,
                                     2 => 120,
                                     3 => 240,
+                                    4 => 338,
                                     _ => 95,
                                 };
                                 draw_text(&rt, &brush, &fonts.sub, &format!("使用流量时，预估消耗：{} MB/分钟", est_mb_min), d2d_rect(in_l + 4.0 * s, y, in_r, y + 18.0 * s), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
-                                y += 22.0 * s;
+                                y += 20.0 * s;
 
                                 // True Color 4:4:4 Segmented Bar (常规 / 真彩 — independent left/right hit boxes!)
                                 fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + seg_h), 10.0 * s, card_bg);
@@ -3516,22 +3650,33 @@ mod win_impl {
                                 draw_text(&rt, &brush, &fonts.body_bold, "真彩 (4:4:4)", c1, if ui.true_color_444 { rgba(255, 255, 255, 1.0) } else { txt_pri }, DWRITE_TEXT_ALIGNMENT_CENTER);
                                 push_hit(c0, UiHitId::ColorStandard);
                                 push_hit(c1, UiHitId::ColorTrue444);
-                                y += seg_h + 12.0 * s;
+                                y += seg_h + 8.0 * s;
+
+                                // VSync Toggle Card (default ON: locks Present to display VBlank, zero tearing & jitter)
+                                let vsync_on = state.vsync_enabled.load(Ordering::Acquire);
+                                let vsync_h = 38.0 * s;
+                                let vsync_rc = d2d_rect(in_l, y, in_r, y + vsync_h);
+                                fill_rrect(&rt, &brush, vsync_rc, 10.0 * s, if hovered_now == UiHitId::ToggleVsync { card_hov } else { card_bg });
+                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::QualityHd, in_l + 18.0 * s, y + vsync_h * 0.5, 14.0 * s, if vsync_on { accent } else { txt_sec });
+                                draw_text(&rt, &brush, &fonts.body, "垂直同步 (稳帧防撕裂)", d2d_rect(in_l + 36.0 * s, y, in_r - 56.0 * s, y + vsync_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                draw_toggle_switch(&rt, &brush, d2d_rect(in_r - 48.0 * s, y + 9.0 * s, in_r - 12.0 * s, y + 29.0 * s), vsync_on);
+                                push_hit(vsync_rc, UiHitId::ToggleVsync);
+                                y += vsync_h + 8.0 * s;
 
                                 // Relay-Assisted P2P Optimization Card (Session-only, auto-resets on exit!)
                                 // Uses wrap-enabled `fonts.sub` so the 2-line subtitle NEVER clips horizontally!
-                                let relay_h = 74.0 * s;
+                                let relay_h = 68.0 * s;
                                 let relay_rc = d2d_rect(in_l, y, in_r, y + relay_h);
                                 fill_rrect(&rt, &brush, relay_rc, 11.0 * s, if hovered_now == UiHitId::ToggleRelayAssist { card_hov } else { card_bg });
                                 if ui.relay_assist {
                                     stroke_rrect(&rt, &brush, relay_rc, 11.0 * s, if ui.is_relay_only { rgba(255, 180, 0, 0.72) } else { rgba(0, 122, 255, 0.65) }, 1.0 * s);
                                 }
-                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Signal, in_l + 18.0 * s, y + 20.0 * s, 15.0 * s, if ui.is_relay_only { rgba(255, 180, 0, 1.0) } else if ui.relay_assist { accent } else { txt_sec });
-                                draw_text(&rt, &brush, &fonts.body_bold, "使用中转改善网络", d2d_rect(in_l + 36.0 * s, y + 8.0 * s, in_r - 56.0 * s, y + 28.0 * s), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
-                                draw_toggle_switch(&rt, &brush, d2d_rect(in_r - 48.0 * s, y + 10.0 * s, in_r - 12.0 * s, y + 30.0 * s), ui.relay_assist);
-                                draw_text(&rt, &brush, &fonts.sub, "优先辅助P2P打洞提速，P2P不可用时切纯中转（仅本局生效）", d2d_rect(in_l + 12.0 * s, y + 32.0 * s, in_r - 12.0 * s, y + relay_h - 4.0 * s), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Signal, in_l + 18.0 * s, y + 18.0 * s, 15.0 * s, if ui.is_relay_only { rgba(255, 180, 0, 1.0) } else if ui.relay_assist { accent } else { txt_sec });
+                                draw_text(&rt, &brush, &fonts.body_bold, "使用中转改善网络", d2d_rect(in_l + 36.0 * s, y + 6.0 * s, in_r - 56.0 * s, y + 26.0 * s), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                draw_toggle_switch(&rt, &brush, d2d_rect(in_r - 48.0 * s, y + 8.0 * s, in_r - 12.0 * s, y + 28.0 * s), ui.relay_assist);
+                                draw_text(&rt, &brush, &fonts.sub, "优先辅助P2P打洞提速，P2P不可用时切纯中转（仅本局生效）", d2d_rect(in_l + 12.0 * s, y + 28.0 * s, in_r - 12.0 * s, y + relay_h - 4.0 * s), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
                                 push_hit(relay_rc, UiHitId::ToggleRelayAssist);
-                                y += relay_h + 10.0 * s;
+                                y += relay_h + 8.0 * s;
 
                                 if y + 36.0 * s <= bottom_limit {
                                     let idr_rc = d2d_rect(in_l, y, in_r, y + 36.0 * s);
@@ -3595,7 +3740,9 @@ mod win_impl {
                                 push_hit(next_rc, UiHitId::NextScreen);
                             }
                             DrawerPage::Peripherals => {
-                                fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + row_h * 2.0), 11.0 * s, card_bg);
+                                let mouse_locked_now = state.mouse_locked.load(Ordering::Acquire);
+                                let ann_on_now = state.annotate_mode.load(Ordering::Acquire);
+                                fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + row_h * 4.0), 11.0 * s, card_bg);
                                 let mic_r = d2d_rect(in_l, y, in_r, y + row_h);
                                 if hovered_now == UiHitId::ToggleMic { fill_rrect(&rt, &brush, mic_r, 9.0 * s, card_hov); }
                                 draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::SpeakerOn, in_l + 18.0 * s, y + row_h * 0.5, 15.0 * s, txt_sec);
@@ -3605,7 +3752,27 @@ mod win_impl {
                                 brush.SetColor(&div_col);
                                 rt.DrawLine(d2d_pt(in_l + 36.0 * s, y + row_h), d2d_pt(in_r - 10.0 * s, y + row_h), &brush, 0.8 * s, None);
 
-                                let gp_y = y + row_h;
+                                let lock_y = y + row_h;
+                                let lock_r = d2d_rect(in_l, lock_y, in_r, lock_y + row_h);
+                                if hovered_now == UiHitId::ToggleMouseLock { fill_rrect(&rt, &brush, lock_r, 9.0 * s, card_hov); }
+                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Sliders, in_l + 18.0 * s, lock_y + row_h * 0.5, 15.0 * s, if mouse_locked_now { accent } else { txt_sec });
+                                draw_text(&rt, &brush, &fonts.body, "游戏鼠标锁定 (Ctrl+Alt+L)", d2d_rect(in_l + 36.0 * s, lock_y, in_r - 56.0 * s, lock_y + row_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                draw_toggle_switch(&rt, &brush, d2d_rect(in_r - 48.0 * s, lock_y + 10.0 * s, in_r - 12.0 * s, lock_y + 30.0 * s), mouse_locked_now);
+                                push_hit(lock_r, UiHitId::ToggleMouseLock);
+                                brush.SetColor(&div_col);
+                                rt.DrawLine(d2d_pt(in_l + 36.0 * s, lock_y + row_h), d2d_pt(in_r - 10.0 * s, lock_y + row_h), &brush, 0.8 * s, None);
+
+                                let ann_y = y + row_h * 2.0;
+                                let ann_r = d2d_rect(in_l, ann_y, in_r, ann_y + row_h);
+                                if hovered_now == UiHitId::ToggleAnnotate { fill_rrect(&rt, &brush, ann_r, 9.0 * s, card_hov); }
+                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Eye, in_l + 18.0 * s, ann_y + row_h * 0.5, 15.0 * s, if ann_on_now { accent } else { txt_sec });
+                                draw_text(&rt, &brush, &fonts.body, "屏幕批注画笔 (右键清除)", d2d_rect(in_l + 36.0 * s, ann_y, in_r - 56.0 * s, ann_y + row_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                draw_toggle_switch(&rt, &brush, d2d_rect(in_r - 48.0 * s, ann_y + 10.0 * s, in_r - 12.0 * s, ann_y + 30.0 * s), ann_on_now);
+                                push_hit(ann_r, UiHitId::ToggleAnnotate);
+                                brush.SetColor(&div_col);
+                                rt.DrawLine(d2d_pt(in_l + 36.0 * s, ann_y + row_h), d2d_pt(in_r - 10.0 * s, ann_y + row_h), &brush, 0.8 * s, None);
+
+                                let gp_y = y + row_h * 3.0;
                                 draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Sliders, in_l + 18.0 * s, gp_y + row_h * 0.5, 15.0 * s, txt_sec);
                                 draw_text(&rt, &brush, &fonts.body, "键鼠与手柄直通", d2d_rect(in_l + 36.0 * s, gp_y, in_r - 80.0 * s, gp_y + row_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
                                 draw_text(&rt, &brush, &fonts.sub, "已就绪", d2d_rect(in_r - 78.0 * s, gp_y, in_r - 12.0 * s, gp_y + row_h), rgba(48, 209, 88, 0.95), DWRITE_TEXT_ALIGNMENT_TRAILING);
@@ -3821,7 +3988,8 @@ mod win_impl {
                 }
             } else {
                 drop(_d3d_ctx_guard);
-                renderer.end_draw_and_present(&rt);
+                let vsync_on = state.vsync_enabled.load(Ordering::Acquire);
+                renderer.end_draw_and_present(&rt, vsync_on);
             }
             let _ = EndPaint(hwnd, &ps);
         }
@@ -4349,11 +4517,13 @@ mod win_impl {
                     }
                     let view_only = state.ui_state.lock().map(|u| u.view_only).unwrap_or(false);
                     if !view_only && state.has_frame.load(Ordering::Relaxed) {
-                        if let Some((nx, ny)) = client_to_norm(hwnd, state, lparam) {
-                            let _ = state.fast_mouse.take();
-                            let _ = state.input_tx.try_send(InputEvent {
-                                event: Some(InputKind::MouseAbs(MouseMoveAbs { x: nx, y: ny, seq: 0 })),
-                            });
+                        if !state.mouse_locked.load(Ordering::Acquire) {
+                            if let Some((nx, ny)) = client_to_norm(hwnd, state, lparam) {
+                                let _ = state.fast_mouse.take();
+                                let _ = state.input_tx.try_send(InputEvent {
+                                    event: Some(InputKind::MouseAbs(MouseMoveAbs { x: nx, y: ny, seq: 0 })),
+                                });
+                            }
                         }
                         let _ = state.input_tx.try_send(InputEvent {
                             event: Some(InputKind::MouseButton(MouseButton {

@@ -1913,6 +1913,60 @@ fn disconnect_incoming_control(
     Ok(false)
 }
 
+fn has_active_incoming_control(state: &AppState) -> Option<String> {
+    let host_alive = {
+        let mut hp = lock_unpoisoned(&state.host_proc);
+        match hp.as_mut() {
+            Some(ch) => matches!(ch.try_wait(), Ok(None)),
+            None => false,
+        }
+    };
+    if !host_alive {
+        lock_unpoisoned(&state.incoming_sessions).clear();
+        return None;
+    }
+    let sessions = lock_unpoisoned(&state.incoming_sessions);
+    sessions.first().map(|s| {
+        let name = s.sender_name.trim();
+        if name.is_empty() {
+            s.viewer_device_id.clone()
+        } else {
+            name.to_string()
+        }
+    })
+}
+
+/// Local hard guard enforcing:
+/// 1. Anti-chaining (`A -> B` forbids `B -> C`): when this PC is being controlled, NO outgoing
+///    remote desktop / terminal / file / lock / relay-WoL actions are allowed.
+/// 2. Strict single-session outgoing control (even when the active viewer window is minimized):
+///    forbids starting a 2nd viewer window or operating any OTHER target device `C` while controlling `B`.
+fn ensure_remote_control_allowed(
+    state: &AppState,
+    target_id: &str,
+    allow_same_active_target: bool,
+) -> Result<(), String> {
+    if let Some(controller) = has_active_incoming_control(state) {
+        return Err(format!(
+            "本机正在被「{controller}」远程控制中，禁止在被控期间操控其他设备"
+        ));
+    }
+    let mut procs = lock_unpoisoned(&state.viewer_procs);
+    procs.retain(|_, ch| matches!(ch.try_wait(), Ok(None)));
+    if !procs.is_empty() {
+        let same_target_only = allow_same_active_target
+            && procs.len() == 1
+            && procs.keys().any(|k| k.eq_ignore_ascii_case(target_id));
+        if !same_target_only {
+            return Err(
+                "当前已有正在进行的远程控制会话（含最小化窗口），请先退出当前远控后再操控其他设备"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn launch_viewer(
     app: AppHandle,
@@ -1922,13 +1976,7 @@ fn launch_viewer(
     let ws_url = validate_ws_url(&opts.hub_ws_url)?;
     let target_id = validate_device_id(&opts.target_device_id)?;
     ensure_not_self_target(&state, &target_id)?;
-    {
-        let mut procs = lock_unpoisoned(&state.viewer_procs);
-        procs.retain(|_, ch| matches!(ch.try_wait(), Ok(None)));
-        if !procs.is_empty() {
-            return Err("当前已有正在进行的远程控制会话（仅支持一对一远控），请先断开当前会话".into());
-        }
-    }
+    ensure_remote_control_allowed(&state, &target_id, false)?;
     let assist_code = validate_optional_assist_code(&opts.assist_code)?;
     let keymap_json = validate_optional_keymap_json(&opts.keymap_json)?;
     let proxy_url = validate_optional_proxy_url(&opts.proxy_url)?;
@@ -2059,6 +2107,7 @@ fn launch_remote_shell(
     let ws_url = validate_ws_url(&hub_ws_url)?;
     let target_id = validate_device_id(&target_device_id)?;
     ensure_not_self_target(&state, &target_id)?;
+    ensure_remote_control_allowed(&state, &target_id, true)?;
     let safe_session = validate_session_id(&session_id)?;
     let safe_code = validate_optional_assist_code(&assist_code)?;
     let safe_proxy = validate_optional_proxy_url(&proxy_url)?;
@@ -2112,6 +2161,7 @@ async fn remote_list_dir(
     let ws_url = validate_ws_url(&hub_ws_url)?.to_string();
     let target_id = validate_device_id(&target_device_id)?;
     ensure_not_self_target(&state, &target_id)?;
+    ensure_remote_control_allowed(&state, &target_id, true)?;
     let safe_dir = validate_path_arg(&remote_dir, "远端目录路径")?;
     let safe_code = validate_optional_assist_code(&assist_code)?;
     let safe_proxy = validate_optional_proxy_url(&proxy_url)?;
@@ -2181,6 +2231,7 @@ async fn remote_download_file(
     let ws_url = validate_ws_url(&hub_ws_url)?.to_string();
     let target_id = validate_device_id(&target_device_id)?;
     ensure_not_self_target(&state, &target_id)?;
+    ensure_remote_control_allowed(&state, &target_id, true)?;
     let safe_remote = validate_path_arg(&remote_path, "远端文件路径")?;
     let safe_local = validate_path_arg(&local_path, "本地文件路径")?;
     let safe_code = validate_optional_assist_code(&assist_code)?;
@@ -2237,6 +2288,7 @@ async fn remote_upload_file(
     let ws_url = validate_ws_url(&hub_ws_url)?.to_string();
     let target_id = validate_device_id(&target_device_id)?;
     ensure_not_self_target(&state, &target_id)?;
+    ensure_remote_control_allowed(&state, &target_id, true)?;
     let safe_local = validate_path_arg(&local_path, "本地文件路径")?;
     let safe_remote = validate_path_arg(&remote_path, "远端文件路径")?;
     let safe_code = validate_optional_assist_code(&assist_code)?;
@@ -2291,6 +2343,7 @@ async fn remote_lock_host(
     let ws_url = validate_ws_url(&hub_ws_url)?.to_string();
     let target_id = validate_device_id(&target_device_id)?;
     ensure_not_self_target(&state, &target_id)?;
+    ensure_remote_control_allowed(&state, &target_id, true)?;
     let safe_code = validate_optional_assist_code(&assist_code)?;
     let safe_proxy = validate_optional_proxy_url(&proxy_url)?;
     let bin = resolve_companion_bin(&app, "qlink-viewer-win")?;
@@ -2334,9 +2387,15 @@ async fn send_wol(
 ) -> Result<(), String> {
     let safe_mac = validate_mac_spec(&mac)?;
     let safe_proxy = validate_optional_proxy_url(&proxy_url)?;
+    if let Some(controller) = has_active_incoming_control(&state) {
+        return Err(format!(
+            "本机正在被「{controller}」远程控制中，禁止在被控期间操控其他设备"
+        ));
+    }
     if let (Some(ws), Some(target)) = (hub_ws_url, relay_device_id) {
         let valid_ws = validate_ws_url(&ws)?.to_string();
         let valid_target = validate_device_id(&target)?;
+        ensure_remote_control_allowed(&state, &valid_target, true)?;
         let bin = resolve_companion_bin(&app, "qlink-viewer-win")?;
         let identity_path = state.identity_path.clone();
         tauri::async_runtime::spawn_blocking(move || {

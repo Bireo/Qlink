@@ -627,6 +627,7 @@ impl MultiVoiceMixer {
     }
 
     /// Mixes multiple PCM slices with soft saturation clamping (`i16::MIN..=i16::MAX`), zero clipping wrap-around.
+    #[allow(dead_code)]
     pub fn mix_pcm_slices(inputs: &[&[i16]]) -> Vec<i16> {
         let max_len = inputs.iter().map(|s| s.len()).max().unwrap_or(0);
         if max_len == 0 {
@@ -663,21 +664,14 @@ impl MultiVoiceMixer {
                     .name("qlink-voice-mixer".into())
                     .spawn(move || {
                         let mut player: Option<qlink_win_codec::audio::WasapiPlayer> = None;
-                        while let Ok(first) = rx.recv() {
-                            let mut batch = vec![first];
-                            while batch.len() < 8 {
-                                match rx.try_recv() {
-                                    Ok(next) => batch.push(next),
-                                    Err(_) => break,
-                                }
-                            }
-                            let refs: Vec<&[i16]> = batch.iter().map(|v| v.as_slice()).collect();
-                            let mixed = Self::mix_pcm_slices(&refs);
+                        // Strict 1-to-1 sequential voice playback: NEVER sum consecutive 20ms frames
+                        // from the same speaker on top of each other (which shredded mic audio!).
+                        while let Ok(frame) = rx.recv() {
                             if player.is_none() {
                                 player = qlink_win_codec::audio::WasapiPlayer::open().ok();
                             }
                             if let Some(ref p) = player {
-                                let _ = p.write_samples(&mixed);
+                                let _ = p.write_samples(&frame);
                             }
                         }
                     })

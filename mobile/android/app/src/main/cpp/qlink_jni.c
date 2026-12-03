@@ -217,6 +217,32 @@ JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendHostCommand(JN
     if (arg) (*env)->ReleaseStringUTFChars(env, jArg, arg);
 }
 
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendAnnotationStroke(
+    JNIEnv *env, jobject t, jlong h, jlong strokeId, jint colorArgb, jfloat thickness, jfloatArray jPointsXy
+) {
+    (void)t;
+    if (!h || !jPointsXy) return;
+    jsize len = (*env)->GetArrayLength(env, jPointsXy);
+    if (len < 2) return;
+    jfloat *ptr = (*env)->GetFloatArrayElements(env, jPointsXy, NULL);
+    if (ptr) {
+        qlink_client_send_annotation_stroke(
+            (QlinkClient *)(uintptr_t)h,
+            (uint64_t)strokeId,
+            (uint32_t)colorArgb,
+            (float)thickness,
+            (const float *)ptr,
+            (size_t)(len / 2)
+        );
+        (*env)->ReleaseFloatArrayElements(env, jPointsXy, ptr, JNI_ABORT);
+    }
+}
+
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeClearAnnotations(JNIEnv *e, jobject t, jlong h) {
+    (void)e; (void)t;
+    if (h) qlink_client_clear_annotations((QlinkClient *)(uintptr_t)h);
+}
+
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendGamepad(
     JNIEnv *e, jobject t, jlong h, jint slot, jint buttons, jint lt, jint rt, jint lx, jint ly, jint rx, jint ry
 ) {

@@ -19,6 +19,10 @@ const HEARTBEAT_TIMEOUT_MS: u64 = 20_000;
 
 pub const MAGIC_WS_RELAY: u8 = 0x04;
 pub const WS_RELAY_HEADER_LEN: usize = 1 + 16;
+const WS_OUT_CHANNEL_CAP: usize = 512;
+/// Maximum queued unreliable WS-relay media frames before dropping excess frames to prevent
+/// TCP-over-TCP bufferbloat (32 frames * ~1.2 KB ~= 38 KB, keeping WS relay latency < 80ms!).
+const WS_RELAY_MAX_QUEUED_FRAMES: usize = 32;
 
 #[derive(Clone)]
 pub struct SignalSender {
@@ -40,6 +44,10 @@ impl SignalSender {
 
     /// Non-blocking enqueue of an E2EE QUIC datagram over the signaling WebSocket relay tunnel.
     pub fn try_send_ws_relay(&self, session_id_16: &[u8; 16], payload: &[u8]) -> bool {
+        let queued = WS_OUT_CHANNEL_CAP.saturating_sub(self.tx.capacity());
+        if queued >= WS_RELAY_MAX_QUEUED_FRAMES {
+            return false;
+        }
         let mut frame = Vec::with_capacity(WS_RELAY_HEADER_LEN + payload.len());
         frame.push(MAGIC_WS_RELAY);
         frame.extend_from_slice(session_id_16);
@@ -274,14 +282,17 @@ pub async fn connect_signaling(
         .await
         .map_err(|_| anyhow!("signaling proxy WS connect timeout"))??
     } else {
-        tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(ws_url))
+        tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async_with_config(ws_url, None, true),
+        )
             .await
             .map_err(|_| anyhow!("signaling WS connect timeout"))?
             .map_err(|e| anyhow!("signaling WS connect failed: {e}"))?
     };
 
     let (mut write, mut read) = ws_stream.split();
-    let (tx_out, mut rx_out) = mpsc::channel::<Vec<u8>>(512);
+    let (tx_out, mut rx_out) = mpsc::channel::<Vec<u8>>(WS_OUT_CHANNEL_CAP);
     let (tx_evt, rx_evt) = mpsc::channel::<SignalClientEvent>(512);
 
     let started = Instant::now();
