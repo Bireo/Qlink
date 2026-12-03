@@ -96,12 +96,16 @@ impl RouteKind {
             Self::LanDirect => "LAN直连 (免费)",
             Self::Ipv6Direct => "IPv6直连 (免费)",
             Self::Ipv4P2p => "IPv4 P2P打洞 (免费)",
-            Self::RelayBackup => "备用中转 (Relay)",
+            Self::RelayBackup => "纯中转 (Relay)",
         }
     }
 
     pub fn is_lan(self) -> bool {
         self == Self::LanDirect
+    }
+
+    pub fn is_relay(self) -> bool {
+        self == Self::RelayBackup
     }
 }
 
@@ -624,15 +628,27 @@ pub async fn gather_candidates(
 }
 
 fn classify_route(kind: CandidateKind, addr: SocketAddr) -> RouteKind {
+    if kind == CandidateKind::Relay {
+        return RouteKind::RelayBackup;
+    }
+    // Physical address takes precedence over candidate label: if a STUN/UPnP candidate
+    // actually resolves/responds over loopback or RFC1918 LAN, it IS a LAN direct link
+    // and must receive full zero-pacing LAN bitrate & latency instead of throttled WAN P2P!
+    match addr {
+        SocketAddr::V4(v4) if v4.ip().is_private() || v4.ip().is_loopback() => {
+            return RouteKind::LanDirect;
+        }
+        SocketAddr::V6(v6) if !nic::is_public_v6(*v6.ip()) => {
+            return RouteKind::LanDirect;
+        }
+        _ => {}
+    }
     match kind {
         CandidateKind::LanV4 | CandidateKind::LanV6 => RouteKind::LanDirect,
         CandidateKind::PublicV6 => RouteKind::Ipv6Direct,
         CandidateKind::SrflxV4 | CandidateKind::UpnpV4 => RouteKind::Ipv4P2p,
         CandidateKind::Relay => RouteKind::RelayBackup,
         CandidateKind::Unknown => match addr {
-            SocketAddr::V4(v4) if v4.ip().is_private() || v4.ip().is_loopback() => {
-                RouteKind::LanDirect
-            }
             SocketAddr::V6(v6) if nic::is_public_v6(*v6.ip()) => RouteKind::Ipv6Direct,
             SocketAddr::V6(_) => RouteKind::LanDirect,
             SocketAddr::V4(_) => RouteKind::Ipv4P2p,
@@ -855,6 +871,38 @@ pub async fn race_free_first_with_nat(
     p2p_grace: Duration,
     local_nat: NatType,
 ) -> Result<WonPath> {
+    race_free_first_with_assist(
+        mux,
+        probe_rx,
+        probe_key,
+        remote_candidates,
+        relay_grant,
+        force_relay,
+        false,
+        p2p_grace,
+        local_nat,
+    )
+    .await
+}
+
+/// Runs the 4-tier Free-First race with optional Relay-Assisted P2P hole-punching (`relay_assist`):
+/// - When `force_relay` is `true`, skips P2P and forces pure Relay (diagnostic / test mode).
+/// - When `relay_assist` is `true` (and `force_relay` is `false`), pre-warms the Relay channel
+///   for instant failover AND accelerates P2P hole-punching (0ms port prediction + 60ms
+///   Birthday-Attack multi-socket punching + 45ms probe cadence), only falling back to pure
+///   Relay data transfer if P2P completely fails to converge.
+#[allow(clippy::too_many_arguments)]
+pub async fn race_free_first_with_assist(
+    mux: &MuxHandle,
+    probe_rx: &mut mpsc::Receiver<DemuxPacket>,
+    probe_key: [u8; 32],
+    remote_candidates: &[Candidate],
+    relay_grant: Option<&RelayGrant>,
+    force_relay: bool,
+    relay_assist: bool,
+    p2p_grace: Duration,
+    local_nat: NatType,
+) -> Result<WonPath> {
     // Phone-hotspot / cellular-uplink awareness (no IPv6 on most hotspots, carrier CGNAT is usually Symmetric):
     // - local side: a physical NIC sits inside a known phone-hotspot subnet
     // - remote side: peer advertised a LAN candidate inside a known phone-hotspot subnet
@@ -873,6 +921,26 @@ pub async fn race_free_first_with_nat(
     let aggressive_cgnat = local_hotspot && local_no_v6 && !local_nat.is_easy();
 
     if !force_relay {
+        // Relay-Assisted P2P Mode: pre-warm the UDP relay registration (2 redundant packets)
+        // for zero-stall hot-failover and outbound NAT priming while running aggressive P2P punching.
+        if relay_assist {
+            if let Some(grant) = relay_grant {
+                if let (Ok(server_addr), Ok(token)) = (
+                    grant.relay_udp_addr.parse::<SocketAddr>(),
+                    <[u8; 16]>::try_from(grant.session_token.as_slice()),
+                ) {
+                    for _ in 0..2 {
+                        let _ = mux.register_with_relay(server_addr, token).await;
+                        tokio::time::sleep(Duration::from_millis(12)).await;
+                    }
+                    tracing::info!(
+                        relay = %server_addr,
+                        "Relay-Assisted P2P enabled: pre-warmed relay channel and accelerating P2P hole-punching"
+                    );
+                }
+            }
+        }
+
         // Parse remote free candidates sorted by priority descending (LAN -> IPv6 -> UPnP -> STUN -> Overlay).
         // Untrusted remote input: sanitize (drop port 0 / multicast / unspecified / broadcast) and cap count
         // so a malicious ConnectRequest can never turn this Host into a UDP reflection/spray cannon.
@@ -896,6 +964,7 @@ pub async fn race_free_first_with_nat(
             .take(MAX_REMOTE_CANDIDATES)
             .collect();
 
+        if !targets.is_empty() {
         // Phone Hotspot Direct Boost:
         // Punch directly to `(physical_gateway_ip, peer_udp_port)` for <1ms hotspot direct link.
         let peer_ports: Vec<u16> = {
@@ -958,15 +1027,19 @@ pub async fn race_free_first_with_nat(
         let mut aux_last_blast = Instant::now();
         let mut early_quic = EarlyQuicBuffer::default();
 
-        // Thresholds tuned by NAT classification and phone-hotspot CGNAT likelihood
-        let pred_start = if aggressive_cgnat {
+        // Thresholds tuned by NAT classification, phone-hotspot CGNAT likelihood, and Relay-Assisted P2P mode
+        let pred_start = if relay_assist {
+            Duration::ZERO
+        } else if aggressive_cgnat {
             Duration::from_millis(90)
         } else if sym_hint.is_symmetric {
             Duration::from_millis(180)
         } else {
             Duration::from_millis(360)
         };
-        let birthday_start = if aggressive_cgnat {
+        let birthday_start = if relay_assist {
+            Duration::from_millis(60)
+        } else if aggressive_cgnat {
             Duration::from_millis(220)
         } else if local_nat.is_symmetric() || sym_hint.is_symmetric {
             Duration::from_millis(450)
@@ -974,12 +1047,16 @@ pub async fn race_free_first_with_nat(
             Duration::from_millis(800)
         };
         let mut birthday_permit: Option<BirthdayPermit> = None;
-        let can_birthday =
-            !sym_hint.public_v4_targets.is_empty() && p2p_grace >= Duration::from_millis(900);
+        let can_birthday = !sym_hint.public_v4_targets.is_empty()
+            && (relay_assist || p2p_grace >= Duration::from_millis(900));
 
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + p2p_grace;
-        let mut tick = tokio::time::interval(Duration::from_millis(65));
+        let mut tick = tokio::time::interval(if relay_assist {
+            Duration::from_millis(45)
+        } else {
+            Duration::from_millis(65)
+        });
         let mut round: u32 = 0;
 
         loop {
@@ -989,9 +1066,12 @@ pub async fn race_free_first_with_nat(
                     let elapsed = started.elapsed();
 
                     // Stage 0: Tiered Direct & STUN probing (LAN -> IPv6 -> UPnP -> STUN -> Opt-in Overlay)
+                    // In Relay-Assisted P2P mode, fire all non-overlay candidates on tick 0 with zero stagger!
                     for &(kind, addr, prio) in &targets {
                         let allow = if prio == nic::OVERLAY_CANDIDATE_PRIORITY {
                             elapsed >= Duration::from_millis(140) || round >= 2
+                        } else if relay_assist {
+                            true
                         } else {
                             match kind {
                                 CandidateKind::LanV4 | CandidateKind::LanV6 => true,
@@ -1281,6 +1361,7 @@ pub async fn race_free_first_with_nat(
             }
         }
         aux_guard.abort_all();
+        }
     }
 
     // Tier 3A: Dedicated UDP Backup Relay (self-hosted qlink-hub)
@@ -1618,5 +1699,108 @@ mod tests {
 
         let _ = peer_task.await;
         drop(endpoint);
+    }
+
+    #[tokio::test]
+    async fn relay_assist_prefers_direct_p2p_when_reachable() {
+        use crate::mux::bind_mux_socket;
+        let (mux_sock, mux_handle, mut channels) = bind_mux_socket(0).unwrap();
+        let _endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            Arc::new(mux_sock),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let probe_key = [0x5Au8; 32];
+        let responder = tokio::spawn(async move {
+            let mut buf = [0u8; 128];
+            if let Ok((n, from)) = peer.recv_from(&mut buf).await {
+                if let Some((PROBE_PING, nonce)) = verify_probe(&buf[..n], &probe_key) {
+                    let pong = build_probe(PROBE_PONG, nonce, &probe_key);
+                    let _ = peer.send_to(&pong, from).await;
+                }
+            }
+        });
+
+        let cands = vec![Candidate {
+            kind: CandidateKind::LanV4 as i32,
+            addr: peer_addr.to_string(),
+            priority: 1000,
+        }];
+        let relay_grant = RelayGrant {
+            relay_udp_addr: "127.0.0.1:19999".to_string(),
+            relay_tls_addr: String::new(),
+            session_token: vec![0x11; 16],
+            expires_at_unix: 0,
+        };
+        let won = race_free_first_with_assist(
+            &mux_handle,
+            &mut channels.probe_rx,
+            probe_key,
+            &cands,
+            Some(&relay_grant),
+            false,
+            true,
+            Duration::from_millis(800),
+            NatType::Unknown,
+        )
+        .await
+        .expect("relay_assist must win direct P2P when reachable");
+        assert_eq!(won.route, RouteKind::LanDirect);
+        assert!(!won.route.is_relay());
+        let _ = responder.await;
+    }
+
+    #[tokio::test]
+    async fn relay_assist_falls_back_to_pure_relay_when_p2p_blocked() {
+        use crate::mux::bind_mux_socket;
+        let (mux_sock, mux_handle, mut channels) = bind_mux_socket(0).unwrap();
+        let _endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            Arc::new(mux_sock),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+
+        // Bind a dead socket that never responds to probes (simulating blocked P2P)
+        let silent_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let probe_key = [0x7Bu8; 32];
+
+        let cands = vec![Candidate {
+            kind: CandidateKind::LanV4 as i32,
+            addr: silent_peer.local_addr().unwrap().to_string(),
+            priority: 1000,
+        }];
+        let relay_grant = RelayGrant {
+            relay_udp_addr: relay_sock.local_addr().unwrap().to_string(),
+            relay_tls_addr: String::new(),
+            session_token: vec![0x22; 16],
+            expires_at_unix: 0,
+        };
+        // Feed REAL unreachable P2P candidate so `relay_assist` genuinely attempts hole-punching
+        // across the grace window before falling back cleanly to pure Relay!
+        let won = race_free_first_with_assist(
+            &mux_handle,
+            &mut channels.probe_rx,
+            probe_key,
+            &cands,
+            Some(&relay_grant),
+            false,
+            true,
+            Duration::from_millis(220),
+            NatType::Unknown,
+        )
+        .await
+        .expect("relay_assist must fall back cleanly to pure Relay when P2P is impossible");
+        assert_eq!(won.route, RouteKind::RelayBackup);
+        assert!(won.route.is_relay());
+        assert_eq!(won.route.label(), "纯中转 (Relay)");
+        drop(silent_peer);
     }
 }

@@ -51,6 +51,8 @@ message ConnectRequest {
   repeated Candidate candidates = 6;
   bytes probe_key = 7;         // 32 字节临时打洞探测鉴权密钥
   bool force_relay = 8;        // 默认 false（优先免费直连/P2P）
+  bool same_account = 9;       // 由 Hub 权威标记的同账号连接
+  bool relay_assist = 10;      // 当局中转辅助 P2P 加速打洞（仅 P2P 不可用时切纯中转）
 }
 
 message ConnectResponse {

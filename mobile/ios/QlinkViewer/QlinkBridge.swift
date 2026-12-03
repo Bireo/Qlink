@@ -31,6 +31,7 @@ struct RemoteDisplayInfo: Codable, Identifiable, Equatable {
 
 struct RemoteTelemetry: Equatable {
     var routeName: String = "智能选路中"
+    var isRelayOnly: Bool = false
     var fps: Float = 0
     var kbps: Float = 0
     var rttMs: Float = 0
@@ -59,6 +60,8 @@ private final class MediaCallbackBox: @unchecked Sendable {
     private var _onVideoFrame: ((_ codec: UInt8, _ keyframe: Bool, _ rtpTs90k: UInt32, _ data: Data) -> Void)?
     private var _onAudioPcm: ((_ sampleRate: UInt32, _ channels: UInt16, _ pcm: [Int16]) -> Void)?
     private var _audioOutputMuted: Bool = false
+    private var _lastVideoFrameAt: Date = .distantPast
+    private var _rawHandle: OpaquePointer?
 
     var onVideoFrame: ((_ codec: UInt8, _ keyframe: Bool, _ rtpTs90k: UInt32, _ data: Data) -> Void)? {
         get { lock.lock(); defer { lock.unlock() }; return _onVideoFrame }
@@ -74,6 +77,16 @@ private final class MediaCallbackBox: @unchecked Sendable {
         get { lock.lock(); defer { lock.unlock() }; return _audioOutputMuted }
         set { lock.lock(); defer { lock.unlock() }; _audioOutputMuted = newValue }
     }
+
+    var lastVideoFrameAt: Date {
+        get { lock.lock(); defer { lock.unlock() }; return _lastVideoFrameAt }
+        set { lock.lock(); defer { lock.unlock() }; _lastVideoFrameAt = newValue }
+    }
+
+    var rawHandle: OpaquePointer? {
+        get { lock.lock(); defer { lock.unlock() }; return _rawHandle }
+        set { lock.lock(); defer { lock.unlock() }; _rawHandle = newValue }
+    }
 }
 
 /// Swift bridge wrapping the Rust `qlink-mobile-ffi` C ABI.
@@ -82,7 +95,11 @@ final class QlinkBridge: ObservableObject {
     @Published var isConnected = false
     @Published var hasFirstVideoFrame = false
     @Published var statusText = "未连接"
-    @Published var lastVideoFrameAt: Date = .distantPast
+    /// Non-published atomic timestamp updated from Rust video callback thread (ZERO MainActor/SwiftUI overhead!).
+    nonisolated var lastVideoFrameAt: Date {
+        get { mediaCallbacks.lastVideoFrameAt }
+        set { mediaCallbacks.lastVideoFrameAt = newValue }
+    }
     @Published var telemetry = RemoteTelemetry()
     @Published var localDeviceId = ""
     @Published var displays: [RemoteDisplayInfo] = []
@@ -140,6 +157,7 @@ final class QlinkBridge: ObservableObject {
             self.handle = qlink_client_create(nil)
         }
         if let h = self.handle {
+            self.mediaCallbacks.rawHandle = h
             var buf = [CChar](repeating: 0, count: 64)
             let len = qlink_client_device_id(h, &buf, buf.count)
             if len > 0 {
@@ -180,6 +198,11 @@ final class QlinkBridge: ObservableObject {
             if let v = obj["bytes_rx_total"] as? NSNumber { t.bytesRxTotal = v.uint64Value }
             if let v = obj["connected_secs"] as? NSNumber { t.connectedSecs = v.uint64Value }
             if let s = obj["route"] as? String, !s.isEmpty { t.routeName = s }
+            if let relayFlag = obj["is_relay_only"] as? Bool {
+                t.isRelayOnly = relayFlag
+            } else if let rc = obj["route_code"] as? NSNumber {
+                t.isRelayOnly = (rc.int32Value == QLINK_ROUTE_RELAY_BACKUP)
+            }
             if let s = obj["host_ip"] as? String { t.hostIp = s }
             if let s = obj["client_ip"] as? String { t.clientIp = s }
             if let s = obj["codec"] as? String { t.codecName = s }
@@ -299,7 +322,10 @@ final class QlinkBridge: ObservableObject {
                     switch code {
                     case QLINK_STATE_CONNECTED:
                         bridge.isConnected = true
-                        if !route.isEmpty { bridge.telemetry.routeName = route }
+                        var t = bridge.telemetry
+                        if !route.isEmpty { t.routeName = route }
+                        t.isRelayOnly = route.contains("纯中转") || route.localizedCaseInsensitiveContains("relay")
+                        bridge.telemetry = t
                         bridge.statusText = "正在加载桌面画面..."
                         bridge.requestIdr()
                     case QLINK_STATE_ERROR:
@@ -319,7 +345,7 @@ final class QlinkBridge: ObservableObject {
                 guard let ud, let ptr, len > 0 else { return }
                 let bridge = Unmanaged<QlinkBridge>.fromOpaque(ud).takeUnretainedValue()
                 let data = Data(bytes: ptr, count: len)
-                Task { @MainActor in bridge.lastVideoFrameAt = Date() }
+                bridge.mediaCallbacks.lastVideoFrameAt = Date()
                 bridge.mediaCallbacks.onVideoFrame?(codec, keyframe, ts90k, data)
             },
             on_audio_pcm: { ud, sr, ch, ptr, count in
@@ -332,11 +358,12 @@ final class QlinkBridge: ObservableObject {
                 guard let ud else { return }
                 let bridge = Unmanaged<QlinkBridge>.fromOpaque(ud).takeUnretainedValue()
                 let r: String
+                let isRelay = (routeCode == QLINK_ROUTE_RELAY_BACKUP)
                 switch routeCode {
                 case QLINK_ROUTE_LAN_DIRECT: r = "LAN 直连"
                 case QLINK_ROUTE_IPV6_DIRECT: r = "IPv6 直连"
-                case QLINK_ROUTE_IPV4_P2P: r = "UDP P2P"
-                default: r = "安全中转"
+                case QLINK_ROUTE_IPV4_P2P: r = "IPv4 P2P"
+                default: r = "纯中转 (Relay)"
                 }
                 Task { @MainActor in
                     // Coalesce into a single struct assignment (and yield to telemetry_ex when fresh)
@@ -344,6 +371,7 @@ final class QlinkBridge: ObservableObject {
                     guard Date().timeIntervalSince(bridge.lastTelemetryExAt) > 1.2 else { return }
                     var t = bridge.telemetry
                     t.routeName = r
+                    t.isRelayOnly = isRelay
                     t.fps = fps
                     t.kbps = kbps
                     t.rttMs = rtt
@@ -440,11 +468,8 @@ final class QlinkBridge: ObservableObject {
                 return buffer
             }
             let frames = Int(outBuf.frameLength)
-            if frames > 0, let ptr = outBuf.int16ChannelData?[0] {
-                let samples = Array(UnsafeBufferPointer(start: ptr, count: frames * 2))
-                Task { @MainActor in
-                    self.sendMicPcm(samples)
-                }
+            if frames > 0, let ptr = outBuf.int16ChannelData?[0], let h = self.mediaCallbacks.rawHandle {
+                qlink_client_send_mic_pcm(h, ptr, frames * 2)
             }
         }
         do {
@@ -689,6 +714,7 @@ final class QlinkBridge: ObservableObject {
     }
 
     deinit {
+        mediaCallbacks.rawHandle = nil
         if let h = handle {
             ffiControlQueue.sync {
                 qlink_client_set_event_callback(h, nil, nil)

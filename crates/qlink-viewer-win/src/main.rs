@@ -207,6 +207,21 @@ async fn main() -> Result<()> {
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
 
+    // Create ONE multithread-protected D3D11 device shared by DXVA H.264 Decoder and Direct2D 1.1
+    // DXGI SwapChain renderer -> true VRAM-to-VRAM zero-copy rendering for 2K/4K @ 144 FPS!
+    #[cfg(windows)]
+    let shared_d3d11 = if !args.headless && !is_one_shot_cli {
+        match qlink_win_codec::mf_h264::create_shared_video_d3d11_device() {
+            Ok(d) => Some(d),
+            Err(e) => {
+                tracing::warn!(error = %e, "Shared D3D11 device unavailable; falling back to D2D CPU bitmap");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // Spawn the custom frameless dark window IMMEDIATELY so the user sees the Req-2
     // pure-black connecting animation ("优化连接路径" + "退出远控") while QUIC/P2P connects!
     #[cfg(windows)]
@@ -219,6 +234,7 @@ async fn main() -> Result<()> {
             fast_mouse.clone(),
             shortcut_tx.clone(),
             keymap_cfg,
+            shared_d3d11.clone(),
             closed_tx,
         ))
     } else {
@@ -226,16 +242,338 @@ async fn main() -> Result<()> {
         None
     };
 
-    println!("Connecting to {} via {} ...", target, args.hub_url);
-    let connect_fut = ViewerSession::connect(
+    // Dedicated background thread for Windows clipboard polling so Win32 OpenClipboard
+    // contention (e.g. Office / WeChat / Chrome holding clipboard) NEVER stalls the Tokio
+    // video/input event loop or causes QUIC keepalive timeouts!
+    let clipboard_enabled_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(!args.no_clipboard));
+    let view_only_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(args.view_only));
+    let (local_clip_tx, mut local_clip_rx) = mpsc::channel::<qlink_proto::control::ClipboardSync>(8);
+    let (remote_clip_tx, remote_clip_rx) = std::sync::mpsc::channel::<qlink_proto::control::ClipboardSync>();
+    if !is_one_shot_cli && !args.headless {
+        let clip_dev_id = identity.device_id.clone();
+        let clip_en = clipboard_enabled_flag.clone();
+        let clip_vo = view_only_flag.clone();
+        std::thread::Builder::new()
+            .name("qlink-clipboard".into())
+            .spawn(move || {
+                let mut tracker = qlink_tools::clipboard::ClipboardTracker::new(&clip_dev_id);
+                loop {
+                    while let Ok(remote) = remote_clip_rx.try_recv() {
+                        if clip_en.load(std::sync::atomic::Ordering::Relaxed) {
+                            let _ = tracker.apply_remote(&remote);
+                        }
+                    }
+                    if clip_en.load(std::sync::atomic::Ordering::Relaxed)
+                        && !clip_vo.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        if let Some(clip) = tracker.poll_local_change() {
+                            let _ = local_clip_tx.try_send(clip);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(280));
+                }
+            })
+            .ok();
+    } else {
+        drop(remote_clip_rx);
+    }
+
+    // Session-scoped Relay-Assisted P2P flag: starts false (always auto-resets on exit),
+    // toggled live in Quality drawer. CLI `--force-relay` stays pure-relay unless toggled in UI.
+    let mut relay_assist_session = false;
+    let mut cli_force_relay_active = args.force_relay;
+    let mut reconnect_attempts: u32 = 0;
+
+    // Persistent GUI preferences across auto-reconnects / relay-assist switches
+    let local_audio_muted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(args.no_audio));
+    let local_mic_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(args.mic));
+    let mut clipboard_enabled = !args.no_clipboard;
+    let mut live_view_only = args.view_only;
+    let mut show_net_hud = true;
+    let mut host_display_count = 1u32;
+    let mut host_active_display = 0u32;
+    let mut host_privacy_active = args.privacy_screen;
+    let mut host_muted_active = args.mute_host;
+    let mut lock_on_disconnect = false;
+    let init_fps = args.fps.clamp(15, 144);
+    let init_bitrate = args.bitrate_kbps.clamp(1000, 50_000);
+    let init_auto = !args.no_auto_quality;
+    let mut quality_idx = if init_auto {
+        0u8
+    } else if init_bitrate <= 6_000 {
+        1u8
+    } else if init_bitrate >= 26_000 {
+        3u8
+    } else {
+        2u8
+    };
+    let mut target_fps_sel = init_fps;
+    let mut true_color_444 = false;
+    let mut scale_pct_sel: u32 = 100;
+
+    // Optional parent IPC stdin reader (receives compact nudge capsule prompts from Qlink Desktop)
+    #[cfg(windows)]
+    if args.ipc_stdin {
+        if let Some(gui_ipc) = gui.clone() {
+            tokio::spawn(async move {
+                use tokio::io::AsyncBufReadExt;
+                let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                        if val.get("type").and_then(|v| v.as_str()) == Some("nudge") {
+                            let from = val
+                                .get("from_name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("另一台设备");
+                            gui_ipc.show_nudge_pill(format!("{from} 想控制此设备"));
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    // Phase 4: Local Windows XInput controller polling (125Hz) & rumble feedback
+    let (rumble_tx, rumble_rx) = std::sync::mpsc::channel::<qlink_proto::control::GamepadRumble>();
+    if args.gamepad && !args.view_only {
+        let pad_input_tx = input_tx.clone();
+        std::thread::spawn(move || {
+            let mut xinput = qlink_advanced::gamepad::XInputControllerHost::open();
+            loop {
+                while let Ok(r) = rumble_rx.try_recv() {
+                    xinput.set_rumble(&r);
+                }
+                for st in xinput.poll_changes() {
+                    let _ = pad_input_tx.try_send(InputEvent {
+                        event: Some(qlink_proto::control::InputKind::Gamepad(st)),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+        });
+    } else {
+        drop(rumble_rx);
+    }
+
+    // Phase 4: Bidirectional remote microphone capture (Viewer -> Host `MEDIA_MIC_ADPCM 0x22`)
+    let (mic_tx, mut mic_rx) = mpsc::channel::<(u32, u32, Vec<u8>)>(8);
+    if !is_one_shot_cli && !args.headless {
+        let mic_flag = local_mic_enabled.clone();
+        let vo_flag = view_only_flag.clone();
+        std::thread::spawn(move || {
+            #[cfg(windows)]
+            {
+                use qlink_win_codec::audio::{
+                    encode_stereo_adpcm, WasapiMicCapture, AUDIO_FRAME_SAMPLES,
+                };
+                let mut cap: Option<WasapiMicCapture> = None;
+                let mut pcm_buf: Vec<i16> = Vec::with_capacity(AUDIO_FRAME_SAMPLES * 4);
+                let frame_samples = AUDIO_FRAME_SAMPLES * 2;
+                let mut seq = 1u32;
+                let mut ts_48k = 0u32;
+                loop {
+                    if !mic_flag.load(std::sync::atomic::Ordering::Relaxed)
+                        || vo_flag.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        cap = None;
+                        pcm_buf.clear();
+                        std::thread::sleep(Duration::from_millis(60));
+                        continue;
+                    }
+                    if cap.is_none() {
+                        match WasapiMicCapture::open() {
+                            Ok(c) => cap = Some(c),
+                            Err(e) => {
+                                tracing::warn!(error = %e, "Local microphone unavailable (WASAPI)");
+                                mic_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+                                std::thread::sleep(Duration::from_millis(200));
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(ref c) = cap {
+                        let _ = c.drain_samples(&mut pcm_buf);
+                        while pcm_buf.len() >= frame_samples {
+                            let frame: Vec<i16> = pcm_buf.drain(..frame_samples).collect();
+                            let encoded = encode_stereo_adpcm(&frame);
+                            if mic_tx.try_send((seq, ts_48k, encoded)).is_err() {
+                                break;
+                            }
+                            seq = seq.wrapping_add(1);
+                            ts_48k = ts_48k.wrapping_add(AUDIO_FRAME_SAMPLES as u32);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = (mic_tx, mic_flag, vo_flag);
+        });
+    } else {
+        drop(mic_tx);
+    }
+
+    drop(input_tx);
+    drop(shortcut_tx);
+
+    // Dedicated OS thread for GPU DXVA Media Foundation H.264 decoding with 4-slot keyframe-priority queue
+    let (dec_in_tx, mut dec_in_rx) = qlink_media::pipeline::frame_queue::<ReconstructedFrame>(4);
+    let (idr_req_tx, mut idr_req_rx) = mpsc::channel::<u32>(8);
+    let (hud_res_tx, mut hud_res_rx) = mpsc::channel::<(u32, u32)>(8);
+    let dec_ms_tenths = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let dec_ms_tenths_for_dec = dec_ms_tenths.clone();
+    let decoder_reset_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let decoder_reset_for_dec = decoder_reset_flag.clone();
+    #[cfg(windows)]
+    let gui_for_dec = gui.clone();
+    #[cfg(windows)]
+    let shared_d3d11_for_dec = shared_d3d11.clone();
+    if !is_one_shot_cli && !args.headless {
+        std::thread::spawn(move || {
+            #[cfg(windows)]
+            qlink_win_codec::timer::boost_media_thread_priority();
+            #[cfg(windows)]
+            let mut decoder = match qlink_win_codec::mf_h264::MfH264Decoder::new_with_d3d11(
+                shared_d3d11_for_dec.as_ref(),
+            ) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    tracing::error!(error = %e, "Failed to initialize H.264 decoder");
+                    None
+                }
+            };
+            let mut scheduler = BatchDecodeScheduler::<ReconstructedFrame>::default();
+            let mut waiting_keyframe = true;
+            let mut last_size = (0u32, 0u32);
+            #[cfg(windows)]
+            let mut recycle_bgra: Option<Vec<u8>> = None;
+
+            let Ok(rt_dec) = tokio::runtime::Builder::new_current_thread().build() else {
+                tracing::error!("Failed to build decode wakeup runtime");
+                return;
+            };
+            while let Some(first) = rt_dec.block_on(dec_in_rx.recv()) {
+                if decoder_reset_for_dec.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    waiting_keyframe = true;
+                    #[cfg(windows)]
+                    if let Some(dec) = decoder.as_mut() {
+                        dec.flush();
+                    }
+                }
+                let mut overflowed = scheduler.push(first);
+                while let Ok(more) = dec_in_rx.try_recv() {
+                    overflowed |= scheduler.push(more);
+                }
+                if overflowed {
+                    waiting_keyframe = true;
+                    #[cfg(windows)]
+                    if let Some(dec) = decoder.as_mut() {
+                        dec.flush();
+                    }
+                    let _ = idr_req_tx.try_send(0);
+                }
+
+                #[cfg(windows)]
+                if let Some(dec) = decoder.as_mut() {
+                    let newest = scheduler.drain_tick(|unit| {
+                        if unit.codec != VideoCodec::H264 as u8 {
+                            return None;
+                        }
+                        if waiting_keyframe {
+                            if !unit.keyframe {
+                                return None;
+                            }
+                            waiting_keyframe = false;
+                        }
+                        let dec_t0 = Instant::now();
+                        let use_zero_copy = shared_d3d11_for_dec.is_some()
+                            && gui_for_dec.as_ref().is_some_and(|w| w.is_dxgi_zero_copy() || last_size == (0, 0));
+                        if use_zero_copy {
+                            match dec.decode_annex_b_zero_copy(&unit.data, unit.rtp_ts_90k, &mut recycle_bgra) {
+                                Ok(pics) => {
+                                    let ms_tenths = (dec_t0.elapsed().as_secs_f64() * 10_000.0)
+                                        .round()
+                                        .clamp(1.0, 5000.0) as u32;
+                                    let prev = dec_ms_tenths_for_dec.load(std::sync::atomic::Ordering::Relaxed);
+                                    let smooth = if prev == 0 { ms_tenths } else { (prev * 3 + ms_tenths) / 4 };
+                                    dec_ms_tenths_for_dec.store(smooth, std::sync::atomic::Ordering::Relaxed);
+                                    pics.into_iter().last()
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "H.264 zero-copy decode error; requesting IDR");
+                                    waiting_keyframe = true;
+                                    dec.flush();
+                                    let _ = idr_req_tx.try_send(unit.frame_id);
+                                    None
+                                }
+                            }
+                        } else {
+                            match dec.decode_annex_b_with_recycle(&unit.data, unit.rtp_ts_90k, &mut recycle_bgra) {
+                                Ok(pics) => {
+                                    let ms_tenths = (dec_t0.elapsed().as_secs_f64() * 10_000.0)
+                                        .round()
+                                        .clamp(1.0, 5000.0) as u32;
+                                    let prev = dec_ms_tenths_for_dec.load(std::sync::atomic::Ordering::Relaxed);
+                                    let smooth = if prev == 0 { ms_tenths } else { (prev * 3 + ms_tenths) / 4 };
+                                    dec_ms_tenths_for_dec.store(smooth, std::sync::atomic::Ordering::Relaxed);
+                                    pics.into_iter().last().map(qlink_win_codec::mf_h264::DecodedOutput::Cpu)
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "H.264 decode error; requesting IDR");
+                                    waiting_keyframe = true;
+                                    dec.flush();
+                                    let _ = idr_req_tx.try_send(unit.frame_id);
+                                    None
+                                }
+                            }
+                        }
+                    });
+                    if let Some(out) = newest {
+                        let sz = out.dimensions();
+                        if sz != last_size {
+                            last_size = sz;
+                            let _ = hud_res_tx.try_send(last_size);
+                        }
+                        match out {
+                            qlink_win_codec::mf_h264::DecodedOutput::Gpu(surf) => {
+                                if let Some(ref w) = gui_for_dec {
+                                    w.present_gpu(surf);
+                                }
+                            }
+                            qlink_win_codec::mf_h264::DecodedOutput::Cpu(pic) => {
+                                if let Some(ref w) = gui_for_dec {
+                                    if let Some(old_buf) = w.present_recycle(pic.width, pic.height, pic.bgra) {
+                                        recycle_bgra = Some(old_buf);
+                                    }
+                                } else {
+                                    recycle_bgra = Some(pic.bgra);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    'session_loop: loop {
+    // Force H.264 decoder flush + keyframe gate on every new/reconnected session
+    decoder_reset_flag.store(true, std::sync::atomic::Ordering::Release);
+    println!("Connecting to {} via {} (relay_assist={}, force_relay={}) ...", target, args.hub_url, relay_assist_session, cli_force_relay_active);
+    let connect_fut = ViewerSession::connect_with_relay_assist(
         &identity,
         ViewerConnectOptions {
-            hub_ws_url: args.hub_url,
+            hub_ws_url: args.hub_url.clone(),
             stun_addr: args.stun,
             target_device_id: target.clone(),
-            force_relay: args.force_relay,
+            force_relay: cli_force_relay_active,
             p2p_grace: Duration::from_millis(args.p2p_grace_ms),
         },
+        relay_assist_session,
     );
 
     let mut session = if !args.headless && !is_one_shot_cli {
@@ -248,6 +586,15 @@ async fn main() -> Result<()> {
                 match res {
                     Ok(s) => s,
                     Err(e) => {
+                        if reconnect_attempts > 0 && reconnect_attempts < 3 {
+                            reconnect_attempts += 1;
+                            #[cfg(windows)]
+                            if let Some(ref w) = gui {
+                                w.clear_frame_for_reconnect(format!("网络波动，正在自动重连 ({reconnect_attempts}/3)..."));
+                            }
+                            tokio::time::sleep(Duration::from_millis(650)).await;
+                            continue 'session_loop;
+                        }
                         #[cfg(windows)]
                         if let Some(ref w) = gui {
                             w.set_connection_status(format!("连接失败: {}", e));
@@ -263,7 +610,12 @@ async fn main() -> Result<()> {
         connect_fut.await?
     };
 
-    let route_label = session.path.route.label();
+    let is_relay_only = session.path.route.is_relay();
+    let route_label = if relay_assist_session && !is_relay_only {
+        format!("{} (中转辅助)", session.path.route.label())
+    } else {
+        session.path.route.label().to_string()
+    };
     #[cfg(windows)]
     if let Some(ref w) = gui {
         w.set_connection_status("正在加载桌面画面...");
@@ -438,73 +790,6 @@ async fn main() -> Result<()> {
         active_forwards.push(handle);
     }
 
-    // Phase 4: Local Windows XInput controller polling (125Hz) & rumble feedback
-    let (rumble_tx, rumble_rx) = std::sync::mpsc::channel::<qlink_proto::control::GamepadRumble>();
-    if args.gamepad && !args.view_only {
-        let pad_input_tx = input_tx.clone();
-        std::thread::spawn(move || {
-            let mut xinput = qlink_advanced::gamepad::XInputControllerHost::open();
-            loop {
-                while let Ok(r) = rumble_rx.try_recv() {
-                    xinput.set_rumble(&r);
-                }
-                for st in xinput.poll_changes() {
-                    let _ = pad_input_tx.try_send(InputEvent {
-                        event: Some(qlink_proto::control::InputKind::Gamepad(st)),
-                    });
-                }
-                std::thread::sleep(Duration::from_millis(8));
-            }
-        });
-    } else {
-        drop(rumble_rx);
-    }
-
-    // Phase 4: Bidirectional remote microphone capture (Viewer -> Host `MEDIA_MIC_ADPCM 0x22`)
-    let (mic_tx, mut mic_rx) = mpsc::channel::<(u32, u32, Vec<u8>)>(8);
-    if args.mic && !args.view_only {
-        std::thread::spawn(move || {
-            #[cfg(windows)]
-            {
-                use qlink_win_codec::audio::{
-                    encode_stereo_adpcm, WasapiMicCapture, AUDIO_FRAME_SAMPLES,
-                };
-                let cap = match WasapiMicCapture::open() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "Local microphone unavailable (WASAPI)");
-                        return;
-                    }
-                };
-                let mut pcm_buf: Vec<i16> = Vec::with_capacity(AUDIO_FRAME_SAMPLES * 4);
-                let frame_samples = AUDIO_FRAME_SAMPLES * 2;
-                let mut seq = 1u32;
-                let mut ts_48k = 0u32;
-                loop {
-                    let _ = cap.drain_samples(&mut pcm_buf);
-                    while pcm_buf.len() >= frame_samples {
-                        let frame: Vec<i16> = pcm_buf.drain(..frame_samples).collect();
-                        let encoded = encode_stereo_adpcm(&frame);
-                        if mic_tx.try_send((seq, ts_48k, encoded)).is_err() {
-                            break;
-                        }
-                        seq = seq.wrapping_add(1);
-                        ts_48k = ts_48k.wrapping_add(AUDIO_FRAME_SAMPLES as u32);
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            }
-            #[cfg(not(windows))]
-            let _ = mic_tx;
-        });
-    } else {
-        drop(mic_tx);
-    }
-
-    drop(input_tx);
-    drop(shortcut_tx);
-
-    let local_audio_muted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(args.no_audio));
     // Dedicated OS thread for WASAPI audio playback (48kHz stereo IMA-ADPCM)
     if !args.no_audio && !args.headless {
         if let Some(mut audio_rx) = session.take_audio_rx() {
@@ -536,117 +821,14 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Dedicated OS thread for GPU DXVA Media Foundation H.264 decoding with tight 2-slot keyframe queue
-    let (dec_in_tx, mut dec_in_rx) = qlink_media::pipeline::frame_queue::<ReconstructedFrame>(2);
-    let (idr_req_tx, mut idr_req_rx) = mpsc::channel::<u32>(8);
-    let (hud_res_tx, mut hud_res_rx) = mpsc::channel::<(u32, u32)>(8);
-
-    let dec_ms_tenths = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let dec_ms_tenths_for_dec = dec_ms_tenths.clone();
-    #[cfg(windows)]
-    let gui_for_dec = gui.clone();
-    std::thread::spawn(move || {
-        #[cfg(windows)]
-        qlink_win_codec::timer::boost_media_thread_priority();
-        #[cfg(windows)]
-        let mut decoder = match qlink_win_codec::mf_h264::MfH264Decoder::new() {
-            Ok(d) => Some(d),
-            Err(e) => {
-                tracing::error!(error = %e, "Failed to initialize H.264 decoder");
-                None
-            }
-        };
-        let mut scheduler = BatchDecodeScheduler::<ReconstructedFrame>::default();
-        let mut waiting_keyframe = true;
-        let mut last_size = (0u32, 0u32);
-
-        let rt_dec = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("decode wakeup runtime");
-        while let Some(first) = rt_dec.block_on(dec_in_rx.recv()) {
-            let mut overflowed = scheduler.push(first);
-            while let Ok(more) = dec_in_rx.try_recv() {
-                overflowed |= scheduler.push(more);
-            }
-            if overflowed {
-                waiting_keyframe = true;
-                #[cfg(windows)]
-                if let Some(dec) = decoder.as_mut() {
-                    dec.flush();
-                }
-                let _ = idr_req_tx.try_send(0);
-            }
-
-            #[cfg(windows)]
-            if let Some(dec) = decoder.as_mut() {
-                let newest = scheduler.drain_tick(|unit| {
-                    if unit.codec != VideoCodec::H264 as u8 {
-                        return None;
-                    }
-                    if waiting_keyframe {
-                        if !unit.keyframe {
-                            return None;
-                        }
-                        waiting_keyframe = false;
-                    }
-                    let dec_t0 = Instant::now();
-                    match dec.decode_annex_b(&unit.data, unit.rtp_ts_90k) {
-                        Ok(pics) => {
-                            let ms_tenths = (dec_t0.elapsed().as_secs_f64() * 10_000.0)
-                                .round()
-                                .clamp(1.0, 5000.0) as u32;
-                            let prev = dec_ms_tenths_for_dec.load(std::sync::atomic::Ordering::Relaxed);
-                            let smooth = if prev == 0 { ms_tenths } else { (prev * 3 + ms_tenths) / 4 };
-                            dec_ms_tenths_for_dec.store(smooth, std::sync::atomic::Ordering::Relaxed);
-                            pics.into_iter().last()
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "H.264 decode error; requesting IDR");
-                            waiting_keyframe = true;
-                            dec.flush();
-                            let _ = idr_req_tx.try_send(unit.frame_id);
-                            None
-                        }
-                    }
-                });
-                if let Some(pic) = newest {
-                    if (pic.width, pic.height) != last_size {
-                        last_size = (pic.width, pic.height);
-                        let _ = hud_res_tx.try_send(last_size);
-                    }
-                    if let Some(ref w) = gui_for_dec {
-                        w.present(pic.width, pic.height, pic.bgra);
-                    }
-                }
-            }
-        }
-    });
-
     let mut video_rx = session.take_video_rx();
     let mut control_rx = session.take_control_rx();
-    let mut clip_tracker = qlink_tools::clipboard::ClipboardTracker::new(&identity.device_id);
-    let mut clip_tick = tokio::time::interval(Duration::from_millis(250));
-    let mut clipboard_enabled = !args.no_clipboard;
-    let mut live_view_only = args.view_only;
-    let mut show_net_hud = true;
-    let mut host_display_count = 1u32;
-    let mut host_active_display = 0u32;
-    let mut host_privacy_active = args.privacy_screen;
-    let init_fps = args.fps.clamp(15, 144);
-    let init_bitrate = args.bitrate_kbps.clamp(1000, 50_000);
-    let init_auto = !args.no_auto_quality;
-    let mut quality_idx = if init_auto {
-        0u8
-    } else if init_bitrate <= 6_000 {
-        1u8
-    } else if init_bitrate >= 26_000 {
-        3u8
-    } else {
-        2u8
-    };
-    let mut target_fps_sel = init_fps;
     let mut startup_prefs_sent = false;
     let session_started = Instant::now();
+    let mut last_idr_sent = Instant::now() - Duration::from_secs(2);
+    let mut user_closed_window = false;
+    let mut switch_relay_requested = false;
+    let mut auth_rejected_fatal = false;
     let mut frames = 0u64;
     let mut dropped_frames = 0u64;
     let mut last_frame_id: Option<u32> = None;
@@ -659,39 +841,18 @@ async fn main() -> Result<()> {
     let mut last_frame_delay = 0.0_f64;
     let mut last_loss_pct = 0.0_f64;
     let mut current_res = (0u32, 0u32);
+    let mut host_encoder_name = String::new();
+    let mut host_encoder_hw = false;
     let mut last_report = Instant::now();
     let mut hud_tick = tokio::time::interval(Duration::from_millis(500));
-
-    // Optional parent IPC stdin reader (receives compact nudge capsule prompts from Qlink Desktop)
-    #[cfg(windows)]
-    if args.ipc_stdin {
-        if let Some(gui_ipc) = gui.clone() {
-            tokio::spawn(async move {
-                use tokio::io::AsyncBufReadExt;
-                let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                        if val.get("type").and_then(|v| v.as_str()) == Some("nudge") {
-                            let from = val
-                                .get("from_name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("另一台设备");
-                            gui_ipc.show_nudge_pill(format!("{from} 想控制此设备"));
-                        }
-                    }
-                }
-            });
-        }
-    }
 
     // Helper to sync live UI snapshot to the custom floating right sidebar immediately
     let push_ui = |gui_opt: &Option<window::ViewerWindowHandle>,
                    view_only: bool,
                    muted: bool,
+                   host_muted: bool,
+                   lock_disc: bool,
+                   mic_on: bool,
                    clip: bool,
                    privacy: bool,
                    net_hud: bool,
@@ -699,6 +860,9 @@ async fn main() -> Result<()> {
                    active_disp: u32,
                    q_idx: u8,
                    t_fps: u32,
+                   tc444: bool,
+                   scale_pct: u32,
+                   relay_assist: bool,
                    fps: f64,
                    mbps: f64,
                    rtt_ms: f64,
@@ -706,12 +870,17 @@ async fn main() -> Result<()> {
                    loss_pct: f64,
                    res: (u32, u32),
                    fec: u64,
-                   rx_total: u64| {
+                   rx_total: u64,
+                   enc_name: &str,
+                   enc_hw: bool| {
         #[cfg(windows)]
         if let Some(ref w) = gui_opt {
             w.update_ui_state(window::ViewerUiState {
                 view_only,
                 muted,
+                host_muted,
+                lock_on_disconnect: lock_disc,
+                mic_active: mic_on,
                 clipboard_enabled: clip,
                 privacy_active: privacy,
                 show_net_hud: net_hud,
@@ -719,7 +888,11 @@ async fn main() -> Result<()> {
                 active_display: active_disp,
                 quality_idx: q_idx,
                 target_fps: t_fps,
-                route_label: route_label.to_string(),
+                true_color_444: tc444,
+                scale_pct,
+                relay_assist,
+                is_relay_only,
+                route_label: route_label.clone(),
                 fps,
                 mbps,
                 rtt_ms,
@@ -730,23 +903,36 @@ async fn main() -> Result<()> {
                 fec_frames: fec,
                 bytes_rx_total: rx_total,
                 elapsed_secs: session_started.elapsed().as_secs(),
+                host_encoder: enc_name.to_string(),
+                host_encoder_hw: enc_hw,
             });
         }
     };
 
-    async fn send_startup_prefs(
+    #[allow(clippy::too_many_arguments)]
+    async fn sync_live_session_prefs(
         sess: &ViewerSession,
         view_only: bool,
-        init_auto: bool,
-        init_fps: u32,
+        quality_idx: u8,
+        target_fps: u32,
         init_bitrate: u32,
+        true_color_444: bool,
+        scale_pct: u32,
+        privacy_active: bool,
+        host_muted: bool,
+        lock_on_exit: bool,
     ) {
-        let auto_i = if init_auto { 1 } else { 0 };
+        let (auto_i, br) = match quality_idx {
+            1 => (0, 5_000),
+            2 => (0, 16_000),
+            3 => (0, 32_000),
+            _ => (1, init_bitrate),
+        };
+        let chroma = if true_color_444 || quality_idx == 3 { "444" } else { "420" };
         let quality_arg = format!(
-            "quality:auto={},fps={},bitrate={},scale=100",
-            auto_i, init_fps, init_bitrate
+            "quality:auto={},fps={},bitrate={},chroma={},scale={}",
+            auto_i, target_fps, br, chroma, scale_pct.clamp(50, 100)
         );
-        // Unified Virtual Mouse (same as Mobile): hide native Windows cursor in control mode, show in Watch-Only mode!
         let _ = sess
             .send_control(ControlPayload::HostCommand(qlink_proto::control::HostCommand {
                 action: qlink_proto::control::HostActionKind::SetCursorVisible as i32,
@@ -754,7 +940,6 @@ async fn main() -> Result<()> {
                 arg: String::new(),
             }))
             .await;
-        // Apply Desktop user's configured FPS, bitrate ceiling & native 2K/4K resolution immediately!
         let _ = sess
             .send_control(ControlPayload::HostCommand(qlink_proto::control::HostCommand {
                 action: qlink_proto::control::HostActionKind::Unspecified as i32,
@@ -762,30 +947,152 @@ async fn main() -> Result<()> {
                 arg: quality_arg,
             }))
             .await;
+        if privacy_active {
+            let _ = sess
+                .send_control(ControlPayload::HostCommand(qlink_proto::control::HostCommand {
+                    action: qlink_proto::control::HostActionKind::SetPrivacyScreen as i32,
+                    enabled: true,
+                    arg: String::new(),
+                }))
+                .await;
+        }
+        if host_muted {
+            let _ = sess
+                .send_control(ControlPayload::HostCommand(qlink_proto::control::HostCommand {
+                    action: qlink_proto::control::HostActionKind::SetHostMute as i32,
+                    enabled: true,
+                    arg: String::new(),
+                }))
+                .await;
+        }
+        if lock_on_exit {
+            let _ = sess
+                .send_control(ControlPayload::HostCommand(qlink_proto::control::HostCommand {
+                    action: qlink_proto::control::HostActionKind::SetLockOnExit as i32,
+                    enabled: true,
+                    arg: String::new(),
+                }))
+                .await;
+        }
+        let _ = sess
+            .send_control(ControlPayload::RequestIdr(RequestIdr {
+                last_received_frame_id: 0,
+            }))
+            .await;
     }
+
+    let mut host_supports_fast_mouse = false;
+    let mut pending_tail_mouse: Option<(u32, f32, f32)> = None;
+    let mut last_reliable_mouse_sent = Instant::now() - Duration::from_secs(1);
+    let tail_sleep = tokio::time::sleep(Duration::from_secs(86400));
+    tokio::pin!(tail_sleep);
+
+    // Push initial connected route & `is_relay_only` warning to HUD immediately (0ms, before first 500ms tick!)
+    push_ui(
+        &gui,
+        live_view_only,
+        local_audio_muted.load(std::sync::atomic::Ordering::Relaxed),
+        host_muted_active,
+        lock_on_disconnect,
+        local_mic_enabled.load(std::sync::atomic::Ordering::Relaxed),
+        clipboard_enabled,
+        host_privacy_active,
+        show_net_hud,
+        host_display_count,
+        host_active_display,
+        quality_idx,
+        target_fps_sel,
+        true_color_444,
+        scale_pct_sel,
+        relay_assist_session,
+        last_fps,
+        last_mbps,
+        session.conn.rtt().as_secs_f64() * 1000.0,
+        last_frame_delay,
+        last_loss_pct,
+        current_res,
+        fec_frames,
+        total_bytes_rx,
+        &host_encoder_name,
+        host_encoder_hw,
+    );
 
     loop {
         tokio::select! {
             _ = &mut closed_rx, if !args.headless => {
                 tracing::info!("Viewer window closed by user");
+                user_closed_window = true;
                 break;
             }
-            _ = clip_tick.tick(), if clipboard_enabled && !live_view_only => {
-                if let Some(clip) = clip_tracker.poll_local_change() {
-                    let _ = session.send_control(ControlPayload::Clipboard(clip)).await;
-                }
+            Some(clip) = local_clip_rx.recv(), if clipboard_enabled && !live_view_only => {
+                let _ = session.send_control(ControlPayload::Clipboard(clip)).await;
             }
             Some((mseq, mts, mpayload)) = mic_rx.recv() => {
                 let _ = session.send_mic_packet(mseq, mts, &mpayload);
             }
+            _ = &mut tail_sleep, if pending_tail_mouse.is_some() && !live_view_only => {
+                if let Some((seq, mx, my)) = pending_tail_mouse.take() {
+                    let _ = session
+                        .send_input(InputEvent {
+                            event: Some(qlink_proto::control::InputKind::MouseAbs(
+                                qlink_proto::control::MouseMoveAbs { x: mx, y: my, seq },
+                            )),
+                        })
+                        .await;
+                    last_reliable_mouse_sent = Instant::now();
+                }
+                tail_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(86400));
+            }
             _ = fast_mouse.notify.notified(), if !live_view_only => {
                 if let Some((mx, my)) = fast_mouse.take() {
-                    // 0-RTT unreliable QUIC Datagram (13 bytes, zero HOL blocking on cross-network P2P!)
-                    let _ = session.send_mouse_abs_fast(mx, my);
+                    let seq = session.next_mouse_seq();
+                    let sent_dgram = if host_supports_fast_mouse {
+                        match session.send_mouse_abs_fast_with_seq(seq, mx, my) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "Fast mouse datagram failed; falling back to reliable control stream");
+                                host_supports_fast_mouse = false;
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if sent_dgram {
+                        // Arm 30ms stationary tail-packet over reliable stream so final cursor landing
+                        // is guaranteed even if the last unreliable datagram was lost on WAN/5G!
+                        pending_tail_mouse = Some((seq, mx, my));
+                        tail_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + Duration::from_millis(30));
+                    } else if last_reliable_mouse_sent.elapsed() >= Duration::from_millis(16) {
+                        // Legacy Host or Datagram fallback: <=60Hz coalesced reliable control stream
+                        pending_tail_mouse = None;
+                        last_reliable_mouse_sent = Instant::now();
+                        let _ = session
+                            .send_input(InputEvent {
+                                event: Some(qlink_proto::control::InputKind::MouseAbs(
+                                    qlink_proto::control::MouseMoveAbs { x: mx, y: my, seq },
+                                )),
+                            })
+                            .await;
+                    } else {
+                        // Within 16ms reliable throttle window: flush latest coordinate once window elapses
+                        pending_tail_mouse = Some((seq, mx, my));
+                        let rem = Duration::from_millis(16)
+                            .saturating_sub(last_reliable_mouse_sent.elapsed());
+                        tail_sleep.as_mut().reset(tokio::time::Instant::now() + rem);
+                    }
                 }
             }
-            Some(ev) = input_rx.recv() => {
+            Some(mut ev) = input_rx.recv() => {
                 if !live_view_only {
+                    // Stamp monotonic mouse_seq on reliable MouseAbs (clicks/drags) & cancel stale tail flush
+                    if let Some(qlink_proto::control::InputKind::MouseAbs(ref mut m)) = ev.event {
+                        m.seq = session.next_mouse_seq();
+                        pending_tail_mouse = None;
+                        last_reliable_mouse_sent = Instant::now();
+                    }
                     // Causally flush latest mouse coordinate reliably right before clicks / wheels
                     if matches!(
                         ev.event,
@@ -793,10 +1100,13 @@ async fn main() -> Result<()> {
                             | Some(qlink_proto::control::InputKind::MouseWheel(_))
                     ) {
                         if let Some((mx, my)) = fast_mouse.take() {
+                            let seq = session.next_mouse_seq();
+                            pending_tail_mouse = None;
+                            last_reliable_mouse_sent = Instant::now();
                             let _ = session
                                 .send_input(InputEvent {
                                     event: Some(qlink_proto::control::InputKind::MouseAbs(
-                                        qlink_proto::control::MouseMoveAbs { x: mx, y: my },
+                                        qlink_proto::control::MouseMoveAbs { x: mx, y: my, seq },
                                     )),
                                 })
                                 .await;
@@ -813,6 +1123,7 @@ async fn main() -> Result<()> {
                 match act {
                     ViewerShortcutAction::ToggleViewMode => {
                         live_view_only = !live_view_only;
+                        view_only_flag.store(live_view_only, std::sync::atomic::Ordering::Relaxed);
                         let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
                             action: HostActionKind::SetCursorVisible as i32,
                             enabled: live_view_only,
@@ -825,6 +1136,7 @@ async fn main() -> Result<()> {
                     }
                     ViewerShortcutAction::ToggleClipboard => {
                         clipboard_enabled = !clipboard_enabled;
+                        clipboard_enabled_flag.store(clipboard_enabled, std::sync::atomic::Ordering::Relaxed);
                     }
                     ViewerShortcutAction::PrevScreen => {
                         let cnt = host_display_count.max(1);
@@ -864,11 +1176,11 @@ async fn main() -> Result<()> {
                     }
                     ViewerShortcutAction::SendCad => {
                         if !live_view_only {
-                            for (vk, down) in [(0x11u32, true), (0x12, true), (0x2E, true), (0x2E, false), (0x12, false), (0x11, false)] {
-                                let _ = session.send_input(InputEvent {
-                                    event: Some(InputKind::Key(KeyEvent { vk_code: vk, scan_code: 0, pressed: down })),
-                                }).await;
-                            }
+                            let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
+                                action: HostActionKind::Unspecified as i32,
+                                enabled: true,
+                                arg: "sys:cad".to_string(),
+                            })).await;
                         }
                     }
                     ViewerShortcutAction::ShowAllWindows => {
@@ -911,13 +1223,19 @@ async fn main() -> Result<()> {
                     | ViewerShortcutAction::SetQualitySmooth
                     | ViewerShortcutAction::SetQualityHd
                     | ViewerShortcutAction::SetQualityOriginal => {
-                        let (idx, arg) = match act {
-                            ViewerShortcutAction::SetQualityAuto => (0, format!("quality:auto=1,fps={},bitrate=20000,scale=100", target_fps_sel)),
-                            ViewerShortcutAction::SetQualitySmooth => (1, format!("quality:auto=0,fps={},bitrate=5000,scale=75", target_fps_sel)),
-                            ViewerShortcutAction::SetQualityHd => (2, format!("quality:auto=0,fps={},bitrate=16000,scale=100", target_fps_sel)),
-                            _ => (3, format!("quality:auto=0,fps={},bitrate=32000,chroma=444,scale=100", target_fps_sel)),
+                        let (idx, auto_i, bitrate, default_scale) = match act {
+                            ViewerShortcutAction::SetQualityAuto => (0, 1, 20000, 100),
+                            ViewerShortcutAction::SetQualitySmooth => (1, 0, 5000, 75),
+                            ViewerShortcutAction::SetQualityHd => (2, 0, 16000, 100),
+                            _ => (3, 0, 32000, 100),
                         };
                         quality_idx = idx;
+                        scale_pct_sel = default_scale;
+                        let chroma = if true_color_444 || idx == 3 { "444" } else { "420" };
+                        let arg = format!(
+                            "quality:auto={},fps={},bitrate={},chroma={},scale={}",
+                            auto_i, target_fps_sel, bitrate, chroma, scale_pct_sel
+                        );
                         let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
                             action: HostActionKind::Unspecified as i32,
                             enabled: true,
@@ -926,10 +1244,12 @@ async fn main() -> Result<()> {
                     }
                     ViewerShortcutAction::SetFps30
                     | ViewerShortcutAction::SetFps60
+                    | ViewerShortcutAction::SetFps90
                     | ViewerShortcutAction::SetFps120
                     | ViewerShortcutAction::SetFps144 => {
                         target_fps_sel = match act {
                             ViewerShortcutAction::SetFps30 => 30,
+                            ViewerShortcutAction::SetFps90 => 90,
                             ViewerShortcutAction::SetFps120 => 120,
                             ViewerShortcutAction::SetFps144 => 144,
                             _ => 60,
@@ -940,7 +1260,109 @@ async fn main() -> Result<()> {
                             arg: format!("quality:fps={}", target_fps_sel),
                         })).await;
                     }
+                    ViewerShortcutAction::ToggleTrueColor
+                    | ViewerShortcutAction::SetColorStandard
+                    | ViewerShortcutAction::SetColorTrue444 => {
+                        true_color_444 = match act {
+                            ViewerShortcutAction::SetColorStandard => false,
+                            ViewerShortcutAction::SetColorTrue444 => true,
+                            _ => !true_color_444,
+                        };
+                        let chroma = if true_color_444 { "444" } else { "420" };
+                        let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
+                            action: HostActionKind::Unspecified as i32,
+                            enabled: true,
+                            arg: format!("quality:chroma={}", chroma),
+                        })).await;
+                    }
+                    ViewerShortcutAction::ToggleRelayAssist => {
+                        cli_force_relay_active = false;
+                        relay_assist_session = !relay_assist_session;
+                        switch_relay_requested = true;
+                        #[cfg(windows)]
+                        if let Some(ref w) = gui {
+                            w.clear_frame_for_reconnect(if relay_assist_session {
+                                "正在启用中转辅助 P2P 加速连接..."
+                            } else {
+                                "正在切换回常规直连模式..."
+                            });
+                        }
+                        break;
+                    }
+                    ViewerShortcutAction::SetScale100
+                    | ViewerShortcutAction::SetScale85
+                    | ViewerShortcutAction::SetScale75
+                    | ViewerShortcutAction::SetScale50 => {
+                        scale_pct_sel = match act {
+                            ViewerShortcutAction::SetScale85 => 85,
+                            ViewerShortcutAction::SetScale75 => 75,
+                            ViewerShortcutAction::SetScale50 => 50,
+                            _ => 100,
+                        };
+                        let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
+                            action: HostActionKind::Unspecified as i32,
+                            enabled: true,
+                            arg: format!("quality:scale={}", scale_pct_sel),
+                        })).await;
+                    }
+                    ViewerShortcutAction::ToggleHostMute => {
+                        host_muted_active = !host_muted_active;
+                        let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
+                            action: HostActionKind::SetHostMute as i32,
+                            enabled: host_muted_active,
+                            arg: String::new(),
+                        })).await;
+                    }
+                    ViewerShortcutAction::ToggleLockOnDisconnect => {
+                        lock_on_disconnect = !lock_on_disconnect;
+                        let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
+                            action: HostActionKind::SetLockOnExit as i32,
+                            enabled: lock_on_disconnect,
+                            arg: String::new(),
+                        })).await;
+                    }
+                    ViewerShortcutAction::ToggleMic => {
+                        let next = !local_mic_enabled.load(std::sync::atomic::Ordering::Relaxed);
+                        local_mic_enabled.store(next, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    ViewerShortcutAction::LaunchExplorer
+                    | ViewerShortcutAction::LaunchNotepad
+                    | ViewerShortcutAction::LaunchCalc
+                    | ViewerShortcutAction::LaunchSettings => {
+                        if !live_view_only {
+                            let app_cmd = match act {
+                                ViewerShortcutAction::LaunchExplorer => "explorer.exe",
+                                ViewerShortcutAction::LaunchNotepad => "notepad.exe",
+                                ViewerShortcutAction::LaunchCalc => "calc.exe",
+                                _ => "ms-settings:",
+                            };
+                            let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
+                                action: HostActionKind::LaunchApp as i32,
+                                enabled: true,
+                                arg: app_cmd.to_string(),
+                            })).await;
+                        }
+                    }
+                    ViewerShortcutAction::RebootHost => {
+                        if !live_view_only {
+                            let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
+                                action: HostActionKind::Reboot as i32,
+                                enabled: true,
+                                arg: String::new(),
+                            })).await;
+                        }
+                    }
+                    ViewerShortcutAction::ShutdownHost => {
+                        if !live_view_only {
+                            let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
+                                action: HostActionKind::Shutdown as i32,
+                                enabled: true,
+                                arg: String::new(),
+                            })).await;
+                        }
+                    }
                     ViewerShortcutAction::RequestIdr => {
+                        last_idr_sent = Instant::now();
                         let _ = session.send_control(ControlPayload::RequestIdr(RequestIdr {
                             last_received_frame_id: 0,
                         })).await;
@@ -971,7 +1393,19 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
-                    ViewerShortcutAction::ToggleToolbar | ViewerShortcutAction::ToggleFab | ViewerShortcutAction::ToggleAnnotate => {
+                    ViewerShortcutAction::ToggleToolbar => {
+                        #[cfg(windows)]
+                        if let Some(ref w) = gui {
+                            w.toggle_sidebar();
+                        }
+                    }
+                    ViewerShortcutAction::ToggleFab => {
+                        #[cfg(windows)]
+                        if let Some(ref w) = gui {
+                            w.toggle_floating_rail();
+                        }
+                    }
+                    ViewerShortcutAction::ToggleAnnotate => {
                         show_net_hud = !show_net_hud;
                     }
                 }
@@ -979,6 +1413,9 @@ async fn main() -> Result<()> {
                     &gui,
                     live_view_only,
                     local_audio_muted.load(std::sync::atomic::Ordering::Relaxed),
+                    host_muted_active,
+                    lock_on_disconnect,
+                    local_mic_enabled.load(std::sync::atomic::Ordering::Relaxed),
                     clipboard_enabled,
                     host_privacy_active,
                     show_net_hud,
@@ -986,6 +1423,9 @@ async fn main() -> Result<()> {
                     host_active_display,
                     quality_idx,
                     target_fps_sel,
+                    true_color_444,
+                    scale_pct_sel,
+                    relay_assist_session,
                     last_fps,
                     last_mbps,
                     last_rtt,
@@ -994,12 +1434,17 @@ async fn main() -> Result<()> {
                     current_res,
                     fec_frames,
                     total_bytes_rx,
+                    &host_encoder_name,
+                    host_encoder_hw,
                 );
             }
             Some(last_id) = idr_req_rx.recv() => {
-                let _ = session.send_control(ControlPayload::RequestIdr(RequestIdr {
-                    last_received_frame_id: last_id,
-                })).await;
+                if last_idr_sent.elapsed() >= Duration::from_millis(600) {
+                    last_idr_sent = Instant::now();
+                    let _ = session.send_control(ControlPayload::RequestIdr(RequestIdr {
+                        last_received_frame_id: last_id,
+                    })).await;
+                }
             }
             Some(res) = hud_res_rx.recv() => {
                 current_res = res;
@@ -1014,7 +1459,7 @@ async fn main() -> Result<()> {
                         }
                     }
                     Some(ControlPayload::Clipboard(clip)) if clipboard_enabled => {
-                        let _ = clip_tracker.apply_remote(&clip);
+                        let _ = remote_clip_tx.send(clip);
                     }
                     Some(ControlPayload::Rumble(r)) if args.gamepad => {
                         let _ = rumble_tx.send(r);
@@ -1030,6 +1475,7 @@ async fn main() -> Result<()> {
                                 w.set_connection_status("对方需要远程协助验证码，请在主界面输入安全码后连接");
                                 tokio::time::sleep(Duration::from_secs(3)).await;
                             }
+                            auth_rejected_fatal = true;
                             break;
                         }
                     }
@@ -1041,14 +1487,47 @@ async fn main() -> Result<()> {
                                 w.set_connection_status(format!("被控端拒绝连接: {}", st.auth_message));
                                 tokio::time::sleep(Duration::from_secs(3)).await;
                             }
+                            auth_rejected_fatal = true;
                             break;
                         }
                         if !startup_prefs_sent {
                             startup_prefs_sent = true;
-                            send_startup_prefs(&session, live_view_only, init_auto, init_fps, init_bitrate).await;
+                            sync_live_session_prefs(
+                                &session,
+                                live_view_only,
+                                quality_idx,
+                                target_fps_sel,
+                                init_bitrate,
+                                true_color_444,
+                                scale_pct_sel,
+                                host_privacy_active,
+                                host_muted_active,
+                                lock_on_disconnect,
+                            )
+                            .await;
                         }
+                        host_supports_fast_mouse = st.supports_fast_mouse;
                         host_active_display = st.active_display;
                         host_privacy_active = st.privacy_screen_active;
+                        host_muted_active = st.host_muted;
+                        if !st.encoder_name.is_empty() {
+                            host_encoder_name = st.encoder_name.clone();
+                            host_encoder_hw = st.encoder_hw;
+                        }
+                        if st.active_width > 0 && st.active_height > 0 {
+                            current_res = (st.active_width, st.active_height);
+                        }
+                        if st.active_fps > 0 {
+                            tracing::info!(
+                                active_fps = st.active_fps,
+                                active_bitrate_kbps = st.active_bitrate_kbps,
+                                active_res = format!("{}x{}", st.active_width, st.active_height),
+                                encoder = %st.encoder_name,
+                                hw = st.encoder_hw,
+                                fast_mouse = st.supports_fast_mouse,
+                                "Synced Host active stream state"
+                            );
+                        }
                         if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&st.displays_json) {
                             if !arr.is_empty() {
                                 host_display_count = arr.len() as u32;
@@ -1079,7 +1558,9 @@ async fn main() -> Result<()> {
                 if matches!(
                     dec_in_tx.push(frame, keyframe),
                     qlink_media::pipeline::PushOutcome::Dropped
-                ) {
+                ) && last_idr_sent.elapsed() >= Duration::from_millis(600)
+                {
+                    last_idr_sent = Instant::now();
                     let _ = session
                         .send_control(ControlPayload::RequestIdr(RequestIdr {
                             last_received_frame_id: fid,
@@ -1090,6 +1571,9 @@ async fn main() -> Result<()> {
             _ = hud_tick.tick() => {
                 let secs = last_report.elapsed().as_secs_f64();
                 if secs >= 0.5 {
+                    if session_started.elapsed() >= Duration::from_secs(15) {
+                        reconnect_attempts = 0;
+                    }
                     let fps = frames as f64 / secs;
                     let mbps = (bytes as f64 * 8.0) / (secs * 1_000_000.0);
                     let rtt = session.conn.rtt().as_secs_f64() * 1000.0;
@@ -1108,10 +1592,11 @@ async fn main() -> Result<()> {
                     last_loss_pct = loss_pct;
                     let mode_tag = if live_view_only { " [观看模式]" } else { "" };
                     let mute_tag = if local_audio_muted.load(std::sync::atomic::Ordering::Relaxed) { " [静音]" } else { "" };
+                    let relay_tag = if is_relay_only { " [⚠纯中转]" } else { "" };
                     let hud = if show_net_hud {
                         format!(
-                            "Qlink — {} [{}]{}{} | {}x{} | {:.1} FPS | {:.2} Mbps | RTT {:.1}ms | FEC {} | H.264",
-                            target, route_label, mode_tag, mute_tag, current_res.0, current_res.1, fps, mbps, rtt, fec_frames
+                            "Qlink — {} [{}]{}{}{} | {}x{} | {:.1} FPS | {:.2} Mbps | RTT {:.1}ms | FEC {} | H.264",
+                            target, route_label, relay_tag, mode_tag, mute_tag, current_res.0, current_res.1, fps, mbps, rtt, fec_frames
                         )
                     } else {
                         format!("Qlink — {}{}{}", target, mode_tag, mute_tag)
@@ -1124,6 +1609,9 @@ async fn main() -> Result<()> {
                         &gui,
                         live_view_only,
                         local_audio_muted.load(std::sync::atomic::Ordering::Relaxed),
+                        host_muted_active,
+                        lock_on_disconnect,
+                        local_mic_enabled.load(std::sync::atomic::Ordering::Relaxed),
                         clipboard_enabled,
                         host_privacy_active,
                         show_net_hud,
@@ -1131,6 +1619,9 @@ async fn main() -> Result<()> {
                         host_active_display,
                         quality_idx,
                         target_fps_sel,
+                        true_color_444,
+                        scale_pct_sel,
+                        relay_assist_session,
                         fps,
                         mbps,
                         rtt,
@@ -1139,6 +1630,8 @@ async fn main() -> Result<()> {
                         current_res,
                         fec_frames,
                         total_bytes_rx,
+                        &host_encoder_name,
+                        host_encoder_hw,
                     );
                     if args.headless {
                         println!("[HUD] {hud}");
@@ -1154,11 +1647,31 @@ async fn main() -> Result<()> {
     }
 
     drop(active_forwards);
+    session.close();
+
+    if switch_relay_requested && !user_closed_window {
+        reconnect_attempts = 0;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        continue 'session_loop;
+    }
+
+    if !user_closed_window && !auth_rejected_fatal && !args.headless && reconnect_attempts < 3 {
+        reconnect_attempts += 1;
+        #[cfg(windows)]
+        if let Some(ref w) = gui {
+            w.clear_frame_for_reconnect(format!("连接中断，正在自动重连 ({reconnect_attempts}/3)..."));
+        }
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        continue 'session_loop;
+    }
+
+    break 'session_loop;
+    }
+
     #[cfg(windows)]
     if let Some(w) = gui {
         w.request_close();
     }
-    session.close();
     Ok(())
 }
 

@@ -126,6 +126,10 @@ pub struct ConnectRequest {
     /// Set authoritatively by `qlink-hub` when Viewer and Host are bound to the same logged-in account.
     #[prost(bool, tag = "9")]
     pub same_account: bool,
+    /// Session-scoped Relay-Assisted P2P hole-punching acceleration (both Viewer & Host accelerate P2P
+    /// and pre-warm Relay; only falls back to pure Relay data if P2P completely fails).
+    #[prost(bool, tag = "10")]
+    pub relay_assist: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]

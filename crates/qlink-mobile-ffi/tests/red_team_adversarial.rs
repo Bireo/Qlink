@@ -206,6 +206,8 @@ async fn rt2_full_stack_live_wire_host_status_clipboard_rumble_mic_pty_and_port_
                 capture_mode: "DXGI".into(),
                 codec_name: "H264".into(),
                 privacy_mode: 2,
+                supports_fast_mouse: true,
+                ..Default::default()
             })),
         })
         .await

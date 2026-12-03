@@ -69,6 +69,9 @@ pub struct MouseMoveAbs {
     pub x: f32,
     #[prost(float, tag = "2")]
     pub y: f32,
+    /// Optional monotonic sequence shared with `FastMouseDatagram` (0 = legacy/unsequenced).
+    #[prost(uint32, tag = "3")]
+    pub seq: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -277,6 +280,22 @@ pub struct HostStatus {
     pub codec_name: String,
     #[prost(uint32, tag = "10")]
     pub privacy_mode: u32,
+    /// Capability negotiation: true when Host decodes 0x23 `FastMouseDatagram` + seq arbitration.
+    #[prost(bool, tag = "11")]
+    pub supports_fast_mouse: bool,
+    /// Actual active stream parameters applied by the Host encoder (0 = unknown/legacy).
+    #[prost(uint32, tag = "12")]
+    pub active_fps: u32,
+    #[prost(uint32, tag = "13")]
+    pub active_bitrate_kbps: u32,
+    #[prost(uint32, tag = "14")]
+    pub active_width: u32,
+    #[prost(uint32, tag = "15")]
+    pub active_height: u32,
+    #[prost(string, tag = "16")]
+    pub encoder_name: String,
+    #[prost(bool, tag = "17")]
+    pub encoder_hw: bool,
 }
 
 #[derive(Clone, PartialEq, prost::Oneof)]

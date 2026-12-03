@@ -189,12 +189,19 @@ fun RemoteNetworkHudOverlay(
     modifier: Modifier = Modifier,
 ) {
     val t = controller.telemetry
+    val relayWarn = t.isRelayOnly
     var compact by remember { mutableStateOf(false) }
 
     Surface(
         onClick = { compact = !compact },
-        shape = if (compact) CircleShape else RoundedCornerShape(6.dp),
-        color = if (compact) Color(0xB0000000) else Color(0x6B000000),
+        shape = if (compact) CircleShape else RoundedCornerShape(7.dp),
+        color = when {
+            relayWarn && compact -> Color(0xDC3D1C0A)
+            relayWarn -> Color(0xD23D1C0A)
+            compact -> Color(0xB0000000)
+            else -> Color(0x72000000)
+        },
+        border = if (relayWarn) BorderStroke(1.dp, Color(0xD9FFB800)) else null,
         modifier = modifier.padding(start = 8.dp, top = 6.dp),
     ) {
         if (compact) {
@@ -207,11 +214,25 @@ fun RemoteNetworkHudOverlay(
                     Modifier
                         .size(6.dp)
                         .clip(CircleShape)
-                        .background(if (t.rttMs < 60f) RemoteColors.OnlineGreen else RemoteColors.WarningOrange)
+                        .background(
+                            when {
+                                relayWarn -> Color(0xFFFF453A)
+                                t.rttMs < 60f -> RemoteColors.OnlineGreen
+                                else -> RemoteColors.WarningOrange
+                            }
+                        )
                 )
+                if (relayWarn) {
+                    Text(
+                        text = "纯中转",
+                        color = Color(0xFFFFD60A),
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
                 Text(
                     text = "${t.rttMs.toInt()}ms · ${t.fps.toInt()}fps",
-                    color = Color(0xEEFFFFFF),
+                    color = if (relayWarn) Color(0xFFFFE68C) else Color(0xEEFFFFFF),
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                 )
@@ -229,13 +250,34 @@ fun RemoteNetworkHudOverlay(
                 t.resolutionLabel,
             )
             Column(
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
                 verticalArrangement = Arrangement.spacedBy(1.dp),
             ) {
+                if (relayWarn) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(bottom = 1.dp),
+                    ) {
+                        Box(
+                            Modifier
+                                .size(5.5.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFFFF453A))
+                        )
+                        Text(
+                            text = "纯服务器中转",
+                            color = Color(0xFFFFD60A),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
                 lines.forEach { line ->
                     Text(
                         text = line,
-                        color = Color(0xCCFFFFFF),
+                        color = Color(0xD8FFFFFF),
                         fontSize = 10.sp,
                         lineHeight = 13.sp,
                         fontFamily = FontFamily.Monospace,

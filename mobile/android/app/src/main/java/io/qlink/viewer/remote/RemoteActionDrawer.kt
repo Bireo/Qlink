@@ -611,9 +611,9 @@ private fun QualitySubPage(
 
             RemoteCardGroup {
                 RemoteSwitchRow(
-                    title = "使用安全中转连接",
+                    title = "使用中转改善网络",
                     icon = Icons.Rounded.SwapHoriz,
-                    subtitle = "远控卡顿时，可尝试开启以优化远控体验，仅本次远控生效。",
+                    subtitle = "优先借助中转辅助 P2P 打洞降低延迟、提升帧率与画质；P2P 完全不可用时自动切换纯中转。仅本次远控生效，退出自动关闭。",
                     checked = controller.forceRelayBoost,
                     onCheckedChange = {
                         controller.forceRelayBoost = it

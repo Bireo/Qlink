@@ -44,6 +44,7 @@ data class RemoteDisplayItem(
 
 data class ExtendedTelemetry(
     val routeName: String = "连接中",
+    val isRelayOnly: Boolean = false,
     val rttMs: Float = 0f,
     val frameDelayMs: Float = 0f,
     val fps: Float = 0f,
@@ -85,6 +86,7 @@ class RemoteSessionController(
 
     // Core UI visibility
     var showDrawer by mutableStateOf(false)
+    @Volatile
     @Volatile
     var lastVideoFrameAtMs: Long = 0L
     var showKeyboard by mutableStateOf(false)
@@ -202,6 +204,15 @@ class RemoteSessionController(
             val sec = s % 60
             return String.format("%02d:%02d:%02d", h, m, sec)
         }
+
+    fun reloadPrefsFromStorage() {
+        targetFps = prefs.getInt("target_fps", 60)
+        qualityPreset = QualityPreset.entries.getOrElse(prefs.getInt("quality_preset", 0)) { QualityPreset.AUTO }
+        trueColor444 = prefs.getBoolean("true_color_444", false)
+        clipboardSyncEnabled = prefs.getBoolean("clipboard_sync", true)
+        showDesktopNetworkHud = prefs.getBoolean("show_hud", true)
+        showMouseButtons = prefs.getBoolean("show_mouse_buttons", true)
+    }
 
     fun persist() {
         prefs.edit()
@@ -360,8 +371,14 @@ class RemoteSessionController(
                 val cur = telemetry
                 val activeDisp = displays.firstOrNull { it.index == activeDisplayIndex }
                 val resLbl = activeDisp?.let { "${it.height}P" } ?: cur.resolutionLabel
+                val isRelay = if (obj.has("is_relay_only")) {
+                    obj.optBoolean("is_relay_only", false)
+                } else {
+                    obj.optInt("route_code", 0) == 3
+                }
                 telemetry = cur.copy(
                     routeName = obj.optString("route", cur.routeName),
+                    isRelayOnly = isRelay,
                     rttMs = obj.optDouble("rtt_ms", cur.rttMs.toDouble()).toFloat(),
                     frameDelayMs = obj.optDouble("frame_delay_ms", cur.frameDelayMs.toDouble()).toFloat(),
                     fps = obj.optDouble("fps", cur.fps.toDouble()).toFloat(),

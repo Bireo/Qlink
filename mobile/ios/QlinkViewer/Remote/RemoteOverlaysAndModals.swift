@@ -12,6 +12,7 @@ struct IOSRemoteNetworkHudView: View {
         let t = bridge.telemetry
         let activeDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex })
         let resText = activeDisp.map { "\($0.height)P" } ?? "1080P"
+        let relayWarn = t.isRelayOnly
 
         Button {
             withAnimation(.easeOut(duration: 0.16)) { compact.toggle() }
@@ -19,15 +20,24 @@ struct IOSRemoteNetworkHudView: View {
             if compact {
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(t.rttMs < 60 ? RemotePalette.onlineGreen : RemotePalette.warningOrange)
-                        .frame(width: 5.5, height: 5.5)
+                        .fill(relayWarn ? RemotePalette.dangerRed : (t.rttMs < 60 ? RemotePalette.onlineGreen : RemotePalette.warningOrange))
+                        .frame(width: 6, height: 6)
+                    if relayWarn {
+                        Text("纯中转")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(Color(red: 1.0, green: 0.84, blue: 0.04))
+                    }
                     Text("\(Int(t.rttMs))ms · \(Int(t.fps))fps")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundStyle(Color.white.opacity(0.9))
+                        .foregroundStyle(relayWarn ? Color(red: 1.0, green: 0.90, blue: 0.55) : Color.white.opacity(0.9))
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
-                .background(Color.black.opacity(0.68), in: Capsule())
+                .background(relayWarn ? Color(red: 0.24, green: 0.11, blue: 0.04).opacity(0.86) : Color.black.opacity(0.68), in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(relayWarn ? Color(red: 1.0, green: 0.72, blue: 0.0).opacity(0.85) : Color.clear, lineWidth: 1.0)
+                )
             } else {
                 let kbpsStr = t.kbps >= 1000
                     ? String(format: "%.1f Mbps", t.kbps / 1000.0)
@@ -43,15 +53,33 @@ struct IOSRemoteNetworkHudView: View {
                     resText,
                 ]
                 VStack(alignment: .leading, spacing: 1.5) {
+                    if relayWarn {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(RemotePalette.dangerRed)
+                                .frame(width: 5.5, height: 5.5)
+                            Text("纯服务器中转")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundStyle(Color(red: 1.0, green: 0.84, blue: 0.04))
+                        }
+                        .padding(.bottom, 1)
+                    }
                     ForEach(lines, id: \.self) { line in
                         Text(line)
                             .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                            .foregroundStyle(Color.white.opacity(0.78))
+                            .foregroundStyle(Color.white.opacity(0.82))
                     }
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 4)
-                .background(Color.black.opacity(0.42), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 5)
+                .background(
+                    relayWarn ? Color(red: 0.24, green: 0.11, blue: 0.04).opacity(0.82) : Color.black.opacity(0.46),
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(relayWarn ? Color(red: 1.0, green: 0.72, blue: 0.0).opacity(0.85) : Color.clear, lineWidth: 1.0)
+                )
             }
         }
         .buttonStyle(.plain)

@@ -25,8 +25,8 @@ struct RemoteDesktopView: View {
     @AppStorage("qlink_v2_force_relay") private var forceRelay = false
     @AppStorage("qlink_v2_default_muted") private var defaultMuted = false
     @AppStorage("qlink_v2_keep_awake") private var keepScreenAwake = true
-    @AppStorage("qlink_v2_show_hud") private var showHud = true
-    @AppStorage("qlink_v2_show_vmouse") private var showMouseButtons = true
+    @AppStorage("qlink.hud.show") private var showHud = true
+    @AppStorage("qlink.mouse.btns") private var showMouseButtons = true
 
     @State private var currentUser: AccountUser?
     @State private var devices: [AccountDevice] = []
@@ -75,7 +75,8 @@ struct RemoteDesktopView: View {
                             title: activeTargetName,
                             viewOnly: remoteStore.viewOnly,
                             muteOverride: !remoteStore.soundEnabled,
-                            forceRelayOverride: useRelay
+                            forceRelayOverride: useRelay,
+                            preserveAssistCode: true
                         )
                     },
                     onExit: { exitRemoteSession() }
@@ -510,7 +511,8 @@ struct RemoteDesktopView: View {
         viewOnly: Bool,
         muteOverride: Bool? = nil,
         forceRelayOverride: Bool? = nil,
-        assistCode: String? = nil
+        assistCode: String? = nil,
+        preserveAssistCode: Bool = false
     ) {
         let hub = hubHttp
         let tok = authToken
@@ -518,7 +520,7 @@ struct RemoteDesktopView: View {
         let ctrlName = localDeviceDisplayName
 
         Task {
-            if !tok.isEmpty && !ctrlId.isEmpty {
+            if !preserveAssistCode && !tok.isEmpty && !ctrlId.isEmpty {
                 let lease = await HubAccountClient.controlSession(
                     hubHttp: hub,
                     token: tok,
@@ -543,7 +545,10 @@ struct RemoteDesktopView: View {
             let muted = muteOverride ?? defaultMuted
             audioMuted = muted
             bridge.audioOutputMuted = muted
-            bridge.setAssistCode(assistCode ?? "")
+            if !preserveAssistCode {
+                bridge.setAssistCode(assistCode ?? "")
+            }
+            remoteStore.syncPrefsFromDefaults()
             remoteStore.viewOnly = viewOnly
             remoteStore.soundEnabled = !muted
             remoteStore.forceRelayBoost = effectiveRelay
@@ -611,6 +616,7 @@ struct RemoteDesktopView: View {
         bridge.videoController.flush()
         UIApplication.shared.isIdleTimerDisabled = false
         sessionRelayBoost = false
+        remoteStore.forceRelayBoost = false
         activeTargetId = nil
     }
 
@@ -2663,48 +2669,87 @@ private struct IOSProfileTab: View {
     @State private var editingPersonalInfo = false
     @State private var bioDraft = ""
     @State private var avatarDraft = ""
+    @State private var cacheSizeText = "计算中..."
+    @State private var showLogoutConfirm = false
+    @AppStorage("qlink.fps") private var prefTargetFps = 60
+    @AppStorage("qlink.quality.preset") private var prefQualityPreset = 0
+    @AppStorage("qlink.truecolor") private var prefTrueColor = false
+    @AppStorage("qlink.sec.clip") private var prefClipboardSync = true
     private let avatarPresets = ["", "🚀", "💻", "🎮", "⚡", "🌟", "🦊", "🐱", "🎨"]
+
+    private var prefQualityLabel: String {
+        switch prefQualityPreset {
+        case 1: return "流畅"
+        case 2: return "高清"
+        case 3: return "原画"
+        default: return "自动"
+        }
+    }
+
+    private func computeCacheSize() {
+        DispatchQueue.global(qos: .utility).async {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory
+            var total: UInt64 = 0
+            if let enumerator = fm.enumerator(at: tmp, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) {
+                for case let url as URL in enumerator {
+                    if let sz = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                        total += UInt64(max(0, sz))
+                    }
+                }
+            }
+            let mb = Double(total) / (1024.0 * 1024.0)
+            let formatted = mb < 0.1 ? "0.0 MB" : String(format: "%.1f MB", mb)
+            DispatchQueue.main.async {
+                cacheSizeText = formatted
+            }
+        }
+    }
+
+    private func clearTempCache() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory
+            if let items = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) {
+                for item in items {
+                    try? fm.removeItem(at: item)
+                }
+            }
+            DispatchQueue.main.async {
+                cacheSizeText = "0.0 MB"
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                onToast("已清理临时缓存")
+            }
+        }
+    }
 
     var body: some View {
         ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("我的")
-                    .font(.system(size: 28, weight: .bold))
-                    .foregroundStyle(qTextPrimary)
-                    .padding(.top, 8)
-
-                // Compact Hero Profile Card (Req 12: Edit Personal Info replacing QR Scan button)
-                HStack(spacing: 13) {
-                    if let av = user?.avatar, !av.isEmpty {
-                        ZStack {
-                            Circle()
-                                .fill(LinearGradient(colors: [qBrandBlue, Color.indigo], startPoint: .topLeading, endPoint: .bottomTrailing))
-                            Text(av).font(.system(size: 24))
-                        }
-                        .frame(width: 50, height: 50)
-                    } else {
-                        QlinkLogoView(size: 50)
-                    }
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text(displayName.isEmpty ? "Qlink" : displayName)
-                                .font(.headline.weight(.bold))
-                                .foregroundStyle(qTextPrimary)
-                            if user?.isAdminAccount == true {
-                                Text("管理员")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(qBrandBlue)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(qBrandBlueSoft, in: Capsule())
-                            }
-                        }
-                        Text(user?.bio?.isEmpty == false ? user!.bio! : username)
-                            .font(.caption)
-                            .foregroundStyle(qTextSecondary)
-                            .lineLimit(1)
-                    }
+            VStack(spacing: 16) {
+                // Top-right Apple-style floating "编辑" capsule button (matching Image 2)
+                HStack {
                     Spacer()
+                    Button {
+                        displayDraft = displayName
+                        bioDraft = user?.bio ?? ""
+                        avatarDraft = user?.avatar ?? ""
+                        editingPersonalInfo = true
+                        showPersonalInfoSheet = true
+                    } label: {
+                        Text("编辑")
+                            .font(.system(size: 14.5, weight: .medium))
+                            .foregroundStyle(qTextPrimary)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 8)
+                            .background(Color.white, in: Capsule())
+                            .shadow(color: Color.black.opacity(0.05), radius: 8, y: 2)
+                    }
+                    .buttonStyle(AppleSpringButtonStyle())
+                }
+                .padding(.top, 6)
+
+                // Centered Hero Avatar + Name + Email + Role Badge (exact Image 2 hierarchy)
+                VStack(spacing: 10) {
                     Button {
                         displayDraft = displayName
                         bioDraft = user?.bio ?? ""
@@ -2712,33 +2757,48 @@ private struct IOSProfileTab: View {
                         editingPersonalInfo = false
                         showPersonalInfoSheet = true
                     } label: {
-                        Label("编辑资料", systemImage: "pencil")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(qBrandBlue)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(qBrandBlueSoft, in: Capsule())
+                        ZStack {
+                            Circle()
+                                .fill(Color.white)
+                                .frame(width: 92, height: 92)
+                                .shadow(color: Color.black.opacity(0.08), radius: 16, y: 6)
+                            if let av = user?.avatar, !av.isEmpty {
+                                Text(av).font(.system(size: 42))
+                            } else {
+                                QlinkLogoView(size: 62)
+                            }
+                        }
                     }
                     .buttonStyle(AppleSpringButtonStyle())
-                }
-                .padding(16)
-                .background(Color.white, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .shadow(color: Color.black.opacity(0.03), radius: 8, y: 2)
-                .onTapGesture {
-                    displayDraft = displayName
-                    bioDraft = user?.bio ?? ""
-                    avatarDraft = user?.avatar ?? ""
-                    editingPersonalInfo = false
-                    showPersonalInfoSheet = true
-                }
 
-                // Folded Section 1: 账号与安全
+                    Text(displayName.isEmpty ? "Qlink" : displayName)
+                        .font(.system(size: 26, weight: .bold, design: .rounded))
+                        .foregroundStyle(qTextPrimary)
+                        .padding(.top, 2)
+
+                    HStack(spacing: 8) {
+                        Text(user?.bio?.isEmpty == false ? user!.bio! : username)
+                            .font(.system(size: 14))
+                            .foregroundStyle(qTextSecondary)
+                            .lineLimit(1)
+                        Text(user?.isAdminAccount == true ? "管理员" : "个人版")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(user?.isAdminAccount == true ? Color(red: 0.25, green: 0.34, blue: 0.48) : qTextSecondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color(red: 0.91, green: 0.93, blue: 0.96), in: Capsule())
+                    }
+                }
+                .padding(.bottom, 6)
+
+                // Card 1: 账号与安全 (single clean Apple card matching Image 2)
                 accordionCard(
                     id: "account",
-                    icon: "person.badge.shield.checkmark.fill",
-                    iconBg: Color(red: 0.0, green: 0.478, blue: 1.0),
+                    icon: "person.badge.shield.checkmark",
+                    iconBg: Color(red: 0.94, green: 0.95, blue: 0.97),
                     title: "账号与安全",
-                    subtitle: (user?.phone_verified == true || user?.email_verified == true) ? "已绑定验证" : "昵称、手机、邮箱与密码"
+                    subtitle: (user?.phone_verified == true || user?.email_verified == true) ? "已绑定验证" : "昵称、手机、邮箱与密码",
+                    inlineTrailingValue: (user?.phone_verified == true || user?.email_verified == true) ? "已绑定验证" : nil
                 ) {
                     VStack(spacing: 12) {
                         Button {
@@ -2947,123 +3007,287 @@ private struct IOSProfileTab: View {
                     }
                 }
 
-                // Folded Section 2: 远控偏好
-                accordionCard(
-                    id: "prefs",
-                    icon: "slider.horizontal.3",
-                    iconBg: Color(red: 0.20, green: 0.78, blue: 0.35),
-                    title: "远控偏好",
-                    subtitle: "网络显示、虚拟鼠标与声音"
-                ) {
-                    VStack(spacing: 10) {
-                        Toggle("显示详细网络状态", isOn: $showHud).font(.subheadline).tint(qBrandBlue)
-                        Divider()
-                        Toggle("显示虚拟鼠标按键", isOn: $showMouseButtons).font(.subheadline).tint(qBrandBlue)
-                        Divider()
-                        Toggle("默认静音进入", isOn: $defaultMuted).font(.subheadline).tint(qBrandBlue)
-                        Divider()
-                        Toggle("保持屏幕常亮", isOn: $keepScreenAwake).font(.subheadline).tint(qBrandBlue)
+                // Card 2: Core Remote Preferences & Quality & Network (Grouped Apple Card matching Image 2)
+                VStack(spacing: 0) {
+                    groupedAccordionRow(
+                        id: "prefs",
+                        icon: "slider.horizontal.3",
+                        title: "远控偏好",
+                        subtitle: "网络显示、虚拟鼠标与声音"
+                    ) {
+                        VStack(spacing: 10) {
+                            Toggle("显示详细网络状态", isOn: $showHud).font(.subheadline).tint(qBrandBlue)
+                            Divider()
+                            Toggle("显示虚拟鼠标按键", isOn: $showMouseButtons).font(.subheadline).tint(qBrandBlue)
+                            Divider()
+                            Toggle("默认静音进入", isOn: $defaultMuted).font(.subheadline).tint(qBrandBlue)
+                            Divider()
+                            Toggle("双向剪贴板同步", isOn: $prefClipboardSync).font(.subheadline).tint(qBrandBlue)
+                            Divider()
+                            Toggle("保持屏幕常亮", isOn: $keepScreenAwake).font(.subheadline).tint(qBrandBlue)
+                        }
+                    }
+
+                    Divider().padding(.leading, 64)
+
+                    groupedAccordionRow(
+                        id: "quality_preset",
+                        icon: "sparkles.tv",
+                        title: "画质与性能预设",
+                        subtitle: "\(prefQualityLabel)画质 · \(prefTargetFps) FPS\(prefTrueColor ? " · 真彩" : "")"
+                    ) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("默认画质档位").font(.caption.weight(.medium)).foregroundStyle(qTextSecondary)
+                            Picker("默认画质", selection: $prefQualityPreset) {
+                                Text("自动").tag(0)
+                                Text("流畅").tag(1)
+                                Text("高清").tag(2)
+                                Text("原画").tag(3)
+                            }
+                            .pickerStyle(.segmented)
+
+                            Text("默认帧率上限").font(.caption.weight(.medium)).foregroundStyle(qTextSecondary)
+                            Picker("默认帧率", selection: $prefTargetFps) {
+                                Text("30帧").tag(30)
+                                Text("60帧").tag(60)
+                                Text("90帧").tag(90)
+                                Text("144帧").tag(144)
+                            }
+                            .pickerStyle(.segmented)
+
+                            Divider()
+                            Toggle("默认开启真彩模式 (4:4:4)", isOn: $prefTrueColor)
+                                .font(.subheadline)
+                                .tint(qBrandBlue)
+                            Text("预设将在下次发起远程控制时自动生效，会话内也可随时在工具栏调整。")
+                                .font(.caption2)
+                                .foregroundStyle(qTextSecondary)
+                        }
+                    }
+
+                    Divider().padding(.leading, 64)
+
+                    groupedAccordionRow(
+                        id: "network",
+                        icon: "globe",
+                        title: "网络与本机",
+                        subtitle: health != nil ? "节点在线 · \(health!.latencyMs) ms" : "直连与 P2P 优先"
+                    ) {
+                        VStack(alignment: .leading, spacing: 11) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("服务器节点").font(.subheadline).foregroundStyle(qTextPrimary)
+                                    if let health {
+                                        Text("在线 · \(health.latencyMs) ms").font(.caption).foregroundStyle(Color(red: 0.08, green: 0.50, blue: 0.24))
+                                    } else if user?.isAdminAccount != true {
+                                        Text("官方加速节点 · P2P 优先").font(.caption).foregroundStyle(qTextSecondary)
+                                    }
+                                }
+                                Spacer()
+                                Button("测速") {
+                                    Task {
+                                        do {
+                                            let h = try await HubAccountClient.health(hubHttp: hubHttp)
+                                            health = h
+                                            onToast("节点在线，延迟 \(h.latencyMs) ms")
+                                        } catch { onToast("节点连接失败") }
+                                    }
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(qBrandBlue)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(qBrandBlueSoft, in: Capsule())
+
+                                // Req 9: Only administrator (3347567186@qq.com) can view or modify server node URL
+                                if user?.isAdminAccount == true {
+                                    Button(serverOpen ? "收起" : "编辑") {
+                                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { serverOpen.toggle() }
+                                    }
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(qTextSecondary)
+                                }
+                            }
+
+                            if serverOpen && user?.isAdminAccount == true {
+                                TextField("https://8.156.41.13", text: $serverDraft)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .padding(10)
+                                    .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 10))
+                                HStack {
+                                    Button("默认") { serverDraft = HubAccountClient.defaultHubHttp }
+                                        .font(.caption)
+                                        .foregroundStyle(qBrandBlue)
+                                    Spacer()
+                                    Button("保存") {
+                                        hubHttp = serverDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        withAnimation { serverOpen = false }
+                                        onSavedHub()
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 7)
+                                    .background(qBrandBlue, in: Capsule())
+                                }
+                            }
+
+                            Divider()
+                            row("本机名称", UIDevice.current.name)
+                            Divider()
+                            Button {
+                                if !localDeviceId.isEmpty {
+                                    UIPasteboard.general.string = localDeviceId
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    onToast("已复制设备标识")
+                                }
+                            } label: {
+                                row("设备标识", localDeviceId.isEmpty ? "---" : localDeviceId)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 }
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
 
-                // Folded Section 3: 网络与本机
-                accordionCard(
-                    id: "network",
-                    icon: "network",
-                    iconBg: Color(red: 0.35, green: 0.34, blue: 0.84),
-                    title: "网络与本机",
-                    subtitle: health != nil ? "节点在线 · \(health!.latencyMs) ms" : "直连与 P2P 优先"
-                ) {
-                    VStack(alignment: .leading, spacing: 11) {
-                        HStack {
+                // Card 3: Mobile Utilities (QR Auth / Touch Guide / Cache / About)
+                VStack(spacing: 0) {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        onScanQr()
+                    } label: {
+                        HStack(spacing: 14) {
+                            Image(systemName: "qrcode.viewfinder")
+                                .font(.system(size: 16.5, weight: .medium))
+                                .foregroundStyle(qTextPrimary)
+                                .frame(width: 38, height: 38)
+                                .background(Color(red: 0.94, green: 0.95, blue: 0.97), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("服务器节点").font(.subheadline).foregroundStyle(qTextPrimary)
-                                if let health {
-                                    Text("在线 · \(health.latencyMs) ms").font(.caption).foregroundStyle(Color(red: 0.08, green: 0.50, blue: 0.24))
-                                } else if user?.isAdminAccount != true {
-                                    Text("官方加速节点").font(.caption).foregroundStyle(qTextSecondary)
-                                }
+                                Text("扫码授权登录")
+                                    .font(.system(size: 15.5, weight: .semibold))
+                                    .foregroundStyle(qTextPrimary)
+                                Text("快速扫描电脑端二维码完成安全登录")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(qTextSecondary)
                             }
                             Spacer()
-                            Button("测速") {
-                                Task {
-                                    do {
-                                        let h = try await HubAccountClient.health(hubHttp: hubHttp)
-                                        health = h
-                                        onToast("延迟 \(h.latencyMs) ms")
-                                    } catch { onToast("连接失败") }
-                                }
-                            }
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(qBrandBlue)
-                            // Req 9: Only administrator (3347567186@qq.com) can view or modify server node URL
-                            if user?.isAdminAccount == true {
-                                Button(serverOpen ? "收起" : "编辑") {
-                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { serverOpen.toggle() }
-                                }
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(qTextSecondary)
-                            }
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(Color(white: 0.68))
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
 
-                        if serverOpen && user?.isAdminAccount == true {
-                            TextField("https://8.156.41.13", text: $serverDraft)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .padding(10)
-                                .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 10))
-                            HStack {
-                                Button("默认") { serverDraft = HubAccountClient.defaultHubHttp }
+                    Divider().padding(.leading, 64)
+
+                    groupedAccordionRow(
+                        id: "gestures",
+                        icon: "hand.point.up.left",
+                        title: "操控与手势指南",
+                        subtitle: "单指点击、双指右键、双指缩放与滚动"
+                    ) {
+                        VStack(alignment: .leading, spacing: 9) {
+                            row("单指轻点", "鼠标左键单击")
+                            Divider()
+                            row("双指轻点 / 长按", "鼠标右键菜单")
+                            Divider()
+                            row("双指上下滑动", "页面平滑滚轮")
+                            Divider()
+                            row("双指捏合", "自由缩放远端画面")
+                            Divider()
+                            row("画质 → 使用中转改善网络", "优先辅助 P2P 打洞提速，仅本局生效")
+                        }
+                    }
+
+                    Divider().padding(.leading, 64)
+
+                    groupedAccordionRow(
+                        id: "storage",
+                        icon: "internaldrive",
+                        title: "缓存与存储管理",
+                        subtitle: "临时下载与运行缓存",
+                        inlineTrailingValue: cacheSizeText
+                    ) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("临时文件占用：\(cacheSizeText)")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(qTextPrimary)
+                                Text("清理不会影响账号登录状态与远控偏好设置。")
                                     .font(.caption)
-                                    .foregroundStyle(qBrandBlue)
-                                Spacer()
-                                Button("保存") {
-                                    hubHttp = serverDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    withAnimation { serverOpen = false }
-                                    onSavedHub()
-                                }
+                                    .foregroundStyle(qTextSecondary)
+                            }
+                            Spacer()
+                            Button("一键清理") { clearTempCache() }
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 14)
-                                .padding(.vertical, 7)
+                                .padding(.vertical, 8)
                                 .background(qBrandBlue, in: Capsule())
-                            }
                         }
+                    }
 
-                        Divider()
-                        row("本机名称", UIDevice.current.name)
-                        Divider()
-                        Button {
-                            if !localDeviceId.isEmpty {
-                                UIPasteboard.general.string = localDeviceId
-                                onToast("已复制设备标识")
-                            }
-                        } label: {
-                            row("设备标识", localDeviceId.isEmpty ? "---" : localDeviceId)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(Rectangle())
+                    Divider().padding(.leading, 64)
+
+                    groupedAccordionRow(
+                        id: "about",
+                        icon: "info.circle",
+                        title: "关于 Qlink",
+                        subtitle: "端到端加密 · QUIC + RS-FEC 低延迟引擎",
+                        inlineTrailingValue: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.4")"
+                    ) {
+                        VStack(alignment: .leading, spacing: 9) {
+                            row("客户端版本", "iOS v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.4")")
+                            Divider()
+                            row("系统环境", "iOS \(UIDevice.current.systemVersion)")
+                            Divider()
+                            row("加密协议", "Ed25519 + TLS 1.3 QUIC")
+                            Divider()
+                            row("网络架构", "LAN / IPv6 / P2P 打洞 / 中转热备")
                         }
-                        .buttonStyle(.plain)
                     }
                 }
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
 
-                // Single Clean Logout Button
-                Button(action: onLogout) {
+                // Independent Clean Logout Capsule Card (matching Image 2)
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    showLogoutConfirm = true
+                } label: {
                     Text("退出登录")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Color.red)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.78, green: 0.22, blue: 0.20))
                         .frame(maxWidth: .infinity)
-                        .frame(height: 48)
-                        .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .shadow(color: Color.black.opacity(0.03), radius: 6, y: 2)
+                        .frame(height: 54)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
                 }
                 .buttonStyle(AppleSpringButtonStyle())
                 .padding(.top, 2)
             }
             .padding(.horizontal, 18)
-            .padding(.bottom, 24)
+            .padding(.bottom, 28)
         }
-        .onAppear { serverDraft = hubHttp }
+        .onAppear {
+            serverDraft = hubHttp
+            computeCacheSize()
+        }
+        .confirmationDialog("确认退出当前账号？", isPresented: $showLogoutConfirm, titleVisibility: .visible) {
+            Button("退出登录", role: .destructive, action: onLogout)
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("退出后需要重新登录账号才能访问设备列表与远程协助。")
+        }
         .sheet(isPresented: $showPersonalInfoSheet) {
             NavigationView {
                 List {
@@ -3263,38 +3487,48 @@ private struct IOSProfileTab: View {
         iconBg: Color,
         title: String,
         subtitle: String,
+        inlineTrailingValue: String? = nil,
         @ViewBuilder content: () -> Content
     ) -> some View {
         let isOpen = openSection == id
         VStack(spacing: 0) {
             Button {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                withAnimation(.easeInOut(duration: 0.24)) {
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
                     openSection = isOpen ? nil : id
                 }
             } label: {
-                HStack(spacing: 12) {
+                HStack(spacing: 14) {
                     Image(systemName: icon)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 32, height: 32)
-                        .background(iconBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .font(.system(size: 16.5, weight: .medium))
+                        .foregroundStyle(qTextPrimary)
+                        .frame(width: 38, height: 38)
+                        .background(iconBg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                     VStack(alignment: .leading, spacing: 2) {
                         Text(title)
-                            .font(.subheadline.weight(.semibold))
+                            .font(.system(size: 15.5, weight: .semibold))
                             .foregroundStyle(qTextPrimary)
-                        Text(subtitle)
-                            .font(.caption)
+                        if inlineTrailingValue == nil {
+                            Text(subtitle)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(qTextSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    if let val = inlineTrailingValue {
+                        Text(val)
+                            .font(.system(size: 14))
                             .foregroundStyle(qTextSecondary)
                             .lineLimit(1)
                     }
-                    Spacer(minLength: 8)
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(qTextSecondary)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(Color(white: 0.68))
                         .rotationEffect(.degrees(isOpen ? 90 : 0))
                 }
-                .padding(15)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
@@ -3302,16 +3536,78 @@ private struct IOSProfileTab: View {
 
             if isOpen {
                 VStack(spacing: 0) {
-                    Divider().padding(.horizontal, 15)
+                    Divider().padding(.horizontal, 16)
                     content()
-                        .padding(15)
+                        .padding(16)
                 }
-                .transition(.opacity)
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .shadow(color: Color.black.opacity(0.03), radius: 8, y: 2)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+    }
+
+    @ViewBuilder
+    private func groupedAccordionRow<Content: View>(
+        id: String,
+        icon: String,
+        title: String,
+        subtitle: String,
+        inlineTrailingValue: String? = nil,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        let isOpen = openSection == id
+        VStack(spacing: 0) {
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                    openSection = isOpen ? nil : id
+                }
+            } label: {
+                HStack(spacing: 14) {
+                    Image(systemName: icon)
+                        .font(.system(size: 16.5, weight: .medium))
+                        .foregroundStyle(qTextPrimary)
+                        .frame(width: 38, height: 38)
+                        .background(Color(red: 0.94, green: 0.95, blue: 0.97), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .foregroundStyle(qTextPrimary)
+                        Text(subtitle)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(qTextSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 8)
+                    if let val = inlineTrailingValue {
+                        Text(val)
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(qTextSecondary)
+                            .lineLimit(1)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(Color(white: 0.68))
+                        .rotationEffect(.degrees(isOpen ? 90 : 0))
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isOpen {
+                VStack(spacing: 0) {
+                    Divider().padding(.horizontal, 16)
+                    content()
+                        .padding(16)
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
     }
 
     private func row(_ k: String, _ v: String) -> some View {

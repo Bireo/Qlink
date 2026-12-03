@@ -212,6 +212,17 @@ final class RemoteSessionStore: ObservableObject {
         }
     }
 
+    /// Re-reads user-configured defaults (e.g. modified in the "我的" tab before launching a session).
+    func syncPrefsFromDefaults() {
+        let savedFps = defaults.integer(forKey: "qlink.fps")
+        targetFps = savedFps > 0 ? savedFps : 60
+        qualityPreset = IOSQualityPreset(rawValue: defaults.integer(forKey: "qlink.quality.preset")) ?? .auto
+        trueColor444 = defaults.bool(forKey: "qlink.truecolor")
+        clipboardSyncEnabled = defaults.object(forKey: "qlink.sec.clip") as? Bool ?? true
+        showDesktopNetworkHud = defaults.object(forKey: "qlink.hud.show") as? Bool ?? true
+        showMouseButtons = defaults.object(forKey: "qlink.mouse.btns") as? Bool ?? true
+    }
+
     var effectiveBitrateKbps: Int {
         customBitrateMode ? Int(customBitrateKbps) : qualityPreset.bitrateKbps
     }

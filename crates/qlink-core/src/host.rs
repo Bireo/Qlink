@@ -9,7 +9,7 @@ use anyhow::{anyhow, Result};
 use qlink_media::fec::{encode_frame, FrameMeta};
 use qlink_media::governor::{auto_ceiling_for, Governor, GovernorDecision};
 use qlink_net::connector::{
-    gather_candidates_with_report, race_free_first_with_nat, RouteKind, WonPath,
+    gather_candidates_with_report, race_free_first_with_assist, RouteKind, WonPath,
 };
 use qlink_net::identity::DeviceIdentity;
 use qlink_net::mux::{
@@ -27,7 +27,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 struct WsRelayCleanupGuard {
     ws_relays: Arc<Mutex<HashMap<String, mpsc::Sender<Vec<u8>>>>>,
@@ -65,15 +65,45 @@ pub struct HostPeer {
     control_tx: mpsc::Sender<ControlMessage>,
     control_rx: mpsc::Receiver<ControlMessage>,
     mic_rx: mpsc::Receiver<crate::viewer::AudioDatagram>,
-    fast_mouse_rx: mpsc::Receiver<(f32, f32)>,
+    fast_mouse_rx: watch::Receiver<Option<(u32, f32, f32)>>,
     governor: Arc<Mutex<Governor>>,
     fec_ratio: Arc<Mutex<f32>>,
     idr_requested: Arc<std::sync::atomic::AtomicBool>,
     pacing_bitrate_kbps: Arc<AtomicU32>,
     pacing_fps: Arc<AtomicU32>,
+    last_idr_state: Arc<Mutex<Option<(Instant, usize)>>>,
 }
 
 const QUIC_DGRAM_SEND_BUF_BYTES: usize = 1024 * 1024;
+
+fn compute_backlog_limit(
+    route: RouteKind,
+    hotspot_link: bool,
+    kbps: u32,
+    fps: u32,
+    last_idr: Option<(Instant, usize)>,
+    now: Instant,
+) -> usize {
+    let base = if route == RouteKind::LanDirect {
+        320 * 1024
+    } else {
+        // 30 ms of wire bitrate = kbps * 125 B/s * 0.030 s = kbps * 30 / 8 bytes
+        let dynamic_30ms = ((kbps as usize).saturating_mul(30) / 8).clamp(64 * 1024, 224 * 1024);
+        match route {
+            RouteKind::RelayBackup => dynamic_30ms.min(128 * 1024),
+            _ if hotspot_link => dynamic_30ms.min(160 * 1024),
+            _ => dynamic_30ms,
+        }
+    };
+    let fps_clamped = fps.clamp(15, 144) as u64;
+    let grace = Duration::from_millis(((2000 / fps_clamped).clamp(25, 80)) as u64);
+    if let Some((idr_at, idr_bytes)) = last_idr {
+        if now.saturating_duration_since(idr_at) <= grace {
+            return base.max(idr_bytes.saturating_add(64 * 1024)).min(512 * 1024);
+        }
+    }
+    base
+}
 
 #[derive(Clone)]
 pub struct HostVideoSender {
@@ -83,6 +113,7 @@ pub struct HostVideoSender {
     hotspot_link: bool,
     pacing_bitrate_kbps: Arc<AtomicU32>,
     pacing_fps: Arc<AtomicU32>,
+    last_idr_state: Arc<Mutex<Option<(Instant, usize)>>>,
 }
 
 impl HostVideoSender {
@@ -95,20 +126,15 @@ impl HostVideoSender {
     }
 
     /// Bytes queued in the QUIC datagram send buffer beyond which delta frames are dropped whole
-    /// (the caller then forces an IDR). Dynamic <= 25ms bufferbloat ceiling on non-LAN links keeps
-    /// cross-network P2P latency pinned near physical RTT instead of bloating to 80–150ms!
+    /// (the caller then forces an IDR).
+    ///
+    /// Includes a short post-IDR grace allowance (`<= 2` frame intervals) sized to the IDR just sent,
+    /// eliminating the self-oscillating "IDR fills backlog -> P1 dropped -> immediate new IDR" storm!
     fn backlog_limit(&self) -> usize {
-        if self.route == RouteKind::LanDirect {
-            return 320 * 1024;
-        }
-        let kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed) as usize;
-        // 25 ms of wire bitrate = kbps * 125 B/s * 0.025 s = kbps * 25 / 8 bytes
-        let dynamic_25ms = (kbps.saturating_mul(25) / 8).clamp(48 * 1024, 144 * 1024);
-        match self.route {
-            RouteKind::RelayBackup => dynamic_25ms.min(96 * 1024),
-            _ if self.hotspot_link => dynamic_25ms.min(112 * 1024),
-            _ => dynamic_25ms,
-        }
+        let kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
+        let fps = self.pacing_fps.load(AtomicOrdering::Relaxed);
+        let last_idr = self.last_idr_state.lock().ok().and_then(|g| *g);
+        compute_backlog_limit(self.route, self.hotspot_link, kbps, fps, last_idr, Instant::now())
     }
 
     /// Returns `Ok(0)` when the frame was skipped (send backlog or PMTU dip); caller must force an IDR.
@@ -130,9 +156,14 @@ impl HostVideoSender {
         };
         let shards = encode_frame(frame, meta, ratio).map_err(|e| anyhow!(e))?;
         let count = shards.len();
+        let wire_bytes: usize = shards.iter().map(|s| s.len()).sum();
 
-        if self.route == RouteKind::LanDirect {
-            // LAN Wi-Fi cooperative pacing: zero timer sleeps, 32-shard (~35 KB) micro-bursts
+        let rtt_ms = self.conn.rtt().as_secs_f64() * 1000.0;
+        let low_rtt_direct = self.route == RouteKind::LanDirect
+            || (self.route != RouteKind::RelayBackup && !self.hotspot_link && rtt_ms < 15.0);
+
+        if low_rtt_direct {
+            // LAN & low-RTT direct P2P: zero timer sleeps, 32-shard (~35 KB) cooperative yields
             let burst = 32usize;
             for (idx, shard) in shards.into_iter().enumerate() {
                 match self.conn.send_datagram(shard) {
@@ -144,31 +175,40 @@ impl HostVideoSender {
                     tokio::task::yield_now().await;
                 }
             }
+            if meta.keyframe {
+                if let Ok(mut g) = self.last_idr_state.lock() {
+                    *g = Some((Instant::now(), wire_bytes));
+                }
+            }
             return Ok(count);
         }
 
-        // Cross-network P2P / IPv6 / Hotspot / Relay: true time-dispersed pacing!
-        // Spreads large IDR / high-bitrate frames smoothly over <= 65% of a frame interval so
-        // home ONT / 5G uplink buffers never overflow into +50ms bufferbloat or IDR loss spirals.
+        // Cross-network P2P / Hotspot / Relay: deadline-capped time-dispersed pacing!
+        // Strictly caps total per-frame pacing overhead to <= 8ms (never lets Windows tokio timer
+        // granularity inflate a single frame into a 50-200ms stall that triggers IDR storms!).
         let fps = self.pacing_fps.load(AtomicOrdering::Relaxed).clamp(15, 144) as u64;
         let frame_ms = (1000 / fps).max(6);
         let max_spread_ms = if meta.keyframe {
-            frame_ms.clamp(8, 16)
+            (frame_ms / 2).clamp(4, 8)
         } else {
-            (frame_ms / 2).clamp(1, 5)
+            (frame_ms / 4).clamp(1, 4)
         };
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(max_spread_ms);
         let chunk = if self.hotspot_link || self.route == RouteKind::RelayBackup {
-            8usize
+            10usize
         } else {
-            12usize
+            16usize
         };
         let total_chunks = count.div_ceil(chunk);
-        let sleep_every_chunks = if total_chunks > 1 {
-            ((total_chunks as u64).div_ceil(max_spread_ms)).max(1) as usize
+        let mut sleeps_done = 0u32;
+        // Cap OS timer sleeps to at most 2 per keyframe / 1 per delta frame so timer overshoot can't compound.
+        let max_sleeps = if meta.keyframe { 2u32 } else { 1u32 };
+        let sleep_step = if total_chunks > 1 {
+            total_chunks.div_ceil(usize::try_from(max_sleeps + 1).unwrap_or(2)).max(1)
         } else {
             usize::MAX
         };
-        let mut sleeps_done = 0u64;
         for (idx, shard) in shards.into_iter().enumerate() {
             match self.conn.send_datagram(shard) {
                 Ok(()) => {}
@@ -176,13 +216,23 @@ impl HostVideoSender {
                 Err(e) => return Err(anyhow!(e)),
             }
             if count > chunk && (idx + 1) % chunk == 0 && idx + 1 < count {
+                let now = Instant::now();
                 let chunk_no = (idx + 1) / chunk;
-                if chunk_no % sleep_every_chunks == 0 && sleeps_done < max_spread_ms {
+                if now < deadline
+                    && sleeps_done < max_sleeps
+                    && chunk_no % sleep_step == 0
+                    && deadline.saturating_duration_since(now) >= Duration::from_millis(2)
+                {
                     sleeps_done += 1;
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 } else {
                     tokio::task::yield_now().await;
                 }
+            }
+        }
+        if meta.keyframe {
+            if let Ok(mut g) = self.last_idr_state.lock() {
+                *g = Some((Instant::now(), wire_bytes));
             }
         }
         Ok(count)
@@ -198,12 +248,14 @@ impl HostPeer {
             hotspot_link: self.path.hotspot_link,
             pacing_bitrate_kbps: self.pacing_bitrate_kbps.clone(),
             pacing_fps: self.pacing_fps.clone(),
+            last_idr_state: self.last_idr_state.clone(),
         }
     }
 
-    /// Takes ownership of the 0-RTT unreliable absolute mouse datagram receiver (`0x23`).
-    pub fn take_fast_mouse_rx(&mut self) -> mpsc::Receiver<(f32, f32)> {
-        let (_tx, dummy) = mpsc::channel(1);
+    /// Takes ownership of the 0-RTT unreliable absolute mouse datagram receiver (`0x23`),
+    /// backed by a latest-wins `watch` channel carrying `(seq, x, y)` so newest motion is NEVER dropped.
+    pub fn take_fast_mouse_rx(&mut self) -> watch::Receiver<Option<(u32, f32, f32)>> {
+        let (_tx, dummy) = watch::channel(None);
         std::mem::replace(&mut self.fast_mouse_rx, dummy)
     }
 
@@ -601,14 +653,22 @@ async fn accept_peer_session(
             RaceDone(WonPath),
         }
         let outcome = {
-            let race_fut = race_free_first_with_nat(
+            // Mirror Viewer's Relay-Assisted P2P mode symmetrically so BOTH ends launch
+            // 0ms port prediction + 60ms Birthday-Attack multi-socket punching in lockstep!
+            let effective_grace = if req.relay_assist && !req.force_relay {
+                p2p_grace.max(Duration::from_millis(4500))
+            } else {
+                p2p_grace
+            };
+            let race_fut = race_free_first_with_assist(
                 &mux_handle,
                 &mut channels.probe_rx,
                 probe_key,
                 &req.candidates,
                 relay_grant.as_ref(),
                 req.force_relay,
-                p2p_grace,
+                req.relay_assist && !req.force_relay,
+                effective_grace,
                 cand_report.nat_type,
             );
             tokio::pin!(race_fut);
@@ -747,7 +807,7 @@ async fn accept_peer_session(
     let (out_tx, mut out_rx) = mpsc::channel::<ControlMessage>(128);
     let (in_tx, in_rx) = mpsc::channel::<ControlMessage>(256);
     let (mic_tx, mic_rx) = mpsc::channel::<crate::viewer::AudioDatagram>(64);
-    let (fast_mouse_tx, fast_mouse_rx) = mpsc::channel::<(f32, f32)>(4);
+    let (fast_mouse_tx, fast_mouse_rx) = watch::channel::<Option<(u32, f32, f32)>>(None);
     let idr_requested = Arc::new(std::sync::atomic::AtomicBool::new(true));
 
     // Bidirectional incoming QUIC Datagram receiver:
@@ -764,7 +824,8 @@ async fn accept_peer_session(
                 };
                 if is_newer {
                     last_mouse_seq = Some(m.seq);
-                    let _ = fast_mouse_tx.try_send((m.x, m.y));
+                    // Latest-wins overwrite: NEVER drops newest coordinates when receiver is busy!
+                    let _ = fast_mouse_tx.send(Some((m.seq, m.x, m.y)));
                 }
                 continue;
             }
@@ -839,6 +900,7 @@ async fn accept_peer_session(
         idr_requested,
         pacing_bitrate_kbps: Arc::new(AtomicU32::new(16_000)),
         pacing_fps: Arc::new(AtomicU32::new(60)),
+        last_idr_state: Arc::new(Mutex::new(None)),
     };
     let _ = peer_tx.send(peer).await;
     Ok(())
@@ -882,5 +944,34 @@ mod relay_negotiation_tests {
         let (tx, rx) = oneshot::channel();
         drop(tx);
         assert!(await_relay_grant(rx).await.is_err());
+    }
+
+    #[test]
+    fn red_team_post_idr_backlog_grace_prevents_self_oscillating_idr_storm() {
+        let t0 = Instant::now();
+        // Normal cross-network P2P at 12 Mbps, 60fps: tight 30ms backlog ceiling (64 KiB floor)
+        let steady = compute_backlog_limit(RouteKind::Ipv4P2p, false, 12_000, 60, None, t0);
+        assert_eq!(steady, 64 * 1024);
+        // Right after emitting a 200 KiB IDR, P1 arriving 16ms later sees grace ceiling = 264 KiB
+        // so P1 is NOT dropped by the IDR's own in-flight bytes!
+        let during_grace = compute_backlog_limit(
+            RouteKind::Ipv4P2p,
+            false,
+            12_000,
+            60,
+            Some((t0, 200 * 1024)),
+            t0 + Duration::from_millis(16),
+        );
+        assert_eq!(during_grace, 264 * 1024);
+        // After grace window expires (2 frames @ 60fps = 33ms), tight low-latency ceiling resumes!
+        let after_grace = compute_backlog_limit(
+            RouteKind::Ipv4P2p,
+            false,
+            12_000,
+            60,
+            Some((t0, 200 * 1024)),
+            t0 + Duration::from_millis(60),
+        );
+        assert_eq!(after_grace, 64 * 1024);
     }
 }

@@ -166,14 +166,16 @@ const MEDIA_INITIAL_WINDOW: u64 = 256 * 1024;
 /// does not collapse its window on random (non-congestive) loss, which RS-FEC already covers.
 fn low_latency_transport() -> Result<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
-    transport.max_idle_timeout(Some(std::time::Duration::from_secs(20).try_into()?));
-    transport.keep_alive_interval(Some(std::time::Duration::from_secs(4)));
+    // 30s idle timeout + 2.5s keepalive prevents spurious disconnects across aggressive
+    // carrier CGNAT / Wi-Fi roaming / brief Windows sleep-resume jitter.
+    transport.max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into()?));
+    transport.keep_alive_interval(Some(std::time::Duration::from_millis(2500)));
     transport.initial_rtt(std::time::Duration::from_millis(20));
     transport.initial_mtu(1200);
     transport.min_mtu(1200);
     transport.mtu_discovery_config(None);
-    transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
-    transport.datagram_send_buffer_size(1024 * 1024);
+    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+    transport.datagram_send_buffer_size(2 * 1024 * 1024);
     let mut bbr = quinn::congestion::BbrConfig::default();
     bbr.initial_window(MEDIA_INITIAL_WINDOW);
     transport.congestion_controller_factory(Arc::new(bbr));

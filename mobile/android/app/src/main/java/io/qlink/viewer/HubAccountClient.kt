@@ -171,39 +171,58 @@ object HubAccountClient {
         token: String? = null,
     ): JSONObject = withContext(Dispatchers.IO) {
         val base = normalizeHttp(hubHttp)
-        val conn = try {
-            URL("$base$path").openConnection() as HttpURLConnection
-        } catch (_: Exception) {
-            throw RuntimeException("无效的服务器地址")
+        var lastError: Throwable? = null
+        for (attempt in 0 until 2) {
+            val conn = try {
+                URL("$base$path").openConnection() as HttpURLConnection
+            } catch (_: Exception) {
+                throw RuntimeException("无效的服务器地址")
+            }
+            try {
+                conn.requestMethod = method
+                conn.connectTimeout = 12_000
+                conn.readTimeout = 18_000
+                conn.setRequestProperty("Accept", "application/json")
+                if (!token.isNullOrBlank()) {
+                    conn.setRequestProperty("Authorization", "Bearer $token")
+                }
+                if (body != null) {
+                    conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    conn.doOutput = true
+                    OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
+                }
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val text = stream?.let { s -> BufferedReader(InputStreamReader(s, Charsets.UTF_8)).use { it.readText() } } ?: "{}"
+                val json = runCatching { JSONObject(text) }.getOrDefault(JSONObject())
+                if (code !in 200..299) {
+                    throw HubHttpException(code, json.optString("error", "请求失败 ($code)"))
+                }
+                return@withContext json
+            } catch (e: SocketTimeoutException) {
+                if (attempt == 0) {
+                    runCatching { Thread.sleep(400) }
+                    continue
+                }
+                lastError = RuntimeException("连接超时，请检查网络或稍后重试")
+                break
+            } catch (_: UnknownHostException) {
+                lastError = RuntimeException("无法连接服务器，请检查网络")
+                break
+            } catch (e: HubHttpException) {
+                throw e
+            } catch (e: Exception) {
+                if (attempt == 0) {
+                    runCatching { Thread.sleep(400) }
+                    continue
+                }
+                lastError = RuntimeException(e.message ?: "网络请求失败")
+                break
+            } finally {
+                runCatching { conn.disconnect() }
+            }
         }
-        try {
-            conn.requestMethod = method
-            conn.connectTimeout = 10_000
-            conn.readTimeout = 12_000
-            conn.setRequestProperty("Accept", "application/json")
-            if (!token.isNullOrBlank()) {
-                conn.setRequestProperty("Authorization", "Bearer $token")
-            }
-            if (body != null) {
-                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                conn.doOutput = true
-                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
-            }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.let { s -> BufferedReader(InputStreamReader(s, Charsets.UTF_8)).use { it.readText() } } ?: "{}"
-            val json = runCatching { JSONObject(text) }.getOrDefault(JSONObject())
-            if (code !in 200..299) {
-                throw HubHttpException(code, json.optString("error", "请求失败 ($code)"))
-            }
-            json
-        } catch (_: SocketTimeoutException) {
-            throw RuntimeException("连接超时，请稍后重试")
-        } catch (_: UnknownHostException) {
-            throw RuntimeException("无法连接服务器，请检查网络")
-        } finally {
-            runCatching { conn.disconnect() }
-        }
+        throw (lastError ?: RuntimeException("网络请求失败"))
     }
 
     suspend fun health(hubHttp: String): HubHealth {

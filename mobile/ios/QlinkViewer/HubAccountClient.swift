@@ -164,8 +164,9 @@ enum HubAccountClient {
         guard let url = URL(string: base + path) else {
             throw NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效的服务器地址"])
         }
-        var req = URLRequest(url: url, timeoutInterval: 15)
+        var req = URLRequest(url: url, timeoutInterval: 18)
         req.httpMethod = method
+        req.cachePolicy = .reloadIgnoringLocalCacheData
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if let token, !token.isEmpty {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -174,24 +175,37 @@ enum HubAccountClient {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
-        do {
-            let (data, response) = try await URLSession.shared.data(for: req)
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 500
-            if !(200...299).contains(status) {
-                let err = try? JSONDecoder().decode(ErrorPayload.self, from: data)
-                throw NSError(domain: "Qlink", code: status, userInfo: [NSLocalizedDescriptionKey: err?.error ?? "请求失败 (\(status))"])
+        var lastError: Error?
+        for attempt in 0..<2 {
+            do {
+                let (data, response) = try await URLSession.shared.data(for: req)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 500
+                if !(200...299).contains(status) {
+                    let err = try? JSONDecoder().decode(ErrorPayload.self, from: data)
+                    throw NSError(domain: "Qlink", code: status, userInfo: [NSLocalizedDescriptionKey: err?.error ?? "请求失败 (\(status))"])
+                }
+                return try JSONDecoder().decode(T.self, from: data)
+            } catch let e as URLError {
+                let retryable = attempt == 0 && (e.code == .timedOut || e.code == .networkConnectionLost || e.code == .cannotConnectToHost)
+                if retryable {
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    continue
+                }
+                let zh: String
+                switch e.code {
+                case .timedOut: zh = "连接超时，请检查网络或稍后重试"
+                case .notConnectedToInternet: zh = "当前无网络连接"
+                case .cannotFindHost, .cannotConnectToHost: zh = "无法连接服务器，请检查服务器地址"
+                default: zh = "网络请求失败"
+                }
+                lastError = NSError(domain: "Qlink", code: e.errorCode, userInfo: [NSLocalizedDescriptionKey: zh])
+                break
+            } catch {
+                lastError = error
+                break
             }
-            return try JSONDecoder().decode(T.self, from: data)
-        } catch let e as URLError {
-            let zh: String
-            switch e.code {
-            case .timedOut: zh = "连接超时，请稍后重试"
-            case .notConnectedToInternet: zh = "当前无网络连接"
-            case .cannotFindHost, .cannotConnectToHost: zh = "无法连接服务器"
-            default: zh = "网络请求失败"
-            }
-            throw NSError(domain: "Qlink", code: e.errorCode, userInfo: [NSLocalizedDescriptionKey: zh])
         }
+        throw lastError ?? NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: "网络请求失败"])
     }
 
     static func health(hubHttp: String) async throws -> HubHealth {

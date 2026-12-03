@@ -69,21 +69,46 @@ pub enum ViewerShortcutAction {
     SetQualityOriginal,
     SetFps30,
     SetFps60,
+    SetFps90,
     SetFps120,
     SetFps144,
+    ToggleTrueColor,
+    SetColorStandard,
+    SetColorTrue444,
+    ToggleRelayAssist,
+    SetScale100,
+    SetScale85,
+    SetScale75,
+    SetScale50,
+    ToggleHostMute,
+    ToggleLockOnDisconnect,
+    ToggleMic,
+    LaunchExplorer,
+    LaunchNotepad,
+    LaunchCalc,
+    LaunchSettings,
+    RebootHost,
+    ShutdownHost,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ViewerUiState {
     pub view_only: bool,
     pub muted: bool,
+    pub host_muted: bool,
+    pub lock_on_disconnect: bool,
+    pub mic_active: bool,
     pub clipboard_enabled: bool,
     pub privacy_active: bool,
     pub show_net_hud: bool,
     pub display_count: u32,
     pub active_display: u32,
     pub quality_idx: u8, // 0=自动, 1=流畅, 2=高清, 3=原画
-    pub target_fps: u32, // 30, 60, 120, 144
+    pub target_fps: u32, // 30, 60, 90, 120, 144
+    pub true_color_444: bool,
+    pub scale_pct: u32,  // 100, 85, 75, 50
+    pub relay_assist: bool,
+    pub is_relay_only: bool,
     pub route_label: String,
     pub fps: f64,
     pub mbps: f64,
@@ -95,6 +120,8 @@ pub struct ViewerUiState {
     pub fec_frames: u64,
     pub bytes_rx_total: u64,
     pub elapsed_secs: u64,
+    pub host_encoder: String,
+    pub host_encoder_hw: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -251,6 +278,7 @@ mod win_impl {
     use qlink_proto::control::{
         CursorShape, InputEvent, InputKind, KeyEvent, MouseButton, MouseMoveAbs, MouseWheel,
     };
+    use qlink_win_codec::mf_h264::{GpuDecodedSurface, SharedD3d11Device};
     use std::f32::consts::PI;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -264,13 +292,16 @@ mod win_impl {
         D2D_SIZE_U,
     };
     use windows::Win32::Graphics::Direct2D::{
-        D2D1CreateFactory, ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory, ID2D1HwndRenderTarget,
+        D2D1CreateFactory, ID2D1Bitmap, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext,
+        ID2D1Factory, ID2D1Factory1, ID2D1HwndRenderTarget, ID2D1RenderTarget,
         ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-        D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE,
-        D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-        D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-        D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
+        D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
+        D2D1_BITMAP_PROPERTIES, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
+        D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+        D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LINE_JOIN_ROUND,
+        D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
         D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
         D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
     };
@@ -286,7 +317,16 @@ mod win_impl {
         DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
         DWMWCP_ROUND,
     };
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+    };
+    use windows::Win32::Graphics::Dxgi::{
+        IDXGIDevice, IDXGIFactory2, IDXGIFactory5, IDXGISurface, IDXGISwapChain1,
+        DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
+        DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+        DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, PAINTSTRUCT,
         MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -311,7 +351,10 @@ mod win_impl {
         Main,
         Quality,
         Screen,
+        Peripherals,
         Security,
+        Tools,
+        More,
         SystemActions,
         Network,
     }
@@ -330,19 +373,36 @@ mod win_impl {
         WatchFullscreen,
         NavQuality,
         NavScreen,
+        NavPeripherals,
         NavSecurity,
+        NavTools,
+        NavMore,
         NavSystemActions,
         NavNetwork,
         ToggleFullscreen,
         ToggleViewMode,
         ToggleMute,
+        ToggleHostMute,
+        ToggleLockOnDisconnect,
+        ToggleMic,
         NextScreen,
         PrevScreen,
         ToggleScaleFill,
+        Scale100,
+        Scale85,
+        Scale75,
+        Scale50,
         ToggleClipboard,
         ToggleNetHud,
         TogglePrivacy,
+        ColorStandard,
+        ColorTrue444,
+        ToggleRelayAssist,
         OpenFiles,
+        LaunchExplorer,
+        LaunchNotepad,
+        LaunchCalc,
+        LaunchSettings,
         RequestIdr,
         MinimizeWindow,
         ExitSession,
@@ -360,6 +420,8 @@ mod win_impl {
         SendCad,
         SwitchWindow,
         LockWorkstation,
+        RebootHost,
+        ShutdownHost,
     }
 
     #[derive(Clone, Copy)]
@@ -458,6 +520,7 @@ mod win_impl {
         left_down: bool,
         middle_down: bool,
         last_cursor_paint: Instant,
+        pending_power_confirm: Option<(UiHitId, Instant)>,
     }
 
     impl Default for OverlayInteract {
@@ -485,6 +548,7 @@ mod win_impl {
                 left_down: false,
                 middle_down: false,
                 last_cursor_paint: Instant::now() - Duration::from_secs(1),
+                pending_power_confirm: None,
             }
         }
     }
@@ -503,8 +567,20 @@ mod win_impl {
 
     struct D2dRenderer {
         factory: ID2D1Factory,
+        factory1: ID2D1Factory1,
         dwrite: IDWriteFactory,
         round_stroke: Option<ID2D1StrokeStyle>,
+        shared_d3d11: Option<SharedD3d11Device>,
+        // Primary DXGI 1.1 + Direct2D 1.1 Zero-Copy GPU SwapChain pipeline (2K/4K @ 144 FPS)
+        d2d_device: Option<ID2D1Device>,
+        d2d_dc: Option<ID2D1DeviceContext>,
+        swap_chain: Option<IDXGISwapChain1>,
+        swap_target: Option<ID2D1Bitmap1>,
+        swap_allow_tearing: bool,
+        swap_size: (u32, u32),
+        gpu_bmp_cache: Vec<(usize, ID2D1Bitmap1)>,
+        active_gpu_bmp: Option<ID2D1Bitmap1>,
+        // Legacy fallback path (ID2D1HwndRenderTarget + CPU BGRA bitmap)
         rt: Option<ID2D1HwndRenderTarget>,
         brush: Option<ID2D1SolidColorBrush>,
         video_bmp: Option<ID2D1Bitmap>,
@@ -513,10 +589,11 @@ mod win_impl {
     }
 
     impl D2dRenderer {
-        fn new() -> Option<Self> {
+        fn new(shared_d3d11: Option<SharedD3d11Device>) -> Option<Self> {
             unsafe {
-                let factory: ID2D1Factory =
+                let factory1: ID2D1Factory1 =
                     D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
+                let factory: ID2D1Factory = factory1.cast().ok()?;
                 let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
                 let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
                     startCap: D2D1_CAP_STYLE_ROUND,
@@ -529,8 +606,18 @@ mod win_impl {
                 let round_stroke = factory.CreateStrokeStyle(&stroke_props, None).ok();
                 Some(Self {
                     factory,
+                    factory1,
                     dwrite,
                     round_stroke,
+                    shared_d3d11,
+                    d2d_device: None,
+                    d2d_dc: None,
+                    swap_chain: None,
+                    swap_target: None,
+                    swap_allow_tearing: false,
+                    swap_size: (0, 0),
+                    gpu_bmp_cache: Vec::with_capacity(4),
+                    active_gpu_bmp: None,
                     rt: None,
                     brush: None,
                     video_bmp: None,
@@ -540,40 +627,177 @@ mod win_impl {
             }
         }
 
+        fn is_dxgi_zero_copy(&self) -> bool {
+            self.d2d_dc.is_some() && self.swap_chain.is_some()
+        }
+
+        fn has_video_bitmap(&self) -> bool {
+            self.active_gpu_bmp.is_some() || self.video_bmp.is_some()
+        }
+
+        fn render_target(&self) -> Option<ID2D1RenderTarget> {
+            if let Some(ref dc) = self.d2d_dc {
+                dc.cast::<ID2D1RenderTarget>().ok()
+            } else if let Some(ref rt) = self.rt {
+                rt.cast::<ID2D1RenderTarget>().ok()
+            } else {
+                None
+            }
+        }
+
+        unsafe fn bind_swapchain_backbuffer(&mut self) -> bool {
+            let (Some(ref dc), Some(ref sc)) = (&self.d2d_dc, &self.swap_chain) else {
+                return false;
+            };
+            let Ok(backbuf) = sc.GetBuffer::<IDXGISurface>(0) else {
+                return false;
+            };
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let Ok(target_bmp) = dc.CreateBitmapFromDxgiSurface(&backbuf, Some(&props)) else {
+                return false;
+            };
+            dc.SetTarget(&target_bmp);
+            self.swap_target = Some(target_bmp);
+            true
+        }
+
+        unsafe fn try_init_dxgi_target(&mut self, hwnd: HWND, w: u32, h: u32) -> bool {
+            let Some(ref shared) = self.shared_d3d11 else {
+                return false;
+            };
+            let d3d = shared.device();
+            let Ok(dxgi_dev) = d3d.cast::<IDXGIDevice>() else {
+                return false;
+            };
+            let Ok(d2d_dev) = self.factory1.CreateDevice(&dxgi_dev) else {
+                return false;
+            };
+            let Ok(dc) = d2d_dev.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) else {
+                return false;
+            };
+            dc.SetDpi(96.0, 96.0);
+            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+
+            let Ok(adapter) = dxgi_dev.GetAdapter() else {
+                return false;
+            };
+            let Ok(dxgi_factory2) = adapter.GetParent::<IDXGIFactory2>() else {
+                return false;
+            };
+            let _ = dxgi_factory2.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+
+            let mut allow_tearing = false;
+            if let Ok(f5) = dxgi_factory2.cast::<IDXGIFactory5>() {
+                let mut flag: i32 = 0;
+                if f5
+                    .CheckFeatureSupport(
+                        DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                        &mut flag as *mut i32 as *mut _,
+                        std::mem::size_of::<i32>() as u32,
+                    )
+                    .is_ok()
+                {
+                    allow_tearing = flag != 0;
+                }
+            }
+
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: w,
+                Height: h,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                Flags: if allow_tearing {
+                    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+                } else {
+                    0
+                },
+            };
+            let Ok(sc) = dxgi_factory2.CreateSwapChainForHwnd(d3d, hwnd, &desc, None, None) else {
+                return false;
+            };
+            let Ok(brush) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None) else {
+                return false;
+            };
+            self.d2d_device = Some(d2d_dev);
+            self.d2d_dc = Some(dc);
+            self.swap_chain = Some(sc);
+            self.swap_allow_tearing = allow_tearing;
+            self.swap_size = (w, h);
+            self.brush = Some(brush);
+            self.gpu_bmp_cache.clear();
+            self.active_gpu_bmp = None;
+            self.video_bmp = None;
+            self.video_bmp_size = (0, 0);
+            if !self.bind_swapchain_backbuffer() {
+                self.invalidate_device();
+                return false;
+            }
+            tracing::info!(
+                width = w,
+                height = h,
+                allow_tearing,
+                "PC Viewer DXGI 1.1 + Direct2D 1.1 Zero-Copy SwapChain active"
+            );
+            true
+        }
+
         fn ensure_target(&mut self, hwnd: HWND, w: u32, h: u32) -> bool {
             if w == 0 || h == 0 {
                 return false;
             }
             unsafe {
-                if self.rt.is_none() {
-                    let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
-                        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                        pixelFormat: D2D1_PIXEL_FORMAT {
-                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                        },
-                        dpiX: 96.0,
-                        dpiY: 96.0,
-                        usage: D2D1_RENDER_TARGET_USAGE_NONE,
-                        minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-                    };
-                    let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                        hwnd,
-                        pixelSize: D2D_SIZE_U { width: w, height: h },
-                        presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
-                    };
-                    if let Ok(rt) = self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) {
-                        rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                        rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
-                        let brush = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None).ok();
-                        self.rt = Some(rt);
-                        self.brush = brush;
-                        self.video_bmp = None;
-                        self.video_bmp_size = (0, 0);
+                if self.d2d_dc.is_none() && self.rt.is_none() {
+                    if !self.try_init_dxgi_target(hwnd, w, h) {
+                        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                            pixelFormat: D2D1_PIXEL_FORMAT {
+                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                            },
+                            dpiX: 96.0,
+                            dpiY: 96.0,
+                            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+                        };
+                        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                            hwnd,
+                            pixelSize: D2D_SIZE_U { width: w, height: h },
+                            presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+                        };
+                        if let Ok(rt) = self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) {
+                            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+                            let brush = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None).ok();
+                            self.rt = Some(rt);
+                            self.brush = brush;
+                            self.video_bmp = None;
+                            self.video_bmp_size = (0, 0);
+                        }
                     }
+                } else if self.d2d_dc.is_some() && self.swap_size != (w, h) {
+                    self.resize(w, h);
                 }
             }
-            self.rt.is_some() && self.brush.is_some()
+            (self.d2d_dc.is_some() || self.rt.is_some()) && self.brush.is_some()
         }
 
         fn resize(&mut self, w: u32, h: u32) {
@@ -581,6 +805,33 @@ mod win_impl {
                 return;
             }
             unsafe {
+                if self.d2d_dc.is_some() && self.swap_chain.is_some() {
+                    if self.swap_size == (w, h) && self.swap_target.is_some() {
+                        return;
+                    }
+                    if let Some(ref dc) = self.d2d_dc {
+                        dc.SetTarget(None);
+                    }
+                    self.swap_target = None;
+                    let flags = if self.swap_allow_tearing {
+                        DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+                    } else {
+                        DXGI_SWAP_CHAIN_FLAG(0)
+                    };
+                    let ok = self
+                        .swap_chain
+                        .as_ref()
+                        .is_some_and(|sc| {
+                            sc.ResizeBuffers(0, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, flags)
+                                .is_ok()
+                        });
+                    if ok && self.bind_swapchain_backbuffer() {
+                        self.swap_size = (w, h);
+                    } else {
+                        self.invalidate_device();
+                    }
+                    return;
+                }
                 if let Some(ref rt) = self.rt {
                     let _ = rt.Resize(&D2D_SIZE_U { width: w, height: h });
                 }
@@ -588,10 +839,84 @@ mod win_impl {
         }
 
         fn invalidate_device(&mut self) {
+            unsafe {
+                if let Some(ref dc) = self.d2d_dc {
+                    dc.SetTarget(None);
+                }
+            }
+            self.gpu_bmp_cache.clear();
+            self.active_gpu_bmp = None;
+            self.swap_target = None;
+            self.swap_chain = None;
+            self.d2d_dc = None;
+            self.d2d_device = None;
+            self.swap_size = (0, 0);
             self.video_bmp = None;
             self.video_bmp_size = (0, 0);
             self.brush = None;
             self.rt = None;
+        }
+
+        fn end_draw_and_present(&mut self, rt: &ID2D1RenderTarget) {
+            unsafe {
+                if rt.EndDraw(None, None).is_err() {
+                    self.invalidate_device();
+                    return;
+                }
+                if let Some(ref sc) = self.swap_chain {
+                    let flags = if self.swap_allow_tearing {
+                        DXGI_PRESENT_ALLOW_TEARING
+                    } else {
+                        DXGI_PRESENT(0)
+                    };
+                    if sc.Present(0, flags).is_err() {
+                        self.invalidate_device();
+                    }
+                }
+            }
+        }
+
+        /// Zero-copy VRAM binding: wraps the decoder's `ID3D11Texture2D` directly into a cached
+        /// `ID2D1Bitmap1` (O(1) pointer hit after the 3 ring slots warm up — 0 bytes copied!).
+        fn bind_gpu_surface(&mut self, surf: &GpuDecodedSurface) -> bool {
+            let Some(ref dc) = self.d2d_dc else {
+                return false;
+            };
+            if self.video_bmp_size != (surf.width, surf.height) {
+                self.gpu_bmp_cache.clear();
+                self.active_gpu_bmp = None;
+                self.video_bmp = None;
+                self.video_bmp_size = (surf.width, surf.height);
+            }
+            let ptr = surf.raw_ptr();
+            if let Some((_, bmp)) = self.gpu_bmp_cache.iter().find(|(k, _)| *k == ptr) {
+                self.active_gpu_bmp = Some(bmp.clone());
+                return true;
+            }
+            unsafe {
+                let Ok(dxgi_surf) = surf.texture().cast::<IDXGISurface>() else {
+                    return false;
+                };
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                    colorContext: std::mem::ManuallyDrop::new(None),
+                };
+                let Ok(bmp) = dc.CreateBitmapFromDxgiSurface(&dxgi_surf, Some(&props)) else {
+                    return false;
+                };
+                if self.gpu_bmp_cache.len() >= 6 {
+                    self.gpu_bmp_cache.remove(0);
+                }
+                self.gpu_bmp_cache.push((ptr, bmp.clone()));
+                self.active_gpu_bmp = Some(bmp);
+                true
+            }
         }
 
         fn ensure_fonts(&mut self, s: f32) {
@@ -661,7 +986,10 @@ mod win_impl {
             if fw == 0 || fh == 0 || bgra.len() < (fw as usize * fh as usize * 4) {
                 return;
             }
-            let Some(ref rt) = self.rt else { return };
+            let Some(rt) = self.render_target() else {
+                return;
+            };
+            self.active_gpu_bmp = None;
             unsafe {
                 if self.video_bmp.is_none() || self.video_bmp_size != (fw, fh) {
                     let props = D2D1_BITMAP_PROPERTIES {
@@ -691,6 +1019,7 @@ mod win_impl {
     struct FrameBuffer {
         width: u32,
         height: u32,
+        gpu_surface: Option<GpuDecodedSurface>,
         bgra: Vec<u8>,
         dirty: bool,
     }
@@ -701,6 +1030,7 @@ mod win_impl {
         connect_status: Mutex<String>,
         nudge_pill: Mutex<Option<(String, Instant)>>,
         has_frame: AtomicBool,
+        dxgi_zero_copy_active: AtomicBool,
         ui_state: Mutex<ViewerUiState>,
         cursor_shape_id: Mutex<u64>,
         cursor_visible: AtomicBool,
@@ -724,11 +1054,19 @@ mod win_impl {
     }
 
     impl ViewerWindowHandle {
+        #[allow(dead_code)]
         pub fn present(&self, width: u32, height: u32, bgra: Vec<u8>) {
+            let _ = self.present_recycle(width, height, bgra);
+        }
+
+        /// Zero-copy VRAM presentation: passes the DXVA/VideoProcessor `ID3D11Texture2D`
+        /// directly to Direct2D 1.1 with zero PCIe readback and zero CPU upload!
+        pub fn present_gpu(&self, surface: GpuDecodedSurface) {
             if let Ok(mut fb) = self.state.frame.lock() {
-                fb.width = width;
-                fb.height = height;
-                fb.bgra = bgra;
+                fb.width = surface.width;
+                fb.height = surface.height;
+                fb.gpu_surface = Some(surface);
+                fb.bgra.clear();
                 fb.dirty = true;
             }
             self.state.has_frame.store(true, Ordering::Release);
@@ -736,6 +1074,62 @@ mod win_impl {
             if h != 0 {
                 unsafe {
                     let _ = PostMessageW(HWND(h as *mut _), WM_APP_FRAME, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+
+        /// Swaps a newly decoded BGRA frame into the window buffer and returns the previous
+        /// `Vec<u8>` so the decoder thread can reuse its 14–33 MB heap allocation with zero churn.
+        pub fn present_recycle(&self, width: u32, height: u32, bgra: Vec<u8>) -> Option<Vec<u8>> {
+            let recycled = if let Ok(mut fb) = self.state.frame.lock() {
+                fb.width = width;
+                fb.height = height;
+                fb.gpu_surface = None;
+                let old = std::mem::replace(&mut fb.bgra, bgra);
+                fb.dirty = true;
+                if old.capacity() > 0 { Some(old) } else { None }
+            } else {
+                None
+            };
+            self.state.has_frame.store(true, Ordering::Release);
+            let h = self.state.hwnd.load(Ordering::Acquire);
+            if h != 0 {
+                unsafe {
+                    let _ = PostMessageW(HWND(h as *mut _), WM_APP_FRAME, WPARAM(0), LPARAM(0));
+                }
+            }
+            recycled
+        }
+
+        pub fn is_dxgi_zero_copy(&self) -> bool {
+            self.state.dxgi_zero_copy_active.load(Ordering::Acquire)
+        }
+
+        pub fn toggle_sidebar(&self) {
+            if let Ok(mut ov) = self.state.interact.lock() {
+                ov.sidebar_open = !ov.sidebar_open;
+                ov.page = DrawerPage::Main;
+                ov.pending_power_confirm = None;
+            }
+            let h = self.state.hwnd.load(Ordering::Acquire);
+            if h != 0 {
+                unsafe {
+                    let _ = PostMessageW(HWND(h as *mut _), WM_APP_UI_SYNC, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+
+        pub fn toggle_floating_rail(&self) {
+            if let Ok(mut ov) = self.state.interact.lock() {
+                ov.rail_hidden = !ov.rail_hidden;
+                if ov.rail_hidden {
+                    ov.sidebar_open = false;
+                }
+            }
+            let h = self.state.hwnd.load(Ordering::Acquire);
+            if h != 0 {
+                unsafe {
+                    let _ = PostMessageW(HWND(h as *mut _), WM_APP_UI_SYNC, WPARAM(0), LPARAM(0));
                 }
             }
         }
@@ -762,6 +1156,18 @@ mod win_impl {
                     let _ = PostMessageW(HWND(h as *mut _), WM_APP_UI_SYNC, WPARAM(0), LPARAM(0));
                 }
             }
+        }
+
+        pub fn clear_frame_for_reconnect(&self, status: impl Into<String>) {
+            if let Ok(mut fb) = self.state.frame.lock() {
+                fb.width = 0;
+                fb.height = 0;
+                fb.gpu_surface = None;
+                fb.bgra.clear();
+                fb.dirty = false;
+            }
+            self.state.has_frame.store(false, Ordering::Release);
+            self.set_connection_status(status);
         }
 
         pub fn show_nudge_pill(&self, text: impl Into<String>) {
@@ -821,6 +1227,7 @@ mod win_impl {
         fast_mouse: Arc<FastMouseCoalescer>,
         shortcut_tx: mpsc::Sender<ViewerShortcutAction>,
         keymap: ViewerKeymapConfig,
+        shared_d3d11: Option<SharedD3d11Device>,
         closed_tx: tokio::sync::oneshot::Sender<()>,
     ) -> ViewerWindowHandle {
         let local_only_chords: Vec<ParsedChord> = keymap
@@ -869,6 +1276,7 @@ mod win_impl {
             frame: Mutex::new(FrameBuffer {
                 width: 0,
                 height: 0,
+                gpu_surface: None,
                 bgra: Vec::new(),
                 dirty: false,
             }),
@@ -876,6 +1284,7 @@ mod win_impl {
             connect_status: Mutex::new(initial_status),
             nudge_pill: Mutex::new(None),
             has_frame: AtomicBool::new(false),
+            dxgi_zero_copy_active: AtomicBool::new(false),
             ui_state: Mutex::new(initial_ui),
             cursor_shape_id: Mutex::new(0),
             cursor_visible: AtomicBool::new(true),
@@ -897,7 +1306,7 @@ mod win_impl {
         std::thread::Builder::new()
             .name("qlink-viewer-d2d".into())
             .spawn(move || {
-                run_message_loop(initial_title, thread_state);
+                run_message_loop(initial_title, thread_state, shared_d3d11);
                 let _ = closed_tx.send(());
             })
             .expect("spawn Win32 Direct2D viewer thread");
@@ -934,11 +1343,15 @@ mod win_impl {
         d2d_rect(dx, dy, dx + dw, dy + dh)
     }
 
-    fn run_message_loop(initial_title: String, state: Arc<SharedState>) {
+    fn run_message_loop(
+        initial_title: String,
+        state: Arc<SharedState>,
+        shared_d3d11: Option<SharedD3d11Device>,
+    ) {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             if let Ok(mut g) = state.d2d.lock() {
-                *g = D2dRenderer::new();
+                *g = D2dRenderer::new(shared_d3d11);
             }
 
             let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -1154,6 +1567,7 @@ mod win_impl {
                 if let Ok(mut ov) = state.interact.lock() {
                     ov.sidebar_open = !ov.sidebar_open;
                     ov.page = DrawerPage::Main;
+                    ov.pending_power_confirm = None;
                 }
             }
             UiHitId::RailHide => {
@@ -1161,6 +1575,7 @@ mod win_impl {
                     ov.rail_hidden = true;
                     ov.sidebar_open = false;
                     ov.page = DrawerPage::Main;
+                    ov.pending_power_confirm = None;
                 }
             }
             UiHitId::HudToggleCompact => {
@@ -1170,13 +1585,19 @@ mod win_impl {
             }
             UiHitId::DrawerBack => {
                 if let Ok(mut ov) = state.interact.lock() {
-                    ov.page = DrawerPage::Main;
+                    ov.page = if ov.page == DrawerPage::Network {
+                        DrawerPage::More
+                    } else {
+                        DrawerPage::Main
+                    };
+                    ov.pending_power_confirm = None;
                 }
             }
             UiHitId::DrawerCollapse => {
                 if let Ok(mut ov) = state.interact.lock() {
                     ov.sidebar_open = false;
                     ov.page = DrawerPage::Main;
+                    ov.pending_power_confirm = None;
                 }
             }
             UiHitId::NavQuality => {
@@ -1189,9 +1610,24 @@ mod win_impl {
                     ov.page = DrawerPage::Screen;
                 }
             }
+            UiHitId::NavPeripherals => {
+                if let Ok(mut ov) = state.interact.lock() {
+                    ov.page = DrawerPage::Peripherals;
+                }
+            }
             UiHitId::NavSecurity => {
                 if let Ok(mut ov) = state.interact.lock() {
                     ov.page = DrawerPage::Security;
+                }
+            }
+            UiHitId::NavTools => {
+                if let Ok(mut ov) = state.interact.lock() {
+                    ov.page = DrawerPage::Tools;
+                }
+            }
+            UiHitId::NavMore => {
+                if let Ok(mut ov) = state.interact.lock() {
+                    ov.page = DrawerPage::More;
                 }
             }
             UiHitId::NavSystemActions => {
@@ -1212,14 +1648,28 @@ mod win_impl {
                     ov.scale_fill = !ov.scale_fill;
                 }
             }
+            UiHitId::Scale100 => send_sc(ViewerShortcutAction::SetScale100),
+            UiHitId::Scale85 => send_sc(ViewerShortcutAction::SetScale85),
+            UiHitId::Scale75 => send_sc(ViewerShortcutAction::SetScale75),
+            UiHitId::Scale50 => send_sc(ViewerShortcutAction::SetScale50),
             UiHitId::ToggleViewMode => send_sc(ViewerShortcutAction::ToggleViewMode),
             UiHitId::ToggleMute => send_sc(ViewerShortcutAction::ToggleMute),
+            UiHitId::ToggleHostMute => send_sc(ViewerShortcutAction::ToggleHostMute),
+            UiHitId::ToggleLockOnDisconnect => send_sc(ViewerShortcutAction::ToggleLockOnDisconnect),
+            UiHitId::ToggleMic => send_sc(ViewerShortcutAction::ToggleMic),
             UiHitId::NextScreen => send_sc(ViewerShortcutAction::NextScreen),
             UiHitId::PrevScreen => send_sc(ViewerShortcutAction::PrevScreen),
             UiHitId::ToggleClipboard => send_sc(ViewerShortcutAction::ToggleClipboard),
             UiHitId::ToggleNetHud => send_sc(ViewerShortcutAction::ToggleNetHud),
             UiHitId::TogglePrivacy => send_sc(ViewerShortcutAction::TogglePrivacyScreen),
+            UiHitId::ColorStandard => send_sc(ViewerShortcutAction::SetColorStandard),
+            UiHitId::ColorTrue444 => send_sc(ViewerShortcutAction::SetColorTrue444),
+            UiHitId::ToggleRelayAssist => send_sc(ViewerShortcutAction::ToggleRelayAssist),
             UiHitId::OpenFiles => send_sc(ViewerShortcutAction::OpenFiles),
+            UiHitId::LaunchExplorer => send_sc(ViewerShortcutAction::LaunchExplorer),
+            UiHitId::LaunchNotepad => send_sc(ViewerShortcutAction::LaunchNotepad),
+            UiHitId::LaunchCalc => send_sc(ViewerShortcutAction::LaunchCalc),
+            UiHitId::LaunchSettings => send_sc(ViewerShortcutAction::LaunchSettings),
             UiHitId::RequestIdr => send_sc(ViewerShortcutAction::RequestIdr),
             UiHitId::QualityAuto => send_sc(ViewerShortcutAction::SetQualityAuto),
             UiHitId::QualitySmooth => send_sc(ViewerShortcutAction::SetQualitySmooth),
@@ -1235,6 +1685,29 @@ mod win_impl {
             UiHitId::SendCad => send_sc(ViewerShortcutAction::SendCad),
             UiHitId::SwitchWindow => send_sc(ViewerShortcutAction::SwitchWindow),
             UiHitId::LockWorkstation => send_sc(ViewerShortcutAction::LockWorkstation),
+            UiHitId::RebootHost | UiHitId::ShutdownHost => {
+                let mut confirmed = false;
+                if let Ok(mut ov) = state.interact.lock() {
+                    let now = Instant::now();
+                    if let Some((prev_id, exp)) = ov.pending_power_confirm {
+                        if prev_id == id && now < exp {
+                            confirmed = true;
+                            ov.pending_power_confirm = None;
+                        } else {
+                            ov.pending_power_confirm = Some((id, now + Duration::from_secs(5)));
+                        }
+                    } else {
+                        ov.pending_power_confirm = Some((id, now + Duration::from_secs(5)));
+                    }
+                }
+                if confirmed {
+                    send_sc(if id == UiHitId::RebootHost {
+                        ViewerShortcutAction::RebootHost
+                    } else {
+                        ViewerShortcutAction::ShutdownHost
+                    });
+                }
+            }
             UiHitId::MinimizeWindow => unsafe {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
             },
@@ -1247,7 +1720,7 @@ mod win_impl {
     // ==================== Direct2D Vector Drawing Helpers ====================
 
     unsafe fn fill_rrect(
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         rc: D2D_RECT_F,
         radius: f32,
@@ -1265,7 +1738,7 @@ mod win_impl {
     }
 
     unsafe fn stroke_rrect(
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         rc: D2D_RECT_F,
         radius: f32,
@@ -1286,7 +1759,7 @@ mod win_impl {
     }
 
     unsafe fn draw_text(
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         fmt: &IDWriteTextFormat,
         text: &str,
@@ -1309,7 +1782,7 @@ mod win_impl {
 
     unsafe fn draw_arc_path(
         factory: &ID2D1Factory,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         stroke_style: Option<&ID2D1StrokeStyle>,
         cx: f32,
@@ -1340,7 +1813,7 @@ mod win_impl {
 
     unsafe fn draw_poly(
         factory: &ID2D1Factory,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         stroke_style: Option<&ID2D1StrokeStyle>,
         pts: &[(f32, f32)],
@@ -1385,7 +1858,7 @@ mod win_impl {
     /// Handcrafted smooth, crisp, anti-aliased Direct2D vector icons matching UU Remote / iOS SF Symbols.
     unsafe fn draw_vector_icon(
         factory: &ID2D1Factory,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         st: Option<&ID2D1StrokeStyle>,
         kind: IconKind,
@@ -1646,7 +2119,7 @@ mod win_impl {
 
     /// Smooth iOS / UU Remote pill toggle switch.
     unsafe fn draw_toggle_switch(
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         rc: D2D_RECT_F,
         on: bool,
@@ -1676,7 +2149,7 @@ mod win_impl {
     /// Unified Direct2D Virtual Cursor (same 13 Windows 11 dynamic shapes as Mobile, crisp native scale).
     unsafe fn draw_virtual_cursor(
         factory: &ID2D1Factory,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         st: Option<&ID2D1StrokeStyle>,
         x: f32,
@@ -1847,21 +2320,52 @@ mod win_impl {
                 let _ = EndPaint(hwnd, &ps);
                 return;
             }
+            let dxgi_zc = renderer.is_dxgi_zero_copy();
+            state.dxgi_zero_copy_active.store(dxgi_zc, Ordering::Release);
             renderer.ensure_fonts(s);
 
-            // Upload latest decoded H.264 BGRA frame to GPU Direct2D bitmap if dirty
+            // Zero-contention frame swap: prefer zero-copy DXGI VRAM surface (0 bytes copied!),
+            // falling back cleanly to recycled CPU BGRA buffer when DXVA is unavailable.
             let mut has_video = false;
             let mut fw = 0u32;
             let mut fh = 0u32;
+            let mut gpu_surf_to_bind: Option<GpuDecodedSurface> = None;
+            let mut upload_buf: Option<Vec<u8>> = None;
             if let Ok(mut fb) = state.frame.lock() {
                 fw = fb.width;
                 fh = fb.height;
-                has_video = fw > 0 && fh > 0 && !fb.bgra.is_empty();
-                if has_video && fb.dirty {
-                    renderer.upload_video_frame(fw, fh, &fb.bgra);
-                    fb.dirty = false;
+                has_video = fw > 0
+                    && fh > 0
+                    && (fb.gpu_surface.is_some()
+                        || !fb.bgra.is_empty()
+                        || renderer.has_video_bitmap());
+                if fb.dirty && fw > 0 && fh > 0 {
+                    if let Some(ref surf) = fb.gpu_surface {
+                        gpu_surf_to_bind = Some(surf.clone());
+                        fb.dirty = false;
+                    } else if !fb.bgra.is_empty() {
+                        upload_buf = Some(std::mem::take(&mut fb.bgra));
+                        fb.dirty = false;
+                    }
                 }
             }
+            if let Some(ref surf) = gpu_surf_to_bind {
+                let _ = renderer.bind_gpu_surface(surf);
+            } else if let Some(bgra) = upload_buf {
+                renderer.upload_video_frame(fw, fh, &bgra);
+                // Return buffer to slot if no newer frame arrived, preserving zero-alloc recycling!
+                if let Ok(mut fb) = state.frame.lock() {
+                    if fb.bgra.capacity() == 0 && fb.gpu_surface.is_none() {
+                        fb.bgra = bgra;
+                    }
+                }
+            }
+            let (live_w, live_h) = if fw > 0 && fh > 0 {
+                (fw, fh)
+            } else {
+                let u = state.ui_state.lock().map(|g| (g.res_w, g.res_h)).unwrap_or((0, 0));
+                u
+            };
 
             let ui = state.ui_state.lock().map(|g| g.clone()).unwrap_or_default();
             let is_fs = state.fullscreen.load(Ordering::Relaxed);
@@ -1873,8 +2377,10 @@ mod win_impl {
                 .map(|g| g.clone())
                 .unwrap_or_else(|_| "正在连接服务器...".into());
 
-            let rt = renderer.rt.as_ref().unwrap().clone();
-            let brush = renderer.brush.as_ref().unwrap().clone();
+            let (Some(rt), Some(brush)) = (renderer.render_target(), renderer.brush.clone()) else {
+                let _ = EndPaint(hwnd, &ps);
+                return;
+            };
             let factory = renderer.factory.clone();
             let st_ref = renderer.round_stroke.as_ref();
             let Some(ref fonts) = renderer.fonts else {
@@ -1885,7 +2391,7 @@ mod win_impl {
             rt.BeginDraw();
             rt.Clear(Some(&rgba(0, 0, 0, 1.0)));
 
-            let mut ov = state.interact.lock().unwrap();
+            let mut ov = state.interact.lock().unwrap_or_else(|e| e.into_inner());
             ov.hit_boxes.clear();
             ov.sidebar_rect = d2d_rect(0.0, 0.0, 0.0, 0.0);
             ov.rail_rect = d2d_rect(0.0, 0.0, 0.0, 0.0);
@@ -1915,7 +2421,12 @@ mod win_impl {
             } else {
                 // ==================== 1. GPU-Sharpened Remote Desktop Video ====================
                 let vr = compute_video_rect(cw, ch, fw, fh, ov.scale_fill);
-                if let Some(ref bmp) = renderer.video_bmp {
+                let active_bmp: Option<ID2D1Bitmap> = renderer
+                    .active_gpu_bmp
+                    .as_ref()
+                    .and_then(|b| b.cast::<ID2D1Bitmap>().ok())
+                    .or_else(|| renderer.video_bmp.clone());
+                if let Some(ref bmp) = active_bmp {
                     let exact_1to1 = ((vr.right - vr.left) - fw as f32).abs() < 1.5
                         && ((vr.bottom - vr.top) - fh as f32).abs() < 1.5;
                     if exact_1to1 {
@@ -1952,18 +2463,41 @@ mod win_impl {
                 if ui.show_net_hud {
                     let m = 12.0 * s;
                     let hud_hov = ov.hovered == UiHitId::HudToggleCompact;
-                    let border_col = if hud_hov { rgba(255, 255, 255, 0.24) } else { rgba(255, 255, 255, 0.11) };
-                    let dot_col = if ui.rtt_ms < 60.0 { rgba(48, 209, 88, 1.0) } else { rgba(255, 159, 10, 1.0) };
+                    let relay_warn = ui.is_relay_only;
+                    let border_col = if relay_warn {
+                        rgba(255, 180, 0, if hud_hov { 0.98 } else { 0.85 })
+                    } else if hud_hov {
+                        rgba(255, 255, 255, 0.24)
+                    } else {
+                        rgba(255, 255, 255, 0.11)
+                    };
+                    let hud_bg = if relay_warn {
+                        rgba(42, 22, 10, 0.84)
+                    } else {
+                        rgba(16, 18, 24, 0.76)
+                    };
+                    let dot_col = if relay_warn {
+                        rgba(255, 69, 58, 1.0)
+                    } else if ui.rtt_ms < 60.0 {
+                        rgba(48, 209, 88, 1.0)
+                    } else {
+                        rgba(255, 159, 10, 1.0)
+                    };
                     if ov.hud_compact {
-                        let hw = 144.0 * s;
+                        let hw = if relay_warn { 196.0 * s } else { 144.0 * s };
                         let hh = 26.0 * s;
                         let hrc = d2d_rect(m, m, m + hw, m + hh);
-                        fill_rrect(&rt, &brush, hrc, hh * 0.5, rgba(16, 18, 24, 0.76));
-                        stroke_rrect(&rt, &brush, hrc, hh * 0.5, border_col, 0.85 * s);
+                        fill_rrect(&rt, &brush, hrc, hh * 0.5, hud_bg);
+                        stroke_rrect(&rt, &brush, hrc, hh * 0.5, border_col, if relay_warn { 1.2 * s } else { 0.85 * s });
                         brush.SetColor(&dot_col);
-                        rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt(hrc.left + 12.0 * s, hrc.top + hh * 0.5), radiusX: 3.2 * s, radiusY: 3.2 * s }, &brush);
-                        let txt = format!("{:.0}ms · {:.0}fps", ui.rtt_ms, ui.fps);
-                        draw_text(&rt, &brush, &fonts.mono, &txt, d2d_rect(hrc.left + 21.0 * s, hrc.top, hrc.right - 8.0 * s, hrc.bottom), rgba(242, 246, 255, 0.94), DWRITE_TEXT_ALIGNMENT_LEADING);
+                        rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt(hrc.left + 12.0 * s, hrc.top + hh * 0.5), radiusX: 3.4 * s, radiusY: 3.4 * s }, &brush);
+                        let txt = if relay_warn {
+                            format!("纯中转 · {:.0}ms · {:.0}fps", ui.rtt_ms, ui.fps)
+                        } else {
+                            format!("{:.0}ms · {:.0}fps", ui.rtt_ms, ui.fps)
+                        };
+                        let txt_col = if relay_warn { rgba(255, 214, 10, 0.98) } else { rgba(242, 246, 255, 0.94) };
+                        draw_text(&rt, &brush, &fonts.mono, &txt, d2d_rect(hrc.left + 21.0 * s, hrc.top, hrc.right - 8.0 * s, hrc.bottom), txt_col, DWRITE_TEXT_ALIGNMENT_LEADING);
                         ov.hud_rect = hrc;
                         ov.hit_boxes.push(HitBox { rect: hrc, id: UiHitId::HudToggleCompact });
                     } else {
@@ -1976,19 +2510,26 @@ mod win_impl {
                             format!("{:.0} Kbps", (ui.mbps * 1000.0).max(0.0))
                         };
                         let route_str = if ui.route_label.is_empty() { "直连" } else { &ui.route_label };
-                        let lines = [
-                            format!("{} · {}", format_duration(ui.elapsed_secs), route_str),
-                            format!("{:.0} fps · {}", ui.fps, rate_str),
-                            format!("{:.0} ms · {:.0} ms 帧耗", ui.rtt_ms, ui.frame_delay_ms),
-                            format!("{:.1}% 丢包 · FEC {}", ui.loss_pct, ui.fec_frames),
-                            format!("{}×{} · H.264", ui.res_w.max(fw), ui.res_h.max(fh)),
-                            format!("已用流量 {}", format_bytes_mb(ui.bytes_rx_total)),
-                        ];
-                        let hw = 188.0 * s;
+                        let mut lines: Vec<String> = Vec::with_capacity(7);
+                        if relay_warn {
+                            lines.push("⚠ 纯服务器中转数据".to_string());
+                        }
+                        lines.push(format!("{} · {}", format_duration(ui.elapsed_secs), route_str));
+                        lines.push(format!("{:.0} fps · {}", ui.fps, rate_str));
+                        lines.push(format!("{:.0} ms · {:.0} ms 帧耗", ui.rtt_ms, ui.frame_delay_ms));
+                        lines.push(format!("{:.1}% 丢包 · FEC {}", ui.loss_pct, ui.fec_frames));
+                        lines.push(format!(
+                            "{}×{} · {}",
+                            live_w,
+                            live_h,
+                            if dxgi_zc { "H.264 · DXGI" } else { "H.264" }
+                        ));
+                        lines.push(format!("已用流量 {}", format_bytes_mb(ui.bytes_rx_total)));
+                        let hw = 204.0 * s;
                         let hh = pad_y * 2.0 + lh * lines.len() as f32;
                         let hrc = d2d_rect(m, m, m + hw, m + hh);
-                        fill_rrect(&rt, &brush, hrc, 10.0 * s, rgba(16, 18, 24, 0.74));
-                        stroke_rrect(&rt, &brush, hrc, 10.0 * s, border_col, 0.85 * s);
+                        fill_rrect(&rt, &brush, hrc, 10.0 * s, hud_bg);
+                        stroke_rrect(&rt, &brush, hrc, 10.0 * s, border_col, if relay_warn { 1.25 * s } else { 0.85 * s });
                         for (idx, line) in lines.iter().enumerate() {
                             let y0 = hrc.top + pad_y + idx as f32 * lh;
                             let tx_l = if idx == 0 {
@@ -1996,8 +2537,8 @@ mod win_impl {
                                 rt.FillEllipse(
                                     &D2D1_ELLIPSE {
                                         point: d2d_pt(hrc.left + pad_x + 3.0 * s, y0 + lh * 0.5),
-                                        radiusX: 3.0 * s,
-                                        radiusY: 3.0 * s,
+                                        radiusX: 3.2 * s,
+                                        radiusY: 3.2 * s,
                                     },
                                     &brush,
                                 );
@@ -2005,9 +2546,11 @@ mod win_impl {
                             } else {
                                 hrc.left + pad_x
                             };
-                            let col = if idx == 0 {
+                            let col = if relay_warn && idx == 0 {
+                                rgba(255, 214, 10, 1.0)
+                            } else if idx == 0 {
                                 rgba(244, 247, 255, 0.96)
-                            } else if idx == 5 {
+                            } else if idx + 1 == lines.len() {
                                 rgba(182, 194, 214, 0.80)
                             } else {
                                 rgba(214, 222, 236, 0.86)
@@ -2176,12 +2719,15 @@ mod win_impl {
                     let sb_w = (304.0 * s).min(((sb_right - margin).min(cw * 0.44)).max(244.0 * s));
                     let max_h = (ch - margin * 2.0).max(260.0 * s);
                     let desired_h = match ov.page {
-                        DrawerPage::Main => if ui.view_only { 430.0 * s } else { 576.0 * s },
-                        DrawerPage::Quality => 388.0 * s,
-                        DrawerPage::Screen => 300.0 * s,
-                        DrawerPage::Security => 260.0 * s,
-                        DrawerPage::SystemActions => 348.0 * s,
-                        DrawerPage::Network => 398.0 * s,
+                        DrawerPage::Main => if ui.view_only { 386.0 * s } else { 592.0 * s },
+                        DrawerPage::Quality => 394.0 * s,
+                        DrawerPage::Screen => 292.0 * s,
+                        DrawerPage::Peripherals => 152.0 * s,
+                        DrawerPage::Security => 332.0 * s,
+                        DrawerPage::Tools => 352.0 * s,
+                        DrawerPage::More => 152.0 * s,
+                        DrawerPage::SystemActions => 396.0 * s,
+                        DrawerPage::Network => 436.0 * s,
                     };
                     let sb_h = desired_h.min(max_h);
                     let sb_t = ((ch - sb_h) * 0.5).max(margin);
@@ -2210,6 +2756,13 @@ mod win_impl {
                     let hovered_now = ov.hovered;
                     let cur_page = ov.page;
                     let scale_fill_now = ov.scale_fill;
+                    let now_for_confirm = Instant::now();
+                    let pending_power = ov
+                        .pending_power_confirm
+                        .and_then(|(pid, exp)| if now_for_confirm < exp { Some(pid) } else { None });
+                    if pending_power.is_none() {
+                        ov.pending_power_confirm = None;
+                    }
                     let mut push_hit = |rect: D2D_RECT_F, id: UiHitId| {
                         ov.hit_boxes.push(HitBox { rect, id });
                     };
@@ -2287,19 +2840,18 @@ mod win_impl {
                             y += 6.0 * s;
                         }
 
-                        // Section 1: 偏好与控制 (Grouped Switch Card — UU Remote / Mobile style)
+                        // Section 1: 偏好与控制 (2-row compact card so all 6 nav rows + SystemActions NEVER clip!)
                         let row_h = 40.0 * s;
                         if !ui.view_only {
-                            if y + 18.0 * s + row_h * 3.0 <= bottom_limit {
+                            if y + 18.0 * s + row_h * 2.0 <= bottom_limit {
                                 draw_text(&rt, &brush, &fonts.section, "控制与同步", d2d_rect(in_l + 2.0 * s, y, in_r, y + 16.0 * s), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
                                 y += 20.0 * s;
-                                let card_rc = d2d_rect(in_l, y, in_r, y + row_h * 3.0);
+                                let card_rc = d2d_rect(in_l, y, in_r, y + row_h * 2.0);
                                 fill_rrect(&rt, &brush, card_rc, 11.0 * s, card_bg);
 
                                 let switches = [
                                     (UiHitId::ToggleNetHud, IconKind::Signal, "网络状态浮窗", ui.show_net_hud),
                                     (UiHitId::ToggleClipboard, IconKind::Clipboard, "双向剪贴板同步", ui.clipboard_enabled),
-                                    (UiHitId::TogglePrivacy, IconKind::Shield, "被控端隐私黑屏", ui.privacy_active),
                                 ];
                                 for (i, (id, ic, title, val)) in switches.iter().enumerate() {
                                     let ry = y + i as f32 * row_h;
@@ -2318,7 +2870,7 @@ mod win_impl {
                                     }
                                     push_hit(rrc, *id);
                                 }
-                                y += row_h * 3.0 + 12.0 * s;
+                                y += row_h * 2.0 + 10.0 * s;
                             }
                         } else if y + 48.0 * s <= bottom_limit {
                             let info_rc = d2d_rect(in_l, y, in_r, y + 46.0 * s);
@@ -2327,7 +2879,7 @@ mod win_impl {
                             y += 56.0 * s;
                         }
 
-                        // Section 2: Grouped Navigation Rows (Exact UU Remote / Mobile push-stack!)
+                        // Section 2: Grouped Navigation Rows (Exact Mobile 1:1 push-stack!)
                         let q_name = match ui.quality_idx {
                             1 => "流畅",
                             2 => "高清",
@@ -2335,21 +2887,24 @@ mod win_impl {
                             _ => "自动",
                         };
                         let q_val = format!("{} · {} FPS", q_name, ui.target_fps);
-                        let scr_val = format!("{} · {}", if ui.display_count > 1 { format!("屏{}/{}", ui.active_display + 1, ui.display_count) } else { "主屏".into() }, if scale_fill_now { "铺满" } else { "适应" });
-                        let net_val = format!("{} · {:.0}ms", if ui.route_label.is_empty() { "直连" } else { &ui.route_label }, ui.rtt_ms);
-                        let sec_val = if ui.privacy_active { "隐私屏已开" } else { "正常" };
+                        let scr_val = format!("{} · {}%", if ui.display_count > 1 { format!("屏{}/{}", ui.active_display + 1, ui.display_count) } else { "主屏".into() }, ui.scale_pct.max(50));
+                        let periph_val = if ui.mic_active { "麦克风开" } else { "外设" };
+                        let sec_val = if ui.privacy_active { "防窥已开" } else { "安全" };
+                        let more_val = format!("{:.0} ms", ui.rtt_ms);
 
                         let mut nav_rows: Vec<(UiHitId, IconKind, &str, String)> = vec![
                             (UiHitId::NavQuality, IconKind::QualityHd, "画质", q_val),
                             (UiHitId::NavScreen, IconKind::Displays, "屏幕", scr_val),
-                            (UiHitId::NavNetwork, IconKind::Signal, "网络状态", net_val),
                         ];
                         if !ui.view_only {
-                            nav_rows.push((UiHitId::NavSecurity, IconKind::Shield, "安全与隐私", sec_val.to_string()));
-                            nav_rows.push((UiHitId::NavSystemActions, IconKind::Grid, "系统快捷操作", "Win+D 等".to_string()));
+                            nav_rows.push((UiHitId::NavPeripherals, IconKind::Sliders, "外设", periph_val.to_string()));
+                            nav_rows.push((UiHitId::NavSecurity, IconKind::Shield, "安全", sec_val.to_string()));
+                            nav_rows.push((UiHitId::NavTools, IconKind::Folder, "工具", "快捷打开".to_string()));
                         }
+                        nav_rows.push((UiHitId::NavMore, IconKind::Signal, "更多", more_val));
 
-                        let max_rows = ((bottom_limit - y) / row_h).floor().max(0.0) as usize;
+                        let sys_card_reserve = if !ui.view_only { row_h + 10.0 * s } else { 0.0 };
+                        let max_rows = (((bottom_limit - sys_card_reserve) - y) / row_h).floor().max(0.0) as usize;
                         let show_cnt = nav_rows.len().min(max_rows);
                         if show_cnt > 0 {
                             let card_rc = d2d_rect(in_l, y, in_r, y + row_h * show_cnt as f32);
@@ -2370,6 +2925,15 @@ mod win_impl {
                                 }
                                 push_hit(rrc, *id);
                             }
+                            y += row_h * show_cnt as f32 + 8.0 * s;
+                        }
+                        if !ui.view_only && y + row_h <= bottom_limit {
+                            let sys_rc = d2d_rect(in_l, y, in_r, y + row_h);
+                            fill_rrect(&rt, &brush, sys_rc, 11.0 * s, if hovered_now == UiHitId::NavSystemActions { card_hov } else { card_bg });
+                            draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Grid, in_l + 18.0 * s, y + row_h * 0.5, 15.0 * s, txt_sec);
+                            draw_text(&rt, &brush, &fonts.body, "系统快捷操作", d2d_rect(in_l + 36.0 * s, y, in_r - 24.0 * s, y + row_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                            draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::ChevronRight, in_r - 13.0 * s, y + row_h * 0.5, 11.0 * s, txt_sec);
+                            push_hit(sys_rc, UiHitId::NavSystemActions);
                         }
                     } else {
                         // ==================== Sub-Page Header (< 返回 + Title) ====================
@@ -2379,11 +2943,14 @@ mod win_impl {
                         push_hit(back_rc, UiHitId::DrawerBack);
 
                         let page_title = match cur_page {
-                            DrawerPage::Quality => "画质与帧率",
-                            DrawerPage::Screen => "屏幕与画面",
-                            DrawerPage::Security => "安全与隐私",
+                            DrawerPage::Quality => "画质",
+                            DrawerPage::Screen => "屏幕",
+                            DrawerPage::Peripherals => "外设",
+                            DrawerPage::Security => "安全",
+                            DrawerPage::Tools => "工具",
+                            DrawerPage::More => "更多",
                             DrawerPage::SystemActions => "系统快捷操作",
-                            DrawerPage::Network => "网络与性能",
+                            DrawerPage::Network => "网络状态",
                             DrawerPage::Main => "",
                         };
                         draw_text(&rt, &brush, &fonts.title, page_title, d2d_rect(in_l + 60.0 * s, y, col_rc.left - 8.0 * s, y + hdr_h), txt_pri, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -2392,48 +2959,20 @@ mod win_impl {
                         let row_h = 40.0 * s;
                         match cur_page {
                             DrawerPage::Quality => {
-                                draw_text(&rt, &brush, &fonts.section, "画质预设", d2d_rect(in_l + 2.0 * s, y, in_r, y + 16.0 * s), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
-                                y += 20.0 * s;
-                                let q_opts = [
-                                    (UiHitId::QualityAuto, "自动画质 (智能高码率)", 0u8),
-                                    (UiHitId::QualitySmooth, "流畅优先 (低带宽低延迟)", 1u8),
-                                    (UiHitId::QualityHd, "高清画质 (2K 高清锐利)", 2u8),
-                                    (UiHitId::QualityOriginal, "原画无损 (原生 2K/4K)", 3u8),
-                                ];
-                                fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + row_h * 4.0), 11.0 * s, card_bg);
-                                for (i, (id, lbl, idx)) in q_opts.iter().enumerate() {
-                                    let ry = y + i as f32 * row_h;
-                                    let rrc = d2d_rect(in_l, ry, in_r, ry + row_h);
-                                    if hovered_now == *id {
-                                        fill_rrect(&rt, &brush, rrc, 9.0 * s, card_hov);
-                                    }
-                                    let sel = ui.quality_idx == *idx;
-                                    draw_text(&rt, &brush, if sel { &fonts.body_bold } else { &fonts.body }, lbl, d2d_rect(in_l + 14.0 * s, ry, in_r - 34.0 * s, ry + row_h), if sel { rgba(82, 166, 255, 1.0) } else { txt_pri }, DWRITE_TEXT_ALIGNMENT_LEADING);
-                                    if sel {
-                                        draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Check, in_r - 18.0 * s, ry + row_h * 0.5, 13.0 * s, accent);
-                                    }
-                                    if i < 3 {
-                                        brush.SetColor(&div_col);
-                                        rt.DrawLine(d2d_pt(in_l + 14.0 * s, ry + row_h), d2d_pt(in_r - 10.0 * s, ry + row_h), &brush, 0.8 * s, None);
-                                    }
-                                    push_hit(rrc, *id);
-                                }
-                                y += row_h * 4.0 + 14.0 * s;
-
-                                draw_text(&rt, &brush, &fonts.section, "帧率上限", d2d_rect(in_l + 2.0 * s, y, in_r, y + 16.0 * s), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                draw_text(&rt, &brush, &fonts.section, "帧率与画面", d2d_rect(in_l + 2.0 * s, y, in_r, y + 16.0 * s), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
                                 y += 20.0 * s;
                                 let seg_h = 34.0 * s;
                                 fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + seg_h), 10.0 * s, card_bg);
                                 let fps_opts = [
-                                    (UiHitId::Fps30, "30", 30u32),
-                                    (UiHitId::Fps60, "60", 60u32),
-                                    (UiHitId::Fps120, "120", 120u32),
-                                    (UiHitId::Fps144, "144", 144u32),
+                                    (UiHitId::Fps30, "30帧", 30u32),
+                                    (UiHitId::Fps60, "60帧", 60u32),
+                                    (UiHitId::Fps120, "120帧", 120u32),
+                                    (UiHitId::Fps144, "144帧", 144u32),
                                 ];
-                                let fw = (in_w - 6.0 * s) / 4.0;
+                                let fw_seg = (in_w - 6.0 * s) / 4.0;
                                 for (i, (id, lbl, val)) in fps_opts.iter().enumerate() {
-                                    let x0 = in_l + 3.0 * s + i as f32 * fw;
-                                    let frc = d2d_rect(x0, y + 3.0 * s, x0 + fw, y + seg_h - 3.0 * s);
+                                    let x0 = in_l + 3.0 * s + i as f32 * fw_seg;
+                                    let frc = d2d_rect(x0, y + 3.0 * s, x0 + fw_seg, y + seg_h - 3.0 * s);
                                     let sel = ui.target_fps == *val;
                                     if sel {
                                         fill_rrect(&rt, &brush, frc, 8.0 * s, accent);
@@ -2443,17 +2982,84 @@ mod win_impl {
                                     draw_text(&rt, &brush, if sel { &fonts.body_bold } else { &fonts.body }, lbl, frc, if sel { rgba(255, 255, 255, 1.0) } else { txt_pri }, DWRITE_TEXT_ALIGNMENT_CENTER);
                                     push_hit(frc, *id);
                                 }
-                                y += seg_h + 14.0 * s;
+                                y += seg_h + 10.0 * s;
 
-                                let idr_rc = d2d_rect(in_l, y, in_r, y + 36.0 * s);
-                                fill_rrect(&rt, &brush, idr_rc, 10.0 * s, if hovered_now == UiHitId::RequestIdr { card_hov } else { card_bg });
-                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Refresh, in_l + 18.0 * s, y + 18.0 * s, 14.0 * s, accent);
-                                draw_text(&rt, &brush, &fonts.body, "立即刷新高清关键帧 (IDR)", d2d_rect(in_l + 36.0 * s, y, in_r - 12.0 * s, y + 36.0 * s), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
-                                push_hit(idr_rc, UiHitId::RequestIdr);
+                                // Quality Preset Segmented Bar (Exact Mobile 4-slot layout: 自动 / 流畅 / 高清 / 原画)
+                                let q_seg_h = 44.0 * s;
+                                fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + q_seg_h), 10.0 * s, card_bg);
+                                let q_opts = [
+                                    (UiHitId::QualityAuto, "自动", "智能", 0u8),
+                                    (UiHitId::QualitySmooth, "流畅", "5M", 1u8),
+                                    (UiHitId::QualityHd, "高清", "16M", 2u8),
+                                    (UiHitId::QualityOriginal, "原画", "32M", 3u8),
+                                ];
+                                for (i, (id, lbl, sub, idx)) in q_opts.iter().enumerate() {
+                                    let x0 = in_l + 3.0 * s + i as f32 * fw_seg;
+                                    let qrc = d2d_rect(x0, y + 3.0 * s, x0 + fw_seg, y + q_seg_h - 3.0 * s);
+                                    let sel = ui.quality_idx == *idx;
+                                    if sel {
+                                        fill_rrect(&rt, &brush, qrc, 8.0 * s, accent);
+                                    } else if hovered_now == *id {
+                                        fill_rrect(&rt, &brush, qrc, 8.0 * s, card_hov);
+                                    }
+                                    draw_text(&rt, &brush, if sel { &fonts.body_bold } else { &fonts.body }, lbl, d2d_rect(qrc.left, qrc.top + 3.0 * s, qrc.right, qrc.top + 22.0 * s), if sel { rgba(255, 255, 255, 1.0) } else { txt_pri }, DWRITE_TEXT_ALIGNMENT_CENTER);
+                                    draw_text(&rt, &brush, &fonts.tile, sub, d2d_rect(qrc.left, qrc.top + 21.0 * s, qrc.right, qrc.bottom - 2.0 * s), if sel { rgba(235, 245, 255, 0.90) } else { txt_sec }, DWRITE_TEXT_ALIGNMENT_CENTER);
+                                    push_hit(qrc, *id);
+                                }
+                                y += q_seg_h + 6.0 * s;
+
+                                let est_mb_min: u32 = match ui.quality_idx {
+                                    1 => 38,
+                                    2 => 120,
+                                    3 => 240,
+                                    _ => 95,
+                                };
+                                draw_text(&rt, &brush, &fonts.sub, &format!("使用流量时，预估消耗：{} MB/分钟", est_mb_min), d2d_rect(in_l + 4.0 * s, y, in_r, y + 18.0 * s), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                y += 22.0 * s;
+
+                                // True Color 4:4:4 Segmented Bar (常规 / 真彩 — independent left/right hit boxes!)
+                                fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + seg_h), 10.0 * s, card_bg);
+                                let half_w = (in_w - 6.0 * s) * 0.5;
+                                let c0 = d2d_rect(in_l + 3.0 * s, y + 3.0 * s, in_l + 3.0 * s + half_w, y + seg_h - 3.0 * s);
+                                let c1 = d2d_rect(in_l + 3.0 * s + half_w, y + 3.0 * s, in_r - 3.0 * s, y + seg_h - 3.0 * s);
+                                if !ui.true_color_444 {
+                                    fill_rrect(&rt, &brush, c0, 8.0 * s, accent);
+                                    if hovered_now == UiHitId::ColorTrue444 { fill_rrect(&rt, &brush, c1, 8.0 * s, card_hov); }
+                                } else {
+                                    fill_rrect(&rt, &brush, c1, 8.0 * s, accent);
+                                    if hovered_now == UiHitId::ColorStandard { fill_rrect(&rt, &brush, c0, 8.0 * s, card_hov); }
+                                }
+                                draw_text(&rt, &brush, &fonts.body_bold, "常规", c0, if !ui.true_color_444 { rgba(255, 255, 255, 1.0) } else { txt_pri }, DWRITE_TEXT_ALIGNMENT_CENTER);
+                                draw_text(&rt, &brush, &fonts.body_bold, "真彩 (4:4:4)", c1, if ui.true_color_444 { rgba(255, 255, 255, 1.0) } else { txt_pri }, DWRITE_TEXT_ALIGNMENT_CENTER);
+                                push_hit(c0, UiHitId::ColorStandard);
+                                push_hit(c1, UiHitId::ColorTrue444);
+                                y += seg_h + 12.0 * s;
+
+                                // Relay-Assisted P2P Optimization Card (Session-only, auto-resets on exit!)
+                                // Uses wrap-enabled `fonts.sub` so the 2-line subtitle NEVER clips horizontally!
+                                let relay_h = 74.0 * s;
+                                let relay_rc = d2d_rect(in_l, y, in_r, y + relay_h);
+                                fill_rrect(&rt, &brush, relay_rc, 11.0 * s, if hovered_now == UiHitId::ToggleRelayAssist { card_hov } else { card_bg });
+                                if ui.relay_assist {
+                                    stroke_rrect(&rt, &brush, relay_rc, 11.0 * s, if ui.is_relay_only { rgba(255, 180, 0, 0.72) } else { rgba(0, 122, 255, 0.65) }, 1.0 * s);
+                                }
+                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Signal, in_l + 18.0 * s, y + 20.0 * s, 15.0 * s, if ui.is_relay_only { rgba(255, 180, 0, 1.0) } else if ui.relay_assist { accent } else { txt_sec });
+                                draw_text(&rt, &brush, &fonts.body_bold, "使用中转改善网络", d2d_rect(in_l + 36.0 * s, y + 8.0 * s, in_r - 56.0 * s, y + 28.0 * s), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                draw_toggle_switch(&rt, &brush, d2d_rect(in_r - 48.0 * s, y + 10.0 * s, in_r - 12.0 * s, y + 30.0 * s), ui.relay_assist);
+                                draw_text(&rt, &brush, &fonts.sub, "优先辅助P2P打洞提速，P2P不可用时切纯中转（仅本局生效）", d2d_rect(in_l + 12.0 * s, y + 32.0 * s, in_r - 12.0 * s, y + relay_h - 4.0 * s), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                push_hit(relay_rc, UiHitId::ToggleRelayAssist);
+                                y += relay_h + 10.0 * s;
+
+                                if y + 36.0 * s <= bottom_limit {
+                                    let idr_rc = d2d_rect(in_l, y, in_r, y + 36.0 * s);
+                                    fill_rrect(&rt, &brush, idr_rc, 10.0 * s, if hovered_now == UiHitId::RequestIdr { card_hov } else { card_bg });
+                                    draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Refresh, in_l + 18.0 * s, y + 18.0 * s, 14.0 * s, accent);
+                                    draw_text(&rt, &brush, &fonts.body, "立即刷新高清关键帧 (IDR)", d2d_rect(in_l + 36.0 * s, y, in_r - 12.0 * s, y + 36.0 * s), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                    push_hit(idr_rc, UiHitId::RequestIdr);
+                                }
                             }
                             DrawerPage::Screen => {
                                 fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + row_h * 2.0), 11.0 * s, card_bg);
-                                // Row 1: Fullscreen switch
                                 let fs_r = d2d_rect(in_l, y, in_r, y + row_h);
                                 if hovered_now == UiHitId::ToggleFullscreen { fill_rrect(&rt, &brush, fs_r, 9.0 * s, card_hov); }
                                 draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Fullscreen, in_l + 18.0 * s, y + row_h * 0.5, 15.0 * s, txt_sec);
@@ -2463,16 +3069,37 @@ mod win_impl {
                                 brush.SetColor(&div_col);
                                 rt.DrawLine(d2d_pt(in_l + 36.0 * s, y + row_h), d2d_pt(in_r - 10.0 * s, y + row_h), &brush, 0.8 * s, None);
 
-                                // Row 2: Scale Fit/Fill switch
                                 let sc_r = d2d_rect(in_l, y + row_h, in_r, y + row_h * 2.0);
                                 if hovered_now == UiHitId::ToggleScaleFill { fill_rrect(&rt, &brush, sc_r, 9.0 * s, card_hov); }
                                 draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Displays, in_l + 18.0 * s, y + row_h * 1.5, 15.0 * s, txt_sec);
                                 draw_text(&rt, &brush, &fonts.body, "拉伸铺满窗口", d2d_rect(in_l + 36.0 * s, y + row_h, in_r - 56.0 * s, y + row_h * 2.0), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
                                 draw_toggle_switch(&rt, &brush, d2d_rect(in_r - 48.0 * s, y + row_h + 10.0 * s, in_r - 12.0 * s, y + row_h + 30.0 * s), scale_fill_now);
                                 push_hit(sc_r, UiHitId::ToggleScaleFill);
-                                y += row_h * 2.0 + 14.0 * s;
+                                y += row_h * 2.0 + 12.0 * s;
 
-                                draw_text(&rt, &brush, &fonts.section, &format!("远端显示器 ({}/{})", ui.active_display + 1, ui.display_count.max(1)), d2d_rect(in_l + 2.0 * s, y, in_r, y + 16.0 * s), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                draw_text(&rt, &brush, &fonts.section, "编码画面缩放", d2d_rect(in_l + 2.0 * s, y, in_r, y + 16.0 * s), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                y += 20.0 * s;
+                                let seg_h = 34.0 * s;
+                                fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + seg_h), 10.0 * s, card_bg);
+                                let scale_opts = [
+                                    (UiHitId::Scale100, "100%", 100u32),
+                                    (UiHitId::Scale85, "85%", 85u32),
+                                    (UiHitId::Scale75, "75%", 75u32),
+                                    (UiHitId::Scale50, "50%", 50u32),
+                                ];
+                                let sw_seg = (in_w - 6.0 * s) / 4.0;
+                                for (i, (id, lbl, pct)) in scale_opts.iter().enumerate() {
+                                    let x0 = in_l + 3.0 * s + i as f32 * sw_seg;
+                                    let src = d2d_rect(x0, y + 3.0 * s, x0 + sw_seg, y + seg_h - 3.0 * s);
+                                    let sel = ui.scale_pct == *pct || (ui.scale_pct == 0 && *pct == 100);
+                                    if sel { fill_rrect(&rt, &brush, src, 8.0 * s, accent); }
+                                    else if hovered_now == *id { fill_rrect(&rt, &brush, src, 8.0 * s, card_hov); }
+                                    draw_text(&rt, &brush, if sel { &fonts.body_bold } else { &fonts.body }, lbl, src, if sel { rgba(255, 255, 255, 1.0) } else { txt_pri }, DWRITE_TEXT_ALIGNMENT_CENTER);
+                                    push_hit(src, *id);
+                                }
+                                y += seg_h + 12.0 * s;
+
+                                draw_text(&rt, &brush, &fonts.section, &format!("多显示屏管理 ({}/{})", ui.active_display + 1, ui.display_count.max(1)), d2d_rect(in_l + 2.0 * s, y, in_r, y + 16.0 * s), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
                                 y += 20.0 * s;
                                 let bw = (in_w - 8.0 * s) * 0.5;
                                 let prev_rc = d2d_rect(in_l, y, in_l + bw, y + 36.0 * s);
@@ -2484,12 +3111,31 @@ mod win_impl {
                                 push_hit(prev_rc, UiHitId::PrevScreen);
                                 push_hit(next_rc, UiHitId::NextScreen);
                             }
-                            DrawerPage::Security => {
+                            DrawerPage::Peripherals => {
                                 fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + row_h * 2.0), 11.0 * s, card_bg);
+                                let mic_r = d2d_rect(in_l, y, in_r, y + row_h);
+                                if hovered_now == UiHitId::ToggleMic { fill_rrect(&rt, &brush, mic_r, 9.0 * s, card_hov); }
+                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::SpeakerOn, in_l + 18.0 * s, y + row_h * 0.5, 15.0 * s, txt_sec);
+                                draw_text(&rt, &brush, &fonts.body, "实时麦克风传声", d2d_rect(in_l + 36.0 * s, y, in_r - 56.0 * s, y + row_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                draw_toggle_switch(&rt, &brush, d2d_rect(in_r - 48.0 * s, y + 10.0 * s, in_r - 12.0 * s, y + 30.0 * s), ui.mic_active);
+                                push_hit(mic_r, UiHitId::ToggleMic);
+                                brush.SetColor(&div_col);
+                                rt.DrawLine(d2d_pt(in_l + 36.0 * s, y + row_h), d2d_pt(in_r - 10.0 * s, y + row_h), &brush, 0.8 * s, None);
+
+                                let gp_y = y + row_h;
+                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Sliders, in_l + 18.0 * s, gp_y + row_h * 0.5, 15.0 * s, txt_sec);
+                                draw_text(&rt, &brush, &fonts.body, "键鼠与手柄直通", d2d_rect(in_l + 36.0 * s, gp_y, in_r - 80.0 * s, gp_y + row_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                draw_text(&rt, &brush, &fonts.sub, "已就绪", d2d_rect(in_r - 78.0 * s, gp_y, in_r - 12.0 * s, gp_y + row_h), rgba(48, 209, 88, 0.95), DWRITE_TEXT_ALIGNMENT_TRAILING);
+                            }
+                            DrawerPage::Security => {
                                 let rows = [
+                                    (UiHitId::ToggleLockOnDisconnect, IconKind::Lock, "远控结束后，被控端锁屏", ui.lock_on_disconnect),
+                                    (UiHitId::ToggleHostMute, IconKind::SpeakerOff, "被控端静音运行", ui.host_muted),
+                                    (UiHitId::TogglePrivacy, IconKind::Shield, "被控端防窥模式 (黑屏)", ui.privacy_active),
+                                    (UiHitId::ToggleClipboard, IconKind::Clipboard, "同步剪贴板", ui.clipboard_enabled),
                                     (UiHitId::ToggleViewMode, IconKind::Eye, "仅观看模式 (禁止输入)", ui.view_only),
-                                    (UiHitId::TogglePrivacy, IconKind::Shield, "被控端隐私黑屏", ui.privacy_active),
                                 ];
+                                fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + row_h * rows.len() as f32), 11.0 * s, card_bg);
                                 for (i, (id, ic, lbl, val)) in rows.iter().enumerate() {
                                     let ry = y + i as f32 * row_h;
                                     let rrc = d2d_rect(in_l, ry, in_r, ry + row_h);
@@ -2497,36 +3143,99 @@ mod win_impl {
                                     draw_vector_icon(&factory, &rt, &brush, st_ref, *ic, in_l + 18.0 * s, ry + row_h * 0.5, 15.0 * s, txt_sec);
                                     draw_text(&rt, &brush, &fonts.body, lbl, d2d_rect(in_l + 36.0 * s, ry, in_r - 56.0 * s, ry + row_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
                                     draw_toggle_switch(&rt, &brush, d2d_rect(in_r - 48.0 * s, ry + 10.0 * s, in_r - 12.0 * s, ry + 30.0 * s), *val);
-                                    if i == 0 {
+                                    if i < rows.len() - 1 {
                                         brush.SetColor(&div_col);
                                         rt.DrawLine(d2d_pt(in_l + 36.0 * s, ry + row_h), d2d_pt(in_r - 10.0 * s, ry + row_h), &brush, 0.8 * s, None);
                                     }
                                     push_hit(rrc, *id);
                                 }
-                                y += row_h * 2.0 + 14.0 * s;
-                                let lock_rc = d2d_rect(in_l, y, in_r, y + 38.0 * s);
-                                fill_rrect(&rt, &brush, lock_rc, 10.0 * s, if hovered_now == UiHitId::LockWorkstation { card_hov } else { card_bg });
-                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Lock, in_l + 18.0 * s, y + 19.0 * s, 15.0 * s, rgba(255, 159, 10, 1.0));
-                                draw_text(&rt, &brush, &fonts.body, "立即锁定远端电脑 (Win+L)", d2d_rect(in_l + 36.0 * s, y, in_r - 12.0 * s, y + 38.0 * s), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
-                                push_hit(lock_rc, UiHitId::LockWorkstation);
+                                y += row_h * rows.len() as f32 + 12.0 * s;
+                                if y + 38.0 * s <= bottom_limit {
+                                    let lock_rc = d2d_rect(in_l, y, in_r, y + 38.0 * s);
+                                    fill_rrect(&rt, &brush, lock_rc, 10.0 * s, if hovered_now == UiHitId::LockWorkstation { card_hov } else { card_bg });
+                                    draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Lock, in_l + 18.0 * s, y + 19.0 * s, 15.0 * s, rgba(255, 159, 10, 1.0));
+                                    draw_text(&rt, &brush, &fonts.body, "立即锁定远端电脑 (Win+L)", d2d_rect(in_l + 36.0 * s, y, in_r - 12.0 * s, y + 38.0 * s), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                    push_hit(lock_rc, UiHitId::LockWorkstation);
+                                }
+                            }
+                            DrawerPage::Tools => {
+                                let files_rc = d2d_rect(in_l, y, in_r, y + row_h);
+                                fill_rrect(&rt, &brush, files_rc, 11.0 * s, if hovered_now == UiHitId::OpenFiles { card_hov } else { card_bg });
+                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Folder, in_l + 18.0 * s, y + row_h * 0.5, 15.0 * s, accent);
+                                draw_text(&rt, &brush, &fonts.body, "打开本机下载目录", d2d_rect(in_l + 36.0 * s, y, in_r - 24.0 * s, y + row_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::ChevronRight, in_r - 13.0 * s, y + row_h * 0.5, 11.0 * s, txt_sec);
+                                push_hit(files_rc, UiHitId::OpenFiles);
+                                y += row_h + 14.0 * s;
+
+                                draw_text(&rt, &brush, &fonts.section, "被控电脑快捷打开", d2d_rect(in_l + 2.0 * s, y, in_r, y + 16.0 * s), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                y += 20.0 * s;
+                                let quick_apps = [
+                                    (UiHitId::LaunchExplorer, IconKind::Folder, "资源管理器"),
+                                    (UiHitId::LaunchNotepad, IconKind::Clipboard, "记事本"),
+                                    (UiHitId::LaunchCalc, IconKind::Grid, "计算器"),
+                                    (UiHitId::TaskManager, IconKind::Sliders, "任务管理器"),
+                                    (UiHitId::LaunchSettings, IconKind::Displays, "系统设置"),
+                                ];
+                                fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + row_h * quick_apps.len() as f32), 11.0 * s, card_bg);
+                                for (i, (id, ic, lbl)) in quick_apps.iter().enumerate() {
+                                    let ry = y + i as f32 * row_h;
+                                    let rrc = d2d_rect(in_l, ry, in_r, ry + row_h);
+                                    if hovered_now == *id { fill_rrect(&rt, &brush, rrc, 9.0 * s, card_hov); }
+                                    draw_vector_icon(&factory, &rt, &brush, st_ref, *ic, in_l + 18.0 * s, ry + row_h * 0.5, 15.0 * s, txt_sec);
+                                    draw_text(&rt, &brush, &fonts.body, lbl, d2d_rect(in_l + 36.0 * s, ry, in_r - 24.0 * s, ry + row_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                    draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::ChevronRight, in_r - 13.0 * s, ry + row_h * 0.5, 11.0 * s, txt_sec);
+                                    if i < quick_apps.len() - 1 {
+                                        brush.SetColor(&div_col);
+                                        rt.DrawLine(d2d_pt(in_l + 36.0 * s, ry + row_h), d2d_pt(in_r - 10.0 * s, ry + row_h), &brush, 0.8 * s, None);
+                                    }
+                                    push_hit(rrc, *id);
+                                }
+                            }
+                            DrawerPage::More => {
+                                fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + row_h * 2.0), 11.0 * s, card_bg);
+                                let net_r = d2d_rect(in_l, y, in_r, y + row_h);
+                                if hovered_now == UiHitId::NavNetwork { fill_rrect(&rt, &brush, net_r, 9.0 * s, card_hov); }
+                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Signal, in_l + 18.0 * s, y + row_h * 0.5, 15.0 * s, txt_sec);
+                                draw_text(&rt, &brush, &fonts.body, "网络状态", d2d_rect(in_l + 36.0 * s, y, in_r - 86.0 * s, y + row_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                draw_text(&rt, &brush, &fonts.sub, &format!("{:.0} ms", ui.rtt_ms), d2d_rect(in_r - 84.0 * s, y, in_r - 24.0 * s, y + row_h), if ui.is_relay_only { rgba(255, 180, 0, 1.0) } else { txt_sec }, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::ChevronRight, in_r - 13.0 * s, y + row_h * 0.5, 11.0 * s, txt_sec);
+                                push_hit(net_r, UiHitId::NavNetwork);
+                                brush.SetColor(&div_col);
+                                rt.DrawLine(d2d_pt(in_l + 36.0 * s, y + row_h), d2d_pt(in_r - 10.0 * s, y + row_h), &brush, 0.8 * s, None);
+
+                                let hud_r = d2d_rect(in_l, y + row_h, in_r, y + row_h * 2.0);
+                                if hovered_now == UiHitId::ToggleNetHud { fill_rrect(&rt, &brush, hud_r, 9.0 * s, card_hov); }
+                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Displays, in_l + 18.0 * s, y + row_h * 1.5, 15.0 * s, txt_sec);
+                                draw_text(&rt, &brush, &fonts.body, "桌面显示网络状态", d2d_rect(in_l + 36.0 * s, y + row_h, in_r - 56.0 * s, y + row_h * 2.0), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                draw_toggle_switch(&rt, &brush, d2d_rect(in_r - 48.0 * s, y + row_h + 10.0 * s, in_r - 12.0 * s, y + row_h + 30.0 * s), ui.show_net_hud);
+                                push_hit(hud_r, UiHitId::ToggleNetHud);
                             }
                             DrawerPage::SystemActions => {
                                 let acts = [
+                                    (UiHitId::LockWorkstation, IconKind::Lock, "锁定桌面", "Win+L"),
+                                    (UiHitId::RebootHost, IconKind::Refresh, if pending_power == Some(UiHitId::RebootHost) { "再次点击确认重启" } else { "重启电脑" }, if pending_power == Some(UiHitId::RebootHost) { "确认执行" } else { "远程重启" }),
+                                    (UiHitId::ShutdownHost, IconKind::Power, if pending_power == Some(UiHitId::ShutdownHost) { "再次点击确认关机" } else { "关机" }, if pending_power == Some(UiHitId::ShutdownHost) { "确认执行" } else { "远程关机" }),
+                                    (UiHitId::TaskManager, IconKind::Sliders, "任务管理器", "Ctrl+Shift+Esc"),
+                                    (UiHitId::SendCad, IconKind::Shield, "发送安全组合键", "Ctrl+Alt+Del"),
                                     (UiHitId::ShowAllWindows, IconKind::Grid, "展开所有窗口", "Win+Tab"),
                                     (UiHitId::ShowDesktop, IconKind::Displays, "显示桌面", "Win+D"),
                                     (UiHitId::SwitchWindow, IconKind::Displays, "切换应用窗口", "Alt+Tab"),
-                                    (UiHitId::TaskManager, IconKind::Sliders, "打开任务管理器", "Ctrl+Shift+Esc"),
-                                    (UiHitId::SendCad, IconKind::Shield, "发送安全组合键", "Ctrl+Alt+Del"),
-                                    (UiHitId::LockWorkstation, IconKind::Lock, "锁定远端电脑", "Win+L"),
                                 ];
                                 fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + row_h * acts.len() as f32), 11.0 * s, card_bg);
                                 for (i, (id, ic, lbl, key_hint)) in acts.iter().enumerate() {
                                     let ry = y + i as f32 * row_h;
                                     let rrc = d2d_rect(in_l, ry, in_r, ry + row_h);
-                                    if hovered_now == *id { fill_rrect(&rt, &brush, rrc, 9.0 * s, card_hov); }
-                                    draw_vector_icon(&factory, &rt, &brush, st_ref, *ic, in_l + 18.0 * s, ry + row_h * 0.5, 15.0 * s, txt_sec);
-                                    draw_text(&rt, &brush, &fonts.body, lbl, d2d_rect(in_l + 36.0 * s, ry, in_r - 96.0 * s, ry + row_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
-                                    draw_text(&rt, &brush, &fonts.sub, key_hint, d2d_rect(in_r - 102.0 * s, ry, in_r - 12.0 * s, ry + row_h), txt_sec, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                                    let armed = pending_power == Some(*id);
+                                    if armed {
+                                        fill_rrect(&rt, &brush, rrc, 9.0 * s, rgba(215, 48, 48, 0.34));
+                                    } else if hovered_now == *id {
+                                        fill_rrect(&rt, &brush, rrc, 9.0 * s, card_hov);
+                                    }
+                                    let ic_col = if armed || *id == UiHitId::ShutdownHost { rgba(255, 86, 82, 0.98) } else { txt_sec };
+                                    let lbl_col = if armed { rgba(255, 130, 120, 1.0) } else { txt_pri };
+                                    draw_vector_icon(&factory, &rt, &brush, st_ref, *ic, in_l + 18.0 * s, ry + row_h * 0.5, 15.0 * s, ic_col);
+                                    draw_text(&rt, &brush, if armed { &fonts.body_bold } else { &fonts.body }, lbl, d2d_rect(in_l + 36.0 * s, ry, in_r - 96.0 * s, ry + row_h), lbl_col, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                    draw_text(&rt, &brush, &fonts.sub, key_hint, d2d_rect(in_r - 102.0 * s, ry, in_r - 12.0 * s, ry + row_h), if armed { rgba(255, 130, 120, 0.96) } else { txt_sec }, DWRITE_TEXT_ALIGNMENT_TRAILING);
                                     if i < acts.len() - 1 {
                                         brush.SetColor(&div_col);
                                         rt.DrawLine(d2d_pt(in_l + 36.0 * s, ry + row_h), d2d_pt(in_r - 10.0 * s, ry + row_h), &brush, 0.8 * s, None);
@@ -2535,14 +3244,27 @@ mod win_impl {
                                 }
                             }
                             DrawerPage::Network => {
+                                let enc_tag = if ui.host_encoder.is_empty() {
+                                    "H.264".to_string()
+                                } else if ui.host_encoder_hw {
+                                    "硬件编码".to_string()
+                                } else {
+                                    "软件编码".to_string()
+                                };
+                                let pipe_label = format!(
+                                    "{} · {}",
+                                    enc_tag,
+                                    if dxgi_zc { "DXGI 零拷贝" } else { "D2D" }
+                                );
                                 let kvs = [
                                     ("连接线路", if ui.route_label.is_empty() { "直连".into() } else { ui.route_label.clone() }),
+                                    ("编解码管线", pipe_label),
                                     ("网络延迟", format!("{:.1} ms", ui.rtt_ms)),
                                     ("端到端帧耗", format!("{:.1} ms", ui.frame_delay_ms)),
                                     ("丢包率", format!("{:.1}%", ui.loss_pct)),
                                     ("当前帧率", format!("{:.0} FPS", ui.fps)),
                                     ("实时码率", format!("{:.2} Mbps", ui.mbps)),
-                                    ("画面分辨率", format!("{} × {}", ui.res_w.max(fw), ui.res_h.max(fh))),
+                                    ("画面分辨率", format!("{} × {}", live_w, live_h)),
                                     ("连接时长", format_duration(ui.elapsed_secs)),
                                     ("已用流量", format_bytes_mb(ui.bytes_rx_total)),
                                     ("FEC 恢复", format!("{} 帧", ui.fec_frames)),
@@ -2595,9 +3317,7 @@ mod win_impl {
 
             drop(ov);
 
-            if rt.EndDraw(None, None).is_err() {
-                renderer.invalidate_device();
-            }
+            renderer.end_draw_and_present(&rt);
             let _ = EndPaint(hwnd, &ps);
         }
     }
@@ -2865,7 +3585,7 @@ mod win_impl {
                         if let Some((nx, ny)) = client_to_norm(hwnd, state, lparam) {
                             let _ = state.fast_mouse.take();
                             let _ = state.input_tx.try_send(InputEvent {
-                                event: Some(InputKind::MouseAbs(MouseMoveAbs { x: nx, y: ny })),
+                                event: Some(InputKind::MouseAbs(MouseMoveAbs { x: nx, y: ny, seq: 0 })),
                             });
                         }
                         let _ = state.input_tx.try_send(InputEvent {
@@ -2938,7 +3658,7 @@ mod win_impl {
                             if let Some((nx, ny)) = client_to_norm(hwnd, state, lparam) {
                                 let _ = state.fast_mouse.take();
                                 let _ = state.input_tx.try_send(InputEvent {
-                                    event: Some(InputKind::MouseAbs(MouseMoveAbs { x: nx, y: ny })),
+                                    event: Some(InputKind::MouseAbs(MouseMoveAbs { x: nx, y: ny, seq: 0 })),
                                 });
                             }
                         }
@@ -3042,5 +3762,188 @@ mod tests {
         };
         assert_eq!(remap_modifier_vk(0x5B, &cfg), 0x5B);
         assert_eq!(remap_modifier_vk(0x11, &cfg), 0xA2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn red_team_dxgi_zero_copy_d2d_binds_and_draws_2k_decoded_surface_on_real_gpu() {
+        use qlink_win_codec::gpu_convert::GpuConverter;
+        use qlink_win_codec::mf_h264::{
+            create_shared_video_d3d11_device, DecodedOutput, MfH264Decoder, MfH264Encoder,
+        };
+        use std::time::Instant;
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct2D::Common::{
+            D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+        };
+        use windows::Win32::Graphics::Direct2D::{
+            D2D1CreateFactory, ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory1,
+            D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
+            D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+            D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+        };
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_RENDER_TARGET, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
+
+        let shared = create_shared_video_d3d11_device().expect("shared D3D11 device");
+        let w = 2560u32;
+        let h = 1440u32;
+        let conv = GpuConverter::new(w, h, w, h, None).expect("GpuConverter 2K");
+        let mut enc = MfH264Encoder::new_with_device(
+            w,
+            h,
+            120,
+            24_000,
+            true,
+            Some(conv.device()),
+        )
+        .expect("NVENC 2K");
+        let mut dec = MfH264Decoder::new_with_d3d11(Some(&shared)).expect("DXVA shared decoder");
+        assert!(dec.is_hardware, "DXVA hardware decoder must attach to shared D3D11 device");
+
+        // Build real Direct2D 1.1 Device + DeviceContext + Offscreen VRAM Target on the EXACT SAME D3D11 device!
+        unsafe {
+            let factory1: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).expect("D2D1Factory1");
+            let dxgi_dev: IDXGIDevice = shared.device().cast().expect("IDXGIDevice");
+            let d2d_dev = factory1.CreateDevice(&dxgi_dev).expect("ID2D1Device");
+            let dc: ID2D1DeviceContext = d2d_dev
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .expect("ID2D1DeviceContext");
+            dc.SetDpi(96.0, 96.0);
+
+            let rt_desc = D3D11_TEXTURE2D_DESC {
+                Width: 1920,
+                Height: 1080,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut rt_tex = None;
+            shared
+                .device()
+                .CreateTexture2D(&rt_desc, None, Some(&mut rt_tex))
+                .expect("CreateTexture2D target");
+            let rt_surf: IDXGISurface = rt_tex.unwrap().cast().expect("IDXGISurface target");
+            let rt_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let target_bmp = dc
+                .CreateBitmapFromDxgiSurface(&rt_surf, Some(&rt_props))
+                .expect("D2D target bitmap");
+            dc.SetTarget(&target_bmp);
+
+            let mut bgra = vec![0u8; (w * h * 4) as usize];
+            for (i, px) in bgra.chunks_exact_mut(4).enumerate() {
+                px[0] = (i % 251) as u8;
+                px[1] = ((i / 256) % 251) as u8;
+                px[2] = 64;
+                px[3] = 255;
+            }
+            conv.upload_desktop_bgra(&bgra, (w * 4) as usize).unwrap();
+
+            let mut recycle = None;
+            let mut gpu_frames = 0u32;
+            let mut unique_ptrs = std::collections::HashSet::new();
+            let mut draw_ms = Vec::new();
+            let dst_rc = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: 1920.0,
+                bottom: 1080.0,
+            };
+
+            // Warmup + 60 zero-copy 2K frames bound & drawn by Direct2D 1.1!
+            for idx in 0..64u32 {
+                let nv12 = conv.render_desktop_to_nv12_surface(None).unwrap();
+                let pkts = enc.encode_d3d11_texture(&nv12, idx == 0).unwrap();
+                for pkt in pkts {
+                    let t0 = Instant::now();
+                    let outs = dec
+                        .decode_annex_b_zero_copy(&pkt.data, idx * 750, &mut recycle)
+                        .unwrap();
+                    for out in outs {
+                        match out {
+                            DecodedOutput::Gpu(surf) => {
+                                assert_eq!((surf.width, surf.height), (w, h));
+                                unique_ptrs.insert(surf.raw_ptr());
+                                let src_surf: IDXGISurface =
+                                    surf.texture().cast().expect("IDXGISurface src");
+                                let src_props = D2D1_BITMAP_PROPERTIES1 {
+                                    pixelFormat: D2D1_PIXEL_FORMAT {
+                                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                                    },
+                                    dpiX: 96.0,
+                                    dpiY: 96.0,
+                                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                                    colorContext: std::mem::ManuallyDrop::new(None),
+                                };
+                                let bmp1 = dc
+                                    .CreateBitmapFromDxgiSurface(&src_surf, Some(&src_props))
+                                    .expect("D2D1 zero-copy CreateBitmapFromDxgiSurface MUST succeed!");
+                                let bmp: ID2D1Bitmap = bmp1.cast().unwrap();
+                                dc.BeginDraw();
+                                dc.DrawBitmap(
+                                    &bmp,
+                                    Some(&dst_rc),
+                                    1.0,
+                                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                                    None,
+                                    None,
+                                );
+                                dc.EndDraw(None, None).expect("D2D1 EndDraw S_OK");
+                                if idx >= 4 {
+                                    draw_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                                }
+                                gpu_frames += 1;
+                            }
+                            DecodedOutput::Cpu(_) => {
+                                panic!("expected zero-copy GPU surface on hardware DXVA!");
+                            }
+                        }
+                    }
+                }
+            }
+
+            draw_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let p50 = draw_ms[draw_ms.len() / 2];
+            let p95 = draw_ms[(draw_ms.len() * 95) / 100];
+            println!(
+                "[RED-TEAM D2D1.1 ZERO-COPY 2K] frames={} ring_slots={} decode+bind+draw_p50={:.2}ms p95={:.2}ms max_fps={:.0}",
+                gpu_frames,
+                unique_ptrs.len(),
+                p50,
+                p95,
+                1000.0 / p50.max(0.05)
+            );
+            assert!(gpu_frames >= 55, "expected >=55 zero-copy GPU frames, got {gpu_frames}");
+            assert!(
+                unique_ptrs.len() <= 3,
+                "3-slot VRAM ring must never allocate unbounded textures, got {} unique ptrs",
+                unique_ptrs.len()
+            );
+            assert!(
+                p50 < 6.8,
+                "2K zero-copy decode+D2D draw p50 should clear 144Hz budget (<6.8ms), got {p50:.2}ms"
+            );
+        }
     }
 }

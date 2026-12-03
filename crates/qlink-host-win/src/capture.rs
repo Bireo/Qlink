@@ -1,6 +1,8 @@
 //! Windows Full-Frame Desktop Capture:
-//!   Primary : DXGI Desktop Duplication (`IDXGIOutputDuplication` — zero-copy VRAM texture path)
-//!   Fallback: Persistent `CreateDIBSection` GDI `BitBlt` (works even under RDP / UAC / VM without DXGI DD)
+//!   Primary  : DXGI Desktop Duplication (`IDXGIOutputDuplication` — zero-copy VRAM texture path)
+//!   Secondary: Windows Graphics Capture (`WGC` — zero-copy VRAM 60/120/144Hz on Optimus hybrid-GPU
+//!              laptops, HDR 10-bit displays, and virtual IDD adapters where DXGI returns 0x887A0004!)
+//!   Fallback : Persistent `CreateDIBSection` GDI `BitBlt` (works even under RDP / UAC / locked desktop)
 
 use anyhow::{anyhow, Result};
 
@@ -25,6 +27,7 @@ pub enum DxgiAcquireOutcome {
 #[cfg(windows)]
 pub enum WinCapturer {
     Dxgi(DxgiCapturer),
+    Wgc(WgcCapturer),
     Gdi(GdiCapturer),
 }
 
@@ -42,8 +45,27 @@ impl WinCapturer {
                 );
                 Ok(Self::Dxgi(d))
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "DXGI capture unavailable; falling back to GDI BitBlt capture");
+            Err(dxgi_err) => {
+                match WgcCapturer::open(display_index) {
+                    Ok(wgc) => {
+                        tracing::info!(
+                            adapter = %wgc.adapter_name,
+                            origin = format!("({}, {})", wgc.origin_x, wgc.origin_y),
+                            width = wgc.width,
+                            height = wgc.height,
+                            dxgi_err = %dxgi_err,
+                            "DXGI unavailable (hybrid-GPU/Optimus); opened zero-copy WGC VRAM capture!"
+                        );
+                        return Ok(Self::Wgc(wgc));
+                    }
+                    Err(wgc_err) => {
+                        tracing::warn!(
+                            dxgi_err = %dxgi_err,
+                            wgc_err = %wgc_err,
+                            "DXGI & WGC capture unavailable; falling back to GDI BitBlt capture"
+                        );
+                    }
+                }
                 let g = GdiCapturer::open_display(display_index)?;
                 tracing::info!(
                     origin = format!("({}, {})", g.origin_x, g.origin_y),
@@ -59,6 +81,7 @@ impl WinCapturer {
     pub fn rect(&self) -> (i32, i32, u32, u32) {
         match self {
             Self::Dxgi(d) => (d.origin_x, d.origin_y, d.width, d.height),
+            Self::Wgc(w) => (w.origin_x, w.origin_y, w.width, w.height),
             Self::Gdi(g) => (g.origin_x, g.origin_y, g.width, g.height),
         }
     }
@@ -66,6 +89,7 @@ impl WinCapturer {
     pub fn d3d11_device(&self) -> Option<&windows::Win32::Graphics::Direct3D11::ID3D11Device> {
         match self {
             Self::Dxgi(d) => Some(&d.device),
+            Self::Wgc(w) => Some(&w.device),
             Self::Gdi(_) => None,
         }
     }
@@ -74,10 +98,19 @@ impl WinCapturer {
         matches!(self, Self::Gdi(_))
     }
 
+    pub fn mode_label(&self) -> &'static str {
+        match self {
+            Self::Dxgi(_) => "DXGI",
+            Self::Wgc(_) => "WGC",
+            Self::Gdi(_) => "GDI",
+        }
+    }
+
     /// Acquires the next desktop frame into CPU BGRA (fallback path).
     pub fn acquire_next(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
         match self {
             Self::Dxgi(d) => d.acquire_next(timeout_ms),
+            Self::Wgc(w) => w.acquire_next(timeout_ms),
             Self::Gdi(g) => g.capture().map(Some),
         }
     }
@@ -391,6 +424,352 @@ impl DxgiCapturer {
     }
 }
 
+/// Zero-copy Windows Graphics Capture (`Windows.Graphics.Capture`) capturer.
+///
+/// Works natively at 60/120/144 Hz on Optimus hybrid-GPU laptops (AMD/Intel iGPU + NVIDIA dGPU),
+/// HDR 10-bit displays, and virtual IDD adapters where `IDXGIOutputDuplication` returns
+/// `DXGI_ERROR_UNSUPPORTED (0x887A0004)`. Delivers BGRA8 `ID3D11Texture2D` directly on the
+/// hardware GPU device shared with `GpuConverter` and `MfH264Encoder` (zero CPU readback!).
+#[cfg(windows)]
+pub struct WgcCapturer {
+    device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    frame_pool: windows::Graphics::Capture::Direct3D11CaptureFramePool,
+    session: windows::Graphics::Capture::GraphicsCaptureSession,
+    _item: windows::Graphics::Capture::GraphicsCaptureItem,
+    frame_signal: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
+    seen_seq: u64,
+    frame_token: windows::Foundation::EventRegistrationToken,
+    staging: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
+    pub adapter_name: String,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[cfg(windows)]
+impl WgcCapturer {
+    fn find_hmonitor(
+        display_index: u32,
+    ) -> Result<(windows::Win32::Graphics::Gdi::HMONITOR, i32, i32, u32, u32)> {
+        use windows::Win32::Foundation::{BOOL, LPARAM, POINT, RECT};
+        use windows::Win32::Graphics::Gdi::*;
+
+        let target_rect = GdiCapturer::query_display_rect(display_index);
+        struct EnumCtx {
+            target: Option<(i32, i32, i32, i32)>,
+            found: Vec<(HMONITOR, i32, i32, u32, u32)>,
+            exact: Option<(HMONITOR, i32, i32, u32, u32)>,
+        }
+        unsafe extern "system" fn cb(
+            hmon: HMONITOR,
+            _hdc: HDC,
+            _rc: *mut RECT,
+            lparam: LPARAM,
+        ) -> BOOL {
+            let ctx = &mut *(lparam.0 as *mut EnumCtx);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut info).as_bool() {
+                let r = info.rcMonitor;
+                let w = (r.right - r.left).max(1);
+                let h = (r.bottom - r.top).max(1);
+                let entry = (hmon, r.left, r.top, w as u32, h as u32);
+                if ctx.target == Some((r.left, r.top, w, h)) && ctx.exact.is_none() {
+                    ctx.exact = Some(entry);
+                }
+                ctx.found.push(entry);
+            }
+            BOOL(1)
+        }
+        let mut ctx = EnumCtx {
+            target: target_rect,
+            found: Vec::new(),
+            exact: None,
+        };
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                HDC::default(),
+                None,
+                Some(cb),
+                LPARAM(&mut ctx as *mut EnumCtx as isize),
+            );
+        }
+        if let Some(m) = ctx.exact {
+            return Ok(m);
+        }
+        if let Some(m) = ctx.found.get(display_index as usize).copied() {
+            return Ok(m);
+        }
+        if let Some(m) = ctx.found.first().copied() {
+            return Ok(m);
+        }
+        unsafe {
+            let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            if hmon.is_invalid() {
+                return Err(anyhow!("no HMONITOR available for WGC"));
+            }
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut info).as_bool() {
+                let r = info.rcMonitor;
+                return Ok((
+                    hmon,
+                    r.left,
+                    r.top,
+                    (r.right - r.left).max(1) as u32,
+                    (r.bottom - r.top).max(1) as u32,
+                ));
+            }
+        }
+        Err(anyhow!("failed to resolve HMONITOR for display {display_index}"))
+    }
+
+    pub fn open(display_index: u32) -> Result<Self> {
+        use windows::core::{h, Interface};
+        use windows::Foundation::TypedEventHandler;
+        use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
+        use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+        use windows::Graphics::DirectX::DirectXPixelFormat;
+        use windows::Win32::Graphics::Direct3D::*;
+        use windows::Win32::Graphics::Direct3D11::*;
+        use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+        use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
+        use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+        use windows::Win32::System::WinRT::{RoGetActivationFactory, RoInitialize, RO_INIT_MULTITHREADED};
+
+        let (hmon, origin_x, origin_y, width, height) = Self::find_hmonitor(display_index)?;
+        unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+
+            let mut device = None;
+            let mut context = None;
+            let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .map_err(|e| anyhow!("WGC D3D11CreateDevice failed: {e}"))?;
+            let device = device.ok_or_else(|| anyhow!("WGC D3D11 device missing"))?;
+            let context = context.ok_or_else(|| anyhow!("WGC D3D11 context missing"))?;
+            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+            let dxgi_dev: IDXGIDevice = device.cast()?;
+            let adapter_name = dxgi_dev
+                .GetAdapter()
+                .ok()
+                .and_then(|a| a.GetDesc().ok())
+                .map(|d| {
+                    String::from_utf16_lossy(&d.Description)
+                        .trim_end_matches('\0')
+                        .to_string()
+                })
+                .unwrap_or_else(|| "WGC GPU".into());
+            let inspectable = CreateDirect3D11DeviceFromDXGIDevice(&dxgi_dev)
+                .map_err(|e| anyhow!("CreateDirect3D11DeviceFromDXGIDevice failed: {e}"))?;
+            let winrt_dev: IDirect3DDevice = inspectable.cast()?;
+
+            let interop: IGraphicsCaptureItemInterop =
+                RoGetActivationFactory(h!("Windows.Graphics.Capture.GraphicsCaptureItem"))
+                    .map_err(|e| anyhow!("WGC RoGetActivationFactory failed: {e}"))?;
+            let item: GraphicsCaptureItem = interop
+                .CreateForMonitor(hmon)
+                .map_err(|e| anyhow!("WGC CreateForMonitor failed: {e}"))?;
+            let item_size = item
+                .Size()
+                .map_err(|e| anyhow!("WGC item.Size failed: {e}"))?;
+            let cap_w = (item_size.Width.max(2)) as u32;
+            let cap_h = (item_size.Height.max(2)) as u32;
+
+            let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                &winrt_dev,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                2,
+                item_size,
+            )
+            .map_err(|e| anyhow!("WGC CreateFreeThreaded failed: {e}"))?;
+            let session = frame_pool
+                .CreateCaptureSession(&item)
+                .map_err(|e| anyhow!("WGC CreateCaptureSession failed: {e}"))?;
+            // Hide yellow capture border (Win11 / Win10 2104+) & let Qlink own cursor compositing
+            let _ = session.SetIsBorderRequired(false);
+            let _ = session.SetIsCursorCaptureEnabled(false);
+
+            let frame_signal = std::sync::Arc::new((std::sync::Mutex::new(0u64), std::sync::Condvar::new()));
+            let sig_clone = frame_signal.clone();
+            let frame_token = frame_pool
+                .FrameArrived(&TypedEventHandler::<
+                    Direct3D11CaptureFramePool,
+                    windows::core::IInspectable,
+                >::new(move |_, _| {
+                    let (lock, cv) = &*sig_clone;
+                    if let Ok(mut seq) = lock.lock() {
+                        *seq = seq.wrapping_add(1);
+                        cv.notify_one();
+                    }
+                    Ok(())
+                }))
+                .map_err(|e| anyhow!("WGC FrameArrived subscribe failed: {e}"))?;
+
+            session
+                .StartCapture()
+                .map_err(|e| anyhow!("WGC StartCapture failed: {e}"))?;
+
+            Ok(Self {
+                device,
+                context,
+                frame_pool,
+                session,
+                _item: item,
+                frame_signal,
+                seen_seq: 0,
+                frame_token,
+                staging: None,
+                adapter_name,
+                origin_x,
+                origin_y,
+                width: cap_w.max(width.min(cap_w)),
+                height: cap_h.max(height.min(cap_h)),
+            })
+        }
+    }
+
+    fn drain_latest_frame(&mut self, timeout_ms: u32) -> Result<Option<windows::Graphics::Capture::Direct3D11CaptureFrame>> {
+        let mut latest = None;
+        while let Ok(f) = self.frame_pool.TryGetNextFrame() {
+            latest = Some(f);
+        }
+        if latest.is_some() {
+            let (lock, _) = &*self.frame_signal;
+            if let Ok(seq) = lock.lock() {
+                self.seen_seq = *seq;
+            }
+            return Ok(latest);
+        }
+        if timeout_ms > 0 {
+            let (lock, cv) = &*self.frame_signal;
+            if let Ok(guard) = lock.lock() {
+                if *guard == self.seen_seq {
+                    let _ = cv.wait_timeout(guard, std::time::Duration::from_millis(u64::from(timeout_ms)));
+                }
+            }
+            while let Ok(f) = self.frame_pool.TryGetNextFrame() {
+                latest = Some(f);
+            }
+            if let Ok(seq) = lock.lock() {
+                self.seen_seq = *seq;
+            }
+        }
+        Ok(latest)
+    }
+
+    /// Zero-copy VRAM acquisition directly from WGC's BGRA8 D3D11 surface into `gpu`'s `clean_desktop`!
+    pub fn acquire_to_gpu(
+        &mut self,
+        timeout_ms: u32,
+        gpu: &qlink_win_codec::gpu_convert::GpuConverter,
+    ) -> Result<DxgiAcquireOutcome> {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+        use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
+
+        let Some(frame) = self.drain_latest_frame(timeout_ms)? else {
+            return Ok(DxgiAcquireOutcome::Timeout);
+        };
+        let sz = frame.ContentSize().map_err(|e| anyhow!("WGC ContentSize failed: {e}"))?;
+        if sz.Width as u32 != self.width || sz.Height as u32 != self.height {
+            return Err(anyhow!(
+                "WGC monitor resized from {}x{} to {}x{}",
+                self.width,
+                self.height,
+                sz.Width,
+                sz.Height
+            ));
+        }
+        let surface = frame.Surface().map_err(|e| anyhow!("WGC Surface failed: {e}"))?;
+        let access: IDirect3DDxgiInterfaceAccess = surface
+            .cast()
+            .map_err(|e| anyhow!("WGC IDirect3DDxgiInterfaceAccess failed: {e}"))?;
+        let tex: ID3D11Texture2D = unsafe {
+            access
+                .GetInterface()
+                .map_err(|e| anyhow!("WGC GetInterface<ID3D11Texture2D> failed: {e}"))?
+        };
+        gpu.upload_desktop_texture(&tex)?;
+        Ok(DxgiAcquireOutcome::Updated)
+    }
+
+    pub fn acquire_next(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D11::*;
+        use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
+
+        let Some(frame) = self.drain_latest_frame(timeout_ms)? else {
+            return Ok(None);
+        };
+        let surface = frame.Surface().map_err(|e| anyhow!("WGC Surface failed: {e}"))?;
+        let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+        unsafe {
+            let tex: ID3D11Texture2D = access.GetInterface()?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            tex.GetDesc(&mut desc);
+            if self.staging.is_none()
+                || desc.Width != self.width
+                || desc.Height != self.height
+            {
+                let mut st_desc = desc;
+                st_desc.Usage = D3D11_USAGE_STAGING;
+                st_desc.BindFlags = 0;
+                st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                st_desc.MiscFlags = 0;
+                let mut st = None;
+                self.device.CreateTexture2D(&st_desc, None, Some(&mut st))?;
+                self.staging = st;
+            }
+            let staging = self.staging.as_ref().unwrap();
+            self.context.CopyResource(staging, &tex);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let row_bytes = (desc.Width as usize) * 4;
+            let pitch = mapped.RowPitch as usize;
+            let mut bgra = Vec::with_capacity(row_bytes * desc.Height as usize);
+            let src_ptr = mapped.pData as *const u8;
+            for y in 0..desc.Height as usize {
+                bgra.extend_from_slice(std::slice::from_raw_parts(src_ptr.add(y * pitch), row_bytes));
+            }
+            self.context.Unmap(staging, 0);
+            Ok(Some(CapturedFrame {
+                width: desc.Width,
+                height: desc.Height,
+                stride: row_bytes,
+                bgra,
+            }))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WgcCapturer {
+    fn drop(&mut self) {
+        let _ = self.frame_pool.RemoveFrameArrived(self.frame_token);
+        let _ = self.session.Close();
+        let _ = self.frame_pool.Close();
+    }
+}
+
 #[cfg(windows)]
 struct PersistentDib {
     mem_dc: windows::Win32::Graphics::Gdi::HDC,
@@ -641,6 +1020,115 @@ impl GdiCapturer {
                 stride,
                 bgra,
             })
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod capture_probe_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn red_team_probe_dxgi_adapters_and_capture_fps() {
+        use windows::Win32::Graphics::Dxgi::*;
+        unsafe {
+            let f1: IDXGIFactory1 = CreateDXGIFactory1().unwrap();
+            let mut ai = 0u32;
+            while let Ok(ad) = f1.EnumAdapters1(ai) {
+                let d = ad.GetDesc1().unwrap();
+                let name = String::from_utf16_lossy(&d.Description)
+                    .trim_end_matches('\0')
+                    .to_string();
+                let mut outs = Vec::new();
+                let mut oi = 0u32;
+                while let Ok(out) = ad.EnumOutputs(oi) {
+                    if let Ok(od) = out.GetDesc() {
+                        let r = od.DesktopCoordinates;
+                        outs.push(format!(
+                            "out#{oi}({}x{}@{},{} attached={})",
+                            r.right - r.left,
+                            r.bottom - r.top,
+                            r.left,
+                            r.top,
+                            od.AttachedToDesktop.as_bool()
+                        ));
+                    }
+                    oi += 1;
+                }
+                eprintln!("[DXGI ADAPTER #{ai}] '{name}' outputs={outs:?}");
+                ai += 1;
+            }
+        }
+        eprintln!("[GDI RECT display 0] {:?}", GdiCapturer::query_display_rect(0));
+        match WinCapturer::open(0) {
+            Ok(mut cap) => {
+                let (ox, oy, cw, ch) = cap.rect();
+                eprintln!(
+                    "[WIN CAPTURER OPEN OK] mode={} rect={cw}x{ch}@({ox},{oy}) has_d3d11={}",
+                    cap.mode_label(),
+                    cap.d3d11_device().is_some()
+                );
+                if let Some(dev) = cap.d3d11_device() {
+                    if let Ok(gpu) = qlink_win_codec::gpu_convert::GpuConverter::new(cw, ch, cw, ch, Some(dev)) {
+                        let t0 = Instant::now();
+                        let mut got = 0u32;
+                        let mut vram_ms = Vec::new();
+                        for _ in 0..30 {
+                            let ft0 = Instant::now();
+                            let r = match &mut cap {
+                                WinCapturer::Dxgi(d) => d.acquire_to_gpu(16, &gpu),
+                                WinCapturer::Wgc(w) => w.acquire_to_gpu(16, &gpu),
+                                WinCapturer::Gdi(_) => break,
+                            };
+                            if let Ok(DxgiAcquireOutcome::Updated) = r {
+                                got += 1;
+                                vram_ms.push(ft0.elapsed().as_secs_f64() * 1000.0);
+                            }
+                        }
+                        if !vram_ms.is_empty() {
+                            vram_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                            let p50 = vram_ms[vram_ms.len() / 2];
+                            eprintln!(
+                                "[VRAM CAPTURE {} {}x{}] frames={got} p50={p50:.2}ms elapsed={:.2}s",
+                                cap.mode_label(),
+                                cw,
+                                ch,
+                                t0.elapsed().as_secs_f64()
+                            );
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[WIN CAPTURER OPEN FAILED] {e}");
+            }
+        }
+        let mut gdi = GdiCapturer::open_display(0).unwrap();
+        let mut times = Vec::with_capacity(30);
+        for _ in 0..30 {
+            let t0 = Instant::now();
+            match gdi.capture_slice() {
+                Ok(s) => {
+                    assert!(!s.is_empty());
+                    times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                Err(e) => {
+                    eprintln!("[GDI CAPTURE UNAVAILABLE (locked/headless desktop)] {e}");
+                    break;
+                }
+            }
+        }
+        if !times.is_empty() {
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let p50 = times[times.len() / 2];
+            let p95 = times[(times.len() * 95) / 100];
+            eprintln!(
+                "[GDI CAPTURE {}x{}] p50={p50:.2}ms p95={p95:.2}ms max_fps={:.1}",
+                gdi.width,
+                gdi.height,
+                1000.0 / p50.max(0.1)
+            );
         }
     }
 }

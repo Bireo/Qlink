@@ -138,18 +138,52 @@ async fn flush_pending_mouse(
     session: &ViewerSession,
     motion: &MotionCoalescer,
     reliable: bool,
-) -> anyhow::Result<()> {
+    host_supports_fast_mouse: &std::sync::atomic::AtomicBool,
+    pending_tail: &mut Option<(u32, f32, f32)>,
+    last_reliable_sent: &mut Instant,
+) -> anyhow::Result<Option<Duration>> {
     let (abs_opt, (rdx, rdy)) = motion.drain_mouse();
+    let mut next_tail_delay: Option<Duration> = None;
     if let Some((x, y)) = abs_opt {
+        let seq = session.next_mouse_seq();
         if reliable {
+            *pending_tail = None;
+            *last_reliable_sent = Instant::now();
             session
                 .send_input(InputEvent {
-                    event: Some(InputKind::MouseAbs(MouseMoveAbs { x, y })),
+                    event: Some(InputKind::MouseAbs(MouseMoveAbs { x, y, seq })),
                 })
                 .await?;
         } else {
-            // 0-RTT unreliable QUIC Datagram (13 bytes, zero HOL blocking on mobile 5G / P2P!)
-            let _ = session.send_mouse_abs_fast(x, y);
+            let can_fast = host_supports_fast_mouse.load(std::sync::atomic::Ordering::Acquire);
+            let sent_fast = if can_fast {
+                match session.send_mouse_abs_fast_with_seq(seq, x, y) {
+                    Ok(()) => true,
+                    Err(_) => {
+                        host_supports_fast_mouse.store(false, std::sync::atomic::Ordering::Release);
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            if sent_fast {
+                // 30ms stationary tail-packet guarantees cursor lands at exact final coordinate on WAN/5G!
+                *pending_tail = Some((seq, x, y));
+                next_tail_delay = Some(Duration::from_millis(30));
+            } else if last_reliable_sent.elapsed() >= Duration::from_millis(16) {
+                *pending_tail = None;
+                *last_reliable_sent = Instant::now();
+                session
+                    .send_input(InputEvent {
+                        event: Some(InputKind::MouseAbs(MouseMoveAbs { x, y, seq })),
+                    })
+                    .await?;
+            } else {
+                *pending_tail = Some((seq, x, y));
+                let rem = Duration::from_millis(16).saturating_sub(last_reliable_sent.elapsed());
+                next_tail_delay = Some(rem.max(Duration::from_millis(1)));
+            }
         }
     }
     if rdx != 0 || rdy != 0 {
@@ -159,7 +193,7 @@ async fn flush_pending_mouse(
             })
             .await?;
     }
-    Ok(())
+    Ok(next_tail_delay)
 }
 
 enum PtyOutbound {
@@ -498,15 +532,16 @@ pub unsafe extern "C" fn qlink_client_connect(
                 );
             }
 
-            let session = ViewerSession::connect(
+            let session = ViewerSession::connect_with_relay_assist(
                 &identity,
                 ViewerConnectOptions {
                     hub_ws_url: hub_ws_url.clone(),
                     stun_addr,
                     target_device_id: target_device_id.clone(),
-                    force_relay,
+                    force_relay: false,
                     p2p_grace: Duration::from_millis(4500),
                 },
+                force_relay,
             )
             .await;
 
@@ -529,6 +564,11 @@ pub unsafe extern "C" fn qlink_client_connect(
                 *g = Some(session.conn.clone());
             }
             let route = session.path.route;
+            let connected_route_label = if force_relay && !route.is_relay() {
+                format!("{} (中转辅助)", route.label())
+            } else {
+                route.label().to_string()
+            };
             last_route_label = route.label();
             let host_ip_str = session.conn.remote_address().ip().to_string();
             let client_ip_str = session
@@ -536,7 +576,7 @@ pub unsafe extern "C" fn qlink_client_connect(
                 .local_ip()
                 .map(|ip| ip.to_string())
                 .unwrap_or_else(|| "auto".into());
-            emit_state(&task_cb, QLINK_STATE_CONNECTED, route.label(), &target_device_id);
+            emit_state(&task_cb, QLINK_STATE_CONNECTED, &connected_route_label, &target_device_id);
 
             let mut video_rx = session.take_video_rx();
             let mut audio_rx = session.take_audio_rx().unwrap();
@@ -545,7 +585,10 @@ pub unsafe extern "C" fn qlink_client_connect(
 
             // Dedicated high-priority outbound sender task:
             // Completely decoupled from synchronous JNI/Swift video/audio callbacks, with causal
-            // latest-motion flushing right before any click/wheel event and 0-RTT mouse datagrams!
+            // latest-motion flushing right before any click/wheel event, negotiated 0-RTT mouse
+            // datagrams with 30ms stationary reliable tail flush, and automatic legacy fallback!
+            let host_supports_fast_mouse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let tx_fast_mouse_ok = host_supports_fast_mouse.clone();
             let tx_session = session.clone();
             let tx_local_id = local_device_id.clone();
             let tx_motion = task_motion.clone();
@@ -555,18 +598,39 @@ pub unsafe extern "C" fn qlink_client_connect(
                 let mut rx = tx_cmd_rx.lock().await;
                 let mut mic_seq = 1u32;
                 let mut clip_seq = 1u64;
+                let mut last_idr_sent = Instant::now() - Duration::from_secs(2);
+                let mut pending_tail: Option<(u32, f32, f32)> = None;
+                let mut last_reliable_mouse = Instant::now() - Duration::from_secs(1);
+                let tail_sleep = tokio::time::sleep(Duration::from_secs(86400));
+                tokio::pin!(tail_sleep);
                 loop {
                     tokio::select! {
                         biased;
                         cmd = rx.recv() => {
                             match cmd {
-                                Some(OutboundCmd::Input(ev)) => {
+                                Some(OutboundCmd::Input(mut ev)) => {
+                                    if let Some(InputKind::MouseAbs(ref mut m)) = ev.event {
+                                        m.seq = tx_session.next_mouse_seq();
+                                        pending_tail = None;
+                                        last_reliable_mouse = Instant::now();
+                                    }
                                     if matches!(
                                         ev.event,
                                         Some(InputKind::MouseButton(_)) | Some(InputKind::MouseWheel(_))
-                                    ) && flush_pending_mouse(&tx_session, &tx_motion, true).await.is_err()
-                                    {
-                                        break;
+                                    ) {
+                                        if flush_pending_mouse(
+                                            &tx_session,
+                                            &tx_motion,
+                                            true,
+                                            &tx_fast_mouse_ok,
+                                            &mut pending_tail,
+                                            &mut last_reliable_mouse,
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
+                                            break;
+                                        }
                                     }
                                     if tx_session.send_input(ev).await.is_err() {
                                         break;
@@ -593,9 +657,12 @@ pub unsafe extern "C" fn qlink_client_connect(
                                     mic_seq = mic_seq.wrapping_add(1);
                                 }
                                 Some(OutboundCmd::RequestIdr) => {
-                                    let _ = tx_session.send_control(ControlPayload::RequestIdr(RequestIdr {
-                                        last_received_frame_id: 0,
-                                    })).await;
+                                    if last_idr_sent.elapsed() >= Duration::from_millis(350) {
+                                        last_idr_sent = Instant::now();
+                                        let _ = tx_session.send_control(ControlPayload::RequestIdr(RequestIdr {
+                                            last_received_frame_id: 0,
+                                        })).await;
+                                    }
                                 }
                                 Some(OutboundCmd::Disconnect) | None => {
                                     tx_user_disc.store(true, std::sync::atomic::Ordering::Release);
@@ -604,9 +671,37 @@ pub unsafe extern "C" fn qlink_client_connect(
                                 }
                             }
                         }
+                        _ = &mut tail_sleep, if pending_tail.is_some() => {
+                            if let Some((seq, x, y)) = pending_tail.take() {
+                                last_reliable_mouse = Instant::now();
+                                if tx_session
+                                    .send_input(InputEvent {
+                                        event: Some(InputKind::MouseAbs(MouseMoveAbs { x, y, seq })),
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            tail_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(86400));
+                        }
                         _ = tx_motion.notify.notified() => {
-                            if flush_pending_mouse(&tx_session, &tx_motion, false).await.is_err() {
-                                break;
+                            match flush_pending_mouse(
+                                &tx_session,
+                                &tx_motion,
+                                false,
+                                &tx_fast_mouse_ok,
+                                &mut pending_tail,
+                                &mut last_reliable_mouse,
+                            )
+                            .await
+                            {
+                                Ok(Some(delay)) => {
+                                    tail_sleep.as_mut().reset(tokio::time::Instant::now() + delay);
+                                }
+                                Ok(None) => {}
+                                Err(_) => break,
                             }
                             for gp in tx_motion.drain_gamepads().into_iter().flatten() {
                                 if tx_session.send_input(InputEvent { event: Some(InputKind::Gamepad(gp)) }).await.is_err() {
@@ -650,6 +745,10 @@ pub unsafe extern "C" fn qlink_client_connect(
                                 }
                             }
                             Some(ControlPayload::HostStatus(st)) => {
+                                host_supports_fast_mouse.store(
+                                    st.supports_fast_mouse,
+                                    std::sync::atomic::Ordering::Release,
+                                );
                                 if st.auth_accepted {
                                     if let Ok(mut g) = task_pending_ch.lock() {
                                         *g = None;
@@ -681,6 +780,13 @@ pub unsafe extern "C" fn qlink_client_connect(
                                     "capture_mode": last_capture_mode,
                                     "codec_name": last_codec_name,
                                     "displays": displays_val,
+                                    "supports_fast_mouse": st.supports_fast_mouse,
+                                    "active_fps": st.active_fps,
+                                    "active_bitrate_kbps": st.active_bitrate_kbps,
+                                    "active_width": st.active_width,
+                                    "active_height": st.active_height,
+                                    "encoder_name": st.encoder_name,
+                                    "encoder_hw": st.encoder_hw,
                                 }));
                             }
                             Some(ControlPayload::Clipboard(clip)) => {
@@ -812,7 +918,13 @@ pub unsafe extern "C" fn qlink_client_connect(
                                 "bytes_rx_total": total_rx_bytes,
                                 "connected_secs": connected_at.elapsed().as_secs(),
                                 "route_code": route_code(route),
-                                "route": route.label(),
+                                "route": if force_relay && !route.is_relay() {
+                                    format!("{} (中转辅助)", route.label())
+                                } else {
+                                    route.label().to_string()
+                                },
+                                "is_relay_only": route.is_relay(),
+                                "relay_assisted_p2p": force_relay && !route.is_relay(),
                                 "host_ip": host_ip_str,
                                 "client_ip": client_ip_str,
                                 "codec": last_codec_name,
@@ -1030,16 +1142,17 @@ async fn resolve_file_conn(
         }
     }
 
-    // 3. Establish a fresh QUIC session for file transfer (Free-First LAN -> IPv6 -> P2P -> Relay)
-    let mut session = ViewerSession::connect(
+    // 3. Establish a fresh QUIC session for file transfer (Free-First + Relay-Assisted P2P -> Relay)
+    let mut session = ViewerSession::connect_with_relay_assist(
         &client.identity,
         ViewerConnectOptions {
             hub_ws_url: hub_ws_url.to_string(),
             stun_addr: None,
             target_device_id: target_device_id.to_string(),
-            force_relay,
+            force_relay: false,
             p2p_grace: Duration::from_millis(4500),
         },
+        force_relay,
     )
     .await?;
 

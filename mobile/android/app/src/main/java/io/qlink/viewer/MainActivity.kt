@@ -124,8 +124,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.graphics.drawable.toBitmap
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -336,10 +338,11 @@ private fun QlinkAndroidRoot(
     var forceRelay by remember { mutableStateOf(prefs.getBoolean("force_relay", false)) }
     // Per-session ONLY relay speed optimization (always defaults to false = Direct/P2P, auto-resets on exit!)
     var sessionRelayBoost by remember { mutableStateOf(false) }
+    val remoteUiPrefs = remember { activity.getSharedPreferences("qlink_remote_ui_v2", Context.MODE_PRIVATE) }
     var keepScreenOn by remember { mutableStateOf(prefs.getBoolean("keep_screen_on", true)) }
     var defaultMuted by remember { mutableStateOf(prefs.getBoolean("default_muted", false)) }
-    var showHud by remember { mutableStateOf(prefs.getBoolean("show_hud", true)) }
-    var showMouseButtons by remember { mutableStateOf(prefs.getBoolean("show_vmouse", true)) }
+    var showHud by remember { mutableStateOf(remoteUiPrefs.getBoolean("show_hud", prefs.getBoolean("show_hud", true))) }
+    var showMouseButtons by remember { mutableStateOf(remoteUiPrefs.getBoolean("show_mouse_buttons", prefs.getBoolean("show_vmouse", true))) }
     var isConnected by remember { mutableStateOf(false) }
     var hasFirstVideoFrame by remember { mutableStateOf(false) }
     var sessionStatus by remember { mutableStateOf("正在连接...") }
@@ -566,9 +569,10 @@ private fun QlinkAndroidRoot(
         muteOverride: Boolean? = null,
         forceRelayOverride: Boolean? = null,
         assistCode: String? = null,
+        preserveAssistCode: Boolean = false,
     ) {
         scope.launch {
-            if (authToken.isNotBlank() && localDeviceId.isNotBlank()) {
+            if (!preserveAssistCode && authToken.isNotBlank() && localDeviceId.isNotBlank()) {
                 val lease = HubAccountClient.controlSession(
                     hubHttp = hubHttp,
                     token = authToken,
@@ -592,8 +596,11 @@ private fun QlinkAndroidRoot(
             activeViewOnly = viewOnly
             audioMuted = muteOverride ?: defaultMuted
             audioMutedRef.set(audioMuted)
-            // Always update assist code (clear stale code when switching to a same-account device)
-            nativeClient.setAssistCode(assistCode)
+            // Always update assist code on fresh session; preserve active code during in-session relay reconnect
+            if (!preserveAssistCode) {
+                nativeClient.setAssistCode(assistCode)
+            }
+            remoteController.reloadPrefsFromStorage()
             remoteController.viewOnly = viewOnly
             remoteController.soundEnabled = !audioMuted
             remoteController.forceRelayBoost = effectiveRelay
@@ -610,6 +617,7 @@ private fun QlinkAndroidRoot(
             remoteController.lastVideoFrameAtMs = 0L
             lastTelemetryExMs.set(0L)
             telemetry = TelemetryState(routeName = "连接中")
+            remoteController.telemetry = ExtendedTelemetry(routeName = "连接中", isRelayOnly = false)
             sessionStatus = "正在连接服务器..."
             val wsUrl = HubAccountClient.httpToWs(hubHttp)
             nativeClient.connect(
@@ -638,8 +646,13 @@ private fun QlinkAndroidRoot(
                         when (stateCode) {
                             QlinkNative.STATE_CONNECTED -> {
                                 isConnected = true
-                                telemetry = telemetry.copy(routeName = route.ifBlank { "UDP P2P" })
-                                remoteController.telemetry = remoteController.telemetry.copy(routeName = route.ifBlank { "UDP P2P" })
+                                val effRoute = route.ifBlank { "IPv4 P2P" }
+                                val isRelay = effRoute.contains("纯中转") || effRoute.contains("Relay", ignoreCase = true)
+                                telemetry = telemetry.copy(routeName = effRoute)
+                                remoteController.telemetry = remoteController.telemetry.copy(
+                                    routeName = effRoute,
+                                    isRelayOnly = isRelay,
+                                )
                                 sessionStatus = "正在加载桌面画面..."
                                 nativeClient.requestIdr()
                             }
@@ -674,11 +687,12 @@ private fun QlinkAndroidRoot(
                 override fun onTelemetry(rttMs: Float, fps: Float, kbps: Float, fecRecovered: Int, routeCode: Int) {
                     // Yield to telemetry_ex when fresh to avoid double Compose recompositions every 500ms
                     if (System.currentTimeMillis() - lastTelemetryExMs.get() < 1200L) return
+                    val isRelay = (routeCode == 3)
                     val rName = when (routeCode) {
                         0 -> "LAN 直连"
                         1 -> "IPv6 直连"
-                        2 -> "UDP P2P"
-                        else -> "安全中转"
+                        2 -> "IPv4 P2P"
+                        else -> "纯中转 (Relay)"
                     }
                     activity.runOnUiThread {
                         telemetry = telemetry.copy(
@@ -690,6 +704,7 @@ private fun QlinkAndroidRoot(
                         )
                         remoteController.telemetry = remoteController.telemetry.copy(
                             routeName = rName,
+                            isRelayOnly = isRelay,
                             fps = fps,
                             kbps = kbps,
                             rttMs = rttMs,
@@ -754,6 +769,7 @@ private fun QlinkAndroidRoot(
         isConnected = false
         hasFirstVideoFrame = false
         sessionRelayBoost = false
+        remoteController.forceRelayBoost = false
         activeRemoteTargetId = null
         activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     }
@@ -854,6 +870,7 @@ private fun QlinkAndroidRoot(
                                     viewOnly = remoteController.viewOnly,
                                     muteOverride = !remoteController.soundEnabled,
                                     forceRelayOverride = useRelay,
+                                    preserveAssistCode = true,
                                 )
                             }
                         },
@@ -1109,10 +1126,14 @@ private fun QlinkAndroidRoot(
                                         onToggleHud = {
                                             showHud = !showHud
                                             prefs.edit().putBoolean("show_hud", showHud).apply()
+                                            remoteUiPrefs.edit().putBoolean("show_hud", showHud).apply()
+                                            remoteController.showDesktopNetworkHud = showHud
                                         },
                                         onToggleMouseButtons = {
                                             showMouseButtons = !showMouseButtons
                                             prefs.edit().putBoolean("show_vmouse", showMouseButtons).apply()
+                                            remoteUiPrefs.edit().putBoolean("show_mouse_buttons", showMouseButtons).apply()
+                                            remoteController.showMouseButtons = showMouseButtons
                                         },
                                         onUpdateHub = { newUrl ->
                                             hubHttp = newUrl
@@ -3447,6 +3468,37 @@ private fun ProfileAccordionCard(
     subtitle: String,
     expanded: Boolean,
     onToggle: () -> Unit,
+    inlineTrailingValue: String? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = CardWhite),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        GroupedProfileAccordionRow(
+            icon = icon,
+            iconBg = iconBg,
+            title = title,
+            subtitle = subtitle,
+            expanded = expanded,
+            onToggle = onToggle,
+            inlineTrailingValue = inlineTrailingValue,
+            content = content,
+        )
+    }
+}
+
+@Composable
+private fun GroupedProfileAccordionRow(
+    icon: ImageVector,
+    iconBg: Color = Color(0xFFF0F2F6),
+    title: String,
+    subtitle: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    inlineTrailingValue: String? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val rot by animateFloatAsState(
@@ -3454,53 +3506,51 @@ private fun ProfileAccordionCard(
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
         label = "acc_rot"
     )
-    Card(
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = CardWhite),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column {
-            Row(
+    Column {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onToggle() }
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onToggle() }
-                    .padding(15.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(iconBg),
+                contentAlignment = Alignment.Center
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(iconBg),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                    Text(subtitle, fontSize = 12.sp, color = TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                Icon(
-                    Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                    contentDescription = null,
-                    tint = TextSecondary,
-                    modifier = Modifier.size(20.dp).rotate(rot)
-                )
+                Icon(icon, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(19.dp))
             }
-            AnimatedVisibility(
-                visible = expanded,
-                enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(tween(180)),
-                exit = shrinkVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeOut(tween(140)),
-            ) {
-                Column(
-                    modifier = Modifier.padding(start = 15.dp, end = 15.dp, bottom = 15.dp),
-                    verticalArrangement = Arrangement.spacedBy(11.dp)
-                ) {
-                    HorizontalDivider(color = DividerGray)
-                    content()
+            Column(modifier = Modifier.weight(1f)) {
+                Text(title, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                if (inlineTrailingValue == null) {
+                    Text(subtitle, fontSize = 12.5.sp, color = TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
+            }
+            if (inlineTrailingValue != null) {
+                Text(inlineTrailingValue, fontSize = 13.5.sp, color = TextSecondary, maxLines = 1)
+            }
+            Icon(
+                Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = Color(0xFFAEAEB2),
+                modifier = Modifier.size(20.dp).rotate(rot)
+            )
+        }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(tween(180)),
+            exit = shrinkVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeOut(tween(140)),
+        ) {
+            Column(
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(11.dp)
+            ) {
+                HorizontalDivider(color = DividerGray)
+                content()
             }
         }
     }
@@ -3550,11 +3600,44 @@ private fun ProfileTab(
     var busy by remember { mutableStateOf(false) }
 
     // Req 12: Personal Info & Edit Profile modal state
+    val context = LocalContext.current
+    val remotePrefs = remember { context.getSharedPreferences("qlink_remote_ui_v2", Context.MODE_PRIVATE) }
+    var prefTargetFps by remember { mutableIntStateOf(remotePrefs.getInt("target_fps", 60)) }
+    var prefQualityIdx by remember { mutableIntStateOf(remotePrefs.getInt("quality_preset", 0)) }
+    var prefTrueColor by remember { mutableStateOf(remotePrefs.getBoolean("true_color_444", false)) }
+    var prefClipboardSync by remember { mutableStateOf(remotePrefs.getBoolean("clipboard_sync", true)) }
+    var cacheSizeText by remember { mutableStateOf("计算中...") }
+    var showLogoutConfirm by remember { mutableStateOf(false) }
+
     var showProfileInfoDialog by remember { mutableStateOf(false) }
     var showEditProfileDialog by remember { mutableStateOf(false) }
     var bioDraft by remember(user?.bio) { mutableStateOf(user?.bio.orEmpty()) }
     var avatarDraft by remember(user?.avatar) { mutableStateOf(user?.avatar.orEmpty()) }
     val isAdmin = user?.isAdminAccount == true
+    val appVersionName = remember {
+        runCatching {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull().orEmpty().ifBlank { "1.1.4" }
+    }
+    val prefQualityLabel = when (prefQualityIdx) {
+        1 -> "流畅"
+        2 -> "高清"
+        3 -> "原画"
+        else -> "自动"
+    }
+
+    LaunchedEffect(Unit) {
+        val bytes = withContext(Dispatchers.IO) {
+            fun dirBytes(f: java.io.File): Long =
+                if (!f.exists()) 0L
+                else if (f.isFile) f.length()
+                else f.listFiles()?.sumOf { dirBytes(it) } ?: 0L
+            dirBytes(context.cacheDir)
+        }
+        val mb = bytes / (1024.0 * 1024.0)
+        cacheSizeText = if (mb < 0.1) "0.0 MB" else String.format("%.1f MB", mb)
+    }
 
     LaunchedEffect(bindCooldown) {
         if (bindCooldown > 0) {
@@ -3567,88 +3650,98 @@ private fun ProfileTab(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 18.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(13.dp)
+            .padding(horizontal = 18.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(15.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Text("我的", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
-
-        // Compact Profile Header Card (Req 12: Personal Info + Edit Profile replacing Scan QR)
-        Card(
-            shape = RoundedCornerShape(20.dp),
-            colors = CardDefaults.cardColors(containerColor = CardWhite),
-            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-            modifier = Modifier.clickable { showProfileInfoDialog = true }
+        // Top-right Apple-style floating "编辑" capsule button (matching Image 2)
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+            horizontalArrangement = Arrangement.End,
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically
+            Surface(
+                onClick = {
+                    displayDraft = user?.displayName.orEmpty()
+                    bioDraft = user?.bio.orEmpty()
+                    avatarDraft = user?.avatar.orEmpty()
+                    showEditProfileDialog = true
+                },
+                shape = CircleShape,
+                color = CardWhite,
+                shadowElevation = 2.dp,
             ) {
-                if (!user?.avatar.isNullOrBlank()) {
-                    Box(
-                        modifier = Modifier
-                            .size(50.dp)
-                            .clip(CircleShape)
-                            .background(BrandBlueSoft),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(user?.avatar.orEmpty(), fontSize = 24.sp)
-                    }
-                } else {
-                    AppLogoBadge(sizeDp = 50)
-                }
-                Spacer(Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(user?.displayName ?: "Qlink", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (isAdmin) {
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = Color(0xFFFEF3C7)
-                            ) {
-                                Text(
-                                    "管理员",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = Color(0xFFD97706),
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-                    }
-                    Text(
-                        user?.bio?.takeIf { it.isNotBlank() } ?: user?.username.orEmpty(),
-                        fontSize = 12.5.sp,
-                        color = TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                AppleCapsuleButton(
-                    text = "编辑资料",
-                    onClick = {
-                        displayDraft = user?.displayName.orEmpty()
-                        bioDraft = user?.bio.orEmpty()
-                        avatarDraft = user?.avatar.orEmpty()
-                        showEditProfileDialog = true
-                    },
-                    containerColor = BrandBlueSoft,
-                    contentColor = BrandBlue,
-                    height = 34.dp,
-                    horizontalPadding = 12.dp,
-                    fontSizeSp = 12.5f,
-                    leadingIcon = {
-                        Icon(Icons.Rounded.Edit, contentDescription = null, tint = BrandBlue, modifier = Modifier.size(14.dp))
-                    },
+                Text(
+                    "编辑",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = TextPrimary,
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
                 )
             }
         }
 
-        // Folded Section 1: 账号与安全
+        // Centered Hero Avatar + Name + Email + Role Badge (exact Image 2 hierarchy)
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(bottom = 4.dp),
+        ) {
+            Surface(
+                onClick = { showProfileInfoDialog = true },
+                shape = CircleShape,
+                color = CardWhite,
+                shadowElevation = 6.dp,
+                modifier = Modifier.size(90.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    if (!user?.avatar.isNullOrBlank()) {
+                        Text(user?.avatar.orEmpty(), fontSize = 40.sp)
+                    } else {
+                        AppLogoBadge(sizeDp = 60)
+                    }
+                }
+            }
+            Text(
+                user?.displayName ?: "Qlink",
+                fontSize = 25.sp,
+                fontWeight = FontWeight.Bold,
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    user?.bio?.takeIf { it.isNotBlank() } ?: user?.username.orEmpty(),
+                    fontSize = 13.5.sp,
+                    color = TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Surface(
+                    shape = CircleShape,
+                    color = Color(0xFFE8EDF5),
+                ) {
+                    Text(
+                        if (isAdmin) "管理员" else "个人版",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isAdmin) Color(0xFF405678) else TextSecondary,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+            }
+        }
+
+        // Card 1: 账号与安全 (single clean card matching Image 2)
         ProfileAccordionCard(
             icon = Icons.Rounded.VerifiedUser,
-            iconBg = BrandBlue,
+            iconBg = Color(0xFFF0F2F6),
             title = "账号与安全",
             subtitle = if (user?.phoneVerified == true || user?.emailVerified == true) "已绑定验证" else "昵称、手机、邮箱与密码",
+            inlineTrailingValue = if (user?.phoneVerified == true || user?.emailVerified == true) "已绑定验证" else null,
             expanded = openSection == "account",
             onToggle = { openSection = if (openSection == "account") null else "account" }
         ) {
@@ -3870,135 +3963,352 @@ private fun ProfileTab(
             }
         }
 
-        // Folded Section 2: 远控偏好
-        ProfileAccordionCard(
-            icon = Icons.Rounded.Tune,
-            iconBg = Color(0xFF30D158),
-            title = "远控偏好",
-            subtitle = "网络显示、虚拟鼠标与声音",
-            expanded = openSection == "prefs",
-            onToggle = { openSection = if (openSection == "prefs") null else "prefs" }
+        // Card 2: Grouped Core Remote Preferences, Quality Preset & Network (matching Image 2)
+        Card(
+            shape = RoundedCornerShape(22.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("显示详细网络状态", fontSize = 14.sp, color = TextPrimary)
-                AppleCupertinoSwitch(checked = showHud, onCheckedChange = { onToggleHud() }, inactiveTrackColor = Color(0xFFE2E5EC))
-            }
-            HorizontalDivider(color = DividerGray)
-            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("显示虚拟鼠标按键", fontSize = 14.sp, color = TextPrimary)
-                AppleCupertinoSwitch(checked = showMouseButtons, onCheckedChange = { onToggleMouseButtons() }, inactiveTrackColor = Color(0xFFE2E5EC))
-            }
-            HorizontalDivider(color = DividerGray)
-            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("默认静音进入", fontSize = 14.sp, color = TextPrimary)
-                AppleCupertinoSwitch(checked = defaultMuted, onCheckedChange = { onToggleDefaultMuted() }, inactiveTrackColor = Color(0xFFE2E5EC))
-            }
-            HorizontalDivider(color = DividerGray)
-            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("保持屏幕常亮", fontSize = 14.sp, color = TextPrimary)
-                AppleCupertinoSwitch(checked = keepScreenOn, onCheckedChange = { onToggleKeepScreenOn() }, inactiveTrackColor = Color(0xFFE2E5EC))
-            }
-        }
-
-        // Folded Section 3: 网络与本机
-        ProfileAccordionCard(
-            icon = Icons.Rounded.Hub,
-            iconBg = Color(0xFF5856D6),
-            title = "网络与本机",
-            subtitle = healthInfo?.let { "节点在线 · ${it.latencyMs} ms" } ?: "直连与 P2P 优先",
-            expanded = openSection == "network",
-            onToggle = { openSection = if (openSection == "network") null else "network" }
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text("服务器节点", fontSize = 14.sp, color = TextPrimary)
-                    Text(
-                        healthInfo?.let { h -> "在线 · ${h.latencyMs} ms" } ?: if (isAdmin) "管理员可配置" else "官方加速节点（受保护）",
-                        fontSize = 12.sp,
-                        color = if (healthInfo != null) Color(0xFF15803D) else TextSecondary
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TextButton(onClick = {
-                        scope.launch {
-                            runCatching { HubAccountClient.health(hubHttp) }
-                                .onSuccess { healthInfo = it; onToast("延迟 ${it.latencyMs} ms") }
-                                .onFailure { onToast("连接失败") }
-                        }
-                    }) { Text("测速", fontSize = 13.sp) }
-                    // Req 9: Only administrator can view/modify sensitive server node URL
-                    if (isAdmin) {
-                        TextButton(onClick = { serverOpen = !serverOpen }) {
-                            Text(if (serverOpen) "收起" else "编辑", fontSize = 13.sp)
-                        }
+            Column {
+                GroupedProfileAccordionRow(
+                    icon = Icons.Rounded.Tune,
+                    title = "远控偏好",
+                    subtitle = "网络显示、虚拟鼠标与声音",
+                    expanded = openSection == "prefs",
+                    onToggle = { openSection = if (openSection == "prefs") null else "prefs" }
+                ) {
+                    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("显示详细网络状态", fontSize = 14.sp, color = TextPrimary)
+                        AppleCupertinoSwitch(checked = showHud, onCheckedChange = { onToggleHud() }, inactiveTrackColor = Color(0xFFE2E5EC))
                     }
-                }
-            }
-
-            if (isAdmin) {
-                AnimatedVisibility(visible = serverOpen) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        AppleTextField(
-                            value = serverDraft,
-                            onValueChange = { serverDraft = it },
-                            placeholder = "输入服务器地址",
+                    HorizontalDivider(color = DividerGray)
+                    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("显示虚拟鼠标按键", fontSize = 14.sp, color = TextPrimary)
+                        AppleCupertinoSwitch(checked = showMouseButtons, onCheckedChange = { onToggleMouseButtons() }, inactiveTrackColor = Color(0xFFE2E5EC))
+                    }
+                    HorizontalDivider(color = DividerGray)
+                    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("默认静音进入", fontSize = 14.sp, color = TextPrimary)
+                        AppleCupertinoSwitch(checked = defaultMuted, onCheckedChange = { onToggleDefaultMuted() }, inactiveTrackColor = Color(0xFFE2E5EC))
+                    }
+                    HorizontalDivider(color = DividerGray)
+                    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("双向剪贴板同步", fontSize = 14.sp, color = TextPrimary)
+                        AppleCupertinoSwitch(
+                            checked = prefClipboardSync,
+                            onCheckedChange = { v ->
+                                prefClipboardSync = v
+                                remotePrefs.edit().putBoolean("clipboard_sync", v).apply()
+                            },
+                            inactiveTrackColor = Color(0xFFE2E5EC),
                         )
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            AppleCapsuleButton(
-                                text = "恢复默认",
-                                onClick = { serverDraft = HubAccountClient.DEFAULT_HUB_HTTP },
-                                containerColor = Color(0xFFF0F2F6),
-                                contentColor = TextPrimary,
-                                height = 38.dp,
-                                horizontalPadding = 14.dp,
-                                fontSizeSp = 13f,
-                            )
-                            AppleCapsuleButton(
-                                text = "保存",
-                                onClick = { onUpdateHub(serverDraft.trim()); serverOpen = false },
-                                containerColor = BrandBlue,
-                                height = 38.dp,
-                                horizontalPadding = 18.dp,
-                                fontSizeSp = 13f,
+                    }
+                    HorizontalDivider(color = DividerGray)
+                    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("保持屏幕常亮", fontSize = 14.sp, color = TextPrimary)
+                        AppleCupertinoSwitch(checked = keepScreenOn, onCheckedChange = { onToggleKeepScreenOn() }, inactiveTrackColor = Color(0xFFE2E5EC))
+                    }
+                }
+
+                HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
+
+                GroupedProfileAccordionRow(
+                    icon = Icons.Rounded.HighQuality,
+                    title = "画质与性能预设",
+                    subtitle = "${prefQualityLabel}画质 · $prefTargetFps FPS" + if (prefTrueColor) " · 真彩" else "",
+                    expanded = openSection == "quality_preset",
+                    onToggle = { openSection = if (openSection == "quality_preset") null else "quality_preset" }
+                ) {
+                    Text("默认画质档位", fontSize = 12.5.sp, color = TextSecondary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        listOf(0 to "自动", 1 to "流畅", 2 to "高清", 3 to "原画").forEach { (idx, lbl) ->
+                            val sel = prefQualityIdx == idx
+                            Surface(
+                                onClick = {
+                                    prefQualityIdx = idx
+                                    remotePrefs.edit().putInt("quality_preset", idx).apply()
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (sel) BrandBlue else Color(0xFFF0F2F6),
+                                modifier = Modifier.weight(1f).height(34.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(lbl, fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = if (sel) Color.White else TextPrimary)
+                                }
+                            }
+                        }
+                    }
+
+                    Text("默认帧率上限", fontSize = 12.5.sp, color = TextSecondary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        listOf(30, 60, 90, 144).forEach { fps ->
+                            val sel = prefTargetFps == fps
+                            Surface(
+                                onClick = {
+                                    prefTargetFps = fps
+                                    remotePrefs.edit().putInt("target_fps", fps).apply()
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (sel) BrandBlue else Color(0xFFF0F2F6),
+                                modifier = Modifier.weight(1f).height(34.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text("${fps}帧", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = if (sel) Color.White else TextPrimary)
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = DividerGray)
+                    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("默认开启真彩模式 (4:4:4)", fontSize = 14.sp, color = TextPrimary)
+                        AppleCupertinoSwitch(
+                            checked = prefTrueColor,
+                            onCheckedChange = { v ->
+                                prefTrueColor = v
+                                remotePrefs.edit().putBoolean("true_color_444", v).apply()
+                            },
+                            inactiveTrackColor = Color(0xFFE2E5EC),
+                        )
+                    }
+                    Text("预设将在下次发起远程控制时自动生效，会话内也可随时在工具栏调整。", fontSize = 11.5.sp, color = TextSecondary)
+                }
+
+                HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
+
+                GroupedProfileAccordionRow(
+                    icon = Icons.Rounded.Public,
+                    title = "网络与本机",
+                    subtitle = healthInfo?.let { "节点在线 · ${it.latencyMs} ms" } ?: "直连与 P2P 优先",
+                    expanded = openSection == "network",
+                    onToggle = { openSection = if (openSection == "network") null else "network" }
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text("服务器节点", fontSize = 14.sp, color = TextPrimary)
+                            Text(
+                                healthInfo?.let { h -> "在线 · ${h.latencyMs} ms" } ?: if (isAdmin) "管理员可配置" else "官方加速节点 · P2P 优先",
+                                fontSize = 12.sp,
+                                color = if (healthInfo != null) Color(0xFF15803D) else TextSecondary
                             )
                         }
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(onClick = {
+                                scope.launch {
+                                    runCatching { HubAccountClient.health(hubHttp) }
+                                        .onSuccess { healthInfo = it; onToast("节点在线，延迟 ${it.latencyMs} ms") }
+                                        .onFailure { onToast("连接失败") }
+                                }
+                            }) { Text("测速", fontSize = 13.sp) }
+                            // Req 9: Only administrator can view/modify sensitive server node URL
+                            if (isAdmin) {
+                                TextButton(onClick = { serverOpen = !serverOpen }) {
+                                    Text(if (serverOpen) "收起" else "编辑", fontSize = 13.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    if (isAdmin) {
+                        AnimatedVisibility(visible = serverOpen) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                AppleTextField(
+                                    value = serverDraft,
+                                    onValueChange = { serverDraft = it },
+                                    placeholder = "输入服务器地址",
+                                )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    AppleCapsuleButton(
+                                        text = "恢复默认",
+                                        onClick = { serverDraft = HubAccountClient.DEFAULT_HUB_HTTP },
+                                        containerColor = Color(0xFFF0F2F6),
+                                        contentColor = TextPrimary,
+                                        height = 38.dp,
+                                        horizontalPadding = 14.dp,
+                                        fontSizeSp = 13f,
+                                    )
+                                    AppleCapsuleButton(
+                                        text = "保存",
+                                        onClick = { onUpdateHub(serverDraft.trim()); serverOpen = false },
+                                        containerColor = BrandBlue,
+                                        height = 38.dp,
+                                        horizontalPadding = 18.dp,
+                                        fontSizeSp = 13f,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = DividerGray)
+                    InfoKvRow("本机名称", deviceModel)
+                    HorizontalDivider(color = DividerGray)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().clickable {
+                            clipboard.setText(AnnotatedString(localDeviceId))
+                            onToast("已复制设备标识")
+                        },
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("设备标识", fontSize = 13.sp, color = TextSecondary)
+                        Text(localDeviceId, fontSize = 13.sp, color = BrandBlue, fontWeight = FontWeight.Medium)
                     }
                 }
             }
+        }
 
-            HorizontalDivider(color = DividerGray)
-            InfoKvRow("本机名称", deviceModel)
-            HorizontalDivider(color = DividerGray)
-            Row(
-                modifier = Modifier.fillMaxWidth().clickable {
-                    clipboard.setText(AnnotatedString(localDeviceId))
-                    onToast("已复制设备标识")
-                },
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text("设备标识", fontSize = 13.sp, color = TextSecondary)
-                Text(localDeviceId, fontSize = 13.sp, color = BrandBlue, fontWeight = FontWeight.Medium)
+        // Card 3: Mobile Utilities (QR Auth / Gesture Guide / Storage Cache / About)
+        Card(
+            shape = RoundedCornerShape(22.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onScanQr() }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(Color(0xFFF0F2F6)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(19.dp))
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("扫码授权登录", fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                        Text("快速扫描电脑端二维码完成安全登录", fontSize = 12.5.sp, color = TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = Color(0xFFAEAEB2), modifier = Modifier.size(20.dp))
+                }
+
+                HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
+
+                GroupedProfileAccordionRow(
+                    icon = Icons.Rounded.TouchApp,
+                    title = "操控与手势指南",
+                    subtitle = "单指点击、双指右键、双指缩放与滚动",
+                    expanded = openSection == "gestures",
+                    onToggle = { openSection = if (openSection == "gestures") null else "gestures" }
+                ) {
+                    InfoKvRow("单指轻点", "鼠标左键单击")
+                    HorizontalDivider(color = DividerGray)
+                    InfoKvRow("双指轻点 / 长按", "鼠标右键菜单")
+                    HorizontalDivider(color = DividerGray)
+                    InfoKvRow("双指上下滑动", "页面平滑滚轮")
+                    HorizontalDivider(color = DividerGray)
+                    InfoKvRow("双指捏合", "自由缩放远端画面")
+                    HorizontalDivider(color = DividerGray)
+                    InfoKvRow("使用中转改善网络", "优先辅助 P2P 打洞，仅本局生效")
+                }
+
+                HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
+
+                GroupedProfileAccordionRow(
+                    icon = Icons.Rounded.CleaningServices,
+                    title = "缓存与存储管理",
+                    subtitle = "临时下载与运行缓存",
+                    inlineTrailingValue = cacheSizeText,
+                    expanded = openSection == "storage",
+                    onToggle = { openSection = if (openSection == "storage") null else "storage" }
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("临时文件占用：$cacheSizeText", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                            Text("清理不会影响登录状态与远控偏好。", fontSize = 12.sp, color = TextSecondary)
+                        }
+                        AppleCapsuleButton(
+                            text = "一键清理",
+                            onClick = {
+                                scope.launch {
+                                    withContext(Dispatchers.IO) {
+                                        context.cacheDir.listFiles()?.forEach { runCatching { it.deleteRecursively() } }
+                                    }
+                                    cacheSizeText = "0.0 MB"
+                                    onToast("已清理临时缓存")
+                                }
+                            },
+                            containerColor = BrandBlue,
+                            height = 34.dp,
+                            horizontalPadding = 14.dp,
+                            fontSizeSp = 12.5f,
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
+
+                GroupedProfileAccordionRow(
+                    icon = Icons.Rounded.Info,
+                    title = "关于 Qlink",
+                    subtitle = "端到端加密 · QUIC + RS-FEC 低延迟引擎",
+                    inlineTrailingValue = "v$appVersionName",
+                    expanded = openSection == "about",
+                    onToggle = { openSection = if (openSection == "about") null else "about" }
+                ) {
+                    InfoKvRow("客户端版本", "Android v$appVersionName")
+                    HorizontalDivider(color = DividerGray)
+                    InfoKvRow("系统环境", "Android ${Build.VERSION.RELEASE}")
+                    HorizontalDivider(color = DividerGray)
+                    InfoKvRow("加密协议", "Ed25519 + TLS 1.3 QUIC")
+                    HorizontalDivider(color = DividerGray)
+                    InfoKvRow("网络架构", "LAN / IPv6 / P2P 打洞 / 中转热备")
+                }
             }
         }
 
-        // Single Clean Logout Button
+        // Independent Clean Logout Capsule Card (matching Image 2)
         Surface(
-            shape = RoundedCornerShape(16.dp),
+            onClick = { showLogoutConfirm = true },
+            shape = RoundedCornerShape(22.dp),
             color = CardWhite,
             shadowElevation = 1.dp,
-            modifier = Modifier.fillMaxWidth().height(48.dp).clickable { onLogout() }
+            modifier = Modifier.fillMaxWidth().height(54.dp)
         ) {
             Box(contentAlignment = Alignment.Center) {
-                Text("退出登录", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFDC2626))
+                Text("退出登录", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFC63632))
             }
+        }
+        Spacer(Modifier.height(12.dp))
+    }
+
+    if (showLogoutConfirm) {
+        AppleModalSheetDialog(
+            onDismiss = { showLogoutConfirm = false },
+            title = "确认退出当前账号？",
+            primaryLabel = "退出登录",
+            onPrimary = {
+                showLogoutConfirm = false
+                onLogout()
+            },
+            secondaryLabel = "取消",
+            onSecondary = { showLogoutConfirm = false },
+        ) {
+            Text(
+                "退出后需要重新登录账号才能访问设备列表与远程协助。",
+                fontSize = 13.5.sp,
+                color = TextSecondary,
+            )
         }
     }
 

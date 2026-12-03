@@ -8,7 +8,7 @@ use crate::stream_io::{read_control, write_control};
 use anyhow::{anyhow, Result};
 use qlink_media::fec::{FecDecoder, ReconstructedFrame};
 use qlink_net::connector::{
-    gather_candidates_with_report, race_free_first_with_nat, RouteKind, WonPath,
+    gather_candidates_with_report, race_free_first_with_assist, RouteKind, WonPath,
 };
 use qlink_net::identity::DeviceIdentity;
 use qlink_net::mux::{
@@ -70,9 +70,20 @@ impl ViewerSession {
     /// Connects to the target Host with 1 automatic fast retry on transient signaling / zombie-host
     /// timeouts so mobile & desktop users rarely see transient connection failures.
     pub async fn connect(identity: &DeviceIdentity, opts: ViewerConnectOptions) -> Result<Self> {
+        Self::connect_with_relay_assist(identity, opts, false).await
+    }
+
+    /// Connects with optional Relay-Assisted P2P hole-punching (`relay_assist = true`):
+    /// accelerates P2P traversal while pre-warming Relay failover, only using pure Relay
+    /// data transport if P2P completely fails to converge.
+    pub async fn connect_with_relay_assist(
+        identity: &DeviceIdentity,
+        opts: ViewerConnectOptions,
+        relay_assist: bool,
+    ) -> Result<Self> {
         let mut last_err = None;
         for attempt in 0..2 {
-            match Self::connect_once(identity, opts.clone()).await {
+            match Self::connect_once(identity, opts.clone(), relay_assist).await {
                 Ok(session) => return Ok(session),
                 Err(e) => {
                     let msg = e.to_string();
@@ -102,7 +113,11 @@ impl ViewerSession {
         Err(last_err.unwrap_or_else(|| anyhow!("连接失败")))
     }
 
-    async fn connect_once(identity: &DeviceIdentity, opts: ViewerConnectOptions) -> Result<Self> {
+    async fn connect_once(
+        identity: &DeviceIdentity,
+        opts: ViewerConnectOptions,
+        relay_assist: bool,
+    ) -> Result<Self> {
         let (sig_tx, mut sig_rx) = connect_signaling(&opts.hub_ws_url).await?;
         let (mux_sock, mux_handle, mut channels) = bind_mux_socket(0)?;
 
@@ -181,6 +196,7 @@ impl ViewerSession {
                     probe_key: probe_key.to_vec(),
                     force_relay: opts.force_relay,
                     same_account: false,
+                    relay_assist: relay_assist && !opts.force_relay,
                 },
             )))
             .await?;
@@ -238,15 +254,21 @@ impl ViewerSession {
             }
         });
 
-        // Run Free-First 4-Tier hole-punching race (UPnP + PRFLX + NAT-aware Birthday Attack + automatic WS Relay fallback)!
-        let mut won = race_free_first_with_nat(
+        // Run Free-First 4-Tier hole-punching race (UPnP + PRFLX + NAT-aware Birthday Attack + Relay-Assisted P2P + automatic WS Relay fallback)!
+        let effective_grace = if relay_assist && !opts.force_relay {
+            opts.p2p_grace.max(Duration::from_millis(4500))
+        } else {
+            opts.p2p_grace
+        };
+        let mut won = race_free_first_with_assist(
             &mux_handle,
             &mut channels.probe_rx,
             probe_key,
             &resp.candidates,
             resp.relay_grant.as_ref(),
             opts.force_relay,
-            opts.p2p_grace,
+            relay_assist && !opts.force_relay,
+            effective_grace,
             cand_report.nat_type,
         )
         .await?;
@@ -348,8 +370,9 @@ impl ViewerSession {
         let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await?;
         let (out_tx, mut out_rx) = mpsc::channel::<ControlMessage>(256);
         let (in_tx, in_rx) = mpsc::channel::<ControlMessage>(128);
-        // Tight 2-slot receiver queue: keeps latency minimal while fresh keyframes evict stale frames.
-        let (video_tx, video_rx) = qlink_media::pipeline::frame_queue::<ReconstructedFrame>(2);
+        // 4-slot keyframe-priority receiver queue: absorbs brief decode/UI jitter without
+        // triggering false IDR storms, while fresh keyframes still evict stale frames immediately.
+        let (video_tx, video_rx) = qlink_media::pipeline::frame_queue::<ReconstructedFrame>(4);
         let (audio_tx, audio_rx) = mpsc::channel::<AudioDatagram>(8);
 
         tokio::spawn(async move {
@@ -379,7 +402,9 @@ impl ViewerSession {
             let mut got_first_keyframe = false;
             let mut rx_pkts: u32 = 0;
             let mut fec_rec: u32 = 0;
-            let mut dropped_frames: u32 = 0;
+            // Track ONLY true network/FEC frame loss for Governor telemetry!
+            // Local decoder/UI queue drops must NEVER masquerade as network congestion on LAN.
+            let mut net_dropped_frames: u32 = 0;
             let mut frames_in_window: u32 = 0;
             let mut last_frame_id: u32 = 0;
 
@@ -422,7 +447,7 @@ impl ViewerSession {
                         rx_pkts = rx_pkts.saturating_add(1);
                         let out = decoder.push_datagram(bytes, Instant::now());
                         fec_rec = fec_rec.saturating_add(out.fec_recovered_shards);
-                        dropped_frames = dropped_frames.saturating_add(out.dropped_frames);
+                        net_dropped_frames = net_dropped_frames.saturating_add(out.dropped_frames);
                         if out.need_idr && last_idr_req.elapsed() >= idr_cooldown(&dg_conn) {
                             last_idr_req = Instant::now();
                             let _ = fb_tx.try_send(ControlMessage {
@@ -440,12 +465,13 @@ impl ViewerSession {
                             last_frame_id = frame.frame_id;
                             frames_in_window += 1;
                             // Non-blocking push: NEVER stall the QUIC datagram reader when decoder hiccups!
+                            // Note: local queue overflow requests an IDR for decoder recovery, but does NOT
+                            // inflate `net_dropped_frames` so Governor won't halve LAN bitrate!
                             let keyframe = frame.keyframe;
                             match video_tx.push(frame, keyframe) {
                                 qlink_media::pipeline::PushOutcome::Closed => return,
                                 qlink_media::pipeline::PushOutcome::Queued { .. } => {}
                                 qlink_media::pipeline::PushOutcome::Dropped => {
-                                    dropped_frames = dropped_frames.saturating_add(1);
                                     got_first_keyframe = false;
                                     if last_idr_req.elapsed() >= idr_cooldown(&dg_conn) {
                                         last_idr_req = Instant::now();
@@ -462,8 +488,9 @@ impl ViewerSession {
                         }
                     }
                     _ = tick.tick() => {
+                        decoder.set_rtt_ms(dg_conn.rtt().as_secs_f64() * 1000.0);
                         let out = decoder.expire(Instant::now());
-                        dropped_frames = dropped_frames.saturating_add(out.dropped_frames);
+                        net_dropped_frames = net_dropped_frames.saturating_add(out.dropped_frames);
                         for frame in out.completed {
                             if frame.keyframe {
                                 got_first_keyframe = true;
@@ -475,7 +502,6 @@ impl ViewerSession {
                                 qlink_media::pipeline::PushOutcome::Closed => return,
                                 qlink_media::pipeline::PushOutcome::Queued { .. } => {}
                                 qlink_media::pipeline::PushOutcome::Dropped => {
-                                    dropped_frames = dropped_frames.saturating_add(1);
                                     got_first_keyframe = false;
                                 }
                             }
@@ -497,19 +523,19 @@ impl ViewerSession {
                         }
                         if last_fb.elapsed() >= Duration::from_millis(200) {
                             let rtt_ms = dg_conn.rtt().as_secs_f32() * 1000.0;
-                            // Compute true frame-level loss with low-FPS static-desktop damping so
+                            // Compute true network-level frame loss with low-FPS static-desktop damping so
                             // a single transient drop on a 3fps idle desktop never triggers a false
                             // 33% congestion collapse to 2 Mbps!
-                            let total_frames = frames_in_window.saturating_add(dropped_frames);
-                            let loss_percent = if dropped_frames == 0 || total_frames == 0 {
+                            let total_frames = frames_in_window.saturating_add(net_dropped_frames);
+                            let loss_percent = if net_dropped_frames == 0 || total_frames == 0 {
                                 0.0
                             } else {
-                                let denom = if dropped_frames == 1 {
-                                    total_frames.max(10)
+                                let denom = if net_dropped_frames == 1 {
+                                    total_frames.max(15)
                                 } else {
-                                    total_frames.max(4)
+                                    total_frames.max(6)
                                 };
-                                (dropped_frames as f32 / denom as f32 * 100.0).clamp(0.0, 100.0)
+                                (net_dropped_frames as f32 / denom as f32 * 100.0).clamp(0.0, 100.0)
                             };
                             let _ = fb_tx.try_send(ControlMessage {
                                 seq: 0,
@@ -517,7 +543,7 @@ impl ViewerSession {
                                 payload: Some(ControlPayload::Telemetry(TelemetryFeedback {
                                     ts_ms: now_ms(),
                                     received_packets: rx_pkts,
-                                    lost_packets: dropped_frames,
+                                    lost_packets: net_dropped_frames,
                                     fec_recovered_packets: fec_rec,
                                     loss_percent,
                                     rtt_ms,
@@ -527,7 +553,7 @@ impl ViewerSession {
                             });
                             rx_pkts = 0;
                             fec_rec = 0;
-                            dropped_frames = 0;
+                            net_dropped_frames = 0;
                             frames_in_window = 0;
                             last_fb = Instant::now();
                         }
@@ -592,13 +618,30 @@ impl ViewerSession {
         Ok(())
     }
 
-    /// Sends a 13-byte 0-RTT unreliable absolute mouse position datagram (`0x23`), completely
-    /// bypassing QUIC reliable stream Head-of-Line blocking on lossy P2P / 5G links!
-    pub fn send_mouse_abs_fast(&self, x: f32, y: f32) -> Result<()> {
-        let seq = self.mouse_seq.fetch_add(1, Ordering::Relaxed);
+    /// Allocates a non-zero monotonic mouse sequence shared across 0-RTT datagrams and reliable
+    /// control-stream `MouseMoveAbs` messages so late packets can NEVER pull the cursor backward.
+    pub fn next_mouse_seq(&self) -> u32 {
+        loop {
+            let seq = self.mouse_seq.fetch_add(1, Ordering::Relaxed);
+            if seq != 0 {
+                return seq;
+            }
+        }
+    }
+
+    /// Sends a 13-byte 0-RTT unreliable absolute mouse position datagram (`0x23`) with a caller-supplied
+    /// sequence number (allocated via `next_mouse_seq`).
+    pub fn send_mouse_abs_fast_with_seq(&self, seq: u32, x: f32, y: f32) -> Result<()> {
         let pkt = FastMouseDatagram { seq, x, y }.encode();
         self.conn.send_datagram(pkt)?;
         Ok(())
+    }
+
+    /// Sends a 13-byte 0-RTT unreliable absolute mouse position datagram (`0x23`), completely
+    /// bypassing QUIC reliable stream Head-of-Line blocking on lossy P2P / 5G links!
+    pub fn send_mouse_abs_fast(&self, x: f32, y: f32) -> Result<()> {
+        let seq = self.next_mouse_seq();
+        self.send_mouse_abs_fast_with_seq(seq, x, y)
     }
 
     pub async fn send_input(&self, input: InputEvent) -> Result<()> {

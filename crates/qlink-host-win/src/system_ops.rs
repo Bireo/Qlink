@@ -358,11 +358,45 @@ pub fn launch_quick_app(target: &str) -> Result<()> {
     let clean = validate_launch_target(target)?;
     #[cfg(windows)]
     {
-        std::process::Command::new(&clean).spawn()?;
+        // URI schemes like `ms-settings:` cannot be started directly via CreateProcess;
+        // launch them cleanly through `explorer.exe` with the URI as a single argv argument.
+        if clean.to_ascii_lowercase().starts_with("ms-") && clean.contains(':') {
+            std::process::Command::new("explorer.exe")
+                .arg(&clean)
+                .spawn()?;
+        } else {
+            std::process::Command::new(&clean).spawn()?;
+        }
     }
     #[cfg(not(windows))]
     let _ = clean;
     Ok(())
+}
+
+/// Triggers the Windows Secure Attention Sequence (Ctrl+Alt+Del) via `sas.dll!SendSAS(FALSE)`.
+/// Note: Windows kernel requires either running as a Windows Service (SYSTEM) or UIAccess +
+/// `SoftwareSASGeneration` group policy; returns `Ok(true)` if `SendSAS` was invoked.
+pub fn send_ctrl_alt_del() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::{s, w};
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        let Ok(hmod) = LoadLibraryW(w!("sas.dll")) else {
+            return false;
+        };
+        if let Some(proc) = GetProcAddress(hmod, s!("SendSAS")) {
+            let send_sas: unsafe extern "system" fn(windows::Win32::Foundation::BOOL) =
+                std::mem::transmute(proc);
+            send_sas(windows::Win32::Foundation::BOOL(0)); // AsUser = FALSE (service/elevated)
+            send_sas(windows::Win32::Foundation::BOOL(1)); // AsUser = TRUE (interactive UIAccess)
+            return true;
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 #[cfg(windows)]
@@ -389,6 +423,7 @@ mod tests {
     fn launch_target_blocks_shell_injection() {
         assert!(validate_launch_target(r"C:\Windows\notepad.exe").is_ok());
         assert!(validate_launch_target("calc.exe").is_ok());
+        assert!(validate_launch_target("ms-settings:").is_ok());
         assert!(validate_launch_target("calc.exe & whoami").is_err());
         assert!(validate_launch_target("cmd.exe; del /f").is_err());
         assert!(validate_launch_target("foo|bar").is_err());

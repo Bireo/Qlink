@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 #[derive(Parser, Debug)]
 #[command(name = "qlink-host-win", about = "Qlink Windows Remote Host (H.264 + QUIC + RS-FEC)")]
@@ -144,6 +144,184 @@ fn fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) 
         h = max_h;
     }
     qlink_win_codec::color::align_even(w, h)
+}
+
+/// Computes target encode dimensions by applying `scale_pct` (25..=100) to the *actual* captured
+/// monitor dimensions (`src_w x src_h`) rather than a hardcoded 3840x2160 ceiling, then bounding
+/// by `(max_w, max_h)`. Ensures "Smooth (75%)" truly downscales 1080p/2K/4K displays!
+fn compute_scaled_dimensions(
+    src_w: u32,
+    src_h: u32,
+    max_w: u32,
+    max_h: u32,
+    scale_pct: u32,
+) -> (u32, u32) {
+    let pct = scale_pct.clamp(25, 100);
+    let (base_w, base_h) = fit_dimensions(src_w, src_h, max_w, max_h);
+    if pct >= 100 {
+        return (base_w, base_h);
+    }
+    let scaled_w = ((base_w as u64 * pct as u64) / 100).max(640).min(base_w as u64) as u32;
+    let scaled_h = ((base_h as u64 * pct as u64) / 100).max(360).min(base_h as u64) as u32;
+    qlink_win_codec::color::align_even(scaled_w, scaled_h)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ActiveStreamState {
+    fps: u32,
+    bitrate_kbps: u32,
+    width: u32,
+    height: u32,
+    encoder_name: String,
+    encoder_hw: bool,
+}
+
+/// Shared monotonic mouse sequence comparator supporting u32 wrap-around and legacy `seq == 0`.
+fn mouse_seq_accept(last_seq: &mut Option<u32>, seq: u32) -> bool {
+    if seq == 0 {
+        // Legacy Viewer or unsequenced click-position flush: always accept!
+        return true;
+    }
+    let newer = match *last_seq {
+        None => true,
+        Some(prev) => seq != prev && seq.wrapping_sub(prev) < 0x8000_0000,
+    };
+    if newer {
+        *last_seq = Some(seq);
+    }
+    newer
+}
+
+/// Dedicated OS thread input injector:
+/// - Never stalls the async QUIC control loop on Win32 `SendInput` or desktop switches
+/// - Coalesces high-frequency absolute mouse moves in a latest-wins slot (zero dropped latest move!)
+/// - Arbitrates both 0-RTT Datagram and reliable control-stream `MouseMoveAbs` via one shared `seq`
+///   so late packets NEVER pull the cursor backward!
+struct InputWorkerHandle {
+    state: Arc<(std::sync::Mutex<InputQueueState>, std::sync::Condvar)>,
+}
+
+#[derive(Default)]
+struct InputQueueState {
+    latest_mouse: Option<(u32, f32, f32)>,
+    discrete: std::collections::VecDeque<qlink_proto::control::InputEvent>,
+    target_monitor: Option<(i32, i32, u32, u32)>,
+    closed: bool,
+}
+
+impl InputWorkerHandle {
+    fn spawn() -> Self {
+        let state = Arc::new((
+            std::sync::Mutex::new(InputQueueState::default()),
+            std::sync::Condvar::new(),
+        ));
+        let worker_state = state.clone();
+        std::thread::spawn(move || {
+            #[cfg(windows)]
+            qlink_win_codec::timer::boost_media_thread_priority();
+            #[cfg(windows)]
+            let mut input_desktop = desktop::InputDesktop::new().ok();
+            let mut injector = input::WinInputInjector::default();
+            let mut last_mouse_seq: Option<u32> = None;
+            let mut last_desktop_refresh = Instant::now() - Duration::from_secs(5);
+
+            loop {
+                let (mouse_opt, discrete_ev, mon_opt, closed) = {
+                    let (lock, cv) = &*worker_state;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while st.latest_mouse.is_none() && st.discrete.is_empty() && !st.closed {
+                        st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let mon = st.target_monitor.take();
+                    // Drain discrete causal events (clicks/keys/wheels) FIFO, applying any pending
+                    // latest mouse move first if no discrete MouseAbs is immediately queued.
+                    if let Some(ev) = st.discrete.pop_front() {
+                        (None, Some(ev), mon, st.closed)
+                    } else {
+                        (st.latest_mouse.take(), None, mon, st.closed)
+                    }
+                };
+                if let Some(rect) = mon_opt {
+                    injector.set_target_monitor(rect);
+                }
+                let mut injected_ok = true;
+                if let Some((seq, x, y)) = mouse_opt {
+                    if mouse_seq_accept(&mut last_mouse_seq, seq) {
+                        injected_ok = injector.inject(&qlink_proto::control::InputEvent {
+                            event: Some(qlink_proto::control::InputKind::MouseAbs(
+                                qlink_proto::control::MouseMoveAbs { x, y, seq },
+                            )),
+                        });
+                    }
+                }
+                if let Some(ev) = discrete_ev {
+                    let allow = match ev.event {
+                        Some(qlink_proto::control::InputKind::MouseAbs(ref m)) => {
+                            mouse_seq_accept(&mut last_mouse_seq, m.seq)
+                        }
+                        _ => true,
+                    };
+                    if allow {
+                        injected_ok = injector.inject(&ev);
+                    }
+                }
+                #[cfg(windows)]
+                if !injected_ok && last_desktop_refresh.elapsed() >= Duration::from_millis(500) {
+                    last_desktop_refresh = Instant::now();
+                    if let Some(binding) = input_desktop.as_mut() {
+                        let _ = binding.refresh();
+                    } else {
+                        input_desktop = desktop::InputDesktop::new().ok();
+                    }
+                }
+                if closed {
+                    break;
+                }
+            }
+            injector.release_all();
+        });
+        Self { state }
+    }
+
+    fn set_monitor(&self, rect: (i32, i32, u32, u32)) {
+        if rect.2 == 0 || rect.3 == 0 {
+            return;
+        }
+        let (lock, _) = &*self.state;
+        if let Ok(mut st) = lock.lock() {
+            st.target_monitor = Some(rect);
+        }
+    }
+
+    fn push_fast_mouse(&self, seq: u32, x: f32, y: f32) {
+        let (lock, cv) = &*self.state;
+        if let Ok(mut st) = lock.lock() {
+            st.latest_mouse = Some((seq, x, y));
+            cv.notify_one();
+        }
+    }
+
+    fn push_discrete(&self, ev: qlink_proto::control::InputEvent) {
+        let (lock, cv) = &*self.state;
+        if let Ok(mut st) = lock.lock() {
+            // Drop any stale queued fast-mouse if a causal click-position MouseAbs supersedes it
+            if matches!(ev.event, Some(qlink_proto::control::InputKind::MouseAbs(_))) {
+                st.latest_mouse = None;
+            }
+            if st.discrete.len() < 256 {
+                st.discrete.push_back(ev);
+            }
+            cv.notify_one();
+        }
+    }
+
+    fn shutdown(&self) {
+        let (lock, cv) = &*self.state;
+        if let Ok(mut st) = lock.lock() {
+            st.closed = true;
+            cv.notify_one();
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -579,8 +757,9 @@ async fn serve_peer(
     };
     let tool_dispatcher = qlink_tools::spawn_host_tool_dispatcher(peer.conn.clone(), tool_ctx);
     // Direct keyframe-priority bounded queue between capture/encode worker and async QUIC sender
-    // (eliminates the middleman hop through serve_peer and guarantees IDRs supersede stale frames).
-    let (video_q_tx, mut video_q_rx) = qlink_media::pipeline::frame_queue::<EncodedUnit>(2);
+    // (4 slots absorb brief encode/network bursts without triggering false IDR storms while
+    // keyframes still supersede stale frames immediately).
+    let (video_q_tx, mut video_q_rx) = qlink_media::pipeline::frame_queue::<EncodedUnit>(4);
     let (audio_tx, mut audio_rx) = mpsc::channel::<(u32, u32, Vec<u8>)>(8);
     let stop = Arc::new(AtomicBool::new(false));
     register_and_preempt_viewer_session(
@@ -601,6 +780,7 @@ async fn serve_peer(
     let target_fps = Arc::new(AtomicU32::new(cfg.fps));
     let target_display = Arc::new(AtomicU32::new(0));
     let reload_capture_flag = Arc::new(AtomicBool::new(false));
+    let force_reconfig_flag = Arc::new(AtomicBool::new(false));
     let capture_mode_label = Arc::new(std::sync::Mutex::new("DXGI".to_string()));
     let active_monitor_rect = Arc::new(std::sync::Mutex::new((0i32, 0i32, 0u32, 0u32)));
     let max_encode_w = Arc::new(AtomicU32::new(cfg.max_width));
@@ -608,11 +788,22 @@ async fn serve_peer(
     let auto_quality_flag = Arc::new(AtomicBool::new(cfg.auto_quality));
     let user_fps_ceiling = Arc::new(AtomicU32::new(cfg.fps));
     let user_bitrate_ceiling = Arc::new(AtomicU32::new(cfg.bitrate_kbps));
+    let base_bitrate_kbps = Arc::new(AtomicU32::new(start_kbps));
+    let high_fidelity_mode = Arc::new(AtomicBool::new(false));
     let lock_on_exit = Arc::new(AtomicBool::new(false));
     let restore_mute_on_exit = Arc::new(AtomicBool::new(true));
     let privacy_mode_val = Arc::new(AtomicU32::new(if cfg.privacy_screen { 2 } else { 0 }));
     let show_native_cursor = Arc::new(AtomicBool::new(true));
     let (cursor_tx, mut cursor_rx) = mpsc::channel::<qlink_proto::control::CursorShape>(8);
+    let user_scale_pct = Arc::new(AtomicU32::new(100));
+    let (stream_state_tx, mut stream_state_rx) = watch::channel(ActiveStreamState {
+        fps: cfg.fps,
+        bitrate_kbps: start_kbps,
+        width: 0,
+        height: 0,
+        encoder_name: String::new(),
+        encoder_hw: cfg.prefer_hw,
+    });
 
     let worker_stop = stop.clone();
     let worker_idr = force_idr_flag.clone();
@@ -620,12 +811,13 @@ async fn serve_peer(
     let worker_fps = target_fps.clone();
     let worker_display = target_display.clone();
     let worker_reload = reload_capture_flag.clone();
+    let worker_reconfig = force_reconfig_flag.clone();
     let worker_cap_mode = capture_mode_label.clone();
     let worker_mon_rect = active_monitor_rect.clone();
     let worker_max_w = max_encode_w.clone();
     let worker_max_h = max_encode_h.clone();
+    let worker_scale_pct = user_scale_pct.clone();
     let worker_show_cursor = show_native_cursor.clone();
-    let user_scale_pct = Arc::new(AtomicU32::new(100));
 
     // Dedicated OS thread owns DXGI + Media Foundation COM objects cleanly
     std::thread::spawn(move || {
@@ -639,12 +831,15 @@ async fn serve_peer(
             worker_fps,
             worker_display,
             worker_reload,
+            worker_reconfig,
             worker_cap_mode,
             worker_mon_rect,
             worker_max_w,
             worker_max_h,
+            worker_scale_pct,
             worker_show_cursor,
             cursor_tx,
+            stream_state_tx,
         );
         #[cfg(not(windows))]
         let _ = (
@@ -656,12 +851,15 @@ async fn serve_peer(
             worker_fps,
             worker_display,
             worker_reload,
+            worker_reconfig,
             worker_cap_mode,
             worker_mon_rect,
             worker_max_w,
             worker_max_h,
+            worker_scale_pct,
             worker_show_cursor,
             cursor_tx,
+            stream_state_tx,
         );
     });
 
@@ -678,9 +876,29 @@ async fn serve_peer(
         drop(audio_tx);
     }
 
-    let mut injector = input::WinInputInjector::default();
-    let mut clip_tracker = qlink_tools::clipboard::ClipboardTracker::new(host_device_id);
-    let mut clip_tick = tokio::time::interval(Duration::from_millis(400));
+    // Dedicated OS thread for Win32 input injection (zero async loop blocking + unified mouse_seq)
+    let input_worker = InputWorkerHandle::spawn();
+    // Dedicated background thread for Win32 clipboard polling so OpenClipboard never stalls input/control!
+    let (clip_out_tx, mut clip_out_rx) = mpsc::channel::<qlink_proto::control::ClipboardSync>(4);
+    let (clip_in_tx, clip_in_rx) = std::sync::mpsc::channel::<qlink_proto::control::ClipboardSync>();
+    if cfg.clipboard_enabled {
+        let clip_stop = stop.clone();
+        let clip_dev_id = host_device_id.clone();
+        std::thread::spawn(move || {
+            let mut tracker = qlink_tools::clipboard::ClipboardTracker::new(clip_dev_id);
+            while !clip_stop.load(Ordering::Acquire) {
+                while let Ok(remote) = clip_in_rx.try_recv() {
+                    let _ = tracker.apply_remote(&remote);
+                }
+                if let Some(local) = tracker.poll_local_change() {
+                    let _ = clip_out_tx.try_send(local);
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
+    } else {
+        drop(clip_out_tx);
+    }
     let mut last_client_idr_req = Instant::now() - Duration::from_secs(2);
 
     // Dedicated async video datagram sender decoupled from control/input loop:
@@ -744,7 +962,7 @@ async fn serve_peer(
         }
     });
 
-    let build_host_status = || {
+    let build_host_status = |st_now: &ActiveStreamState| {
         let displays = system_ops::enumerate_displays();
         let displays_json = serde_json::to_string(&displays).unwrap_or_else(|_| "[]".into());
         let cap_mode = capture_mode_label
@@ -762,18 +980,28 @@ async fn serve_peer(
             capture_mode: cap_mode,
             codec_name: "H264".into(),
             privacy_mode: privacy_mode_val.load(Ordering::Relaxed),
+            supports_fast_mouse: true,
+            active_fps: st_now.fps,
+            active_bitrate_kbps: st_now.bitrate_kbps,
+            active_width: st_now.width,
+            active_height: st_now.height,
+            encoder_name: st_now.encoder_name.clone(),
+            encoder_hw: st_now.encoder_hw,
         }
     };
 
-    // Push initial HostStatus snapshot immediately on connect so mobile UI populates displays & capabilities
-    let _ = peer
-        .send_control(qlink_proto::control::ControlMessage {
-            seq: ctrl_seq,
-            ts_ms: 0,
-            payload: Some(ControlPayload::HostStatus(build_host_status())),
-        })
-        .await;
-    ctrl_seq = ctrl_seq.wrapping_add(1);
+    // Push initial HostStatus snapshot immediately on connect so Viewer/Mobile negotiates fast_mouse & displays
+    {
+        let st_now = stream_state_rx.borrow().clone();
+        let _ = peer
+            .send_control(qlink_proto::control::ControlMessage {
+                seq: ctrl_seq,
+                ts_ms: 0,
+                payload: Some(ControlPayload::HostStatus(build_host_status(&st_now))),
+            })
+            .await;
+        ctrl_seq = ctrl_seq.wrapping_add(1);
+    }
 
     loop {
         if stop.load(Ordering::Acquire) {
@@ -784,25 +1012,30 @@ async fn serve_peer(
         } else {
             tokio::select! {
                 biased;
-                Some((mut mx, mut my)) = fast_mouse_rx.recv() => {
-                    // Drain any newer 0-RTT mouse datagrams queued behind this one (always inject freshest!)
-                    while let Ok((nx, ny)) = fast_mouse_rx.try_recv() {
-                        mx = nx;
-                        my = ny;
-                    }
-                    if let Ok(rect) = active_monitor_rect.lock() {
-                        if rect.2 > 0 && rect.3 > 0 {
-                            injector.set_target_monitor(*rect);
+                Ok(()) = fast_mouse_rx.changed() => {
+                    if let Some((seq, mx, my)) = *fast_mouse_rx.borrow_and_update() {
+                        if let Ok(rect) = active_monitor_rect.lock() {
+                            if rect.2 > 0 && rect.3 > 0 {
+                                input_worker.set_monitor(*rect);
+                            }
                         }
+                        input_worker.push_fast_mouse(seq, mx, my);
                     }
-                    injector.inject(&qlink_proto::control::InputEvent {
-                        event: Some(qlink_proto::control::InputKind::MouseAbs(
-                            qlink_proto::control::MouseMoveAbs { x: mx, y: my },
-                        )),
-                    });
                     continue;
                 }
                 ctrl = peer.recv_control() => ctrl,
+                Ok(()) = stream_state_rx.changed() => {
+                    let st_now = stream_state_rx.borrow_and_update().clone();
+                    let _ = peer
+                        .send_control(qlink_proto::control::ControlMessage {
+                            seq: ctrl_seq,
+                            ts_ms: 0,
+                            payload: Some(ControlPayload::HostStatus(build_host_status(&st_now))),
+                        })
+                        .await;
+                    ctrl_seq = ctrl_seq.wrapping_add(1);
+                    continue;
+                }
                 Some((aseq, ats, apayload)) = audio_rx.recv() => {
                     let _ = peer.send_audio_packet(
                         qlink_proto::media::MEDIA_AUDIO_ADPCM,
@@ -832,16 +1065,14 @@ async fn serve_peer(
                     let _ = peer.send_control(msg).await;
                     continue;
                 }
-                _ = clip_tick.tick(), if cfg.clipboard_enabled => {
-                    if let Some(clip) = clip_tracker.poll_local_change() {
-                        let msg = qlink_proto::control::ControlMessage {
-                            seq: ctrl_seq,
-                            ts_ms: 0,
-                            payload: Some(ControlPayload::Clipboard(clip)),
-                        };
-                        ctrl_seq = ctrl_seq.wrapping_add(1);
-                        let _ = peer.send_control(msg).await;
-                    }
+                Some(clip) = clip_out_rx.recv(), if cfg.clipboard_enabled => {
+                    let msg = qlink_proto::control::ControlMessage {
+                        seq: ctrl_seq,
+                        ts_ms: 0,
+                        payload: Some(ControlPayload::Clipboard(clip)),
+                    };
+                    ctrl_seq = ctrl_seq.wrapping_add(1);
+                    let _ = peer.send_control(msg).await;
                     continue;
                 }
             }
@@ -856,10 +1087,10 @@ async fn serve_peer(
                         } else {
                             if let Ok(rect) = active_monitor_rect.lock() {
                                 if rect.2 > 0 && rect.3 > 0 {
-                                    injector.set_target_monitor(*rect);
+                                    input_worker.set_monitor(*rect);
                                 }
                             }
-                            injector.inject(&ev);
+                            input_worker.push_discrete(ev);
                         }
                     }
                     Some(ControlPayload::HostCommand(cmd)) => {
@@ -975,7 +1206,10 @@ async fn serve_peer(
                                 // e.g. arg = "quality:auto=0,fps=60,bitrate=14000,chroma=420,scale=100"
                                 // or shorthand numeric kbps e.g. "8000"
                                 if let Some(rest) = cmd.arg.strip_prefix("quality:") {
-                                    let mut requested_444 = false;
+                                    let prev_auto = auto_quality_flag.load(Ordering::Relaxed);
+                                    let prev_hf = high_fidelity_mode.load(Ordering::Relaxed);
+                                    let mut explicit_bitrate = false;
+                                    let mut explicit_chroma = false;
                                     for part in rest.split(',') {
                                         if let Some((k, v)) = part.split_once('=') {
                                             match k.trim() {
@@ -992,19 +1226,14 @@ async fn serve_peer(
                                                 }
                                                 "bitrate" => {
                                                     if let Ok(br) = v.trim().parse::<u32>() {
+                                                        explicit_bitrate = true;
                                                         let clamped = br.clamp(1000, 50_000);
-                                                        user_bitrate_ceiling.store(clamped, Ordering::Relaxed);
-                                                        // Auto mode: the Governor owns the live bitrate (route-aware ramp);
-                                                        // the preset value only seeds it when it is currently lower.
-                                                        if auto_quality_flag.load(Ordering::Relaxed) {
-                                                            target_bitrate.fetch_max(clamped, Ordering::Relaxed);
-                                                        } else {
-                                                            target_bitrate.store(clamped, Ordering::Relaxed);
-                                                        }
+                                                        base_bitrate_kbps.store(clamped, Ordering::Relaxed);
                                                     }
                                                 }
                                                 "chroma" => {
-                                                    requested_444 = v.trim() == "444";
+                                                    explicit_chroma = true;
+                                                    high_fidelity_mode.store(v.trim() == "444", Ordering::Relaxed);
                                                 }
                                                 "scale" => {
                                                     if let Ok(sc) = v.trim().parse::<u32>() {
@@ -1015,17 +1244,45 @@ async fn serve_peer(
                                             }
                                         }
                                     }
+                                    let requested_444 = high_fidelity_mode.load(Ordering::Relaxed);
+                                    let chroma_changed = explicit_chroma && (requested_444 != prev_hf);
+                                    if explicit_bitrate || chroma_changed {
+                                        let base = base_bitrate_kbps.load(Ordering::Relaxed);
+                                        let effective = if requested_444 {
+                                            base.saturating_mul(135) / 100
+                                        } else {
+                                            base
+                                        }
+                                        .clamp(1000, 50_000);
+                                        user_bitrate_ceiling.store(effective, Ordering::Relaxed);
+                                        let is_auto = auto_quality_flag.load(Ordering::Relaxed);
+                                        if !is_auto || !prev_auto || chroma_changed {
+                                            // Manual preset, manual->auto transition, or crisp high-fidelity toggle:
+                                            // honor the new effective bitrate immediately!
+                                            target_bitrate.store(effective, Ordering::Relaxed);
+                                        } else {
+                                            target_bitrate.fetch_max(effective, Ordering::Relaxed);
+                                        }
+                                    }
                                     let br_now = target_bitrate.load(Ordering::Relaxed);
                                     let scale_pct = user_scale_pct.load(Ordering::Relaxed);
-                                    let (base_w, base_h) = if requested_444 || br_now >= 14_000 {
+                                    let (cap_w, cap_h) = if requested_444 || br_now >= 14_000 {
                                         (3840u32, 2160u32)
                                     } else {
                                         (cfg.max_width.max(1920), cfg.max_height.max(1080))
                                     };
-                                    let new_max_w = ((base_w * scale_pct) / 100).max(640);
-                                    let new_max_h = ((base_h * scale_pct) / 100).max(360);
-                                    max_encode_w.store(new_max_w, Ordering::Release);
-                                    max_encode_h.store(new_max_h, Ordering::Release);
+                                    max_encode_w.store(cap_w, Ordering::Release);
+                                    max_encode_h.store(cap_h, Ordering::Release);
+                                    // Clear any prior failed_reconfig and force encoder rebuild when user explicitly
+                                    // changed bitrate (hardware MFTs like NVIDIA return S_OK on ICodecAPI SetValue
+                                    // while silently ignoring runtime bitrate updates!), FPS, scale, or chroma mode!
+                                    if explicit_bitrate
+                                        || chroma_changed
+                                        || rest.contains("fps=")
+                                        || rest.contains("scale=")
+                                    {
+                                        force_reconfig_flag.store(true, Ordering::Release);
+                                    }
                                     video_sender_ctrl
                                         .set_rate_hints(br_now, target_fps.load(Ordering::Relaxed));
                                     force_idr_flag.store(true, Ordering::Release);
@@ -1033,31 +1290,38 @@ async fn serve_peer(
                                         auto = auto_quality_flag.load(Ordering::Relaxed),
                                         fps = target_fps.load(Ordering::Relaxed),
                                         bitrate_kbps = br_now,
+                                        high_fidelity = requested_444,
                                         scale_pct,
-                                        max_w = new_max_w,
-                                        max_h = new_max_h,
+                                        cap_w,
+                                        cap_h,
                                         "Applied live stream quality update from Viewer"
                                     );
+                                } else if cmd.arg.trim().eq_ignore_ascii_case("sys:cad") {
+                                    let invoked = system_ops::send_ctrl_alt_del();
+                                    tracing::info!(invoked, "Processed remote Ctrl+Alt+Del (SendSAS) request");
                                 } else if let Ok(br) = cmd.arg.trim().parse::<u32>() {
                                     let clamped = br.clamp(1000, 50_000);
                                     auto_quality_flag.store(false, Ordering::Relaxed);
+                                    base_bitrate_kbps.store(clamped, Ordering::Relaxed);
                                     user_bitrate_ceiling.store(clamped, Ordering::Relaxed);
                                     target_bitrate.store(clamped, Ordering::Relaxed);
+                                    force_reconfig_flag.store(true, Ordering::Release);
                                     force_idr_flag.store(true, Ordering::Release);
                                 }
                             }
                         }
+                        let st_now = stream_state_rx.borrow().clone();
                         let _ = peer
                             .send_control(qlink_proto::control::ControlMessage {
                                 seq: ctrl_seq,
                                 ts_ms: 0,
-                                payload: Some(ControlPayload::HostStatus(build_host_status())),
+                                payload: Some(ControlPayload::HostStatus(build_host_status(&st_now))),
                             })
                             .await;
                         ctrl_seq = ctrl_seq.wrapping_add(1);
                     }
                     Some(ControlPayload::RequestIdr(_)) => {
-                        if last_client_idr_req.elapsed() >= Duration::from_millis(180) {
+                        if last_client_idr_req.elapsed() >= Duration::from_millis(120) {
                             last_client_idr_req = Instant::now();
                             force_idr_flag.store(true, Ordering::Release);
                         }
@@ -1088,7 +1352,7 @@ async fn serve_peer(
                         }
                     }
                     Some(ControlPayload::Clipboard(clip)) if cfg.clipboard_enabled => {
-                        let _ = clip_tracker.apply_remote(&clip);
+                        let _ = clip_in_tx.send(clip);
                     }
                     _ => {}
         }
@@ -1098,7 +1362,7 @@ async fn serve_peer(
     unregister_viewer_session(&peer.viewer_device_id, &peer.session_id);
     video_tx_task.abort();
     tool_dispatcher.abort();
-    injector.release_all();
+    input_worker.shutdown();
     if lock_on_exit.load(Ordering::Relaxed) {
         tracing::info!("Locking Windows workstation on disconnect as requested");
         let _ = qlink_advanced::lock_screen::lock_workstation();
@@ -1119,12 +1383,15 @@ fn run_win_capture_encode_loop(
     target_fps: Arc<AtomicU32>,
     target_display: Arc<AtomicU32>,
     reload_capture: Arc<AtomicBool>,
+    force_reconfig: Arc<AtomicBool>,
     capture_mode_label: Arc<std::sync::Mutex<String>>,
     active_monitor_rect: Arc<std::sync::Mutex<(i32, i32, u32, u32)>>,
     max_encode_w: Arc<AtomicU32>,
     max_encode_h: Arc<AtomicU32>,
+    user_scale_pct: Arc<AtomicU32>,
     show_native_cursor: Arc<AtomicBool>,
     cursor_tx: mpsc::Sender<qlink_proto::control::CursorShape>,
+    stream_state_tx: watch::Sender<ActiveStreamState>,
 ) {
     let startup_started = Instant::now();
     qlink_win_codec::timer::boost_media_thread_priority();
@@ -1145,10 +1412,7 @@ fn run_win_capture_encode_loop(
     let capture_open_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
     let update_capture_label = |cap: &capture::WinCapturer| {
         if let Ok(mut g) = capture_mode_label.lock() {
-            *g = match cap {
-                capture::WinCapturer::Dxgi(_) => "DXGI".into(),
-                capture::WinCapturer::Gdi(_) => "GDI".into(),
-            };
+            *g = cap.mode_label().into();
         }
     };
     update_capture_label(&capturer);
@@ -1157,11 +1421,12 @@ fn run_win_capture_encode_loop(
         *g = cur_rect;
     }
     let (src_w, src_h) = (cur_rect.2, cur_rect.3);
-    let (mut enc_w, mut enc_h) = fit_dimensions(
+    let (mut enc_w, mut enc_h) = compute_scaled_dimensions(
         src_w,
         src_h,
         max_encode_w.load(Ordering::Relaxed),
         max_encode_h.load(Ordering::Relaxed),
+        user_scale_pct.load(Ordering::Relaxed),
     );
     let mut enc_fps = target_fps.load(Ordering::Relaxed).clamp(5, 144);
     let mut gpu_converter = qlink_win_codec::gpu_convert::GpuConverter::new(
@@ -1175,11 +1440,12 @@ fn run_win_capture_encode_loop(
     let shared_dev = capturer
         .d3d11_device()
         .or_else(|| gpu_converter.as_ref().map(|g| g.device()));
+    let init_br = target_bitrate.load(Ordering::Relaxed);
     let mut encoder = match qlink_win_codec::mf_h264::MfH264Encoder::new_with_device(
         enc_w,
         enc_h,
         enc_fps,
-        target_bitrate.load(Ordering::Relaxed),
+        init_br,
         cfg.prefer_hw,
         shared_dev,
     ) {
@@ -1189,10 +1455,28 @@ fn run_win_capture_encode_loop(
             return;
         }
     };
+    let publish_stream_state = |enc: &qlink_win_codec::mf_h264::MfH264Encoder,
+                                actual_fps: u32,
+                                actual_br: u32,
+                                w: u32,
+                                h: u32| {
+        let next = ActiveStreamState {
+            fps: actual_fps,
+            bitrate_kbps: actual_br,
+            width: w,
+            height: h,
+            encoder_name: enc.name.clone(),
+            encoder_hw: enc.is_hardware,
+        };
+        if *stream_state_tx.borrow() != next {
+            let _ = stream_state_tx.send(next);
+        }
+    };
+    publish_stream_state(&encoder, enc_fps, init_br, enc_w, enc_h);
     tracing::info!(
         capture = format!("{src_w}x{src_h}@({}, {})", cur_rect.0, cur_rect.1),
         encode = format!("{enc_w}x{enc_h}@{enc_fps}fps"),
-        capture_mode = if capturer.is_gdi() { "GDI" } else { "DXGI" },
+        capture_mode = capturer.mode_label(),
         encoder = %encoder.name,
         hw = encoder.is_hardware,
         zero_copy = encoder.d3d11_zero_copy && gpu_converter.is_some(),
@@ -1201,7 +1485,7 @@ fn run_win_capture_encode_loop(
         "Live H.264 capture->encode loop started"
     );
     let mut gpu_nv12 = Vec::new();
-    let mut last_bitrate = target_bitrate.load(Ordering::Relaxed);
+    let mut last_bitrate = init_br;
     let mut last_frame: Option<capture::CapturedFrame> = None;
     let mut cursor_overlay = cursor::FrameCursorOverlay::default();
     let mut last_emit = Instant::now() - Duration::from_secs(2);
@@ -1210,6 +1494,9 @@ fn run_win_capture_encode_loop(
     let mut consecutive_encode_errors: u32 = 0;
     let mut consecutive_empty_zero_copy: u32 = 0;
     let mut failed_reconfig: Option<(u32, u32, u32)> = None;
+    let mut need_bitrate_reconfig = false;
+    let mut last_bitrate_rebuild = Instant::now() - Duration::from_secs(5);
+    let mut hdr_vram_disabled = false;
 
     let rebuild_gpu_and_encoder = |cap: &capture::WinCapturer,
                                    sw: u32,
@@ -1237,6 +1524,8 @@ fn run_win_capture_encode_loop(
     };
 
     let mut wait_idr_after_drop = false;
+    let mut dxgi_retry_interval = Duration::from_secs(3);
+    let mut last_gdi_res_check = Instant::now();
 
     while !stop.load(Ordering::Relaxed) && !video_q_tx.is_closed() {
         let want_disp = target_display.load(Ordering::Relaxed);
@@ -1244,13 +1533,16 @@ fn run_win_capture_encode_loop(
         let mut capturer_replaced = false;
 
         if want_disp != active_disp || reload_capture.swap(false, Ordering::AcqRel) {
+            dxgi_retry_interval = Duration::from_secs(3);
             if let Ok(new_cap) = capture::WinCapturer::open(want_disp) {
                 active_disp = want_disp;
                 capturer = new_cap;
                 capturer_replaced = true;
             }
-        } else if capturer.is_gdi() && last_dxgi_retry.elapsed() >= Duration::from_secs(3) {
-            // Refresh desktop binding first so unlocking Windows / dismissing UAC lets DXGI reopen!
+        } else if capturer.is_gdi() && last_dxgi_retry.elapsed() >= dxgi_retry_interval {
+            // Refresh desktop binding first so unlocking Windows / dismissing UAC lets DXGI reopen,
+            // with exponential backoff (3s -> 10s -> 30s -> 60s) so hybrid-GPU laptops with permanent
+            // DXGI_ERROR_UNSUPPORTED never freeze 150ms every 3 seconds probing D3D11!
             last_dxgi_retry = Instant::now();
             if let Some(binding) = input_desktop.as_mut() {
                 let _ = binding.refresh();
@@ -1264,12 +1556,29 @@ fn run_win_capture_encode_loop(
                     height = new_dxgi.height,
                     "Upgraded capture from GDI back to zero-copy DXGI"
                 );
+                dxgi_retry_interval = Duration::from_secs(3);
                 capturer = capture::WinCapturer::Dxgi(new_dxgi);
                 capturer_replaced = true;
-            } else if let Some((rx, ry, rw, rh)) = capture::GdiCapturer::query_display_rect(active_disp) {
-                // Also detect local resolution changes while in GDI mode so PersistentDib never clips!
+            } else if let Ok(new_wgc) = capture::WgcCapturer::open(active_disp) {
+                tracing::info!(
+                    adapter = %new_wgc.adapter_name,
+                    width = new_wgc.width,
+                    height = new_wgc.height,
+                    "Upgraded capture from GDI to zero-copy WGC VRAM capture"
+                );
+                dxgi_retry_interval = Duration::from_secs(3);
+                capturer = capture::WinCapturer::Wgc(new_wgc);
+                capturer_replaced = true;
+            } else {
+                dxgi_retry_interval = (dxgi_retry_interval * 3).min(Duration::from_secs(60));
+            }
+        } else if capturer.is_gdi() && last_gdi_res_check.elapsed() >= Duration::from_secs(3) {
+            last_gdi_res_check = Instant::now();
+            if let Some((rx, ry, rw, rh)) = capture::GdiCapturer::query_display_rect(active_disp) {
+                // Lightweight local resolution change detection while in GDI mode (no D3D11 churn!)
                 if (rx, ry, rw as u32, rh as u32) != cur_rect {
                     if let Ok(new_gdi) = capture::GdiCapturer::open_display(active_disp) {
+                        dxgi_retry_interval = Duration::from_secs(3);
                         capturer = capture::WinCapturer::Gdi(new_gdi);
                         capturer_replaced = true;
                     }
@@ -1285,13 +1594,17 @@ fn run_win_capture_encode_loop(
             }
             last_frame = None;
             failed_reconfig = None;
+            need_bitrate_reconfig = false;
+            hdr_vram_disabled = false;
             consecutive_empty_zero_copy = 0;
-            let (new_ew, new_eh) = fit_dimensions(
+            let (new_ew, new_eh) = compute_scaled_dimensions(
                 cur_rect.2,
                 cur_rect.3,
                 max_encode_w.load(Ordering::Acquire),
                 max_encode_h.load(Ordering::Acquire),
+                user_scale_pct.load(Ordering::Acquire),
             );
+            let br_now = target_bitrate.load(Ordering::Relaxed);
             let (new_gpu, new_enc) = rebuild_gpu_and_encoder(
                 &capturer,
                 cur_rect.2,
@@ -1299,7 +1612,7 @@ fn run_win_capture_encode_loop(
                 new_ew,
                 new_eh,
                 cur_fps,
-                target_bitrate.load(Ordering::Relaxed),
+                br_now,
                 cfg.prefer_hw,
             );
             gpu_converter = new_gpu;
@@ -1308,79 +1621,113 @@ fn run_win_capture_encode_loop(
                 enc_w = new_ew;
                 enc_h = new_eh;
                 enc_fps = cur_fps;
+                last_bitrate = br_now;
                 consecutive_encode_errors = 0;
+                publish_stream_state(&encoder, enc_fps, last_bitrate, enc_w, enc_h);
             }
             force_idr.store(true, Ordering::Release);
         }
 
-        // Smooth encoder-only resize or FPS rate-control resync (zero DXGI/GDI capture teardown!)
-        let (want_ew, want_eh) = fit_dimensions(
+        // Smooth encoder-only resize, FPS resync, or bitrate-rebuild (zero DXGI/GDI capture teardown!)
+        let explicit_reconfig = force_reconfig.swap(false, Ordering::AcqRel);
+        if explicit_reconfig {
+            failed_reconfig = None;
+            // Hardware MFTs (notably NVIDIA H.264 MFT) return S_OK on runtime ICodecAPI bitrate changes
+            // yet keep encoding at the old bitrate! Force an instant (~20ms) GPU encoder rebuild on
+            // explicit user bitrate changes so Smooth / HD / Original presets ALWAYS take effect!
+            if target_bitrate.load(Ordering::Relaxed) != last_bitrate {
+                need_bitrate_reconfig = true;
+            }
+        }
+        let (want_ew, want_eh) = compute_scaled_dimensions(
             cur_rect.2,
             cur_rect.3,
             max_encode_w.load(Ordering::Acquire),
             max_encode_h.load(Ordering::Acquire),
+            user_scale_pct.load(Ordering::Acquire),
         );
         let desired_cfg = (want_ew, want_eh, cur_fps);
-        if ((want_ew, want_eh) != (enc_w, enc_h) || cur_fps != enc_fps)
-            && failed_reconfig != Some(desired_cfg)
+        if (((want_ew, want_eh) != (enc_w, enc_h) || cur_fps != enc_fps)
+            && failed_reconfig != Some(desired_cfg))
+            || need_bitrate_reconfig
         {
-            let need_gpu_resize = gpu_converter
-                .as_ref()
-                .is_none_or(|g| g.dimensions != (cur_rect.2, cur_rect.3, want_ew, want_eh));
-            if need_gpu_resize {
-                gpu_converter = qlink_win_codec::gpu_convert::GpuConverter::new(
-                    cur_rect.2,
-                    cur_rect.3,
-                    want_ew,
-                    want_eh,
-                    capturer.d3d11_device(),
-                )
-                .ok();
+            let was_bitrate_only = need_bitrate_reconfig
+                && (want_ew, want_eh) == (enc_w, enc_h)
+                && cur_fps == enc_fps;
+            need_bitrate_reconfig = false;
+            if !hdr_vram_disabled {
+                let need_gpu_resize = gpu_converter
+                    .as_ref()
+                    .is_none_or(|g| g.dimensions != (cur_rect.2, cur_rect.3, want_ew, want_eh));
+                if need_gpu_resize {
+                    gpu_converter = qlink_win_codec::gpu_convert::GpuConverter::new(
+                        cur_rect.2,
+                        cur_rect.3,
+                        want_ew,
+                        want_eh,
+                        capturer.d3d11_device(),
+                    )
+                    .ok();
+                }
             }
             let dev = capturer
                 .d3d11_device()
                 .or_else(|| gpu_converter.as_ref().map(|g| g.device()));
             let br_now = target_bitrate.load(Ordering::Relaxed);
-            // Some GPU MFTs enforce H.264 Level caps (e.g. max 60fps at 4K); fall back to 60fps
-            // encoder metadata if cur_fps > 60 fails so we never enter a per-frame rebuild loop!
-            let try_enc = qlink_win_codec::mf_h264::MfH264Encoder::new_with_device(
-                want_ew,
-                want_eh,
-                cur_fps,
-                br_now,
-                cfg.prefer_hw,
-                dev,
-            )
-            .or_else(|_| {
-                if cur_fps > 60 {
-                    qlink_win_codec::mf_h264::MfH264Encoder::new_with_device(
-                        want_ew,
-                        want_eh,
-                        60,
-                        br_now,
-                        cfg.prefer_hw,
-                        dev,
-                    )
-                } else {
-                    Err(anyhow::anyhow!("encoder reconfigure failed"))
+            // If a hardware encoder is active, NEVER silently degrade to a 20fps CPU software MFT
+            // just because 4K@144fps exceeded the GPU's H.264 Level cap: step down FPS on GPU first!
+            let keep_hw_only = cfg.prefer_hw && encoder.is_hardware;
+            let mut fps_ladder = Vec::with_capacity(3);
+            fps_ladder.push(cur_fps);
+            if cur_fps > 120 {
+                fps_ladder.push(120);
+            }
+            if cur_fps > 60 {
+                fps_ladder.push(60);
+            }
+            let mut try_enc: anyhow::Result<qlink_win_codec::mf_h264::MfH264Encoder> =
+                Err(anyhow::anyhow!("encoder reconfigure failed"));
+            for &candidate_fps in &fps_ladder {
+                match qlink_win_codec::mf_h264::MfH264Encoder::new_with_device_opts(
+                    want_ew,
+                    want_eh,
+                    candidate_fps,
+                    br_now,
+                    cfg.prefer_hw,
+                    dev,
+                    !keep_hw_only,
+                ) {
+                    Ok(enc) => {
+                        try_enc = Ok(enc);
+                        break;
+                    }
+                    Err(e) => {
+                        try_enc = Err(e);
+                    }
                 }
-            });
+            }
             match try_enc {
                 Ok(new_enc) => {
+                    let applied_fps = new_enc.fps;
                     tracing::info!(
-                        encode = format!("{want_ew}x{want_eh}@{}fps (target {cur_fps}fps)", new_enc.fps),
+                        encode = format!("{want_ew}x{want_eh}@{applied_fps}fps (requested {cur_fps}fps, {br_now}kbps)"),
                         encoder = %new_enc.name,
+                        hw = new_enc.is_hardware,
                         zero_copy = new_enc.d3d11_zero_copy && gpu_converter.is_some(),
-                        "Reconfigured H.264 encoder for live resolution/FPS change"
+                        "Reconfigured H.264 encoder for live quality/FPS change"
                     );
                     encoder = new_enc;
                     enc_w = want_ew;
                     enc_h = want_eh;
+                    // Track requested cur_fps so we don't spin reconfiguring when GPU caps metadata at 60fps
                     enc_fps = cur_fps;
+                    last_bitrate = br_now;
+                    last_bitrate_rebuild = Instant::now();
                     failed_reconfig = None;
                     consecutive_encode_errors = 0;
                     consecutive_empty_zero_copy = 0;
                     force_idr.store(true, Ordering::Release);
+                    publish_stream_state(&encoder, applied_fps.min(cur_fps), br_now, enc_w, enc_h);
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -1388,7 +1735,9 @@ fn run_win_capture_encode_loop(
                         target = format!("{want_ew}x{want_eh}@{cur_fps}fps"),
                         "Encoder live reconfigure rejected; keeping active encoder"
                     );
-                    failed_reconfig = Some(desired_cfg);
+                    if !was_bitrate_only {
+                        failed_reconfig = Some(desired_cfg);
+                    }
                 }
             }
         }
@@ -1396,26 +1745,50 @@ fn run_win_capture_encode_loop(
         let frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(cur_fps));
         let new_br = target_bitrate.load(Ordering::Relaxed);
         if new_br != last_bitrate {
-            encoder.set_bitrate_kbps(new_br);
+            let accepted = encoder.set_bitrate_kbps(new_br);
+            let big_delta = last_bitrate > 0
+                && (new_br.abs_diff(last_bitrate) * 100 / last_bitrate) >= 25;
             last_bitrate = new_br;
+            // NVIDIA/AMD/Intel hardware MFTs often return S_OK on runtime ICodecAPI bitrate calls
+            // without actually changing real wire Mbps. When Governor shifts bitrate >=25% (rate-limited
+            // to >=1.5s) or ICodecAPI rejects the change, smoothly rebuild the encoder (~20ms) so
+            // congestion backoff & ramp-up genuinely take effect!
+            if !accepted || (big_delta && last_bitrate_rebuild.elapsed() >= Duration::from_millis(1500)) {
+                need_bitrate_reconfig = true;
+            } else {
+                publish_stream_state(&encoder, encoder.fps.min(cur_fps), new_br, enc_w, enc_h);
+            }
         }
 
-        // Event-driven DXGI pacing: only sleep for cadence if a real frame was JUST emitted, so
-        // an idle/static desktop wakes up in 0ms the instant DWM presents a new frame (cuts 4-10ms LAN lag!).
+        // VSync-aligned DXGI pacing: wake 2ms early before `AcquireNextFrame` so the kernel blocks
+        // cleanly and delivers each DWM frame at the exact VSync microsecond (zero 60Hz beat-slip!).
+        // GDI has no VSync wait so it sleeps the full cadence interval.
         let delay = cadence.delay(Instant::now());
         if !delay.is_zero() {
-            waiter.sleep_for(delay);
+            let sleep_dur = if !capturer.is_gdi() && cur_fps >= 45 {
+                delay.saturating_sub(Duration::from_millis(2))
+            } else {
+                delay
+            };
+            if !sleep_dur.is_zero() {
+                waiter.sleep_for(sleep_dur);
+            }
         }
         let capture_started = Instant::now();
         // Shorter DXGI poll timeout (<= 8ms) ensures forced IDRs, cursor moves & bitrate changes respond fast.
         let wait_ms = frame_interval.as_millis().clamp(1, 8) as u32;
 
-        // Fast Path: VRAM-resident capture -> VideoProcessor NV12 -> Zero-Copy (or compact NV12) encode
+        // Fast Path: VRAM-resident capture (DXGI or WGC) -> VideoProcessor NV12 -> Zero-Copy NVENC/AMF/QSV encode
         let mut used_vram_path = false;
         let captured = match (&mut capturer, gpu_converter.as_ref()) {
-            (capture::WinCapturer::Dxgi(dxgi), Some(gpu)) => {
+            (cap @ (capture::WinCapturer::Dxgi(_) | capture::WinCapturer::Wgc(_)), Some(gpu)) => {
                 used_vram_path = true;
-                match dxgi.acquire_to_gpu(wait_ms, gpu) {
+                let vram_res = match cap {
+                    capture::WinCapturer::Dxgi(dxgi) => dxgi.acquire_to_gpu(wait_ms, gpu),
+                    capture::WinCapturer::Wgc(wgc) => wgc.acquire_to_gpu(wait_ms, gpu),
+                    capture::WinCapturer::Gdi(_) => unreachable!(),
+                };
+                match vram_res {
                     Ok(capture::DxgiAcquireOutcome::Updated) => true,
                     Ok(capture::DxgiAcquireOutcome::PointerOnly) => false,
                     Ok(capture::DxgiAcquireOutcome::Timeout) => {
@@ -1436,7 +1809,17 @@ fn run_win_capture_encode_loop(
                         }
                     }
                     Err(e) => {
-                        tracing::warn!(error = %e, "DXGI VRAM capture interrupted; reopening desktop capture");
+                        let err_msg = e.to_string();
+                        if err_msg.contains("not BGRA8-compatible") {
+                            // Windows HDR 10-bit desktop surface: disable VRAM CopyResource once instead
+                            // of entering a 120ms/frame DXGI reopen storm (<8 FPS)!
+                            tracing::warn!(error = %err_msg, "HDR/non-BGRA8 DXGI surface detected; switching to compatible capture path");
+                            gpu_converter = None;
+                            hdr_vram_disabled = true;
+                            encoder.disable_zero_copy();
+                            continue;
+                        }
+                        tracing::warn!(error = %err_msg, "DXGI VRAM capture interrupted; reopening desktop capture");
                         if let Some(binding) = input_desktop.as_mut() {
                             if let Err(e) = binding.refresh() {
                                 tracing::warn!(error = %e, "Input desktop refresh denied/unavailable");
@@ -1453,12 +1836,15 @@ fn run_win_capture_encode_loop(
                                 *g = cur_rect;
                             }
                             last_frame = None;
-                            let (new_ew, new_eh) = fit_dimensions(
+                            hdr_vram_disabled = false;
+                            let (new_ew, new_eh) = compute_scaled_dimensions(
                                 cur_rect.2,
                                 cur_rect.3,
                                 max_encode_w.load(Ordering::Acquire),
                                 max_encode_h.load(Ordering::Acquire),
+                                user_scale_pct.load(Ordering::Acquire),
                             );
+                            let br_now = target_bitrate.load(Ordering::Relaxed);
                             let (new_gpu, new_enc) = rebuild_gpu_and_encoder(
                                 &capturer,
                                 cur_rect.2,
@@ -1466,7 +1852,7 @@ fn run_win_capture_encode_loop(
                                 new_ew,
                                 new_eh,
                                 cur_fps,
-                                target_bitrate.load(Ordering::Relaxed),
+                                br_now,
                                 cfg.prefer_hw,
                             );
                             gpu_converter = new_gpu;
@@ -1475,7 +1861,9 @@ fn run_win_capture_encode_loop(
                                 enc_w = new_ew;
                                 enc_h = new_eh;
                                 enc_fps = cur_fps;
+                                last_bitrate = br_now;
                                 consecutive_encode_errors = 0;
+                                publish_stream_state(&encoder, enc_fps, last_bitrate, enc_w, enc_h);
                             }
                             force_idr.store(true, Ordering::Release);
                         }
@@ -1536,13 +1924,16 @@ fn run_win_capture_encode_loop(
                         }
                         last_frame = None;
                         failed_reconfig = None;
+                        hdr_vram_disabled = false;
                         consecutive_empty_zero_copy = 0;
-                        let (new_ew, new_eh) = fit_dimensions(
+                        let (new_ew, new_eh) = compute_scaled_dimensions(
                             cur_rect.2,
                             cur_rect.3,
                             max_encode_w.load(Ordering::Acquire),
                             max_encode_h.load(Ordering::Acquire),
+                            user_scale_pct.load(Ordering::Acquire),
                         );
+                        let br_now = target_bitrate.load(Ordering::Relaxed);
                         let (new_gpu, new_enc) = rebuild_gpu_and_encoder(
                             &capturer,
                             cur_rect.2,
@@ -1550,7 +1941,7 @@ fn run_win_capture_encode_loop(
                             new_ew,
                             new_eh,
                             cur_fps,
-                            target_bitrate.load(Ordering::Relaxed),
+                            br_now,
                             cfg.prefer_hw,
                         );
                         gpu_converter = new_gpu;
@@ -1559,7 +1950,9 @@ fn run_win_capture_encode_loop(
                             enc_w = new_ew;
                             enc_h = new_eh;
                             enc_fps = cur_fps;
+                            last_bitrate = br_now;
                             consecutive_encode_errors = 0;
+                            publish_stream_state(&encoder, enc_fps, last_bitrate, enc_w, enc_h);
                         }
                         force_idr.store(true, Ordering::Release);
                     }
@@ -1708,18 +2101,21 @@ fn run_win_capture_encode_loop(
                     "H.264 encode frame error"
                 );
                 if consecutive_encode_errors >= 3 {
+                    let br_now = target_bitrate.load(Ordering::Relaxed);
                     tracing::warn!("H.264 encoder stalled/failed 3x consecutively; falling back to software H.264 MFT");
                     if let Ok(fallback_enc) = qlink_win_codec::mf_h264::MfH264Encoder::new(
                         enc_w,
                         enc_h,
                         cur_fps,
-                        target_bitrate.load(Ordering::Relaxed),
+                        br_now,
                         false,
                     ) {
                         encoder = fallback_enc;
                         enc_fps = cur_fps;
+                        last_bitrate = br_now;
                         consecutive_encode_errors = 0;
                         force_idr.store(true, Ordering::Release);
+                        publish_stream_state(&encoder, encoder.fps.min(cur_fps), last_bitrate, enc_w, enc_h);
                     }
                 }
             }
@@ -1758,5 +2154,47 @@ fn run_win_audio_loop(tx: mpsc::Sender<(u32, u32, Vec<u8>)>, stop: Arc<AtomicBoo
             ts_48k = ts_48k.wrapping_add(AUDIO_FRAME_SAMPLES as u32);
         }
         std::thread::sleep(Duration::from_millis(8));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn red_team_scale_pct_downscales_actual_monitor_not_4k_ceiling() {
+        // 1080p monitor at Smooth (75%) MUST actually downscale below 1080p!
+        assert_eq!(compute_scaled_dimensions(1920, 1080, 3840, 2160, 75), (1440, 810));
+        // 2K monitor at Smooth (75%) MUST downscale cleanly to 1920x1080!
+        assert_eq!(compute_scaled_dimensions(2560, 1440, 3840, 2160, 75), (1920, 1080));
+        // 4K monitor at 100% stays 4K, at 75% scales to 2880x1620, at 50% scales to 1920x1080
+        assert_eq!(compute_scaled_dimensions(3840, 2160, 3840, 2160, 100), (3840, 2160));
+        assert_eq!(compute_scaled_dimensions(3840, 2160, 3840, 2160, 75), (2880, 1620));
+        assert_eq!(compute_scaled_dimensions(3840, 2160, 3840, 2160, 50), (1920, 1080));
+        // Odd/fractional monitor dimensions always align to even H.264 NV12 dimensions
+        let (w, h) = compute_scaled_dimensions(2556, 1179, 3840, 2160, 75);
+        assert_eq!(w % 2, 0);
+        assert_eq!(h % 2, 0);
+        assert!(w < 2556 && h < 1179);
+    }
+
+    #[test]
+    fn red_team_unified_mouse_seq_prevents_stale_packet_cursor_jump_and_keeps_legacy_zero() {
+        let mut last = None;
+        // Legacy Viewer (seq=0) always accepted without advancing monotonic counter
+        assert!(mouse_seq_accept(&mut last, 0));
+        assert_eq!(last, None);
+        // Strictly newer datagram/reliable packets accepted
+        assert!(mouse_seq_accept(&mut last, 10));
+        assert!(mouse_seq_accept(&mut last, 15));
+        // Late/reordered packet (e.g. delayed reliable or datagram seq=12) MUST be rejected!
+        assert!(!mouse_seq_accept(&mut last, 12));
+        assert!(!mouse_seq_accept(&mut last, 15));
+        // Legacy seq=0 still accepted even after sequenced packets
+        assert!(mouse_seq_accept(&mut last, 0));
+        // Wrap-around across u32::MAX works cleanly
+        let mut wrap = Some(u32::MAX - 2);
+        assert!(mouse_seq_accept(&mut wrap, 1));
+        assert!(!mouse_seq_accept(&mut wrap, u32::MAX - 1));
     }
 }

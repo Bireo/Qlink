@@ -17,14 +17,21 @@ impl WinInputInjector {
         }
     }
 
-    pub fn inject(&mut self, ev: &InputEvent) {
+    /// Injects one remote input event. Returns `false` if Win32 `SendInput` returned 0
+    /// (e.g. desktop switch / UAC / UIPI block), `true` otherwise.
+    pub fn inject(&mut self, ev: &InputEvent) -> bool {
         let Some(kind) = &ev.event else {
-            return;
+            return true;
         };
         #[cfg(windows)]
-        self.inject_windows(kind);
+        {
+            self.inject_windows(kind)
+        }
         #[cfg(not(windows))]
-        let _ = kind;
+        {
+            let _ = kind;
+            true
+        }
     }
 
     /// Releases every held key and mouse button when a Viewer disconnects abruptly.
@@ -34,10 +41,10 @@ impl WinInputInjector {
         #[cfg(windows)]
         {
             for vk in vks {
-                send_vk(vk, 0, false);
+                let _ = send_vk(vk, 0, false);
             }
             for btn in btns {
-                send_mouse_button(btn, false);
+                let _ = send_mouse_button(btn, false);
             }
         }
         #[cfg(not(windows))]
@@ -45,7 +52,7 @@ impl WinInputInjector {
     }
 
     #[cfg(windows)]
-    fn inject_windows(&mut self, kind: &InputKind) {
+    fn inject_windows(&mut self, kind: &InputKind) -> bool {
         match kind {
             InputKind::Key(k) => {
                 let vk = k.vk_code as u16;
@@ -54,15 +61,13 @@ impl WinInputInjector {
                 } else {
                     self.held_vks.remove(&vk);
                 }
-                send_vk(vk, k.scan_code as u16, k.pressed);
+                send_vk(vk, k.scan_code as u16, k.pressed)
             }
-            InputKind::MouseAbs(m) => {
-                send_mouse_abs_on_monitor(
-                    m.x.clamp(0.0, 1.0),
-                    m.y.clamp(0.0, 1.0),
-                    self.target_monitor_rect,
-                );
-            }
+            InputKind::MouseAbs(m) => send_mouse_abs_on_monitor(
+                m.x.clamp(0.0, 1.0),
+                m.y.clamp(0.0, 1.0),
+                self.target_monitor_rect,
+            ),
             InputKind::MouseRel(m) => send_mouse_rel(m.dx, m.dy),
             InputKind::MouseButton(b) => {
                 if b.pressed {
@@ -70,13 +75,14 @@ impl WinInputInjector {
                 } else {
                     self.held_mouse_buttons.remove(&b.button);
                 }
-                send_mouse_button(b.button, b.pressed);
+                send_mouse_button(b.button, b.pressed)
             }
             InputKind::MouseWheel(w) => send_mouse_wheel(w.dx, w.dy),
-            InputKind::TextInput(t) => send_unicode_text(&t.content),
-            InputKind::Gamepad(_) => {
-                // Phase 4: ViGEmBus XUSB virtual Xbox 360 gamepad injection
+            InputKind::TextInput(t) => {
+                send_unicode_text(&t.content);
+                true
             }
+            InputKind::Gamepad(_) => true,
         }
     }
 }
@@ -100,7 +106,7 @@ fn is_extended_vk(vk: u16) -> bool {
 }
 
 #[cfg(windows)]
-fn send_vk(vk: u16, scan: u16, pressed: bool) {
+fn send_vk(vk: u16, scan: u16, pressed: bool) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     let resolved_scan = if scan != 0 {
         scan
@@ -126,9 +132,7 @@ fn send_vk(vk: u16, scan: u16, pressed: bool) {
             },
         },
     };
-    unsafe {
-        let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
-    }
+    unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) > 0 }
 }
 
 /// Maps normalized `[0.0..1.0]` coordinates onto the EXACT physical pixel rectangle of the
@@ -155,11 +159,11 @@ pub fn compute_virtual_desk_abs(
 }
 
 #[cfg(windows)]
-fn send_mouse_abs_on_monitor(nx: f32, ny: f32, target_rect: Option<(i32, i32, u32, u32)>) {
+fn send_mouse_abs_on_monitor(nx: f32, ny: f32, target_rect: Option<(i32, i32, u32, u32)>) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SetCursorPos, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
-        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
     unsafe {
         let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -171,8 +175,10 @@ fn send_mouse_abs_on_monitor(nx: f32, ny: f32, target_rect: Option<(i32, i32, u3
             let ph = GetSystemMetrics(SM_CYSCREEN).max(1) as u32;
             (0, 0, pw, ph)
         });
-        let (px, py, abs_x, abs_y) = compute_virtual_desk_abs(nx, ny, mon, (vx, vy, vw, vh));
-        let _ = SetCursorPos(px, py);
+        let (_px, _py, abs_x, abs_y) = compute_virtual_desk_abs(nx, ny, mon, (vx, vy, vw, vh));
+        // IMPORTANT: Do NOT call SetCursorPos() before SendInput()!
+        // Teleporting the cursor via SetCursorPos first makes win32k see delta=(0,0) when
+        // SendInput arrives, silently suppressing WM_MOUSEMOVE / hover / RawInput notifications!
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -186,12 +192,12 @@ fn send_mouse_abs_on_monitor(nx: f32, ny: f32, target_rect: Option<(i32, i32, u3
                 },
             },
         };
-        let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        SendInput(&[input], std::mem::size_of::<INPUT>() as i32) > 0
     }
 }
 
 #[cfg(windows)]
-fn send_mouse_rel(dx: i32, dy: i32) {
+fn send_mouse_rel(dx: i32, dy: i32) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     let input = INPUT {
         r#type: INPUT_MOUSE,
@@ -206,13 +212,11 @@ fn send_mouse_rel(dx: i32, dy: i32) {
             },
         },
     };
-    unsafe {
-        let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
-    }
+    unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) > 0 }
 }
 
 #[cfg(windows)]
-fn send_mouse_button(button: u32, pressed: bool) {
+fn send_mouse_button(button: u32, pressed: bool) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     let (flags, data) = match (button, pressed) {
         (1, true) => (MOUSEEVENTF_LEFTDOWN, 0),
@@ -225,7 +229,7 @@ fn send_mouse_button(button: u32, pressed: bool) {
         (4, false) => (MOUSEEVENTF_XUP, 1),
         (5, true) => (MOUSEEVENTF_XDOWN, 2),
         (5, false) => (MOUSEEVENTF_XUP, 2),
-        _ => return,
+        _ => return true,
     };
     let input = INPUT {
         r#type: INPUT_MOUSE,
@@ -240,14 +244,13 @@ fn send_mouse_button(button: u32, pressed: bool) {
             },
         },
     };
-    unsafe {
-        let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
-    }
+    unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) > 0 }
 }
 
 #[cfg(windows)]
-fn send_mouse_wheel(dx: i32, dy: i32) {
+fn send_mouse_wheel(dx: i32, dy: i32) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let mut ok = true;
     if dy != 0 {
         let input = INPUT {
             r#type: INPUT_MOUSE,
@@ -263,7 +266,7 @@ fn send_mouse_wheel(dx: i32, dy: i32) {
             },
         };
         unsafe {
-            let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+            ok &= SendInput(&[input], std::mem::size_of::<INPUT>() as i32) > 0;
         }
     }
     if dx != 0 {
@@ -281,9 +284,10 @@ fn send_mouse_wheel(dx: i32, dy: i32) {
             },
         };
         unsafe {
-            let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+            ok &= SendInput(&[input], std::mem::size_of::<INPUT>() as i32) > 0;
         }
     }
+    ok
 }
 
 #[cfg(windows)]

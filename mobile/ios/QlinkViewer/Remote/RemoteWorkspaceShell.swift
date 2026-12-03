@@ -234,8 +234,45 @@ struct IOSRemoteWorkspaceShell: View {
     @State private var drawerCanExpand: Bool = true
     @State private var drawerDragging: Bool = false
     @State private var drawerDragOffset: CGFloat = 0
+    @State private var drawerDismissing: Bool = false
+    @State private var drawerDismissToken: UInt64 = 0
+
+    private func openDrawerSmoothly() {
+        drawerDismissToken &+= 1
+        drawerDismissing = false
+        drawerDragging = false
+        drawerDragOffset = 0
+        drawerExpanded = false
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+            store.showKeyboard = false
+            store.showDrawer = true
+        }
+        bumpUiActivity()
+    }
+
+    private func dismissDrawerSmoothly() {
+        guard store.showDrawer else { return }
+        drawerDismissToken &+= 1
+        let myToken = drawerDismissToken
+        drawerDragging = false
+        drawerDismissing = true
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.92)) {
+            drawerDragOffset = 0
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+            guard drawerDismissToken == myToken else { return }
+            store.showDrawer = false
+            drawerExpanded = false
+            drawerDismissing = false
+        }
+        bumpUiActivity()
+    }
 
     private func toggleOrientation() {
+        drawerDismissToken &+= 1
+        drawerDismissing = false
+        drawerDragging = false
+        drawerDragOffset = 0
         store.isLandscape.toggle()
         QlinkOrientationManager.setLandscape(store.isLandscape)
         bumpUiActivity()
@@ -593,75 +630,119 @@ struct IOSRemoteWorkspaceShell: View {
                         .ignoresSafeArea()
                         .transition(.opacity)
                         .onTapGesture {
-                            withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                                store.showDrawer = false
-                                drawerExpanded = false
-                                drawerDragOffset = 0
+                            if store.isLandscape {
+                                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                                    store.showDrawer = false
+                                    drawerExpanded = false
+                                    drawerDragOffset = 0
+                                }
+                                bumpUiActivity()
+                            } else {
+                                dismissDrawerSmoothly()
                             }
-                            bumpUiActivity()
                         }
 
                     if !store.isLandscape {
                         let screenH = max(480, UIScreen.main.bounds.height)
-                        let compactH = screenH * 0.34
-                        let expandedH = screenH * 0.66
+                        let compactH = screenH * 0.36
+                        let expandedH = screenH * 0.68
                         let effectiveExpanded = drawerCanExpand && drawerExpanded
                         let baseH = effectiveExpanded ? expandedH : compactH
                         let rawDelta = drawerDragOffset
-                        // Apply gentle Apple rubber-band when trying to expand a compact route or past bounds
-                        let adjustedDelta: CGFloat = {
-                            if !drawerCanExpand && rawDelta < 0 {
-                                return rawDelta * 0.16
+
+                        // Separate height resize (between compactH and expandedH) from GPU-only
+                        // vertical slide-out offset so dragging downward NEVER freezes at a hard
+                        // min-height or causes layout thrashing / snap-back animation glitches!
+                        let heightSpan = max(1, expandedH - compactH)
+                        let liveH: CGFloat = {
+                            if rawDelta < 0 {
+                                // Dragging UP
+                                let up = -rawDelta
+                                if !drawerCanExpand || effectiveExpanded {
+                                    return baseH + up * 0.16
+                                }
+                                let extra = max(0, up - heightSpan)
+                                return min(expandedH, baseH + up) + extra * 0.16
+                            } else {
+                                // Dragging DOWN: shrink smoothly from expandedH -> compactH first
+                                if effectiveExpanded {
+                                    return max(compactH, expandedH - rawDelta)
+                                }
+                                return compactH
                             }
-                            if effectiveExpanded && rawDelta < 0 {
-                                return rawDelta * 0.18
-                            }
-                            return rawDelta
                         }()
-                        let liveH = max(screenH * 0.22, min(screenH * 0.72, baseH - adjustedDelta))
+                        let dismissOffsetY: CGFloat = {
+                            if drawerDismissing {
+                                return compactH + 120
+                            }
+                            if rawDelta > 0 {
+                                if effectiveExpanded {
+                                    return max(0, rawDelta - heightSpan)
+                                }
+                                return rawDelta
+                            }
+                            return 0
+                        }()
 
                         VStack(spacing: 0) {
                             Spacer()
                             VStack(spacing: 0) {
-                                // Wide 34pt global-space Apple Sheet Grabber Handle (zero coordinate jitter!)
+                                // Wide 36pt global-space Apple Sheet Grabber Handle
                                 ZStack {
-                                    Color.clear.frame(height: 34)
+                                    Color.clear.frame(height: 36)
                                     Capsule()
-                                        .fill(Color.white.opacity(drawerDragging ? 0.55 : 0.30))
+                                        .fill(Color.white.opacity(drawerDragging ? 0.58 : 0.32))
                                         .frame(width: drawerDragging ? 46 : 38, height: 4.5)
                                 }
                                 .contentShape(Rectangle())
                                 .gesture(
-                                    DragGesture(minimumDistance: 4, coordinateSpace: .global)
+                                    DragGesture(minimumDistance: 5, coordinateSpace: .global)
                                         .onChanged { value in
+                                            guard !drawerDismissing else { return }
                                             drawerDragging = true
                                             drawerDragOffset = value.translation.height
                                         }
                                         .onEnded { value in
+                                            guard !drawerDismissing else { return }
                                             let dy = value.translation.height
                                             let predicted = value.predictedEndTranslation.height
                                             drawerDragging = false
-                                            withAnimation(.interactiveSpring(response: 0.30, dampingFraction: 0.86)) {
-                                                if drawerCanExpand && (dy < -30 || predicted < -75) {
-                                                    if !drawerExpanded {
-                                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                                    }
+
+                                            if drawerCanExpand && (dy < -36 || predicted < -90) {
+                                                // Expand smoothly to 2/3 height
+                                                if !drawerExpanded {
+                                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                                }
+                                                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                                                     drawerExpanded = true
-                                                } else if dy > 36 || predicted > 85 {
-                                                    if effectiveExpanded {
-                                                        if dy > 165 || predicted > 280 {
-                                                            store.showDrawer = false
-                                                            drawerExpanded = false
-                                                        } else {
-                                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                                            drawerExpanded = false
-                                                        }
-                                                    } else if dy > 56 || predicted > 115 {
-                                                        store.showDrawer = false
+                                                    drawerDragOffset = 0
+                                                }
+                                            } else if effectiveExpanded {
+                                                // Expanded state: collapse gracefully to 1/3 height first;
+                                                // only dismiss directly if dragged far past compact height.
+                                                if dy > expandedH * 0.62 {
+                                                    dismissDrawerSmoothly()
+                                                } else if dy > 42 || predicted > 105 {
+                                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                                                         drawerExpanded = false
+                                                        drawerDragOffset = 0
+                                                    }
+                                                } else {
+                                                    withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                                                        drawerDragOffset = 0
                                                     }
                                                 }
-                                                drawerDragOffset = 0
+                                            } else {
+                                                // Compact 1/3 state: require deliberate pull-down before dismissing,
+                                                // and slide seamlessly off-screen instead of snapping back first!
+                                                if dy > 96 || (dy > 48 && predicted > 165) {
+                                                    dismissDrawerSmoothly()
+                                                } else {
+                                                    withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                                                        drawerDragOffset = 0
+                                                    }
+                                                }
                                             }
                                             bumpUiActivity()
                                         }
@@ -669,7 +750,7 @@ struct IOSRemoteWorkspaceShell: View {
                                 .onTapGesture {
                                     guard drawerCanExpand else { return }
                                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    withAnimation(.interactiveSpring(response: 0.30, dampingFraction: 0.86)) {
+                                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                                         drawerExpanded.toggle()
                                     }
                                     bumpUiActivity()
@@ -689,23 +770,17 @@ struct IOSRemoteWorkspaceShell: View {
                                     onExitPip: stopPiP,
                                     onExitRemote: onExit,
                                     onCloseDrawer: {
-                                        withAnimation(.interactiveSpring(response: 0.30, dampingFraction: 0.86)) {
-                                            store.showDrawer = false
-                                            drawerExpanded = false
-                                            drawerDragging = false
-                                            drawerDragOffset = 0
-                                        }
-                                        bumpUiActivity()
+                                        dismissDrawerSmoothly()
                                     },
                                     onRequestExpand: {
                                         if drawerCanExpand && !drawerExpanded {
-                                            withAnimation(.interactiveSpring(response: 0.30, dampingFraction: 0.86)) {
+                                            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                                                 drawerExpanded = true
                                             }
                                         }
                                     },
                                     onRouteCanExpandChanged: { canExpand in
-                                        withAnimation(.interactiveSpring(response: 0.30, dampingFraction: 0.86)) {
+                                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                                             drawerCanExpand = canExpand
                                             if !canExpand {
                                                 drawerExpanded = false
@@ -716,6 +791,7 @@ struct IOSRemoteWorkspaceShell: View {
                                 )
                             }
                             .frame(height: liveH)
+                            .offset(y: dismissOffsetY)
                             .transaction { tx in
                                 if drawerDragging { tx.animation = nil }
                             }
@@ -804,18 +880,11 @@ struct IOSRemoteWorkspaceShell: View {
                                 bumpUiActivity()
                             },
                             onToggleDrawer: {
-                                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                                    store.showKeyboard = false
-                                    if store.showDrawer {
-                                        store.showDrawer = false
-                                        drawerExpanded = false
-                                    } else {
-                                        drawerExpanded = false
-                                        drawerDragOffset = 0
-                                        store.showDrawer = true
-                                    }
+                                if store.showDrawer && !drawerDismissing {
+                                    dismissDrawerSmoothly()
+                                } else {
+                                    openDrawerSmoothly()
                                 }
-                                bumpUiActivity()
                             },
                             onCollapse: {
                                 withAnimation(.easeOut(duration: 0.18)) {
@@ -922,17 +991,19 @@ struct IOSRemoteWorkspaceShell: View {
                             isLandscape: store.isLandscape,
                             avoidKeyboardBottom: store.showKeyboard,
                             onExpandToolbar: {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                    if store.viewOnly {
-                                        store.showDrawer = true
-                                    } else if store.showKeyboard {
-                                        store.showKeyboard = false
-                                        store.toolbarCollapsed = false
-                                    } else {
-                                        store.toolbarCollapsed = false
+                                if store.viewOnly {
+                                    openDrawerSmoothly()
+                                } else {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                        if store.showKeyboard {
+                                            store.showKeyboard = false
+                                            store.toolbarCollapsed = false
+                                        } else {
+                                            store.toolbarCollapsed = false
+                                        }
                                     }
+                                    bumpUiActivity()
                                 }
-                                bumpUiActivity()
                             },
                             onQuickExit: onExit
                         )

@@ -147,6 +147,8 @@ pub struct FecDecoder {
     /// dependent P-frame is dropped until a complete IDR keyframe resets the reference chain.
     /// Eliminates H.264 macroblock garbling / green corruption ("画面乱码") on all 3 platforms!
     broken_chain: bool,
+    /// RTT-adaptive reorder grace window (12ms on LAN, up to 35ms on WAN/5G P2P).
+    reorder_grace: Duration,
 }
 
 impl Default for FecDecoder {
@@ -162,6 +164,16 @@ impl FecDecoder {
             deferred_p_frames: BTreeMap::new(),
             last_completed_frame: None,
             broken_chain: false,
+            reorder_grace: REORDER_GRACE,
+        }
+    }
+
+    /// Updates the reorder grace window from live QUIC RTT so cross-network P2P/5G jitter
+    /// (15–50ms) never triggers spurious reference-chain breaks and IDR storms.
+    pub fn set_rtt_ms(&mut self, rtt_ms: f64) {
+        if rtt_ms.is_finite() && rtt_ms >= 0.0 {
+            let ms = (rtt_ms * 0.25).clamp(REORDER_GRACE.as_millis() as f64, 50.0) as u64;
+            self.reorder_grace = Duration::from_millis(ms);
         }
     }
 
@@ -305,14 +317,15 @@ impl FecDecoder {
                     return out;
                 }
 
-                // Check older pending P-frames: evict only those past REORDER_GRACE (or if deferred queue is full).
+                // Check older pending P-frames: evict only those past reorder_grace (or if deferred queue is full).
+                let grace = self.reorder_grace;
                 let evictable_p: Vec<u32> = self
                     .pending
                     .iter()
                     .filter(|(&id, a)| {
                         id < frame.frame_id
                             && !a.meta.is_keyframe()
-                            && (now.saturating_duration_since(a.created_at) >= REORDER_GRACE
+                            && (now.saturating_duration_since(a.created_at) >= grace
                                 || self.deferred_p_frames.len() >= MAX_DEFERRED_P_FRAMES)
                     })
                     .map(|(&id, _)| id)
@@ -349,6 +362,7 @@ impl FecDecoder {
     pub fn expire(&mut self, now: Instant) -> FecOutput {
         let mut out = FecOutput::default();
         let newest_deferred = self.deferred_p_frames.keys().next_back().copied();
+        let grace = self.reorder_grace;
         let expired: Vec<(u32, bool)> = self
             .pending
             .iter()
@@ -357,7 +371,7 @@ impl FecDecoder {
                 let limit = if is_kf {
                     KEYFRAME_EXPIRE
                 } else if newest_deferred.is_some_and(|d| d > id) {
-                    REORDER_GRACE
+                    grace
                 } else {
                     FRAME_EXPIRE
                 };
@@ -380,7 +394,7 @@ impl FecDecoder {
         }
 
         // Also catch total-loss frame_id gaps (all shards of frame N lost in flight so N never entered `pending`):
-        // if deferred frame N+1 has waited past REORDER_GRACE, declare the gap lost and request an IDR cleanly.
+        // if deferred frame N+1 has waited past reorder_grace, declare the gap lost and request an IDR cleanly.
         if !self.broken_chain {
             let stale_gap = self
                 .deferred_p_frames
@@ -389,7 +403,7 @@ impl FecDecoder {
                 .is_some_and(|(&id, (_, arrived_at))| {
                     !self.is_contiguous_next(id)
                         && !self.pending.keys().any(|&p| p < id)
-                        && now.saturating_duration_since(*arrived_at) >= REORDER_GRACE
+                        && now.saturating_duration_since(*arrived_at) >= grace
                 });
             if stale_gap {
                 out.dropped_frames += 1;
@@ -789,5 +803,38 @@ mod tests {
         assert!(exp.completed.is_empty());
         assert!(exp.need_idr);
         assert!(exp.dropped_frames >= 1);
+    }
+
+    #[test]
+    fn red_team_rtt_adaptive_reorder_grace_absorbs_wan_jitter_without_idr_storm() {
+        let kf1 = vec![0x01u8; 2_000];
+        let p2 = vec![0x02u8; 2_500];
+        let p3 = vec![0x03u8; 900];
+        let s_kf1 = encode_frame(&kf1, FrameMeta { codec: 1, display_index: 0, frame_id: 1, rtp_ts_90k: 1000, keyframe: true, new_frame: true }, 0.0).unwrap();
+        let s_p2 = encode_frame(&p2, FrameMeta { codec: 1, display_index: 0, frame_id: 2, rtp_ts_90k: 2500, keyframe: false, new_frame: true }, 0.0).unwrap();
+        let s_p3 = encode_frame(&p3, FrameMeta { codec: 1, display_index: 0, frame_id: 3, rtp_ts_90k: 4000, keyframe: false, new_frame: true }, 0.0).unwrap();
+
+        let mut dec = FecDecoder::new();
+        // Simulate cross-network P2P/5G with 100ms RTT -> reorder_grace adapts to 25ms
+        dec.set_rtt_ms(100.0);
+        let t0 = Instant::now();
+        for s in s_kf1 {
+            dec.push_datagram(s, t0);
+        }
+        // First shard of P#2 arrives at t0+2ms, P#3 completes early at t0+20ms (18ms WAN jitter > old 12ms grace!)
+        dec.push_datagram(s_p2[0].clone(), t0 + Duration::from_millis(2));
+        for s in s_p3 {
+            let out = dec.push_datagram(s, t0 + Duration::from_millis(20));
+            assert!(!out.need_idr, "18ms WAN jitter at 100ms RTT must NOT break reference chain");
+            assert_eq!(out.dropped_frames, 0);
+        }
+        // Remaining shards of P#2 arrive at t0+23ms -> both P#2 and deferred P#3 flush in strict order!
+        let mut emitted = Vec::new();
+        for s in s_p2.into_iter().skip(1) {
+            let out = dec.push_datagram(s, t0 + Duration::from_millis(23));
+            assert!(!out.need_idr);
+            emitted.extend(out.completed.into_iter().map(|f| f.frame_id));
+        }
+        assert_eq!(emitted, vec![2, 3]);
     }
 }
