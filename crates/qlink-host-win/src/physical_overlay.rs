@@ -38,6 +38,7 @@ const POPUP_AUTO_DISMISS: Duration = Duration::from_secs(12);
 const POPUP_RATE_WINDOW: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct ActiveStroke {
     pub sender_id: String,
     pub display_index: u32,
@@ -51,6 +52,7 @@ pub struct ActiveStroke {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct VisiblePopup {
     pub message_id: u64,
     pub sender_id: String,
@@ -71,6 +73,7 @@ struct DeferredPopup {
 }
 
 #[derive(Clone, Debug, Default)]
+#[allow(dead_code)]
 pub struct OverlayStats {
     pub strokes_accepted: u64,
     pub strokes_dropped_privacy: u64,
@@ -436,6 +439,7 @@ impl OverlayCore {
         self.strokes.len() != s_before || self.visible_popups.len() != p_before
     }
 
+    #[allow(dead_code)]
     pub fn clear_all(&mut self) {
         self.strokes.clear();
         self.visible_popups.clear();
@@ -467,6 +471,7 @@ impl OverlayCore {
         &self.visible_popups
     }
 
+    #[allow(dead_code)]
     pub fn stats(&self) -> OverlayStats {
         let mut st = self.stats.clone();
         st.active_stroke_count = self.strokes.len();
@@ -537,6 +542,7 @@ impl PhysicalOverlayManager {
         }
     }
 
+    #[allow(dead_code)]
     pub fn stats(&self) -> OverlayStats {
         let mut g = self.core.lock().unwrap_or_else(|e| e.into_inner());
         g.prune_expired(Instant::now());
@@ -1011,13 +1017,15 @@ mod win_overlay {
             );
         }
 
-        // Ensure alpha channel is 240 across non-zero drawn card pixels (GDI leaves alpha=0)
+        // GDI writes A=0 while drawing RGB up to 255. ULW_ALPHA + AC_SRC_ALPHA strictly requires
+        // premultiplied BGRA (R,G,B <= A): set per-pixel A=255 (0xFF) on drawn pixels and apply
+        // card translucency globally via SourceConstantAlpha=240 to guarantee zero halo/clipping!
         if !bits.is_null() {
             let slice =
                 std::slice::from_raw_parts_mut(bits as *mut u32, (tw as usize) * (th as usize));
             for px in slice.iter_mut() {
                 if *px != 0 {
-                    *px = (*px & 0x00FF_FFFF) | 0xF000_0000;
+                    *px = (*px & 0x00FF_FFFF) | 0xFF00_0000;
                 }
             }
         }
@@ -1028,7 +1036,7 @@ mod win_overlay {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: 245,
+            SourceConstantAlpha: 240,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         let _ = UpdateLayeredWindow(

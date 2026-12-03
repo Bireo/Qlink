@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 struct SessionRecord {
+    #[allow(dead_code)]
     session_id: String,
     viewer_device_id: String,
     sender_name: String,
@@ -326,6 +327,7 @@ impl HostSessionHub {
         }
     }
 
+    #[allow(dead_code)]
     pub fn rejected_forgery_count(&self) -> u64 {
         self.rejected_forgeries.load(Ordering::Acquire)
     }

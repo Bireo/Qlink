@@ -10,7 +10,7 @@ use qlink_core::host::{run_host_agent, HostAgentConfig};
 use qlink_core::viewer::{ViewerConnectOptions, ViewerSession};
 use qlink_core::{DeviceIdentity, FrameMeta, RouteKind};
 use qlink_hub::security::{RateQuota, SecurityConfig};
-use qlink_hub::{start_hub, start_hub_with_security, HubArgs};
+use qlink_hub::{start_hub_with_security, HubArgs};
 use qlink_media::audio::{decode_stereo_adpcm, encode_stereo_adpcm, AUDIO_FRAME_SAMPLES};
 use qlink_media::fec::{encode_frame_v2, FecDecoder, FrameTelemetryV2};
 use qlink_media::governor::Governor;
@@ -503,7 +503,6 @@ fn stress_weak_01_through_11_fec_nack_governor_pacer_torture() {
         sim_t += Duration::from_secs(3);
         let d = gov.observe(0.0, Some(15.0), 30_000, 60, 60, false, false, sim_t);
         if let Some(k) = d.bitrate_kbps {
-            cur_kbps = k;
             max_recovered = max_recovered.max(k);
         }
     }

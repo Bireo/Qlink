@@ -120,6 +120,9 @@ struct Args {
     /// Read JSON control notifications (e.g. control-request nudges) from parent process via stdin
     #[arg(long, default_value_t = false)]
     ipc_stdin: bool,
+    /// One-shot physical-screen message popup sent to Host (works in both Controller and Viewer mode!)
+    #[arg(long, value_name = "TEXT")]
+    send_popup: Option<String>,
 }
 
 #[cfg(windows)]
@@ -196,6 +199,7 @@ async fn main() -> Result<()> {
 
     let is_one_shot_cli = args.lock_host
         || args.wol.is_some()
+        || args.send_popup.is_some()
         || args.ls.is_some()
         || args.download.is_some()
         || args.upload.is_some()
@@ -207,6 +211,7 @@ async fn main() -> Result<()> {
     let (fast_wheel_tx, mut fast_wheel_rx) = mpsc::channel::<(i16, i16)>(128);
     let (closed_tx, mut closed_rx) = oneshot::channel::<()>();
     let (shortcut_tx, mut shortcut_rx) = mpsc::channel::<window::ViewerShortcutAction>(32);
+    let (annotation_tx, mut annotation_rx) = mpsc::channel::<qlink_proto::control::AnnotationEvent>(64);
     let active_latency_slot: std::sync::Arc<
         std::sync::Mutex<Option<std::sync::Arc<std::sync::Mutex<qlink_media::telemetry::SegmentedLatencyTracker>>>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -245,6 +250,7 @@ async fn main() -> Result<()> {
             fast_rel_tx.clone(),
             fast_wheel_tx.clone(),
             shortcut_tx.clone(),
+            annotation_tx.clone(),
             keymap_cfg,
             shared_d3d11.clone(),
             None,
@@ -799,6 +805,44 @@ async fn main() -> Result<()> {
             .await?;
         tokio::time::sleep(Duration::from_millis(200)).await;
         println!("Relayed Wake-on-LAN ({wol_arg}) through Host {target}");
+        session.close();
+        return Ok(());
+    }
+    if let Some(ref popup_text) = args.send_popup {
+        let sender_name = std::env::var("COMPUTERNAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| identity.device_id.clone());
+        let msg_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        session
+            .send_control(ControlPayload::Popup(qlink_proto::control::MessagePopup {
+                message_id: msg_id,
+                sender_id: identity.device_id.clone(),
+                sender_name,
+                text: popup_text.clone(),
+                display_index: 0,
+                sent_unix_ms: msg_id,
+            }))
+            .await?;
+        let ack_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < ack_deadline {
+            if let Ok(Some(msg)) =
+                tokio::time::timeout(Duration::from_millis(300), session.recv_control()).await
+            {
+                if let Some(ControlPayload::PopupAck(ack)) = msg.payload {
+                    if ack.message_id == msg_id {
+                        println!(
+                            "PopupAck: displayed={} deferred_privacy={} reason={}",
+                            ack.displayed, ack.deferred_privacy, ack.reason
+                        );
+                        break;
+                    }
+                }
+            }
+        }
         session.close();
         return Ok(());
     }
@@ -1587,7 +1631,15 @@ async fn main() -> Result<()> {
                         }
                     }
                     ViewerShortcutAction::ToggleAnnotate => {
-                        show_net_hud = !show_net_hud;
+                        #[cfg(windows)]
+                        if let Some(ref w) = gui {
+                            let on = w.toggle_annotate_mode();
+                            if on {
+                                w.show_nudge_pill("屏幕标注已开启（左键绘制 / 右键清除）");
+                            } else {
+                                w.show_nudge_pill("已退出屏幕标注模式");
+                            }
+                        }
                     }
                     ViewerShortcutAction::ReleaseAllInput => {
                         if !live_view_only {
@@ -1633,6 +1685,17 @@ async fn main() -> Result<()> {
                     &host_encoder_name,
                     host_encoder_hw,
                 );
+            }
+            Some(mut ann) = annotation_rx.recv() => {
+                // Live physical-screen annotations are explicitly permitted for BOTH Controller and Viewer!
+                ann.sender_id = identity.device_id.clone();
+                if ann.sender_name.is_empty() {
+                    ann.sender_name = std::env::var("COMPUTERNAME")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| identity.device_id.clone());
+                }
+                let _ = session.send_control(ControlPayload::Annotation(ann)).await;
             }
             Some(last_id) = idr_req_rx.recv() => {
                 if last_idr_sent.elapsed() >= Duration::from_millis(600) {

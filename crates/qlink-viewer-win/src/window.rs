@@ -445,6 +445,7 @@ mod win_impl {
     }
 
     #[derive(Clone, Copy)]
+    #[allow(dead_code)]
     enum IconKind {
         Power,
         Fullscreen,
@@ -1120,6 +1121,10 @@ mod win_impl {
         fast_rel_tx: mpsc::Sender<(i32, i32)>,
         fast_wheel_tx: mpsc::Sender<(i16, i16)>,
         shortcut_tx: mpsc::Sender<ViewerShortcutAction>,
+        annotation_tx: mpsc::Sender<qlink_proto::control::AnnotationEvent>,
+        annotate_mode: AtomicBool,
+        annotate_stroke_id: std::sync::atomic::AtomicU64,
+        annotate_points: Mutex<Vec<(f32, f32)>>,
         keymap: ViewerKeymapConfig,
         local_only_chords: Vec<ParsedChord>,
         fn_chords: Vec<(ParsedChord, ViewerShortcutAction)>,
@@ -1290,6 +1295,18 @@ mod win_impl {
             self.state.mouse_locked.store(false, Ordering::Release);
         }
 
+        /// Toggles live physical-screen annotation drawing mode (works in BOTH Controller & Viewer mode!).
+        pub fn toggle_annotate_mode(&self) -> bool {
+            let next = !self.state.annotate_mode.load(Ordering::Acquire);
+            self.state.annotate_mode.store(next, Ordering::Release);
+            if !next {
+                if let Ok(mut pts) = self.state.annotate_points.lock() {
+                    pts.clear();
+                }
+            }
+            next
+        }
+
         pub fn set_latency_tracker(
             &self,
             tracker: Arc<Mutex<qlink_media::telemetry::SegmentedLatencyTracker>>,
@@ -1441,6 +1458,7 @@ mod win_impl {
         fast_rel_tx: mpsc::Sender<(i32, i32)>,
         fast_wheel_tx: mpsc::Sender<(i16, i16)>,
         shortcut_tx: mpsc::Sender<ViewerShortcutAction>,
+        annotation_tx: mpsc::Sender<qlink_proto::control::AnnotationEvent>,
         keymap: ViewerKeymapConfig,
         shared_d3d11: Option<SharedD3d11Device>,
         latency: Option<Arc<Mutex<qlink_media::telemetry::SegmentedLatencyTracker>>>,
@@ -1515,6 +1533,10 @@ mod win_impl {
             fast_rel_tx,
             fast_wheel_tx,
             shortcut_tx,
+            annotation_tx,
+            annotate_mode: AtomicBool::new(false),
+            annotate_stroke_id: std::sync::atomic::AtomicU64::new(1),
+            annotate_points: Mutex::new(Vec::new()),
             keymap,
             local_only_chords,
             fn_chords,
@@ -4000,9 +4022,42 @@ mod win_impl {
                     }
 
                     // Coalesced 0-RTT mouse transport + gated 0ms native Win32 HW cursor passthrough!
-                    // When native HW cursor is active (R7), the 8ms virtual cursor repaint loop is 100% eliminated!
+                    // When annotate_mode is active (works in BOTH Controller & Viewer mode!), dragging
+                    // left mouse records normalized points and streams strokes to Host's physical screen.
+                    let annotate_on = state.annotate_mode.load(Ordering::Acquire);
                     let view_only = state.ui_state.lock().map(|u| u.view_only).unwrap_or(false);
-                    if state.mouse_locked.load(Ordering::Acquire) {
+                    if annotate_on && !handled_by_ui && state.has_frame.load(Ordering::Relaxed) {
+                        let drawing = state.interact.lock().map(|ov| ov.left_down).unwrap_or(false);
+                        if drawing {
+                            if let Some((nx, ny)) = client_to_norm(hwnd, state, lparam) {
+                                if let Ok(mut pts) = state.annotate_points.lock() {
+                                    let push_it = pts.last().is_none_or(|&(lx, ly)| {
+                                        (nx - lx).abs() > 0.004 || (ny - ly).abs() > 0.004
+                                    });
+                                    if push_it && pts.len() < 240 {
+                                        pts.push((nx, ny));
+                                        let sid = state.annotate_stroke_id.load(Ordering::Relaxed);
+                                        let disp = state.ui_state.lock().map(|u| u.active_display).unwrap_or(0);
+                                        let wire_pts: Vec<qlink_proto::control::AnnotationPoint> = pts
+                                            .iter()
+                                            .map(|&(px, py)| qlink_proto::control::AnnotationPoint { x: px, y: py })
+                                            .collect();
+                                        let _ = state.annotation_tx.try_send(qlink_proto::control::AnnotationEvent {
+                                            op: qlink_proto::control::AnnotationOp::Stroke as i32,
+                                            sender_id: String::new(),
+                                            sender_name: String::new(),
+                                            display_index: disp,
+                                            stroke_id: sid,
+                                            color_argb: 0xFFFF_3B5C,
+                                            thickness: 4.0,
+                                            ttl_ms: 8000,
+                                            points: wire_pts,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    } else if state.mouse_locked.load(Ordering::Acquire) {
                         // RawInput WM_INPUT handles relative deltas while locked; keep local cursor hidden.
                         SetCursor(None);
                     } else if !handled_by_ui && !view_only && state.has_frame.load(Ordering::Relaxed) {
@@ -4076,6 +4131,28 @@ mod win_impl {
                     if swallowed_by_overlay {
                         return LRESULT(0);
                     }
+                    if state.annotate_mode.load(Ordering::Acquire) && state.has_frame.load(Ordering::Relaxed) {
+                        if let Some((nx, ny)) = client_to_norm(hwnd, state, lparam) {
+                            let sid = state.annotate_stroke_id.fetch_add(1, Ordering::AcqRel);
+                            if let Ok(mut pts) = state.annotate_points.lock() {
+                                pts.clear();
+                                pts.push((nx, ny));
+                            }
+                            let disp = state.ui_state.lock().map(|u| u.active_display).unwrap_or(0);
+                            let _ = state.annotation_tx.try_send(qlink_proto::control::AnnotationEvent {
+                                op: qlink_proto::control::AnnotationOp::Stroke as i32,
+                                sender_id: String::new(),
+                                sender_name: String::new(),
+                                display_index: disp,
+                                stroke_id: sid,
+                                color_argb: 0xFFFF_3B5C,
+                                thickness: 4.0,
+                                ttl_ms: 8000,
+                                points: vec![qlink_proto::control::AnnotationPoint { x: nx, y: ny }],
+                            });
+                        }
+                        return LRESULT(0);
+                    }
                     let view_only = state.ui_state.lock().map(|u| u.view_only).unwrap_or(false);
                     if !view_only && state.has_frame.load(Ordering::Relaxed) {
                         if let Some((nx, ny)) = client_to_norm(hwnd, state, lparam) {
@@ -4126,6 +4203,12 @@ mod win_impl {
                         }
                         return LRESULT(0);
                     }
+                    if state.annotate_mode.load(Ordering::Acquire) {
+                        if let Ok(mut pts) = state.annotate_points.lock() {
+                            pts.clear();
+                        }
+                        return LRESULT(0);
+                    }
                     let view_only = state.ui_state.lock().map(|u| u.view_only).unwrap_or(false);
                     if (was_remote_left_down || !over_ui) && !view_only && state.has_frame.load(Ordering::Relaxed) {
                         let _ = state.input_tx.try_send(InputEvent {
@@ -4158,6 +4241,21 @@ mod win_impl {
                             ov.middle_down = pressed;
                         }
                         over_ui = is_over_overlay(&ov, x, y);
+                    }
+                    if state.annotate_mode.load(Ordering::Acquire) && button == 2 && pressed && !over_ui {
+                        let disp = state.ui_state.lock().map(|u| u.active_display).unwrap_or(0);
+                        let _ = state.annotation_tx.try_send(qlink_proto::control::AnnotationEvent {
+                            op: qlink_proto::control::AnnotationOp::ClearSender as i32,
+                            sender_id: String::new(),
+                            sender_name: String::new(),
+                            display_index: disp,
+                            stroke_id: 0,
+                            color_argb: 0,
+                            thickness: 0.0,
+                            ttl_ms: 0,
+                            points: Vec::new(),
+                        });
+                        return LRESULT(0);
                     }
                     let view_only = state.ui_state.lock().map(|u| u.view_only).unwrap_or(false);
                     // Always deliver button-up releases so dragging over HUD/rail never sticks a remote button
