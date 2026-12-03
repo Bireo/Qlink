@@ -16,7 +16,9 @@ use clap::Parser;
 use qlink_core::viewer::{ViewerConnectOptions, ViewerSession};
 use qlink_core::{DeviceIdentity, ReconstructedFrame};
 use qlink_media::pipeline::BatchDecodeScheduler;
-use qlink_proto::control::{ControlPayload, InputEvent, RequestIdr, VideoCodec};
+#[cfg(not(windows))]
+use qlink_proto::control::VideoCodec;
+use qlink_proto::control::{ControlPayload, InputEvent, RequestIdr};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -451,15 +453,17 @@ async fn main() -> Result<()> {
             #[cfg(windows)]
             qlink_win_codec::timer::boost_media_thread_priority();
             #[cfg(windows)]
-            let mut decoder = match qlink_win_codec::mf_h264::MfH264Decoder::new_with_d3d11(
-                shared_d3d11_for_dec.as_ref(),
-            ) {
-                Ok(d) => Some(d),
-                Err(e) => {
-                    tracing::error!(error = %e, "Failed to initialize H.264 decoder");
-                    None
-                }
-            };
+            let mut decoder: Option<Box<dyn qlink_win_codec::codec::VideoDecoder>> =
+                match qlink_win_codec::codec::open_video_decoder_for_codec(
+                    qlink_win_codec::codec::VideoCodecKind::H264,
+                    shared_d3d11_for_dec.as_ref(),
+                ) {
+                    Ok(d) => Some(d),
+                    Err(e) => {
+                        tracing::error!(error = %e, "Failed to initialize default H.264 decoder");
+                        None
+                    }
+                };
             let mut scheduler = BatchDecodeScheduler::<ReconstructedFrame>::default();
             let mut waiting_keyframe = true;
             let mut last_size = (0u32, 0u32);
@@ -492,11 +496,40 @@ async fn main() -> Result<()> {
                 }
 
                 #[cfg(windows)]
-                if let Some(dec) = decoder.as_mut() {
+                {
                     let newest = scheduler.drain_tick(|unit| {
-                        if unit.codec != VideoCodec::H264 as u8 {
+                        let Some(incoming_codec) =
+                            qlink_win_codec::codec::VideoCodecKind::from_wire_u8(unit.codec)
+                        else {
                             return None;
+                        };
+                        let need_switch = decoder
+                            .as_ref()
+                            .is_none_or(|d| d.codec() != incoming_codec);
+                        if need_switch {
+                            tracing::info!(
+                                codec = incoming_codec.label(),
+                                "Hot-switching hardware video decoder to match negotiated Host codec"
+                            );
+                            match qlink_win_codec::codec::open_video_decoder_for_codec(
+                                incoming_codec,
+                                shared_d3d11_for_dec.as_ref(),
+                            ) {
+                                Ok(new_dec) => {
+                                    decoder = Some(new_dec);
+                                    waiting_keyframe = true;
+                                }
+                                Err(e) => {
+                                    tracing::error!(
+                                        codec = incoming_codec.label(),
+                                        error = %e,
+                                        "Failed to hot-switch decoder for incoming codec"
+                                    );
+                                    return None;
+                                }
+                            }
                         }
+                        let dec = decoder.as_mut()?;
                         if waiting_keyframe {
                             if !unit.keyframe {
                                 return None;
@@ -533,14 +566,14 @@ async fn main() -> Result<()> {
                                     pics.into_iter().last().map(|out| match out {
                                         qlink_win_codec::mf_h264::DecodedOutput::Gpu(s) => {
                                             qlink_win_codec::mf_h264::DecodedOutput::Gpu(
-                                                s.with_color_flags(frame_flags),
+                                                s.with_color_info(frame_flags, unit.protocol_v2),
                                             )
                                         }
                                         cpu => cpu,
                                     })
                                 }
                                 Err(e) => {
-                                    tracing::warn!(error = %e, "H.264 zero-copy decode error; requesting IDR");
+                                    tracing::warn!(codec = incoming_codec.label(), error = %e, "Zero-copy decode error; requesting IDR");
                                     waiting_keyframe = true;
                                     dec.flush();
                                     let _ = idr_req_tx.try_send(unit.frame_id);
@@ -559,7 +592,7 @@ async fn main() -> Result<()> {
                                     pics.into_iter().last().map(qlink_win_codec::mf_h264::DecodedOutput::Cpu)
                                 }
                                 Err(e) => {
-                                    tracing::warn!(error = %e, "H.264 decode error; requesting IDR");
+                                    tracing::warn!(codec = incoming_codec.label(), error = %e, "Decode error; requesting IDR");
                                     waiting_keyframe = true;
                                     dec.flush();
                                     let _ = idr_req_tx.try_send(unit.frame_id);
@@ -661,12 +694,19 @@ async fn main() -> Result<()> {
         w.set_latency_tracker(session_latency.clone());
         w.set_connection_status("正在加载桌面画面...");
     }
-    // Phase 1.1 + 1.2 + 1.4: Advertise v2.2 capabilities in `Hello` immediately after QUIC connects!
+    // Phase 1.1 + 1.2 + 1.4 + 3A.2: Advertise v2.2 capabilities & probed HW codecs (AV1 -> HEVC -> H.264) in `Hello`!
+    #[cfg(windows)]
+    let advertised_codecs: Vec<i32> = qlink_win_codec::codec::probe_supported_hw_decoders()
+        .into_iter()
+        .map(|c| c.to_wire_u8() as i32)
+        .collect();
+    #[cfg(not(windows))]
+    let advertised_codecs: Vec<i32> = vec![VideoCodec::H264 as i32];
     let _ = session
         .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
             client_version: "2.2.0".into(),
             platform: "windows".into(),
-            codecs: vec![VideoCodec::H264 as i32],
+            codecs: advertised_codecs,
             supports_444: false,
             max_fps: 144,
             max_width: 3840,

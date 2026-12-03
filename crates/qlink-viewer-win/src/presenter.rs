@@ -460,6 +460,8 @@ impl SinglePassShaderPipeline {
             let cm = color_mode_override.unwrap_or_else(|| {
                 if (surf.color_flags & qlink_proto::media::FLAG_BT709_FULL) != 0 {
                     ShaderColorMode::Bt709Full
+                } else if surf.protocol_v2 {
+                    ShaderColorMode::Bt709Studio
                 } else {
                     ShaderColorMode::Bt601Studio
                 }

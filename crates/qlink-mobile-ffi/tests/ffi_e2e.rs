@@ -15,6 +15,8 @@ use tokio::sync::mpsc;
 struct CallbackSink {
     connected: AtomicBool,
     video_bytes: AtomicUsize,
+    hevc_frames: AtomicUsize,
+    last_codec: std::sync::atomic::AtomicU8,
     audio_samples: AtomicUsize,
 }
 
@@ -27,7 +29,7 @@ unsafe extern "C" fn on_state(ud: *mut c_void, code: i32, _route: *const c_char,
 
 unsafe extern "C" fn on_video(
     ud: *mut c_void,
-    _codec: u8,
+    codec: u8,
     _kf: bool,
     _fid: u32,
     _ts: u32,
@@ -35,6 +37,10 @@ unsafe extern "C" fn on_video(
     len: usize,
 ) {
     let sink = &*(ud as *const CallbackSink);
+    sink.last_codec.store(codec, Ordering::Release);
+    if codec == 2 {
+        sink.hevc_frames.fetch_add(1, Ordering::AcqRel);
+    }
     sink.video_bytes.fetch_add(len, Ordering::AcqRel);
 }
 
@@ -81,6 +87,8 @@ async fn c_abi_mobile_client_connects_receives_video_audio_and_sends_text() {
     let sink = Box::new(CallbackSink {
         connected: AtomicBool::new(false),
         video_bytes: AtomicUsize::new(0),
+        hevc_frames: AtomicUsize::new(0),
+        last_codec: std::sync::atomic::AtomicU8::new(0),
         audio_samples: AtomicUsize::new(0),
     });
     let sink_ptr = &*sink as *const CallbackSink as *mut c_void;
@@ -195,8 +203,133 @@ async fn c_abi_mobile_client_connects_receives_video_audio_and_sends_text() {
         assert!(sink.video_bytes.load(Ordering::Acquire) >= fake_h264.len());
         assert!(sink.audio_samples.load(Ordering::Acquire) >= AUDIO_FRAME_SAMPLES * 2);
 
+        // 4) Phase 3A.2: Host -> Mobile HEVC (codec = 2) RS-FEC keyframe passthrough!
+        let fake_hevc = vec![
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, // VPS
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, // SPS
+            0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1, 0x72, // PPS
+            0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0xBB, // IDR_W_RADL
+        ];
+        for _ in 0..40 {
+            if sink.hevc_frames.load(Ordering::Acquire) >= 1 {
+                break;
+            }
+            host_peer
+                .send_video_frame(
+                    &fake_hevc,
+                    FrameMeta {
+                        codec: 2, // HEVC
+                        display_index: 0,
+                        frame_id: 2,
+                        rtp_ts_90k: 93_000,
+                        keyframe: true,
+                        new_frame: true,
+                    },
+                )
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            sink.hevc_frames.load(Ordering::Acquire) >= 1,
+            "Mobile FFI must receive HEVC (codec=2) video frames cleanly"
+        );
+        assert_eq!(sink.last_codec.load(Ordering::Acquire), 2);
+
         qlink_client_destroy(client);
     }
 
+    host_task.abort();
+}
+
+#[tokio::test]
+async fn phase3a_mobile_ffi_hello_advertises_hevc_and_h264() {
+    let (bound, _hub) = start_hub(HubArgs {
+        ws_bind: "127.0.0.1:0".parse().unwrap(),
+        stun_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_bind: "127.0.0.1:0".parse().unwrap(),
+        public_host: "127.0.0.1".into(),
+        relay_max_mbps: 100,
+    })
+    .await
+    .unwrap();
+
+    let hub_ws_url = format!("ws://{}/ws", bound.ws_addr);
+    let host_id = DeviceIdentity::generate();
+    let (peer_tx, mut peer_rx) = mpsc::channel(4);
+    let host_task = tokio::spawn(run_host_agent(
+        host_id.clone(),
+        HostAgentConfig {
+            hub_ws_url: hub_ws_url.clone(),
+            hostname: "HevcNegotiationHost".into(),
+            os_name: "windows".into(),
+            p2p_grace: Duration::from_millis(1200),
+        },
+        peer_tx,
+    ));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let sink = Box::new(CallbackSink {
+        connected: AtomicBool::new(false),
+        video_bytes: AtomicUsize::new(0),
+        hevc_frames: AtomicUsize::new(0),
+        last_codec: std::sync::atomic::AtomicU8::new(0),
+        audio_samples: AtomicUsize::new(0),
+    });
+    let sink_ptr = &*sink as *const CallbackSink as *mut c_void;
+
+    unsafe {
+        let client = qlink_client_create(std::ptr::null());
+        let c_hub = CString::new(hub_ws_url).unwrap();
+        let c_target = CString::new(host_id.device_id.clone()).unwrap();
+        assert_eq!(
+            qlink_client_connect(
+                client,
+                c_hub.as_ptr(),
+                c_target.as_ptr(),
+                std::ptr::null(),
+                false,
+                QlinkCallbacks {
+                    user_data: sink_ptr,
+                    on_state: Some(on_state),
+                    on_video_frame: Some(on_video),
+                    on_audio_pcm: Some(on_audio),
+                    on_telemetry: None,
+                },
+            ),
+            0
+        );
+        let mut host_peer = tokio::time::timeout(Duration::from_secs(5), peer_rx.recv())
+            .await
+            .unwrap()
+            .expect("host must accept mobile client");
+
+        let hello = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(msg) = host_peer.recv_control().await {
+                if let Some(ControlPayload::Hello(h)) = msg.payload {
+                    return Some(h);
+                }
+            }
+            None
+        })
+        .await
+        .unwrap()
+        .expect("mobile FFI must send Hello on connect");
+
+        assert!(
+            hello.codecs.contains(&(qlink_proto::control::VideoCodec::H265 as i32)),
+            "Mobile Hello must advertise HEVC: {:?}",
+            hello.codecs
+        );
+        assert!(
+            hello.codecs.contains(&(qlink_proto::control::VideoCodec::H264 as i32)),
+            "Mobile Hello must advertise H264 fallback: {:?}",
+            hello.codecs
+        );
+        assert!(
+            !hello.supports_hw_cursor_passthrough,
+            "Mobile Hello must keep cursor baking enabled on Host"
+        );
+        qlink_client_destroy(client);
+    }
     host_task.abort();
 }

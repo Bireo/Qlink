@@ -206,6 +206,105 @@ fn rgb_to_v(r: i32, g: i32, b: i32) -> u8 {
     (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(16, 240) as u8
 }
 
+// Phase 3A (R11): Exact ITU-R BT.709 Studio Range (16..235 Y, 16..240 UV) integer helpers.
+// Kr = 0.2126, Kg = 0.7152, Kb = 0.0722
+#[inline(always)]
+pub fn rgb_to_y_bt709(r: i32, g: i32, b: i32) -> u8 {
+    (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).clamp(16, 235) as u8
+}
+
+#[inline(always)]
+pub fn rgb_to_u_bt709(r: i32, g: i32, b: i32) -> u8 {
+    (((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8
+}
+
+#[inline(always)]
+pub fn rgb_to_v_bt709(r: i32, g: i32, b: i32) -> u8 {
+    (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128).clamp(16, 240) as u8
+}
+
+/// Converts BGRA to tightly-packed BT.709 Studio Range NV12 (R11 universal baseline).
+pub fn bgra_to_nv12_bt709(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    src_stride: usize,
+    dst_w: u32,
+    dst_h: u32,
+    nv12_out: &mut Vec<u8>,
+) {
+    let (dw_u32, dh_u32) = align_even(dst_w, dst_h);
+    let dw = dw_u32 as usize;
+    let dh = dh_u32 as usize;
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let y_size = dw * dh;
+    let uv_size = y_size / 2;
+    nv12_out.resize(y_size + uv_size, 128);
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return;
+    }
+    let (y_plane, uv_plane) = nv12_out.split_at_mut(y_size);
+    for row in (0..dh).step_by(2) {
+        let sy0 = (row * sh / dh).min(sh - 1);
+        let sy1 = ((row + 1) * sh / dh).min(sh - 1);
+        let srow0 = &src[sy0 * src_stride..];
+        let srow1 = &src[sy1 * src_stride..];
+        let (y0, y1) = y_plane[row * dw..(row + 2) * dw].split_at_mut(dw);
+        let uv = &mut uv_plane[(row / 2) * dw..(row / 2 + 1) * dw];
+        for col in (0..dw).step_by(2) {
+            let sx0 = (col * sw / dw).min(sw - 1) * 4;
+            let sx1 = ((col + 1) * sw / dw).min(sw - 1) * 4;
+            let (b00, g00, r00) = (srow0[sx0] as i32, srow0[sx0 + 1] as i32, srow0[sx0 + 2] as i32);
+            let (b01, g01, r01) = (srow0[sx1] as i32, srow0[sx1 + 1] as i32, srow0[sx1 + 2] as i32);
+            let (b10, g10, r10) = (srow1[sx0] as i32, srow1[sx0 + 1] as i32, srow1[sx0 + 2] as i32);
+            let (b11, g11, r11) = (srow1[sx1] as i32, srow1[sx1 + 1] as i32, srow1[sx1 + 2] as i32);
+            y0[col] = rgb_to_y_bt709(r00, g00, b00);
+            y0[col + 1] = rgb_to_y_bt709(r01, g01, b01);
+            y1[col] = rgb_to_y_bt709(r10, g10, b10);
+            y1[col + 1] = rgb_to_y_bt709(r11, g11, b11);
+            let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
+            let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
+            let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
+            uv[col] = rgb_to_u_bt709(r_avg, g_avg, b_avg);
+            uv[col + 1] = rgb_to_v_bt709(r_avg, g_avg, b_avg);
+        }
+    }
+}
+
+/// Converts BT.709 Studio Range NV12 to tightly-packed 32-bit BGRA.
+pub fn nv12_to_bgra_bt709(
+    nv12: &[u8],
+    width: u32,
+    height: u32,
+    y_stride: usize,
+    uv_offset: usize,
+    bgra_out: &mut Vec<u8>,
+) {
+    let w = width as usize;
+    let h = height as usize;
+    bgra_out.resize(w * h * 4, 255);
+    for row in 0..h {
+        let y_row = &nv12[row * y_stride..];
+        let uv_row = &nv12[uv_offset + (row / 2) * y_stride..];
+        let dst_row = &mut bgra_out[row * w * 4..(row + 1) * w * 4];
+        for col in 0..w {
+            let y = (y_row[col] as f32 - 16.0).max(0.0) * (255.0 / 219.0);
+            let uv_idx = col & !1;
+            let u = (uv_row[uv_idx] as f32 - 128.0) * (255.0 / 224.0);
+            let v = (uv_row[uv_idx + 1] as f32 - 128.0) * (255.0 / 224.0);
+            let r = (y + 1.5748 * v).round().clamp(0.0, 255.0) as u8;
+            let g = (y - 0.187324 * u - 0.468124 * v).round().clamp(0.0, 255.0) as u8;
+            let b = (y + 1.8556 * u).round().clamp(0.0, 255.0) as u8;
+            let p = col * 4;
+            dst_row[p] = b;
+            dst_row[p + 1] = g;
+            dst_row[p + 2] = r;
+            dst_row[p + 3] = 255;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,5 +357,32 @@ mod tests {
         let tiny = vec![128u8; 4 * 4 * 4];
         bgra_to_nv12(&tiny, 4, 4, 16, 2, 2, &mut nv12);
         assert_eq!(nv12.len(), 6);
+    }
+
+    #[test]
+    fn phase3a_bt709_studio_roundtrip_error_under_4_of_255() {
+        let (w, h) = (16u32, 16u32);
+        let mut nv12 = Vec::new();
+        let mut out = Vec::new();
+        for [b, g, r, a] in [
+            [0u8, 0, 255, 255],
+            [0, 255, 0, 255],
+            [255, 0, 0, 255],
+            [0, 0, 0, 255],
+            [255, 255, 255, 255],
+            [64, 180, 230, 255],
+            [128, 128, 128, 255],
+        ] {
+            let bgra = [b, g, r, a].repeat((w * h) as usize);
+            bgra_to_nv12_bt709(&bgra, w, h, (w * 4) as usize, w, h, &mut nv12);
+            nv12_to_bgra_bt709(&nv12, w, h, w as usize, (w * h) as usize, &mut out);
+            assert!(
+                out[0].abs_diff(b) < 4 && out[1].abs_diff(g) < 4 && out[2].abs_diff(r) < 4,
+                "BT.709 RGB error >= 4/255 for input ({r},{g},{b}) -> got ({},{},{})",
+                out[2],
+                out[1],
+                out[0]
+            );
+        }
     }
 }

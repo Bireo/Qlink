@@ -11,18 +11,355 @@
 
 use anyhow::{anyhow, ensure, Result};
 use std::cell::{Cell, RefCell};
-use windows::core::Interface;
+use std::ffi::CStr;
+use windows::core::{Interface, PCSTR};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 
 const NV12_RING_SLOTS: usize = 4;
+
+/// Phase 3A (R11): Output YCbCr color matrix & range configured on `ID3D11VideoProcessor`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorSpaceMode {
+    /// Legacy BT.601 Studio Range (16..235 Y, 16..240 UV) — v1 `0x10` compatibility.
+    Bt601Studio,
+    /// Phase 3A universal baseline: ITU-R BT.709 Studio Range (16..235 Y, 16..240 UV).
+    Bt709Studio,
+    /// ITU-R BT.709 Full Range (0..255 Y, 0..255 UV) — paired with `0x11` `FLAG_BT709_FULL`.
+    Bt709Full,
+}
+
+/// Phase 3A: Pure VRAM D3D11 HLSL Tone-Map shader converting Windows HDR 10-bit / FP16 desktops
+/// (`DXGI_FORMAT_R16G16B16A16_FLOAT` scRGB or `DXGI_FORMAT_R10G10B10A2_UNORM` HDR10 PQ)
+/// directly into sRGB `DXGI_FORMAT_B8G8R8A8_UNORM` inside VRAM — ZERO CPU readback!
+const HDR_TONEMAP_HLSL: &str = r#"
+Texture2D<float4> hdrTex : register(t0);
+SamplerState linSamp : register(s0);
+
+cbuffer ToneMapParams : register(b0) {
+    float sdrWhiteScale; // e.g., 80.0 / sdr_white_nits (scRGB: 1.0 = 80 nits, 3.0 = 240 nits)
+    uint  mode;          // 0 = FP16 scRGB linear, 1 = R10G10B10A2 HDR10 ST.2084 PQ (Rec.2020)
+    float _pad0;
+    float _pad1;
+};
+
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+VSOut VSMain(uint vid : SV_VertexID) {
+    VSOut o;
+    float2 p = float2((vid << 1) & 2, vid & 2);
+    o.pos = float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    o.uv  = p;
+    return o;
+}
+
+float3 pq_to_linear_nits(float3 pq) {
+    // SMPTE ST.2084 inverse EOTF -> linear cd/m^2 (0..10000 nits)
+    float3 x = saturate(pq);
+    float m1 = 0.1593017578125;
+    float m2 = 78.84375;
+    float c1 = 0.8359375;
+    float c2 = 18.8515625;
+    float c3 = 18.6875;
+    float3 xp = pow(max(x, 0.0), 1.0 / m2);
+    float3 num = max(xp - c1, 0.0);
+    float3 den = max(c2 - c3 * xp, 1e-6);
+    return pow(num / den, 1.0 / m1) * 10000.0;
+}
+
+float3 rec2020_to_rec709(float3 c) {
+    float r =  1.6604910 * c.r - 0.5876411 * c.g - 0.0728499 * c.b;
+    float g = -0.1245505 * c.r + 1.1328999 * c.g - 0.0083494 * c.b;
+    float b = -0.0181508 * c.r - 0.1005789 * c.g + 1.1187297 * c.b;
+    return max(float3(r, g, b), 0.0);
+}
+
+float3 reinhard_extended_tonemap(float3 x) {
+    // Preserves SDR range [0..1] faithfully while smoothly rolling off HDR highlights up to 6x SDR white.
+    float w2 = 36.0; // white point = 6.0x SDR white
+    float3 num = x * (1.0 + x / w2);
+    return saturate(num / (1.0 + x * 0.55));
+}
+
+float3 linear_to_srgb(float3 c) {
+    float3 x = saturate(c);
+    float3 lo = x * 12.92;
+    float3 hi = 1.055 * pow(max(x, 1e-6), 1.0 / 2.4) - 0.055;
+    return lerp(lo, hi, step(0.0031308, x));
+}
+
+float4 PSMain(VSOut inp) : SV_Target {
+    float4 s = hdrTex.Sample(linSamp, inp.uv);
+    float3 lin709;
+    if (mode == 0) {
+        // Windows scRGB FP16: 1.0 = 80 nits; normalize by sdr_white_nits so SDR desktop white maps cleanly to ~1.0
+        lin709 = max(s.rgb, 0.0) * sdrWhiteScale;
+    } else {
+        // HDR10 PQ (R10G10B10A2): ST.2084 nits -> Rec.709 linear -> normalize by sdr_white_nits
+        float3 nits2020 = pq_to_linear_nits(s.rgb);
+        float3 nits709 = rec2020_to_rec709(nits2020);
+        lin709 = nits709 * (sdrWhiteScale / 80.0);
+    }
+    // Keep exact SDR values <= 0.85 crisp & linear, apply smooth shoulder compression above SDR white!
+    float peak = max(lin709.r, max(lin709.g, lin709.b));
+    float3 mapped = lin709;
+    if (peak > 1.0) {
+        // Smooth shoulder: maps [1..inf) -> [1..1] while preserving hue ratio
+        float shoulder = (1.0 + (peak - 1.0) * 0.25) / (1.0 + (peak - 1.0) * 0.30);
+        mapped = saturate(lin709 * (shoulder / peak));
+    }
+    float3 srgb = linear_to_srgb(mapped);
+    return float4(srgb, 1.0);
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ToneMapCBuffer {
+    sdr_white_scale: f32,
+    mode: u32,
+    _pad0: f32,
+    _pad1: f32,
+}
+
+struct HdrToneMapPass {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    sampler: ID3D11SamplerState,
+    cbuffer: ID3D11Buffer,
+    rasterizer: ID3D11RasterizerState,
+    clean_rtv: ID3D11RenderTargetView,
+    /// Cached SRV-bound HDR staging copy when source DXGI texture lacks `D3D11_BIND_SHADER_RESOURCE`.
+    hdr_copy: Option<(u32, u32, DXGI_FORMAT, ID3D11Texture2D, ID3D11ShaderResourceView)>,
+}
+
+type FnD3DCompile = unsafe extern "system" fn(
+    p_src_data: *const core::ffi::c_void,
+    src_data_size: usize,
+    p_source_name: PCSTR,
+    p_defines: *const core::ffi::c_void,
+    p_include: *const core::ffi::c_void,
+    p_entrypoint: PCSTR,
+    p_target: PCSTR,
+    flags1: u32,
+    flags2: u32,
+    pp_code: *mut Option<ID3DBlob>,
+    pp_error_msgs: *mut Option<ID3DBlob>,
+) -> windows::core::HRESULT;
+
+unsafe fn compile_hdr_hlsl(entry: &[u8], target: &[u8]) -> Result<Vec<u8>> {
+    let dll = LoadLibraryA(PCSTR(b"d3dcompiler_47.dll\0".as_ptr()))
+        .map_err(|e| anyhow!("LoadLibraryA(d3dcompiler_47.dll) failed: {e}"))?;
+    let proc = GetProcAddress(dll, PCSTR(b"D3DCompile\0".as_ptr()))
+        .ok_or_else(|| anyhow!("D3DCompile export missing"))?;
+    let d3d_compile: FnD3DCompile = std::mem::transmute(proc);
+    let mut code: Option<ID3DBlob> = None;
+    let mut errs: Option<ID3DBlob> = None;
+    let hr = d3d_compile(
+        HDR_TONEMAP_HLSL.as_ptr().cast(),
+        HDR_TONEMAP_HLSL.len(),
+        PCSTR(b"qlink_hdr_tonemap.hlsl\0".as_ptr()),
+        core::ptr::null(),
+        core::ptr::null(),
+        PCSTR(entry.as_ptr()),
+        PCSTR(target.as_ptr()),
+        1 << 15, // D3DCOMPILE_OPTIMIZATION_LEVEL3
+        0,
+        &mut code,
+        &mut errs,
+    );
+    if hr.is_err() {
+        let msg = errs
+            .as_ref()
+            .map(|b| {
+                CStr::from_ptr(b.GetBufferPointer() as *const i8)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .unwrap_or_else(|| format!("{hr:?}"));
+        return Err(anyhow!("HDR ToneMap HLSL compile failed: {msg}"));
+    }
+    let blob = code.ok_or_else(|| anyhow!("D3DCompile returned null bytecode"))?;
+    let slice = std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize());
+    Ok(slice.to_vec())
+}
+
+impl HdrToneMapPass {
+    unsafe fn new(device: &ID3D11Device, clean_desktop: &ID3D11Texture2D) -> Result<Self> {
+        let vs_bytes = compile_hdr_hlsl(b"VSMain\0", b"vs_5_0\0")?;
+        let ps_bytes = compile_hdr_hlsl(b"PSMain\0", b"ps_5_0\0")?;
+        let mut vs = None;
+        device.CreateVertexShader(&vs_bytes, None, Some(&mut vs))?;
+        let mut ps = None;
+        device.CreatePixelShader(&ps_bytes, None, Some(&mut ps))?;
+
+        let samp_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        let mut sampler = None;
+        device.CreateSamplerState(&samp_desc, Some(&mut sampler))?;
+
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of::<ToneMapCBuffer>() as u32,
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            ..Default::default()
+        };
+        let mut cbuffer = None;
+        device.CreateBuffer(&cb_desc, None, Some(&mut cbuffer))?;
+
+        let rast_desc = D3D11_RASTERIZER_DESC {
+            FillMode: D3D11_FILL_SOLID,
+            CullMode: D3D11_CULL_NONE,
+            DepthClipEnable: false.into(),
+            ..Default::default()
+        };
+        let mut rasterizer = None;
+        device.CreateRasterizerState(&rast_desc, Some(&mut rasterizer))?;
+
+        let mut clean_rtv = None;
+        device.CreateRenderTargetView(clean_desktop, None, Some(&mut clean_rtv))?;
+
+        Ok(Self {
+            vs: vs.unwrap(),
+            ps: ps.unwrap(),
+            sampler: sampler.unwrap(),
+            cbuffer: cbuffer.unwrap(),
+            rasterizer: rasterizer.unwrap(),
+            clean_rtv: clean_rtv.unwrap(),
+            hdr_copy: None,
+        })
+    }
+
+    unsafe fn run_to_rtv(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        src_tex: &ID3D11Texture2D,
+        src_desc: &D3D11_TEXTURE2D_DESC,
+        dst_rtv: &ID3D11RenderTargetView,
+        dst_w: u32,
+        dst_h: u32,
+        sdr_white_nits: f32,
+    ) -> Result<()> {
+        let mode: u32 = match src_desc.Format {
+            DXGI_FORMAT_R16G16B16A16_FLOAT => 0,
+            DXGI_FORMAT_R10G10B10A2_UNORM => 1,
+            other => return Err(anyhow!("unsupported HDR format for VRAM tone-map: {other:?}")),
+        };
+
+        // Ensure we have an SRV for `src_tex` (zero-copy SRV if already BIND_SHADER_RESOURCE,
+        // else single VRAM-to-VRAM CopyResource into cached SRV texture).
+        let srv: ID3D11ShaderResourceView =
+            if (src_desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) != 0 {
+                let mut s = None;
+                device.CreateShaderResourceView(src_tex, None, Some(&mut s))?;
+                s.ok_or_else(|| anyhow!("CreateShaderResourceView on HDR source failed"))?
+            } else {
+                let need_new = self
+                    .hdr_copy
+                    .as_ref()
+                    .map(|(w, h, f, _, _)| {
+                        *w != src_desc.Width || *h != src_desc.Height || *f != src_desc.Format
+                    })
+                    .unwrap_or(true);
+                if need_new {
+                    let td = D3D11_TEXTURE2D_DESC {
+                        Width: src_desc.Width,
+                        Height: src_desc.Height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: src_desc.Format,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                        CPUAccessFlags: 0,
+                        MiscFlags: 0,
+                    };
+                    let mut copy_tex = None;
+                    device.CreateTexture2D(&td, None, Some(&mut copy_tex))?;
+                    let copy_tex = copy_tex.ok_or_else(|| anyhow!("CreateTexture2D hdr_copy failed"))?;
+                    let mut copy_srv = None;
+                    device.CreateShaderResourceView(&copy_tex, None, Some(&mut copy_srv))?;
+                    let copy_srv = copy_srv.ok_or_else(|| anyhow!("CreateSRV hdr_copy failed"))?;
+                    self.hdr_copy = Some((
+                        src_desc.Width,
+                        src_desc.Height,
+                        src_desc.Format,
+                        copy_tex,
+                        copy_srv,
+                    ));
+                }
+                let (_, _, _, copy_tex, copy_srv) = self.hdr_copy.as_ref().unwrap();
+                context.CopyResource(copy_tex, src_tex);
+                copy_srv.clone()
+            };
+
+        let white_nits = sdr_white_nits.clamp(80.0, 600.0);
+        let cb_val = ToneMapCBuffer {
+            sdr_white_scale: 80.0 / white_nits,
+            mode,
+            _pad0: 0.0,
+            _pad1: 0.0,
+        };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        context.Map(&self.cbuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
+        *(mapped.pData as *mut ToneMapCBuffer) = cb_val;
+        context.Unmap(&self.cbuffer, 0);
+
+        let vp = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: dst_w as f32,
+            Height: dst_h as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let rtvs = [Some(dst_rtv.clone())];
+        let srvs = [Some(srv)];
+        let samps = [Some(self.sampler.clone())];
+        let cbs = [Some(self.cbuffer.clone())];
+
+        context.OMSetRenderTargets(Some(&rtvs), None);
+        context.OMSetBlendState(None, None, 0xFFFF_FFFF);
+        context.RSSetViewports(Some(&[vp]));
+        context.RSSetState(&self.rasterizer);
+        context.IASetInputLayout(None);
+        context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context.VSSetShader(&self.vs, None);
+        context.PSSetShader(&self.ps, None);
+        context.PSSetConstantBuffers(0, Some(&cbs));
+        context.PSSetShaderResources(0, Some(&srvs));
+        context.PSSetSamplers(0, Some(&samps));
+        context.Draw(3, 0);
+
+        // Unbind SRV & RTV cleanly to prevent D3D11 simultaneous-bind hazards on subsequent VideoProcessorBlt!
+        let null_srvs: [Option<ID3D11ShaderResourceView>; 1] = [None];
+        let null_rtvs: [Option<ID3D11RenderTargetView>; 1] = [None];
+        context.PSSetShaderResources(0, Some(&null_srvs));
+        context.OMSetRenderTargets(Some(&null_rtvs), None);
+        Ok(())
+    }
+}
 
 pub struct GpuConverter {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     video: ID3D11VideoContext,
     processor: ID3D11VideoProcessor,
+    color_space: ColorSpaceMode,
     /// Clean desktop BGRA frame in VRAM without cursor overlaid (prevents cursor trails).
     clean_desktop: ID3D11Texture2D,
     clean_desktop_view: ID3D11VideoProcessorInputView,
@@ -40,11 +377,29 @@ pub struct GpuConverter {
     /// Tiny reusable BGRA staging texture (usually 64x64 = 16KB) for pixel-exact 4KB cursor alpha blending.
     cursor_staging: RefCell<Option<(u32, u32, ID3D11Texture2D)>>,
     cursor_scratch: RefCell<Vec<u8>>,
+    /// Lazily initialized VRAM HDR 10-bit/FP16 -> sRGB BGRA8 Tone-Map shader pass.
+    hdr_tonemap: RefCell<Option<HdrToneMapPass>>,
     pub dimensions: (u32, u32, u32, u32),
 }
 
 impl GpuConverter {
     pub fn new(sw: u32, sh: u32, dw: u32, dh: u32, device: Option<&ID3D11Device>) -> Result<Self> {
+        Self::new_with_colorspace(sw, sh, dw, dh, device, ColorSpaceMode::Bt601Studio)
+    }
+
+    /// Phase 3A (R11): Creates a `GpuConverter` calibrated for ITU-R BT.709 Studio Range output.
+    pub fn new_bt709(sw: u32, sh: u32, dw: u32, dh: u32, device: Option<&ID3D11Device>) -> Result<Self> {
+        Self::new_with_colorspace(sw, sh, dw, dh, device, ColorSpaceMode::Bt709Studio)
+    }
+
+    pub fn new_with_colorspace(
+        sw: u32,
+        sh: u32,
+        dw: u32,
+        dh: u32,
+        device: Option<&ID3D11Device>,
+        color_space: ColorSpaceMode,
+    ) -> Result<Self> {
         ensure!(
             sw > 0 && sh > 0 && dw > 0 && dh > 0 && dw % 2 == 0 && dh % 2 == 0,
             "invalid conversion dimensions"
@@ -207,22 +562,34 @@ impl GpuConverter {
                 D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             );
             video.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
-            // RGB full range (0..255) -> YCbCr BT.601 studio range (16..235), matching color.rs.
+            // RGB full range (0..255) -> configured YCbCr color space (BT.601 Studio / BT.709 Studio / BT.709 Full).
+            let (dxgi_out_cs, dxgi_alt_cs, expect_studio_white) = match color_space {
+                ColorSpaceMode::Bt601Studio => (
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
+                    DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601,
+                    true,
+                ),
+                ColorSpaceMode::Bt709Studio => (
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                    DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+                    true,
+                ),
+                ColorSpaceMode::Bt709Full => (
+                    DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                    false,
+                ),
+            };
             if let Ok(v1) = video.cast::<ID3D11VideoContext1>() {
                 v1.VideoProcessorSetStreamColorSpace1(
                     &processor,
                     0,
                     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
                 );
-                v1.VideoProcessorSetOutputColorSpace1(
-                    &processor,
-                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
-                );
+                v1.VideoProcessorSetOutputColorSpace1(&processor, dxgi_out_cs);
                 // Driver-quirk self-calibration: several AMD Radeon Adrenalin drivers invert
-                // FULL vs STUDIO on YCBCR_P601 output, outputting Y=255 for pure white instead
-                // of studio white Y=235 (clipping highlights & oversaturating chroma). Probe a
-                // 32x32 white patch once at init (<0.2ms, immune to 8x downscale filter bleed)
-                // and flip to FULL_P601 only if STUDIO actually clipped white >= 248.
+                // FULL vs STUDIO on YCBCR output, outputting Y=255 for pure white instead of
+                // studio white Y=235 (or vice versa). Probe a 32x32 white patch once at init (<0.2ms).
                 let pw = sw.min(32);
                 let ph = sh.min(32);
                 let probe_box = D3D11_BOX {
@@ -303,21 +670,34 @@ impl GpuConverter {
                             {
                                 let y0 = *(mapped.pData as *const u8);
                                 context.Unmap(&pst, 0);
-                                if y0 >= 248 {
+                                let inverted = if expect_studio_white {
+                                    y0 >= 248
+                                } else {
+                                    y0 <= 242
+                                };
+                                if inverted {
                                     tracing::debug!(
                                         probe_white_y = y0,
-                                        "Driver inverted YCBCR studio/full output; calibrating to YCBCR_FULL_G22_LEFT_P601"
+                                        mode = ?color_space,
+                                        "Driver inverted YCBCR studio/full output; calibrating color space"
                                     );
-                                    v1.VideoProcessorSetOutputColorSpace1(
-                                        &processor,
-                                        DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601,
-                                    );
+                                    v1.VideoProcessorSetOutputColorSpace1(&processor, dxgi_alt_cs);
                                 }
                             }
                         }
                     }
                 }
             } else {
+                let bt709_bit = if matches!(color_space, ColorSpaceMode::Bt709Studio | ColorSpaceMode::Bt709Full) {
+                    1 << 2
+                } else {
+                    0
+                };
+                let full_bit = if matches!(color_space, ColorSpaceMode::Bt709Full) {
+                    1 << 1
+                } else {
+                    0
+                };
                 video.VideoProcessorSetStreamColorSpace(
                     &processor,
                     0,
@@ -325,7 +705,9 @@ impl GpuConverter {
                 );
                 video.VideoProcessorSetOutputColorSpace(
                     &processor,
-                    &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 1 << 4 },
+                    &D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                        _bitfield: (1 << 4) | bt709_bit | full_bit,
+                    },
                 );
             }
 
@@ -334,6 +716,7 @@ impl GpuConverter {
                 context,
                 video,
                 processor,
+                color_space,
                 clean_desktop,
                 clean_desktop_view: clean_desktop_view
                     .ok_or_else(|| anyhow!("missing clean desktop view"))?,
@@ -346,6 +729,7 @@ impl GpuConverter {
                 staging: RefCell::new(None),
                 cursor_staging: RefCell::new(None),
                 cursor_scratch: RefCell::new(Vec::new()),
+                hdr_tonemap: RefCell::new(None),
                 dimensions: (sw, sh, dw, dh),
             })
         }
@@ -361,6 +745,84 @@ impl GpuConverter {
 
     pub fn has_desktop_frame(&self) -> bool {
         self.has_clean_desktop.get()
+    }
+
+    pub fn color_space(&self) -> ColorSpaceMode {
+        self.color_space
+    }
+
+    pub fn clean_desktop_texture(&self) -> &ID3D11Texture2D {
+        &self.clean_desktop
+    }
+
+    /// Phase 3A: Zero-copy VRAM desktop upload with **in-VRAM HDR 10-bit / FP16 Tone-Map Shader**!
+    ///
+    /// - Standard 8-bit BGRA desktop (`B8G8R8A8_UNORM`, `_SRGB`, `B8G8R8X8_UNORM`) -> direct `CopyResource`.
+    /// - HDR desktop (`R16G16B16A16_FLOAT` scRGB or `R10G10B10A2_UNORM` HDR10 PQ) -> executes pure D3D11
+    ///   HLSL Pixel Shader in VRAM directly into `clean_desktop` RTV (ZERO CPU readback!).
+    /// Returns `Ok(true)` if HDR Tone-Map ran, `Ok(false)` for standard SDR BGRA8 copy.
+    pub fn upload_desktop_texture_hdr_aware(
+        &self,
+        src_tex: &ID3D11Texture2D,
+        sdr_white_nits: f32,
+    ) -> Result<bool> {
+        let (sw, sh, _, _) = self.dimensions;
+        unsafe {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            src_tex.GetDesc(&mut desc);
+            ensure!(
+                desc.Width == sw && desc.Height == sh,
+                "DXGI texture {}x{} does not match converter source {}x{}",
+                desc.Width,
+                desc.Height,
+                sw,
+                sh
+            );
+            match desc.Format {
+                DXGI_FORMAT_B8G8R8A8_UNORM
+                | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                | DXGI_FORMAT_B8G8R8X8_UNORM => {
+                    self.context.CopyResource(&self.clean_desktop, src_tex);
+                    self.has_clean_desktop.set(true);
+                    Ok(false)
+                }
+                DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R10G10B10A2_UNORM => {
+                    let mut pass_slot = self.hdr_tonemap.borrow_mut();
+                    if pass_slot.is_none() {
+                        *pass_slot = Some(HdrToneMapPass::new(&self.device, &self.clean_desktop)?);
+                    }
+                    let pass = pass_slot.as_mut().unwrap();
+                    let dst_rtv = pass.clean_rtv.clone();
+                    pass.run_to_rtv(
+                        &self.device,
+                        &self.context,
+                        src_tex,
+                        &desc,
+                        &dst_rtv,
+                        sw,
+                        sh,
+                        sdr_white_nits,
+                    )?;
+                    self.has_clean_desktop.set(true);
+                    Ok(true)
+                }
+                other => Err(anyhow!(
+                    "DXGI texture format {:?} is neither BGRA8 nor supported HDR (FP16 / R10G10B10A2)",
+                    other
+                )),
+            }
+        }
+    }
+
+    /// Phase 3A (R12): Renders an external BGRA8 VRAM texture (e.g. a slot from the 4-slot `VramInputRing`)
+    /// directly into the next NV12 output texture for encoding.
+    pub fn render_bgra_texture_to_nv12_surface(
+        &self,
+        src_bgra_tex: &ID3D11Texture2D,
+        cursor: Option<(i32, i32, u32, u32, &[u8])>,
+    ) -> Result<ID3D11Texture2D> {
+        self.upload_desktop_texture(src_bgra_tex)?;
+        self.render_desktop_to_nv12_surface(cursor)
     }
 
     /// Zero-copy VRAM-to-VRAM copy of a freshly acquired DXGI desktop texture into `clean_desktop`.
@@ -820,6 +1282,116 @@ mod tests {
             let ok_tex = make_tex(1280, 720, DXGI_FORMAT_B8G8R8A8_UNORM)?;
             gpu.upload_desktop_texture(&ok_tex)?;
             assert!(gpu.has_desktop_frame());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn phase3a_bt709_gpu_conversion_accuracy_under_4_of_255() -> Result<()> {
+        crate::mf_h264::ensure_mf_started()?;
+        let gpu = GpuConverter::new_bt709(320, 180, 320, 180, None)?;
+        assert_eq!(gpu.color_space(), ColorSpaceMode::Bt709Studio);
+        let mut nv12 = Vec::new();
+        let mut rgb_out = Vec::new();
+        for [b, g, r, a] in [
+            [0u8, 0, 255, 255],
+            [0, 255, 0, 255],
+            [255, 0, 0, 255],
+            [0, 0, 0, 255],
+            [255, 255, 255, 255],
+            [128, 128, 128, 255],
+        ] {
+            let bgra = [b, g, r, a].repeat(320 * 180);
+            gpu.convert(&bgra, 320 * 4, &mut nv12)?;
+            crate::color::nv12_to_bgra_bt709(&nv12, 320, 180, 320, 320 * 180, &mut rgb_out);
+            let center = ((90 * 320 + 160) * 4) as usize;
+            let (ob, og, or_) = (rgb_out[center], rgb_out[center + 1], rgb_out[center + 2]);
+            assert!(
+                ob.abs_diff(b) <= 4 && og.abs_diff(g) <= 4 && or_.abs_diff(r) <= 4,
+                "GPU BT.709 Studio roundtrip error > 4/255 for RGB({r},{g},{b}) -> got RGB({or_},{og},{ob})"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn phase3a_hdr_fp16_and_hdr10_pq_vram_tonemap_zero_cpu_fallback() -> Result<()> {
+        crate::mf_h264::ensure_mf_started()?;
+        let gpu = GpuConverter::new_bt709(64, 64, 64, 64, None)?;
+        unsafe {
+            // 1. Windows scRGB FP16 HDR texture: 3.0 = 240 nits SDR white (FP16 0x4200), 10.0 = 800 nits HDR highlight (FP16 0x4900)
+            let fp16_white_3_0: u16 = 0x4200; // 3.0 in IEEE 754 binary16
+            let fp16_one_1_0: u16 = 0x3C00; // 1.0 in IEEE 754 binary16
+            let mut fp16_pixels = vec![0u16; 64 * 64 * 4];
+            for px in fp16_pixels.chunks_exact_mut(4) {
+                px[0] = fp16_white_3_0; // R = 240 nits
+                px[1] = fp16_white_3_0; // G = 240 nits
+                px[2] = fp16_white_3_0; // B = 240 nits
+                px[3] = fp16_one_1_0;
+            }
+            let td_fp16 = D3D11_TEXTURE2D_DESC {
+                Width: 64,
+                Height: 64,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let init_fp16 = D3D11_SUBRESOURCE_DATA {
+                pSysMem: fp16_pixels.as_ptr().cast(),
+                SysMemPitch: 64 * 8,
+                SysMemSlicePitch: 0,
+            };
+            let mut hdr_fp16_tex = None;
+            gpu.device().CreateTexture2D(&td_fp16, Some(&init_fp16), Some(&mut hdr_fp16_tex))?;
+            let did_tonemap = gpu.upload_desktop_texture_hdr_aware(&hdr_fp16_tex.unwrap(), 240.0)?;
+            assert!(did_tonemap, "FP16 scRGB texture must execute VRAM HDR tone-map shader");
+            let nv12_surf = gpu.render_desktop_to_nv12_surface(None)?;
+            let mut nv12_bytes = Vec::new();
+            gpu.readback_nv12_surface(&nv12_surf, &mut nv12_bytes)?;
+            let y_center = nv12_bytes[32 * 64 + 32];
+            assert!(
+                y_center >= 220 && y_center <= 240,
+                "240-nit scRGB SDR white must tone-map cleanly to BT.709 studio white (Y~=235), got Y={y_center}"
+            );
+
+            // 2. HDR10 PQ (R10G10B10A2_UNORM): PQ(240 nits) ~= 0.594 -> 10-bit code 608
+            let pq_code: u32 = 608;
+            let packed_pq: u32 = pq_code | (pq_code << 10) | (pq_code << 20) | (3u32 << 30);
+            let pq_pixels = vec![packed_pq; 64 * 64];
+            let td_pq = D3D11_TEXTURE2D_DESC {
+                Width: 64,
+                Height: 64,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R10G10B10A2_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32, // deliberately omit BIND_SHADER_RESOURCE to test copy-to-SRV path too!
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let init_pq = D3D11_SUBRESOURCE_DATA {
+                pSysMem: pq_pixels.as_ptr().cast(),
+                SysMemPitch: 64 * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut hdr_pq_tex = None;
+            gpu.device().CreateTexture2D(&td_pq, Some(&init_pq), Some(&mut hdr_pq_tex))?;
+            let did_tonemap_pq = gpu.upload_desktop_texture_hdr_aware(&hdr_pq_tex.unwrap(), 240.0)?;
+            assert!(did_tonemap_pq, "R10G10B10A2 HDR10 PQ texture must execute VRAM HDR tone-map shader");
+            let nv12_pq = gpu.render_desktop_to_nv12_surface(None)?;
+            let mut nv12_pq_bytes = Vec::new();
+            gpu.readback_nv12_surface(&nv12_pq, &mut nv12_pq_bytes)?;
+            let y_pq = nv12_pq_bytes[32 * 64 + 32];
+            assert!(
+                y_pq >= 215 && y_pq <= 242,
+                "240-nit HDR10 PQ white must tone-map cleanly to studio white (Y~=235), got Y={y_pq}"
+            );
         }
         Ok(())
     }

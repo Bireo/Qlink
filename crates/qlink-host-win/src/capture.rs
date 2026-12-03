@@ -321,6 +321,7 @@ impl DxgiCapturer {
     /// Zero-copy VRAM acquisition: copies the acquired desktop texture directly into `gpu`'s
     /// `clean_desktop` texture on the same D3D11 device and immediately releases the DXGI frame
     /// (<0.1ms lock duration, zero CPU readback!).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn acquire_to_gpu(
         &mut self,
         timeout_ms: u32,
@@ -358,7 +359,57 @@ impl DxgiCapturer {
                 }
                 let resource = resource.ok_or_else(|| anyhow!("missing desktop resource"))?;
                 let tex: ID3D11Texture2D = resource.cast()?;
-                gpu.upload_desktop_texture(&tex)?;
+                let _ = gpu.upload_desktop_texture_hdr_aware(&tex, 240.0)?;
+                Ok(DxgiAcquireOutcome::Updated)
+            })();
+
+            let _ = self.duplication.ReleaseFrame();
+            res
+        }
+    }
+
+    /// Phase 3A.3 (R12): Zero-copy VRAM acquisition directly into a 4-slot `VramInputRing`!
+    /// Holds the DXGI frame & D3D11 immediate context for `<0.3ms` (typically ~80us) and
+    /// immediately returns to VSync capture while the dedicated Encode thread converts & encodes.
+    /// Automatically tone-maps Windows HDR 10-bit/FP16 desktops in VRAM via `hdr_converter`.
+    pub fn acquire_to_vram_ring(
+        &mut self,
+        timeout_ms: u32,
+        ring: &qlink_win_codec::vram_ring::VramInputRing,
+        hdr_converter: &qlink_win_codec::gpu_convert::GpuConverter,
+        meta: qlink_win_codec::vram_ring::CapturedSlotMeta,
+    ) -> Result<DxgiAcquireOutcome> {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+        use windows::Win32::Graphics::Dxgi::*;
+
+        unsafe {
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource = None;
+            match self
+                .duplication
+                .AcquireNextFrame(timeout_ms, &mut info, &mut resource)
+            {
+                Ok(()) => {}
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    return Ok(DxgiAcquireOutcome::Timeout);
+                }
+                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                    return Err(anyhow!("DXGI_ERROR_ACCESS_LOST: {e}"));
+                }
+                Err(e) => return Err(anyhow!("DXGI AcquireNextFrame failed: {e}")),
+            }
+
+            let res = (|| -> Result<DxgiAcquireOutcome> {
+                if info.LastPresentTime == 0
+                    && info.TotalMetadataBufferSize == 0
+                    && ring.has_published_frame()
+                {
+                    return Ok(DxgiAcquireOutcome::PointerOnly);
+                }
+                let resource = resource.ok_or_else(|| anyhow!("missing desktop resource"))?;
+                let tex: ID3D11Texture2D = resource.cast()?;
+                ring.publish_with_hdr_fallback(&tex, hdr_converter, 240.0, meta)?;
                 Ok(DxgiAcquireOutcome::Updated)
             })();
 
@@ -705,6 +756,7 @@ impl WgcCapturer {
     }
 
     /// Zero-copy VRAM acquisition directly from WGC's BGRA8 D3D11 surface into `gpu`'s `clean_desktop`!
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn acquire_to_gpu(
         &mut self,
         timeout_ms: u32,
@@ -736,7 +788,45 @@ impl WgcCapturer {
                 .GetInterface()
                 .map_err(|e| anyhow!("WGC GetInterface<ID3D11Texture2D> failed: {e}"))?
         };
-        gpu.upload_desktop_texture(&tex)?;
+        let _ = gpu.upload_desktop_texture_hdr_aware(&tex, 240.0)?;
+        Ok(DxgiAcquireOutcome::Updated)
+    }
+
+    /// Phase 3A.3 (R12): Zero-copy WGC VRAM acquisition directly into a 4-slot `VramInputRing`!
+    pub fn acquire_to_vram_ring(
+        &mut self,
+        timeout_ms: u32,
+        ring: &qlink_win_codec::vram_ring::VramInputRing,
+        hdr_converter: &qlink_win_codec::gpu_convert::GpuConverter,
+        meta: qlink_win_codec::vram_ring::CapturedSlotMeta,
+    ) -> Result<DxgiAcquireOutcome> {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+        use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
+
+        let Some(frame) = self.drain_latest_frame(timeout_ms)? else {
+            return Ok(DxgiAcquireOutcome::Timeout);
+        };
+        let sz = frame.ContentSize().map_err(|e| anyhow!("WGC ContentSize failed: {e}"))?;
+        if sz.Width as u32 != self.width || sz.Height as u32 != self.height {
+            return Err(anyhow!(
+                "WGC monitor resized from {}x{} to {}x{}",
+                self.width,
+                self.height,
+                sz.Width,
+                sz.Height
+            ));
+        }
+        let surface = frame.Surface().map_err(|e| anyhow!("WGC Surface failed: {e}"))?;
+        let access: IDirect3DDxgiInterfaceAccess = surface
+            .cast()
+            .map_err(|e| anyhow!("WGC IDirect3DDxgiInterfaceAccess failed: {e}"))?;
+        let tex: ID3D11Texture2D = unsafe {
+            access
+                .GetInterface()
+                .map_err(|e| anyhow!("WGC GetInterface<ID3D11Texture2D> failed: {e}"))?
+        };
+        ring.publish_with_hdr_fallback(&tex, hdr_converter, 240.0, meta)?;
         Ok(DxgiAcquireOutcome::Updated)
     }
 

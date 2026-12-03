@@ -19,7 +19,7 @@ use qlink_core::{DeviceIdentity, FrameMeta};
 use qlink_media::pipeline::WallClockTimeline;
 use qlink_proto::control::{ControlPayload, VideoCodec};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
@@ -174,6 +174,21 @@ struct ActiveStreamState {
     height: u32,
     encoder_name: String,
     encoder_hw: bool,
+    codec_name: String,
+}
+
+#[cfg(windows)]
+fn host_supported_hw_encoders() -> &'static [qlink_win_codec::codec::VideoCodecKind] {
+    static CACHE: std::sync::OnceLock<Vec<qlink_win_codec::codec::VideoCodecKind>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let probed = qlink_win_codec::codec::probe_supported_hw_encoders();
+        tracing::info!(
+            codecs = ?probed.iter().map(|c| c.label()).collect::<Vec<_>>(),
+            "Probed Host hardware video encoders (AV1 -> HEVC -> H.264 priority)"
+        );
+        probed
+    })
 }
 
 /// Shared monotonic mouse sequence comparator supporting u32 wrap-around and legacy `seq == 0`.
@@ -547,6 +562,7 @@ fn assist_lockout_active() -> bool {
 
 struct EncodedUnit {
     data: Vec<u8>,
+    codec: u8,
     keyframe: bool,
     completed_at: Instant,
     capture_started: Instant,
@@ -807,6 +823,7 @@ async fn serve_peer(
     let peer_hw_cursor_passthrough = Arc::new(AtomicBool::new(false));
     let hw_cursor_omitted_active = Arc::new(AtomicBool::new(false));
     let resend_cursor_flag = Arc::new(AtomicBool::new(false));
+    let negotiated_codec = Arc::new(AtomicU8::new(VideoCodec::H264 as u8));
     // LAN with Auto Quality: start high (20 Mbps) instead of waiting ~10 s for the ramp-up.
     let start_kbps = if cfg.auto_quality && peer.path.route.is_lan() {
         cfg.bitrate_kbps.max(20_000)
@@ -840,6 +857,7 @@ async fn serve_peer(
         height: 0,
         encoder_name: String::new(),
         encoder_hw: cfg.prefer_hw,
+        codec_name: "H264".into(),
     });
 
     let worker_stop = stop.clone();
@@ -858,6 +876,8 @@ async fn serve_peer(
     let worker_hw_cursor_peer = peer_hw_cursor_passthrough.clone();
     let worker_hw_cursor_omitted = hw_cursor_omitted_active.clone();
     let worker_resend_cursor = resend_cursor_flag.clone();
+    let worker_codec = negotiated_codec.clone();
+    let worker_proto_v2 = peer_protocol_v2.clone();
 
     // Dedicated OS thread owns DXGI + Media Foundation COM objects cleanly
     std::thread::spawn(move || {
@@ -881,6 +901,8 @@ async fn serve_peer(
             worker_hw_cursor_peer,
             worker_hw_cursor_omitted,
             worker_resend_cursor,
+            worker_codec,
+            worker_proto_v2,
             cursor_tx,
             stream_state_tx,
         );
@@ -904,6 +926,8 @@ async fn serve_peer(
             worker_hw_cursor_peer,
             worker_hw_cursor_omitted,
             worker_resend_cursor,
+            worker_codec,
+            worker_proto_v2,
             cursor_tx,
             stream_state_tx,
         );
@@ -977,7 +1001,7 @@ async fn serve_peer(
                 continue;
             }
             let meta = FrameMeta {
-                codec: VideoCodec::H264 as u8,
+                codec: ready.codec,
                 display_index: video_disp_idx.load(Ordering::Relaxed) as u8,
                 frame_id,
                 rtp_ts_90k: timeline.stamp(ready.completed_at),
@@ -1036,7 +1060,11 @@ async fn serve_peer(
             displays_json,
             active_display: target_display.load(Ordering::Relaxed),
             capture_mode: cap_mode,
-            codec_name: "H264".into(),
+            codec_name: if st_now.codec_name.is_empty() {
+                "H264".into()
+            } else {
+                st_now.codec_name.clone()
+            },
             privacy_mode: privacy_mode_val.load(Ordering::Relaxed),
             supports_fast_mouse: true,
             active_fps: st_now.fps,
@@ -1158,17 +1186,45 @@ async fn serve_peer(
         match msg.payload {
                     Some(ControlPayload::Hello(h)) => {
                         let v2 = h.protocol_version >= 2;
-                        peer_protocol_v2.store(v2, Ordering::Release);
+                        let prev_v2 = peer_protocol_v2.swap(v2, Ordering::AcqRel);
                         peer_hw_cursor_passthrough
                             .store(v2 && h.supports_hw_cursor_passthrough, Ordering::Release);
                         if v2 && h.supports_hw_cursor_passthrough {
                             resend_cursor_flag.store(true, Ordering::Release);
                         }
+                        #[cfg(windows)]
+                        let picked_codec = {
+                            let viewer_codecs: Vec<qlink_win_codec::codec::VideoCodecKind> = h
+                                .codecs
+                                .iter()
+                                .filter_map(|&c| {
+                                    qlink_win_codec::codec::VideoCodecKind::from_wire_u8(c as u8)
+                                })
+                                .collect();
+                            let best = qlink_win_codec::codec::negotiate_best_codec(
+                                host_supported_hw_encoders(),
+                                &viewer_codecs,
+                            );
+                            let prev = negotiated_codec.swap(best.to_wire_u8(), Ordering::AcqRel);
+                            if prev != best.to_wire_u8() || prev_v2 != v2 {
+                                force_reconfig_flag.store(true, Ordering::Release);
+                            }
+                            best.label()
+                        };
+                        #[cfg(not(windows))]
+                        let picked_codec = {
+                            if prev_v2 != v2 {
+                                force_reconfig_flag.store(true, Ordering::Release);
+                            }
+                            "H264"
+                        };
                         force_idr_flag.store(true, Ordering::Release);
                         tracing::info!(
                             client = %h.client_version,
                             platform = %h.platform,
                             protocol_version = h.protocol_version,
+                            negotiated_codec = picked_codec,
+                            viewer_codecs = ?h.codecs,
                             hw_cursor = h.supports_hw_cursor_passthrough,
                             nv12_srv = h.supports_nv12_srv_shader,
                             fast_input_v2 = h.supports_fast_input_v2,
@@ -1481,6 +1537,389 @@ async fn serve_peer(
 }
 
 #[cfg(windows)]
+fn open_negotiated_video_encoder(
+    want_codec: qlink_win_codec::codec::VideoCodecKind,
+    enc_w: u32,
+    enc_h: u32,
+    cur_fps: u32,
+    bitrate_kbps: u32,
+    prefer_hw: bool,
+    dev: Option<&windows::Win32::Graphics::Direct3D11::ID3D11Device>,
+    allow_sw_fallback: bool,
+) -> anyhow::Result<(Box<dyn qlink_win_codec::codec::VideoEncoder>, u32)> {
+    use qlink_win_codec::codec::VideoCodecKind;
+    let mut fps_ladder = Vec::with_capacity(3);
+    fps_ladder.push(cur_fps);
+    if cur_fps > 120 {
+        fps_ladder.push(120);
+    }
+    if cur_fps > 60 {
+        fps_ladder.push(60);
+    }
+    let codecs_to_try: &[VideoCodecKind] = match want_codec {
+        VideoCodecKind::Av1 => &[VideoCodecKind::Av1, VideoCodecKind::Hevc, VideoCodecKind::H264],
+        VideoCodecKind::Hevc => &[VideoCodecKind::Hevc, VideoCodecKind::H264],
+        VideoCodecKind::H264 => &[VideoCodecKind::H264],
+    };
+    let mut last_err = anyhow::anyhow!("no suitable video encoder found");
+    for &codec in codecs_to_try {
+        for &candidate_fps in &fps_ladder {
+            let sw_ok = allow_sw_fallback && codec == VideoCodecKind::H264;
+            match qlink_win_codec::mf_h264::MfH264Encoder::new_for_codec_opts(
+                codec,
+                enc_w,
+                enc_h,
+                candidate_fps,
+                bitrate_kbps,
+                prefer_hw,
+                dev,
+                sw_ok,
+            ) {
+                Ok(enc) => {
+                    let applied_fps = enc.fps;
+                    return Ok((Box::new(enc), applied_fps));
+                }
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Phase 3A.3 (R12): Dedicated OS encode thread consuming from a 4-slot `VramInputRing`.
+/// Keeps Capture thread D3D11 immediate context lock `< 0.3ms` while overlapping GPU color
+/// conversion (`VideoProcessorBlt`, BT.709 Studio) and hardware encoding (`AV1/HEVC/H.264`).
+#[cfg(windows)]
+struct VramEncodeWorker {
+    ring: Arc<qlink_win_codec::vram_ring::VramInputRing>,
+    hdr_converter: qlink_win_codec::gpu_convert::GpuConverter,
+    stop_local: Arc<AtomicBool>,
+    needs_rebuild: Arc<AtomicBool>,
+    vram_fatal: Arc<AtomicBool>,
+    active_codec: qlink_win_codec::codec::VideoCodecKind,
+    active_is_hw: bool,
+    applied_fps: u32,
+    encoder_name: String,
+    zero_copy_active: bool,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl VramEncodeWorker {
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(
+        dev: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        src_w: u32,
+        src_h: u32,
+        enc_w: u32,
+        enc_h: u32,
+        cur_fps: u32,
+        bitrate_kbps: u32,
+        want_codec: qlink_win_codec::codec::VideoCodecKind,
+        v2_color: bool,
+        prefer_hw: bool,
+        allow_sw_fallback: bool,
+        video_q_tx: Arc<qlink_media::pipeline::FrameQueueTx<EncodedUnit>>,
+        stop_global: Arc<AtomicBool>,
+        force_idr: Arc<AtomicBool>,
+        target_bitrate: Arc<AtomicU32>,
+        stream_state_tx: watch::Sender<ActiveStreamState>,
+    ) -> anyhow::Result<Self> {
+        let color_mode = if v2_color {
+            qlink_win_codec::gpu_convert::ColorSpaceMode::Bt709Studio
+        } else {
+            qlink_win_codec::gpu_convert::ColorSpaceMode::Bt601Studio
+        };
+        let ring = qlink_win_codec::vram_ring::VramInputRing::new(dev, src_w, src_h)?;
+        let hdr_converter = qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
+            src_w,
+            src_h,
+            enc_w,
+            enc_h,
+            Some(dev),
+            color_mode,
+        )?;
+        let encode_gpu = qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
+            src_w,
+            src_h,
+            enc_w,
+            enc_h,
+            Some(dev),
+            color_mode,
+        )?;
+        let (mut encoder, applied_fps) = open_negotiated_video_encoder(
+            want_codec,
+            enc_w,
+            enc_h,
+            cur_fps,
+            bitrate_kbps,
+            prefer_hw,
+            Some(dev),
+            allow_sw_fallback,
+        )?;
+        let active_codec = encoder.codec();
+        let active_is_hw = encoder.is_hardware();
+        let encoder_name = encoder.name().to_string();
+        let zero_copy_active = encoder.is_zero_copy();
+        let init_state = ActiveStreamState {
+            fps: applied_fps.min(cur_fps),
+            bitrate_kbps,
+            width: enc_w,
+            height: enc_h,
+            encoder_name: encoder_name.clone(),
+            encoder_hw: active_is_hw,
+            codec_name: active_codec.label().to_string(),
+        };
+        if *stream_state_tx.borrow() != init_state {
+            let _ = stream_state_tx.send(init_state);
+        }
+
+        let stop_local = Arc::new(AtomicBool::new(false));
+        let needs_rebuild = Arc::new(AtomicBool::new(false));
+        let vram_fatal = Arc::new(AtomicBool::new(false));
+        let ring_for_enc = ring.clone();
+        let stop_local_for_enc = stop_local.clone();
+        let needs_rebuild_for_enc = needs_rebuild.clone();
+        let vram_fatal_for_enc = vram_fatal.clone();
+
+        let handle = std::thread::Builder::new()
+            .name("qlink-win-encode".into())
+            .spawn(move || {
+                qlink_win_codec::timer::boost_media_thread_priority();
+                let mut gpu_nv12 = Vec::new();
+                let mut wait_idr_after_drop = false;
+                let mut consecutive_encode_errors: u32 = 0;
+                let mut consecutive_empty_zero_copy: u32 = 0;
+                let mut last_bitrate = bitrate_kbps;
+                let mut last_bitrate_rebuild = Instant::now();
+
+                while !stop_global.load(Ordering::Relaxed)
+                    && !stop_local_for_enc.load(Ordering::Relaxed)
+                    && !video_q_tx.is_closed()
+                {
+                    let Some(slot) =
+                        ring_for_enc.acquire_latest_for_encode(Duration::from_millis(25))
+                    else {
+                        continue;
+                    };
+
+                    // Live bitrate check inside encode worker
+                    let new_br = target_bitrate.load(Ordering::Relaxed);
+                    if new_br != last_bitrate {
+                        let accepted = encoder.set_bitrate_kbps(new_br);
+                        let big_delta = last_bitrate > 0
+                            && (new_br.abs_diff(last_bitrate) * 100 / last_bitrate) >= 25;
+                        last_bitrate = new_br;
+                        if !accepted
+                            || (big_delta
+                                && last_bitrate_rebuild.elapsed() >= Duration::from_millis(1500))
+                        {
+                            last_bitrate_rebuild = Instant::now();
+                            needs_rebuild_for_enc.store(true, Ordering::Release);
+                        } else {
+                            let st = ActiveStreamState {
+                                fps: applied_fps.min(cur_fps),
+                                bitrate_kbps: new_br,
+                                width: enc_w,
+                                height: enc_h,
+                                encoder_name: encoder.name().to_string(),
+                                encoder_hw: encoder.is_hardware(),
+                                codec_name: encoder.codec().label().to_string(),
+                            };
+                            if *stream_state_tx.borrow() != st {
+                                let _ = stream_state_tx.send(st);
+                            }
+                        }
+                    }
+
+                    // Always clear `force_idr` (never short-circuit behind `slot.meta.force_idr`!)
+                    let cleared_idr = force_idr.swap(false, Ordering::AcqRel);
+                    let do_idr = slot.meta.force_idr || cleared_idr || wait_idr_after_drop;
+                    let capture_started = slot.meta.capture_started;
+                    let cap_delta_10us = slot.meta.cap_delta_10us;
+                    let extra_flags = slot.meta.extra_flags;
+                    let encode_started = Instant::now();
+
+                    let cursor_opt = if slot.meta.cursor_baked_needed {
+                        slot.meta
+                            .cursor_patch
+                            .as_ref()
+                            .map(|(x, y, w, h, buf)| (*x, *y, *w, *h, buf.as_slice()))
+                    } else {
+                        None
+                    };
+                    let nv12_res =
+                        encode_gpu.render_bgra_texture_to_nv12_surface(slot.texture(), cursor_opt);
+                    // Release VRAM input slot back to `Free` right after GPU VideoProcessorBlt is
+                    // submitted in-order on the D3D11 command queue!
+                    drop(slot);
+
+                    let encode_res = match nv12_res {
+                        Ok(nv12_tex) => {
+                            if encoder.is_zero_copy() {
+                                match encoder.encode_d3d11_texture(&nv12_tex, do_idr) {
+                                    Ok(pkts) => Ok(pkts),
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            error = %e,
+                                            encoder = %encoder.name(),
+                                            "Zero-copy D3D11 surface encode failed; falling back to compact NV12 readback"
+                                        );
+                                        encoder.disable_zero_copy();
+                                        match encode_gpu.readback_nv12_surface(&nv12_tex, &mut gpu_nv12)
+                                        {
+                                            Ok(()) => encoder.encode_nv12_buffer(&gpu_nv12, do_idr),
+                                            Err(re) => Err(re),
+                                        }
+                                    }
+                                }
+                            } else {
+                                match encode_gpu.readback_nv12_surface(&nv12_tex, &mut gpu_nv12) {
+                                    Ok(()) => encoder.encode_nv12_buffer(&gpu_nv12, do_idr),
+                                    Err(e) => Err(e),
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "GPU VideoProcessor render failed in async encode thread");
+                            vram_fatal_for_enc.store(true, Ordering::Release);
+                            Err(e)
+                        }
+                    };
+
+                    match encode_res {
+                        Ok(packets) => {
+                            let completed_at = Instant::now();
+                            let enc_delta_10us = qlink_proto::media::us_to_10us(
+                                completed_at
+                                    .saturating_duration_since(encode_started)
+                                    .as_micros() as u64,
+                            );
+                            let produced = !packets.is_empty();
+                            let wire_codec = encoder.codec().to_wire_u8();
+                            for pkt in packets {
+                                let keyframe = pkt.keyframe;
+                                if wait_idr_after_drop {
+                                    if !keyframe {
+                                        force_idr.store(true, Ordering::Release);
+                                        continue;
+                                    }
+                                    wait_idr_after_drop = false;
+                                }
+                                match video_q_tx.push(
+                                    EncodedUnit {
+                                        data: pkt.data,
+                                        codec: wire_codec,
+                                        keyframe,
+                                        completed_at,
+                                        capture_started,
+                                        cap_delta_10us,
+                                        enc_delta_10us,
+                                        extra_flags,
+                                    },
+                                    keyframe,
+                                ) {
+                                    qlink_media::pipeline::PushOutcome::Queued { .. } => {}
+                                    qlink_media::pipeline::PushOutcome::Closed => return,
+                                    qlink_media::pipeline::PushOutcome::Dropped => {
+                                        wait_idr_after_drop = true;
+                                        force_idr.store(true, Ordering::Release);
+                                    }
+                                }
+                            }
+                            if produced {
+                                consecutive_encode_errors = 0;
+                                consecutive_empty_zero_copy = 0;
+                            } else if encoder.is_zero_copy() {
+                                consecutive_empty_zero_copy =
+                                    consecutive_empty_zero_copy.saturating_add(1);
+                                if consecutive_empty_zero_copy >= 5 {
+                                    tracing::warn!(
+                                        encoder = %encoder.name(),
+                                        "Zero-copy encode produced 5 consecutive empty outputs; switching to compact NV12 readback"
+                                    );
+                                    encoder.disable_zero_copy();
+                                    consecutive_empty_zero_copy = 0;
+                                    force_idr.store(true, Ordering::Release);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            consecutive_encode_errors = consecutive_encode_errors.saturating_add(1);
+                            tracing::warn!(
+                                codec = encoder.codec().label(),
+                                error = %e,
+                                consecutive = consecutive_encode_errors,
+                                "Async VRAM encode frame error"
+                            );
+                            if consecutive_encode_errors >= 3 {
+                                let br_now = target_bitrate.load(Ordering::Relaxed);
+                                tracing::warn!(
+                                    "Async encoder failed 3x consecutively; falling back to software H.264 MFT"
+                                );
+                                if let Ok(fallback_enc) =
+                                    qlink_win_codec::mf_h264::MfH264Encoder::new(
+                                        enc_w, enc_h, cur_fps, br_now, false,
+                                    )
+                                {
+                                    let fb_fps = fallback_enc.fps.min(cur_fps);
+                                    let st = ActiveStreamState {
+                                        fps: fb_fps,
+                                        bitrate_kbps: br_now,
+                                        width: enc_w,
+                                        height: enc_h,
+                                        encoder_name: fallback_enc.name.clone(),
+                                        encoder_hw: fallback_enc.is_hardware,
+                                        codec_name: fallback_enc.codec.label().to_string(),
+                                    };
+                                    encoder = Box::new(fallback_enc);
+                                    last_bitrate = br_now;
+                                    consecutive_encode_errors = 0;
+                                    force_idr.store(true, Ordering::Release);
+                                    if *stream_state_tx.borrow() != st {
+                                        let _ = stream_state_tx.send(st);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            ring,
+            hdr_converter,
+            stop_local,
+            needs_rebuild,
+            vram_fatal,
+            active_codec,
+            active_is_hw,
+            applied_fps,
+            encoder_name,
+            zero_copy_active,
+            handle: Some(handle),
+        })
+    }
+
+    fn shutdown_and_join(&mut self) {
+        self.stop_local.store(true, Ordering::Release);
+        self.ring.shutdown();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for VramEncodeWorker {
+    fn drop(&mut self) {
+        self.shutdown_and_join();
+    }
+}
+
+#[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn run_win_capture_encode_loop(
     cfg: StreamConfig,
@@ -1501,12 +1940,19 @@ fn run_win_capture_encode_loop(
     peer_hw_cursor_passthrough: Arc<AtomicBool>,
     hw_cursor_omitted_active: Arc<AtomicBool>,
     resend_cursor_flag: Arc<AtomicBool>,
+    negotiated_codec: Arc<AtomicU8>,
+    peer_protocol_v2: Arc<AtomicBool>,
     cursor_tx: mpsc::Sender<qlink_proto::control::CursorShape>,
     stream_state_tx: watch::Sender<ActiveStreamState>,
 ) {
+    use qlink_win_codec::codec::VideoCodecKind;
+    use qlink_win_codec::gpu_convert::ColorSpaceMode;
+
     let startup_started = Instant::now();
     qlink_win_codec::timer::boost_media_thread_priority();
     let waiter = qlink_win_codec::timer::HiResWaiter::new();
+    let video_q_tx = Arc::new(video_q_tx);
+
     // Declared before capture resources so their handles are dropped before desktop restoration.
     let mut input_desktop = desktop::InputDesktop::new().map_err(|e| {
         tracing::warn!(error = %e, "Input desktop binding unavailable; keeping current desktop");
@@ -1540,61 +1986,120 @@ fn run_win_capture_encode_loop(
         user_scale_pct.load(Ordering::Relaxed),
     );
     let mut enc_fps = target_fps.load(Ordering::Relaxed).clamp(5, 144);
-    let mut gpu_converter = qlink_win_codec::gpu_convert::GpuConverter::new(
-        src_w,
-        src_h,
-        enc_w,
-        enc_h,
-        capturer.d3d11_device(),
-    )
-    .ok();
-    let shared_dev = capturer
-        .d3d11_device()
-        .or_else(|| gpu_converter.as_ref().map(|g| g.device()));
     let init_br = target_bitrate.load(Ordering::Relaxed);
-    let mut encoder = match qlink_win_codec::mf_h264::MfH264Encoder::new_with_device(
-        enc_w,
-        enc_h,
-        enc_fps,
-        init_br,
-        cfg.prefer_hw,
-        shared_dev,
-    ) {
-        Ok(e) => e,
-        Err(e) => {
-            tracing::error!(error = %e, "Failed to initialize H.264 encoder");
-            return;
+    let mut active_codec = VideoCodecKind::from_wire_u8(negotiated_codec.load(Ordering::Acquire))
+        .unwrap_or(VideoCodecKind::H264);
+    let mut active_v2_color = peer_protocol_v2.load(Ordering::Acquire);
+
+    // Primary Path (Phase 3A.3 R12): Dual-thread 4-slot VramInputRing + async Encode Worker
+    // whenever DXGI or WGC capture exposes a D3D11 device!
+    let mut vram_worker: Option<VramEncodeWorker> = capturer.d3d11_device().and_then(|dev| {
+        match VramEncodeWorker::spawn(
+            dev,
+            src_w,
+            src_h,
+            enc_w,
+            enc_h,
+            enc_fps,
+            init_br,
+            active_codec,
+            active_v2_color,
+            cfg.prefer_hw,
+            true,
+            video_q_tx.clone(),
+            stop.clone(),
+            force_idr.clone(),
+            target_bitrate.clone(),
+            stream_state_tx.clone(),
+        ) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to start dual-thread VramEncodeWorker; falling back to single-thread loop");
+                None
+            }
         }
-    };
-    let publish_stream_state = |enc: &qlink_win_codec::mf_h264::MfH264Encoder,
-                                actual_fps: u32,
-                                actual_br: u32,
-                                w: u32,
-                                h: u32| {
+    });
+
+    // Fallback Path (GDI or VRAM worker unavailable): single-thread GpuConverter + VideoEncoder
+    let mut fallback_gpu: Option<qlink_win_codec::gpu_convert::GpuConverter> = None;
+    let mut fallback_encoder: Option<Box<dyn qlink_win_codec::codec::VideoEncoder>> = None;
+    let mut fallback_applied_fps = enc_fps;
+
+    let publish_fallback_state = |enc: &dyn qlink_win_codec::codec::VideoEncoder,
+                                  actual_fps: u32,
+                                  actual_br: u32,
+                                  w: u32,
+                                  h: u32| {
         let next = ActiveStreamState {
             fps: actual_fps,
             bitrate_kbps: actual_br,
             width: w,
             height: h,
-            encoder_name: enc.name.clone(),
-            encoder_hw: enc.is_hardware,
+            encoder_name: enc.name().to_string(),
+            encoder_hw: enc.is_hardware(),
+            codec_name: enc.codec().label().to_string(),
         };
         if *stream_state_tx.borrow() != next {
             let _ = stream_state_tx.send(next);
         }
     };
-    publish_stream_state(&encoder, enc_fps, init_br, enc_w, enc_h);
-    tracing::info!(
-        capture = format!("{src_w}x{src_h}@({}, {})", cur_rect.0, cur_rect.1),
-        encode = format!("{enc_w}x{enc_h}@{enc_fps}fps"),
-        capture_mode = capturer.mode_label(),
-        encoder = %encoder.name,
-        hw = encoder.is_hardware,
-        zero_copy = encoder.d3d11_zero_copy && gpu_converter.is_some(),
-        capture_open_ms,
-        encoder_open_ms = startup_started.elapsed().as_secs_f64() * 1000.0 - capture_open_ms,
-        "Live H.264 capture->encode loop started"
-    );
+
+    if vram_worker.is_none() {
+        let color_mode = if active_v2_color {
+            ColorSpaceMode::Bt709Studio
+        } else {
+            ColorSpaceMode::Bt601Studio
+        };
+        fallback_gpu = qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
+            src_w,
+            src_h,
+            enc_w,
+            enc_h,
+            capturer.d3d11_device(),
+            color_mode,
+        )
+        .ok();
+        let shared_dev = capturer
+            .d3d11_device()
+            .or_else(|| fallback_gpu.as_ref().map(|g| g.device()));
+        match open_negotiated_video_encoder(
+            active_codec,
+            enc_w,
+            enc_h,
+            enc_fps,
+            init_br,
+            cfg.prefer_hw,
+            shared_dev,
+            true,
+        ) {
+            Ok((enc, afps)) => {
+                fallback_applied_fps = afps;
+                active_codec = enc.codec();
+                publish_fallback_state(enc.as_ref(), afps.min(enc_fps), init_br, enc_w, enc_h);
+                fallback_encoder = Some(enc);
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "Failed to initialize fallback video encoder");
+                return;
+            }
+        }
+    } else if let Some(ref w) = vram_worker {
+        active_codec = w.active_codec;
+        tracing::info!(
+            capture = format!("{src_w}x{src_h}@({}, {})", cur_rect.0, cur_rect.1),
+            encode = format!("{enc_w}x{enc_h}@{}fps", w.applied_fps),
+            capture_mode = capturer.mode_label(),
+            codec = w.active_codec.label(),
+            encoder = %w.encoder_name,
+            hw = w.active_is_hw,
+            zero_copy = w.zero_copy_active,
+            vram_ring_slots = w.ring.slot_count(),
+            capture_open_ms,
+            encoder_open_ms = startup_started.elapsed().as_secs_f64() * 1000.0 - capture_open_ms,
+            "Phase 3A dual-thread 4-slot VRAM Ring capture->encode pipeline started"
+        );
+    }
+
     let mut gpu_nv12 = Vec::new();
     let mut last_bitrate = init_br;
     let mut last_frame: Option<capture::CapturedFrame> = None;
@@ -1604,44 +2109,124 @@ fn run_win_capture_encode_loop(
     let mut cadence = qlink_media::pipeline::FrameCadence::new(Instant::now());
     let mut consecutive_encode_errors: u32 = 0;
     let mut consecutive_empty_zero_copy: u32 = 0;
-    let mut failed_reconfig: Option<(u32, u32, u32)> = None;
+    let mut failed_reconfig: Option<(u32, u32, u32, u8, bool)> = None;
     let mut need_bitrate_reconfig = false;
     let mut last_bitrate_rebuild = Instant::now() - Duration::from_secs(5);
     let mut hdr_vram_disabled = false;
-
-    let rebuild_gpu_and_encoder = |cap: &capture::WinCapturer,
-                                   sw: u32,
-                                   sh: u32,
-                                   ew: u32,
-                                   eh: u32,
-                                   fps: u32,
-                                   br: u32,
-                                   prefer_hw: bool| {
-        let gpu = qlink_win_codec::gpu_convert::GpuConverter::new(
-            sw,
-            sh,
-            ew,
-            eh,
-            cap.d3d11_device(),
-        )
-        .ok();
-        let dev = cap
-            .d3d11_device()
-            .or_else(|| gpu.as_ref().map(|g| g.device()));
-        let enc = qlink_win_codec::mf_h264::MfH264Encoder::new_with_device(
-            ew, eh, fps, br, prefer_hw, dev,
-        );
-        (gpu, enc)
-    };
-
     let mut wait_idr_after_drop = false;
     let mut dxgi_retry_interval = Duration::from_secs(3);
     let mut last_gdi_res_check = Instant::now();
 
+    let rebuild_pipeline = |cap: &capture::WinCapturer,
+                            sw: u32,
+                            sh: u32,
+                            ew: u32,
+                            eh: u32,
+                            fps: u32,
+                            br: u32,
+                            want_codec: VideoCodecKind,
+                            v2_color: bool,
+                            allow_sw_fallback: bool,
+                            vram_disabled: bool,
+                            vram_worker: &mut Option<VramEncodeWorker>,
+                            fallback_gpu: &mut Option<qlink_win_codec::gpu_convert::GpuConverter>,
+                            fallback_encoder: &mut Option<Box<dyn qlink_win_codec::codec::VideoEncoder>>,
+                            fallback_applied_fps: &mut u32| -> bool {
+        if let Some(mut old_w) = vram_worker.take() {
+            old_w.shutdown_and_join();
+        }
+        *fallback_encoder = None;
+        *fallback_gpu = None;
+
+        if !vram_disabled {
+            if let Some(dev) = cap.d3d11_device() {
+                match VramEncodeWorker::spawn(
+                    dev,
+                    sw,
+                    sh,
+                    ew,
+                    eh,
+                    fps,
+                    br,
+                    want_codec,
+                    v2_color,
+                    cfg.prefer_hw,
+                    allow_sw_fallback,
+                    video_q_tx.clone(),
+                    stop.clone(),
+                    force_idr.clone(),
+                    target_bitrate.clone(),
+                    stream_state_tx.clone(),
+                ) {
+                    Ok(w) => {
+                        *vram_worker = Some(w);
+                        return true;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "VramEncodeWorker rebuild failed; trying single-thread fallback");
+                    }
+                }
+            }
+        }
+        let color_mode = if v2_color {
+            ColorSpaceMode::Bt709Studio
+        } else {
+            ColorSpaceMode::Bt601Studio
+        };
+        if !vram_disabled {
+            *fallback_gpu = qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
+                sw,
+                sh,
+                ew,
+                eh,
+                cap.d3d11_device(),
+                color_mode,
+            )
+            .ok();
+        }
+        let dev = cap
+            .d3d11_device()
+            .or_else(|| fallback_gpu.as_ref().map(|g| g.device()));
+        match open_negotiated_video_encoder(
+            want_codec,
+            ew,
+            eh,
+            fps,
+            br,
+            cfg.prefer_hw,
+            dev,
+            allow_sw_fallback,
+        ) {
+            Ok((enc, afps)) => {
+                *fallback_applied_fps = afps;
+                publish_fallback_state(enc.as_ref(), afps.min(fps), br, ew, eh);
+                *fallback_encoder = Some(enc);
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Fallback encoder rebuild failed");
+                false
+            }
+        }
+    };
+
     while !stop.load(Ordering::Relaxed) && !video_q_tx.is_closed() {
         let want_disp = target_display.load(Ordering::Relaxed);
         let cur_fps = target_fps.load(Ordering::Relaxed).clamp(5, 144);
+        let want_codec = VideoCodecKind::from_wire_u8(negotiated_codec.load(Ordering::Acquire))
+            .unwrap_or(VideoCodecKind::H264);
+        let want_v2_color = peer_protocol_v2.load(Ordering::Acquire);
         let mut capturer_replaced = false;
+
+        if let Some(ref w) = vram_worker {
+            if w.vram_fatal.load(Ordering::Acquire) {
+                hdr_vram_disabled = true;
+                need_bitrate_reconfig = true;
+            }
+            if w.needs_rebuild.swap(false, Ordering::AcqRel) {
+                need_bitrate_reconfig = true;
+            }
+        }
 
         if want_disp != active_disp || reload_capture.swap(false, Ordering::AcqRel) {
             dxgi_retry_interval = Duration::from_secs(3);
@@ -1651,9 +2236,6 @@ fn run_win_capture_encode_loop(
                 capturer_replaced = true;
             }
         } else if capturer.is_gdi() && last_dxgi_retry.elapsed() >= dxgi_retry_interval {
-            // Refresh desktop binding first so unlocking Windows / dismissing UAC lets DXGI reopen,
-            // with exponential backoff (3s -> 10s -> 30s -> 60s) so hybrid-GPU laptops with permanent
-            // DXGI_ERROR_UNSUPPORTED never freeze 150ms every 3 seconds probing D3D11!
             last_dxgi_retry = Instant::now();
             if let Some(binding) = input_desktop.as_mut() {
                 let _ = binding.refresh();
@@ -1686,7 +2268,6 @@ fn run_win_capture_encode_loop(
         } else if capturer.is_gdi() && last_gdi_res_check.elapsed() >= Duration::from_secs(3) {
             last_gdi_res_check = Instant::now();
             if let Some((rx, ry, rw, rh)) = capture::GdiCapturer::query_display_rect(active_disp) {
-                // Lightweight local resolution change detection while in GDI mode (no D3D11 churn!)
                 if (rx, ry, rw as u32, rh as u32) != cur_rect {
                     if let Ok(new_gdi) = capture::GdiCapturer::open_display(active_disp) {
                         dxgi_retry_interval = Duration::from_secs(3);
@@ -1716,7 +2297,7 @@ fn run_win_capture_encode_loop(
                 user_scale_pct.load(Ordering::Acquire),
             );
             let br_now = target_bitrate.load(Ordering::Relaxed);
-            let (new_gpu, new_enc) = rebuild_gpu_and_encoder(
+            if rebuild_pipeline(
                 &capturer,
                 cur_rect.2,
                 cur_rect.3,
@@ -1724,28 +2305,30 @@ fn run_win_capture_encode_loop(
                 new_eh,
                 cur_fps,
                 br_now,
-                cfg.prefer_hw,
-            );
-            gpu_converter = new_gpu;
-            if let Ok(enc) = new_enc {
-                encoder = enc;
+                want_codec,
+                want_v2_color,
+                true,
+                hdr_vram_disabled,
+                &mut vram_worker,
+                &mut fallback_gpu,
+                &mut fallback_encoder,
+                &mut fallback_applied_fps,
+            ) {
                 enc_w = new_ew;
                 enc_h = new_eh;
                 enc_fps = cur_fps;
+                active_codec = want_codec;
+                active_v2_color = want_v2_color;
                 last_bitrate = br_now;
                 consecutive_encode_errors = 0;
-                publish_stream_state(&encoder, enc_fps, last_bitrate, enc_w, enc_h);
             }
             force_idr.store(true, Ordering::Release);
         }
 
-        // Smooth encoder-only resize, FPS resync, or bitrate-rebuild (zero DXGI/GDI capture teardown!)
+        // Smooth encoder-only resize, FPS resync, codec switch, color-space switch, or bitrate-rebuild
         let explicit_reconfig = force_reconfig.swap(false, Ordering::AcqRel);
         if explicit_reconfig {
             failed_reconfig = None;
-            // Hardware MFTs (notably NVIDIA H.264 MFT) return S_OK on runtime ICodecAPI bitrate changes
-            // yet keep encoding at the old bitrate! Force an instant (~20ms) GPU encoder rebuild on
-            // explicit user bitrate changes so Smooth / HD / Original presets ALWAYS take effect!
             if target_bitrate.load(Ordering::Relaxed) != last_bitrate {
                 need_bitrate_reconfig = true;
             }
@@ -1757,123 +2340,90 @@ fn run_win_capture_encode_loop(
             max_encode_h.load(Ordering::Acquire),
             user_scale_pct.load(Ordering::Acquire),
         );
-        let desired_cfg = (want_ew, want_eh, cur_fps);
-        if (((want_ew, want_eh) != (enc_w, enc_h) || cur_fps != enc_fps)
-            && failed_reconfig != Some(desired_cfg))
-            || need_bitrate_reconfig
-        {
-            let was_bitrate_only = need_bitrate_reconfig
-                && (want_ew, want_eh) == (enc_w, enc_h)
-                && cur_fps == enc_fps;
+        let desired_cfg = (want_ew, want_eh, cur_fps, want_codec.to_wire_u8(), want_v2_color);
+        let need_cfg_change = (want_ew, want_eh) != (enc_w, enc_h)
+            || cur_fps != enc_fps
+            || want_codec != active_codec
+            || want_v2_color != active_v2_color;
+        if (need_cfg_change && failed_reconfig != Some(desired_cfg)) || need_bitrate_reconfig {
+            let was_bitrate_only = need_bitrate_reconfig && !need_cfg_change;
             need_bitrate_reconfig = false;
-            if !hdr_vram_disabled {
-                let need_gpu_resize = gpu_converter
-                    .as_ref()
-                    .is_none_or(|g| g.dimensions != (cur_rect.2, cur_rect.3, want_ew, want_eh));
-                if need_gpu_resize {
-                    gpu_converter = qlink_win_codec::gpu_convert::GpuConverter::new(
-                        cur_rect.2,
-                        cur_rect.3,
-                        want_ew,
-                        want_eh,
-                        capturer.d3d11_device(),
-                    )
-                    .ok();
-                }
-            }
-            let dev = capturer
-                .d3d11_device()
-                .or_else(|| gpu_converter.as_ref().map(|g| g.device()));
             let br_now = target_bitrate.load(Ordering::Relaxed);
-            // If a hardware encoder is active, NEVER silently degrade to a 20fps CPU software MFT
-            // just because 4K@144fps exceeded the GPU's H.264 Level cap: step down FPS on GPU first!
-            let keep_hw_only = cfg.prefer_hw && encoder.is_hardware;
-            let mut fps_ladder = Vec::with_capacity(3);
-            fps_ladder.push(cur_fps);
-            if cur_fps > 120 {
-                fps_ladder.push(120);
-            }
-            if cur_fps > 60 {
-                fps_ladder.push(60);
-            }
-            let mut try_enc: anyhow::Result<qlink_win_codec::mf_h264::MfH264Encoder> =
-                Err(anyhow::anyhow!("encoder reconfigure failed"));
-            for &candidate_fps in &fps_ladder {
-                match qlink_win_codec::mf_h264::MfH264Encoder::new_with_device_opts(
-                    want_ew,
-                    want_eh,
-                    candidate_fps,
-                    br_now,
-                    cfg.prefer_hw,
-                    dev,
-                    !keep_hw_only,
-                ) {
-                    Ok(enc) => {
-                        try_enc = Ok(enc);
-                        break;
-                    }
-                    Err(e) => {
-                        try_enc = Err(e);
-                    }
-                }
-            }
-            match try_enc {
-                Ok(new_enc) => {
-                    let applied_fps = new_enc.fps;
-                    tracing::info!(
-                        encode = format!("{want_ew}x{want_eh}@{applied_fps}fps (requested {cur_fps}fps, {br_now}kbps)"),
-                        encoder = %new_enc.name,
-                        hw = new_enc.is_hardware,
-                        zero_copy = new_enc.d3d11_zero_copy && gpu_converter.is_some(),
-                        "Reconfigured H.264 encoder for live quality/FPS change"
-                    );
-                    encoder = new_enc;
-                    enc_w = want_ew;
-                    enc_h = want_eh;
-                    // Track requested cur_fps so we don't spin reconfiguring when GPU caps metadata at 60fps
-                    enc_fps = cur_fps;
-                    last_bitrate = br_now;
-                    last_bitrate_rebuild = Instant::now();
-                    failed_reconfig = None;
-                    consecutive_encode_errors = 0;
-                    consecutive_empty_zero_copy = 0;
-                    force_idr.store(true, Ordering::Release);
-                    publish_stream_state(&encoder, applied_fps.min(cur_fps), br_now, enc_w, enc_h);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        target = format!("{want_ew}x{want_eh}@{cur_fps}fps"),
-                        "Encoder live reconfigure rejected; keeping active encoder"
-                    );
-                    if !was_bitrate_only {
-                        failed_reconfig = Some(desired_cfg);
-                    }
-                }
+            let keep_hw_only = cfg.prefer_hw
+                && vram_worker
+                    .as_ref()
+                    .map(|w| w.active_is_hw)
+                    .or_else(|| fallback_encoder.as_ref().map(|e| e.is_hardware()))
+                    .unwrap_or(false)
+                && want_codec == active_codec;
+            if rebuild_pipeline(
+                &capturer,
+                cur_rect.2,
+                cur_rect.3,
+                want_ew,
+                want_eh,
+                cur_fps,
+                br_now,
+                want_codec,
+                want_v2_color,
+                !keep_hw_only,
+                hdr_vram_disabled,
+                &mut vram_worker,
+                &mut fallback_gpu,
+                &mut fallback_encoder,
+                &mut fallback_applied_fps,
+            ) {
+                enc_w = want_ew;
+                enc_h = want_eh;
+                enc_fps = cur_fps;
+                active_codec = want_codec;
+                active_v2_color = want_v2_color;
+                last_bitrate = br_now;
+                last_bitrate_rebuild = Instant::now();
+                failed_reconfig = None;
+                consecutive_encode_errors = 0;
+                consecutive_empty_zero_copy = 0;
+                force_idr.store(true, Ordering::Release);
+                tracing::info!(
+                    encode = format!("{enc_w}x{enc_h}@{enc_fps}fps ({br_now}kbps)"),
+                    codec = want_codec.label(),
+                    v2_bt709 = active_v2_color,
+                    dual_thread = vram_worker.is_some(),
+                    "Reconfigured Phase 3A video pipeline for live codec/quality/FPS change"
+                );
+            } else if !was_bitrate_only {
+                failed_reconfig = Some(desired_cfg);
             }
         }
 
         let frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(cur_fps));
-        let new_br = target_bitrate.load(Ordering::Relaxed);
-        if new_br != last_bitrate {
-            let accepted = encoder.set_bitrate_kbps(new_br);
-            let big_delta = last_bitrate > 0
-                && (new_br.abs_diff(last_bitrate) * 100 / last_bitrate) >= 25;
-            last_bitrate = new_br;
-            // NVIDIA/AMD/Intel hardware MFTs often return S_OK on runtime ICodecAPI bitrate calls
-            // without actually changing real wire Mbps. When Governor shifts bitrate >=25% (rate-limited
-            // to >=1.5s) or ICodecAPI rejects the change, smoothly rebuild the encoder (~20ms) so
-            // congestion backoff & ramp-up genuinely take effect!
-            if !accepted || (big_delta && last_bitrate_rebuild.elapsed() >= Duration::from_millis(1500)) {
-                need_bitrate_reconfig = true;
-            } else {
-                publish_stream_state(&encoder, encoder.fps.min(cur_fps), new_br, enc_w, enc_h);
+        if vram_worker.is_none() {
+            let new_br = target_bitrate.load(Ordering::Relaxed);
+            if new_br != last_bitrate {
+                if let Some(ref enc) = fallback_encoder {
+                    let accepted = enc.set_bitrate_kbps(new_br);
+                    let big_delta = last_bitrate > 0
+                        && (new_br.abs_diff(last_bitrate) * 100 / last_bitrate) >= 25;
+                    last_bitrate = new_br;
+                    if !accepted
+                        || (big_delta
+                            && last_bitrate_rebuild.elapsed() >= Duration::from_millis(1500))
+                    {
+                        need_bitrate_reconfig = true;
+                    } else {
+                        publish_fallback_state(
+                            enc.as_ref(),
+                            fallback_applied_fps.min(cur_fps),
+                            new_br,
+                            enc_w,
+                            enc_h,
+                        );
+                    }
+                }
             }
         }
 
-        // VSync-aligned DXGI pacing: wake 2ms early before `AcquireNextFrame` so the kernel blocks
-        // cleanly and delivers each DWM frame at the exact VSync microsecond (zero 60Hz beat-slip!).
-        // GDI has no VSync wait so it sleeps the full cadence interval.
+        // VSync-aligned DXGI pacing: wake 2ms early before `AcquireNextFrame`
         let delay = cadence.delay(Instant::now());
         if !delay.is_zero() {
             let sleep_dur = if !capturer.is_gdi() && cur_fps >= 45 {
@@ -1886,125 +2436,218 @@ fn run_win_capture_encode_loop(
             }
         }
         let capture_started = Instant::now();
-        // Shorter DXGI poll timeout (<= 8ms) ensures forced IDRs, cursor moves & bitrate changes respond fast.
         let wait_ms = frame_interval.as_millis().clamp(1, 8) as u32;
 
-        // Fast Path: VRAM-resident capture (DXGI or WGC) -> VideoProcessor NV12 -> Zero-Copy NVENC/AMF/QSV encode
-        let mut used_vram_path = false;
-        let captured = match (&mut capturer, gpu_converter.as_ref()) {
-            (cap @ (capture::WinCapturer::Dxgi(_) | capture::WinCapturer::Wgc(_)), Some(gpu)) => {
-                used_vram_path = true;
-                let vram_res = match cap {
-                    capture::WinCapturer::Dxgi(dxgi) => dxgi.acquire_to_gpu(wait_ms, gpu),
-                    capture::WinCapturer::Wgc(wgc) => wgc.acquire_to_gpu(wait_ms, gpu),
-                    capture::WinCapturer::Gdi(_) => unreachable!(),
-                };
-                match vram_res {
-                    Ok(capture::DxgiAcquireOutcome::Updated) => true,
-                    Ok(capture::DxgiAcquireOutcome::PointerOnly) => false,
-                    Ok(capture::DxgiAcquireOutcome::Timeout) => {
-                        // Static desktop first-frame seed: grab one GDI snapshot so mobile receives
-                        // its initial IDR in <50ms instead of waiting indefinitely for DWM repaint.
-                        if !gpu.has_desktop_frame() {
-                            if let Ok(mut gdi) = capture::GdiCapturer::open_display(active_disp) {
-                                if let Ok(seed) = gdi.capture() {
-                                    gpu.upload_desktop_bgra(&seed.bgra, seed.stride).is_ok()
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
+        // Cursor polling & R7 hardware cursor passthrough gate (runs on Capture thread)
+        let cursor_changed = cursor_overlay.poll();
+        if resend_cursor_flag.swap(false, Ordering::AcqRel) {
+            cursor_overlay.force_resend_shape();
+        }
+        if let Some(shape) = cursor_overlay.take_shape_update() {
+            let _ = cursor_tx.try_send(shape);
+        }
+        let draw_cursor = show_native_cursor.load(Ordering::Relaxed);
+        let hw_cursor_omit = draw_cursor
+            && peer_hw_cursor_passthrough.load(Ordering::Acquire)
+            && capturer.supports_cursor_omission()
+            && cursor_overlay.cursor_eligible_for_hw_passthrough();
+        hw_cursor_omitted_active.store(hw_cursor_omit, Ordering::Release);
+        let bake_cursor = draw_cursor && !hw_cursor_omit;
+        let extra_flags = if hw_cursor_omit {
+            qlink_proto::media::FLAG_CURSOR_OMITTED
+        } else {
+            0
+        };
+
+        // =========================================================================
+        // PRIMARY PATH (Phase 3A.3 R12): Dual-Thread 4-Slot VRAM Input Ring!
+        // Capture thread holds D3D11 lock < 0.3ms and returns immediately to VSync!
+        // =========================================================================
+        if let (cap @ (capture::WinCapturer::Dxgi(_) | capture::WinCapturer::Wgc(_)), Some(ref worker)) =
+            (&mut capturer, &vram_worker)
+        {
+            let cursor_patch = if bake_cursor {
+                cursor_overlay
+                    .current_cursor_for_monitor(cur_rect.0, cur_rect.1)
+                    .map(|(x, y, w, h, buf)| (x, y, w, h, buf.to_vec()))
+            } else {
+                None
+            };
+            let want_idr = force_idr.load(Ordering::Acquire);
+            let meta = qlink_win_codec::vram_ring::CapturedSlotMeta {
+                capture_started,
+                cap_delta_10us: 0,
+                extra_flags,
+                hdr_tonemapped: false,
+                cursor_baked_needed: bake_cursor,
+                cursor_patch: cursor_patch.clone(),
+                force_idr: want_idr,
+            };
+            let vram_res = match cap {
+                capture::WinCapturer::Dxgi(dxgi) => {
+                    dxgi.acquire_to_vram_ring(wait_ms, &worker.ring, &worker.hdr_converter, meta)
+                }
+                capture::WinCapturer::Wgc(wgc) => {
+                    wgc.acquire_to_vram_ring(wait_ms, &worker.ring, &worker.hdr_converter, meta)
+                }
+                capture::WinCapturer::Gdi(_) => unreachable!(),
+            };
+            let cap_delta_10us = qlink_proto::media::us_to_10us(
+                capture_started.elapsed().as_micros() as u64,
+            );
+            match vram_res {
+                Ok(capture::DxgiAcquireOutcome::Updated) => {
+                    cadence.started(capture_started, frame_interval);
+                    last_emit = Instant::now();
+                    continue;
+                }
+                Ok(capture::DxgiAcquireOutcome::PointerOnly) => {
+                    let keepalive_due = last_emit.elapsed() >= Duration::from_millis(333);
+                    if (cursor_changed && bake_cursor) || want_idr || keepalive_due {
+                        let reemit_meta = qlink_win_codec::vram_ring::CapturedSlotMeta {
+                            capture_started,
+                            cap_delta_10us,
+                            extra_flags,
+                            hdr_tonemapped: false,
+                            cursor_baked_needed: bake_cursor,
+                            cursor_patch,
+                            force_idr: want_idr,
+                        };
+                        if worker.ring.republish_last(reemit_meta) {
+                            cadence.started(capture_started, frame_interval);
+                            last_emit = Instant::now();
                         }
                     }
-                    Err(e) => {
-                        let err_msg = e.to_string();
-                        if err_msg.contains("not BGRA8-compatible") {
-                            // Windows HDR 10-bit desktop surface: disable VRAM CopyResource once instead
-                            // of entering a 120ms/frame DXGI reopen storm (<8 FPS)!
-                            tracing::warn!(error = %err_msg, "HDR/non-BGRA8 DXGI surface detected; switching to compatible capture path");
-                            gpu_converter = None;
-                            hdr_vram_disabled = true;
-                            encoder.disable_zero_copy();
-                            continue;
-                        }
-                        tracing::warn!(error = %err_msg, "DXGI VRAM capture interrupted; reopening desktop capture");
-                        if let Some(binding) = input_desktop.as_mut() {
-                            if let Err(e) = binding.refresh() {
-                                tracing::warn!(error = %e, "Input desktop refresh denied/unavailable");
-                            }
-                        } else {
-                            input_desktop = desktop::InputDesktop::new().ok();
-                        }
-                        // Phase 1.4 Fullscreen Exclusive Games: rapid 10ms -> 20ms -> 40ms DXGI reopen
-                        // before falling back to WGC/GDI so fullscreen mode switches recover in milliseconds!
-                        let mut reopened: Option<capture::WinCapturer> = None;
-                        if err_msg.contains("DXGI_ERROR_ACCESS_LOST") {
-                            for delay_ms in [10u64, 20, 40] {
-                                waiter.sleep_for(Duration::from_millis(delay_ms));
-                                if let Ok(dxgi) = capture::DxgiCapturer::open(active_disp) {
-                                    tracing::info!(
-                                        delay_ms,
-                                        adapter = %dxgi.adapter_name,
-                                        "Fast-recovered DXGI capture after DXGI_ERROR_ACCESS_LOST"
-                                    );
-                                    reopened = Some(capture::WinCapturer::Dxgi(dxgi));
-                                    break;
+                    continue;
+                }
+                Ok(capture::DxgiAcquireOutcome::Timeout) => {
+                    if !worker.ring.has_published_frame() {
+                        if let Ok(mut gdi) = capture::GdiCapturer::open_display(active_disp) {
+                            if let Ok(seed) = gdi.capture() {
+                                let seed_meta = qlink_win_codec::vram_ring::CapturedSlotMeta {
+                                    capture_started,
+                                    cap_delta_10us,
+                                    extra_flags,
+                                    hdr_tonemapped: false,
+                                    cursor_baked_needed: bake_cursor,
+                                    cursor_patch,
+                                    force_idr: true,
+                                };
+                                if worker
+                                    .ring
+                                    .publish_bgra_cpu_seed(&seed.bgra, seed.stride, seed_meta)
+                                    .is_ok()
+                                {
+                                    cadence.started(capture_started, frame_interval);
+                                    last_emit = Instant::now();
                                 }
                             }
-                        } else {
-                            waiter.sleep_for(Duration::from_millis(80));
                         }
-                        if reopened.is_none() {
-                            reopened = capture::WinCapturer::open(active_disp).ok();
-                        }
-                        if let Some(new_cap) = reopened {
-                            capturer = new_cap;
-                            update_capture_label(&capturer);
-                            cur_rect = capturer.rect();
-                            if let Ok(mut g) = active_monitor_rect.lock() {
-                                *g = cur_rect;
+                    } else {
+                        let keepalive_due = last_emit.elapsed() >= Duration::from_millis(333);
+                        if (cursor_changed && bake_cursor) || want_idr || keepalive_due {
+                            let reemit_meta = qlink_win_codec::vram_ring::CapturedSlotMeta {
+                                capture_started,
+                                cap_delta_10us,
+                                extra_flags,
+                                hdr_tonemapped: false,
+                                cursor_baked_needed: bake_cursor,
+                                cursor_patch,
+                                force_idr: want_idr,
+                            };
+                            if worker.ring.republish_last(reemit_meta) {
+                                cadence.started(capture_started, frame_interval);
+                                last_emit = Instant::now();
                             }
-                            last_frame = None;
-                            hdr_vram_disabled = false;
-                            let (new_ew, new_eh) = compute_scaled_dimensions(
-                                cur_rect.2,
-                                cur_rect.3,
-                                max_encode_w.load(Ordering::Acquire),
-                                max_encode_h.load(Ordering::Acquire),
-                                user_scale_pct.load(Ordering::Acquire),
-                            );
-                            let br_now = target_bitrate.load(Ordering::Relaxed);
-                            let (new_gpu, new_enc) = rebuild_gpu_and_encoder(
-                                &capturer,
-                                cur_rect.2,
-                                cur_rect.3,
-                                new_ew,
-                                new_eh,
-                                cur_fps,
-                                br_now,
-                                cfg.prefer_hw,
-                            );
-                            gpu_converter = new_gpu;
-                            if let Ok(enc) = new_enc {
-                                encoder = enc;
-                                enc_w = new_ew;
-                                enc_h = new_eh;
-                                enc_fps = cur_fps;
-                                last_bitrate = br_now;
-                                consecutive_encode_errors = 0;
-                                publish_stream_state(&encoder, enc_fps, last_bitrate, enc_w, enc_h);
-                            }
-                            force_idr.store(true, Ordering::Release);
                         }
-                        continue;
                     }
+                    continue;
+                }
+                Err(e) => {
+                    let err_msg = e.to_string();
+                    tracing::warn!(error = %err_msg, "DXGI/WGC VRAM ring capture interrupted; reopening desktop capture");
+                    if let Some(binding) = input_desktop.as_mut() {
+                        if let Err(e) = binding.refresh() {
+                            tracing::warn!(error = %e, "Input desktop refresh denied/unavailable");
+                        }
+                    } else {
+                        input_desktop = desktop::InputDesktop::new().ok();
+                    }
+                    let mut reopened: Option<capture::WinCapturer> = None;
+                    if err_msg.contains("DXGI_ERROR_ACCESS_LOST") {
+                        for delay_ms in [10u64, 20, 40] {
+                            waiter.sleep_for(Duration::from_millis(delay_ms));
+                            if let Ok(dxgi) = capture::DxgiCapturer::open(active_disp) {
+                                tracing::info!(
+                                    delay_ms,
+                                    adapter = %dxgi.adapter_name,
+                                    "Fast-recovered DXGI capture after DXGI_ERROR_ACCESS_LOST"
+                                );
+                                reopened = Some(capture::WinCapturer::Dxgi(dxgi));
+                                break;
+                            }
+                        }
+                    } else {
+                        waiter.sleep_for(Duration::from_millis(80));
+                    }
+                    if reopened.is_none() {
+                        reopened = capture::WinCapturer::open(active_disp).ok();
+                    }
+                    if let Some(new_cap) = reopened {
+                        capturer = new_cap;
+                        update_capture_label(&capturer);
+                        cur_rect = capturer.rect();
+                        if let Ok(mut g) = active_monitor_rect.lock() {
+                            *g = cur_rect;
+                        }
+                        last_frame = None;
+                        hdr_vram_disabled = false;
+                        let (new_ew, new_eh) = compute_scaled_dimensions(
+                            cur_rect.2,
+                            cur_rect.3,
+                            max_encode_w.load(Ordering::Acquire),
+                            max_encode_h.load(Ordering::Acquire),
+                            user_scale_pct.load(Ordering::Acquire),
+                        );
+                        let br_now = target_bitrate.load(Ordering::Relaxed);
+                        if rebuild_pipeline(
+                            &capturer,
+                            cur_rect.2,
+                            cur_rect.3,
+                            new_ew,
+                            new_eh,
+                            cur_fps,
+                            br_now,
+                            want_codec,
+                            want_v2_color,
+                            true,
+                            hdr_vram_disabled,
+                            &mut vram_worker,
+                            &mut fallback_gpu,
+                            &mut fallback_encoder,
+                            &mut fallback_applied_fps,
+                        ) {
+                            enc_w = new_ew;
+                            enc_h = new_eh;
+                            enc_fps = cur_fps;
+                            active_codec = want_codec;
+                            active_v2_color = want_v2_color;
+                            last_bitrate = br_now;
+                            consecutive_encode_errors = 0;
+                        }
+                        force_idr.store(true, Ordering::Release);
+                    }
+                    continue;
                 }
             }
+        }
+
+        // =========================================================================
+        // FALLBACK PATH: GDI (UAC / RDP / headless) or single-thread fallback
+        // =========================================================================
+        let mut used_vram_path = false;
+        let captured = match (&mut capturer, fallback_gpu.as_ref()) {
             (capture::WinCapturer::Gdi(gdi), Some(gpu)) => {
-                // Zero-allocation DIBSection slice directly into VRAM VideoProcessor!
                 let gdi_stride = (gdi.width as usize) * 4;
                 if let Ok(slice) = gdi.capture_slice() {
                     used_vram_path = true;
@@ -2038,11 +2681,9 @@ fn run_win_capture_encode_loop(
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "Capture interrupted; reopening desktop capture");
+                    tracing::warn!(error = %e, "Fallback capture interrupted; reopening desktop capture");
                     if let Some(binding) = input_desktop.as_mut() {
-                        if let Err(e) = binding.refresh() {
-                            tracing::warn!(error = %e, "Input desktop refresh denied/unavailable");
-                        }
+                        let _ = binding.refresh();
                     } else {
                         input_desktop = desktop::InputDesktop::new().ok();
                     }
@@ -2057,7 +2698,6 @@ fn run_win_capture_encode_loop(
                         last_frame = None;
                         failed_reconfig = None;
                         hdr_vram_disabled = false;
-                        consecutive_empty_zero_copy = 0;
                         let (new_ew, new_eh) = compute_scaled_dimensions(
                             cur_rect.2,
                             cur_rect.3,
@@ -2066,7 +2706,7 @@ fn run_win_capture_encode_loop(
                             user_scale_pct.load(Ordering::Acquire),
                         );
                         let br_now = target_bitrate.load(Ordering::Relaxed);
-                        let (new_gpu, new_enc) = rebuild_gpu_and_encoder(
+                        if rebuild_pipeline(
                             &capturer,
                             cur_rect.2,
                             cur_rect.3,
@@ -2074,17 +2714,22 @@ fn run_win_capture_encode_loop(
                             new_eh,
                             cur_fps,
                             br_now,
-                            cfg.prefer_hw,
-                        );
-                        gpu_converter = new_gpu;
-                        if let Ok(enc) = new_enc {
-                            encoder = enc;
+                            want_codec,
+                            want_v2_color,
+                            true,
+                            hdr_vram_disabled,
+                            &mut vram_worker,
+                            &mut fallback_gpu,
+                            &mut fallback_encoder,
+                            &mut fallback_applied_fps,
+                        ) {
                             enc_w = new_ew;
                             enc_h = new_eh;
                             enc_fps = cur_fps;
+                            active_codec = want_codec;
+                            active_v2_color = want_v2_color;
                             last_bitrate = br_now;
                             consecutive_encode_errors = 0;
-                            publish_stream_state(&encoder, enc_fps, last_bitrate, enc_w, enc_h);
                         }
                         force_idr.store(true, Ordering::Release);
                     }
@@ -2097,50 +2742,27 @@ fn run_win_capture_encode_loop(
         let cap_delta_10us = qlink_proto::media::us_to_10us(
             capture_done.saturating_duration_since(capture_started).as_micros() as u64,
         );
-
-        let cursor_changed = cursor_overlay.poll();
-        if resend_cursor_flag.swap(false, Ordering::AcqRel) {
-            cursor_overlay.force_resend_shape();
-        }
-        if let Some(shape) = cursor_overlay.take_shape_update() {
-            let _ = cursor_tx.try_send(shape);
-        }
         let want_idr = force_idr.load(Ordering::Acquire);
-        // Snappy 333ms keepalive keeps stream alive & telemetry smooth even on static desktops
         let keepalive_due = last_emit.elapsed() >= Duration::from_millis(333);
-        let draw_cursor = show_native_cursor.load(Ordering::Relaxed);
-        // Phase 1.2 + R7 Hard Gate: omit cursor from video frame ONLY when:
-        // 1) Viewer negotiated v2 `hw_cursor_passthrough`
-        // 2) Capturer verified cursor omission (`DXGI` / `GDI` / WGC `SetIsCursorCaptureEnabled(false) == Ok(())`)
-        // 3) Cursor shape is <= 64x64 (oversized custom game cursors smoothly fall back to VRAM baking)
-        let hw_cursor_omit = draw_cursor
-            && peer_hw_cursor_passthrough.load(Ordering::Acquire)
-            && capturer.supports_cursor_omission()
-            && cursor_overlay.cursor_eligible_for_hw_passthrough();
-        hw_cursor_omitted_active.store(hw_cursor_omit, Ordering::Release);
-        let bake_cursor = draw_cursor && !hw_cursor_omit;
-        let extra_flags = if hw_cursor_omit {
-            qlink_proto::media::FLAG_CURSOR_OMITTED
-        } else {
-            0
-        };
         if !captured && !(cursor_changed && bake_cursor) && !want_idr && !keepalive_due {
             continue;
         }
-
         if used_vram_path {
-            if gpu_converter.as_ref().is_none_or(|g| !g.has_desktop_frame()) {
+            if fallback_gpu.as_ref().is_none_or(|g| !g.has_desktop_frame()) {
                 continue;
             }
         } else if last_frame.is_none() {
             continue;
         }
+        let Some(ref mut encoder) = fallback_encoder else {
+            continue;
+        };
 
         let do_idr = force_idr.swap(false, Ordering::AcqRel) || wait_idr_after_drop;
         cadence.started(capture_started, frame_interval);
         let encode_started = Instant::now();
         let encode_res = if used_vram_path {
-            let gpu = gpu_converter.as_ref().unwrap();
+            let gpu = fallback_gpu.as_ref().unwrap();
             let cursor_opt = if bake_cursor {
                 cursor_overlay.current_cursor_for_monitor(cur_rect.0, cur_rect.1)
             } else {
@@ -2148,13 +2770,13 @@ fn run_win_capture_encode_loop(
             };
             match gpu.render_desktop_to_nv12_surface(cursor_opt) {
                 Ok(nv12_tex) => {
-                    if encoder.d3d11_zero_copy {
+                    if encoder.is_zero_copy() {
                         match encoder.encode_d3d11_texture(&nv12_tex, do_idr) {
                             Ok(pkts) => Ok(pkts),
                             Err(e) => {
                                 tracing::warn!(
                                     error = %e,
-                                    encoder = %encoder.name,
+                                    encoder = %encoder.name(),
                                     "Zero-copy D3D11 surface encode failed; falling back to compact NV12 readback"
                                 );
                                 encoder.disable_zero_copy();
@@ -2172,8 +2794,8 @@ fn run_win_capture_encode_loop(
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "GPU VideoProcessor render failed; disabling GPU converter");
-                    gpu_converter = None;
+                    tracing::warn!(error = %e, "GPU VideoProcessor render failed; disabling fallback GPU converter");
+                    fallback_gpu = None;
                     encoder.disable_zero_copy();
                     Err(e)
                 }
@@ -2208,11 +2830,11 @@ fn run_win_capture_encode_loop(
                     completed_at.saturating_duration_since(encode_started).as_micros() as u64,
                 );
                 let produced = !packets.is_empty();
+                let wire_codec = encoder.codec().to_wire_u8();
                 for pkt in packets {
                     let keyframe = pkt.keyframe;
                     if wait_idr_after_drop {
                         if !keyframe {
-                            // Suppress orphaned P-frames produced after a queue drop so Viewer NEVER decodes corrupted macroblocks!
                             force_idr.store(true, Ordering::Release);
                             continue;
                         }
@@ -2221,6 +2843,7 @@ fn run_win_capture_encode_loop(
                     match video_q_tx.push(
                         EncodedUnit {
                             data: pkt.data,
+                            codec: wire_codec,
                             keyframe,
                             completed_at,
                             capture_started,
@@ -2242,11 +2865,11 @@ fn run_win_capture_encode_loop(
                     last_emit = completed_at;
                     consecutive_encode_errors = 0;
                     consecutive_empty_zero_copy = 0;
-                } else if used_vram_path && encoder.d3d11_zero_copy {
+                } else if used_vram_path && encoder.is_zero_copy() {
                     consecutive_empty_zero_copy = consecutive_empty_zero_copy.saturating_add(1);
                     if consecutive_empty_zero_copy >= 5 {
                         tracing::warn!(
-                            encoder = %encoder.name,
+                            encoder = %encoder.name(),
                             "Zero-copy D3D11 surface encode produced 5 consecutive empty outputs; falling back to compact NV12 readback"
                         );
                         encoder.disable_zero_copy();
@@ -2258,26 +2881,28 @@ fn run_win_capture_encode_loop(
             Err(e) => {
                 consecutive_encode_errors = consecutive_encode_errors.saturating_add(1);
                 tracing::warn!(
+                    codec = encoder.codec().label(),
                     error = %e,
                     consecutive = consecutive_encode_errors,
-                    "H.264 encode frame error"
+                    "Fallback encode frame error"
                 );
                 if consecutive_encode_errors >= 3 {
                     let br_now = target_bitrate.load(Ordering::Relaxed);
-                    tracing::warn!("H.264 encoder stalled/failed 3x consecutively; falling back to software H.264 MFT");
-                    if let Ok(fallback_enc) = qlink_win_codec::mf_h264::MfH264Encoder::new(
+                    tracing::warn!("Fallback encoder stalled/failed 3x consecutively; falling back to software H.264 MFT");
+                    if let Ok(fb_enc) = qlink_win_codec::mf_h264::MfH264Encoder::new(
                         enc_w,
                         enc_h,
                         cur_fps,
                         br_now,
                         false,
                     ) {
-                        encoder = fallback_enc;
+                        fallback_applied_fps = fb_enc.fps;
+                        publish_fallback_state(&fb_enc, fb_enc.fps.min(cur_fps), br_now, enc_w, enc_h);
+                        *encoder = Box::new(fb_enc);
                         enc_fps = cur_fps;
                         last_bitrate = br_now;
                         consecutive_encode_errors = 0;
                         force_idr.store(true, Ordering::Release);
-                        publish_stream_state(&encoder, encoder.fps.min(cur_fps), last_bitrate, enc_w, enc_h);
                     }
                 }
             }

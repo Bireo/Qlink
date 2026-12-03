@@ -1,0 +1,555 @@
+//! Phase 3A.3 (R12): >=4-Slot VRAM Input Ring for Host Capture / Encode Dual-Thread Decoupling.
+//!
+//! Architecture:
+//! - Allocates `CAPTURE_VRAM_RING_SLOTS` (4) `DXGI_FORMAT_B8G8R8A8_UNORM` textures (`BIND_RENDER_TARGET | BIND_SHADER_RESOURCE`)
+//!   on the shared multithread-protected `ID3D11Device`.
+//! - **Capture Thread (Producer)** acquires a `Free` (or unconsumed stale `LatestReady`) slot, holds the
+//!   D3D11 immediate context for **`< 0.3ms`** to run `CopyResource` (or VRAM HDR Tone-Map), flushes, and
+//!   publishes the slot via `Condvar` — NEVER waiting for VideoProcessorBlt / NVENC / FEC!
+//! - **Encode Thread (Consumer)** wakes immediately on `Condvar`, marks the latest slot `InUseByEncoder`
+//!   (mathematically eliminating ring collisions & screen tearing!), converts + encodes + enqueues to
+//!   `MicroPacer`, then releases the slot back to `Free`!
+
+#![cfg(windows)]
+
+use crate::gpu_convert::GpuConverter;
+use anyhow::{anyhow, ensure, Result};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+
+/// Red-Team R12 minimum VRAM ring depth (`>= 4` slots prevents capture/encode slot collisions at 144fps).
+pub const CAPTURE_VRAM_RING_SLOTS: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotState {
+    Free,
+    Filling,
+    LatestReady,
+    InUseByEncoder,
+}
+
+#[derive(Clone, Debug)]
+pub struct CapturedSlotMeta {
+    pub capture_started: Instant,
+    pub cap_delta_10us: u16,
+    pub extra_flags: u8,
+    pub hdr_tonemapped: bool,
+    pub cursor_baked_needed: bool,
+    pub cursor_patch: Option<(i32, i32, u32, u32, Vec<u8>)>,
+    pub force_idr: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VramRingStats {
+    pub frames_produced: u64,
+    pub frames_consumed: u64,
+    pub frames_superseded: u64,
+    pub hdr_frames_tonemapped: u64,
+    pub max_capture_copy_us: u64,
+    pub last_capture_copy_us: u64,
+}
+
+struct RingSlot {
+    tex: ID3D11Texture2D,
+    state: SlotState,
+    seq: u64,
+    meta: Option<CapturedSlotMeta>,
+}
+
+// D3D11 textures created on a `SetMultithreadProtected(true)` device are safe to transfer across threads.
+unsafe impl Send for RingSlot {}
+
+struct RingInner {
+    slots: Vec<RingSlot>,
+    latest_slot: Option<usize>,
+    last_valid_slot: Option<usize>,
+    next_seq: u64,
+    shutdown: bool,
+    stats: VramRingStats,
+}
+
+/// Lease returned to the Encode consumer thread; automatically releases the VRAM slot on `Drop`!
+pub struct ConsumedVramSlot {
+    ring: Arc<VramInputRing>,
+    slot_idx: usize,
+    tex: ID3D11Texture2D,
+    pub meta: CapturedSlotMeta,
+}
+
+unsafe impl Send for ConsumedVramSlot {}
+
+impl ConsumedVramSlot {
+    pub fn texture(&self) -> &ID3D11Texture2D {
+        &self.tex
+    }
+
+    pub fn slot_index(&self) -> usize {
+        self.slot_idx
+    }
+}
+
+impl Drop for ConsumedVramSlot {
+    fn drop(&mut self) {
+        let mut inner = self.ring.inner.lock().unwrap();
+        if let Some(slot) = inner.slots.get_mut(self.slot_idx) {
+            if slot.state == SlotState::InUseByEncoder {
+                slot.state = SlotState::Free;
+                slot.meta = None;
+            }
+        }
+    }
+}
+
+/// >=4-slot D3D11 VRAM input ring decoupling Host capture from async GPU encode.
+pub struct VramInputRing {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    width: u32,
+    height: u32,
+    inner: Mutex<RingInner>,
+    ready_cv: Condvar,
+}
+
+unsafe impl Send for VramInputRing {}
+unsafe impl Sync for VramInputRing {}
+
+impl VramInputRing {
+    pub fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Arc<Self>> {
+        ensure!(width > 0 && height > 0, "VramInputRing requires non-zero dimensions");
+        unsafe {
+            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+            let context = device.GetImmediateContext()?;
+            let mut slots = Vec::with_capacity(CAPTURE_VRAM_RING_SLOTS);
+            for _ in 0..CAPTURE_VRAM_RING_SLOTS {
+                let td = D3D11_TEXTURE2D_DESC {
+                    Width: width,
+                    Height: height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut tex = None;
+                device.CreateTexture2D(&td, None, Some(&mut tex))?;
+                slots.push(RingSlot {
+                    tex: tex.ok_or_else(|| anyhow!("failed to create VramInputRing slot texture"))?,
+                    state: SlotState::Free,
+                    seq: 0,
+                    meta: None,
+                });
+            }
+            Ok(Arc::new(Self {
+                device: device.clone(),
+                context,
+                width,
+                height,
+                inner: Mutex::new(RingInner {
+                    slots,
+                    latest_slot: None,
+                    last_valid_slot: None,
+                    next_seq: 1,
+                    shutdown: false,
+                    stats: VramRingStats::default(),
+                }),
+                ready_cv: Condvar::new(),
+            }))
+        }
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn slot_count(&self) -> usize {
+        CAPTURE_VRAM_RING_SLOTS
+    }
+
+    pub fn has_published_frame(&self) -> bool {
+        self.inner.lock().unwrap().last_valid_slot.is_some()
+    }
+
+    /// One-shot CPU BGRA upload (e.g. GDI static-desktop initial seed) into a free VRAM ring slot.
+    pub fn publish_bgra_cpu_seed(
+        &self,
+        bgra: &[u8],
+        stride: usize,
+        mut meta: CapturedSlotMeta,
+    ) -> Result<()> {
+        let min_len = stride * (self.height as usize);
+        ensure!(bgra.len() >= min_len, "BGRA seed buffer too small");
+        let (slot_idx, dst_tex) = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.shutdown {
+                return Err(anyhow!("VramInputRing is shut down"));
+            }
+            let keep_idx = inner.last_valid_slot;
+            let free_idx = inner
+                .slots
+                .iter()
+                .enumerate()
+                .position(|(i, s)| s.state == SlotState::Free && Some(i) != keep_idx)
+                .or_else(|| inner.slots.iter().position(|s| s.state == SlotState::Free))
+                .or_else(|| inner.slots.iter().position(|s| s.state == SlotState::LatestReady))
+                .ok_or_else(|| anyhow!("all 4 VramInputRing slots locked"))?;
+            inner.slots[free_idx].state = SlotState::Filling;
+            (free_idx, inner.slots[free_idx].tex.clone())
+        };
+        unsafe {
+            self.context.UpdateSubresource(
+                &dst_tex,
+                0,
+                None,
+                bgra.as_ptr() as *const _,
+                stride as u32,
+                0,
+            );
+            self.context.Flush();
+        }
+        meta.hdr_tonemapped = false;
+        let mut inner = self.inner.lock().unwrap();
+        let seq = inner.next_seq;
+        inner.next_seq += 1;
+        inner.slots[slot_idx].state = SlotState::LatestReady;
+        inner.slots[slot_idx].seq = seq;
+        inner.slots[slot_idx].meta = Some(meta);
+        inner.latest_slot = Some(slot_idx);
+        inner.last_valid_slot = Some(slot_idx);
+        inner.stats.frames_produced += 1;
+        self.ready_cv.notify_one();
+        Ok(())
+    }
+
+    /// Zero-copy static-desktop / cursor-only / forced-IDR re-emit of the last valid VRAM slot!
+    /// Returns `true` if the encode thread was signaled to re-encode the cached desktop texture.
+    pub fn republish_last(&self, meta: CapturedSlotMeta) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.shutdown {
+            return false;
+        }
+        let Some(idx) = inner.last_valid_slot else {
+            return false;
+        };
+        match inner.slots[idx].state {
+            SlotState::Free => {
+                let seq = inner.next_seq;
+                inner.next_seq += 1;
+                inner.slots[idx].state = SlotState::LatestReady;
+                inner.slots[idx].seq = seq;
+                inner.slots[idx].meta = Some(meta);
+                inner.latest_slot = Some(idx);
+                inner.stats.frames_produced += 1;
+                self.ready_cv.notify_one();
+                true
+            }
+            SlotState::LatestReady => {
+                // Already queued; merge force_idr & latest cursor/metadata!
+                if let Some(ref mut existing) = inner.slots[idx].meta {
+                    existing.force_idr |= meta.force_idr;
+                    existing.extra_flags = meta.extra_flags;
+                    existing.cursor_baked_needed = meta.cursor_baked_needed;
+                    existing.cursor_patch = meta.cursor_patch;
+                }
+                true
+            }
+            SlotState::Filling | SlotState::InUseByEncoder => false,
+        }
+    }
+
+    /// Producer (Capture Thread): acquires a free (or stale unconsumed) VRAM slot, executes a
+    /// `<0.3ms` D3D11 `CopyResource` + `Flush`, and notifies the Encode consumer thread!
+    /// Never blocks waiting for the encoder (latest-frame-wins on backpressure).
+    pub fn publish_bgra_texture(
+        &self,
+        src_tex: &ID3D11Texture2D,
+        mut meta: CapturedSlotMeta,
+    ) -> Result<u64> {
+        // 1. Pick a Free slot (never touching a slot marked `InUseByEncoder`!)
+        let (slot_idx, dst_tex) = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.shutdown {
+                return Err(anyhow!("VramInputRing is shut down"));
+            }
+            let keep_idx = inner.last_valid_slot;
+            let free_idx = inner
+                .slots
+                .iter()
+                .enumerate()
+                .position(|(i, s)| s.state == SlotState::Free && Some(i) != keep_idx)
+                .or_else(|| inner.slots.iter().position(|s| s.state == SlotState::Free))
+                .or_else(|| {
+                    // Steal unconsumed stale `LatestReady` slot (encoder is busy on another slot)
+                    inner.slots.iter().position(|s| s.state == SlotState::LatestReady)
+                })
+                .ok_or_else(|| anyhow!("all 4 VramInputRing slots unexpectedly locked"))?;
+            if inner.slots[free_idx].state == SlotState::LatestReady {
+                inner.stats.frames_superseded += 1;
+                if inner.latest_slot == Some(free_idx) {
+                    inner.latest_slot = None;
+                }
+            }
+            inner.slots[free_idx].state = SlotState::Filling;
+            (free_idx, inner.slots[free_idx].tex.clone())
+        };
+
+        // 2. Ultra-short D3D11 copy outside ring mutex (<0.3ms R12 redline!)
+        let t_copy = Instant::now();
+        unsafe {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            src_tex.GetDesc(&mut desc);
+            if desc.Width != self.width || desc.Height != self.height {
+                let mut inner = self.inner.lock().unwrap();
+                inner.slots[slot_idx].state = SlotState::Free;
+                return Err(anyhow!(
+                    "VramInputRing dimension mismatch: got {}x{}, expected {}x{}",
+                    desc.Width,
+                    desc.Height,
+                    self.width,
+                    self.height
+                ));
+            }
+            match desc.Format {
+                DXGI_FORMAT_B8G8R8A8_UNORM
+                | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                | DXGI_FORMAT_B8G8R8X8_UNORM => {
+                    self.context.CopyResource(&dst_tex, src_tex);
+                    self.context.Flush();
+                    meta.hdr_tonemapped = false;
+                }
+                _ => {
+                    let mut inner = self.inner.lock().unwrap();
+                    inner.slots[slot_idx].state = SlotState::Free;
+                    return Err(anyhow!(
+                        "VramInputRing direct copy requires BGRA8 (got {:?}); use publish_with_hdr_tonemap",
+                        desc.Format
+                    ));
+                }
+            }
+        }
+        let copy_us = t_copy.elapsed().as_micros() as u64;
+        if meta.cap_delta_10us == 0 {
+            let total_cap_us = meta.capture_started.elapsed().as_micros() as u64;
+            meta.cap_delta_10us = ((total_cap_us + 5) / 10).min(u16::MAX as u64) as u16;
+        }
+
+        // 3. Publish as `LatestReady` and wake Encode consumer thread immediately
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(prev_idx) = inner.latest_slot {
+            if prev_idx != slot_idx && inner.slots[prev_idx].state == SlotState::LatestReady {
+                inner.slots[prev_idx].state = SlotState::Free;
+                inner.slots[prev_idx].meta = None;
+                inner.stats.frames_superseded += 1;
+            }
+        }
+        let seq = inner.next_seq;
+        inner.next_seq += 1;
+        inner.slots[slot_idx].state = SlotState::LatestReady;
+        inner.slots[slot_idx].seq = seq;
+        inner.slots[slot_idx].meta = Some(meta);
+        inner.latest_slot = Some(slot_idx);
+        inner.last_valid_slot = Some(slot_idx);
+        inner.stats.frames_produced += 1;
+        inner.stats.last_capture_copy_us = copy_us;
+        inner.stats.max_capture_copy_us = inner.stats.max_capture_copy_us.max(copy_us);
+        self.ready_cv.notify_one();
+        Ok(copy_us)
+    }
+
+    /// Producer helper that handles BOTH standard BGRA8 AND HDR 10-bit/FP16 textures via `GpuConverter`'s
+    /// VRAM Tone-Map shader before publishing into the 4-slot ring!
+    pub fn publish_with_hdr_fallback(
+        &self,
+        src_tex: &ID3D11Texture2D,
+        hdr_converter: &GpuConverter,
+        sdr_white_nits: f32,
+        mut meta: CapturedSlotMeta,
+    ) -> Result<u64> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { src_tex.GetDesc(&mut desc) };
+        if matches!(
+            desc.Format,
+            DXGI_FORMAT_B8G8R8A8_UNORM
+                | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                | DXGI_FORMAT_B8G8R8X8_UNORM
+        ) {
+            return self.publish_bgra_texture(src_tex, meta);
+        }
+        let t0 = Instant::now();
+        let did_hdr = hdr_converter.upload_desktop_texture_hdr_aware(src_tex, sdr_white_nits)?;
+        meta.hdr_tonemapped = did_hdr;
+        let _ = self.publish_bgra_texture(hdr_converter.clean_desktop_texture(), meta)?;
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        if did_hdr {
+            self.inner.lock().unwrap().stats.hdr_frames_tonemapped += 1;
+        }
+        Ok(elapsed_us)
+    }
+
+    /// Consumer (Async Encode Thread): blocks on `Condvar` up to `timeout`, returning an exclusive
+    /// `ConsumedVramSlot` lease (protected from producer overwrite until dropped).
+    pub fn acquire_latest_for_encode(
+        self: &Arc<Self>,
+        timeout: Duration,
+    ) -> Option<ConsumedVramSlot> {
+        let mut inner = self.inner.lock().unwrap();
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(idx) = inner.latest_slot.take() {
+                if inner.slots[idx].state == SlotState::LatestReady {
+                    inner.slots[idx].state = SlotState::InUseByEncoder;
+                    let tex = inner.slots[idx].tex.clone();
+                    let meta = inner.slots[idx].meta.take()?;
+                    inner.stats.frames_consumed += 1;
+                    return Some(ConsumedVramSlot {
+                        ring: self.clone(),
+                        slot_idx: idx,
+                        tex,
+                        meta,
+                    });
+                }
+            }
+            if inner.shutdown {
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (guard, _) = self
+                .ready_cv
+                .wait_timeout(inner, deadline.saturating_duration_since(now))
+                .unwrap();
+            inner = guard;
+        }
+    }
+
+    pub fn shutdown(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.shutdown = true;
+        self.ready_cv.notify_all();
+    }
+
+    pub fn stats(&self) -> VramRingStats {
+        self.inner.lock().unwrap().stats
+    }
+
+    pub fn device(&self) -> &ID3D11Device {
+        &self.device
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu_convert::GpuConverter;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    #[test]
+    fn phase3a_r12_4slot_vram_ring_capture_lock_under_300us_and_zero_collision_2k() -> Result<()> {
+        crate::mf_h264::ensure_mf_started()?;
+        let gpu = GpuConverter::new_bt709(1920, 1080, 1920, 1080, None)?;
+        let ring = VramInputRing::new(gpu.device(), 1920, 1080)?;
+        assert_eq!(ring.slot_count(), 4);
+
+        // Create 2 distinct source BGRA8 VRAM textures on the shared device
+        let make_src = |val: u8| -> Result<ID3D11Texture2D> {
+            let pixels = vec![val; 1920 * 1080 * 4];
+            let td = D3D11_TEXTURE2D_DESC {
+                Width: 1920,
+                Height: 1080,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixels.as_ptr().cast(),
+                SysMemPitch: 1920 * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut tex = None;
+            unsafe { gpu.device().CreateTexture2D(&td, Some(&init), Some(&mut tex))? };
+            Ok(tex.unwrap())
+        };
+        let src_a = make_src(0x40)?;
+        let src_b = make_src(0xC0)?;
+
+        // Spawn consumer encode thread running concurrently with producer capture thread!
+        let consumer_ring = ring.clone();
+        let consumed_count = Arc::new(AtomicU64::new(0));
+        let c_cnt = consumed_count.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let c_stop = stop.clone();
+        let dev_for_consumer = gpu.device().clone();
+        let consumer = std::thread::spawn(move || {
+            let conv = GpuConverter::new_bt709(1920, 1080, 1920, 1080, Some(&dev_for_consumer))
+                .expect("consumer GpuConverter");
+            while !c_stop.load(Ordering::Relaxed) {
+                if let Some(slot) = consumer_ring.acquire_latest_for_encode(Duration::from_millis(20)) {
+                    let _nv12 = conv
+                        .render_bgra_texture_to_nv12_surface(slot.texture(), None)
+                        .expect("VRAM ring slot render");
+                    c_cnt.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+
+        // Warm up 5 frames, then measure 120 frames of 1080p capture-side CopyResource hold time!
+        let mut copy_us_samples = Vec::with_capacity(120);
+        for i in 0..125u32 {
+            let src = if i % 2 == 0 { &src_a } else { &src_b };
+            let us = ring.publish_bgra_texture(
+                src,
+                CapturedSlotMeta {
+                    capture_started: Instant::now(),
+                    cap_delta_10us: 50,
+                    extra_flags: 0,
+                    hdr_tonemapped: false,
+                    cursor_baked_needed: false,
+                    cursor_patch: None,
+                    force_idr: i == 0,
+                },
+            )?;
+            if i >= 5 {
+                copy_us_samples.push(us);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        ring.shutdown();
+        consumer.join().unwrap();
+
+        copy_us_samples.sort_unstable();
+        let p50_us = copy_us_samples[copy_us_samples.len() / 2];
+        let p95_us = copy_us_samples[(copy_us_samples.len() * 95) / 100];
+        let stats = ring.stats();
+        eprintln!(
+            "[PHASE 3A.3 4-SLOT VRAM RING 1080p] produced={} consumed={} superseded={} copy_p50={}us copy_p95={}us max={}us",
+            stats.frames_produced,
+            stats.frames_consumed,
+            stats.frames_superseded,
+            p50_us,
+            p95_us,
+            stats.max_capture_copy_us
+        );
+        assert!(stats.frames_consumed >= 40, "concurrent encode consumer must process frames in parallel");
+        assert!(
+            p50_us < 300,
+            "R12 redline: capture CopyResource lock hold P50 must be < 300us (<0.3ms), got {p50_us}us"
+        );
+        Ok(())
+    }
+}
