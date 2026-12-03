@@ -87,7 +87,6 @@ class RemoteSessionController(
     // Core UI visibility
     var showDrawer by mutableStateOf(false)
     @Volatile
-    @Volatile
     var lastVideoFrameAtMs: Long = 0L
     var showKeyboard by mutableStateOf(false)
     var showKeymapEditor by mutableStateOf(false)
