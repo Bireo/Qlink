@@ -1,0 +1,958 @@
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+#[cfg(windows)]
+use std::ffi::c_void;
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
+fn to_wide(s: &str) -> Vec<u16> {
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+fn to_wide_path(p: &Path) -> Vec<u16> {
+    p.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+mod win_chrome {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+
+    #[repr(C)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct DwmMargins {
+        cx_left_width: i32,
+        cx_right_width: i32,
+        cy_top_height: i32,
+        cy_bottom_height: i32,
+    }
+
+    type WndProcFn = unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongPtrW(hwnd: *mut c_void, index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: *mut c_void, index: i32, new_long: isize) -> isize;
+        fn SetClassLongPtrW(hwnd: *mut c_void, index: i32, new_long: isize) -> usize;
+        fn CallWindowProcW(
+            prev: WndProcFn,
+            hwnd: *mut c_void,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
+        fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn GetClientRect(hwnd: *mut c_void, rect: *mut WinRect) -> i32;
+        fn FillRect(hdc: *mut c_void, rect: *const WinRect, hbr: *mut c_void) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+        fn RedrawWindow(
+            hwnd: *mut c_void,
+            update_rect: *const WinRect,
+            update_rgn: *mut c_void,
+            flags: u32,
+        ) -> i32;
+        fn EnumChildWindows(
+            parent: *mut c_void,
+            cb: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateSolidBrush(color: u32) -> *mut c_void;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+        fn DwmExtendFrameIntoClientArea(hwnd: *mut c_void, margins: *const DwmMargins) -> i32;
+    }
+
+    const GWL_EXSTYLE: i32 = -20;
+    const GWLP_WNDPROC: i32 = -4;
+    const GCLP_HBRBACKGROUND: i32 = -10;
+    const WS_EX_WINDOWEDGE: isize = 0x0000_0100;
+    const WS_EX_CLIENTEDGE: isize = 0x0000_0200;
+    const WS_EX_STATICEDGE: isize = 0x0002_0000;
+    const WM_ERASEBKGND: u32 = 0x0014;
+    const WM_NCCALCSIZE: u32 = 0x0083;
+    const WM_NCPAINT: u32 = 0x0085;
+    const WM_NCACTIVATE: u32 = 0x0086;
+
+    const COLORREF_DARK_BG: u32 = 0x0026_1B16;
+    const COLORREF_LIGHT_BG: u32 = 0x00FF_FBF8;
+    const COLORREF_LIGHT_BORDER: u32 = 0x00E4_DDD6;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+
+    const RDW_INVALIDATE: u32 = 0x0001;
+    const RDW_ERASE: u32 = 0x0004;
+    const RDW_ALLCHILDREN: u32 = 0x0080;
+    const RDW_UPDATENOW: u32 = 0x0100;
+    const RDW_FRAME: u32 = 0x0400;
+
+    static IS_DARK: AtomicBool = AtomicBool::new(false);
+    static DARK_BRUSH: AtomicIsize = AtomicIsize::new(0);
+    static LIGHT_BRUSH: AtomicIsize = AtomicIsize::new(0);
+    static SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
+    static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+
+    unsafe fn theme_brush(dark: bool) -> *mut c_void {
+        let slot = if dark { &DARK_BRUSH } else { &LIGHT_BRUSH };
+        let existing = slot.load(Ordering::Acquire);
+        if existing != 0 {
+            return existing as *mut c_void;
+        }
+        let created = CreateSolidBrush(if dark {
+            COLORREF_DARK_BG
+        } else {
+            COLORREF_LIGHT_BG
+        });
+        if !created.is_null() {
+            slot.store(created as isize, Ordering::Release);
+        }
+        created
+    }
+
+    unsafe extern "system" fn paint_child_bg_proc(child_hwnd: *mut c_void, lparam: isize) -> i32 {
+        if lparam != 0 {
+            SetClassLongPtrW(child_hwnd, GCLP_HBRBACKGROUND, lparam);
+        }
+        1
+    }
+
+    unsafe extern "system" fn frameless_wndproc(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        let orig_ptr = ORIG_WNDPROC.load(Ordering::Acquire);
+        let call_orig = |wp: usize, lp: isize| -> isize {
+            if orig_ptr != 0 {
+                let orig: WndProcFn = std::mem::transmute(orig_ptr);
+                CallWindowProcW(orig, hwnd, msg, wp, lp)
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        };
+
+        match msg {
+            WM_NCCALCSIZE => 0,
+            WM_NCPAINT => 0,
+            WM_NCACTIVATE => call_orig(wparam, -1),
+            WM_ERASEBKGND => {
+                let brush = theme_brush(IS_DARK.load(Ordering::Acquire));
+                if !brush.is_null() && wparam != 0 {
+                    let mut rc = WinRect {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    if GetClientRect(hwnd, &mut rc) != 0 {
+                        FillRect(wparam as *mut c_void, &rc, brush);
+                        return 1;
+                    }
+                }
+                call_orig(wparam, lparam)
+            }
+            _ => call_orig(wparam, lparam),
+        }
+    }
+
+    pub fn apply(win: &tauri::WebviewWindow, dark: bool) {
+        IS_DARK.store(dark, Ordering::Release);
+        let Ok(hwnd) = win.hwnd() else {
+            return;
+        };
+        let raw_hwnd = hwnd.0 as *mut c_void;
+        if raw_hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            let ex_style = GetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE);
+            let clean_ex = ex_style & !(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
+            if clean_ex != ex_style {
+                SetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE, clean_ex);
+            }
+
+            if SUBCLASSED_HWND
+                .compare_exchange(0, raw_hwnd as isize, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let prev = SetWindowLongPtrW(
+                    raw_hwnd,
+                    GWLP_WNDPROC,
+                    frameless_wndproc as *const () as usize as isize,
+                );
+                if prev != 0 {
+                    ORIG_WNDPROC.store(prev, Ordering::Release);
+                }
+            }
+
+            let brush = theme_brush(dark);
+            if !brush.is_null() {
+                SetClassLongPtrW(raw_hwnd, GCLP_HBRBACKGROUND, brush as isize);
+                EnumChildWindows(raw_hwnd, paint_child_bg_proc, brush as isize);
+            }
+
+            let ncrp_enabled: i32 = 2;
+            let use_dark: i32 = if dark { 1 } else { 0 };
+            let corner_pref: u32 = 2; // DWMWCP_ROUND
+            let bg_colorref: u32 = if dark {
+                COLORREF_DARK_BG
+            } else {
+                COLORREF_LIGHT_BG
+            };
+            let border_color: u32 = if dark {
+                DWMWA_COLOR_NONE
+            } else {
+                COLORREF_LIGHT_BORDER
+            };
+            let margins = DwmMargins {
+                cx_left_width: 0,
+                cx_right_width: 0,
+                cy_top_height: 0,
+                cy_bottom_height: 1,
+            };
+
+            let _ = DwmSetWindowAttribute(raw_hwnd, 2, &ncrp_enabled as *const _ as *const _, 4);
+            let _ = DwmExtendFrameIntoClientArea(raw_hwnd, &margins);
+            let _ = DwmSetWindowAttribute(raw_hwnd, 20, &use_dark as *const _ as *const _, 4);
+            let _ = DwmSetWindowAttribute(raw_hwnd, 33, &corner_pref as *const _ as *const _, 4);
+            let _ = DwmSetWindowAttribute(raw_hwnd, 34, &border_color as *const _ as *const _, 4);
+            let _ = DwmSetWindowAttribute(raw_hwnd, 35, &bg_colorref as *const _ as *const _, 4);
+
+            let _ = SetWindowPos(
+                raw_hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            let _ = RedrawWindow(
+                raw_hwnd,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW | RDW_ALLCHILDREN,
+            );
+        }
+    }
+}
+
+static ICON_LIGHT_RGBA: &[u8] = include_bytes!("../../icons/icon-light-64.rgba");
+static ICON_DARK_RGBA: &[u8] = include_bytes!("../../icons/icon-dark-64.rgba");
+
+pub fn apply_window_theme_chrome(win: &tauri::WebviewWindow, dark: bool) {
+    let bg = if dark {
+        tauri::window::Color(22, 27, 38, 255)
+    } else {
+        tauri::window::Color(248, 251, 255, 255)
+    };
+    let _ = win.set_theme(Some(if dark {
+        tauri::Theme::Dark
+    } else {
+        tauri::Theme::Light
+    }));
+    let _ = win.set_background_color(Some(bg));
+    let icon_bytes = if dark { ICON_DARK_RGBA } else { ICON_LIGHT_RGBA };
+    let _ = win.set_icon(tauri::image::Image::new(icon_bytes, 64, 64));
+    #[cfg(windows)]
+    win_chrome::apply(win, dark);
+}
+
+#[cfg(windows)]
+const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
+#[cfg(windows)]
+const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as isize;
+#[cfg(windows)]
+const KEY_WRITE: u32 = 0x20006;
+#[cfg(windows)]
+const REG_SZ: u32 = 1;
+#[cfg(windows)]
+const REG_DWORD: u32 = 4;
+#[cfg(windows)]
+const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+#[cfg(windows)]
+const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+
+#[cfg(windows)]
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegGetValueW(
+        hkey: isize,
+        sub_key: *const u16,
+        value: *const u16,
+        flags: u32,
+        pdw_type: *mut u32,
+        pv_data: *mut c_void,
+        pcb_data: *mut u32,
+    ) -> i32;
+    fn RegCreateKeyExW(
+        hkey: isize,
+        sub_key: *const u16,
+        reserved: u32,
+        class: *const u16,
+        options: u32,
+        sam_desired: u32,
+        security_attributes: *const c_void,
+        phk_result: *mut isize,
+        disposition: *mut u32,
+    ) -> i32;
+    fn RegSetValueExW(
+        hkey: isize,
+        value_name: *const u16,
+        reserved: u32,
+        dw_type: u32,
+        data: *const u8,
+        cb_data: u32,
+    ) -> i32;
+    fn RegDeleteValueW(hkey: isize, value_name: *const u16) -> i32;
+    fn RegDeleteTreeW(hkey: isize, sub_key: *const u16) -> i32;
+    fn RegCloseKey(hkey: isize) -> i32;
+    fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+    fn GetTokenInformation(
+        token: *mut c_void,
+        info_class: u32,
+        info: *mut c_void,
+        info_len: u32,
+        ret_len: *mut u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentProcess() -> *mut c_void;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+    fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+    fn GetDiskFreeSpaceExW(
+        dir_name: *const u16,
+        free_bytes_available: *mut u64,
+        total_bytes: *mut u64,
+        total_free_bytes: *mut u64,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: *mut c_void,
+        operation: *const u16,
+        file: *const u16,
+        parameters: *const u16,
+        directory: *const u16,
+        show_cmd: i32,
+    ) -> isize;
+    fn SHChangeNotify(event_id: i32, flags: u32, item1: *const c_void, item2: *const c_void);
+}
+
+#[cfg(windows)]
+fn reg_read_string(root: isize, sub_key: &str, value_name: &str) -> Option<String> {
+    let sub = to_wide(sub_key);
+    let val = to_wide(value_name);
+    let mut size: u32 = 0;
+    let st = unsafe {
+        RegGetValueW(
+            root,
+            sub.as_ptr(),
+            val.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if st != 0 || size < 2 {
+        return None;
+    }
+    let mut buf = vec![0u16; (size as usize + 1) / 2];
+    let st2 = unsafe {
+        RegGetValueW(
+            root,
+            sub.as_ptr(),
+            val.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut c_void,
+            &mut size,
+        )
+    };
+    if st2 != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+#[cfg(windows)]
+fn reg_read_dword(root: isize, sub_key: &str, value_name: &str) -> Option<u32> {
+    let sub = to_wide(sub_key);
+    let val = to_wide(value_name);
+    let mut out: u32 = 0;
+    let mut size: u32 = 4;
+    let st = unsafe {
+        RegGetValueW(
+            root,
+            sub.as_ptr(),
+            val.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            &mut out as *mut u32 as *mut c_void,
+            &mut size,
+        )
+    };
+    if st == 0 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn reg_set_string(hkey: isize, name: &str, val: &str) {
+    let wn = to_wide(name);
+    let wv = to_wide(val);
+    unsafe {
+        let _ = RegSetValueExW(
+            hkey,
+            wn.as_ptr(),
+            0,
+            REG_SZ,
+            wv.as_ptr() as *const u8,
+            (wv.len() * 2) as u32,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn reg_set_dword(hkey: isize, name: &str, val: u32) {
+    let wn = to_wide(name);
+    let bytes = val.to_le_bytes();
+    unsafe {
+        let _ = RegSetValueExW(hkey, wn.as_ptr(), 0, REG_DWORD, bytes.as_ptr(), 4);
+    }
+}
+
+pub fn detect_windows_dark_theme() -> bool {
+    #[cfg(windows)]
+    {
+        reg_read_dword(
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "AppsUseLightTheme",
+        )
+        .map(|v| v == 0)
+        .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub fn is_process_elevated() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        const TOKEN_QUERY: u32 = 0x0008;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            return false;
+        }
+        let mut elevated: u32 = 0;
+        let mut ret_len: u32 = 0;
+        // TokenElevation = 20
+        let ok = GetTokenInformation(
+            token,
+            20,
+            &mut elevated as *mut u32 as *mut c_void,
+            4,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        ok != 0 && elevated != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub fn default_install_dir() -> PathBuf {
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let p = PathBuf::from(local_app).join("Qlink");
+        return p;
+    }
+    PathBuf::from(r"C:\Qlink")
+}
+
+#[derive(Clone, Debug)]
+pub struct ExistingInstall {
+    pub install_dir: PathBuf,
+    pub version: Option<String>,
+}
+
+pub fn detect_existing_install() -> Option<ExistingInstall> {
+    #[cfg(windows)]
+    {
+        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            for sub in [
+                r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Qlink",
+                r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{Qlink}",
+            ] {
+                if let Some(loc) = reg_read_string(root, sub, "InstallLocation") {
+                    let p = PathBuf::from(loc.trim_matches('"'));
+                    if p.exists() {
+                        let ver = reg_read_string(root, sub, "DisplayVersion");
+                        return Some(ExistingInstall {
+                            install_dir: p,
+                            version: ver,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let def = default_install_dir();
+    if def.join("Qlink.exe").exists() || def.join("qlink-desktop.exe").exists() {
+        return Some(ExistingInstall {
+            install_dir: def,
+            version: None,
+        });
+    }
+    None
+}
+
+pub fn dir_requires_elevation(target: &Path) -> bool {
+    if is_process_elevated() {
+        return false;
+    }
+    let mut probe_dir = target.to_path_buf();
+    while !probe_dir.exists() {
+        match probe_dir.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => probe_dir = parent.to_path_buf(),
+            _ => return false,
+        }
+    }
+    let probe_file = probe_dir.join(format!(".qlink_probe_{}.tmp", std::process::id()));
+    match fs::File::create(&probe_file) {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe_file);
+            false
+        }
+        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+    }
+}
+
+pub fn get_disk_free_bytes(target: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        let mut probe = target.to_path_buf();
+        while !probe.exists() {
+            match probe.parent() {
+                Some(p) if !p.as_os_str().is_empty() => probe = p.to_path_buf(),
+                _ => break,
+            }
+        }
+        let w = to_wide_path(&probe);
+        let mut avail: u64 = 0;
+        let mut total: u64 = 0;
+        let mut free: u64 = 0;
+        let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) };
+        if ok != 0 {
+            Some(avail)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target;
+        None
+    }
+}
+
+fn quote_win_arg(arg: &str) -> String {
+    if arg.is_empty() || arg.contains([' ', '\t', '"']) {
+        let escaped = arg.replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else {
+        arg.to_string()
+    }
+}
+
+pub fn relaunch_elevated(exe_path: &Path, args: &[String]) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let verb = to_wide("runas");
+        let file = to_wide_path(exe_path);
+        let joined = args
+            .iter()
+            .map(|a| quote_win_arg(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let params = to_wide(&joined);
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                params.as_ptr(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        if res <= 32 {
+            return Err("已取消管理员权限授权，安装未继续".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (exe_path, args);
+        Err("当前系统不支持 UAC 提权".into())
+    }
+}
+
+pub fn wait_for_pid_exit(pid: u32, timeout_ms: u32) {
+    #[cfg(windows)]
+    unsafe {
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        let h = OpenProcess(SYNCHRONIZE, 0, pid);
+        if !h.is_null() {
+            let _ = WaitForSingleObject(h, timeout_ms);
+            CloseHandle(h);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, timeout_ms);
+    }
+}
+
+pub fn stop_qlink_processes() {
+    #[cfg(windows)]
+    {
+        for image in [
+            "Qlink.exe",
+            "qlink-desktop.exe",
+            "qlink-host-win.exe",
+            "qlink-hub.exe",
+            "qlink-viewer-win.exe",
+        ] {
+            let mut cmd = Command::new("taskkill");
+            cmd.args(["/F", "/T", "/IM", image])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let _ = cmd.status();
+        }
+    }
+}
+
+pub fn is_system_program_dir(dir: &Path) -> bool {
+    let lower = dir.to_string_lossy().to_ascii_lowercase();
+    lower.contains(r"\program files") || lower.contains(r"\windows\")
+}
+
+pub fn desktop_shortcut_path(all_users: bool) -> Option<PathBuf> {
+    if all_users {
+        if let Ok(pub_dir) = std::env::var("PUBLIC") {
+            return Some(PathBuf::from(pub_dir).join("Desktop").join("Qlink.lnk"));
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        return Some(PathBuf::from(profile).join("Desktop").join("Qlink.lnk"));
+    }
+    None
+}
+
+pub fn start_menu_shortcut_path(all_users: bool) -> Option<PathBuf> {
+    if all_users {
+        if let Ok(prog_data) = std::env::var("ProgramData") {
+            return Some(
+                PathBuf::from(prog_data)
+                    .join(r"Microsoft\Windows\Start Menu\Programs\Qlink\Qlink.lnk"),
+            );
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        return Some(
+            PathBuf::from(appdata)
+                .join(r"Microsoft\Windows\Start Menu\Programs\Qlink\Qlink.lnk"),
+        );
+    }
+    None
+}
+
+pub fn create_shortcut(
+    lnk_path: &Path,
+    target_exe: &Path,
+    working_dir: &Path,
+    description: &str,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if let Some(parent) = lnk_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建快捷方式目录失败: {e}"))?;
+        }
+        let ps_script = "$w = New-Object -ComObject WScript.Shell; \
+            $s = $w.CreateShortcut($env:QLINK_LNK); \
+            $s.TargetPath = $env:QLINK_TARGET; \
+            $s.WorkingDirectory = $env:QLINK_WORKDIR; \
+            $s.IconLocation = ($env:QLINK_TARGET + ',0'); \
+            $s.Description = $env:QLINK_DESC; \
+            $s.Save()";
+        let mut cmd = Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            ps_script,
+        ])
+        .env("QLINK_LNK", lnk_path)
+        .env("QLINK_TARGET", target_exe)
+        .env("QLINK_WORKDIR", working_dir)
+        .env("QLINK_DESC", description)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        let st = cmd.status().map_err(|e| format!("创建快捷方式失败: {e}"))?;
+        if !st.success() {
+            return Err("写入系统快捷方式失败".into());
+        }
+    }
+    Ok(())
+}
+
+pub fn remove_shortcuts() {
+    for all_users in [false, true] {
+        if let Some(desk) = desktop_shortcut_path(all_users) {
+            let _ = fs::remove_file(desk);
+        }
+        if let Some(sm) = start_menu_shortcut_path(all_users) {
+            let _ = fs::remove_file(&sm);
+            if let Some(parent) = sm.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+    }
+}
+
+pub fn set_autostart_registry(exe_path: &Path, enabled: bool) {
+    #[cfg(windows)]
+    unsafe {
+        let sub = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+        let mut hkey: isize = 0;
+        let st = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_WRITE,
+            std::ptr::null(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        );
+        if st == 0 && hkey != 0 {
+            if enabled {
+                let cmd = format!("\"{}\"", exe_path.display());
+                reg_set_string(hkey, "Qlink", &cmd);
+            } else {
+                let vn = to_wide("Qlink");
+                let _ = RegDeleteValueW(hkey, vn.as_ptr());
+            }
+            RegCloseKey(hkey);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (exe_path, enabled);
+    }
+}
+
+pub fn write_uninstall_registry(
+    use_hklm: bool,
+    install_dir: &Path,
+    version: &str,
+    estimated_kb: u32,
+    exe_path: &Path,
+    uninstaller_path: &Path,
+) {
+    #[cfg(windows)]
+    unsafe {
+        let root = if use_hklm {
+            HKEY_LOCAL_MACHINE
+        } else {
+            HKEY_CURRENT_USER
+        };
+        let sub = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Qlink");
+        let mut hkey: isize = 0;
+        let st = RegCreateKeyExW(
+            root,
+            sub.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_WRITE,
+            std::ptr::null(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        );
+        if st == 0 && hkey != 0 {
+            let install_str = install_dir.to_string_lossy().to_string();
+            let icon_str = format!("{},0", exe_path.display());
+            let uninst_cmd = format!(
+                "\"{}\" --uninstall --install-dir \"{}\"",
+                uninstaller_path.display(),
+                install_str
+            );
+            reg_set_string(hkey, "DisplayName", "Qlink");
+            reg_set_string(hkey, "DisplayVersion", version);
+            reg_set_string(hkey, "Publisher", "Qlink");
+            reg_set_string(hkey, "DisplayIcon", &icon_str);
+            reg_set_string(hkey, "InstallLocation", &install_str);
+            reg_set_string(hkey, "UninstallString", &uninst_cmd);
+            reg_set_string(hkey, "QuietUninstallString", &uninst_cmd);
+            reg_set_dword(hkey, "EstimatedSize", estimated_kb.max(1024));
+            reg_set_dword(hkey, "NoModify", 1);
+            reg_set_dword(hkey, "NoRepair", 1);
+            RegCloseKey(hkey);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (use_hklm, install_dir, version, estimated_kb, exe_path, uninstaller_path);
+    }
+}
+
+pub fn remove_uninstall_registry() {
+    #[cfg(windows)]
+    unsafe {
+        let sub = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Qlink");
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, sub.as_ptr());
+        let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, sub.as_ptr());
+    }
+}
+
+pub fn refresh_shell_icons() {
+    #[cfg(windows)]
+    unsafe {
+        SHChangeNotify(0x0800_0000, 0, std::ptr::null(), std::ptr::null());
+    }
+}
+
+pub fn launch_installed_qlink(exe_path: &Path) -> Result<(), String> {
+    if !exe_path.exists() {
+        return Err(format!("找不到 Qlink 主程序: {}", exe_path.display()));
+    }
+    #[cfg(windows)]
+    {
+        // Launch cleanly detached; ShellExecuteW handles bringing the newly launched app to foreground
+        let open = to_wide("open");
+        let file = to_wide_path(exe_path);
+        let dir = exe_path
+            .parent()
+            .map(to_wide_path)
+            .unwrap_or_else(|| vec![0]);
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                open.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                if dir.len() > 1 {
+                    dir.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+                1,
+            )
+        };
+        if res <= 32 {
+            // Fallback to Command::new
+            Command::new(exe_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("启动 Qlink 失败: {e}"))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new(exe_path)
+            .spawn()
+            .map_err(|e| format!("启动 Qlink 失败: {e}"))?;
+        Ok(())
+    }
+}
+
+pub fn remove_user_data_dirs() {
+    if let Some(proj) = directories::ProjectDirs::from("io", "qlink", "Qlink") {
+        let _ = fs::remove_dir_all(proj.config_dir());
+        let _ = fs::remove_dir_all(proj.data_dir());
+        let _ = fs::remove_dir_all(proj.data_local_dir());
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let _ = fs::remove_dir_all(PathBuf::from(local).join("io.qlink.desktop"));
+    }
+}

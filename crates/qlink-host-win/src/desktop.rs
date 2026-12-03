@@ -7,10 +7,17 @@ use windows::Win32::System::StationsAndDesktops::{
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
+/// Full interactive desktop access mask (includes `DESKTOP_HOOKCONTROL`, `DESKTOP_JOURNALPLAYBACK`,
+/// `DESKTOP_SWITCHDESKTOP`, `DESKTOP_READOBJECTS`, `DESKTOP_WRITEOBJECTS`, `DESKTOP_CREATEWINDOW`, etc.)
+/// so `SetThreadDesktop` NEVER strips rights required by Win32 `SendInput`.
+const DESKTOP_FULL_ACCESS: u32 = 0x01FF;
+/// Win32 `MAXIMUM_ALLOWED` — asks the kernel for the maximum access permitted by the caller's token.
+const ACCESS_MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+
 pub struct InputDesktop {
     original: HDESK,
     owned: Option<HDESK>,
-    // SetThreadDesktop and restoration must run on the same capture thread.
+    // SetThreadDesktop and restoration must run on the same thread.
     _thread_local: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -25,16 +32,25 @@ impl InputDesktop {
         Ok(binding)
     }
 
-    /// Called before capture initialization and when capture reports access loss.
-    /// Access denied is returned to the caller, never worked around.
+    /// Called before capture initialization or when `SendInput` / capture reports access loss.
+    /// Requests `MAXIMUM_ALLOWED` first (then `DESKTOP_FULL_ACCESS`, then minimal read/write)
+    /// so `SetThreadDesktop` never downgrades a thread's native desktop permissions.
     pub fn refresh(&mut self) -> Result<()> {
         unsafe {
-            let next = OpenInputDesktop(
-                DESKTOP_CONTROL_FLAGS(0), false,
-                windows::Win32::System::StationsAndDesktops::DESKTOP_ACCESS_FLAGS(
-                    DESKTOP_READOBJECTS.0 | DESKTOP_WRITEOBJECTS.0 | DESKTOP_CREATEWINDOW.0,
-                ),
-            )?;
+            let open_with = |mask: u32| {
+                OpenInputDesktop(
+                    DESKTOP_CONTROL_FLAGS(0),
+                    false,
+                    windows::Win32::System::StationsAndDesktops::DESKTOP_ACCESS_FLAGS(mask),
+                )
+            };
+            let next = open_with(ACCESS_MAXIMUM_ALLOWED)
+                .or_else(|_| open_with(DESKTOP_FULL_ACCESS))
+                .or_else(|_| {
+                    open_with(
+                        DESKTOP_READOBJECTS.0 | DESKTOP_WRITEOBJECTS.0 | DESKTOP_CREATEWINDOW.0,
+                    )
+                })?;
             if let Err(e) = SetThreadDesktop(next) {
                 let _ = CloseDesktop(next);
                 return Err(e.into());

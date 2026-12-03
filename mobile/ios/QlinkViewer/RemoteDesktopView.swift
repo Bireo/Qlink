@@ -69,13 +69,14 @@ struct RemoteDesktopView: View {
                         audioMuted = !enabled
                         bridge.audioOutputMuted = !enabled
                     },
-                    onToggleRelayReconnect: { useRelay in
+                    onToggleRelayReconnect: { useRelayAssist in
                         startRemoteSession(
                             targetId: targetId,
                             title: activeTargetName,
                             viewOnly: remoteStore.viewOnly,
                             muteOverride: !remoteStore.soundEnabled,
-                            forceRelayOverride: useRelay,
+                            forceRelayOverride: false,
+                            relayAssistOverride: useRelayAssist,
                             preserveAssistCode: true
                         )
                     },
@@ -212,7 +213,7 @@ struct RemoteDesktopView: View {
                                 deviceName: ftDev.displayLabel,
                                 hubWsUrl: HubAccountClient.httpToWs(hubHttp),
                                 targetId: ftDev.device_id,
-                                forceRelay: false,
+                                forceRelay: forceRelay,
                                 bridge: bridge,
                                 onDismiss: { detailFileTarget = nil }
                             )
@@ -222,7 +223,7 @@ struct RemoteDesktopView: View {
                             IOSRemoteTerminalSheet(
                                 hubWsUrl: HubAccountClient.httpToWs(hubHttp),
                                 targetId: tDev.device_id,
-                                forceRelay: false,
+                                forceRelay: forceRelay,
                                 bridge: bridge,
                                 onDismiss: { detailTerminalTarget = nil }
                             )
@@ -511,6 +512,7 @@ struct RemoteDesktopView: View {
         viewOnly: Bool,
         muteOverride: Bool? = nil,
         forceRelayOverride: Bool? = nil,
+        relayAssistOverride: Bool? = nil,
         assistCode: String? = nil,
         preserveAssistCode: Bool = false
     ) {
@@ -537,8 +539,11 @@ struct RemoteDesktopView: View {
                 }
             }
 
-            let effectiveRelay = forceRelayOverride ?? false
-            sessionRelayBoost = effectiveRelay
+            // Strictly separate Forced Relay (Settings `forceRelay` / explicit override) from
+            // Relay-Assisted P2P ("优化连接" in-session drawer toggle).
+            let effectiveForceRelay = forceRelayOverride ?? forceRelay
+            let effectiveRelayAssist = (relayAssistOverride ?? false) && !effectiveForceRelay
+            sessionRelayBoost = effectiveRelayAssist
             activeTargetId = targetId
             activeTargetName = title
             activeViewOnly = viewOnly
@@ -551,7 +556,7 @@ struct RemoteDesktopView: View {
             remoteStore.syncPrefsFromDefaults()
             remoteStore.viewOnly = viewOnly
             remoteStore.soundEnabled = !muted
-            remoteStore.forceRelayBoost = effectiveRelay
+            remoteStore.forceRelayBoost = effectiveRelayAssist
             remoteStore.showDrawer = false
             remoteStore.showKeyboard = false
             remoteStore.isPipMode = false
@@ -561,7 +566,7 @@ struct RemoteDesktopView: View {
             UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
             let wsUrl = HubAccountClient.httpToWs(hub)
             IOSRecentConnectionStore.record(deviceId: targetId, alias: title, assistCode: assistCode)
-            bridge.connect(hubUrl: wsUrl, targetId: targetId, forceRelay: effectiveRelay)
+            bridge.connect(hubUrl: wsUrl, targetId: targetId, forceRelay: effectiveForceRelay, relayAssist: effectiveRelayAssist)
 
             // Maintain exclusive control lease & listen for incoming nudge capsules ("C 想控制此设备")
             // Only heartbeat while genuinely connected (never hold a stale lease after disconnect/error!).

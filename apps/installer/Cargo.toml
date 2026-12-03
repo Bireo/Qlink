@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "sfx-common",
+    "setup-stub",
+    "setup-ui",
+    "sfx-packer",
+]
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+panic = "abort"

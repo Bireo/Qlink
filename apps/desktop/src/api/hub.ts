@@ -400,6 +400,12 @@ export interface UpdateManifest {
   ios?: UpdatePlatformAsset;
 }
 
+export interface PendingUpdateTask {
+  manifest: UpdateManifest;
+  current_version: string;
+  dark: boolean;
+}
+
 export async function hubLatestUpdate(hubHttp: string): Promise<UpdateManifest> {
   const base = normalizeHttpBase(hubHttp);
   try {
@@ -853,10 +859,19 @@ export const native = {
     invoke<string>("begin_update_download", { fileName }),
   appendUpdateChunk: (fileName: string, chunkBase64: string) =>
     invoke<number>("append_update_chunk", { fileName, chunkBase64 }),
-  commitAndLaunchUpdate: (fileName: string, expectedSha256?: string) =>
+  launchStandaloneUpdater: (manifest: UpdateManifest, currentVersion: string, dark: boolean) =>
+    invoke<void>("launch_standalone_updater", {
+      manifest,
+      currentVersion,
+      dark,
+    }),
+  getPendingUpdateTask: () => invoke<PendingUpdateTask | null>("get_pending_update_task"),
+  cancelUpdaterAndRestoreMain: () => invoke<void>("cancel_updater_and_restore_main"),
+  commitAndLaunchUpdate: (fileName: string, expectedSha256?: string, dark?: boolean) =>
     invoke<void>("commit_and_launch_update", {
       fileName,
       expectedSha256: expectedSha256 || null,
+      dark: typeof dark === "boolean" ? dark : null,
     }),
   sendWol: (mac: string, hubWsUrl?: string, relayDeviceId?: string, proxyUrl?: string) =>
     invoke<void>("send_wol", {

@@ -251,11 +251,15 @@ impl InputWorkerHandle {
         std::thread::spawn(move || {
             #[cfg(windows)]
             qlink_win_codec::timer::boost_media_thread_priority();
+            // IMPORTANT: Do NOT blindly call `InputDesktop::new()` at thread startup!
+            // A fresh Windows thread already inherits the full-access interactive desktop handle;
+            // only bind/refresh `InputDesktop` lazily if `SendInput` actually fails (e.g. UAC / lock screen).
             #[cfg(windows)]
-            let mut input_desktop = desktop::InputDesktop::new().ok();
+            let mut input_desktop: Option<desktop::InputDesktop> = None;
             let mut injector = input::WinInputInjector::default();
             let mut last_mouse_seq: Option<u32> = None;
             let mut last_desktop_refresh = Instant::now() - Duration::from_secs(5);
+            let mut last_fail_log = Instant::now() - Duration::from_secs(5);
 
             loop {
                 let (mouse_opt, discrete_ev, mon_opt, do_release_all, closed) = {
@@ -289,14 +293,19 @@ impl InputWorkerHandle {
                     }
                     continue;
                 }
+                let mut retry_ev: Option<qlink_proto::control::InputEvent> = None;
                 let mut injected_ok = true;
                 if let Some((seq, x, y)) = mouse_opt {
                     if mouse_seq_accept(&mut last_mouse_seq, seq) {
-                        injected_ok = injector.inject(&qlink_proto::control::InputEvent {
+                        let ev = qlink_proto::control::InputEvent {
                             event: Some(qlink_proto::control::InputKind::MouseAbs(
                                 qlink_proto::control::MouseMoveAbs { x, y, seq },
                             )),
-                        });
+                        };
+                        injected_ok = injector.inject(&ev);
+                        if !injected_ok {
+                            retry_ev = Some(ev);
+                        }
                     }
                 }
                 if let Some(ev) = discrete_ev {
@@ -308,17 +317,43 @@ impl InputWorkerHandle {
                     };
                     if allow {
                         injected_ok = injector.inject(&ev);
+                        if !injected_ok {
+                            retry_ev = Some(ev);
+                        }
                     }
                 }
                 #[cfg(windows)]
-                if !injected_ok && last_desktop_refresh.elapsed() >= Duration::from_millis(500) {
-                    last_desktop_refresh = Instant::now();
-                    if let Some(binding) = input_desktop.as_mut() {
-                        let _ = binding.refresh();
-                    } else {
-                        input_desktop = desktop::InputDesktop::new().ok();
+                if !injected_ok {
+                    if last_desktop_refresh.elapsed() >= Duration::from_millis(250) {
+                        last_desktop_refresh = Instant::now();
+                        let refreshed = if let Some(binding) = input_desktop.as_mut() {
+                            binding.refresh().is_ok()
+                        } else {
+                            match desktop::InputDesktop::new() {
+                                Ok(b) => {
+                                    input_desktop = Some(b);
+                                    true
+                                }
+                                Err(_) => false,
+                            }
+                        };
+                        if refreshed {
+                            if let Some(ref ev) = retry_ev {
+                                injected_ok = injector.inject(ev);
+                            }
+                        }
+                    }
+                    if !injected_ok && last_fail_log.elapsed() >= Duration::from_secs(2) {
+                        last_fail_log = Instant::now();
+                        let err = std::io::Error::last_os_error();
+                        tracing::warn!(
+                            os_error = %err,
+                            "Win32 SendInput returned 0 (UIPI elevated target window or desktop switch)"
+                        );
                     }
                 }
+                #[cfg(not(windows))]
+                let _ = (&retry_ev, &mut last_desktop_refresh, &mut last_fail_log);
                 if closed {
                     break;
                 }
@@ -944,9 +979,14 @@ async fn serve_peer(
     // explicitly opts into "真彩 4:4:4" (`quality:chroma=444`).
     let user_allow_444 = Arc::new(AtomicBool::new(false));
     let peer_hevc_444_decode = Arc::new(AtomicBool::new(false));
-    // LAN with Auto Quality: start high (20 Mbps) instead of waiting ~10 s for the ramp-up.
+    // LAN with Auto Quality: start high (20 Mbps) immediately.
+    // Non-LAN P2P / Relay with Auto Quality: start conservatively (<=4 Mbps) so initial IDR + FEC
+    // frames never saturate home/5G uplink queues into a 1000ms+ startup delay spike, then let
+    // the bandwidth Governor ramp smoothly up to `cfg.bitrate_kbps` within ~1.5-2s.
     let start_kbps = if cfg.auto_quality && peer.path.route.is_lan() {
         cfg.bitrate_kbps.max(20_000)
+    } else if cfg.auto_quality {
+        cfg.bitrate_kbps.min(4_000)
     } else {
         cfg.bitrate_kbps
     };
@@ -1591,6 +1631,11 @@ async fn serve_peer(
                                 if let Some(rest) = cmd.arg.strip_prefix("quality:") {
                                     let prev_auto = auto_quality_flag.load(Ordering::Relaxed);
                                     let prev_hf = high_fidelity_mode.load(Ordering::Relaxed);
+                                    let prev_fps = target_fps.load(Ordering::Relaxed);
+                                    let prev_scale = user_scale_pct.load(Ordering::Relaxed);
+                                    let prev_br = target_bitrate.load(Ordering::Relaxed);
+                                    let prev_cap_w = max_encode_w.load(Ordering::Acquire);
+                                    let prev_cap_h = max_encode_h.load(Ordering::Acquire);
                                     let mut explicit_bitrate = false;
                                     let mut explicit_chroma = false;
                                     for part in rest.split(',') {
@@ -1634,6 +1679,7 @@ async fn serve_peer(
                                     }
                                     let requested_444 = high_fidelity_mode.load(Ordering::Relaxed);
                                     let chroma_changed = explicit_chroma && (requested_444 != prev_hf);
+                                    let is_auto = auto_quality_flag.load(Ordering::Relaxed);
                                     if explicit_bitrate || chroma_changed {
                                         let base = base_bitrate_kbps.load(Ordering::Relaxed);
                                         let effective = if requested_444 {
@@ -1643,16 +1689,18 @@ async fn serve_peer(
                                         }
                                         .clamp(1000, 50_000);
                                         user_bitrate_ceiling.store(effective, Ordering::Relaxed);
-                                        let is_auto = auto_quality_flag.load(Ordering::Relaxed);
                                         if !is_auto || !prev_auto || chroma_changed {
                                             // Manual preset, manual->auto transition, or crisp high-fidelity toggle:
                                             // honor the new effective bitrate immediately!
                                             target_bitrate.store(effective, Ordering::Relaxed);
-                                        } else {
+                                        } else if peer.path.route.is_lan() {
+                                            // On LAN Auto Quality, jump straight up to ceiling; on non-LAN P2P,
+                                            // keep smooth startup ramp-up so initial sync doesn't cause bufferbloat!
                                             target_bitrate.fetch_max(effective, Ordering::Relaxed);
                                         }
                                     }
                                     let br_now = target_bitrate.load(Ordering::Relaxed);
+                                    let fps_now = target_fps.load(Ordering::Relaxed);
                                     let scale_pct = user_scale_pct.load(Ordering::Relaxed);
                                     let (cap_w, cap_h) = if requested_444 || br_now >= 14_000 {
                                         (3840u32, 2160u32)
@@ -1661,27 +1709,29 @@ async fn serve_peer(
                                     };
                                     max_encode_w.store(cap_w, Ordering::Release);
                                     max_encode_h.store(cap_h, Ordering::Release);
-                                    // Clear any prior failed_reconfig and force encoder rebuild when user explicitly
-                                    // changed bitrate (hardware MFTs like NVIDIA return S_OK on ICodecAPI SetValue
-                                    // while silently ignoring runtime bitrate updates!), FPS, scale, or chroma mode!
-                                    if explicit_bitrate
+                                    // Avoid redundant encoder rebuild + double/triple IDR burst when Viewer's
+                                    // initial `sync_live_session_prefs` echoes already-active stream parameters!
+                                    let stream_params_changed = fps_now != prev_fps
+                                        || scale_pct != prev_scale
                                         || chroma_changed
-                                        || rest.contains("fps=")
-                                        || rest.contains("scale=")
-                                    {
+                                        || cap_w != prev_cap_w
+                                        || cap_h != prev_cap_h
+                                        || (!is_auto && br_now != prev_br)
+                                        || (is_auto && br_now != prev_br && peer.path.route.is_lan());
+                                    if stream_params_changed {
                                         force_reconfig_flag.store(true, Ordering::Release);
+                                        force_idr_flag.store(true, Ordering::Release);
                                     }
-                                    video_sender_ctrl
-                                        .set_rate_hints(br_now, target_fps.load(Ordering::Relaxed));
-                                    force_idr_flag.store(true, Ordering::Release);
+                                    video_sender_ctrl.set_rate_hints(br_now, fps_now);
                                     tracing::info!(
-                                        auto = auto_quality_flag.load(Ordering::Relaxed),
-                                        fps = target_fps.load(Ordering::Relaxed),
+                                        auto = is_auto,
+                                        fps = fps_now,
                                         bitrate_kbps = br_now,
                                         high_fidelity = requested_444,
                                         scale_pct,
                                         cap_w,
                                         cap_h,
+                                        reconfig = stream_params_changed,
                                         "Applied live stream quality update from Viewer"
                                     );
                                 } else if cmd.arg.trim().eq_ignore_ascii_case("sys:cad") {

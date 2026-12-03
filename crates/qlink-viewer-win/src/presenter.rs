@@ -45,11 +45,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGIFactory5, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2,
-    DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
-    DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2,
+    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 use windows::Win32::System::Threading::WaitForSingleObjectEx;
@@ -532,12 +532,18 @@ impl SinglePassShaderPipeline {
         };
         let rtvs = [Some(rtv.clone())];
         self.ctx.OMSetRenderTargets(Some(&rtvs), None);
+        // Clear any residual Direct2D pipeline states (GS/HS/DS/DepthStencil/Scissor) on the shared immediate context!
+        self.ctx.OMSetDepthStencilState(None, 0);
         self.ctx.OMSetBlendState(None::<&ID3D11BlendState>, None, 0xFFFF_FFFF);
         self.ctx.RSSetState(&self.rasterizer);
+        self.ctx.RSSetScissorRects(None);
         self.ctx.RSSetViewports(Some(&[vp]));
         self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         self.ctx.IASetInputLayout(None);
         self.ctx.VSSetShader(&self.vs, None);
+        self.ctx.HSSetShader(None, None);
+        self.ctx.DSSetShader(None, None);
+        self.ctx.GSSetShader(None, None);
         self.ctx.PSSetShader(&self.ps, None);
         let cbufs = [Some(self.cbuf.clone())];
         self.ctx.PSSetConstantBuffers(0, Some(&cbufs));
@@ -655,6 +661,10 @@ pub struct DedicatedPresenter {
     shared: Arc<(Mutex<PresentShared>, Condvar)>,
     /// Serializes ONLY SwapChain `Present` vs `ResizeBuffers` — NEVER held across UI/decode metadata locks!
     swapchain_op_lock: Arc<Mutex<()>>,
+    /// Serializes D3D11 Immediate Context passes between UI-thread Direct2D (`BeginDraw..EndDraw`)
+    /// and the Present thread (`upload_cpu_bgra` + `draw_pass`) so D2D and HLSL NEVER clobber each
+    /// other's pipeline state or cause flickering / missing vector icon strokes!
+    d3d_ctx_lock: Arc<Mutex<()>>,
     active: Arc<AtomicBool>,
     thread_handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -680,25 +690,10 @@ impl DedicatedPresenter {
             let factory2: IDXGIFactory2 = adapter.GetParent()?;
             let _ = factory2.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
-            let mut allow_tearing = false;
-            if let Ok(f5) = factory2.cast::<IDXGIFactory5>() {
-                let mut flag: i32 = 0;
-                if f5
-                    .CheckFeatureSupport(
-                        DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-                        &mut flag as *mut i32 as *mut _,
-                        std::mem::size_of::<i32>() as u32,
-                    )
-                    .is_ok()
-                {
-                    allow_tearing = flag != 0;
-                }
-            }
-
-            let mut flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
-            if allow_tearing {
-                flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32;
-            }
+            // Use DWM-composed triple-buffered Waitable FLIP_DISCARD WITHOUT ALLOW_TEARING:
+            // eliminates windowed/borderless tearing & toolbar flicker while keeping <1ms present latency!
+            let allow_tearing = false;
+            let flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: w,
                 Height: h,
@@ -706,7 +701,7 @@ impl DedicatedPresenter {
                 Stereo: false.into(),
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
+                BufferCount: 3,
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
@@ -753,16 +748,24 @@ impl DedicatedPresenter {
 
         let shared = Arc::new((Mutex::new(state), Condvar::new()));
         let swapchain_op_lock = Arc::new(Mutex::new(()));
+        let d3d_ctx_lock = Arc::new(Mutex::new(()));
         let active = Arc::new(AtomicBool::new(true));
         let worker_shared = shared.clone();
         let worker_swap_lock = swapchain_op_lock.clone();
+        let worker_ctx_lock = d3d_ctx_lock.clone();
         let worker_active = active.clone();
 
         let thread_handle = std::thread::Builder::new()
             .name("qlink-d3d11-present".into())
             .spawn(move || {
                 qlink_win_codec::timer::boost_media_thread_priority();
-                Self::present_thread_loop(worker_shared, worker_swap_lock, worker_active, pipeline);
+                Self::present_thread_loop(
+                    worker_shared,
+                    worker_swap_lock,
+                    worker_ctx_lock,
+                    worker_active,
+                    pipeline,
+                );
             })?;
 
         tracing::info!(
@@ -776,9 +779,16 @@ impl DedicatedPresenter {
         Ok(Self {
             shared,
             swapchain_op_lock,
+            d3d_ctx_lock,
             active,
             thread_handle: Some(thread_handle),
         })
+    }
+
+    /// Acquires the shared D3D11 Immediate Context mutex so UI-thread Direct2D (`BeginDraw..EndDraw`)
+    /// never interleaves GPU pipeline state with the Present thread's HLSL shader pass.
+    pub fn lock_d3d_context(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.d3d_ctx_lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn submit_handle(&self) -> PresenterSubmitHandle {
@@ -888,6 +898,10 @@ impl DedicatedPresenter {
         }
         let _swap_guard = self
             .swapchain_op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ctx_guard = self
+            .d3d_ctx_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let (lock, cv) = &*self.shared;
@@ -1003,6 +1017,7 @@ impl DedicatedPresenter {
     fn present_thread_loop(
         shared: Arc<(Mutex<PresentShared>, Condvar)>,
         swapchain_op_lock: Arc<Mutex<()>>,
+        d3d_ctx_lock: Arc<Mutex<()>>,
         active: Arc<AtomicBool>,
         mut pipeline: SinglePassShaderPipeline,
     ) {
@@ -1101,42 +1116,53 @@ impl DedicatedPresenter {
                 lat_opt,
             ) = snapshot;
 
-            if let Some((cw, ch, bgra)) = pending_cpu {
-                if pipeline.upload_cpu_bgra(cw, ch, &bgra).is_ok() {
-                    has_cpu_uploaded = true;
-                    let (lock, _) = &*shared;
-                    if let Ok(mut st) = lock.lock() {
-                        if st.gpu_surface.is_none() {
-                            st.has_cpu_uploaded = true;
+            let mut presented_video = false;
+            let present_ok = if let Some(ref rtv) = backbuffer_rtv {
+                let draw_ok = {
+                    // Serialize D3D11 Immediate Context submission strictly against UI-thread Direct2D
+                    // `BeginDraw..EndDraw` (<0.3ms), and drop BEFORE `swap_chain.Present()`!
+                    let _ctx_guard = d3d_ctx_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((cw, ch, bgra)) = pending_cpu {
+                        if pipeline.upload_cpu_bgra(cw, ch, &bgra).is_ok() {
+                            has_cpu_uploaded = true;
+                            let (lock, _) = &*shared;
+                            if let Ok(mut st) = lock.lock() {
+                                if st.gpu_surface.is_none() {
+                                    st.has_cpu_uploaded = true;
+                                }
+                            }
                         }
                     }
-                }
-            }
-
-            let (fw, fh) = if let Some(ref s) = gpu_surface {
-                (s.width, s.height)
-            } else if has_cpu_uploaded {
-                pipeline.cpu_bgra_size
-            } else {
-                (0, 0)
-            };
-            let presented_video = is_video_update && fw > 0 && fh > 0;
-            let vr = Self::compute_video_rect_px(dst_w as f32, dst_h as f32, fw, fh, scale_fill);
-            let present_ok = if let Some(ref rtv) = backbuffer_rtv {
-                let draw_ok = unsafe {
-                    pipeline
-                        .draw_pass(
-                            rtv,
-                            dst_w,
-                            dst_h,
-                            vr,
-                            gpu_surface.as_ref(),
-                            has_cpu_uploaded,
-                            ui_srv.as_ref(),
-                            cas_sharpness,
-                            None,
-                        )
-                        .is_ok()
+                    let (fw_live, fh_live) = if let Some(ref s) = gpu_surface {
+                        (s.width, s.height)
+                    } else if has_cpu_uploaded {
+                        pipeline.cpu_bgra_size
+                    } else {
+                        (0, 0)
+                    };
+                    presented_video = is_video_update && fw_live > 0 && fh_live > 0;
+                    let vr_live = Self::compute_video_rect_px(
+                        dst_w as f32,
+                        dst_h as f32,
+                        fw_live,
+                        fh_live,
+                        scale_fill,
+                    );
+                    unsafe {
+                        pipeline
+                            .draw_pass(
+                                rtv,
+                                dst_w,
+                                dst_h,
+                                vr_live,
+                                gpu_surface.as_ref(),
+                                has_cpu_uploaded,
+                                ui_srv.as_ref(),
+                                cas_sharpness,
+                                None,
+                            )
+                            .is_ok()
+                    }
                 };
                 if draw_ok {
                     let pflags = if tearing {

@@ -54,6 +54,13 @@ fn ensure_not_self_target(state: &AppState, target_id: &str) -> Result<(), Strin
     Ok(())
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PendingUpdateTask {
+    manifest: serde_json::Value,
+    current_version: String,
+    dark: bool,
+}
+
 struct AppState {
     identity: DeviceIdentity,
     identity_path: PathBuf,
@@ -65,6 +72,7 @@ struct AppState {
     viewer_procs: Mutex<std::collections::HashMap<String, Child>>,
     prevent_sleep: Mutex<bool>,
     close_action: Mutex<String>,
+    pending_update: Mutex<Option<PendingUpdateTask>>,
 }
 
 #[derive(Serialize)]
@@ -1457,8 +1465,13 @@ mod win_chrome {
     static IS_DARK: AtomicBool = AtomicBool::new(true);
     static DARK_BRUSH: AtomicIsize = AtomicIsize::new(0);
     static LIGHT_BRUSH: AtomicIsize = AtomicIsize::new(0);
-    static SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
-    static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+    static ORIG_WNDPROCS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<isize, isize>>,
+    > = std::sync::OnceLock::new();
+
+    fn orig_wndproc_map() -> &'static std::sync::Mutex<std::collections::HashMap<isize, isize>> {
+        ORIG_WNDPROCS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
 
     unsafe fn theme_brush(dark: bool) -> *mut c_void {
         let slot = if dark { &DARK_BRUSH } else { &LIGHT_BRUSH };
@@ -1490,7 +1503,11 @@ mod win_chrome {
         wparam: usize,
         lparam: isize,
     ) -> isize {
-        let orig_ptr = ORIG_WNDPROC.load(Ordering::Acquire);
+        let orig_ptr = orig_wndproc_map()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(hwnd as isize)).copied())
+            .unwrap_or(0);
         let call_orig = |wp: usize, lp: isize| -> isize {
             if orig_ptr != 0 {
                 let orig: WndProcFn = std::mem::transmute(orig_ptr);
@@ -1564,18 +1581,23 @@ mod win_chrome {
                 SetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE, clean_ex);
             }
 
-            // 2. Install zero-nonclient WndProc subclass once on main HWND
-            if SUBCLASSED_HWND
-                .compare_exchange(0, raw_hwnd as isize, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
+            // 2. Install zero-nonclient WndProc subclass once per HWND
+            let hwnd_key = raw_hwnd as isize;
+            let already = orig_wndproc_map()
+                .lock()
+                .ok()
+                .map(|m| m.contains_key(&hwnd_key))
+                .unwrap_or(false);
+            if !already {
                 let prev = SetWindowLongPtrW(
                     raw_hwnd,
                     GWLP_WNDPROC,
                     frameless_wndproc as *const () as usize as isize,
                 );
                 if prev != 0 {
-                    ORIG_WNDPROC.store(prev, Ordering::Release);
+                    if let Ok(mut map) = orig_wndproc_map().lock() {
+                        map.insert(hwnd_key, prev);
+                    }
                 }
             }
 
@@ -2523,11 +2545,85 @@ fn append_update_chunk(file_name: String, chunk_base64: String) -> Result<u64, S
 }
 
 #[tauri::command]
+fn launch_standalone_updater(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    manifest: serde_json::Value,
+    current_version: String,
+    dark: bool,
+) -> Result<(), String> {
+    *lock_unpoisoned(&state.pending_update) = Some(PendingUpdateTask {
+        manifest,
+        current_version,
+        dark,
+    });
+
+    // Immediately hide/close the main Qlink window so ONLY the standalone update mini-window is shown
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.hide();
+    }
+
+    if let Some(existing) = app.get_webview_window("updater") {
+        apply_window_theme_chrome(&existing, dark);
+        let _ = existing.show();
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let theme_param = if dark { "dark" } else { "light" };
+    let url = tauri::WebviewUrl::App(
+        format!("index.html?mode=updater&theme={theme_param}").into(),
+    );
+    let win = tauri::WebviewWindowBuilder::new(&app, "updater", url)
+        .title("Qlink 更新")
+        .inner_size(440.0, 280.0)
+        .min_inner_size(440.0, 280.0)
+        .max_inner_size(440.0, 280.0)
+        .resizable(false)
+        .maximizable(false)
+        .decorations(false)
+        .shadow(false)
+        .center()
+        .visible(false)
+        .build()
+        .map_err(|e| format!("创建独立更新窗口失败: {e}"))?;
+
+    apply_window_theme_chrome(&win, dark);
+    let _ = win.show();
+    let _ = win.set_focus();
+    Ok(())
+}
+
+#[tauri::command]
+fn get_pending_update_task(state: State<'_, AppState>) -> Option<PendingUpdateTask> {
+    lock_unpoisoned(&state.pending_update).clone()
+}
+
+#[tauri::command]
+fn cancel_updater_and_restore_main(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    *lock_unpoisoned(&state.pending_update) = None;
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.show();
+        let _ = main_win.unminimize();
+        let _ = main_win.set_focus();
+    }
+    if let Some(updater_win) = app.get_webview_window("updater") {
+        let _ = updater_win.destroy();
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn commit_and_launch_update(
     app: AppHandle,
     state: State<'_, AppState>,
     file_name: String,
     expected_sha256: Option<String>,
+    dark: Option<bool>,
 ) -> Result<(), String> {
     use sha2::{Digest as _, Sha256};
     if !file_name.starts_with("Qlink_")
@@ -2556,7 +2652,7 @@ fn commit_and_launch_update(
         }
     }
 
-    // Stop helper daemons & viewer windows so NSIS installer can overwrite cleanly without file locks
+    // Stop helper daemons & viewer windows so unified installer can overwrite cleanly without file locks
     kill_child(&state.host_proc);
     kill_child(&state.hub_proc);
     {
@@ -2567,12 +2663,39 @@ fn commit_and_launch_update(
         }
     }
 
+    let updater_pos = app
+        .get_webview_window("updater")
+        .and_then(|w| w.outer_position().ok());
+    let install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from));
+    let resolved_dark = dark.unwrap_or_else(|| {
+        lock_unpoisoned(&state.pending_update)
+            .as_ref()
+            .map(|t| t.dark)
+            .unwrap_or(false)
+    });
+
     #[cfg(windows)]
     {
-        // Launch NSIS installer cleanly (silent install + auto-relaunch via NSIS finish or standard wizard)
+        // Launch unified Qlink Setup/Updater in seamless --update mode at the exact same screen coordinates
         let mut cmd = Command::new(&target);
-        cmd.arg("/S")
-            .stdin(Stdio::null())
+        cmd.arg("--update")
+            .arg("--relaunch")
+            .arg("--wait-pid")
+            .arg(std::process::id().to_string())
+            .arg("--theme")
+            .arg(if resolved_dark { "dark" } else { "light" });
+        if let Some(dir) = install_dir {
+            cmd.arg("--install-dir").arg(dir);
+        }
+        if let Some(pos) = updater_pos {
+            cmd.arg("--x")
+                .arg(pos.x.to_string())
+                .arg("--y")
+                .arg(pos.y.to_string());
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         cmd.spawn()
@@ -2581,7 +2704,7 @@ fn commit_and_launch_update(
 
     let handle = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(450));
+        std::thread::sleep(std::time::Duration::from_millis(380));
         handle.exit(0);
     });
     Ok(())
@@ -2610,6 +2733,7 @@ pub fn run() {
         viewer_procs: Mutex::new(std::collections::HashMap::new()),
         prevent_sleep: Mutex::new(false),
         close_action: Mutex::new("minimize".to_string()),
+        pending_update: Mutex::new(None),
     };
 
     let app = tauri::Builder::default()
@@ -2622,10 +2746,20 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let st = window.state::<AppState>();
-                if lock_unpoisoned(&st.close_action).as_str() == "minimize" {
-                    api.prevent_close();
-                    let _ = window.minimize();
+                if window.label() == "main" {
+                    let st = window.state::<AppState>();
+                    if lock_unpoisoned(&st.close_action).as_str() == "minimize" {
+                        api.prevent_close();
+                        let _ = window.minimize();
+                    }
+                } else if window.label() == "updater" {
+                    let st = window.state::<AppState>();
+                    *lock_unpoisoned(&st.pending_update) = None;
+                    if let Some(main_win) = window.app_handle().get_webview_window("main") {
+                        let _ = main_win.show();
+                        let _ = main_win.unminimize();
+                        let _ = main_win.set_focus();
+                    }
                 }
             }
         })
@@ -2671,6 +2805,9 @@ pub fn run() {
             security_devtool_triggered,
             begin_update_download,
             append_update_chunk,
+            launch_standalone_updater,
+            get_pending_update_task,
+            cancel_updater_and_restore_main,
             commit_and_launch_update,
         ])
         .build(tauri::generate_context!())

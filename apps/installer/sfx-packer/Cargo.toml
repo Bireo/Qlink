@@ -1,0 +1,8 @@
+[package]
+name = "qlink-sfx-packer"
+version = "1.1.7"
+edition = "2021"
+
+[dependencies]
+qlink-sfx-common = { path = "../sfx-common" }
+serde_json = "1.0"

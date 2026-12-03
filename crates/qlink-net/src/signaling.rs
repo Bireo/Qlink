@@ -26,6 +26,11 @@ pub struct SignalSender {
 }
 
 impl SignalSender {
+    #[cfg(test)]
+    pub(crate) fn from_channel(tx: mpsc::Sender<Vec<u8>>) -> Self {
+        Self { tx }
+    }
+
     pub async fn send(&self, env: SignalEnvelope) -> Result<()> {
         self.tx
             .send(env.encode_to_vec())

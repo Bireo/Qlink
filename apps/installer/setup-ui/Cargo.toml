@@ -1,0 +1,20 @@
+[package]
+name = "qlink-setup-ui"
+version = "1.1.7"
+edition = "2021"
+description = "Qlink Unified Installer, Updater & Uninstaller UI (Tauri 2)"
+
+[lib]
+name = "qlink_setup_ui_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+directories = "5.0"
+qlink-sfx-common = { path = "../sfx-common" }
+rfd = "0.15"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tauri = { version = "2", features = [] }

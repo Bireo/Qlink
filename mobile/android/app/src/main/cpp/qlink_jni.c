@@ -153,7 +153,7 @@ JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeSubmitAssistCode(J
 }
 
 JNIEXPORT jlong JNICALL Java_io_qlink_viewer_QlinkNative_nativeConnect(
-    JNIEnv *env, jobject thiz, jlong handle, jstring hubUrl, jstring targetId, jstring stunAddr, jboolean forceRelay, jobject listener
+    JNIEnv *env, jobject thiz, jlong handle, jstring hubUrl, jstring targetId, jstring stunAddr, jboolean forceRelay, jboolean relayAssist, jobject listener
 ) {
     (void)thiz;
     if (handle == 0 || !hubUrl || !targetId || !listener) return 0;
@@ -176,7 +176,7 @@ JNIEXPORT jlong JNICALL Java_io_qlink_viewer_QlinkNative_nativeConnect(
 
     qlink_client_set_event_callback((QlinkClient *)(uintptr_t)handle, ctx, c_on_event_json);
     QlinkCallbacks cbs = { ctx, c_on_state, c_on_video, c_on_audio, c_on_telemetry };
-    qlink_client_connect((QlinkClient *)(uintptr_t)handle, c_hub, c_target, c_stun, forceRelay == JNI_TRUE, cbs);
+    qlink_client_connect_ex((QlinkClient *)(uintptr_t)handle, c_hub, c_target, c_stun, forceRelay == JNI_TRUE, relayAssist == JNI_TRUE, cbs);
 
     (*env)->ReleaseStringUTFChars(env, hubUrl, c_hub);
     (*env)->ReleaseStringUTFChars(env, targetId, c_target);

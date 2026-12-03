@@ -469,6 +469,27 @@ pub unsafe extern "C" fn qlink_client_connect(
     force_relay: bool,
     callbacks: QlinkCallbacks,
 ) -> i32 {
+    qlink_client_connect_ex(
+        client,
+        hub_ws_url,
+        target_device_id,
+        stun_addr_opt,
+        force_relay,
+        false,
+        callbacks,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_connect_ex(
+    client: *mut QlinkClient,
+    hub_ws_url: *const c_char,
+    target_device_id: *const c_char,
+    stun_addr_opt: *const c_char,
+    force_relay: bool,
+    relay_assist: bool,
+    callbacks: QlinkCallbacks,
+) -> i32 {
     if client.is_null() {
         return -1;
     }
@@ -532,16 +553,17 @@ pub unsafe extern "C" fn qlink_client_connect(
                 );
             }
 
+            let effective_relay_assist = relay_assist && !force_relay;
             let session = ViewerSession::connect_with_relay_assist(
                 &identity,
                 ViewerConnectOptions {
                     hub_ws_url: hub_ws_url.clone(),
                     stun_addr,
                     target_device_id: target_device_id.clone(),
-                    force_relay: false,
+                    force_relay,
                     p2p_grace: Duration::from_millis(4500),
                 },
-                force_relay,
+                effective_relay_assist,
             )
             .await;
 
@@ -564,7 +586,7 @@ pub unsafe extern "C" fn qlink_client_connect(
                 *g = Some(session.conn.clone());
             }
             let route = session.path.route;
-            let connected_route_label = if force_relay && !route.is_relay() {
+            let connected_route_label = if effective_relay_assist && !route.is_relay() {
                 format!("{} (中转辅助)", route.label())
             } else {
                 route.label().to_string()
@@ -957,13 +979,13 @@ pub unsafe extern "C" fn qlink_client_connect(
                                 "bytes_rx_total": total_rx_bytes,
                                 "connected_secs": connected_at.elapsed().as_secs(),
                                 "route_code": route_code(route),
-                                "route": if force_relay && !route.is_relay() {
+                                "route": if effective_relay_assist && !route.is_relay() {
                                     format!("{} (中转辅助)", route.label())
                                 } else {
                                     route.label().to_string()
                                 },
                                 "is_relay_only": route.is_relay(),
-                                "relay_assisted_p2p": force_relay && !route.is_relay(),
+                                "relay_assisted_p2p": effective_relay_assist && !route.is_relay(),
                                 "host_ip": host_ip_str,
                                 "client_ip": client_ip_str,
                                 "codec": last_codec_name,
@@ -1187,17 +1209,17 @@ async fn resolve_file_conn(
         }
     }
 
-    // 3. Establish a fresh QUIC session for file transfer (Free-First + Relay-Assisted P2P -> Relay)
+    // 3. Establish a fresh QUIC session for file transfer (honoring explicit force_relay!)
     let mut session = ViewerSession::connect_with_relay_assist(
         &client.identity,
         ViewerConnectOptions {
             hub_ws_url: hub_ws_url.to_string(),
             stun_addr: None,
             target_device_id: target_device_id.to_string(),
-            force_relay: false,
+            force_relay,
             p2p_grace: Duration::from_millis(4500),
         },
-        force_relay,
+        false,
     )
     .await?;
 

@@ -462,6 +462,9 @@ export default function App() {
       }
       const next: Prefs = { ...prefsRef.current, ...patch };
       prefsRef.current = next;
+      if (typeof patch.autoUpdate === "boolean") {
+        localStorage.setItem("qlink_autoupdate_default_v2", "1");
+      }
       localStorage.setItem("qlink_prefs_v5", JSON.stringify(next));
       setPrefs(next);
       if (applyHost) {
@@ -511,31 +514,49 @@ export default function App() {
     }
   }, [updatePrefs]);
 
-  // Automatic silent update check on startup when autoUpdate is enabled
+  // Automatic silent update check on startup + every 4 hours while running when autoUpdate is enabled
   const [updateDialog, setUpdateDialog] = useState<{
     manifest: UpdateManifest;
     currentVersion: string;
     autoStart: boolean;
   } | null>(null);
-  const autoCheckedUpdateRef = useRef(false);
+  const dismissedUpdateSessionRef = useRef<string>("");
 
   useEffect(() => {
-    if (!prefs.autoUpdate || bootSplashVisible || autoCheckedUpdateRef.current) return;
-    autoCheckedUpdateRef.current = true;
-    const timer = window.setTimeout(async () => {
+    if (!prefs.autoUpdate || bootSplashVisible) return;
+    let cancelled = false;
+
+    const runSilentCheck = async () => {
       try {
         const [manifest, currentVersion] = await Promise.all([
           hubLatestUpdate(prefsRef.current.hubHttp),
           getVersion(),
         ]);
-        if (manifest.version && compareVersionStrings(manifest.version, currentVersion) > 0) {
-          setUpdateDialog({ manifest, currentVersion, autoStart: false });
+        if (cancelled) return;
+        const latest = (manifest.version || "").trim();
+        if (!latest || compareVersionStrings(latest, currentVersion) <= 0) return;
+
+        if (!manifest.mandatory) {
+          const skipped = (localStorage.getItem("qlink_skipped_update_version") || "").trim();
+          if (skipped && skipped === latest) return;
+          if (dismissedUpdateSessionRef.current === latest) return;
         }
+
+        setUpdateDialog((prev) =>
+          prev?.manifest.version === latest ? prev : { manifest, currentVersion, autoStart: false }
+        );
       } catch {
         // Silent background check
       }
-    }, 2400);
-    return () => window.clearTimeout(timer);
+    };
+
+    const startupTimer = window.setTimeout(() => void runSilentCheck(), 2400);
+    const periodicTimer = window.setInterval(() => void runSilentCheck(), 4 * 60 * 60 * 1000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(startupTimer);
+      window.clearInterval(periodicTimer);
+    };
   }, [prefs.autoUpdate, bootSplashVisible]);
 
   // Verify saved session token on startup
@@ -3112,7 +3133,14 @@ export default function App() {
           currentVersion={updateDialog.currentVersion}
           resolvedTheme={resolvedTheme}
           autoStart={updateDialog.autoStart}
-          onClose={() => setUpdateDialog(null)}
+          onClose={() => {
+            dismissedUpdateSessionRef.current = (updateDialog.manifest.version || "").trim();
+            setUpdateDialog(null);
+          }}
+          onSkipVersion={(ver) => {
+            localStorage.setItem("qlink_skipped_update_version", ver.trim());
+            showToast(`已忽略 v${ver}，后续有更新版本时将再次提醒`);
+          }}
           onToast={showToast}
         />
       )}

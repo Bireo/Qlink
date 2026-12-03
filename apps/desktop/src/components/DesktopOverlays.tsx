@@ -1351,7 +1351,7 @@ export const DeviceEditModal: React.FC<{
   );
 };
 
-/* ==================== One-Click Auto-Update Mini Window (Image 1 Splash Design) ==================== */
+/* ==================== One-Click Auto-Update Reminder & Standalone Mini Window ==================== */
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
   const chunk = 0x8000;
@@ -1371,25 +1371,223 @@ export const QlinkUpdateModal: React.FC<{
   resolvedTheme: "light" | "dark";
   autoStart?: boolean;
   onClose: () => void;
+  onSkipVersion?: (version: string) => void;
   onToast: (msg: string) => void;
-}> = ({ manifest, currentVersion, resolvedTheme, autoStart = false, onClose, onToast }) => {
-  const [stage, setStage] = useState<"ready" | "downloading" | "verifying" | "installing" | "error">("ready");
-  const [progress, setProgress] = useState(0);
-  const [statusLine, setStatusLine] = useState(`发现新版本 v${manifest.version}（当前 v${currentVersion}）`);
+}> = ({
+  manifest,
+  currentVersion,
+  resolvedTheme,
+  autoStart = false,
+  onClose,
+  onSkipVersion,
+  onToast,
+}) => {
+  const [launching, setLaunching] = useState(false);
+  const [activeSessionCount, setActiveSessionCount] = useState(0);
+  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const startOneClickUpdate = async () => {
+  const launchUpdaterWindow = async (bypassSessionCheck = false) => {
     const asset = manifest.windows;
     if (!asset?.url) {
-      setStage("error");
       setErrorMsg("服务端未提供 Windows 安装包下载地址");
       return;
     }
     try {
       const parsed = new URL(asset.url);
-      if (parsed.protocol !== "https:" && parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost") {
+      if (
+        parsed.protocol !== "https:" &&
+        parsed.hostname !== "127.0.0.1" &&
+        parsed.hostname !== "localhost"
+      ) {
+        setErrorMsg("仅支持从受信任的 HTTPS 地址下载更新包");
+        return;
+      }
+
+      if (!bypassSessionCheck) {
+        const [viewers, incoming] = await Promise.all([
+          native.getActiveViewerTargets().catch(() => []),
+          native.getIncomingHostSessions().catch(() => []),
+        ]);
+        const count = (Array.isArray(viewers) ? viewers.length : 0) + (Array.isArray(incoming) ? incoming.length : 0);
+        if (count > 0) {
+          setActiveSessionCount(count);
+          setConfirmDisconnect(true);
+          return;
+        }
+      }
+
+      setLaunching(true);
+      setErrorMsg(null);
+      await native.launchStandaloneUpdater(manifest, currentVersion, resolvedTheme === "dark");
+      onClose();
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e || "启动更新窗口失败");
+      setLaunching(false);
+      setErrorMsg(msg);
+      onToast(msg);
+    }
+  };
+
+  useEffect(() => {
+    if (autoStart) {
+      void launchUpdaterWindow(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  return (
+    <div
+      className="qlink-update-backdrop"
+      onClick={() => {
+        if (!launching && !manifest.mandatory) onClose();
+      }}
+    >
+      <div
+        className={`qlink-update-card ${resolvedTheme === "dark" ? "is-dark" : "is-light"}`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="qlink-launch-glow-a" aria-hidden="true" />
+        <div className="qlink-launch-glow-b" aria-hidden="true" />
+
+        {!launching && !manifest.mandatory && (
+          <button
+            type="button"
+            className="tb-icon-btn qlink-update-close"
+            onClick={onClose}
+            aria-label="关闭"
+          >
+            <X size={15} />
+          </button>
+        )}
+
+        <div className="qlink-update-inner">
+          <div className="qlink-launch-lockup">
+            <img
+              src="/qlink-logo-dark.png"
+              alt="Qlink"
+              width={60}
+              height={60}
+              draggable={false}
+              className="qlink-launch-icon"
+            />
+            <span className="qlink-launch-wordmark" style={{ fontSize: 40 }}>
+              Qlink
+            </span>
+          </div>
+
+          <div className="qlink-update-ver-pill">
+            发现新版本 v{manifest.version}（当前 v{currentVersion}）
+          </div>
+
+          {manifest.notes && !confirmDisconnect && (
+            <div className="qlink-update-notes">{manifest.notes}</div>
+          )}
+
+          {confirmDisconnect && (
+            <div className="qlink-update-session-warn">
+              当前有 {activeSessionCount} 个正在进行的远程会话，开始更新将自动关闭主窗口并断开连接，更新完成后将自动重新打开 Qlink。
+            </div>
+          )}
+
+          {errorMsg && <div className="qlink-update-error">{errorMsg}</div>}
+
+          <div className="qlink-update-actions">
+            {confirmDisconnect ? (
+              <>
+                <button
+                  type="button"
+                  className="login-primary-btn compact"
+                  style={{ minWidth: 146, borderRadius: 999 }}
+                  disabled={launching}
+                  onClick={() => void launchUpdaterWindow(true)}
+                >
+                  {launching ? "正在进入更新..." : "断开并立即更新"}
+                </button>
+                <button
+                  type="button"
+                  className="login-secondary-btn"
+                  style={{ borderRadius: 999 }}
+                  disabled={launching}
+                  onClick={() => setConfirmDisconnect(false)}
+                >
+                  取消
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="login-primary-btn compact"
+                  style={{ minWidth: 136, borderRadius: 999 }}
+                  disabled={launching}
+                  onClick={() => void launchUpdaterWindow(false)}
+                >
+                  {launching ? "正在进入更新..." : "立即更新"}
+                </button>
+                {!manifest.mandatory && (
+                  <button
+                    type="button"
+                    className="login-secondary-btn"
+                    style={{ borderRadius: 999 }}
+                    disabled={launching}
+                    onClick={onClose}
+                  >
+                    稍后再说
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+
+          {!confirmDisconnect && !manifest.mandatory && onSkipVersion && !launching && (
+            <button
+              type="button"
+              className="qlink-update-skip-btn"
+              onClick={() => {
+                onSkipVersion(manifest.version);
+                onClose();
+              }}
+            >
+              忽略此版本 (v{manifest.version})
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export const StandaloneUpdaterApp: React.FC<{
+  initialTheme: "light" | "dark";
+}> = ({ initialTheme }) => {
+  const [theme, setTheme] = useState<"light" | "dark">(initialTheme);
+  const [version, setVersion] = useState("");
+  const [stage, setStage] = useState<"downloading" | "verifying" | "installing" | "error">("downloading");
+  const [progress, setProgress] = useState(6);
+  const [statusLine, setStatusLine] = useState("正在连接更新服务器...");
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [taskManifest, setTaskManifest] = useState<UpdateManifest | null>(null);
+
+  const runDownloadAndInstall = async (manifest: UpdateManifest, isDark: boolean) => {
+    const asset = manifest.windows;
+    if (!asset?.url) {
+      setStage("error");
+      setErrorMsg("服务端未提供 Windows 安装包下载地址");
+      setStatusLine("更新未能完成");
+      return;
+    }
+
+    try {
+      const parsed = new URL(asset.url);
+      if (
+        parsed.protocol !== "https:" &&
+        parsed.hostname !== "127.0.0.1" &&
+        parsed.hostname !== "localhost"
+      ) {
         throw new Error("仅支持从受信任的 HTTPS 地址下载更新包");
       }
+
       setStage("downloading");
       setErrorMsg(null);
       setProgress(6);
@@ -1408,7 +1606,7 @@ export const QlinkUpdateModal: React.FC<{
       const reader = res.body?.getReader();
       if (!reader) {
         const buf = new Uint8Array(await res.arrayBuffer());
-        setProgress(82);
+        setProgress(84);
         await native.appendUpdateChunk(fileName, bytesToBase64(buf));
       } else {
         let received = 0;
@@ -1444,137 +1642,155 @@ export const QlinkUpdateModal: React.FC<{
           const elapsedSec = Math.max(0.2, (performance.now() - startedAt) / 1000);
           const speedMb = received / (1024 * 1024) / elapsedSec;
           if (contentLength > 0) {
-            const pct = Math.min(94, Math.max(8, Math.round((received / contentLength) * 94)));
+            const pct = Math.min(88, Math.max(8, Math.round((received / contentLength) * 88)));
             setProgress(pct);
             setStatusLine(
-              `正在更新 Qlink v${manifest.version} · ${pct}% (${formatMb(received)} / ${formatMb(contentLength)} · ${speedMb.toFixed(1)} MB/s)`
+              `正在下载更新 v${manifest.version} · ${pct}% (${formatMb(received)} / ${formatMb(contentLength)} · ${speedMb.toFixed(1)} MB/s)`
             );
           } else {
-            const pct = Math.min(90, 12 + Math.round((received / (8 * 1024 * 1024)) * 78));
+            const pct = Math.min(84, 12 + Math.round((received / (8 * 1024 * 1024)) * 72));
             setProgress(pct);
-            setStatusLine(`正在下载更新 v${manifest.version} · ${formatMb(received)} (${speedMb.toFixed(1)} MB/s)`);
+            setStatusLine(
+              `正在下载更新 v${manifest.version} · ${formatMb(received)} (${speedMb.toFixed(1)} MB/s)`
+            );
           }
         }
         await flushPending();
       }
 
       setStage("verifying");
-      setProgress(97);
+      setProgress(90);
       setStatusLine("正在校验安装包完整性...");
-      await new Promise((r) => setTimeout(r, 220));
+      await new Promise((r) => setTimeout(r, 180));
 
       setStage("installing");
-      setProgress(100);
-      setStatusLine(`正在安装 Qlink v${manifest.version} 并自动重启...`);
-      await native.commitAndLaunchUpdate(fileName, asset.sha256);
+      setProgress(91);
+      setStatusLine(`正在准备安装 Qlink v${manifest.version}...`);
+      await native.commitAndLaunchUpdate(fileName, asset.sha256, isDark);
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e || "自动更新失败");
       setStage("error");
       setErrorMsg(msg);
-      setStatusLine("更新未能完成，请重试");
-      onToast(msg);
+      setStatusLine("更新未能完成，请重试或返回原版 Qlink");
     }
   };
 
   useEffect(() => {
-    if (autoStart) {
-      void startOneClickUpdate();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    document.documentElement.setAttribute("data-theme", theme);
+    document.documentElement.style.background = theme === "dark" ? "#12161f" : "#f8fbff";
+  }, [theme]);
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const task = await native.getPendingUpdateTask();
+        if (!active) return;
+        if (!task || !task.manifest) {
+          setStage("error");
+          setErrorMsg("未找到待执行的更新任务");
+          setStatusLine("更新未能启动");
+          return;
+        }
+        const resolved: "light" | "dark" = task.dark ? "dark" : "light";
+        setTheme(resolved);
+        setVersion(task.manifest.version || "");
+        setTaskManifest(task.manifest);
+        await runDownloadAndInstall(task.manifest, task.dark);
+      } catch (e: unknown) {
+        if (!active) return;
+        setStage("error");
+        setErrorMsg(e instanceof Error ? e.message : String(e || "初始化更新失败"));
+        setStatusLine("更新未能启动");
+      }
+    })();
+    return () => {
+      active = false;
+    };
   }, []);
 
-  const canClose = stage === "ready" || stage === "error";
-  const displayPct = stage === "ready" ? 24 : Math.max(6, Math.min(100, progress));
+  const displayPct = Math.max(6, Math.min(100, progress));
 
   return (
     <div
-      className="qlink-update-backdrop"
-      onClick={() => {
-        if (canClose && !manifest.mandatory) onClose();
-      }}
+      className={`qlink-standalone-updater ${theme === "dark" ? "is-dark" : "is-light"}`}
+      data-tauri-drag-region
     >
-      <div
-        className={`qlink-update-card ${resolvedTheme === "dark" ? "is-dark" : "is-light"}`}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="qlink-launch-glow-a" aria-hidden="true" />
-        <div className="qlink-launch-glow-b" aria-hidden="true" />
+      <div className="qlink-launch-glow-a" aria-hidden="true" />
+      <div className="qlink-launch-glow-b" aria-hidden="true" />
 
-        {canClose && !manifest.mandatory && (
-          <button
-            type="button"
-            className="tb-icon-btn qlink-update-close"
-            onClick={onClose}
-            aria-label="关闭"
-          >
-            <X size={15} />
-          </button>
-        )}
+      {stage === "error" && (
+        <button
+          type="button"
+          className="tb-icon-btn qlink-update-close"
+          onClick={() => void native.cancelUpdaterAndRestoreMain()}
+          aria-label="关闭并返回 Qlink"
+          title="返回打开原版 Qlink"
+        >
+          <X size={15} />
+        </button>
+      )}
 
-        <div className="qlink-update-inner">
-          <div className="qlink-launch-lockup">
-            <img
-              src="/qlink-logo-dark.png"
-              alt="Qlink"
-              width={62}
-              height={62}
-              draggable={false}
-              className="qlink-launch-icon"
-            />
+      <div className="qlink-update-inner" data-tauri-drag-region>
+        <div className="qlink-launch-lockup" data-tauri-drag-region>
+          <img
+            src="/qlink-logo-dark.png"
+            alt="Qlink"
+            width={60}
+            height={60}
+            draggable={false}
+            className="qlink-launch-icon"
+          />
+          <div className="qlink-standalone-wordmark-row" data-tauri-drag-region>
             <span className="qlink-launch-wordmark" style={{ fontSize: 40 }}>
               Qlink
             </span>
+            {version && <span className="qlink-standalone-ver-badge">v{version}</span>}
           </div>
+        </div>
 
+        <div
+          className="qlink-launch-progress-track"
+          style={{ width: 256, marginTop: 10 }}
+          role="progressbar"
+          aria-valuenow={displayPct}
+          aria-valuemin={0}
+          aria-valuemax={100}
+        >
           <div
-            className="qlink-launch-progress-track"
-            style={{ width: 256 }}
-            role="progressbar"
-            aria-valuenow={displayPct}
-            aria-valuemin={0}
-            aria-valuemax={100}
-          >
-            <div
-              className={`qlink-launch-progress-fill ${stage === "error" ? "is-error" : ""}`}
-              style={{ width: `${displayPct}%` }}
-            />
-          </div>
+            className={`qlink-launch-progress-fill ${stage === "error" ? "is-error" : ""}`}
+            style={{ width: `${displayPct}%` }}
+          />
+        </div>
 
-          <div className="qlink-update-status">
-            {statusLine}
-          </div>
+        <div className="qlink-update-status">{statusLine}</div>
 
-          {stage === "ready" && manifest.notes && (
-            <div className="qlink-update-notes">{manifest.notes}</div>
-          )}
+        {stage === "error" && errorMsg && (
+          <div className="qlink-update-error">{errorMsg}</div>
+        )}
 
-          {stage === "error" && errorMsg && (
-            <div className="qlink-update-error">{errorMsg}</div>
-          )}
-
-          {(stage === "ready" || stage === "error") && (
-            <div className="qlink-update-actions">
+        {stage === "error" && (
+          <div className="qlink-update-actions">
+            {taskManifest && (
               <button
                 type="button"
                 className="login-primary-btn compact"
-                style={{ minWidth: 136, borderRadius: 999 }}
-                onClick={() => void startOneClickUpdate()}
+                style={{ minWidth: 118, borderRadius: 999 }}
+                onClick={() => void runDownloadAndInstall(taskManifest, theme === "dark")}
               >
-                {stage === "error" ? "重新下载更新" : "立即一键更新"}
+                重试更新
               </button>
-              {!manifest.mandatory && (
-                <button
-                  type="button"
-                  className="login-secondary-btn"
-                  style={{ borderRadius: 999 }}
-                  onClick={onClose}
-                >
-                  稍后再说
-                </button>
-              )}
-            </div>
-          )}
-        </div>
+            )}
+            <button
+              type="button"
+              className="login-secondary-btn"
+              style={{ borderRadius: 999 }}
+              onClick={() => void native.cancelUpdaterAndRestoreMain()}
+            >
+              返回打开 Qlink
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -157,7 +157,7 @@ export const DEFAULT_PREFS: Prefs = {
   customAssistCode: "",
   allowAssistFileTransfer: true,
   preventSleep: true,
-  autoUpdate: false,
+  autoUpdate: true,
   wolEnabled: false,
   dragFileFloatWindow: true,
   clipboardAssistDetect: true,

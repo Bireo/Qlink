@@ -4593,6 +4593,111 @@ button:hover .qsvg-wave,
   background: linear-gradient(90deg, #ff6b6b 0%, #ef4444 100%);
 }
 
+.qlink-update-ver-pill {
+  font-size: 13px;
+  font-weight: 600;
+  color: #1d4ed8;
+  background: rgba(29, 132, 255, 0.1);
+  padding: 4px 12px;
+  border-radius: 999px;
+  text-align: center;
+}
+
+.qlink-update-card.is-dark .qlink-update-ver-pill {
+  color: #8cc4ff;
+  background: rgba(96, 165, 250, 0.16);
+}
+
+.qlink-update-session-warn {
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: center;
+  max-width: 350px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  color: #92400e;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+}
+
+.qlink-update-card.is-dark .qlink-update-session-warn {
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(251, 191, 36, 0.28);
+}
+
+.qlink-update-skip-btn {
+  margin-top: -4px;
+  border: none;
+  background: transparent;
+  color: #8b95a7;
+  font-size: 11.5px;
+  cursor: pointer;
+  padding: 3px 8px;
+  border-radius: 999px;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.qlink-update-skip-btn:hover {
+  color: #4b5563;
+  background: rgba(15, 23, 42, 0.05);
+}
+
+.qlink-update-card.is-dark .qlink-update-skip-btn:hover {
+  color: #d1d5db;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+/* Standalone Frameless Update Mini Window (440x280 full-bleed) */
+.qlink-standalone-updater {
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  user-select: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 26px 28px 22px;
+  background: linear-gradient(155deg, #f8fbff 0%, #f3f7fe 55%, #eef4fc 100%);
+}
+
+.qlink-standalone-updater.is-dark {
+  background: linear-gradient(155deg, #161b26 0%, #12161f 55%, #10141c 100%);
+}
+
+.qlink-standalone-updater.is-dark .qlink-launch-wordmark {
+  color: #f3f6fc;
+}
+
+.qlink-standalone-updater.is-dark .qlink-update-status {
+  color: #9ca3af;
+}
+
+.qlink-standalone-updater.is-dark .qlink-launch-progress-track {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.qlink-standalone-wordmark-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.qlink-standalone-ver-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(29, 132, 255, 0.11);
+  color: #0b6ef6;
+}
+
+.qlink-standalone-updater.is-dark .qlink-standalone-ver-badge {
+  background: rgba(96, 165, 250, 0.16);
+  color: #7cc0ff;
+}
+
 /* =========================================================
    Active Device Control Status ("被控中") & Nudge Capsule
    ========================================================= */

@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Qlink</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div id="app" class="setup-shell is-light" data-tauri-drag-region>
+      <div class="glow-a" aria-hidden="true"></div>
+      <div class="glow-b" aria-hidden="true"></div>
+
+      <button
+        id="btn-close"
+        type="button"
+        class="win-close-btn"
+        aria-label="关闭"
+        title="关闭"
+      >
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+          <path d="M4 4l8 8M12 4l-8 8" />
+        </svg>
+      </button>
+
+      <div class="setup-inner" data-tauri-drag-region>
+        <!-- Unified Brand Lockup -->
+        <div class="brand-lockup" data-tauri-drag-region>
+          <img
+            id="brand-icon"
+            src="./qlink-logo-dark.png"
+            alt="Qlink"
+            width="60"
+            height="60"
+            draggable="false"
+            class="brand-icon"
+          />
+          <div class="brand-title-col" data-tauri-drag-region>
+            <div class="brand-wordmark-row" data-tauri-drag-region>
+              <span class="brand-wordmark">Qlink</span>
+              <span id="version-badge" class="version-badge">v1.1.7</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Mode 1: Minimal First-Time / Manual Install View -->
+        <div id="view-install" class="view-panel hidden">
+          <div id="install-subtitle" class="status-line">
+            高速低延迟远程桌面 · 极简安装即刻使用
+          </div>
+
+          <div class="primary-action-wrap">
+            <button id="btn-install-now" type="button" class="btn-primary">
+              一键安装
+            </button>
+          </div>
+
+          <button id="btn-toggle-custom" type="button" class="custom-toggle">
+            <span id="custom-toggle-label">自定义安装</span>
+            <svg id="custom-chevron" class="chevron" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 6l4 4 4-4" />
+            </svg>
+          </button>
+
+          <!-- Collapsible Custom Options Drawer -->
+          <div id="custom-drawer" class="custom-drawer hidden">
+            <div class="path-label-row">
+              <span class="field-label">安装位置</span>
+              <span id="disk-meta" class="disk-meta"></span>
+            </div>
+            <div class="path-row">
+              <input
+                id="input-install-dir"
+                type="text"
+                class="path-input"
+                spellcheck="false"
+                placeholder="选择安装目录"
+              />
+              <button id="btn-browse" type="button" class="btn-browse">
+                浏览…
+              </button>
+            </div>
+            <div id="path-hint" class="path-hint hidden"></div>
+
+            <div class="check-row">
+              <label class="check-item">
+                <input id="chk-desktop" type="checkbox" checked />
+                <span>桌面快捷方式</span>
+              </label>
+              <label class="check-item">
+                <input id="chk-launch" type="checkbox" checked />
+                <span>安装后启动</span>
+              </label>
+              <label class="check-item">
+                <input id="chk-autostart" type="checkbox" />
+                <span>开机自启</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <!-- Mode 2: Unified Progress View (Auto-Update / Installing / Uninstalling) -->
+        <div id="view-progress" class="view-panel hidden">
+          <div
+            class="progress-track"
+            role="progressbar"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="12"
+          >
+            <div id="progress-fill" class="progress-fill" style="width: 12%"></div>
+          </div>
+
+          <div id="progress-status" class="status-line">正在准备...</div>
+          <div id="progress-error" class="error-line hidden"></div>
+
+          <div id="progress-actions" class="action-row hidden">
+            <button id="btn-progress-primary" type="button" class="btn-primary compact">
+              重试
+            </button>
+            <button id="btn-progress-secondary" type="button" class="btn-secondary">
+              关闭
+            </button>
+          </div>
+        </div>
+
+        <!-- Mode 3: Unified Uninstall Confirm View -->
+        <div id="view-uninstall" class="view-panel hidden">
+          <div class="status-line">确认从当前电脑卸载 Qlink？</div>
+
+          <label class="check-item uninstall-keep-check">
+            <input id="chk-keep-data" type="checkbox" checked />
+            <span>保留本地配置与设备身份（推荐）</span>
+          </label>
+
+          <div class="action-row">
+            <button id="btn-uninstall-now" type="button" class="btn-danger">
+              确认卸载
+            </button>
+            <button id="btn-uninstall-cancel" type="button" class="btn-secondary">
+              取消
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script src="./app.js"></script>
+  </body>
+</html>

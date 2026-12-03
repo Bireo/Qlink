@@ -76,7 +76,7 @@ fun TriModalKeyboardPanel(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    var activeTab by remember { mutableIntStateOf(2) } // 0=输入法 1=快捷键 2=电脑键盘
+    var activeTab by remember { mutableIntStateOf(0) } // 0=输入法 1=快捷键 2=电脑键盘
     var imeDraft by remember { mutableStateOf("") }
     var editingShortcuts by remember { mutableStateOf(false) }
     var showAddShortcut by remember { mutableStateOf(false) }

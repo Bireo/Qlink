@@ -100,6 +100,17 @@ int32_t qlink_client_connect(
     QlinkCallbacks callbacks
 );
 
+/* Extended connect separating strict Forced Relay (`force_relay`) from Relay-Assisted P2P (`relay_assist`). */
+int32_t qlink_client_connect_ex(
+    QlinkClient *client,
+    const char *hub_ws_url,
+    const char *target_device_id,
+    const char *stun_addr_opt,
+    bool force_relay,
+    bool relay_assist,
+    QlinkCallbacks callbacks
+);
+
 /* High-priority remote input injection APIs (non-blocking, safe from UI thread) */
 void qlink_client_send_mouse_abs(QlinkClient *client, float x, float y);
 void qlink_client_send_mouse_rel(QlinkClient *client, int32_t dx, int32_t dy);

@@ -236,6 +236,7 @@ struct IOSRemoteWorkspaceShell: View {
     @State private var drawerDragOffset: CGFloat = 0
     @State private var drawerDismissing: Bool = false
     @State private var drawerDismissToken: UInt64 = 0
+    @State private var showExitConfirm: Bool = false
 
     private func openDrawerSmoothly() {
         drawerDismissToken &+= 1
@@ -790,17 +791,18 @@ struct IOSRemoteWorkspaceShell: View {
                                     embeddedInSheet: true
                                 )
                             }
-                            .frame(height: liveH)
-                            .offset(y: dismissOffsetY)
-                            .transaction { tx in
-                                if drawerDragging { tx.animation = nil }
-                            }
+                            .frame(height: liveH, alignment: .top)
                             .remoteFlatSurface(
                                 in: RoundedRectangle(cornerRadius: 18, style: .continuous),
                                 fill: RemotePalette.drawerBg.opacity(0.97)
                             )
+                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .offset(y: dismissOffsetY)
+                            .transaction { tx in
+                                if drawerDragging { tx.animation = nil }
+                            }
                             .padding(.horizontal, 8)
-                            .padding(.bottom, (!store.toolbarCollapsed && !store.viewOnly) ? 52 : 6)
+                            .padding(.bottom, (!store.toolbarCollapsed && !store.viewOnly) ? 58 : 8)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
                     } else {
@@ -993,14 +995,22 @@ struct IOSRemoteWorkspaceShell: View {
                             onExpandToolbar: {
                                 if store.viewOnly {
                                     openDrawerSmoothly()
+                                } else if store.showKeyboard {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                        store.showKeyboard = false
+                                        store.toolbarCollapsed = false
+                                    }
+                                    bumpUiActivity()
+                                } else if store.isLandscape {
+                                    // In landscape collapsed floating-orb mode, tapping the orb expands BOTH
+                                    // the right toolbar rail and the action drawer simultaneously.
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                        store.toolbarCollapsed = false
+                                    }
+                                    openDrawerSmoothly()
                                 } else {
                                     withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                        if store.showKeyboard {
-                                            store.showKeyboard = false
-                                            store.toolbarCollapsed = false
-                                        } else {
-                                            store.toolbarCollapsed = false
-                                        }
+                                        store.toolbarCollapsed = false
                                     }
                                     bumpUiActivity()
                                 }
@@ -1128,6 +1138,7 @@ struct IOSRemoteWorkspaceShell: View {
                 bridge: bridge,
                 onDismiss: { store.showFileTransferModal = false }
             )
+            .edgeSwipeBack { store.showFileTransferModal = false }
         }
         .fullScreenCover(isPresented: $store.showTerminalModal) {
             IOSRemoteTerminalSheet(
@@ -1137,6 +1148,7 @@ struct IOSRemoteWorkspaceShell: View {
                 bridge: bridge,
                 onDismiss: { store.showTerminalModal = false }
             )
+            .edgeSwipeBack { store.showTerminalModal = false }
         }
         .fullScreenCover(isPresented: $store.showPortForwardModal) {
             IOSPortForwardSheet(
@@ -1146,6 +1158,31 @@ struct IOSRemoteWorkspaceShell: View {
                 bridge: bridge,
                 onDismiss: { store.showPortForwardModal = false }
             )
+            .edgeSwipeBack { store.showPortForwardModal = false }
+        }
+        .edgeSwipeBack(
+            enabled: !store.showKeymapEditor && !store.showFileTransferModal && !store.showTerminalModal && !store.showPortForwardModal
+        ) {
+            if store.showGuideOverlay {
+                store.showGuideOverlay = false
+            } else if store.showKeyboard {
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                    store.showKeyboard = false
+                }
+            } else if store.showDrawer {
+                dismissDrawerSmoothly()
+            } else {
+                showExitConfirm = true
+            }
+        }
+        .alert("退出远程控制？", isPresented: $showExitConfirm) {
+            Button("继续远控", role: .cancel) { showExitConfirm = false }
+            Button("确认退出", role: .destructive) {
+                showExitConfirm = false
+                onExit()
+            }
+        } message: {
+            Text("确认断开与「\(targetName)」的远程桌面连接？")
         }
         .onAppear {
             liveAspect = videoController.videoAspect

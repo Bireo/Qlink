@@ -569,6 +569,7 @@ private fun QlinkAndroidRoot(
         viewOnly: Boolean = false,
         muteOverride: Boolean? = null,
         forceRelayOverride: Boolean? = null,
+        relayAssistOverride: Boolean? = null,
         assistCode: String? = null,
         preserveAssistCode: Boolean = false,
     ) {
@@ -589,9 +590,12 @@ private fun QlinkAndroidRoot(
                     return@launch
                 }
             }
-            val effectiveRelay = forceRelayOverride ?: false
+            // Strictly separate Forced Relay (Settings `forceRelay` / explicit override) from
+            // Relay-Assisted P2P ("优化连接" in-session drawer toggle).
+            val effectiveForceRelay = forceRelayOverride ?: forceRelay
+            val effectiveRelayAssist = (relayAssistOverride ?: false) && !effectiveForceRelay
             recordRecentConnection(activity, targetId, title)
-            sessionRelayBoost = effectiveRelay
+            sessionRelayBoost = effectiveRelayAssist
             activeRemoteTargetId = targetId
             activeRemoteName = title
             activeViewOnly = viewOnly
@@ -604,7 +608,7 @@ private fun QlinkAndroidRoot(
             remoteController.reloadPrefsFromStorage()
             remoteController.viewOnly = viewOnly
             remoteController.soundEnabled = !audioMuted
-            remoteController.forceRelayBoost = effectiveRelay
+            remoteController.forceRelayBoost = effectiveRelayAssist
             remoteController.showDrawer = false
             remoteController.showKeyboard = false
             remoteController.isPipMode = false
@@ -625,7 +629,8 @@ private fun QlinkAndroidRoot(
                 hubUrl = wsUrl,
                 targetId = targetId,
                 stunAddr = "stun.miwifi.com:3478",
-                forceRelay = effectiveRelay,
+                forceRelay = effectiveForceRelay,
+                relayAssist = effectiveRelayAssist,
                 listener = object : QlinkListener {
                 override fun onState(stateCode: Int, route: String, detail: String) {
                     fun localizeDetail(raw: String): String {
@@ -803,8 +808,21 @@ private fun QlinkAndroidRoot(
         (activity as? MainActivity)?.remoteInputPassthroughActive = (activeRemoteTargetId != null && !remoteController.viewOnly)
     }
 
-    BackHandler(enabled = activeRemoteTargetId == null && (showQrScanner || pendingQrAuth != null || selectedDevice != null)) {
+    BackHandler(
+        enabled = activeRemoteTargetId == null && (
+            detailMoreToolsTarget != null ||
+                detailFileTransferTarget != null ||
+                detailTerminalTarget != null ||
+                showQrScanner ||
+                pendingQrAuth != null ||
+                selectedDevice != null ||
+                activeTab != 0
+            )
+    ) {
         when {
+            detailMoreToolsTarget != null -> detailMoreToolsTarget = null
+            detailFileTransferTarget != null -> detailFileTransferTarget = null
+            detailTerminalTarget != null -> detailTerminalTarget = null
             showQrScanner -> showQrScanner = false
             pendingQrAuth != null -> {
                 val q = pendingQrAuth
@@ -812,6 +830,7 @@ private fun QlinkAndroidRoot(
                 if (q != null) scope.launch { runCatching { HubAccountClient.qrCancel(hubHttp, authToken, q.qrId) } }
             }
             selectedDevice != null -> selectedDevice = null
+            activeTab != 0 -> activeTab = 0
         }
     }
 
@@ -885,8 +904,8 @@ private fun QlinkAndroidRoot(
                             audioMuted = !enabled
                             audioMutedRef.set(!enabled)
                         },
-                        onToggleRelayReconnect = { useRelay ->
-                            sessionRelayBoost = useRelay
+                        onToggleRelayReconnect = { useRelayAssist ->
+                            sessionRelayBoost = useRelayAssist
                             val tid = activeRemoteTargetId
                             if (tid != null) {
                                 startRemoteSession(
@@ -894,7 +913,8 @@ private fun QlinkAndroidRoot(
                                     title = activeRemoteName,
                                     viewOnly = remoteController.viewOnly,
                                     muteOverride = !remoteController.soundEnabled,
-                                    forceRelayOverride = useRelay,
+                                    forceRelayOverride = false,
+                                    relayAssistOverride = useRelayAssist,
                                     preserveAssistCode = true,
                                 )
                             }
@@ -1037,7 +1057,7 @@ private fun QlinkAndroidRoot(
                             deviceName = ftDev.label,
                             hubWsUrl = HubAccountClient.httpToWs(hubHttp),
                             targetId = ftDev.deviceId,
-                            forceRelay = false,
+                            forceRelay = forceRelay,
                             controller = remoteController,
                             onDismiss = { detailFileTransferTarget = null },
                         )
@@ -1046,7 +1066,7 @@ private fun QlinkAndroidRoot(
                         RemoteTerminalModal(
                             hubWsUrl = HubAccountClient.httpToWs(hubHttp),
                             targetId = termDev.deviceId,
-                            forceRelay = false,
+                            forceRelay = forceRelay,
                             controller = remoteController,
                             onDismiss = { detailTerminalTarget = null },
                         )

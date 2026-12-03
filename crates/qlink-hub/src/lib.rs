@@ -232,6 +232,28 @@ pub async fn start_hub_with_security(
     let accounts = Arc::new(AccountStore::open(data_file)?);
     let security = Arc::new(SecurityState::new(security_cfg.clone(), blacklist_path));
 
+    let sanitized_public_host = args
+        .public_host
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches("wss://")
+        .trim_start_matches("ws://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let format_host_port = |host: &str, port: u16| -> String {
+        if host.is_empty() {
+            return String::new();
+        }
+        if host.contains(':') && !host.starts_with('[') {
+            format!("[{}]:{}", host, port)
+        } else {
+            format!("{}:{}", host, port)
+        }
+    };
     let state = Arc::new(HubState {
         hosts: RwLock::new(HashMap::new()),
         pending_sessions: RwLock::new(HashMap::new()),
@@ -245,8 +267,8 @@ pub async fn start_hub_with_security(
         otp_gateways: Arc::new(OtpGatewayConfig::from_env()),
         accounts,
         security,
-        public_stun_addr: format!("{}:{}", args.public_host, stun_addr.port()),
-        public_relay_udp_addr: format!("{}:{}", args.public_host, relay_addr.port()),
+        public_stun_addr: format_host_port(&sanitized_public_host, stun_addr.port()),
+        public_relay_udp_addr: format_host_port(&sanitized_public_host, relay_addr.port()),
         relay_max_bytes_per_sec: args.relay_max_mbps * 1_000_000 / 8,
     });
 
@@ -1636,7 +1658,7 @@ async fn nudge_device_handler(
     )
 }
 
-pub const LATEST_CLIENT_VERSION: &str = "1.1.5";
+pub const LATEST_CLIENT_VERSION: &str = "1.1.7";
 
 fn load_update_manifest() -> Option<serde_json::Value> {
     let path = std::env::var("QLINK_UPDATE_MANIFEST_FILE")

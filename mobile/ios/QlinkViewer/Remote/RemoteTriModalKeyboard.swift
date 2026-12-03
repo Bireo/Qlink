@@ -33,7 +33,7 @@ struct IOSTriModalKeyboardPanel: View {
     var isLandscape: Bool = false
     let onClose: () -> Void
 
-    @State private var activeTab = 2
+    @State private var activeTab = 0 // 0=输入法 1=快捷键 2=电脑键盘
     @State private var imeDraft = ""
     @State private var editingShortcuts = false
     @State private var showAddShortcut = false

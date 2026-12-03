@@ -81,10 +81,7 @@ impl WinInputInjector {
                 send_mouse_button(b.button, b.pressed)
             }
             InputKind::MouseWheel(w) => send_mouse_wheel(w.dx, w.dy),
-            InputKind::TextInput(t) => {
-                send_unicode_text(&t.content);
-                true
-            }
+            InputKind::TextInput(t) => send_unicode_text(&t.content),
             InputKind::Gamepad(_) => true,
         }
     }
@@ -294,10 +291,10 @@ fn send_mouse_wheel(dx: i32, dy: i32) -> bool {
 }
 
 #[cfg(windows)]
-fn flush_unicode_units(units: &mut Vec<u16>) {
+fn flush_unicode_units(units: &mut Vec<u16>) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     if units.is_empty() {
-        return;
+        return true;
     }
     let mut inputs = Vec::with_capacity(units.len() * 2);
     for &unit in units.iter() {
@@ -327,13 +324,12 @@ fn flush_unicode_units(units: &mut Vec<u16>) {
         });
     }
     units.clear();
-    unsafe {
-        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-    }
+    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) > 0 }
 }
 
 #[cfg(windows)]
-fn send_unicode_text(text: &str) {
+fn send_unicode_text(text: &str) -> bool {
+    let mut ok = true;
     let mut units = Vec::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -342,24 +338,24 @@ fn send_unicode_text(text: &str) {
                 if chars.peek() == Some(&'\n') {
                     let _ = chars.next();
                 }
-                flush_unicode_units(&mut units);
-                send_vk(0x0D, 0, false, true);
-                send_vk(0x0D, 0, false, false);
+                ok &= flush_unicode_units(&mut units);
+                ok &= send_vk(0x0D, 0, false, true);
+                ok &= send_vk(0x0D, 0, false, false);
             }
             '\n' => {
-                flush_unicode_units(&mut units);
-                send_vk(0x0D, 0, false, true);
-                send_vk(0x0D, 0, false, false);
+                ok &= flush_unicode_units(&mut units);
+                ok &= send_vk(0x0D, 0, false, true);
+                ok &= send_vk(0x0D, 0, false, false);
             }
             '\t' => {
-                flush_unicode_units(&mut units);
-                send_vk(0x09, 0, false, true);
-                send_vk(0x09, 0, false, false);
+                ok &= flush_unicode_units(&mut units);
+                ok &= send_vk(0x09, 0, false, true);
+                ok &= send_vk(0x09, 0, false, false);
             }
             '\x08' => {
-                flush_unicode_units(&mut units);
-                send_vk(0x08, 0, false, true);
-                send_vk(0x08, 0, false, false);
+                ok &= flush_unicode_units(&mut units);
+                ok &= send_vk(0x08, 0, false, true);
+                ok &= send_vk(0x08, 0, false, false);
             }
             _ => {
                 let mut buf = [0u16; 2];
@@ -369,7 +365,8 @@ fn send_unicode_text(text: &str) {
             }
         }
     }
-    flush_unicode_units(&mut units);
+    ok &= flush_unicode_units(&mut units);
+    ok
 }
 
 #[cfg(all(test, windows))]

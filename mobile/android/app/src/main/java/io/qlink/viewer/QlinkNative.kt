@@ -73,13 +73,20 @@ class QlinkNative(identityPath: String?) {
         return runCatching { nativeSubmitAssistCode(handle, code.trim()) }.getOrDefault(-1)
     }
 
-    fun connect(hubUrl: String, targetId: String, stunAddr: String?, forceRelay: Boolean, listener: QlinkListener) {
+    fun connect(
+        hubUrl: String,
+        targetId: String,
+        stunAddr: String?,
+        forceRelay: Boolean,
+        relayAssist: Boolean = false,
+        listener: QlinkListener,
+    ) {
         disconnect()
         if (!isReady()) {
             listener.onState(STATE_ERROR, "", "底层通信引擎初始化失败: ${loadError ?: "unknown"}")
             return
         }
-        cbCtx = nativeConnect(handle, hubUrl, targetId, stunAddr, forceRelay, listener)
+        cbCtx = nativeConnect(handle, hubUrl, targetId, stunAddr, forceRelay, relayAssist, listener)
     }
 
     fun sendMouseAbs(x: Float, y: Float) { if (isReady()) nativeSendMouseAbs(handle, x, y) }
@@ -214,7 +221,7 @@ class QlinkNative(identityPath: String?) {
     private external fun nativeDeviceId(handle: Long): String
     private external fun nativeSetAssistCode(handle: Long, code: String?)
     private external fun nativeSubmitAssistCode(handle: Long, code: String): Int
-    private external fun nativeConnect(handle: Long, hubUrl: String, targetId: String, stunAddr: String?, forceRelay: Boolean, listener: QlinkListener): Long
+    private external fun nativeConnect(handle: Long, hubUrl: String, targetId: String, stunAddr: String?, forceRelay: Boolean, relayAssist: Boolean, listener: QlinkListener): Long
     private external fun nativeSendMouseAbs(handle: Long, x: Float, y: Float)
     private external fun nativeSendMouseRel(handle: Long, dx: Int, dy: Int)
     private external fun nativeSendMouseButton(handle: Long, button: Int, pressed: Boolean)

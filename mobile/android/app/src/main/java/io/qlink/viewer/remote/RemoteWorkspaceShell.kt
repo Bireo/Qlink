@@ -161,6 +161,10 @@ fun RemoteWorkspaceShell(
     // Layered Android BackHandler: never traps or abruptly kills session
     BackHandler {
         when {
+            showExitConfirm -> showExitConfirm = false
+            controller.showFileTransferModal -> controller.showFileTransferModal = false
+            controller.showTerminalModal -> controller.showTerminalModal = false
+            controller.showPortForwardModal -> controller.showPortForwardModal = false
             controller.showGuideOverlay -> controller.showGuideOverlay = false
             controller.showKeymapEditor -> controller.showKeymapEditor = false
             controller.showKeyboard -> controller.showKeyboard = false
@@ -638,6 +642,11 @@ fun RemoteWorkspaceShell(
                             controller.showKeyboard = false
                             controller.toolbarCollapsed = false
                         } else if (controller.viewOnly) {
+                            controller.showDrawer = true
+                        } else if (controller.isLandscape) {
+                            // In landscape collapsed floating-orb mode, tapping the orb expands BOTH
+                            // the right toolbar rail and the action drawer simultaneously.
+                            controller.toolbarCollapsed = false
                             controller.showDrawer = true
                         } else {
                             controller.toolbarCollapsed = false

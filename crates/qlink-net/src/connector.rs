@@ -41,6 +41,51 @@ const MAX_CONCURRENT_BIRTHDAY: usize = 2;
 
 static BIRTHDAY_SLOTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Resolves a `RelayGrant.relay_udp_addr` specification (`ip:port`, `[ipv6]:port`, or `host:port`)
+/// into a routable `SocketAddr`, preferring IPv4 over IPv6 and rejecting port-0 / unspecified /
+/// multicast addresses. Returns `None` if empty or unresolvable so callers can cleanly fall back
+/// to Tier 3B WebSocket E2EE Relay.
+pub async fn resolve_relay_addr(spec: &str) -> Option<SocketAddr> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let is_usable = |sa: &SocketAddr| {
+        sa.port() != 0 && !sa.ip().is_unspecified() && !sa.ip().is_multicast()
+    };
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return is_usable(&sa).then_some(sa);
+    }
+    // Reject missing host (e.g. ":3479") or missing/zero port BEFORE calling OS lookup_host,
+    // because Windows getaddrinfo("", port) resolves an empty hostname to loopback!
+    let (host, port_str) = trimmed.rsplit_once(':')?;
+    let host_clean = host.trim().trim_matches(|c| c == '[' || c == ']');
+    let port: u16 = port_str.trim().parse().ok()?;
+    if host_clean.is_empty() || port == 0 {
+        return None;
+    }
+    let resolved = tokio::time::timeout(
+        Duration::from_millis(2500),
+        tokio::net::lookup_host((host_clean, port)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let mut fallback_v6 = None;
+    for sa in resolved {
+        if !is_usable(&sa) {
+            continue;
+        }
+        if sa.is_ipv4() {
+            return Some(sa);
+        }
+        if fallback_v6.is_none() {
+            fallback_v6 = Some(sa);
+        }
+    }
+    fallback_v6
+}
+
 /// RAII permit for one concurrent Birthday-Attack punch slot.
 struct BirthdayPermit;
 
@@ -925,8 +970,8 @@ pub async fn race_free_first_with_assist(
         // for zero-stall hot-failover and outbound NAT priming while running aggressive P2P punching.
         if relay_assist {
             if let Some(grant) = relay_grant {
-                if let (Ok(server_addr), Ok(token)) = (
-                    grant.relay_udp_addr.parse::<SocketAddr>(),
+                if let (Some(server_addr), Ok(token)) = (
+                    resolve_relay_addr(&grant.relay_udp_addr).await,
                     <[u8; 16]>::try_from(grant.session_token.as_slice()),
                 ) {
                     for _ in 0..2 {
@@ -1365,38 +1410,51 @@ pub async fn race_free_first_with_assist(
     }
 
     // Tier 3A: Dedicated UDP Backup Relay (self-hosted qlink-hub)
+    // Resolve hostnames via DNS and gracefully fall through to Tier 3B WS Relay if UDP Relay
+    // address is empty/unresolvable or token is invalid (never hard-fail when WS Relay is armed!).
     if let Some(grant) = relay_grant {
-        let server_addr: SocketAddr = grant
-            .relay_udp_addr
-            .parse()
-            .map_err(|_| anyhow!("invalid relay_udp_addr in RelayGrant"))?;
-        let token: [u8; 16] = grant
-            .session_token
-            .clone()
-            .try_into()
-            .map_err(|_| anyhow!("invalid 16-byte relay session_token"))?;
+        let resolved_addr = resolve_relay_addr(&grant.relay_udp_addr).await;
+        let token_res = <[u8; 16]>::try_from(grant.session_token.as_slice());
+        match (resolved_addr, token_res) {
+            (Some(server_addr), Ok(token)) => {
+                mux.set_ws_relay(None);
+                mux.set_relay_route(Some(RelayRoute {
+                    server_addr,
+                    session_token: token,
+                    virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                }));
+                for _ in 0..3 {
+                    let _ = mux.register_with_relay(server_addr, token).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
 
-        mux.set_ws_relay(None);
-        mux.set_relay_route(Some(RelayRoute {
-            server_addr,
-            session_token: token,
-            virtual_peer: RELAY_VIRTUAL_PEER_V4,
-        }));
-        for _ in 0..3 {
-            let _ = mux.register_with_relay(server_addr, token).await;
-            tokio::time::sleep(Duration::from_millis(20)).await;
+                tracing::warn!(
+                    relay = %server_addr,
+                    raw_addr = %grant.relay_udp_addr,
+                    "Free Direct/P2P did not complete or relay forced; activating UDP Relay"
+                );
+                return Ok(WonPath {
+                    route: RouteKind::RelayBackup,
+                    peer_addr: RELAY_VIRTUAL_PEER_V4,
+                    rtt_ms: 0.0,
+                    hotspot_link,
+                });
+            }
+            (None, _) => {
+                tracing::warn!(
+                    raw_addr = %grant.relay_udp_addr,
+                    has_ws_relay = mux.has_ws_relay(),
+                    "RelayGrant relay_udp_addr is empty or unresolvable; falling back to WebSocket Relay"
+                );
+            }
+            (_, Err(_)) => {
+                tracing::warn!(
+                    token_len = grant.session_token.len(),
+                    has_ws_relay = mux.has_ws_relay(),
+                    "RelayGrant session_token is invalid; falling back to WebSocket Relay"
+                );
+            }
         }
-
-        tracing::warn!(
-            relay = %server_addr,
-            "Free Direct/P2P did not complete in time; falling back to UDP Relay"
-        );
-        return Ok(WonPath {
-            route: RouteKind::RelayBackup,
-            peer_addr: RELAY_VIRTUAL_PEER_V4,
-            rtt_ms: 0.0,
-            hotspot_link,
-        });
     }
 
     // Tier 3B: WebSocket E2EE QUIC Relay Tunnel (Cloudflare Hub fallback — 100% traversal on strict 5G NAT!)
@@ -1802,5 +1860,61 @@ mod tests {
         assert!(won.route.is_relay());
         assert_eq!(won.route.label(), "纯中转 (Relay)");
         drop(silent_peer);
+    }
+
+    #[tokio::test]
+    async fn resolve_relay_addr_handles_ip_hostname_and_rejects_invalid() {
+        assert_eq!(
+            resolve_relay_addr("127.0.0.1:3479").await,
+            Some("127.0.0.1:3479".parse().unwrap())
+        );
+        let lh = resolve_relay_addr("localhost:3479").await;
+        assert!(lh.is_some(), "localhost:3479 must resolve via DNS");
+        assert_eq!(lh.unwrap().port(), 3479);
+        assert_eq!(resolve_relay_addr("").await, None);
+        assert_eq!(resolve_relay_addr("0.0.0.0:3479").await, None);
+        assert_eq!(resolve_relay_addr("127.0.0.1:0").await, None);
+    }
+
+    #[tokio::test]
+    async fn force_relay_falls_back_to_ws_relay_when_udp_addr_invalid() {
+        use crate::mux::bind_mux_socket;
+        let (mux_sock, mux_handle, mut channels) = bind_mux_socket(0).unwrap();
+        let _endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            Arc::new(mux_sock),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+
+        let (ws_tx, _ws_rx) = mpsc::channel::<Vec<u8>>(8);
+        mux_handle.set_ws_relay(Some(crate::mux::WsRelayRoute {
+            sig_tx: crate::signaling::SignalSender::from_channel(ws_tx),
+            session_id_16: [0x11; 16],
+            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+        }));
+
+        let bad_grant = RelayGrant {
+            relay_udp_addr: ":3479".to_string(),
+            relay_tls_addr: String::new(),
+            session_token: vec![0x33; 16],
+            expires_at_unix: 0,
+        };
+        let won = race_free_first_with_assist(
+            &mux_handle,
+            &mut channels.probe_rx,
+            [0x5Au8; 32],
+            &[],
+            Some(&bad_grant),
+            true,
+            false,
+            Duration::from_millis(100),
+            NatType::Unknown,
+        )
+        .await
+        .expect("force_relay must gracefully fall back to WS Relay when relay_udp_addr is invalid");
+        assert_eq!(won.route, RouteKind::RelayBackup);
+        assert!(mux_handle.has_ws_relay());
     }
 }

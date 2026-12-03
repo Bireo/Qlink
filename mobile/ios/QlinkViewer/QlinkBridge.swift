@@ -301,7 +301,7 @@ final class QlinkBridge: ObservableObject {
         return "正在优化连接路径..."
     }
 
-    func connect(hubUrl: String, targetId: String, forceRelay: Bool) {
+    func connect(hubUrl: String, targetId: String, forceRelay: Bool, relayAssist: Bool = false) {
         guard let h = handle else { return }
         isConnected = false
         hasFirstVideoFrame = false
@@ -396,7 +396,7 @@ final class QlinkBridge: ObservableObject {
             hubUrl.withCString { cHub in
                 targetId.withCString { cTarget in
                     "stun.miwifi.com:3478".withCString { cStun in
-                        _ = qlink_client_connect(h, cHub, cTarget, cStun, forceRelay, cbs)
+                        _ = qlink_client_connect_ex(h, cHub, cTarget, cStun, forceRelay, relayAssist, cbs)
                     }
                 }
             }

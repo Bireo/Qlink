@@ -378,9 +378,10 @@ impl ViewerSession {
                     error = %direct_err,
                     "Direct QUIC handshake stalled; hot-falling back to E2EE Relay"
                 );
+                let mut armed_udp = false;
                 if let Some(ref grant) = resp.relay_grant {
-                    if let (Ok(server_addr), Ok(token)) = (
-                        grant.relay_udp_addr.parse::<SocketAddr>(),
+                    if let (Some(server_addr), Ok(token)) = (
+                        qlink_net::connector::resolve_relay_addr(&grant.relay_udp_addr).await,
                         <[u8; 16]>::try_from(grant.session_token.as_slice()),
                     ) {
                         mux_handle.set_ws_relay(None);
@@ -393,8 +394,10 @@ impl ViewerSession {
                             let _ = mux_handle.register_with_relay(server_addr, token).await;
                             tokio::time::sleep(Duration::from_millis(20)).await;
                         }
+                        armed_udp = true;
                     }
-                } else {
+                }
+                if !armed_udp {
                     mux_handle.set_relay_route(None);
                 }
                 won.route = RouteKind::RelayBackup;
@@ -426,17 +429,25 @@ impl ViewerSession {
 
         // Phase 2.2: Arm Logical Peer Alias table on MuxHandle so Relay -> P2P hot promotion
         // and >400ms unilateral Relay Token blackhole self-rescue operate transparently beneath `quinn`.
-        let armed_relay = mux_handle.relay_route().or_else(|| {
-            resp.relay_grant.as_ref().and_then(|grant| {
-                let server_addr = grant.relay_udp_addr.parse::<SocketAddr>().ok()?;
-                let token = <[u8; 16]>::try_from(grant.session_token.as_slice()).ok()?;
-                Some(RelayRoute {
-                    server_addr,
-                    session_token: token,
-                    virtual_peer: RELAY_VIRTUAL_PEER_V4,
-                })
-            })
-        });
+        let armed_relay = match mux_handle.relay_route() {
+            Some(r) => Some(r),
+            None => match resp.relay_grant.as_ref() {
+                Some(grant) => {
+                    match (
+                        qlink_net::connector::resolve_relay_addr(&grant.relay_udp_addr).await,
+                        <[u8; 16]>::try_from(grant.session_token.as_slice()),
+                    ) {
+                        (Some(server_addr), Ok(token)) => Some(RelayRoute {
+                            server_addr,
+                            session_token: token,
+                            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                        }),
+                        _ => None,
+                    }
+                }
+                None => None,
+            },
+        };
         let actual_remote = unwrap_v4_mapped(conn.remote_address());
         let initial_physical = if actual_remote == RELAY_VIRTUAL_PEER_V4 {
             if let Some(ref r) = armed_relay {
@@ -714,11 +725,12 @@ impl ViewerSession {
             "Viewer connected via E2EE QUIC"
         );
 
-        // Phase 2.2 + Confirmed Rule (`NET-13`/`NET-14`): Background Relay -> P2P Promotion Engine
-        // (`10s -> 30s -> 60s` exponential HMAC probes, 3 consecutive wins -> 200ms dual-send overlap
-        // + SwitchPath, zero stream interruption!). Allowed even when initial connect used `force_relay`
-        // so forced-relay sessions smoothly promote back to direct P2P whenever a direct window opens!
-        let bg_promoter_handle = if won.route == RouteKind::RelayBackup
+        // Phase 2.2: Background Relay -> P2P Promotion Engine (`10s -> 30s -> 60s` exponential HMAC
+        // probes, 3 consecutive wins -> 200ms dual-send overlap + SwitchPath, zero stream interruption!).
+        // Strictly disabled when the user explicitly enabled Forced Relay (`opts.force_relay == true`),
+        // while keeping automatic relay fallback and Relay-Assisted P2P (`relay_assist`) promotable!
+        let bg_promoter_handle = if !opts.force_relay
+            && won.route == RouteKind::RelayBackup
             && !remote_direct_candidates.is_empty()
         {
             let prom_mux = mux_handle.clone();
@@ -1227,12 +1239,20 @@ impl ViewerSession {
                 ts_ms: now_ms(),
                 payload: Some(ControlPayload::Input(input)),
             };
-            if tx.send(msg).await.is_ok() {
-                return Ok(());
+            match tx.send(msg).await {
+                Ok(()) => return Ok(()),
+                Err(send_err) => {
+                    // If Bi-Stream 2 closed unexpectedly, fall back gracefully to Control Stream 0
+                    // instead of aborting the viewer input loop!
+                    self.fast_input_v2_active.store(false, Ordering::Release);
+                    tracing::warn!("Viewer Bi-Stream 2 closed; falling back to Control Stream 0 for input");
+                    return self
+                        .control_tx
+                        .send(send_err.0)
+                        .await
+                        .map_err(|_| anyhow!("viewer control stream closed"));
+                }
             }
-            // If Bi-Stream 2 closed unexpectedly, fall back gracefully to Control Stream 0.
-            self.fast_input_v2_active.store(false, Ordering::Release);
-            return Err(anyhow!("viewer input v2 stream closed"));
         }
 
         let msg = ControlMessage {

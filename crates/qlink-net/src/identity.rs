@@ -173,9 +173,10 @@ impl DeviceIdentity {
     }
 }
 
-/// Initial congestion window for media sessions. Fits an initial keyframe + FEC cleanly without
-/// blasting 512 KB into small home-router / 5G uplink buffers on cross-network P2P connections.
-const MEDIA_INITIAL_WINDOW: u64 = 256 * 1024;
+/// Initial congestion window for media sessions. Kept conservative (96 KB) so the first IDR +
+/// FEC burst on cross-network WAN/5G P2P links never triggers a 1000ms+ router/uplink bufferbloat
+/// spike before BBR converges; on 1ms LAN, BBR opens cwnd within a couple of RTTs (<5ms).
+const MEDIA_INITIAL_WINDOW: u64 = 96 * 1024;
 
 /// Shared QUIC transport tuning for Host and Viewer.
 ///
@@ -189,7 +190,9 @@ fn low_latency_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportCo
     // carrier CGNAT / Wi-Fi roaming / brief Windows sleep-resume jitter.
     transport.max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into()?));
     transport.keep_alive_interval(Some(std::time::Duration::from_millis(2500)));
-    transport.initial_rtt(std::time::Duration::from_millis(20));
+    // 45ms initial RTT prevents premature PTO retransmit storms during cross-network WAN/5G
+    // P2P startup while immediately collapsing to real RTT on the first handshake ACK on LAN.
+    transport.initial_rtt(std::time::Duration::from_millis(45));
     let mtu = initial_mtu.clamp(1200, 1472);
     transport.initial_mtu(mtu);
     transport.min_mtu(1200);

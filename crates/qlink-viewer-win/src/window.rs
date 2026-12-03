@@ -295,6 +295,7 @@ mod win_impl {
     };
     use qlink_proto::control::{
         CursorShape, InputEvent, InputKind, KeyEvent, MouseButton, MouseMoveAbs, MouseWheel,
+        TextInput,
     };
     use qlink_win_codec::mf_h264::{GpuDecodedSurface, SharedD3d11Device};
     use std::f32::consts::PI;
@@ -316,12 +317,12 @@ mod win_impl {
         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
         D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
         D2D1_BITMAP_PROPERTIES, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
-        D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_MULTI_THREADED,
-        D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LINE_JOIN_ROUND,
-        D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
+        D2D1_DASH_STYLE_SOLID, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+        D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+        D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+        D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
         D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-        D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+        D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
     };
     use windows::Win32::Graphics::DirectWrite::{
         DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -339,9 +340,8 @@ mod win_impl {
         DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
-        IDXGIDevice, IDXGIFactory2, IDXGIFactory5, IDXGISurface, IDXGISwapChain1,
-        DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
-        DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+        IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_MWA_NO_ALT_ENTER,
+        DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
         DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD,
         DXGI_USAGE_RENDER_TARGET_OUTPUT,
     };
@@ -353,7 +353,8 @@ mod win_impl {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+        GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
+        TRACKMOUSEEVENT,
     };
     use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -364,6 +365,7 @@ mod win_impl {
     const WM_APP_TOGGLE_LOCK: u32 = WM_APP + 5;
     const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
     const WM_MOUSEHWHEEL_MSG: u32 = 0x020E;
+    const WM_IME_CHAR_MSG: u32 = 0x0286;
     const TIMER_ANIM: usize = 1;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -523,6 +525,14 @@ mod win_impl {
         sidebar_open: bool,
         rail_hidden: bool,
         page: DrawerPage,
+        /// Smooth 60Hz animation progress [0.0..1.0]: 1.0 = slim rail visible, 0.0 = floating orb.
+        rail_anim: f32,
+        /// Smooth 60Hz animation progress [0.0..1.0]: 1.0 = docked drawer expanded, 0.0 = hidden.
+        sidebar_anim: f32,
+        /// Smooth 60Hz page transition progress [0.0..1.0] inside the drawer.
+        page_anim: f32,
+        last_anim_tick: Instant,
+        ime_high_surrogate: Option<u16>,
         hud_compact: bool,
         scale_fill: bool,
         fab_y_ratio: f32,
@@ -546,12 +556,68 @@ mod win_impl {
         pending_power_confirm: Option<(UiHitId, Instant)>,
     }
 
+    impl OverlayInteract {
+        fn advance_animations(&mut self, view_only: bool) -> bool {
+            let now = Instant::now();
+            let dt = now
+                .saturating_duration_since(self.last_anim_tick)
+                .as_secs_f32()
+                .clamp(0.0, 0.05);
+            self.last_anim_tick = now;
+
+            let target_rail = if !view_only && !self.rail_hidden { 1.0 } else { 0.0 };
+            let target_sb = if self.sidebar_open { 1.0 } else { 0.0 };
+
+            let step_toward = |cur: &mut f32, target: f32, dur_sec: f32| -> bool {
+                let diff = target - *cur;
+                if diff.abs() < 0.004 {
+                    let changed = (*cur - target).abs() > 1e-6;
+                    *cur = target;
+                    changed
+                } else {
+                    let step = (dt / dur_sec).max(0.01);
+                    if diff > 0.0 {
+                        *cur = (*cur + step).min(target);
+                    } else {
+                        *cur = (*cur - step).max(target);
+                    }
+                    true
+                }
+            };
+
+            let mut active = false;
+            active |= step_toward(&mut self.rail_anim, target_rail, 0.18);
+            active |= step_toward(&mut self.sidebar_anim, target_sb, 0.20);
+            active |= step_toward(&mut self.page_anim, 1.0, 0.16);
+            active
+        }
+
+        fn is_animating(&self, view_only: bool) -> bool {
+            let target_rail = if !view_only && !self.rail_hidden { 1.0 } else { 0.0 };
+            let target_sb = if self.sidebar_open { 1.0 } else { 0.0 };
+            (self.rail_anim - target_rail).abs() > 0.002
+                || (self.sidebar_anim - target_sb).abs() > 0.002
+                || (self.page_anim - 1.0).abs() > 0.002
+        }
+    }
+
+    #[inline]
+    fn ease_out_cubic(t: f32) -> f32 {
+        let u = 1.0 - t.clamp(0.0, 1.0);
+        1.0 - u * u * u
+    }
+
     impl Default for OverlayInteract {
         fn default() -> Self {
             Self {
                 sidebar_open: false,
                 rail_hidden: false,
                 page: DrawerPage::Main,
+                rail_anim: 1.0,
+                sidebar_anim: 0.0,
+                page_anim: 1.0,
+                last_anim_tick: Instant::now(),
+                ime_high_surrogate: None,
                 hud_compact: false,
                 scale_fill: false,
                 fab_y_ratio: 0.42,
@@ -631,7 +697,8 @@ mod win_impl {
                     dashCap: D2D1_CAP_STYLE_ROUND,
                     lineJoin: D2D1_LINE_JOIN_ROUND,
                     miterLimit: 2.0,
-                    ..Default::default()
+                    dashStyle: D2D1_DASH_STYLE_SOLID,
+                    dashOffset: 0.0,
                 };
                 let round_stroke = factory.CreateStrokeStyle(&stroke_props, None).ok();
                 Some(Self {
@@ -722,7 +789,8 @@ mod win_impl {
             };
             dc.SetDpi(96.0, 96.0);
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+            // Grayscale text AA is required for transparent premultiplied offscreen UI textures!
+            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let Ok(brush) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None) else {
                 return false;
             };
@@ -766,20 +834,9 @@ mod win_impl {
             };
             let _ = dxgi_factory2.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
-            let mut allow_tearing = false;
-            if let Ok(f5) = dxgi_factory2.cast::<IDXGIFactory5>() {
-                let mut flag: i32 = 0;
-                if f5
-                    .CheckFeatureSupport(
-                        DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-                        &mut flag as *mut i32 as *mut _,
-                        std::mem::size_of::<i32>() as u32,
-                    )
-                    .is_ok()
-                {
-                    allow_tearing = flag != 0;
-                }
-            }
+            // Keep DWM-composed FLIP_DISCARD without ALLOW_TEARING on fallback swapchain too
+            // to eliminate windowed flicker and tearing.
+            let allow_tearing = false;
 
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: w,
@@ -852,7 +909,7 @@ mod win_impl {
                         };
                         if let Ok(rt) = self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) {
                             rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+                            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                             let brush = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None).ok();
                             self.rt = Some(rt);
                             self.brush = brush;
@@ -1658,7 +1715,7 @@ mod win_impl {
 
             state.hwnd.store(hwnd.0 as isize, Ordering::Release);
             let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetTimer(hwnd, TIMER_ANIM, 30, None);
+            let _ = SetTimer(hwnd, TIMER_ANIM, 16, None);
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).into() {
@@ -1803,6 +1860,7 @@ mod win_impl {
             UiHitId::FabToggle => {
                 let view_only = state.ui_state.lock().map(|u| u.view_only).unwrap_or(false);
                 if let Ok(mut ov) = state.interact.lock() {
+                    ov.last_anim_tick = Instant::now();
                     if view_only {
                         ov.sidebar_open = true;
                         ov.page = DrawerPage::Main;
@@ -1813,13 +1871,16 @@ mod win_impl {
             }
             UiHitId::RailToggleDrawer => {
                 if let Ok(mut ov) = state.interact.lock() {
+                    ov.last_anim_tick = Instant::now();
                     ov.sidebar_open = !ov.sidebar_open;
                     ov.page = DrawerPage::Main;
+                    ov.page_anim = 1.0;
                     ov.pending_power_confirm = None;
                 }
             }
             UiHitId::RailHide => {
                 if let Ok(mut ov) = state.interact.lock() {
+                    ov.last_anim_tick = Instant::now();
                     ov.rail_hidden = true;
                     ov.sidebar_open = false;
                     ov.page = DrawerPage::Main;
@@ -1833,16 +1894,19 @@ mod win_impl {
             }
             UiHitId::DrawerBack => {
                 if let Ok(mut ov) = state.interact.lock() {
+                    ov.last_anim_tick = Instant::now();
                     ov.page = if ov.page == DrawerPage::Network {
                         DrawerPage::More
                     } else {
                         DrawerPage::Main
                     };
+                    ov.page_anim = 0.0;
                     ov.pending_power_confirm = None;
                 }
             }
             UiHitId::DrawerCollapse => {
                 if let Ok(mut ov) = state.interact.lock() {
+                    ov.last_anim_tick = Instant::now();
                     ov.sidebar_open = false;
                     ov.page = DrawerPage::Main;
                     ov.pending_power_confirm = None;
@@ -1850,42 +1914,58 @@ mod win_impl {
             }
             UiHitId::NavQuality => {
                 if let Ok(mut ov) = state.interact.lock() {
+                    ov.last_anim_tick = Instant::now();
                     ov.page = DrawerPage::Quality;
+                    ov.page_anim = 0.0;
                 }
             }
             UiHitId::NavScreen => {
                 if let Ok(mut ov) = state.interact.lock() {
+                    ov.last_anim_tick = Instant::now();
                     ov.page = DrawerPage::Screen;
+                    ov.page_anim = 0.0;
                 }
             }
             UiHitId::NavPeripherals => {
                 if let Ok(mut ov) = state.interact.lock() {
+                    ov.last_anim_tick = Instant::now();
                     ov.page = DrawerPage::Peripherals;
+                    ov.page_anim = 0.0;
                 }
             }
             UiHitId::NavSecurity => {
                 if let Ok(mut ov) = state.interact.lock() {
+                    ov.last_anim_tick = Instant::now();
                     ov.page = DrawerPage::Security;
+                    ov.page_anim = 0.0;
                 }
             }
             UiHitId::NavTools => {
                 if let Ok(mut ov) = state.interact.lock() {
+                    ov.last_anim_tick = Instant::now();
                     ov.page = DrawerPage::Tools;
+                    ov.page_anim = 0.0;
                 }
             }
             UiHitId::NavMore => {
                 if let Ok(mut ov) = state.interact.lock() {
+                    ov.last_anim_tick = Instant::now();
                     ov.page = DrawerPage::More;
+                    ov.page_anim = 0.0;
                 }
             }
             UiHitId::NavSystemActions => {
                 if let Ok(mut ov) = state.interact.lock() {
+                    ov.last_anim_tick = Instant::now();
                     ov.page = DrawerPage::SystemActions;
+                    ov.page_anim = 0.0;
                 }
             }
             UiHitId::NavNetwork => {
                 if let Ok(mut ov) = state.interact.lock() {
+                    ov.last_anim_tick = Instant::now();
                     ov.page = DrawerPage::Network;
+                    ov.page_anim = 0.0;
                 }
             }
             UiHitId::WatchFullscreen | UiHitId::ToggleFullscreen => {
@@ -2653,13 +2733,21 @@ mod win_impl {
                 .map(|g| g.clone())
                 .unwrap_or_else(|_| "正在连接服务器...".into());
 
-            // In Single-Pass Presenter mode, bind the offscreen transparent UI texture as D2D target!
+            // In Single-Pass Presenter mode, serialize D2D commands strictly against the Present thread's
+            // shared D3D11 Immediate Context (eliminating GPU state corruption, missing icon strokes & flicker!),
+            // then bind the offscreen transparent UI texture as D2D target.
+            let _d3d_ctx_guard = if nv12_shader {
+                renderer.presenter.as_ref().map(|p| p.lock_d3d_context())
+            } else {
+                None
+            };
             if nv12_shader {
                 let bound = match (&renderer.presenter, &renderer.d2d_dc) {
                     (Some(pres), Some(dc)) => pres.begin_offscreen_ui_paint(dc),
                     _ => false,
                 };
                 if !bound {
+                    drop(_d3d_ctx_guard);
                     let _ = EndPaint(hwnd, &ps);
                     return;
                 }
@@ -2999,28 +3087,36 @@ mod win_impl {
 
                 // ==================== 4. Three-State Floating Right Sidebar (Slim Rail / Docked Drawer / Hidden Orb) ====================
                 let margin = 12.0 * s;
-                let show_slim_rail = !ui.view_only && !ov.rail_hidden;
+                let _ = ov.advance_animations(ui.view_only);
+                let rail_ease = ease_out_cubic(ov.rail_anim);
+                let sb_ease = ease_out_cubic(ov.sidebar_anim);
+                let page_ease = ease_out_cubic(ov.page_anim);
+                let show_slim_rail = !ui.view_only && (!ov.rail_hidden || rail_ease > 0.01);
                 let rail_hovered = ov.hovered;
                 let sidebar_open_now = ov.sidebar_open;
+                let draw_sidebar_now = ov.sidebar_open || sb_ease > 0.01;
+                let rail_w = 48.0 * s;
 
                 if show_slim_rail {
-                    // State 1 & 2: Sleek 48dp Floating Right Slim Rail (操作 / 全屏 / 桌面 / 窗口 + 隐藏)
-                    let rail_w = 48.0 * s;
+                    // State 1 & 2: Sleek 48dp Floating Right Slim Rail with smooth slide-in/out from right edge
                     let rail_pad = 5.0 * s;
                     let item_h = 44.0 * s;
                     let item_gap = 2.0 * s;
                     let div_space = 9.0 * s;
                     let hide_h = 34.0 * s;
                     let rail_h = rail_pad * 2.0 + item_h * 4.0 + item_gap * 3.0 + div_space + hide_h;
-                    let rail_r = cw - margin;
+                    let rail_slide_x = (1.0 - rail_ease) * (rail_w + margin + 10.0 * s);
+                    let rail_r = cw - margin + rail_slide_x;
                     let rail_l = rail_r - rail_w;
                     let rail_t = ((ch - rail_h) * 0.5).max(margin);
                     let rail_rc = d2d_rect(rail_l, rail_t, rail_r, rail_t + rail_h);
-                    ov.rail_rect = rail_rc;
+                    if !ov.rail_hidden {
+                        ov.rail_rect = rail_rc;
+                    }
 
-                    fill_rrect(&rt, &brush, d2d_rect(rail_rc.left - 1.5 * s, rail_rc.top + 2.5 * s, rail_rc.right + 1.5 * s, rail_rc.bottom + 4.0 * s), 15.0 * s, rgba(0, 0, 0, 0.30));
-                    fill_rrect(&rt, &brush, rail_rc, 14.0 * s, rgba(20, 22, 28, 0.88));
-                    stroke_rrect(&rt, &brush, rail_rc, 14.0 * s, rgba(255, 255, 255, 0.13), 0.9 * s);
+                    fill_rrect(&rt, &brush, d2d_rect(rail_rc.left - 1.5 * s, rail_rc.top + 2.5 * s, rail_rc.right + 1.5 * s, rail_rc.bottom + 4.0 * s), 15.0 * s, rgba(0, 0, 0, 0.30 * rail_ease));
+                    fill_rrect(&rt, &brush, rail_rc, 14.0 * s, rgba(20, 22, 28, 0.88 * rail_ease));
+                    stroke_rrect(&rt, &brush, rail_rc, 14.0 * s, rgba(255, 255, 255, 0.13 * rail_ease), 0.9 * s);
 
                     let rail_items = [
                         (UiHitId::RailToggleDrawer, IconKind::Sliders, "操作", sidebar_open_now),
@@ -3033,21 +3129,23 @@ mod win_impl {
                         let irc = d2d_rect(rail_rc.left + 4.0 * s, ry, rail_rc.right - 4.0 * s, ry + item_h);
                         let hov = rail_hovered == id;
                         if active {
-                            fill_rrect(&rt, &brush, irc, 10.0 * s, if hov { rgba(0, 122, 255, 0.34) } else { rgba(0, 122, 255, 0.24) });
-                            stroke_rrect(&rt, &brush, irc, 10.0 * s, rgba(0, 122, 255, 0.60), 0.9 * s);
+                            fill_rrect(&rt, &brush, irc, 10.0 * s, if hov { rgba(0, 122, 255, 0.34 * rail_ease) } else { rgba(0, 122, 255, 0.24 * rail_ease) });
+                            stroke_rrect(&rt, &brush, irc, 10.0 * s, rgba(0, 122, 255, 0.60 * rail_ease), 0.9 * s);
                         } else if hov {
-                            fill_rrect(&rt, &brush, irc, 10.0 * s, rgba(255, 255, 255, 0.10));
+                            fill_rrect(&rt, &brush, irc, 10.0 * s, rgba(255, 255, 255, 0.10 * rail_ease));
                         }
-                        let col = if active { rgba(96, 172, 255, 1.0) } else { rgba(242, 245, 252, 0.94) };
+                        let col = if active { rgba(96, 172, 255, rail_ease) } else { rgba(242, 245, 252, 0.94 * rail_ease) };
                         draw_vector_icon(&factory, &rt, &brush, st_ref, ic, (irc.left + irc.right) * 0.5, irc.top + 15.5 * s, 15.5 * s, col);
                         draw_text(&rt, &brush, &fonts.tile, lbl, d2d_rect(irc.left, irc.top + 26.5 * s, irc.right, irc.bottom - 2.0 * s), col, DWRITE_TEXT_ALIGNMENT_CENTER);
-                        ov.hit_boxes.push(HitBox { rect: irc, id });
+                        if !ov.rail_hidden {
+                            ov.hit_boxes.push(HitBox { rect: irc, id });
+                        }
                         ry += item_h + item_gap;
                     }
 
                     // Hairline divider
                     let div_y = ry - item_gap + div_space * 0.5;
-                    brush.SetColor(&rgba(255, 255, 255, 0.11));
+                    brush.SetColor(&rgba(255, 255, 255, 0.11 * rail_ease));
                     rt.DrawLine(d2d_pt(rail_rc.left + 10.0 * s, div_y), d2d_pt(rail_rc.right - 10.0 * s, div_y), &brush, 0.8 * s, None);
 
                     // Bottom compact Hide button -> collapses into draggable circular orb
@@ -3055,32 +3153,44 @@ mod win_impl {
                     let hide_rc = d2d_rect(rail_rc.left + 4.0 * s, hide_top, rail_rc.right - 4.0 * s, hide_top + hide_h);
                     let hide_hov = rail_hovered == UiHitId::RailHide;
                     if hide_hov {
-                        fill_rrect(&rt, &brush, hide_rc, 9.0 * s, rgba(255, 255, 255, 0.10));
+                        fill_rrect(&rt, &brush, hide_rc, 9.0 * s, rgba(255, 255, 255, 0.10 * rail_ease));
                     }
-                    let hide_col = if hide_hov { rgba(240, 244, 252, 0.96) } else { rgba(164, 172, 188, 0.90) };
+                    let hide_col = if hide_hov { rgba(240, 244, 252, 0.96 * rail_ease) } else { rgba(164, 172, 188, 0.90 * rail_ease) };
                     draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::ChevronRight, (hide_rc.left + hide_rc.right) * 0.5, hide_rc.top + 11.0 * s, 10.5 * s, hide_col);
                     draw_text(&rt, &brush, &fonts.tile, "隐藏", d2d_rect(hide_rc.left, hide_rc.top + 18.0 * s, hide_rc.right, hide_rc.bottom - 1.0 * s), hide_col, DWRITE_TEXT_ALIGNMENT_CENTER);
-                    ov.hit_boxes.push(HitBox { rect: hide_rc, id: UiHitId::RailHide });
-                } else if !sidebar_open_now {
-                    // State 3 (Hidden OR Watch-Only Mode): Draggable 40dp Circular Floating Orb
+                    if !ov.rail_hidden {
+                        ov.hit_boxes.push(HitBox { rect: hide_rc, id: UiHitId::RailHide });
+                    }
+                }
+
+                // State 3 (Hidden OR Watch-Only Mode): Draggable 40dp Circular Floating Orb (smoothly cross-glides with rail)
+                let orb_vis = 1.0 - rail_ease;
+                if orb_vis > 0.01 && !draw_sidebar_now {
                     let orb_d = 40.0 * s;
                     let orb_r = orb_d * 0.5;
-                    let cx = cw - 14.0 * s - orb_r;
+                    let orb_slide = rail_ease * (orb_d + 20.0 * s);
+                    let cx = cw - 14.0 * s - orb_r + orb_slide;
                     let cy = (ch * ov.fab_y_ratio).clamp(58.0 * s, (ch - 58.0 * s).max(58.0 * s));
                     let orb_rc = d2d_rect(cx - orb_r, cy - orb_r, cx + orb_r, cy + orb_r);
                     let hov = ov.hovered == UiHitId::FabToggle || ov.fab_dragging;
-                    brush.SetColor(&if hov { rgba(38, 42, 52, 0.94) } else { rgba(24, 26, 32, 0.82) });
+                    brush.SetColor(&if hov { rgba(38, 42, 52, 0.94 * orb_vis) } else { rgba(24, 26, 32, 0.82 * orb_vis) });
                     rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt(cx, cy), radiusX: orb_r, radiusY: orb_r }, &brush);
-                    brush.SetColor(&if ov.fab_dragging { rgba(0, 122, 255, 0.9) } else if hov { rgba(255, 255, 255, 0.30) } else { rgba(255, 255, 255, 0.16) });
+                    brush.SetColor(&if ov.fab_dragging { rgba(0, 122, 255, 0.9 * orb_vis) } else if hov { rgba(255, 255, 255, 0.30 * orb_vis) } else { rgba(255, 255, 255, 0.16 * orb_vis) });
                     rt.DrawEllipse(&D2D1_ELLIPSE { point: d2d_pt(cx, cy), radiusX: orb_r, radiusY: orb_r }, &brush, if ov.fab_dragging { 1.6 * s } else { 1.0 * s }, None);
-                    draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Sliders, cx, cy, 17.0 * s, rgba(255, 255, 255, 0.94));
-                    ov.hit_boxes.push(HitBox { rect: orb_rc, id: UiHitId::FabToggle });
+                    draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Sliders, cx, cy, 17.0 * s, rgba(255, 255, 255, 0.94 * orb_vis));
+                    if ov.rail_hidden || ui.view_only {
+                        ov.hit_boxes.push(HitBox { rect: orb_rc, id: UiHitId::FabToggle });
+                    }
                 }
 
-                if sidebar_open_now {
-                    // Adaptive Floating Right UU Remote / Mobile Drawer (docks cleanly beside Slim Rail when visible!)
-                    let sb_right = if show_slim_rail { ov.rail_rect.left - 8.0 * s } else { cw - margin };
-                    let sb_w = (304.0 * s).min(((sb_right - margin).min(cw * 0.44)).max(244.0 * s));
+                if draw_sidebar_now {
+                    // Adaptive Floating Right UU Remote / Mobile Drawer with smooth slide-out & clip beside Slim Rail!
+                    let sb_anchor_right = if !ui.view_only && !ov.rail_hidden {
+                        cw - margin - rail_w - 8.0 * s
+                    } else {
+                        cw - margin
+                    };
+                    let sb_w = (304.0 * s).min(((sb_anchor_right - margin).min(cw * 0.44)).max(244.0 * s));
                     let max_h = (ch - margin * 2.0).max(260.0 * s);
                     let desired_h = match ov.page {
                         DrawerPage::Main => if ui.view_only { 386.0 * s } else { 592.0 * s },
@@ -3095,27 +3205,36 @@ mod win_impl {
                     };
                     let sb_h = desired_h.min(max_h);
                     let sb_t = ((ch - sb_h) * 0.5).max(margin);
+                    let sb_slide_x = (1.0 - sb_ease) * (sb_w + 20.0 * s);
+                    let sb_right = sb_anchor_right + sb_slide_x;
                     let sb_rc = d2d_rect(sb_right - sb_w, sb_t, sb_right, sb_t + sb_h);
-                    ov.sidebar_rect = sb_rc;
+                    if sidebar_open_now {
+                        ov.sidebar_rect = d2d_rect(sb_anchor_right - sb_w, sb_t, sb_anchor_right, sb_t + sb_h);
+                    }
+                    // Clip drawer strictly to the left of the Slim Rail so it glides cleanly out from behind the rail!
+                    let clip_rc = d2d_rect(0.0, 0.0, sb_anchor_right + 3.0 * s, ch);
+                    rt.PushAxisAlignedClip(&clip_rc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
                     // Outer shadow glow + sleek dark glass drawer body
-                    fill_rrect(&rt, &brush, d2d_rect(sb_rc.left - 2.0 * s, sb_rc.top + 3.0 * s, sb_rc.right + 2.0 * s, sb_rc.bottom + 5.0 * s), 16.0 * s, rgba(0, 0, 0, 0.34));
-                    fill_rrect(&rt, &brush, sb_rc, 14.0 * s, rgba(24, 26, 32, 0.95));
-                    stroke_rrect(&rt, &brush, sb_rc, 14.0 * s, rgba(255, 255, 255, 0.11), 1.0 * s);
+                    fill_rrect(&rt, &brush, d2d_rect(sb_rc.left - 2.0 * s, sb_rc.top + 3.0 * s, sb_rc.right + 2.0 * s, sb_rc.bottom + 5.0 * s), 16.0 * s, rgba(0, 0, 0, 0.34 * sb_ease));
+                    fill_rrect(&rt, &brush, sb_rc, 14.0 * s, rgba(24, 26, 32, 0.95 * sb_ease));
+                    stroke_rrect(&rt, &brush, sb_rc, 14.0 * s, rgba(255, 255, 255, 0.11 * sb_ease), 1.0 * s);
 
                     let pad = 12.0 * s;
-                    let in_l = sb_rc.left + pad;
-                    let in_r = sb_rc.right - pad;
+                    let page_shift = (1.0 - page_ease) * 14.0 * s;
+                    let in_l = sb_rc.left + pad + page_shift;
+                    let in_r = sb_rc.right - pad + page_shift;
                     let in_w = in_r - in_l;
                     let mut y = sb_rc.top + pad;
                     let bottom_limit = sb_rc.bottom - pad;
-                    let card_bg = rgba(36, 38, 46, 0.96);
-                    let card_hov = rgba(46, 49, 60, 0.98);
-                    let div_col = rgba(255, 255, 255, 0.08);
-                    let txt_pri = rgba(244, 246, 250, 0.96);
-                    let txt_sec = rgba(154, 162, 178, 0.92);
-                    let accent = rgba(0, 122, 255, 1.0);
-                    let active_bg = rgba(0, 122, 255, 0.22);
+                    let ui_a = sb_ease * (0.35 + 0.65 * page_ease);
+                    let card_bg = rgba(36, 38, 46, 0.96 * ui_a);
+                    let card_hov = rgba(46, 49, 60, 0.98 * ui_a);
+                    let div_col = rgba(255, 255, 255, 0.08 * ui_a);
+                    let txt_pri = rgba(244, 246, 250, 0.96 * ui_a);
+                    let txt_sec = rgba(154, 162, 178, 0.92 * ui_a);
+                    let accent = rgba(0, 122, 255, ui_a);
+                    let active_bg = rgba(0, 122, 255, 0.22 * ui_a);
 
                     let hovered_now = ov.hovered;
                     let cur_page = ov.page;
@@ -3657,6 +3776,7 @@ mod win_impl {
                             DrawerPage::Main => {}
                         }
                     }
+                    rt.PopAxisAlignedClip();
                 }
 
                 // ==================== 5. Unified Direct2D Virtual Mouse Cursor (Fallback Only!) ====================
@@ -3689,12 +3809,18 @@ mod win_impl {
             drop(ov);
 
             if nv12_shader {
-                if rt.EndDraw(None, None).is_err() {
+                let end_ok = rt.EndDraw(None, None).is_ok();
+                if end_ok {
+                    if let (Some(ref pres), Some(ref dc)) = (&renderer.presenter, &renderer.d2d_dc) {
+                        pres.end_offscreen_ui_paint(dc);
+                    }
+                }
+                drop(_d3d_ctx_guard);
+                if !end_ok {
                     renderer.invalidate_device();
-                } else if let (Some(ref pres), Some(ref dc)) = (&renderer.presenter, &renderer.d2d_dc) {
-                    pres.end_offscreen_ui_paint(dc);
                 }
             } else {
+                drop(_d3d_ctx_guard);
                 renderer.end_draw_and_present(&rt);
             }
             let _ = EndPaint(hwnd, &ps);
@@ -3875,8 +4001,15 @@ mod win_impl {
                         let has_frame = state.has_frame.load(Ordering::Relaxed);
                         let shape_id = state.cursor_shape_id.lock().map(|g| *g).unwrap_or(0);
                         let hw_cur = state.hw_cursor_active.load(Ordering::Acquire);
-                        // Tick smooth animation during connecting OR while animated virtual cursor is shown
-                        if !has_frame || (!hw_cur && (shape_id == 3 || shape_id == 11)) {
+                        let view_only = state.ui_state.lock().map(|u| u.view_only).unwrap_or(false);
+                        let animating = state
+                            .interact
+                            .lock()
+                            .map(|ov| ov.is_animating(view_only))
+                            .unwrap_or(false);
+                        // Tick smooth 60Hz animation during connecting, toolbar/drawer transitions,
+                        // OR while animated virtual cursor is shown
+                        if !has_frame || animating || (!hw_cur && (shape_id == 3 || shape_id == 11)) {
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                     }
@@ -4170,6 +4303,7 @@ mod win_impl {
                         {
                             ov.sidebar_open = false;
                             ov.page = DrawerPage::Main;
+                            ov.last_anim_tick = Instant::now();
                             click_outside_sidebar = true;
                         } else if hit == UiHitId::None {
                             if is_over_overlay(&ov, x, y) {
@@ -4190,6 +4324,7 @@ mod win_impl {
                     if swallowed_by_overlay {
                         return LRESULT(0);
                     }
+                    let _ = SetFocus(hwnd);
                     if state.annotate_mode.load(Ordering::Acquire) && state.has_frame.load(Ordering::Relaxed) {
                         if let Some((nx, ny)) = client_to_norm(hwnd, state, lparam) {
                             let sid = state.annotate_stroke_id.fetch_add(1, Ordering::AcqRel);
@@ -4429,7 +4564,13 @@ mod win_impl {
                     }
 
                     let view_only = state.ui_state.lock().map(|u| u.view_only).unwrap_or(false);
-                    if !view_only && state.has_frame.load(Ordering::Relaxed) {
+                    // Skip IME composition sentinel VK_PROCESSKEY (0xE5) and unassigned 0xFF;
+                    // committed Unicode / CJK characters arrive via WM_CHAR / WM_IME_CHAR below.
+                    if !view_only
+                        && state.has_frame.load(Ordering::Relaxed)
+                        && raw_vk != 0xE5
+                        && raw_vk != 0xFF
+                    {
                         let vk = remap_modifier_vk(raw_vk, &state.keymap);
                         let _ = state.input_tx.try_send(InputEvent {
                             event: Some(InputKind::Key(KeyEvent {
@@ -4440,6 +4581,55 @@ mod win_impl {
                                 input_seq: 0,
                             })),
                         });
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_CHAR | WM_IME_CHAR_MSG => {
+                if let Some(state) = get_state(hwnd) {
+                    let view_only = state.ui_state.lock().map(|u| u.view_only).unwrap_or(false);
+                    if !view_only && state.has_frame.load(Ordering::Relaxed) {
+                        let unit = (wparam.0 & 0xFFFF) as u16;
+                        let mut emit_char: Option<char> = None;
+                        if (0xD800..=0xDBFF).contains(&unit) {
+                            if let Ok(mut ov) = state.interact.lock() {
+                                ov.ime_high_surrogate = Some(unit);
+                            }
+                        } else if (0xDC00..=0xDFFF).contains(&unit) {
+                            let hi = state
+                                .interact
+                                .lock()
+                                .ok()
+                                .and_then(|mut ov| ov.ime_high_surrogate.take());
+                            if let Some(h) = hi {
+                                let cp = 0x10000
+                                    + (((h as u32 - 0xD800) << 10) | (unit as u32 - 0xDC00));
+                                emit_char = char::from_u32(cp);
+                            }
+                        } else {
+                            if let Ok(mut ov) = state.interact.lock() {
+                                ov.ime_high_surrogate = None;
+                            }
+                            emit_char = char::from_u32(unit as u32);
+                        }
+                        // For normal WM_CHAR, only forward non-ASCII (>= 0x80) so regular ASCII
+                        // keys already sent via WM_KEYDOWN are never duplicated. For WM_IME_CHAR,
+                        // forward any printable IME-committed character (>= 0x20) since WM_KEYDOWN
+                        // was VK_PROCESSKEY (0xE5).
+                        if let Some(ch) = emit_char {
+                            let should_send = if msg == WM_IME_CHAR_MSG {
+                                (ch as u32) >= 0x20
+                            } else {
+                                (ch as u32) >= 0x80
+                            };
+                            if should_send {
+                                let _ = state.input_tx.try_send(InputEvent {
+                                    event: Some(InputKind::TextInput(TextInput {
+                                        content: ch.to_string(),
+                                    })),
+                                });
+                            }
+                        }
                     }
                 }
                 return LRESULT(0);

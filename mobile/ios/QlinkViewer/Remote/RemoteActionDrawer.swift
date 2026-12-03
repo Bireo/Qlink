@@ -143,6 +143,9 @@ struct IOSRemoteActionDrawerHost: View {
         .onChange(of: current) { next in
             onRouteCanExpandChanged?(next.allowsExpandedHeight)
         }
+        .edgeSwipeBack(enabled: stack.count > 1) {
+            pop()
+        }
         .alert("确认\(powerConfirmAction ?? "")？", isPresented: Binding(
             get: { powerConfirmAction != nil },
             set: { if !$0 { powerConfirmAction = nil } }

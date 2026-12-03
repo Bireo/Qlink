@@ -84,6 +84,7 @@ pub struct HostPeer {
     pacing_bitrate_kbps: Arc<AtomicU32>,
     pacing_fps: Arc<AtomicU32>,
     last_idr_state: Arc<Mutex<Option<(Instant, usize)>>>,
+    session_started: Instant,
     /// Phase 2.1: Dedicated persistent OS Micro-Pacer thread + 120ms/320ms RetransmitRing + NACK preemption.
     pacer: Arc<MicroPacer>,
     /// Phase 2.3: Negotiated DF-PMTU shard payload size (`1410B` on verified LAN, `1100B`/`1140B` fallback).
@@ -140,6 +141,7 @@ pub struct HostVideoSender {
     pacing_bitrate_kbps: Arc<AtomicU32>,
     pacing_fps: Arc<AtomicU32>,
     last_idr_state: Arc<Mutex<Option<(Instant, usize)>>>,
+    session_started: Instant,
     pacer: Arc<MicroPacer>,
     max_shard_payload: Arc<AtomicUsize>,
 }
@@ -221,9 +223,24 @@ impl HostVideoSender {
         let wire_bytes: usize = shards.iter().map(|s| s.len()).sum();
 
         let rtt_ms = self.conn.rtt().as_secs_f64() * 1000.0;
+        let elapsed_ms = self.session_started.elapsed().as_millis() as u64;
+        // On non-LAN P2P links, always route the first 2.5s through MicroPacer with a smooth
+        // ramp-up cap (3.5 Mbps -> target bitrate) so initial IDR + FEC frames never flood
+        // home-router / 5G uplink buffers into a 1000ms+ startup latency spike!
+        let startup_pacing = self.route != RouteKind::LanDirect && elapsed_ms < 2500;
         let low_rtt_direct = self.route == RouteKind::LanDirect
-            || (self.route != RouteKind::RelayBackup && !self.hotspot_link && rtt_ms < 15.0);
-        let wire_kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
+            || (!startup_pacing
+                && self.route != RouteKind::RelayBackup
+                && !self.hotspot_link
+                && rtt_ms < 15.0);
+        let raw_wire_kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
+        let wire_kbps = if startup_pacing {
+            let progress = (elapsed_ms as f32 / 2500.0).clamp(0.0, 1.0);
+            let ramp_cap = (3_500.0 + progress * (raw_wire_kbps.saturating_sub(3_500) as f32)) as u32;
+            raw_wire_kbps.min(ramp_cap.max(2_500))
+        } else {
+            raw_wire_kbps
+        };
 
         if low_rtt_direct {
             // LAN & low-RTT direct P2P: populate RetransmitRing for 0x24 NACK rescue, then emit with
@@ -272,6 +289,7 @@ impl HostPeer {
             pacing_bitrate_kbps: self.pacing_bitrate_kbps.clone(),
             pacing_fps: self.pacing_fps.clone(),
             last_idr_state: self.last_idr_state.clone(),
+            session_started: self.session_started,
             pacer: self.pacer.clone(),
             max_shard_payload: self.max_shard_payload.clone(),
         }
@@ -860,8 +878,8 @@ async fn accept_peer_session(
                 // so if Viewer's direct QUIC stalls and hot-falls back to UDP Relay at 3.2s, Host
                 // is already registered and accepts the fallback handshake in 1 RTT!
                 if let Some(ref grant) = relay_grant {
-                    if let (Ok(server_addr), Ok(token)) = (
-                        grant.relay_udp_addr.parse::<SocketAddr>(),
+                    if let (Some(server_addr), Ok(token)) = (
+                        qlink_net::connector::resolve_relay_addr(&grant.relay_udp_addr).await,
                         <[u8; 16]>::try_from(grant.session_token.as_slice()),
                     ) {
                         if mux_handle.relay_route().is_none() {
@@ -917,17 +935,25 @@ async fn accept_peer_session(
 
     // Phase 2.2: Arm Logical Peer Alias table on MuxHandle (preserving armed UDP Relay from relay_grant
     // even when P2P won, enabling <600ms unilateral Relay Token blackhole self-rescue with ZERO signaling!)
-    let armed_relay = mux_handle.relay_route().or_else(|| {
-        relay_grant.as_ref().and_then(|grant| {
-            let server_addr = grant.relay_udp_addr.parse::<SocketAddr>().ok()?;
-            let token = <[u8; 16]>::try_from(grant.session_token.as_slice()).ok()?;
-            Some(qlink_net::mux::RelayRoute {
-                server_addr,
-                session_token: token,
-                virtual_peer: RELAY_VIRTUAL_PEER_V4,
-            })
-        })
-    });
+    let armed_relay = match mux_handle.relay_route() {
+        Some(r) => Some(r),
+        None => match relay_grant.as_ref() {
+            Some(grant) => {
+                match (
+                    qlink_net::connector::resolve_relay_addr(&grant.relay_udp_addr).await,
+                    <[u8; 16]>::try_from(grant.session_token.as_slice()),
+                ) {
+                    (Some(server_addr), Ok(token)) => Some(qlink_net::mux::RelayRoute {
+                        server_addr,
+                        session_token: token,
+                        virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                    }),
+                    _ => None,
+                }
+            }
+            None => None,
+        },
+    };
     let actual_remote = unwrap_v4_mapped(conn.remote_address());
     let initial_physical = if actual_remote == RELAY_VIRTUAL_PEER_V4 {
         if let Some(ref r) = armed_relay {
@@ -1171,6 +1197,7 @@ async fn accept_peer_session(
         pacing_bitrate_kbps: Arc::new(AtomicU32::new(16_000)),
         pacing_fps: Arc::new(AtomicU32::new(60)),
         last_idr_state: Arc::new(Mutex::new(None)),
+        session_started: Instant::now(),
         pacer,
         max_shard_payload,
         _probe_responder: probe_responder_handle,
@@ -1531,6 +1558,7 @@ async fn accept_direct_lan_connection(
         pacing_bitrate_kbps: Arc::new(AtomicU32::new(32_000)),
         pacing_fps: Arc::new(AtomicU32::new(60)),
         last_idr_state: Arc::new(Mutex::new(None)),
+        session_started: Instant::now(),
         pacer,
         max_shard_payload,
         _probe_responder: None,

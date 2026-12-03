@@ -1,0 +1,10 @@
+[package]
+name = "qlink-setup-stub"
+version = "1.1.7"
+edition = "2021"
+
+[build-dependencies]
+tauri-winres = "0.3"
+
+[dependencies]
+qlink-sfx-common = { path = "../sfx-common" }
