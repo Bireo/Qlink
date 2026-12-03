@@ -31,8 +31,9 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM,
-    DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_AYUV, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_RATIONAL,
+    DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::*;
@@ -1420,6 +1421,7 @@ impl GpuNv12ToBgra {
         src_h: u32,
         dst_w: u32,
         dst_h: u32,
+        bt709: bool,
     ) -> Result<Self> {
         let video_dev: ID3D11VideoDevice = dev.cast()?;
         let video_ctx: ID3D11VideoContext = ctx.cast()?;
@@ -1447,7 +1449,11 @@ impl GpuNv12ToBgra {
             vc1.VideoProcessorSetStreamColorSpace1(
                 &processor,
                 0,
-                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
+                if bt709 {
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+                } else {
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601
+                },
             );
             vc1.VideoProcessorSetOutputColorSpace1(
                 &processor,
@@ -1840,52 +1846,70 @@ impl MfH264Decoder {
     }
 
     unsafe fn select_nv12_output(&mut self) -> Result<()> {
+        // Prefer NV12 (4:2:0) for zero-copy 3-slot NV12 SRV ring; accept AYUV (4:4:4) when
+        // decoding true HEVC 4:4:4 streams via DXVA + VideoProcessor -> BGRA8 VRAM ring!
+        let mut ayuv_candidate: Option<IMFMediaType> = None;
+        let mut chosen: Option<(IMFMediaType, bool)> = None;
         for idx in 0..32u32 {
             let mt = match self.mft.GetOutputAvailableType(0, idx) {
                 Ok(t) => t,
                 Err(_) => break,
             };
-            if mt.GetGUID(&MF_MT_SUBTYPE).ok() == Some(MFVideoFormat_NV12) {
-                self.mft.SetOutputType(0, &mt, 0)?;
-                if let Ok(packed) = mt.GetUINT64(&MF_MT_FRAME_SIZE) {
-                    let (w, h) = unpack_u64(packed);
-                    self.width = w;
-                    self.height = h;
-                    self.coded_height = h;
-                }
-                // H.264 macroblock alignment pads 1080->1088, 180->192; read exact display aperture!
-                let mut area = MFVideoArea::default();
-                let area_bytes = std::slice::from_raw_parts_mut(
-                    &mut area as *mut MFVideoArea as *mut u8,
-                    std::mem::size_of::<MFVideoArea>(),
-                );
-                if mt
-                    .GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, area_bytes, None)
-                    .is_ok()
-                    && area.Area.cx > 0
-                    && area.Area.cy > 0
-                {
-                    self.width = area.Area.cx as u32;
-                    self.height = area.Area.cy as u32;
-                }
-                let default_stride = mt
-                    .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-                    .map(|s| (s as i32).unsigned_abs() as usize)
-                    .unwrap_or(self.width as usize);
-                self.stride = default_stride.max(self.width as usize);
-                let info = self.mft.GetOutputStreamInfo(0)?;
-                self.mft_provides_samples =
-                    (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0
-                        || (info.dwFlags & (MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32)) != 0;
-                self.out_buf_size = info.cbSize.max(
-                    (self.stride * self.coded_height.max(self.height) as usize * 3 / 2) as u32,
-                );
-                return Ok(());
+            let sub = mt.GetGUID(&MF_MT_SUBTYPE).ok();
+            if sub == Some(MFVideoFormat_NV12) {
+                chosen = Some((mt, false));
+                break;
+            }
+            if sub == Some(MFVideoFormat_AYUV) && ayuv_candidate.is_none() {
+                ayuv_candidate = Some(mt);
             }
         }
-        Err(anyhow!(
-            "H.264 decoder did not offer MFVideoFormat_NV12 output"
-        ))
+        let (mt, is_ayuv) = chosen
+            .or_else(|| ayuv_candidate.map(|m| (m, true)))
+            .ok_or_else(|| anyhow!("Video decoder did not offer NV12 or AYUV output"))?;
+
+        self.mft.SetOutputType(0, &mt, 0)?;
+        if let Ok(packed) = mt.GetUINT64(&MF_MT_FRAME_SIZE) {
+            let (w, h) = unpack_u64(packed);
+            self.width = w;
+            self.height = h;
+            self.coded_height = h;
+        }
+        // Macroblock alignment pads 1080->1088, 180->192; read exact display aperture!
+        let mut area = MFVideoArea::default();
+        let area_bytes = std::slice::from_raw_parts_mut(
+            &mut area as *mut MFVideoArea as *mut u8,
+            std::mem::size_of::<MFVideoArea>(),
+        );
+        if mt
+            .GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, area_bytes, None)
+            .is_ok()
+            && area.Area.cx > 0
+            && area.Area.cy > 0
+        {
+            self.width = area.Area.cx as u32;
+            self.height = area.Area.cy as u32;
+        }
+        let default_stride = mt
+            .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+            .map(|s| (s as i32).unsigned_abs() as usize)
+            .unwrap_or(if is_ayuv {
+                (self.width as usize) * 4
+            } else {
+                self.width as usize
+            });
+        self.stride = default_stride.max(self.width as usize);
+        let info = self.mft.GetOutputStreamInfo(0)?;
+        self.mft_provides_samples =
+            (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0
+                || (info.dwFlags & (MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32)) != 0;
+        let min_bytes = if is_ayuv {
+            self.stride * self.coded_height.max(self.height) as usize
+        } else {
+            self.stride * self.coded_height.max(self.height) as usize * 3 / 2
+        };
+        self.out_buf_size = info.cbSize.max(min_bytes as u32);
+        Ok(())
     }
 
     pub fn flush(&mut self) {
@@ -2063,6 +2087,7 @@ impl MfH264Decoder {
                 || c.dst_h != self.height
         });
         if need_rebuild {
+            let use_bt709 = td.Format == DXGI_FORMAT_AYUV || self.codec != VideoCodecKind::H264;
             self.gpu_nv12_to_bgra = GpuNv12ToBgra::new(
                 dev,
                 ctx,
@@ -2070,6 +2095,7 @@ impl MfH264Decoder {
                 td.Height,
                 self.width,
                 self.height,
+                use_bt709,
             )
             .ok();
         }
@@ -2128,6 +2154,7 @@ impl MfH264Decoder {
                                     || c.dst_h != self.height
                             });
                             if need_rebuild {
+                                let use_bt709 = td.Format == DXGI_FORMAT_AYUV || self.codec != VideoCodecKind::H264;
                                 self.gpu_nv12_to_bgra = GpuNv12ToBgra::new(
                                     dev,
                                     ctx,
@@ -2135,6 +2162,7 @@ impl MfH264Decoder {
                                     td.Height,
                                     self.width,
                                     self.height,
+                                    use_bt709,
                                 )
                                 .ok();
                             }

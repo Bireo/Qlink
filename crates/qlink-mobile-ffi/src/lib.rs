@@ -578,36 +578,42 @@ pub unsafe extern "C" fn qlink_client_connect(
                 .unwrap_or_else(|| "auto".into());
             emit_state(&task_cb, QLINK_STATE_CONNECTED, &connected_route_label, &target_device_id);
 
-            // Phase 3A.2: Advertise Mobile hardware decode codecs (HEVC -> H.264) in `Hello`!
-            // Keep `supports_hw_cursor_passthrough: false` so Host bakes cursor into video for mobile.
-            let _ = session
-                .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
-                    client_version: "2.2.0-mobile".into(),
-                    platform: if cfg!(target_os = "ios") {
-                        "ios".into()
-                    } else {
-                        "android".into()
-                    },
-                    codecs: vec![
-                        qlink_proto::control::VideoCodec::H265 as i32,
-                        qlink_proto::control::VideoCodec::H264 as i32,
-                    ],
-                    supports_444: false,
-                    max_fps: 120,
-                    max_width: 2560,
-                    max_height: 1440,
-                    protocol_version: 2,
-                    supports_hw_cursor_passthrough: false,
-                    supports_nv12_srv_shader: false,
-                    supports_fast_input_v2: true,
-                    hevc_444_decode: false,
-                }))
-                .await;
-
             let mut video_rx = session.take_video_rx();
             let mut audio_rx = session.take_audio_rx().unwrap();
             let mut ctrl_rx = session.take_control_rx();
             let session = Arc::new(session);
+
+            // Phase 3A.2: Advertise Mobile hardware decode codecs (HEVC -> H.264) in `Hello`
+            // asynchronously so `video_rx` starts draining immediately with zero connect stall!
+            // Keep `supports_hw_cursor_passthrough: false` so Host bakes cursor into video for mobile.
+            {
+                let hello_session = session.clone();
+                rt_handle.spawn(async move {
+                    let _ = hello_session
+                        .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
+                            client_version: "2.2.0-mobile".into(),
+                            platform: if cfg!(target_os = "ios") {
+                                "ios".into()
+                            } else {
+                                "android".into()
+                            },
+                            codecs: vec![
+                                qlink_proto::control::VideoCodec::H265 as i32,
+                                qlink_proto::control::VideoCodec::H264 as i32,
+                            ],
+                            supports_444: false,
+                            max_fps: 120,
+                            max_width: 2560,
+                            max_height: 1440,
+                            protocol_version: 2,
+                            supports_hw_cursor_passthrough: false,
+                            supports_nv12_srv_shader: false,
+                            supports_fast_input_v2: true,
+                            hevc_444_decode: false,
+                        }))
+                        .await;
+                });
+            }
 
             // Dedicated high-priority outbound sender task:
             // Completely decoupled from synchronous JNI/Swift video/audio callbacks, with causal

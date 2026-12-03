@@ -12,6 +12,10 @@ pub mod color;
 pub mod mf_h264;
 #[cfg(windows)]
 pub mod gpu_convert;
+#[cfg(windows)]
+pub mod nvenc;
+#[cfg(windows)]
+pub mod nvenc_ffi;
 pub mod timer;
 #[cfg(windows)]
 pub mod vram_ring;

@@ -824,6 +824,7 @@ async fn serve_peer(
     let hw_cursor_omitted_active = Arc::new(AtomicBool::new(false));
     let resend_cursor_flag = Arc::new(AtomicBool::new(false));
     let negotiated_codec = Arc::new(AtomicU8::new(VideoCodec::H264 as u8));
+    let peer_hevc_444_decode = Arc::new(AtomicBool::new(false));
     // LAN with Auto Quality: start high (20 Mbps) instead of waiting ~10 s for the ramp-up.
     let start_kbps = if cfg.auto_quality && peer.path.route.is_lan() {
         cfg.bitrate_kbps.max(20_000)
@@ -878,6 +879,7 @@ async fn serve_peer(
     let worker_resend_cursor = resend_cursor_flag.clone();
     let worker_codec = negotiated_codec.clone();
     let worker_proto_v2 = peer_protocol_v2.clone();
+    let worker_hevc_444 = peer_hevc_444_decode.clone();
 
     // Dedicated OS thread owns DXGI + Media Foundation COM objects cleanly
     std::thread::spawn(move || {
@@ -903,6 +905,7 @@ async fn serve_peer(
             worker_resend_cursor,
             worker_codec,
             worker_proto_v2,
+            worker_hevc_444,
             cursor_tx,
             stream_state_tx,
         );
@@ -928,6 +931,7 @@ async fn serve_peer(
             worker_resend_cursor,
             worker_codec,
             worker_proto_v2,
+            worker_hevc_444,
             cursor_tx,
             stream_state_tx,
         );
@@ -1187,6 +1191,8 @@ async fn serve_peer(
                     Some(ControlPayload::Hello(h)) => {
                         let v2 = h.protocol_version >= 2;
                         let prev_v2 = peer_protocol_v2.swap(v2, Ordering::AcqRel);
+                        let want_444 = v2 && h.hevc_444_decode;
+                        let prev_444 = peer_hevc_444_decode.swap(want_444, Ordering::AcqRel);
                         peer_hw_cursor_passthrough
                             .store(v2 && h.supports_hw_cursor_passthrough, Ordering::Release);
                         if v2 && h.supports_hw_cursor_passthrough {
@@ -1206,14 +1212,14 @@ async fn serve_peer(
                                 &viewer_codecs,
                             );
                             let prev = negotiated_codec.swap(best.to_wire_u8(), Ordering::AcqRel);
-                            if prev != best.to_wire_u8() || prev_v2 != v2 {
+                            if prev != best.to_wire_u8() || prev_v2 != v2 || prev_444 != want_444 {
                                 force_reconfig_flag.store(true, Ordering::Release);
                             }
                             best.label()
                         };
                         #[cfg(not(windows))]
                         let picked_codec = {
-                            if prev_v2 != v2 {
+                            if prev_v2 != v2 || prev_444 != want_444 {
                                 force_reconfig_flag.store(true, Ordering::Release);
                             }
                             "H264"
@@ -1224,6 +1230,7 @@ async fn serve_peer(
                             platform = %h.platform,
                             protocol_version = h.protocol_version,
                             negotiated_codec = picked_codec,
+                            hevc_444_peer = want_444,
                             viewer_codecs = ?h.codecs,
                             hw_cursor = h.supports_hw_cursor_passthrough,
                             nv12_srv = h.supports_nv12_srv_shader,
@@ -1537,6 +1544,7 @@ async fn serve_peer(
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn open_negotiated_video_encoder(
     want_codec: qlink_win_codec::codec::VideoCodecKind,
     enc_w: u32,
@@ -1546,51 +1554,26 @@ fn open_negotiated_video_encoder(
     prefer_hw: bool,
     dev: Option<&windows::Win32::Graphics::Direct3D11::ID3D11Device>,
     allow_sw_fallback: bool,
+    enable_hevc_444: bool,
 ) -> anyhow::Result<(Box<dyn qlink_win_codec::codec::VideoEncoder>, u32)> {
-    use qlink_win_codec::codec::VideoCodecKind;
-    let mut fps_ladder = Vec::with_capacity(3);
-    fps_ladder.push(cur_fps);
-    if cur_fps > 120 {
-        fps_ladder.push(120);
-    }
-    if cur_fps > 60 {
-        fps_ladder.push(60);
-    }
-    let codecs_to_try: &[VideoCodecKind] = match want_codec {
-        VideoCodecKind::Av1 => &[VideoCodecKind::Av1, VideoCodecKind::Hevc, VideoCodecKind::H264],
-        VideoCodecKind::Hevc => &[VideoCodecKind::Hevc, VideoCodecKind::H264],
-        VideoCodecKind::H264 => &[VideoCodecKind::H264],
-    };
-    let mut last_err = anyhow::anyhow!("no suitable video encoder found");
-    for &codec in codecs_to_try {
-        for &candidate_fps in &fps_ladder {
-            let sw_ok = allow_sw_fallback && codec == VideoCodecKind::H264;
-            match qlink_win_codec::mf_h264::MfH264Encoder::new_for_codec_opts(
-                codec,
-                enc_w,
-                enc_h,
-                candidate_fps,
-                bitrate_kbps,
-                prefer_hw,
-                dev,
-                sw_ok,
-            ) {
-                Ok(enc) => {
-                    let applied_fps = enc.fps;
-                    return Ok((Box::new(enc), applied_fps));
-                }
-                Err(e) => {
-                    last_err = e;
-                }
-            }
-        }
-    }
-    Err(last_err)
+    qlink_win_codec::codec::open_best_video_encoder_phase3b(
+        want_codec,
+        enc_w,
+        enc_h,
+        cur_fps,
+        bitrate_kbps,
+        prefer_hw,
+        dev,
+        allow_sw_fallback,
+        enable_hevc_444,
+        true,
+        false,
+    )
 }
 
-/// Phase 3A.3 (R12): Dedicated OS encode thread consuming from a 4-slot `VramInputRing`.
+/// Phase 3A.3 (R12) + Phase 3B (R13/R14): Dedicated OS encode thread consuming from a 4-slot `VramInputRing`.
 /// Keeps Capture thread D3D11 immediate context lock `< 0.3ms` while overlapping GPU color
-/// conversion (`VideoProcessorBlt`, BT.709 Studio) and hardware encoding (`AV1/HEVC/H.264`).
+/// conversion (`VideoProcessorBlt`, BT.709 Studio) and isolated Native NVENC ULL (or MF HEVC/AV1/H.264).
 #[cfg(windows)]
 struct VramEncodeWorker {
     ring: Arc<qlink_win_codec::vram_ring::VramInputRing>,
@@ -1600,6 +1583,8 @@ struct VramEncodeWorker {
     vram_fatal: Arc<AtomicBool>,
     active_codec: qlink_win_codec::codec::VideoCodecKind,
     active_is_hw: bool,
+    instant_bitrate_reconfig: bool,
+    chroma_444_active: bool,
     applied_fps: u32,
     encoder_name: String,
     zero_copy_active: bool,
@@ -1619,6 +1604,7 @@ impl VramEncodeWorker {
         bitrate_kbps: u32,
         want_codec: qlink_win_codec::codec::VideoCodecKind,
         v2_color: bool,
+        peer_hevc_444: bool,
         prefer_hw: bool,
         allow_sw_fallback: bool,
         video_q_tx: Arc<qlink_media::pipeline::FrameQueueTx<EncodedUnit>>,
@@ -1649,6 +1635,11 @@ impl VramEncodeWorker {
             Some(dev),
             color_mode,
         )?;
+        // R13 Strict Dual-End Gate: True HEVC 4:4:4 only on 1:1 resolution + HEVC + Viewer `hevc_444_decode == true`!
+        let allow_444 = peer_hevc_444
+            && want_codec == qlink_win_codec::codec::VideoCodecKind::Hevc
+            && src_w == enc_w
+            && src_h == enc_h;
         let (mut encoder, applied_fps) = open_negotiated_video_encoder(
             want_codec,
             enc_w,
@@ -1658,11 +1649,19 @@ impl VramEncodeWorker {
             prefer_hw,
             Some(dev),
             allow_sw_fallback,
+            allow_444,
         )?;
         let active_codec = encoder.codec();
         let active_is_hw = encoder.is_hardware();
+        let instant_bitrate_reconfig = encoder.supports_instant_bitrate_reconfigure();
+        let chroma_444_active = encoder.is_chroma_444();
         let encoder_name = encoder.name().to_string();
         let zero_copy_active = encoder.is_zero_copy();
+        let codec_label = if chroma_444_active {
+            "HEVC 4:4:4".to_string()
+        } else {
+            active_codec.label().to_string()
+        };
         let init_state = ActiveStreamState {
             fps: applied_fps.min(cur_fps),
             bitrate_kbps,
@@ -1670,7 +1669,7 @@ impl VramEncodeWorker {
             height: enc_h,
             encoder_name: encoder_name.clone(),
             encoder_hw: active_is_hw,
-            codec_name: active_codec.label().to_string(),
+            codec_name: codec_label,
         };
         if *stream_state_tx.borrow() != init_state {
             let _ = stream_state_tx.send(init_state);
@@ -1705,11 +1704,13 @@ impl VramEncodeWorker {
                         continue;
                     };
 
-                    // Live bitrate check inside encode worker
+                    // Live bitrate check inside encode worker (Phase 3B Native NVENC executes in <1ms without rebuild!)
                     let new_br = target_bitrate.load(Ordering::Relaxed);
                     if new_br != last_bitrate {
                         let accepted = encoder.set_bitrate_kbps(new_br);
-                        let big_delta = last_bitrate > 0
+                        let instant = encoder.supports_instant_bitrate_reconfigure();
+                        let big_delta = !instant
+                            && last_bitrate > 0
                             && (new_br.abs_diff(last_bitrate) * 100 / last_bitrate) >= 25;
                         last_bitrate = new_br;
                         if !accepted
@@ -1726,7 +1727,11 @@ impl VramEncodeWorker {
                                 height: enc_h,
                                 encoder_name: encoder.name().to_string(),
                                 encoder_hw: encoder.is_hardware(),
-                                codec_name: encoder.codec().label().to_string(),
+                                codec_name: if encoder.is_chroma_444() {
+                                    "HEVC 4:4:4".to_string()
+                                } else {
+                                    encoder.codec().label().to_string()
+                                },
                             };
                             if *stream_state_tx.borrow() != st {
                                 let _ = stream_state_tx.send(st);
@@ -1739,53 +1744,66 @@ impl VramEncodeWorker {
                     let do_idr = slot.meta.force_idr || cleared_idr || wait_idr_after_drop;
                     let capture_started = slot.meta.capture_started;
                     let cap_delta_10us = slot.meta.cap_delta_10us;
-                    let extra_flags = slot.meta.extra_flags;
+                    let mut extra_flags = slot.meta.extra_flags;
+                    if encoder.is_chroma_444() {
+                        extra_flags |= qlink_proto::media::FLAG_CHROMA_444;
+                    }
+                    if encoder.is_intra_refresh_active() {
+                        extra_flags |= qlink_proto::media::FLAG_INTRA_REFRESH;
+                    }
                     let encode_started = Instant::now();
 
-                    let cursor_opt = if slot.meta.cursor_baked_needed {
-                        slot.meta
-                            .cursor_patch
-                            .as_ref()
-                            .map(|(x, y, w, h, buf)| (*x, *y, *w, *h, buf.as_slice()))
+                    let encode_res = if encoder.is_chroma_444() && !slot.meta.cursor_baked_needed {
+                        // Phase 3B True HEVC 4:4:4 zero-subsampling path: direct BGRA8 VRAM -> NVENC ASIC!
+                        let res = encoder.encode_bgra_d3d11_texture(slot.texture(), do_idr);
+                        drop(slot);
+                        res
                     } else {
-                        None
-                    };
-                    let nv12_res =
-                        encode_gpu.render_bgra_texture_to_nv12_surface(slot.texture(), cursor_opt);
-                    // Release VRAM input slot back to `Free` right after GPU VideoProcessorBlt is
-                    // submitted in-order on the D3D11 command queue!
-                    drop(slot);
+                        let cursor_opt = if slot.meta.cursor_baked_needed {
+                            slot.meta
+                                .cursor_patch
+                                .as_ref()
+                                .map(|(x, y, w, h, buf)| (*x, *y, *w, *h, buf.as_slice()))
+                        } else {
+                            None
+                        };
+                        let nv12_res =
+                            encode_gpu.render_bgra_texture_to_nv12_surface(slot.texture(), cursor_opt);
+                        // Release VRAM input slot back to `Free` right after GPU VideoProcessorBlt is
+                        // submitted in-order on the D3D11 command queue!
+                        drop(slot);
 
-                    let encode_res = match nv12_res {
-                        Ok(nv12_tex) => {
-                            if encoder.is_zero_copy() {
-                                match encoder.encode_d3d11_texture(&nv12_tex, do_idr) {
-                                    Ok(pkts) => Ok(pkts),
-                                    Err(e) => {
-                                        tracing::warn!(
-                                            error = %e,
-                                            encoder = %encoder.name(),
-                                            "Zero-copy D3D11 surface encode failed; falling back to compact NV12 readback"
-                                        );
-                                        encoder.disable_zero_copy();
-                                        match encode_gpu.readback_nv12_surface(&nv12_tex, &mut gpu_nv12)
-                                        {
-                                            Ok(()) => encoder.encode_nv12_buffer(&gpu_nv12, do_idr),
-                                            Err(re) => Err(re),
+                        match nv12_res {
+                            Ok(nv12_tex) => {
+                                if encoder.is_zero_copy() {
+                                    match encoder.encode_d3d11_texture(&nv12_tex, do_idr) {
+                                        Ok(pkts) => Ok(pkts),
+                                        Err(e) => {
+                                            tracing::warn!(
+                                                error = %e,
+                                                encoder = %encoder.name(),
+                                                "Zero-copy D3D11 surface encode failed; falling back to compact NV12 readback"
+                                            );
+                                            encoder.disable_zero_copy();
+                                            match encode_gpu.readback_nv12_surface(&nv12_tex, &mut gpu_nv12)
+                                            {
+                                                Ok(()) => encoder.encode_nv12_buffer(&gpu_nv12, do_idr),
+                                                Err(re) => Err(re),
+                                            }
                                         }
                                     }
-                                }
-                            } else {
-                                match encode_gpu.readback_nv12_surface(&nv12_tex, &mut gpu_nv12) {
-                                    Ok(()) => encoder.encode_nv12_buffer(&gpu_nv12, do_idr),
-                                    Err(e) => Err(e),
+                                } else {
+                                    match encode_gpu.readback_nv12_surface(&nv12_tex, &mut gpu_nv12) {
+                                        Ok(()) => encoder.encode_nv12_buffer(&gpu_nv12, do_idr),
+                                        Err(e) => Err(e),
+                                    }
                                 }
                             }
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "GPU VideoProcessor render failed in async encode thread");
-                            vram_fatal_for_enc.store(true, Ordering::Release);
-                            Err(e)
+                            Err(e) => {
+                                tracing::warn!(error = %e, "GPU VideoProcessor render failed in async encode thread");
+                                vram_fatal_for_enc.store(true, Ordering::Release);
+                                Err(e)
+                            }
                         }
                     };
 
@@ -1896,6 +1914,8 @@ impl VramEncodeWorker {
             vram_fatal,
             active_codec,
             active_is_hw,
+            instant_bitrate_reconfig,
+            chroma_444_active,
             applied_fps,
             encoder_name,
             zero_copy_active,
@@ -1942,6 +1962,7 @@ fn run_win_capture_encode_loop(
     resend_cursor_flag: Arc<AtomicBool>,
     negotiated_codec: Arc<AtomicU8>,
     peer_protocol_v2: Arc<AtomicBool>,
+    peer_hevc_444_decode: Arc<AtomicBool>,
     cursor_tx: mpsc::Sender<qlink_proto::control::CursorShape>,
     stream_state_tx: watch::Sender<ActiveStreamState>,
 ) {
@@ -1990,8 +2011,9 @@ fn run_win_capture_encode_loop(
     let mut active_codec = VideoCodecKind::from_wire_u8(negotiated_codec.load(Ordering::Acquire))
         .unwrap_or(VideoCodecKind::H264);
     let mut active_v2_color = peer_protocol_v2.load(Ordering::Acquire);
+    let mut active_hevc_444 = peer_hevc_444_decode.load(Ordering::Acquire);
 
-    // Primary Path (Phase 3A.3 R12): Dual-thread 4-slot VramInputRing + async Encode Worker
+    // Primary Path (Phase 3A.3 R12 + Phase 3B NVENC ULL): Dual-thread 4-slot VramInputRing + async Encode Worker
     // whenever DXGI or WGC capture exposes a D3D11 device!
     let mut vram_worker: Option<VramEncodeWorker> = capturer.d3d11_device().and_then(|dev| {
         match VramEncodeWorker::spawn(
@@ -2004,6 +2026,7 @@ fn run_win_capture_encode_loop(
             init_br,
             active_codec,
             active_v2_color,
+            active_hevc_444,
             cfg.prefer_hw,
             true,
             video_q_tx.clone(),
@@ -2071,6 +2094,7 @@ fn run_win_capture_encode_loop(
             cfg.prefer_hw,
             shared_dev,
             true,
+            false,
         ) {
             Ok((enc, afps)) => {
                 fallback_applied_fps = afps;
@@ -2090,13 +2114,15 @@ fn run_win_capture_encode_loop(
             encode = format!("{enc_w}x{enc_h}@{}fps", w.applied_fps),
             capture_mode = capturer.mode_label(),
             codec = w.active_codec.label(),
+            chroma_444 = w.chroma_444_active,
+            instant_reconfig = w.instant_bitrate_reconfig,
             encoder = %w.encoder_name,
             hw = w.active_is_hw,
             zero_copy = w.zero_copy_active,
             vram_ring_slots = w.ring.slot_count(),
             capture_open_ms,
             encoder_open_ms = startup_started.elapsed().as_secs_f64() * 1000.0 - capture_open_ms,
-            "Phase 3A dual-thread 4-slot VRAM Ring capture->encode pipeline started"
+            "Phase 3B dual-thread 4-slot VRAM Ring capture->encode pipeline started"
         );
     }
 
@@ -2109,7 +2135,7 @@ fn run_win_capture_encode_loop(
     let mut cadence = qlink_media::pipeline::FrameCadence::new(Instant::now());
     let mut consecutive_encode_errors: u32 = 0;
     let mut consecutive_empty_zero_copy: u32 = 0;
-    let mut failed_reconfig: Option<(u32, u32, u32, u8, bool)> = None;
+    let mut failed_reconfig: Option<(u32, u32, u32, u8, bool, bool)> = None;
     let mut need_bitrate_reconfig = false;
     let mut last_bitrate_rebuild = Instant::now() - Duration::from_secs(5);
     let mut hdr_vram_disabled = false;
@@ -2126,6 +2152,7 @@ fn run_win_capture_encode_loop(
                             br: u32,
                             want_codec: VideoCodecKind,
                             v2_color: bool,
+                            peer_444: bool,
                             allow_sw_fallback: bool,
                             vram_disabled: bool,
                             vram_worker: &mut Option<VramEncodeWorker>,
@@ -2150,6 +2177,7 @@ fn run_win_capture_encode_loop(
                     br,
                     want_codec,
                     v2_color,
+                    peer_444,
                     cfg.prefer_hw,
                     allow_sw_fallback,
                     video_q_tx.clone(),
@@ -2196,6 +2224,7 @@ fn run_win_capture_encode_loop(
             cfg.prefer_hw,
             dev,
             allow_sw_fallback,
+            false,
         ) {
             Ok((enc, afps)) => {
                 *fallback_applied_fps = afps;
@@ -2216,6 +2245,7 @@ fn run_win_capture_encode_loop(
         let want_codec = VideoCodecKind::from_wire_u8(negotiated_codec.load(Ordering::Acquire))
             .unwrap_or(VideoCodecKind::H264);
         let want_v2_color = peer_protocol_v2.load(Ordering::Acquire);
+        let want_444 = peer_hevc_444_decode.load(Ordering::Acquire);
         let mut capturer_replaced = false;
 
         if let Some(ref w) = vram_worker {
@@ -2307,6 +2337,7 @@ fn run_win_capture_encode_loop(
                 br_now,
                 want_codec,
                 want_v2_color,
+                want_444,
                 true,
                 hdr_vram_disabled,
                 &mut vram_worker,
@@ -2319,17 +2350,21 @@ fn run_win_capture_encode_loop(
                 enc_fps = cur_fps;
                 active_codec = want_codec;
                 active_v2_color = want_v2_color;
+                active_hevc_444 = want_444;
                 last_bitrate = br_now;
                 consecutive_encode_errors = 0;
             }
             force_idr.store(true, Ordering::Release);
         }
 
-        // Smooth encoder-only resize, FPS resync, codec switch, color-space switch, or bitrate-rebuild
+        // Smooth encoder-only resize, FPS resync, codec switch, color-space/4:4:4 switch, or bitrate-rebuild
         let explicit_reconfig = force_reconfig.swap(false, Ordering::AcqRel);
         if explicit_reconfig {
             failed_reconfig = None;
-            if target_bitrate.load(Ordering::Relaxed) != last_bitrate {
+            let has_instant_br = vram_worker
+                .as_ref()
+                .is_some_and(|w| w.instant_bitrate_reconfig);
+            if !has_instant_br && target_bitrate.load(Ordering::Relaxed) != last_bitrate {
                 need_bitrate_reconfig = true;
             }
         }
@@ -2340,11 +2375,19 @@ fn run_win_capture_encode_loop(
             max_encode_h.load(Ordering::Acquire),
             user_scale_pct.load(Ordering::Acquire),
         );
-        let desired_cfg = (want_ew, want_eh, cur_fps, want_codec.to_wire_u8(), want_v2_color);
+        let desired_cfg = (
+            want_ew,
+            want_eh,
+            cur_fps,
+            want_codec.to_wire_u8(),
+            want_v2_color,
+            want_444,
+        );
         let need_cfg_change = (want_ew, want_eh) != (enc_w, enc_h)
             || cur_fps != enc_fps
             || want_codec != active_codec
-            || want_v2_color != active_v2_color;
+            || want_v2_color != active_v2_color
+            || want_444 != active_hevc_444;
         if (need_cfg_change && failed_reconfig != Some(desired_cfg)) || need_bitrate_reconfig {
             let was_bitrate_only = need_bitrate_reconfig && !need_cfg_change;
             need_bitrate_reconfig = false;
@@ -2366,6 +2409,7 @@ fn run_win_capture_encode_loop(
                 br_now,
                 want_codec,
                 want_v2_color,
+                want_444,
                 !keep_hw_only,
                 hdr_vram_disabled,
                 &mut vram_worker,
@@ -2378,6 +2422,7 @@ fn run_win_capture_encode_loop(
                 enc_fps = cur_fps;
                 active_codec = want_codec;
                 active_v2_color = want_v2_color;
+                active_hevc_444 = want_444;
                 last_bitrate = br_now;
                 last_bitrate_rebuild = Instant::now();
                 failed_reconfig = None;
@@ -2387,9 +2432,11 @@ fn run_win_capture_encode_loop(
                 tracing::info!(
                     encode = format!("{enc_w}x{enc_h}@{enc_fps}fps ({br_now}kbps)"),
                     codec = want_codec.label(),
+                    chroma_444 = vram_worker.as_ref().is_some_and(|w| w.chroma_444_active),
+                    instant_reconfig = vram_worker.as_ref().is_some_and(|w| w.instant_bitrate_reconfig),
                     v2_bt709 = active_v2_color,
                     dual_thread = vram_worker.is_some(),
-                    "Reconfigured Phase 3A video pipeline for live codec/quality/FPS change"
+                    "Reconfigured Phase 3B video pipeline for live codec/quality/FPS change"
                 );
             } else if !was_bitrate_only {
                 failed_reconfig = Some(desired_cfg);
@@ -2620,6 +2667,7 @@ fn run_win_capture_encode_loop(
                             br_now,
                             want_codec,
                             want_v2_color,
+                            want_444,
                             true,
                             hdr_vram_disabled,
                             &mut vram_worker,
@@ -2632,6 +2680,7 @@ fn run_win_capture_encode_loop(
                             enc_fps = cur_fps;
                             active_codec = want_codec;
                             active_v2_color = want_v2_color;
+                            active_hevc_444 = want_444;
                             last_bitrate = br_now;
                             consecutive_encode_errors = 0;
                         }
@@ -2716,6 +2765,7 @@ fn run_win_capture_encode_loop(
                             br_now,
                             want_codec,
                             want_v2_color,
+                            want_444,
                             true,
                             hdr_vram_disabled,
                             &mut vram_worker,
@@ -2728,6 +2778,7 @@ fn run_win_capture_encode_loop(
                             enc_fps = cur_fps;
                             active_codec = want_codec;
                             active_v2_color = want_v2_color;
+                            active_hevc_444 = want_444;
                             last_bitrate = br_now;
                             consecutive_encode_errors = 0;
                         }

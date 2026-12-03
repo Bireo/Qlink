@@ -11,9 +11,9 @@ use anyhow::Result;
 use windows::core::GUID;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::{
-    MFVideoFormat_H264, MFVideoFormat_NV12, MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFVideoFormat_AYUV, MFVideoFormat_H264, MFVideoFormat_NV12, MFT_CATEGORY_VIDEO_DECODER,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
 };
 
 /// Standard Media Foundation HEVC (H.265) subtype GUID (FourCC `"HEVC"`).
@@ -224,12 +224,35 @@ pub trait VideoEncoder: Send {
     fn is_hardware(&self) -> bool;
     fn is_zero_copy(&self) -> bool;
     fn disable_zero_copy(&mut self);
+    /// Returns `true` when `set_bitrate_kbps` executes in `<1ms` hardware reconfigure without
+    /// rebuilding the encoder (e.g. Phase 3B Native NVENC `nvEncReconfigureEncoder`).
+    fn supports_instant_bitrate_reconfigure(&self) -> bool {
+        false
+    }
+    /// Returns `true` when encoding true 4:4:4 chroma (no 4:2:0 subsampling loss).
+    fn is_chroma_444(&self) -> bool {
+        false
+    }
+    /// Returns `true` when hardware Intra-Refresh is active.
+    fn is_intra_refresh_active(&self) -> bool {
+        false
+    }
     fn set_bitrate_kbps(&self, bitrate_kbps: u32) -> bool;
     fn encode_d3d11_texture(
         &mut self,
         nv12_tex: &ID3D11Texture2D,
         force_idr: bool,
     ) -> Result<Vec<EncodedPacket>>;
+    /// Direct BGRA8 VRAM encode (used by Phase 3B Native NVENC True HEVC 4:4:4 via `ARGB` input).
+    fn encode_bgra_d3d11_texture(
+        &mut self,
+        _bgra_tex: &ID3D11Texture2D,
+        _force_idr: bool,
+    ) -> Result<Vec<EncodedPacket>> {
+        Err(anyhow::anyhow!(
+            "direct BGRA8 VRAM 4:4:4 encode not supported by this encoder"
+        ))
+    }
     fn encode_nv12_buffer(&mut self, nv12: &[u8], force_idr: bool) -> Result<Vec<EncodedPacket>>;
     fn encode_bgra(
         &mut self,
@@ -320,6 +343,202 @@ pub fn negotiate_best_codec(
         }
     }
     VideoCodecKind::H264
+}
+
+/// DXVA2 / D3D11 HEVC Main 444 (8-bit 4:4:4) hardware VLD profile GUID:
+/// `{107af0e0-ef1a-4d19-aba8-67a163073d13}`.
+pub const D3D11_DECODER_PROFILE_HEVC_VLD_MAIN444: GUID =
+    GUID::from_u128(0x107af0e0_ef1a_4d19_aba8_67a163073d13);
+
+/// Phase 3B (R13) Viewer-side strict hardware HEVC 4:4:4 decode capability probe.
+/// Returns `true` ONLY when:
+/// 1. Local GPU's `ID3D11VideoDevice` advertises `D3D11_DECODER_PROFILE_HEVC_VLD_MAIN444`, AND
+/// 2. An installed HEVC MF decoder MFT offers `MFVideoFormat_AYUV` (4:4:4) output!
+/// Prevents Viewer from EVER negotiating 4:4:4 into choppy CPU software decode!
+pub fn probe_hevc_444_hw_decode(shared_d3d11: Option<&SharedD3d11Device>) -> bool {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D::*;
+    use windows::Win32::Graphics::Direct3D11::*;
+
+    let has_ayuv_mft = ensure_mf_started().is_ok() && {
+        let dec_flags = MFT_ENUM_FLAG_HARDWARE
+            | MFT_ENUM_FLAG_ASYNCMFT
+            | MFT_ENUM_FLAG_SYNCMFT
+            | MFT_ENUM_FLAG_LOCALMFT
+            | MFT_ENUM_FLAG_SORTANDFILTER;
+        crate::mf_h264::has_mft_for_codec(
+            MFT_CATEGORY_VIDEO_DECODER,
+            dec_flags,
+            Some(MF_VIDEO_FORMAT_HEVC),
+            Some(MFVideoFormat_AYUV),
+        )
+    };
+    if !has_ayuv_mft {
+        return false;
+    }
+
+    let dev: Option<ID3D11Device> = if let Some(s) = shared_d3d11 {
+        Some(s.device().clone())
+    } else {
+        unsafe {
+            let levels = [D3D_FEATURE_LEVEL_11_0];
+            let mut d = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                None,
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut d),
+                None,
+                None,
+            )
+            .ok()
+            .and(d)
+        }
+    };
+    let Some(dev) = dev else {
+        return false;
+    };
+    unsafe {
+        let Ok(vdev) = dev.cast::<ID3D11VideoDevice>() else {
+            return false;
+        };
+        let count = vdev.GetVideoDecoderProfileCount();
+        for idx in 0..count {
+            if let Ok(guid) = vdev.GetVideoDecoderProfile(idx) {
+                if guid == D3D11_DECODER_PROFILE_HEVC_VLD_MAIN444 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Phase 3B (R13) strict dual-end HEVC 4:4:4 gate:
+/// True 4:4:4 is activated ONLY when codec == HEVC AND BOTH Host NVENC and Viewer DXVA
+/// confirmed hardware 4:4:4 support!
+#[inline]
+pub fn negotiate_hevc_444(
+    codec: VideoCodecKind,
+    host_nvenc_444: bool,
+    viewer_hevc_444_decode: bool,
+) -> bool {
+    codec == VideoCodecKind::Hevc && host_nvenc_444 && viewer_hevc_444_decode
+}
+
+/// Phase 3B unified encoder factory:
+/// 1. When `prefer_hardware` and `shared_d3d11` is on an NVIDIA adapter (Optimus iGPU safely skipped!),
+///    attempts isolated Native NVENC (`nvEncodeAPI64.dll` ULL P1 + `<1ms` reconfigure + Intra-Refresh
+///    + optional negotiated True HEVC 4:4:4 + Spatial AQ) FIRST.
+/// 2. On ANY error (non-NVIDIA GPU, Optimus iGPU, missing DLL, session limit, AV1), falls back in
+///    **0ms** to Phase 3A Windows Media Foundation (`AV1 -> HEVC -> H.264`)!
+#[allow(clippy::too_many_arguments)]
+pub fn open_best_video_encoder_phase3b(
+    preferred: VideoCodecKind,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    prefer_hardware: bool,
+    shared_d3d11: Option<&ID3D11Device>,
+    allow_sw_fallback: bool,
+    enable_hevc_444: bool,
+    enable_intra_refresh: bool,
+    full_range_bt709: bool,
+) -> Result<(Box<dyn VideoEncoder>, u32)> {
+    // 1. Isolated Native NVENC attempt (NVIDIA D3D11 adapter only — R13 Optimus guard!)
+    if prefer_hardware && matches!(preferred, VideoCodecKind::Hevc | VideoCodecKind::H264) {
+        if let Some(dev) = shared_d3d11 {
+            if crate::nvenc::is_nvidia_d3d11_device(dev) {
+                let chroma = if enable_hevc_444 && preferred == VideoCodecKind::Hevc {
+                    crate::nvenc::NvencChromaMode::Yuv444
+                } else {
+                    crate::nvenc::NvencChromaMode::Yuv420
+                };
+                let opts = crate::nvenc::NvencEncoderOptions {
+                    codec: preferred,
+                    width,
+                    height,
+                    fps,
+                    bitrate_kbps,
+                    chroma,
+                    full_range_bt709,
+                    enable_intra_refresh,
+                    enable_spatial_aq: true,
+                };
+                match crate::nvenc::NvencEncoder::new_on_d3d11(dev, opts) {
+                    Ok(enc) => {
+                        let applied = enc.fps();
+                        return Ok((Box::new(enc), applied));
+                    }
+                    Err(e) => {
+                        // If 4:4:4 failed on older GPU, try NVENC 4:2:0 ULL before falling back to MF!
+                        if chroma == crate::nvenc::NvencChromaMode::Yuv444 {
+                            tracing::warn!(
+                                error = %e,
+                                "Native NVENC HEVC 4:4:4 unavailable; retrying NVENC ULL 4:2:0"
+                            );
+                            let mut opts420 = opts;
+                            opts420.chroma = crate::nvenc::NvencChromaMode::Yuv420;
+                            if let Ok(enc) = crate::nvenc::NvencEncoder::new_on_d3d11(dev, opts420) {
+                                let applied = enc.fps();
+                                return Ok((Box::new(enc), applied));
+                            }
+                        } else {
+                            tracing::info!(
+                                codec = preferred.label(),
+                                error = %e,
+                                "Native NVENC unavailable on this device; 0ms fallback to Phase 3A MF"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Universal 0ms fallback to Phase 3A Media Foundation (`AV1 -> HEVC -> H.264`, FPS ladder)
+    let mut fps_ladder = Vec::with_capacity(3);
+    fps_ladder.push(fps);
+    if fps > 120 {
+        fps_ladder.push(120);
+    }
+    if fps > 60 {
+        fps_ladder.push(60);
+    }
+    let chain: &[VideoCodecKind] = match preferred {
+        VideoCodecKind::Av1 => &[VideoCodecKind::Av1, VideoCodecKind::Hevc, VideoCodecKind::H264],
+        VideoCodecKind::Hevc => &[VideoCodecKind::Hevc, VideoCodecKind::H264],
+        VideoCodecKind::H264 => &[VideoCodecKind::H264],
+    };
+    let mut last_err = anyhow::anyhow!("no suitable video encoder found");
+    for &codec in chain {
+        for &candidate_fps in &fps_ladder {
+            let sw_ok = allow_sw_fallback && codec == VideoCodecKind::H264;
+            match MfH264Encoder::new_for_codec_opts(
+                codec,
+                width,
+                height,
+                candidate_fps,
+                bitrate_kbps,
+                prefer_hardware,
+                shared_d3d11,
+                sw_ok,
+            ) {
+                Ok(enc) => {
+                    let applied = enc.fps;
+                    return Ok((Box::new(enc), applied));
+                }
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+        }
+    }
+    Err(last_err)
 }
 
 /// Opens the highest-priority working `VideoEncoder` starting at `preferred` and gracefully falling back

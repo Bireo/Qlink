@@ -1340,6 +1340,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "qlink-media",
+ "qlink-proto",
  "tracing",
  "windows",
 ]

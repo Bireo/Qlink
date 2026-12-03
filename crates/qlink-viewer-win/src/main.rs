@@ -694,20 +694,25 @@ async fn main() -> Result<()> {
         w.set_latency_tracker(session_latency.clone());
         w.set_connection_status("正在加载桌面画面...");
     }
-    // Phase 1.1 + 1.2 + 1.4 + 3A.2: Advertise v2.2 capabilities & probed HW codecs (AV1 -> HEVC -> H.264) in `Hello`!
+    // Phase 1.1 + 1.2 + 1.4 + 3A.2 + 3B: Advertise v2.2 capabilities, probed HW codecs (AV1 -> HEVC -> H.264),
+    // and strictly verified DXVA HEVC 4:4:4 hardware decode gate (R13) in `Hello`!
     #[cfg(windows)]
-    let advertised_codecs: Vec<i32> = qlink_win_codec::codec::probe_supported_hw_decoders()
-        .into_iter()
-        .map(|c| c.to_wire_u8() as i32)
-        .collect();
+    let (advertised_codecs, hevc_444_hw_decode): (Vec<i32>, bool) = (
+        qlink_win_codec::codec::probe_supported_hw_decoders()
+            .into_iter()
+            .map(|c| c.to_wire_u8() as i32)
+            .collect(),
+        qlink_win_codec::codec::probe_hevc_444_hw_decode(shared_d3d11.as_ref()),
+    );
     #[cfg(not(windows))]
-    let advertised_codecs: Vec<i32> = vec![VideoCodec::H264 as i32];
+    let (advertised_codecs, hevc_444_hw_decode): (Vec<i32>, bool) =
+        (vec![VideoCodec::H264 as i32], false);
     let _ = session
         .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
             client_version: "2.2.0".into(),
             platform: "windows".into(),
             codecs: advertised_codecs,
-            supports_444: false,
+            supports_444: hevc_444_hw_decode,
             max_fps: 144,
             max_width: 3840,
             max_height: 2160,
@@ -715,7 +720,7 @@ async fn main() -> Result<()> {
             supports_hw_cursor_passthrough: true,
             supports_nv12_srv_shader: true,
             supports_fast_input_v2: true,
-            hevc_444_decode: false,
+            hevc_444_decode: hevc_444_hw_decode,
         }))
         .await;
     println!("============================================================");
