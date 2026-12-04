@@ -1046,13 +1046,43 @@ async fn main() -> Result<()> {
                             return;
                         }
                     };
+                    // Reorder by `seq` and conceal gaps: QUIC unreliable datagrams arrive out of
+                    // order and sometimes not at all. Playing them in arrival order reverses
+                    // syllables; dropping them leaves 20 ms holes that sound like clicks.
+                    let mut jb = qlink_media::audio_jitter::AudioJitterBuffer::new();
+                    let mut last_arrival: Option<(std::time::Instant, u32)> = None;
+                    let mut jitter_ms = 0.0f64;
                     while let Some(pkt) = audio_rx.blocking_recv() {
-                        if pkt.kind == qlink_proto::media::MEDIA_AUDIO_ADPCM
-                            && !muted_flag.load(std::sync::atomic::Ordering::Relaxed)
-                        {
-                            if let Some(pcm) = decode_stereo_adpcm(&pkt.payload) {
-                                let _ = player.write_samples(&pcm);
+                        if pkt.kind != qlink_proto::media::MEDIA_AUDIO_ADPCM {
+                            // MEDIA_AUDIO_OPUS (0x20) is defined and decodable in the protobuf
+                            // layer but nothing produces it yet. Say so instead of failing silently.
+                            tracing::debug!(kind = pkt.kind, "Ignoring non-ADPCM audio packet");
+                            continue;
+                        }
+                        let now = std::time::Instant::now();
+                        // Adaptive depth from inter-arrival jitter vs. the 48 kHz capture clock.
+                        // Comparing consecutive deltas cancels out any host/viewer clock drift.
+                        if let Some((prev_at, prev_ts)) = last_arrival {
+                            let arrival_ms = now.saturating_duration_since(prev_at).as_secs_f64() * 1000.0;
+                            let ts_ms = f64::from(pkt.timestamp_48k.wrapping_sub(prev_ts)) / 48.0;
+                            let dev = (arrival_ms - ts_ms).abs();
+                            if dev < 500.0 {
+                                jitter_ms = jitter_ms * 0.9 + dev * 0.1;
+                                jb.set_jitter(jitter_ms as f32);
                             }
+                        }
+                        last_arrival = Some((now, pkt.timestamp_48k));
+                        let Some(pcm) = decode_stereo_adpcm(&pkt.payload) else {
+                            continue;
+                        };
+                        // Always feed the buffer, even when muted: otherwise the next unmute
+                        // starts from a stale sequence number and smears the last frame.
+                        let playable = jb.push(pkt.seq, pcm, now);
+                        if muted_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                            continue;
+                        }
+                        for chunk in playable {
+                            let _ = player.write_samples(&chunk);
                         }
                     }
                 }

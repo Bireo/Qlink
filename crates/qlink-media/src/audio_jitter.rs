@@ -1,0 +1,175 @@
+//! Receiver-side jitter buffer and packet-loss concealment for the 20 ms audio stream.
+//!
+//! QUIC Unreliable Datagrams may arrive out of order or not at all. Playing them in
+//! arrival order reverses syllables; dropping them leaves 20 ms holes. This buffer
+//! reorders by `seq`, holds an adaptive depth of 20..120 ms, and fills a gap by
+//! repeating the previous frame with a short fade instead of digital silence —
+//! silence is what makes a lost packet audible as a click.
+
+use crate::audio::AUDIO_FRAME_SAMPLES;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+pub const FRAME_MS: u32 = 20;
+/// Interleaved stereo samples in one 20 ms frame (960 frames × 2 channels).
+pub const FRAME_SAMPLES: usize = AUDIO_FRAME_SAMPLES * 2;
+const MAX_FRAMES: usize = 8;
+/// A jump this large is a re-sync (session restart / u32 wrap), not loss.
+const RESYNC_GAP: u32 = 256;
+/// After this many consecutive concealed frames, jump to the newest frame instead of
+/// smearing the last one forever.
+const MAX_CONCEAL_RUN: u32 = 5;
+
+pub struct AudioJitterBuffer {
+    frames: BTreeMap<u32, Vec<i16>>,
+    /// `None` until the first frame has waited `depth`: only then do we know which
+    /// sequence number is the oldest of the opening burst.
+    next_seq: Option<u32>,
+    depth: Duration,
+    last_pcm: Vec<i16>,
+    first_push: Option<Instant>,
+    conceal_run: u32,
+}
+
+impl Default for AudioJitterBuffer {
+    fn default() -> Self {
+        Self {
+            frames: BTreeMap::new(),
+            next_seq: None,
+            depth: Duration::from_millis(u64::from(FRAME_MS)),
+            last_pcm: vec![0; FRAME_SAMPLES],
+            first_push: None,
+            conceal_run: 0,
+        }
+    }
+}
+
+impl AudioJitterBuffer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adaptive depth: one frame on a clean link, up to 120 ms when jitter demands it.
+    pub fn set_jitter(&mut self, jitter_ms: f32) {
+        let ms = ((jitter_ms * 2.0) as u64).clamp(u64::from(FRAME_MS), 120);
+        self.depth = Duration::from_millis(ms);
+    }
+
+    pub fn depth_ms(&self) -> u32 {
+        self.depth.as_millis() as u32
+    }
+
+    /// How many frames are currently held (diagnostics).
+    pub fn buffered(&self) -> usize {
+        self.frames.len()
+    }
+
+    fn conceal(&mut self) -> Vec<i16> {
+        // Repeat the last frame with a short fade so the seam is not a click.
+        // Digital silence is what makes a lost packet audible as a dropout.
+        let mut out = self.last_pcm.clone();
+        let ramp = 48usize.min(out.len() / 2);
+        for i in 0..ramp {
+            let g = 1.0 - (i as f32 / ramp as f32) * 0.25;
+            out[i * 2] = (out[i * 2] as f32 * g) as i16;
+            out[i * 2 + 1] = (out[i * 2 + 1] as f32 * g) as i16;
+        }
+        self.conceal_run = self.conceal_run.saturating_add(1);
+        out
+    }
+
+    /// Pushes one decoded frame; returns whatever became playable, in sequence order.
+    pub fn push(&mut self, seq: u32, pcm: Vec<i16>, now: Instant) -> Vec<Vec<i16>> {
+        self.first_push.get_or_insert(now);
+        if let Some(expect) = self.next_seq {
+            if seq.wrapping_sub(expect) >= RESYNC_GAP {
+                // u32 wrap or a huge jump: resync rather than stall audio forever.
+                self.next_seq = Some(seq);
+                self.frames.clear();
+                self.conceal_run = 0;
+            }
+        }
+        self.frames.entry(seq).or_insert(pcm);
+        self.conceal_run = 0;
+        while self.frames.len() > MAX_FRAMES {
+            let Some(k) = self.frames.keys().next().copied() else {
+                break;
+            };
+            self.frames.remove(&k);
+        }
+        self.drain_ready(now)
+    }
+
+    /// Releases every frame that has waited at least `depth`, concealing gaps.
+    pub fn drain_ready(&mut self, now: Instant) -> Vec<Vec<i16>> {
+        let mut out = Vec::new();
+        if self.next_seq.is_none() {
+            let Some(started) = self.first_push else {
+                return out;
+            };
+            if now.saturating_duration_since(started) < self.depth {
+                return out;
+            }
+            // The opening burst has settled: the oldest buffered sequence is the start.
+            let Some(&lowest) = self.frames.keys().next() else {
+                return out;
+            };
+            self.next_seq = Some(lowest);
+        }
+        loop {
+            let Some(expect) = self.next_seq else {
+                break;
+            };
+            if let Some(pcm) = self.frames.remove(&expect) {
+                self.last_pcm = pcm.clone();
+                out.push(pcm);
+                self.next_seq = Some(expect.wrapping_add(1));
+                continue;
+            }
+            // Gap: only conceal once the newest buffered frame has waited past `depth`.
+            let Some((&newest, _)) = self.frames.iter().next_back() else {
+                break;
+            };
+            let waited = u64::from(newest.wrapping_sub(expect)) * u64::from(FRAME_MS);
+            if Duration::from_millis(waited) < self.depth {
+                break;
+            }
+            if self.conceal_run >= MAX_CONCEAL_RUN {
+                // Long outage: jump to the newest frame instead of smearing the last one.
+                self.next_seq = Some(newest);
+                self.conceal_run = 0;
+                continue;
+            }
+            out.push(self.conceal());
+            self.next_seq = Some(expect.wrapping_add(1));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn depth_is_never_below_one_frame() {
+        let mut jb = AudioJitterBuffer::new();
+        jb.set_jitter(-5.0);
+        assert_eq!(jb.depth_ms(), FRAME_MS);
+    }
+
+    #[test]
+    fn concealment_repeats_the_last_frame_instead_of_silence() {
+        let mut jb = AudioJitterBuffer::new();
+        let t0 = Instant::now();
+        let mut out = jb.push(1, vec![1000; FRAME_SAMPLES], t0);
+        out.extend(jb.drain_ready(t0 + Duration::from_millis(40)));
+        // seq 2 never arrives; seq 3 does.
+        out.extend(jb.push(3, vec![3000; FRAME_SAMPLES], t0 + Duration::from_millis(50)));
+        out.extend(jb.drain_ready(t0 + Duration::from_millis(200)));
+        assert_eq!(out.len(), 3, "1 + concealed gap + 3");
+        assert_eq!(out[0][0], 1000);
+        assert_ne!(out[1][0], 0, "concealment must not be digital silence");
+        assert_eq!(out[2][0], 3000);
+    }
+}
