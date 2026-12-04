@@ -557,6 +557,12 @@ impl FecDecoder {
         let newest_deferred = self.deferred_p_frames.keys().next_back().copied();
         let grace = self.reorder_grace;
         let kf_expire = self.keyframe_expire_limit();
+        // A keyframe is paced out at wire rate and may legitimately occupy the chain for up to
+        // `KEYFRAME_EXPIRE`. While it is still assembling, every P-frame behind it is unusable
+        // anyway, so their loss budget must NOT collapse to the short reorder grace just because
+        // a newer frame already completed -- that premature break would discard all deferred
+        // P-frames and turn a slow-but-healthy keyframe into an IDR storm.
+        let keyframe_in_flight = self.pending.values().any(|a| a.meta.is_keyframe());
         let expired: Vec<(u32, bool)> = self
             .pending
             .iter()
@@ -564,7 +570,7 @@ impl FecDecoder {
                 let is_kf = a.meta.is_keyframe();
                 let limit = if is_kf {
                     kf_expire
-                } else if newest_deferred.is_some_and(|d| d > id) {
+                } else if !keyframe_in_flight && newest_deferred.is_some_and(|d| d > id) {
                     self.pframe_effective_grace(a)
                 } else {
                     FRAME_EXPIRE
