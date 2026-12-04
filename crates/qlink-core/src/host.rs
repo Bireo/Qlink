@@ -265,7 +265,7 @@ impl HostVideoSender {
         if (!meta.keyframe && queued > limit) || (meta.keyframe && queued > keyframe_limit) {
             return Ok(0);
         }
-        let base_ratio = *self.fec_ratio.lock().unwrap();
+        let base_ratio = *self.fec_ratio.lock().unwrap_or_else(|e| e.into_inner());
         let ratio = if meta.keyframe {
             if self.route == RouteKind::LanDirect && base_ratio < 0.01 {
                 // Clean LAN: lightweight 8% IDR FEC cuts keyframe encode & transmit time by ~3-5ms
@@ -526,7 +526,7 @@ impl HostPeer {
         meta: FrameMeta,
         v2: FrameTelemetryV2,
     ) -> Result<usize> {
-        let base_ratio = *self.fec_ratio.lock().unwrap();
+        let base_ratio = *self.fec_ratio.lock().unwrap_or_else(|e| e.into_inner());
         let ratio = if meta.keyframe {
             base_ratio.max(0.18)
         } else {
@@ -621,7 +621,10 @@ impl HostPeer {
             route == RouteKind::LanDirect,
             route != RouteKind::RelayBackup,
         );
-        let mut g = self.governor.lock().unwrap();
+        // A poisoned lock only means some worker panicked mid-update. The Governor is a
+        // heuristic controller that re-syncs from `current_kbps` below, so recovering the
+        // inner state is strictly better than taking the whole session down with it.
+        let mut g = self.governor.lock().unwrap_or_else(|e| e.into_inner());
         g.sync_current(current_kbps);
         let decision = g.observe(
             loss_percent,
@@ -634,7 +637,7 @@ impl HostPeer {
             Instant::now(),
         );
         drop(g);
-        *self.fec_ratio.lock().unwrap() = decision.fec_parity_ratio;
+        *self.fec_ratio.lock().unwrap_or_else(|e| e.into_inner()) = decision.fec_parity_ratio;
         decision
     }
 
@@ -702,7 +705,11 @@ async fn run_host_once(
         match evt {
             SignalClientEvent::Disconnected => return Err(anyhow!("signaling closed")),
             SignalClientEvent::WsRelayDatagram { session_id, data } => {
-                let tx_opt = ws_relays.lock().unwrap().get(&session_id).cloned();
+                let tx_opt = ws_relays
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&session_id)
+                    .cloned();
                 if let Some(tx) = tx_opt {
                     let _ = tx.try_send(data);
                 }
@@ -864,7 +871,7 @@ async fn accept_peer_session(
         }));
         ws_relays
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(req.session_id.clone(), mux_handle.ws_inbound_sender());
         ws_relay_guard = Some(WsRelayCleanupGuard {
             ws_relays: ws_relays.clone(),
