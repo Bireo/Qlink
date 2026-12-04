@@ -821,6 +821,7 @@ async fn main() -> Result<()> {
                 qlink_proto::control::SessionRole::Controller as i32
             },
             sender_name: sender_display_name,
+            supports_opus_audio: true,
         }))
         .await;
     println!("============================================================");
@@ -1050,16 +1051,31 @@ async fn main() -> Result<()> {
                     // order and sometimes not at all. Playing them in arrival order reverses
                     // syllables; dropping them leaves 20 ms holes that sound like clicks.
                     let mut jb = qlink_media::audio_jitter::AudioJitterBuffer::new();
+                    let mut opus_dec = qlink_media::audio::OpusStereoDecoder::new().ok();
+                    let mut opus_fec = qlink_media::audio::AudioXorFecDecoder::new();
                     let mut last_arrival: Option<(std::time::Instant, u32)> = None;
                     let mut jitter_ms = 0.0f64;
                     while let Some(pkt) = audio_rx.blocking_recv() {
-                        if pkt.kind != qlink_proto::media::MEDIA_AUDIO_ADPCM {
-                            // MEDIA_AUDIO_OPUS (0x20) is defined and decodable in the protobuf
-                            // layer but nothing produces it yet. Say so instead of failing silently.
-                            tracing::debug!(kind = pkt.kind, "Ignoring non-ADPCM audio packet");
+                        let now = std::time::Instant::now();
+                        if pkt.kind == qlink_proto::media::MEDIA_AUDIO_OPUS_FEC {
+                            if let Some((rec_seq, rec_payload)) = opus_fec.push_parity(&pkt.payload) {
+                                if let Some(pcm) = opus_dec.as_mut().and_then(|d| d.decode_packet(&rec_payload)) {
+                                    let playable = jb.push(rec_seq, pcm, now);
+                                    if !muted_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                                        for chunk in playable {
+                                            let _ = player.write_samples(&chunk);
+                                        }
+                                    }
+                                }
+                            }
                             continue;
                         }
-                        let now = std::time::Instant::now();
+                        if pkt.kind != qlink_proto::media::MEDIA_AUDIO_OPUS
+                            && pkt.kind != qlink_proto::media::MEDIA_AUDIO_ADPCM
+                        {
+                            tracing::debug!(kind = pkt.kind, "Ignoring unsupported audio packet");
+                            continue;
+                        }
                         // Adaptive depth from inter-arrival jitter vs. the 48 kHz capture clock.
                         // Comparing consecutive deltas cancels out any host/viewer clock drift.
                         if let Some((prev_at, prev_ts)) = last_arrival {
@@ -1072,17 +1088,29 @@ async fn main() -> Result<()> {
                             }
                         }
                         last_arrival = Some((now, pkt.timestamp_48k));
-                        let Some(pcm) = decode_stereo_adpcm(&pkt.payload) else {
-                            continue;
-                        };
-                        // Always feed the buffer, even when muted: otherwise the next unmute
-                        // starts from a stale sequence number and smears the last frame.
-                        let playable = jb.push(pkt.seq, pcm, now);
-                        if muted_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                            continue;
+                        let mut decoded_frames: Vec<(u32, Vec<i16>)> = Vec::with_capacity(2);
+                        if pkt.kind == qlink_proto::media::MEDIA_AUDIO_OPUS {
+                            if let Some((rec_seq, rec_payload)) = opus_fec.push_data(pkt.seq, &pkt.payload) {
+                                if let Some(rec_pcm) = opus_dec.as_mut().and_then(|d| d.decode_packet(&rec_payload)) {
+                                    decoded_frames.push((rec_seq, rec_pcm));
+                                }
+                            }
+                            if let Some(pcm) = opus_dec.as_mut().and_then(|d| d.decode_packet(&pkt.payload)) {
+                                decoded_frames.push((pkt.seq, pcm));
+                            }
+                        } else if let Some(pcm) = decode_stereo_adpcm(&pkt.payload) {
+                            decoded_frames.push((pkt.seq, pcm));
                         }
-                        for chunk in playable {
-                            let _ = player.write_samples(&chunk);
+                        for (seq, pcm) in decoded_frames {
+                            // Always feed the buffer, even when muted: otherwise the next unmute
+                            // starts from a stale sequence number and smears the last frame.
+                            let playable = jb.push(seq, pcm, now);
+                            if muted_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                                continue;
+                            }
+                            for chunk in playable {
+                                let _ = player.write_samples(&chunk);
+                            }
                         }
                     }
                 }

@@ -190,6 +190,274 @@ pub fn decode_stereo_adpcm(packet: &[u8]) -> Option<Vec<i16>> {
     Some(out)
 }
 
+/// Target bitrate for stereo 48kHz Opus desktop audio (~96 kbps = ~240 bytes / 20ms frame).
+pub const OPUS_TARGET_BITRATE_BPS: i32 = 96_000;
+/// Maximum Opus packet payload size per 20ms frame (fits easily inside a single QUIC datagram).
+pub const OPUS_MAX_PACKET_BYTES: usize = 640;
+/// Number of consecutive Opus packets protected by one 0-RTT XOR-parity FEC datagram (+25% overhead).
+pub const AUDIO_FEC_GROUP_SIZE: usize = 4;
+
+/// Pure-Rust 48kHz stereo Opus encoder (~96 kbps, low-latency, in-band FEC enabled, zero C/C++ deps).
+pub struct OpusStereoEncoder {
+    encoder: mousiki::Encoder,
+    out_buf: [u8; OPUS_MAX_PACKET_BYTES],
+}
+
+impl OpusStereoEncoder {
+    pub fn new() -> Result<Self, String> {
+        let mut encoder = mousiki::Encoder::new(
+            AUDIO_SAMPLE_RATE,
+            mousiki::Channels::Stereo,
+            mousiki::Application::Voip,
+        )
+        .map_err(|e| format!("Opus encoder init failed: {e:?}"))?;
+        let _ = encoder.set_bitrate(mousiki::Bitrate::Bits(OPUS_TARGET_BITRATE_BPS));
+        let _ = encoder.set_max_bandwidth(mousiki::Bandwidth::Fullband);
+        let _ = encoder.set_complexity(5);
+        let _ = encoder.set_inband_fec(true);
+        let _ = encoder.set_packet_loss_perc(10);
+        Ok(Self {
+            encoder,
+            out_buf: [0u8; OPUS_MAX_PACKET_BYTES],
+        })
+    }
+
+    /// Encodes one interleaved stereo 20ms PCM frame (960 frames = 1920 i16 samples) into Opus bytes.
+    pub fn encode_packet(&mut self, stereo_pcm: &[i16]) -> Option<Vec<u8>> {
+        if stereo_pcm.len() != AUDIO_FRAME_SAMPLES * 2 {
+            return None;
+        }
+        let len = self.encoder.encode(stereo_pcm, &mut self.out_buf).ok()?;
+        if len == 0 {
+            return None;
+        }
+        Some(self.out_buf[..len].to_vec())
+    }
+
+    pub fn reset(&mut self) {
+        let _ = self.encoder.reset_state();
+    }
+}
+
+/// Pure-Rust 48kHz stereo Opus decoder with in-band FEC and native PLC support.
+pub struct OpusStereoDecoder {
+    decoder: mousiki::Decoder,
+}
+
+impl OpusStereoDecoder {
+    pub fn new() -> Result<Self, String> {
+        let decoder = mousiki::Decoder::new(AUDIO_SAMPLE_RATE, mousiki::Channels::Stereo)
+            .map_err(|e| format!("Opus decoder init failed: {e:?}"))?;
+        Ok(Self { decoder })
+    }
+
+    /// Decodes one 20ms stereo Opus packet into 1920 interleaved i16 samples.
+    pub fn decode_packet(&mut self, packet: &[u8]) -> Option<Vec<i16>> {
+        if packet.is_empty() {
+            return None;
+        }
+        let mut pcm = vec![0i16; AUDIO_FRAME_SAMPLES * 2];
+        let samples_per_ch = self.decoder.decode(packet, &mut pcm, false).ok()?;
+        pcm.truncate(samples_per_ch * 2);
+        Some(pcm)
+    }
+
+    /// Recovers a lost frame using Opus in-band FEC carried inside the *next* received packet.
+    pub fn decode_inband_fec(&mut self, next_packet: &[u8]) -> Option<Vec<i16>> {
+        if next_packet.is_empty() {
+            return None;
+        }
+        let mut pcm = vec![0i16; AUDIO_FRAME_SAMPLES * 2];
+        let samples_per_ch = self.decoder.decode(next_packet, &mut pcm, true).ok()?;
+        pcm.truncate(samples_per_ch * 2);
+        Some(pcm)
+    }
+
+    /// Synthesizes one 20ms stereo PLC frame when a packet is lost and unrecoverable via FEC.
+    pub fn conceal(&mut self) -> Option<Vec<i16>> {
+        let mut pcm = vec![0i16; AUDIO_FRAME_SAMPLES * 2];
+        let samples_per_ch = self.decoder.conceal(&mut pcm).ok()?;
+        pcm.truncate(samples_per_ch * 2);
+        Some(pcm)
+    }
+}
+
+/// Wire header size for `MEDIA_AUDIO_OPUS_FEC` (`0x28`):
+/// `[0..4] base_seq (u32 BE) | [4] group_len (u8) | [5..7] xor_len (u16 BE) | [7..] xor_payload`
+const AUDIO_FEC_HEADER_LEN: usize = 7;
+
+/// Lightweight 0-RTT XOR-parity FEC encoder for Opus audio datagrams.
+///
+/// Emits 1 parity packet per `AUDIO_FEC_GROUP_SIZE` (4) contiguous packets (+25% bandwidth -> ~120 kbps
+/// total vs 387 kbps ADPCM), recovering any single lost Opus packet in 0 RTT bit-for-bit.
+#[derive(Default)]
+pub struct AudioXorFecEncoder {
+    base_seq: Option<u32>,
+    count: u8,
+    xor_len: u16,
+    xor_buf: Vec<u8>,
+}
+
+impl AudioXorFecEncoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.base_seq = None;
+        self.count = 0;
+        self.xor_len = 0;
+        self.xor_buf.clear();
+    }
+
+    /// Feeds one encoded Opus packet `(seq, payload)`. Returns `Some(fec_payload)` once a group of
+    /// `AUDIO_FEC_GROUP_SIZE` contiguous packets completes.
+    pub fn push(&mut self, seq: u32, payload: &[u8]) -> Option<Vec<u8>> {
+        if payload.len() > u16::MAX as usize {
+            self.reset();
+            return None;
+        }
+        let expected_seq = self.base_seq.map(|b| b.wrapping_add(u32::from(self.count)));
+        if expected_seq != Some(seq) {
+            self.reset();
+            self.base_seq = Some(seq);
+        }
+        let plen = payload.len() as u16;
+        self.xor_len ^= plen;
+        if self.xor_buf.len() < payload.len() {
+            self.xor_buf.resize(payload.len(), 0);
+        }
+        for (dst, &src) in self.xor_buf.iter_mut().zip(payload.iter()) {
+            *dst ^= src;
+        }
+        self.count += 1;
+
+        if usize::from(self.count) >= AUDIO_FEC_GROUP_SIZE {
+            let base = self.base_seq?;
+            let mut out = Vec::with_capacity(AUDIO_FEC_HEADER_LEN + self.xor_buf.len());
+            out.extend_from_slice(&base.to_be_bytes());
+            out.push(self.count);
+            out.extend_from_slice(&self.xor_len.to_be_bytes());
+            out.extend_from_slice(&self.xor_buf);
+            self.reset();
+            return Some(out);
+        }
+        None
+    }
+}
+
+/// 0-RTT XOR-parity FEC decoder for Opus audio datagrams.
+#[derive(Default)]
+pub struct AudioXorFecDecoder {
+    /// Recent received raw Opus packets keyed by `seq` (bounded to last 32 packets).
+    recent: std::collections::BTreeMap<u32, Vec<u8>>,
+    /// Pending parity groups awaiting at most 1 more data packet, keyed by `base_seq`.
+    parity: std::collections::BTreeMap<u32, (u8, u16, Vec<u8>)>,
+}
+
+impl AudioXorFecDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a received raw Opus data packet and returns any missing `(seq, recovered_payload)`
+    /// that can now be reconstructed from a buffered parity packet.
+    pub fn push_data(&mut self, seq: u32, payload: &[u8]) -> Option<(u32, Vec<u8>)> {
+        self.recent.entry(seq).or_insert_with(|| payload.to_vec());
+        while self.recent.len() > 32 {
+            let Some(&oldest) = self.recent.keys().next() else {
+                break;
+            };
+            self.recent.remove(&oldest);
+        }
+        self.try_recover_any()
+    }
+
+    /// Feeds one `MEDIA_AUDIO_OPUS_FEC` (`0x28`) parity payload and immediately attempts 0-RTT recovery.
+    pub fn push_parity(&mut self, fec_payload: &[u8]) -> Option<(u32, Vec<u8>)> {
+        if fec_payload.len() < AUDIO_FEC_HEADER_LEN {
+            return None;
+        }
+        let base_seq = u32::from_be_bytes([
+            fec_payload[0],
+            fec_payload[1],
+            fec_payload[2],
+            fec_payload[3],
+        ]);
+        let group_len = fec_payload[4];
+        if group_len == 0 || usize::from(group_len) > 8 {
+            return None;
+        }
+        let xor_len = u16::from_be_bytes([fec_payload[5], fec_payload[6]]);
+        let xor_bytes = fec_payload[AUDIO_FEC_HEADER_LEN..].to_vec();
+        self.parity.insert(base_seq, (group_len, xor_len, xor_bytes));
+        while self.parity.len() > 8 {
+            let Some(&oldest) = self.parity.keys().next() else {
+                break;
+            };
+            self.parity.remove(&oldest);
+        }
+        self.try_recover_any()
+    }
+
+    fn try_recover_any(&mut self) -> Option<(u32, Vec<u8>)> {
+        let mut resolved_base: Option<u32> = None;
+        let mut recovered: Option<(u32, Vec<u8>)> = None;
+
+        for (&base, (group_len, xor_len, xor_bytes)) in &self.parity {
+            let mut missing_seq: Option<u32> = None;
+            let mut missing_count = 0u8;
+            for offset in 0..*group_len {
+                let s = base.wrapping_add(u32::from(offset));
+                if !self.recent.contains_key(&s) {
+                    missing_seq = Some(s);
+                    missing_count += 1;
+                }
+            }
+            if missing_count == 0 {
+                // Group already complete without FEC; retire parity entry.
+                resolved_base = Some(base);
+                break;
+            }
+            if missing_count == 1 {
+                let target_seq = missing_seq?;
+                let mut rec_len = *xor_len;
+                let mut rec = xor_bytes.clone();
+                for offset in 0..*group_len {
+                    let s = base.wrapping_add(u32::from(offset));
+                    if s == target_seq {
+                        continue;
+                    }
+                    if let Some(pkt) = self.recent.get(&s) {
+                        rec_len ^= pkt.len() as u16;
+                        if rec.len() < pkt.len() {
+                            rec.resize(pkt.len(), 0);
+                        }
+                        for (dst, &src) in rec.iter_mut().zip(pkt.iter()) {
+                            *dst ^= src;
+                        }
+                    }
+                }
+                let final_len = usize::from(rec_len);
+                if final_len > 0 && final_len <= rec.len() {
+                    rec.truncate(final_len);
+                    recovered = Some((target_seq, rec));
+                }
+                resolved_base = Some(base);
+                break;
+            }
+        }
+
+        if let Some(base) = resolved_base {
+            self.parity.remove(&base);
+        }
+        if let Some((seq, ref payload)) = recovered {
+            self.recent.entry(seq).or_insert_with(|| payload.clone());
+        }
+        recovered
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,5 +540,75 @@ mod tests {
             "packet boundary RMS error too high (slope-overload click): {}",
             boundary_mse.sqrt()
         );
+    }
+
+    #[test]
+    fn opus_96kbps_cuts_bandwidth_by_over_65pct_and_roundtrips_cleanly() {
+        let mut enc = OpusStereoEncoder::new().expect("opus encoder");
+        let mut dec = OpusStereoDecoder::new().expect("opus decoder");
+        let mut total_bytes = 0usize;
+        for f in 0..10usize {
+            let mut pcm = Vec::with_capacity(AUDIO_FRAME_SAMPLES * 2);
+            for i in 0..AUDIO_FRAME_SAMPLES {
+                let sample_idx = f * AUDIO_FRAME_SAMPLES + i;
+                let t = sample_idx as f32 / AUDIO_SAMPLE_RATE as f32;
+                let l = ((t * 440.0 * std::f32::consts::TAU).sin() * 18_000.0) as i16;
+                let r = ((t * 880.0 * std::f32::consts::TAU).sin() * 14_000.0) as i16;
+                pcm.push(l);
+                pcm.push(r);
+            }
+            let pkt = enc.encode_packet(&pcm).expect("opus encode");
+            assert!(
+                pkt.len() < 400,
+                "96kbps 20ms Opus packet should be ~240B (far below 968B ADPCM), got {}B",
+                pkt.len()
+            );
+            total_bytes += pkt.len();
+            let out = dec.decode_packet(&pkt).expect("opus decode");
+            assert_eq!(out.len(), AUDIO_FRAME_SAMPLES * 2);
+        }
+        let avg_bytes = total_bytes / 10;
+        assert!(
+            avg_bytes < 320,
+            "average 96kbps Opus frame must stay well below 320B (got {avg_bytes}B vs 968B ADPCM)"
+        );
+    }
+
+    #[test]
+    fn audio_xor_fec_recovers_any_single_lost_opus_packet_in_zero_rtt() {
+        let mut enc = OpusStereoEncoder::new().expect("opus encoder");
+        let mut dec = OpusStereoDecoder::new().expect("opus decoder");
+        let mut fec_enc = AudioXorFecEncoder::new();
+        let mut fec_dec = AudioXorFecDecoder::new();
+
+        let mut packets = Vec::new();
+        let mut parity_pkt = None;
+        for seq in 10..14u32 {
+            let mut pcm = Vec::with_capacity(AUDIO_FRAME_SAMPLES * 2);
+            for i in 0..AUDIO_FRAME_SAMPLES {
+                let t = ((seq as usize) * AUDIO_FRAME_SAMPLES + i) as f32 / AUDIO_SAMPLE_RATE as f32;
+                let s = ((t * 660.0 * std::f32::consts::TAU).sin() * 16_000.0) as i16;
+                pcm.push(s);
+                pcm.push(s / 2);
+            }
+            let pkt = enc.encode_packet(&pcm).expect("opus encode");
+            if let Some(p) = fec_enc.push(seq, &pkt) {
+                parity_pkt = Some(p);
+            }
+            packets.push((seq, pkt));
+        }
+        let parity = parity_pkt.expect("4-packet group must emit XOR parity");
+
+        // Drop seq 12 in flight; feed seq 10, 11, 13 + parity -> must recover seq 12 bit-for-bit!
+        assert!(fec_dec.push_data(10, &packets[0].1).is_none());
+        assert!(fec_dec.push_data(11, &packets[1].1).is_none());
+        assert!(fec_dec.push_data(13, &packets[3].1).is_none());
+        let (rec_seq, rec_payload) = fec_dec
+            .push_parity(&parity)
+            .expect("XOR-FEC must recover missing packet in 0 RTT");
+        assert_eq!(rec_seq, 12);
+        assert_eq!(rec_payload, packets[2].1, "recovered Opus bytes must match bit-for-bit");
+        let decoded = dec.decode_packet(&rec_payload).expect("recovered Opus must decode");
+        assert_eq!(decoded.len(), AUDIO_FRAME_SAMPLES * 2);
     }
 }

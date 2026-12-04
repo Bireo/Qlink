@@ -1001,12 +1001,13 @@ async fn serve_peer(
     // (4 slots absorb brief encode/network bursts without triggering false IDR storms while
     // keyframes still supersede stale frames immediately).
     let (video_q_tx, mut video_q_rx) = qlink_media::pipeline::frame_queue::<EncodedUnit>(4);
-    let (audio_tx, mut audio_rx) = mpsc::channel::<(u32, u32, Vec<u8>)>(16);
+    let (audio_tx, mut audio_rx) = mpsc::channel::<(u8, u32, u32, Vec<u8>)>(24);
     let mut fast_mouse_rx = peer.take_fast_mouse_rx();
     let mut fast_input_rx = peer.take_fast_input_rx();
     let force_idr_flag = Arc::new(AtomicBool::new(true));
     // v2.2 capability negotiation flags (updated upon receiving Viewer `Hello`):
     let peer_protocol_v2 = Arc::new(AtomicBool::new(false));
+    let peer_supports_opus = Arc::new(AtomicBool::new(false));
     let peer_hw_cursor_passthrough = Arc::new(AtomicBool::new(false));
     let hw_cursor_omitted_active = Arc::new(AtomicBool::new(false));
     let resend_cursor_flag = Arc::new(AtomicBool::new(false));
@@ -1139,14 +1140,15 @@ async fn serve_peer(
         );
     });
 
-    // Dedicated OS thread for WASAPI Loopback desktop audio capture (48kHz stereo IMA-ADPCM)
+    // Dedicated OS thread for WASAPI Loopback desktop audio capture (Opus 96kbps + XOR-FEC when negotiated, ADPCM fallback)
     if cfg.audio_enabled {
         let audio_stop = stop.clone();
+        let audio_opus = peer_supports_opus.clone();
         std::thread::spawn(move || {
             #[cfg(windows)]
-            run_win_audio_loop(audio_tx, audio_stop);
+            run_win_audio_loop(audio_tx, audio_stop, audio_opus);
             #[cfg(not(windows))]
-            let _ = (audio_tx, audio_stop);
+            let _ = (audio_tx, audio_stop, audio_opus);
         });
     } else {
         drop(audio_tx);
@@ -1305,16 +1307,11 @@ async fn serve_peer(
     let audio_sender = peer.audio_sender();
     let audio_stop_tx = stop.clone();
     let audio_tx_task = tokio::spawn(async move {
-        while let Some((aseq, ats, apayload)) = audio_rx.recv().await {
+        while let Some((akind, aseq, ats, apayload)) = audio_rx.recv().await {
             if audio_stop_tx.load(Ordering::Acquire) {
                 break;
             }
-            let _ = audio_sender.send_audio_packet(
-                qlink_proto::media::MEDIA_AUDIO_ADPCM,
-                aseq,
-                ats,
-                &apayload,
-            );
+            let _ = audio_sender.send_audio_packet(akind, aseq, ats, &apayload);
         }
     });
 
@@ -1516,6 +1513,7 @@ async fn serve_peer(
                         let prev_444 = peer_hevc_444_decode.swap(want_444, Ordering::AcqRel);
                         peer_hw_cursor_passthrough
                             .store(v2 && h.supports_hw_cursor_passthrough, Ordering::Release);
+                        peer_supports_opus.store(h.supports_opus_audio, Ordering::Release);
                         if v2 && h.supports_hw_cursor_passthrough {
                             resend_cursor_flag.store(true, Ordering::Release);
                         }
@@ -3490,8 +3488,15 @@ fn run_win_capture_encode_loop(
 }
 
 #[cfg(windows)]
-fn run_win_audio_loop(tx: mpsc::Sender<(u32, u32, Vec<u8>)>, stop: Arc<AtomicBool>) {
-    use qlink_win_codec::audio::{StereoAdpcmEncoder, WasapiLoopback, AUDIO_FRAME_SAMPLES};
+fn run_win_audio_loop(
+    tx: mpsc::Sender<(u8, u32, u32, Vec<u8>)>,
+    stop: Arc<AtomicBool>,
+    use_opus: Arc<AtomicBool>,
+) {
+    use qlink_win_codec::audio::{
+        AudioXorFecEncoder, OpusStereoEncoder, StereoAdpcmEncoder, WasapiLoopback,
+        AUDIO_FRAME_SAMPLES,
+    };
     let loopback = match WasapiLoopback::open() {
         Ok(l) => l,
         Err(e) => {
@@ -3502,6 +3507,8 @@ fn run_win_audio_loop(tx: mpsc::Sender<(u32, u32, Vec<u8>)>, stop: Arc<AtomicBoo
     let frame_i16 = AUDIO_FRAME_SAMPLES * 2;
     let mut pcm_accum: Vec<i16> = Vec::with_capacity(frame_i16 * 4);
     let mut adpcm = StereoAdpcmEncoder::new();
+    let mut opus = OpusStereoEncoder::new().ok();
+    let mut opus_fec = AudioXorFecEncoder::new();
     let mut seq = 1u32;
     let mut ts_48k = 0u32;
     let mut silent_tail_frames = 0u32;
@@ -3523,10 +3530,49 @@ fn run_win_audio_loop(tx: mpsc::Sender<(u32, u32, Vec<u8>)>, stop: Arc<AtomicBoo
                 silent_tail_frames = 0;
             }
             if silent_tail_frames <= 6 {
-                let encoded = adpcm.encode_packet(&chunk);
-                let _ = tx.try_send((seq, ts_48k, encoded));
+                if use_opus.load(Ordering::Acquire) {
+                    if let Some(ref mut enc) = opus {
+                        if let Some(encoded) = enc.encode_packet(&chunk) {
+                            let fec_pkt = opus_fec.push(seq, &encoded);
+                            let _ = tx.try_send((
+                                qlink_proto::media::MEDIA_AUDIO_OPUS,
+                                seq,
+                                ts_48k,
+                                encoded,
+                            ));
+                            if let Some(parity) = fec_pkt {
+                                let _ = tx.try_send((
+                                    qlink_proto::media::MEDIA_AUDIO_OPUS_FEC,
+                                    seq,
+                                    ts_48k,
+                                    parity,
+                                ));
+                            }
+                        }
+                    } else {
+                        let encoded = adpcm.encode_packet(&chunk);
+                        let _ = tx.try_send((
+                            qlink_proto::media::MEDIA_AUDIO_ADPCM,
+                            seq,
+                            ts_48k,
+                            encoded,
+                        ));
+                    }
+                } else {
+                    let encoded = adpcm.encode_packet(&chunk);
+                    let _ = tx.try_send((
+                        qlink_proto::media::MEDIA_AUDIO_ADPCM,
+                        seq,
+                        ts_48k,
+                        encoded,
+                    ));
+                }
             } else {
                 adpcm.reset();
+                if let Some(ref mut enc) = opus {
+                    enc.reset();
+                }
+                opus_fec.reset();
             }
             seq = seq.wrapping_add(1);
             ts_48k = ts_48k.wrapping_add(AUDIO_FRAME_SAMPLES as u32);

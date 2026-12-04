@@ -232,6 +232,7 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
         hevc_444_decode: true,
         requested_role: SessionRole::Controller as i32,
         sender_name: "StressController".into(),
+        supports_opus_audio: false,
     }))
     .await
     .unwrap();
@@ -302,6 +303,7 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
             hevc_444_decode: false,
             requested_role: SessionRole::Controller as i32,
             sender_name: format!("Viewer-{idx}"),
+            supports_opus_audio: false,
         }))
         .await
         .unwrap();

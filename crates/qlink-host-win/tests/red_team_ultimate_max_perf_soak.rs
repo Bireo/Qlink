@@ -229,6 +229,7 @@ async fn red_team_ultimate_max_perf_7peer_endurance_handle_memory_and_viewer_bin
         hevc_444_decode: true,
         requested_role: SessionRole::Controller as i32,
         sender_name: "RedTeamController".into(),
+        supports_opus_audio: false,
     }))
     .await
     .unwrap();
@@ -382,6 +383,7 @@ async fn red_team_ultimate_max_perf_7peer_endurance_handle_memory_and_viewer_bin
             hevc_444_decode: false,
             requested_role: SessionRole::Controller as i32, // maliciously ask for Controller
             sender_name: format!("StormViewer-{idx}"),
+            supports_opus_audio: false,
         }))
         .await
         .unwrap();

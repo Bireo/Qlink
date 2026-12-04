@@ -54,6 +54,9 @@ pub struct Hello {
     /// Human-readable sender display name (shown on physical screen popups/annotations to prevent phishing).
     #[prost(string, tag = "14")]
     pub sender_name: String,
+    /// Viewer supports 48kHz stereo Opus (`0x20`) + XOR-FEC (`0x28`) desktop audio (~96 kbps vs 387 kbps ADPCM).
+    #[prost(bool, tag = "15")]
+    pub supports_opus_audio: bool,
 }
 
 /// Reserved. Every field of a capture reconfiguration currently travels as an
