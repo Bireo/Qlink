@@ -958,6 +958,37 @@ pub async fn race_free_first_with_assist(
     p2p_grace: Duration,
     local_nat: NatType,
 ) -> Result<WonPath> {
+    race_free_first_with_policy(
+        mux,
+        probe_rx,
+        probe_key,
+        remote_candidates,
+        relay_grant,
+        force_relay,
+        relay_assist,
+        true,
+        p2p_grace,
+        local_nat,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn race_free_first_with_policy(
+    mux: &MuxHandle,
+    probe_rx: &mut mpsc::Receiver<DemuxPacket>,
+    probe_key: [u8; 32],
+    remote_candidates: &[Candidate],
+    relay_grant: Option<&RelayGrant>,
+    force_relay: bool,
+    relay_assist: bool,
+    allow_pure_relay: bool,
+    p2p_grace: Duration,
+    local_nat: NatType,
+) -> Result<WonPath> {
+    if force_relay && !allow_pure_relay {
+        return Err(anyhow!("中转服务维护中，暂不可用"));
+    }
     // Phone-hotspot / cellular-uplink awareness (no IPv6 on most hotspots, carrier CGNAT is usually Symmetric):
     // - local side: a physical NIC sits inside a known phone-hotspot subnet
     // - remote side: peer advertised a LAN candidate inside a known phone-hotspot subnet
@@ -976,9 +1007,9 @@ pub async fn race_free_first_with_assist(
     let aggressive_cgnat = local_hotspot && local_no_v6 && !local_nat.is_easy();
 
     if !force_relay {
-        // Relay-Assisted P2P Mode: pre-warm the UDP relay registration (2 redundant packets)
-        // for zero-stall hot-failover and outbound NAT priming while running aggressive P2P punching.
-        if relay_assist {
+        // Relay-Assisted P2P Mode: keep P2P acceleration active; only pre-warm UDP relay when
+        // pure server relay is allowed by server policy.
+        if relay_assist && allow_pure_relay {
             if let Some(grant) = relay_grant {
                 if let (Some(server_addr), Ok(token)) = (
                     resolve_relay_addr(&grant.relay_udp_addr).await,
@@ -1417,6 +1448,10 @@ pub async fn race_free_first_with_assist(
         }
         aux_guard.abort_all();
         }
+    }
+
+    if !allow_pure_relay {
+        return Err(anyhow!("中转服务维护中，直连建立失败，请检查网络或开启中转辅助"));
     }
 
     // Tier 3A: Dedicated UDP Backup Relay (self-hosted qlink-hub)
@@ -1928,5 +1963,67 @@ mod tests {
         .expect("force_relay must gracefully fall back to WS Relay when relay_udp_addr is invalid");
         assert_eq!(won.route, RouteKind::RelayBackup);
         assert!(mux_handle.has_ws_relay());
+    }
+
+    #[tokio::test]
+    async fn disallow_pure_relay_blocks_force_relay_and_fallback_with_maintenance_msg() {
+        use crate::mux::bind_mux_socket;
+        let (mux_sock, mux_handle, mut channels) = bind_mux_socket(0).unwrap();
+        let _endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            Arc::new(mux_sock),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+
+        let (ws_tx, _ws_rx) = mpsc::channel::<Vec<u8>>(8);
+        mux_handle.set_ws_relay(Some(crate::mux::WsRelayRoute {
+            sig_tx: crate::signaling::SignalSender::from_channel(ws_tx),
+            session_id_16: [0x22; 16],
+            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+        }));
+
+        let err_force = race_free_first_with_policy(
+            &mux_handle,
+            &mut channels.probe_rx,
+            [0x6Bu8; 32],
+            &[],
+            None,
+            true,
+            false,
+            false,
+            Duration::from_millis(80),
+            NatType::Unknown,
+        )
+        .await
+        .expect_err("force_relay must be rejected when allow_pure_relay == false");
+        let s_force = err_force.to_string();
+        assert!(s_force.contains("维护中"));
+        assert!(!s_force.contains("管理员"));
+
+        // With relay_assist == true and allow_pure_relay == false, P2P assist attempts punching
+        // but must NOT fall back to pure server relay when P2P cannot complete.
+        let unreachable_p2p = vec![Candidate::new(
+            CandidateKind::SrflxV4,
+            "192.0.2.99:54321",
+        )];
+        let err_assist = race_free_first_with_policy(
+            &mux_handle,
+            &mut channels.probe_rx,
+            [0x6Bu8; 32],
+            &unreachable_p2p,
+            None,
+            false,
+            true,
+            false,
+            Duration::from_millis(120),
+            NatType::Symmetric { stride: Some(1) },
+        )
+        .await
+        .expect_err("relay_assist must not fall back to pure relay when allow_pure_relay == false");
+        let s_assist = err_assist.to_string();
+        assert!(s_assist.contains("维护中"));
+        assert!(!s_assist.contains("管理员"));
     }
 }

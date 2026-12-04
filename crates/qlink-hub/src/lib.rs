@@ -341,6 +341,10 @@ pub async fn start_hub_with_security(
             .route("/api/devices/{device_id}", delete(unbind_device_handler))
             .route("/api/admin/security/status", get(admin_security_status_handler))
             .route("/api/admin/security/unban", post(admin_security_unban_handler))
+            .route(
+                "/api/admin/relay-policy",
+                get(admin_relay_policy_handler).post(admin_set_relay_policy_handler),
+            )
             .layer(middleware::from_fn_with_state(
                 st.clone(),
                 signature_anti_replay_middleware,
@@ -1214,12 +1218,62 @@ async fn admin_security_unban_handler(
     )
 }
 
+#[derive(Deserialize)]
+struct RelayPolicyReq {
+    allow_pure_relay: bool,
+}
+
+async fn admin_relay_policy_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(err) = require_admin(&state, &headers) {
+        return err;
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "allow_pure_relay": state.accounts.allow_pure_relay(),
+        })),
+    )
+}
+
+async fn admin_set_relay_policy_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<RelayPolicyReq>,
+) -> impl IntoResponse {
+    if let Err(err) = require_admin(&state, &headers) {
+        return err;
+    }
+    match state.accounts.set_allow_pure_relay(req.allow_pure_relay) {
+        Ok(allow) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "allow_pure_relay": allow,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("保存策略失败: {e}") })),
+        ),
+    }
+}
+
 async fn me_handler(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
     match require_account(&state, &headers) {
-        Ok(user) => (StatusCode::OK, Json(serde_json::json!({ "user": user }))),
+        Ok(user) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "user": user,
+                "allow_pure_relay": state.accounts.allow_pure_relay(),
+            })),
+        ),
         Err(err) => err,
     }
 }
@@ -1739,6 +1793,7 @@ async fn health_handler(State(state): State<Arc<HubState>>) -> impl IntoResponse
         "latest_client_version": latest_ver,
         "online_hosts": hosts,
         "active_relay_sessions": relays,
+        "allow_pure_relay": state.accounts.allow_pure_relay(),
         "stun": state.public_stun_addr,
         "relay_udp": state.public_relay_udp_addr,
         "wechat_enabled": false,
@@ -1829,6 +1884,9 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
         // Fast-path: E2EE QUIC WebSocket Relay Tunnel (`[0x04 | 16-byte session_id | quic_datagram]`)
         // Uses lock-free `read()` + atomic timestamp and bounded queue drop to eliminate TCP bufferbloat!
         if bytes.len() > 17 && bytes[0] == 0x04 {
+            if !state.accounts.allow_pure_relay() {
+                continue;
+            }
             if let Ok(session_id) = std::str::from_utf8(&bytes[1..17]) {
                 let target_tx = {
                     let tunnels = state.ws_relay_tunnels.read().await;
@@ -2069,6 +2127,18 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                 req.same_account = state
                     .accounts
                     .are_same_account(&req.viewer_device_id, &req.target_device_id);
+                let allow_pure_relay = state.accounts.allow_pure_relay();
+                if req.force_relay && !allow_pure_relay {
+                    let _ = tx.try_send(WsOutFrame::Signal(SignalEnvelope::wrap(
+                        SignalBody::ConnectResponse(ConnectResponse {
+                            session_id: req.session_id,
+                            accepted: false,
+                            error: "中转服务维护中，暂不可用".into(),
+                            ..Default::default()
+                        }),
+                    )));
+                    continue;
+                }
 
                 let mut pending = state.pending_sessions.write().await;
                 pending.retain(|_, s| s.is_live());
@@ -2077,29 +2147,33 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                 {
                     continue;
                 }
-                let mut token = [0u8; 16];
-                rand::thread_rng().fill_bytes(&mut token);
                 let now = Instant::now();
-                state.relay_sessions.write().await.insert(
-                    token,
-                    RelaySession {
-                        peers: [None, None],
-                        created_at: now,
-                        last_active: now,
-                        window_start: now,
-                        window_bytes: 0,
-                    },
-                );
-                let expires = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs()
-                    + 1800;
-                let grant = RelayGrant {
-                    relay_udp_addr: state.public_relay_udp_addr.clone(),
-                    relay_tls_addr: String::new(),
-                    session_token: token.to_vec(),
-                    expires_at_unix: expires,
+                let mut token = [0u8; 16];
+                let grant = if allow_pure_relay {
+                    rand::thread_rng().fill_bytes(&mut token);
+                    state.relay_sessions.write().await.insert(
+                        token,
+                        RelaySession {
+                            peers: [None, None],
+                            created_at: now,
+                            last_active: now,
+                            window_start: now,
+                            window_bytes: 0,
+                        },
+                    );
+                    let expires = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs()
+                        + 1800;
+                    RelayGrant {
+                        relay_udp_addr: state.public_relay_udp_addr.clone(),
+                        relay_tls_addr: String::new(),
+                        session_token: token.to_vec(),
+                        expires_at_unix: expires,
+                    }
+                } else {
+                    RelayGrant::default()
                 };
                 let session_id = req.session_id.clone();
                 pending.insert(
@@ -2120,7 +2194,9 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                     .is_err()
                 {
                     pending.remove(&session_id);
-                    state.relay_sessions.write().await.remove(&token);
+                    if allow_pure_relay {
+                        state.relay_sessions.write().await.remove(&token);
+                    }
                 }
             }
             SignalBody::ConnectResponse(mut resp) => {
@@ -2135,20 +2211,25 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                 if let Some(session) = session {
                     let viewer_tx = session.viewer_tx;
                     let grant = session.grant;
+                    let allow_pure_relay = state.accounts.allow_pure_relay() && !grant.session_token.is_empty();
                     if resp.accepted {
-                        state.ws_relay_tunnels.write().await.insert(
-                            resp.session_id.clone(),
-                            WsRelayTunnel {
-                                target_device_id: session.target_device_id.clone(),
-                                viewer_tx: viewer_tx.clone(),
-                                host_tx: tx.clone(),
-                                last_active_ms: Arc::new(std::sync::atomic::AtomicU64::new(
-                                    now_unix_ms(),
-                                )),
-                            },
-                        );
-                        resp.relay_grant = Some(grant.clone());
-                        // Send the backup RelayGrant back to Host as well.
+                        if allow_pure_relay {
+                            state.ws_relay_tunnels.write().await.insert(
+                                resp.session_id.clone(),
+                                WsRelayTunnel {
+                                    target_device_id: session.target_device_id.clone(),
+                                    viewer_tx: viewer_tx.clone(),
+                                    host_tx: tx.clone(),
+                                    last_active_ms: Arc::new(std::sync::atomic::AtomicU64::new(
+                                        now_unix_ms(),
+                                    )),
+                                },
+                            );
+                            resp.relay_grant = Some(grant.clone());
+                        } else {
+                            resp.relay_grant = None;
+                        }
+                        // Send the backup RelayGrant (or explicit None when pure relay is disabled) back to Host as well.
                         let _ = tx
                             .send(WsOutFrame::Signal(SignalEnvelope::wrap(
                                 SignalBody::ConnectResponse(ConnectResponse {
@@ -2157,7 +2238,7 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                                     error: String::new(),
                                     host_public_key: resp.host_public_key.clone(),
                                     candidates: Vec::new(),
-                                    relay_grant: Some(grant),
+                                    relay_grant: if allow_pure_relay { Some(grant) } else { None },
                                 }),
                             )))
                             .await;
@@ -2240,6 +2321,9 @@ async fn run_relay_server(sock: UdpSocket, state: Arc<HubState>) {
             continue;
         };
         let from_unwrapped = unwrap_v4_mapped(from_raw);
+        if !state.accounts.allow_pure_relay() {
+            continue;
+        }
         if state.security.check_banned(from_unwrapped.ip()).is_some() {
             continue;
         }

@@ -301,8 +301,15 @@ final class QlinkBridge: ObservableObject {
         return "正在优化连接路径..."
     }
 
-    func connect(hubUrl: String, targetId: String, forceRelay: Bool, relayAssist: Bool = false) {
+    func setAllowPureRelay(_ allow: Bool) {
+        if let h = handle {
+            qlink_client_set_allow_pure_relay(h, allow)
+        }
+    }
+
+    func connect(hubUrl: String, targetId: String, forceRelay: Bool, relayAssist: Bool = false, allowPureRelay: Bool = true) {
         guard let h = handle else { return }
+        qlink_client_set_allow_pure_relay(h, allowPureRelay)
         isConnected = false
         hasFirstVideoFrame = false
         lastVideoFrameAt = .distantPast

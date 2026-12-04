@@ -238,7 +238,7 @@ struct IOSRemoteWorkspaceShell: View {
     @State private var drawerDismissToken: UInt64 = 0
     @State private var showExitConfirm: Bool = false
     @State private var annStrokeSeq: UInt64 = 1
-    @State private var annStrokes: [[CGPoint]] = []
+    @State private var annStrokes: [(points: [CGPoint], createdAt: Date)] = []
     @State private var currentAnnStroke: [CGPoint] = []
 
     private func openDrawerSmoothly() {
@@ -505,15 +505,17 @@ struct IOSRemoteWorkspaceShell: View {
                     isPotentialDoubleTapDrag = now.timeIntervalSince(lastTapEndedAt) < 0.32
                 }
             } else {
-                isPotentialDoubleTapDrag = now.timeIntervalSince(lastTapEndedAt) < 0.32
+                // Disable swipe-after-tap accidental drag in virtual mouse mode; long-press drag stays available.
+                isPotentialDoubleTapDrag = false
             }
 
-            // Req 8c: 380ms stationary long-press activates Left-Button Drag Selection mode!
+            // Req 8c: 600ms strictly stationary long-press activates Left-Button Drag Selection mode!
             // User can hold & drag to select text, drag files, or resize windows; lifting releases left click.
             if !(store.inputMode == .touch && store.tabletTouchMode) {
+                let lpTol: CGFloat = (store.inputMode == .mousePointer) ? 0.012 : 0.025
                 longPressTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 380_000_000)
-                    guard !Task.isCancelled, !longPressFired, !dragButtonHeld, touchMovedDist < 0.036 else { return }
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    guard !Task.isCancelled, !longPressFired, !dragButtonHeld, touchMovedDist < lpTol else { return }
                     longPressFired = true
                     dragButtonHeld = true
                     store.triggerHapticClick()
@@ -525,19 +527,14 @@ struct IOSRemoteWorkspaceShell: View {
         case .moved:
             let stepMag = CGFloat(hypot(relDx, relDy))
             touchMovedDist += stepMag
-            if touchMovedDist >= 0.036 {
+            let lpTol: CGFloat = (store.inputMode == .mousePointer) ? 0.012 : 0.025
+            if touchMovedDist >= lpTol {
                 longPressTask?.cancel()
             }
 
             if store.inputMode == .mousePointer {
-                if isPotentialDoubleTapDrag && !dragButtonHeld && touchMovedDist >= 0.012 {
-                    dragButtonHeld = true
-                    store.triggerHapticClick()
-                    bridge.sendMouseAbs(x: Float(cursorModel.norm.x), y: Float(cursorModel.norm.y))
-                    bridge.sendMouseButton(1, pressed: true)
-                }
                 let baseGain = CGFloat(store.pointerSpeed)
-                let accel: CGFloat = store.smartMouseEnabled ? (1.0 + min(1.35, stepMag * 15.0)) : 1.0
+                let accel: CGFloat = store.smartMouseEnabled ? (1.0 + min(0.75, stepMag * 9.0)) : 1.0
                 let gain = baseGain * accel
                 let next = CGPoint(
                     x: min(1, max(0, cursorModel.norm.x + CGFloat(relDx) * gain)),
@@ -944,60 +941,6 @@ struct IOSRemoteWorkspaceShell: View {
                         .padding(.vertical, 6)
                         .padding(.trailing, 4)
                     }
-                }
-
-                // Screen Annotation Drawing Overlay (Watch-Only & Controller modes)
-                if store.annotateMode && !store.showDrawer && !store.showKeymapEditor && bridge.isConnected && bridge.hasFirstVideoFrame {
-                    GeometryReader { annGeo in
-                        Canvas { ctx, size in
-                            let strokeColor = Color(red: 1.0, green: 0.23, blue: 0.36)
-                            func drawNorm(_ pts: [CGPoint]) {
-                                guard pts.count >= 2 else { return }
-                                var path = Path()
-                                path.move(to: CGPoint(x: pts[0].x * size.width, y: pts[0].y * size.height))
-                                for pt in pts.dropFirst() {
-                                    path.addLine(to: CGPoint(x: pt.x * size.width, y: pt.y * size.height))
-                                }
-                                ctx.stroke(path, with: .color(strokeColor), style: StrokeStyle(lineWidth: 3.5, lineCap: .round, lineJoin: .round))
-                            }
-                            for s in annStrokes { drawNorm(s) }
-                            drawNorm(currentAnnStroke)
-                        }
-                        .contentShape(Rectangle())
-                        .gesture(
-                            DragGesture(minimumDistance: 0)
-                                .onChanged { value in
-                                    let w = max(1, annGeo.size.width)
-                                    let h = max(1, annGeo.size.height)
-                                    let nx = min(1, max(0, value.location.x / w))
-                                    let ny = min(1, max(0, value.location.y / h))
-                                    let pt = CGPoint(x: nx, y: ny)
-                                    if currentAnnStroke.isEmpty {
-                                        annStrokeSeq &+= 1
-                                        currentAnnStroke.append(pt)
-                                        bridge.sendAnnotationStroke(strokeId: annStrokeSeq, pointsXy: [Float(nx), Float(ny)])
-                                    } else if let last = currentAnnStroke.last,
-                                              hypot(nx - last.x, ny - last.y) >= 0.004,
-                                              currentAnnStroke.count < 160 {
-                                        currentAnnStroke.append(pt)
-                                        var flat: [Float] = []
-                                        flat.reserveCapacity(currentAnnStroke.count * 2)
-                                        for p in currentAnnStroke {
-                                            flat.append(Float(p.x))
-                                            flat.append(Float(p.y))
-                                        }
-                                        bridge.sendAnnotationStroke(strokeId: annStrokeSeq, pointsXy: flat)
-                                    }
-                                }
-                                .onEnded { _ in
-                                    if !currentAnnStroke.isEmpty {
-                                        annStrokes.append(currentAnnStroke)
-                                        currentAnnStroke.removeAll()
-                                    }
-                                }
-                        )
-                    }
-                    .ignoresSafeArea()
                 }
 
                 // Req 14: Watch-Only Mode minimal controls — Annotate, Clear, Rotate Screen, and Exit!
@@ -1481,6 +1424,88 @@ struct IOSRemoteWorkspaceShell: View {
                             bridge.sendMouseButton(1, pressed: false)
                         }
                     )
+                }
+
+                // Screen Annotation Drawing Overlay mapped strictly onto the active video rect (Watch-Only & Controller modes)
+                if store.annotateMode && !store.showDrawer && !store.showKeymapEditor && bridge.isConnected && bridge.hasFirstVideoFrame {
+                    Canvas { ctx, size in
+                        let bw = max(1, size.width)
+                        let bh = max(1, size.height)
+                        let aspect = max(0.3, min(4.0, effectiveAspect))
+                        let vidW = (bw / bh > aspect) ? bh * aspect : bw
+                        let vidH = (bw / bh > aspect) ? bh : bw / aspect
+                        let vx0 = (bw - vidW) * 0.5
+                        let vy0 = (bh - vidH) * 0.5
+                        let z = max(1.0, zoomScale)
+                        func normToScreen(_ norm: CGPoint) -> CGPoint {
+                            let baseX = vx0 + norm.x * vidW
+                            let baseY = vy0 + norm.y * vidH
+                            return CGPoint(
+                                x: (baseX - bw * 0.5) * z + bw * 0.5 + panOffset.x,
+                                y: (baseY - bh * 0.5) * z + bh * 0.5 + panOffset.y
+                            )
+                        }
+                        let strokeColor = Color(red: 1.0, green: 0.23, blue: 0.36)
+                        func drawNorm(_ pts: [CGPoint]) {
+                            guard pts.count >= 2 else { return }
+                            var path = Path()
+                            path.move(to: normToScreen(pts[0]))
+                            for pt in pts.dropFirst() {
+                                path.addLine(to: normToScreen(pt))
+                            }
+                            ctx.stroke(path, with: .color(strokeColor), style: StrokeStyle(lineWidth: 3.5, lineCap: .round, lineJoin: .round))
+                        }
+                        for s in annStrokes { drawNorm(s.points) }
+                        drawNorm(currentAnnStroke)
+                    }
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                let bw = max(1, geo.size.width)
+                                let bh = max(1, geo.size.height)
+                                let z = max(1.0, zoomScale)
+                                let unzoomedX = (value.location.x - bw * 0.5 - panOffset.x) / z + bw * 0.5
+                                let unzoomedY = (value.location.y - bh * 0.5 - panOffset.y) / z + bh * 0.5
+                                let aspect = max(0.3, min(4.0, effectiveAspect))
+                                let vidW = (bw / bh > aspect) ? bh * aspect : bw
+                                let vidH = (bw / bh > aspect) ? bh : bw / aspect
+                                let vx0 = (bw - vidW) * 0.5
+                                let vy0 = (bh - vidH) * 0.5
+                                let nx = min(1, max(0, (unzoomedX - vx0) / max(1, vidW)))
+                                let ny = min(1, max(0, (unzoomedY - vy0) / max(1, vidH)))
+                                let pt = CGPoint(x: nx, y: ny)
+                                if currentAnnStroke.isEmpty {
+                                    annStrokeSeq &+= 1
+                                    currentAnnStroke.append(pt)
+                                    bridge.sendAnnotationStroke(strokeId: annStrokeSeq, pointsXy: [Float(nx), Float(ny)])
+                                } else if let last = currentAnnStroke.last,
+                                          hypot(nx - last.x, ny - last.y) >= 0.004,
+                                          currentAnnStroke.count < 160 {
+                                    currentAnnStroke.append(pt)
+                                    var flat: [Float] = []
+                                    flat.reserveCapacity(currentAnnStroke.count * 2)
+                                    for p in currentAnnStroke {
+                                        flat.append(Float(p.x))
+                                        flat.append(Float(p.y))
+                                    }
+                                    bridge.sendAnnotationStroke(strokeId: annStrokeSeq, pointsXy: flat)
+                                }
+                            }
+                            .onEnded { _ in
+                                if !currentAnnStroke.isEmpty {
+                                    annStrokes.append((points: currentAnnStroke, createdAt: Date()))
+                                    currentAnnStroke.removeAll()
+                                }
+                            }
+                    )
+                    .task(id: annStrokes.count) {
+                        while !annStrokes.isEmpty && !Task.isCancelled {
+                            try? await Task.sleep(nanoseconds: 250_000_000)
+                            let now = Date()
+                            annStrokes.removeAll { now.timeIntervalSince($0.createdAt) >= 8.0 }
+                        }
+                    }
                 }
 
                 // Top-left Compact Expandable Network HUD + Zoom Reset Pill (only after first frame)

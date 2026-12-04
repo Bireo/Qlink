@@ -364,10 +364,10 @@ pub struct BatchDecodeScheduler<U> {
 impl<U> Default for BatchDecodeScheduler<U> {
     fn default() -> Self {
         Self {
-            queue: VecDeque::with_capacity(8),
-            capacity: 8,
-            max_batch: 8,
-            budget: Duration::from_millis(4),
+            queue: VecDeque::with_capacity(16),
+            capacity: 16,
+            max_batch: 12,
+            budget: Duration::from_millis(8),
         }
     }
 }

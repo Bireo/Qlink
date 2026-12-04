@@ -47,6 +47,7 @@ import {
   httpToWsUrl,
   hubBindDevice,
   hubControlSession,
+  hubHealth,
   hubLatestUpdate,
   hubListMyDevices,
   hubMe,
@@ -143,6 +144,7 @@ function buildHostOpts(p: Prefs, assistCode?: string): HostLaunchOptions {
     fps: p.fps,
     bitrate_kbps: p.bitrateKbps,
     privacy_screen: p.privacyScreen,
+    privacy_wallpaper: p.privacyWallpaper,
     mute_host: p.muteHost,
     clipboard: p.clipboard,
     gamepad: p.gamepad,
@@ -217,6 +219,7 @@ export default function App() {
   const [assistListMode, setAssistListMode] = useState<null | "recent" | "favorites">(null);
   const [localInstalledApps, setLocalInstalledApps] = useState<InstalledDesktopApp[]>([]);
   const [showProfileModal, setShowProfileModal] = useState(false);
+  const [allowPureRelay, setAllowPureRelay] = useState(true);
 
   // Assist state
   const [showAssistCode, setShowAssistCode] = useState(false);
@@ -310,6 +313,25 @@ export default function App() {
     link.href = iconHref;
     void native.setWindowThemeBg(resolvedTheme === "dark").catch(() => {});
   }, [resolvedTheme]);
+
+  // Keep server pure-relay policy synced periodically so admin changes propagate immediately
+  useEffect(() => {
+    let cancelled = false;
+    const syncRelayPolicy = async () => {
+      try {
+        const h = await hubHealth(prefsRef.current.hubHttp);
+        if (!cancelled && typeof h.allow_pure_relay === "boolean") {
+          setAllowPureRelay(h.allow_pure_relay);
+        }
+      } catch {}
+    };
+    void syncRelayPolicy();
+    const iv = setInterval(() => void syncRelayPolicy(), 20000);
+    return () => {
+      cancelled = true;
+      clearInterval(iv);
+    };
+  }, [prefs.hubHttp, token]);
 
   // Apply preventSleep & initialize default download directory on startup
   useEffect(() => {
@@ -1204,10 +1226,12 @@ export default function App() {
         hub_ws_url: httpToWsUrl(prefs.hubHttp),
         target_device_id: idCheck.value,
         assist_code: opts?.assistCode || undefined,
-        force_relay: prefs.forceRelay,
+        force_relay: allowPureRelay ? prefs.forceRelay : false,
+        disallow_pure_relay: !allowPureRelay,
         gamepad: opts?.viewOnly ? false : opts?.gamepad ?? prefs.gamepad,
         mic: opts?.viewOnly ? false : opts?.mic ?? prefs.mic,
         privacy_screen: opts?.privacy ?? prefs.privacyScreen,
+        privacy_wallpaper: prefs.privacyWallpaper,
         mute_host: opts?.mute ?? prefs.muteHost,
         no_clipboard: opts?.viewOnly ? true : !prefs.clipboard,
         view_only: opts?.viewOnly ?? false,
@@ -2929,6 +2953,8 @@ export default function App() {
                   user={user}
                   token={token}
                   localInfo={localInfo}
+                  allowPureRelay={allowPureRelay}
+                  onAllowPureRelayChanged={setAllowPureRelay}
                   initialTab={route.kind === "settings" ? route.tab : "general"}
                   onUpdatePrefs={updatePrefs}
                   onToggleAllowHost={toggleAllowHost}

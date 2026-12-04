@@ -25,10 +25,10 @@ enum IOSDrawerRoute: Equatable {
     /// Compact short routes stay cleanly at 1/3 height; rich scrollable routes allow 1/3 <-> 2/3 expansion.
     var allowsExpandedHeight: Bool {
         switch self {
-        case .main, .quality, .keymapProfiles, .keymapOther, .more, .moreNetwork:
+        case .main, .quality, .keymapProfiles, .keymapOther, .more, .moreNetwork, .securityPrivacy:
             return true
         case .screen, .screenResolution, .screenScale, .peripherals, .periphGamepad,
-             .periphKeyboard, .security, .securityPrivacy, .tools, .moreAutoHide, .systemActions:
+             .periphKeyboard, .security, .tools, .moreAutoHide, .systemActions:
             return false
         }
     }
@@ -574,7 +574,9 @@ struct IOSRemoteActionDrawerHost: View {
                         RemoteSwitchRowView(
                             title: "使用中转改善网络",
                             icon: "arrow.left.arrow.right.circle",
-                            subtitle: "优先借助中转辅助 P2P 打洞降低延迟、提升帧率与画质；P2P 完全不可用时自动切换纯中转。仅本次远控生效，退出自动关闭。",
+                            subtitle: store.allowPureRelay
+                                ? "优先借助中转辅助 P2P 打洞降低延迟、提升帧率与画质；P2P 完全不可用时自动切换纯中转。仅本次远控生效，退出自动关闭。"
+                                : "优先借助中转辅助 P2P 打洞提速；中转服务维护中，暂不切换纯中转。仅本次远控生效，退出自动关闭。",
                             isOn: $store.forceRelayBoost
                         ) { enabled in
                             onToggleRelayReconnect(enabled)
@@ -889,35 +891,85 @@ struct IOSRemoteActionDrawerHost: View {
     private var securityPrivacyPage: some View {
         VStack(spacing: 0) {
             RemoteDrawerHeaderView(title: "被控端防窥模式", onBack: pop)
-            VStack(spacing: 10) {
-                VStack(spacing: 0) {
-                    ForEach(Array(IOSPrivacyMode.allCases.enumerated()), id: \.element.id) { idx, mode in
-                        let sel = store.privacyMode == mode
-                        Button {
-                            store.applyPrivacy(mode, bridge: bridge)
-                            store.showTransientToast("防窥模式已切换为：\(mode.label)")
-                        } label: {
-                            HStack(spacing: 12) {
-                                ZStack {
-                                    Circle()
-                                        .fill(sel ? RemotePalette.primaryBlue : Color.white.opacity(0.16))
-                                        .frame(width: 16, height: 16)
-                                    if sel { Circle().fill(Color.white).frame(width: 6, height: 6) }
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 12) {
+                    VStack(spacing: 0) {
+                        ForEach(Array(IOSPrivacyMode.allCases.enumerated()), id: \.element.id) { idx, mode in
+                            let sel = store.privacyMode == mode
+                            Button {
+                                withAnimation(.easeOut(duration: 0.18)) {
+                                    store.applyPrivacy(mode, bridge: bridge)
                                 }
-                                Text(mode.label).font(.system(size: 14.5)).foregroundStyle(.white)
-                                Spacer()
+                                store.showTransientToast("防窥模式已切换为：\(mode.label)")
+                            } label: {
+                                HStack(spacing: 12) {
+                                    ZStack {
+                                        Circle()
+                                            .fill(sel ? RemotePalette.primaryBlue : Color.white.opacity(0.16))
+                                            .frame(width: 16, height: 16)
+                                        if sel { Circle().fill(Color.white).frame(width: 6, height: 6) }
+                                    }
+                                    Text(mode.label).font(.system(size: 14.5)).foregroundStyle(.white)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 14)
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 14)
+                            .buttonStyle(.plain)
+                            if idx < IOSPrivacyMode.allCases.count - 1 { RemoteRowDividerView() }
                         }
-                        .buttonStyle(.plain)
-                        if idx < IOSPrivacyMode.allCases.count - 1 { RemoteRowDividerView() }
+                    }
+                    .remoteCard()
+
+                    if store.privacyMode == .privacyScreen {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("屏保壁纸风格")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(RemotePalette.textSecondary)
+                                .padding(.leading, 4)
+
+                            LazyVGrid(
+                                columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
+                                spacing: 8
+                            ) {
+                                ForEach(IOSPrivacyWallpaper.allCases) { wp in
+                                    let sel = store.privacyWallpaper == wp
+                                    Button {
+                                        store.applyPrivacyWallpaper(wp, bridge: bridge)
+                                        store.showTransientToast("隐私屏保已切换为「\(wp.label)」")
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            Circle()
+                                                .fill(wp.swatchColor)
+                                                .frame(width: 12, height: 12)
+                                            Text(wp.label)
+                                                .font(.system(size: 13, weight: sel ? .semibold : .medium))
+                                                .foregroundStyle(sel ? Color(red: 0.38, green: 0.67, blue: 1.0) : .white)
+                                            Spacer(minLength: 0)
+                                            if sel {
+                                                Image(systemName: "checkmark")
+                                                    .font(.system(size: 11.5, weight: .bold))
+                                                    .foregroundStyle(RemotePalette.primaryBlue)
+                                            }
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 10)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .fill(sel ? RemotePalette.primaryBlue.opacity(0.22) : Color.white.opacity(0.06))
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(10)
+                            .remoteCard()
+                        }
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                     }
                 }
-                .remoteCard()
-                Spacer()
+                .padding(14)
             }
-            .padding(14)
         }
     }
 

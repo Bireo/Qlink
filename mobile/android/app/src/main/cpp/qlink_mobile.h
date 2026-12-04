@@ -87,6 +87,9 @@ int32_t qlink_client_device_id(const QlinkClient *client, char *out_buf, size_t 
 /* Pre-supplies or clears (NULL/empty) the remote assistance code for upcoming or active connections. */
 void qlink_client_set_assist_code(QlinkClient *client, const char *code_utf8);
 
+/* Configures whether pure server relay fallback and force-relay are permitted (default: true). */
+void qlink_client_set_allow_pure_relay(QlinkClient *client, bool allow);
+
 /* Submits an assistance code interactively in response to an `auth_challenge` JSON event. Returns 0 if sent immediately. */
 int32_t qlink_client_submit_assist_code(QlinkClient *client, const char *code_utf8);
 

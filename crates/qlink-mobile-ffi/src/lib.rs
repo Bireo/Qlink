@@ -230,6 +230,7 @@ pub struct QlinkClient {
     identity: DeviceIdentity,
     active: Mutex<Option<ActiveSession>>,
     assist_code: Arc<Mutex<Option<String>>>,
+    allow_pure_relay: Arc<std::sync::atomic::AtomicBool>,
     file_cache: Arc<tokio::sync::Mutex<Option<CachedFileSession>>>,
     event_cb: Arc<Mutex<Option<EventCallbackSlot>>>,
     active_pty: Mutex<Option<ActivePtySession>>,
@@ -371,11 +372,24 @@ pub unsafe extern "C" fn qlink_client_create(identity_path_utf8: *const c_char) 
         identity,
         active: Mutex::new(None),
         assist_code: Arc::new(Mutex::new(None)),
+        allow_pure_relay: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         file_cache: Arc::new(tokio::sync::Mutex::new(None)),
         event_cb: Arc::new(Mutex::new(None)),
         active_pty: Mutex::new(None),
         port_forwards: Mutex::new(HashMap::new()),
     }))
+}
+
+/// Configures whether pure server relay fallback and force-relay are permitted (default: true).
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_set_allow_pure_relay(client: *mut QlinkClient, allow: bool) {
+    if client.is_null() {
+        return;
+    }
+    let client = &*client;
+    client
+        .allow_pure_relay
+        .store(allow, std::sync::atomic::Ordering::Release);
 }
 
 /// Pre-supplies or clears (empty/NULL) the remote assistance code for upcoming or active connections.
@@ -535,6 +549,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
     let task_conn = live_conn.clone();
     let task_event_cb = client.event_cb.clone();
     let task_assist_code = client.assist_code.clone();
+    let allow_pure_relay = client
+        .allow_pure_relay
+        .load(std::sync::atomic::Ordering::Acquire);
     let task_pending_ch = pending_challenge.clone();
     let task_cmd_tx = cmd_tx.clone();
     let task_motion = motion.clone();
@@ -570,7 +587,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 None => None,
             };
             let effective_relay_assist = relay_assist && !force_relay;
-            let session = ViewerSession::connect_with_relay_assist(
+            let session = ViewerSession::connect_with_policy(
                 &identity,
                 ViewerConnectOptions {
                     hub_ws_url: hub_ws_url.clone(),
@@ -580,6 +597,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     p2p_grace: Duration::from_millis(4500),
                 },
                 effective_relay_assist,
+                allow_pure_relay,
             )
             .await;
 
@@ -1299,8 +1317,11 @@ async fn resolve_file_conn(
         }
     }
 
-    // 3. Establish a fresh QUIC session for file transfer (honoring explicit force_relay!)
-    let mut session = ViewerSession::connect_with_relay_assist(
+    // 3. Establish a fresh QUIC session for file transfer (honoring explicit force_relay & relay policy!)
+    let allow_pure_relay = client
+        .allow_pure_relay
+        .load(std::sync::atomic::Ordering::Acquire);
+    let mut session = ViewerSession::connect_with_policy(
         &client.identity,
         ViewerConnectOptions {
             hub_ws_url: hub_ws_url.to_string(),
@@ -1310,6 +1331,7 @@ async fn resolve_file_conn(
             p2p_grace: Duration::from_millis(4500),
         },
         false,
+        allow_pure_relay,
     )
     .await?;
 

@@ -50,6 +50,7 @@ pub enum ViewerShortcutAction {
     NextScreen,
     TogglePrivacyScreen,
     ExitPrivacy,
+    SelectPrivacyWallpaper(&'static str),
     SendCad,
     ToggleNetHud,
     OpenFiles,
@@ -105,6 +106,7 @@ pub struct ViewerUiState {
     pub mic_active: bool,
     pub clipboard_enabled: bool,
     pub privacy_active: bool,
+    pub privacy_wallpaper: String,
     pub show_net_hud: bool,
     pub display_count: u32,
     pub active_display: u32,
@@ -113,6 +115,7 @@ pub struct ViewerUiState {
     pub true_color_444: bool,
     pub scale_pct: u32,  // 100, 85, 75, 50
     pub relay_assist: bool,
+    pub disallow_pure_relay: bool,
     pub is_relay_only: bool,
     pub route_label: String,
     pub fps: f64,
@@ -376,6 +379,7 @@ mod win_impl {
         Screen,
         Peripherals,
         Security,
+        PrivacyWallpaper,
         Tools,
         More,
         SystemActions,
@@ -400,6 +404,7 @@ mod win_impl {
         NavScreen,
         NavPeripherals,
         NavSecurity,
+        NavPrivacyWallpaper,
         NavTools,
         NavMore,
         NavSystemActions,
@@ -420,6 +425,7 @@ mod win_impl {
         ToggleClipboard,
         ToggleNetHud,
         TogglePrivacy,
+        SelectPrivacyWallpaper(usize),
         ColorStandard,
         ColorTrue444,
         ToggleRelayAssist,
@@ -560,6 +566,13 @@ mod win_impl {
         middle_down: bool,
         last_cursor_paint: Instant,
         pending_power_confirm: Option<(UiHitId, Instant)>,
+        wp_scroll_y: f32,
+        wp_max_scroll: f32,
+        wp_viewport_rect: D2D_RECT_F,
+        wp_dragging: bool,
+        wp_drag_moved: bool,
+        wp_press_pt: (f32, f32),
+        wp_press_scroll_y: f32,
     }
 
     impl OverlayInteract {
@@ -644,6 +657,13 @@ mod win_impl {
                 middle_down: false,
                 last_cursor_paint: Instant::now() - Duration::from_secs(1),
                 pending_power_confirm: None,
+                wp_scroll_y: 0.0,
+                wp_max_scroll: 0.0,
+                wp_viewport_rect: d2d_rect(0.0, 0.0, 0.0, 0.0),
+                wp_dragging: false,
+                wp_drag_moved: false,
+                wp_press_pt: (0.0, 0.0),
+                wp_press_scroll_y: 0.0,
             }
         }
     }
@@ -684,6 +704,7 @@ mod win_impl {
         brush: Option<ID2D1SolidColorBrush>,
         video_bmp: Option<ID2D1Bitmap>,
         video_bmp_size: (u32, u32),
+        wp_thumb_bmps: Vec<Option<ID2D1Bitmap>>,
         fonts: Option<D2dFonts>,
     }
 
@@ -727,6 +748,7 @@ mod win_impl {
                     brush: None,
                     video_bmp: None,
                     video_bmp_size: (0, 0),
+                    wp_thumb_bmps: Vec::new(),
                     fonts: None,
                 })
             }
@@ -992,6 +1014,7 @@ mod win_impl {
             self.swap_size = (0, 0);
             self.video_bmp = None;
             self.video_bmp_size = (0, 0);
+            self.wp_thumb_bmps.clear();
             self.brush = None;
             self.rt = None;
         }
@@ -1152,6 +1175,40 @@ mod win_impl {
                 } else if let Some(ref bmp) = self.video_bmp {
                     let _ = bmp.CopyFromMemory(None, bgra.as_ptr() as *const _, fw * 4);
                 }
+            }
+        }
+
+        fn ensure_wallpaper_thumbs(&mut self) {
+            if !self.wp_thumb_bmps.is_empty() {
+                return;
+            }
+            let Some(rt) = self.render_target() else {
+                return;
+            };
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            for item in qlink_advanced::privacy_wallpapers::PRIVACY_WALLPAPERS {
+                if item.thumb_jpeg.is_empty() {
+                    self.wp_thumb_bmps.push(None);
+                    continue;
+                }
+                let bmp_opt = qlink_advanced::privacy_wallpapers::decode_image_bgra(item.thumb_jpeg)
+                    .and_then(|(w, h, bgra)| unsafe {
+                        rt.CreateBitmap(
+                            D2D_SIZE_U { width: w, height: h },
+                            Some(bgra.as_ptr() as *const _),
+                            w * 4,
+                            &props,
+                        )
+                        .ok()
+                    });
+                self.wp_thumb_bmps.push(bmp_opt);
             }
         }
     }
@@ -1904,10 +1961,10 @@ mod win_impl {
             UiHitId::DrawerBack => {
                 if let Ok(mut ov) = state.interact.lock() {
                     ov.last_anim_tick = Instant::now();
-                    ov.page = if ov.page == DrawerPage::Network {
-                        DrawerPage::More
-                    } else {
-                        DrawerPage::Main
+                    ov.page = match ov.page {
+                        DrawerPage::Network => DrawerPage::More,
+                        DrawerPage::PrivacyWallpaper => DrawerPage::Security,
+                        _ => DrawerPage::Main,
                     };
                     ov.page_anim = 0.0;
                     ov.pending_power_confirm = None;
@@ -1947,6 +2004,14 @@ mod win_impl {
                     ov.last_anim_tick = Instant::now();
                     ov.page = DrawerPage::Security;
                     ov.page_anim = 0.0;
+                }
+            }
+            UiHitId::NavPrivacyWallpaper => {
+                if let Ok(mut ov) = state.interact.lock() {
+                    ov.last_anim_tick = Instant::now();
+                    ov.page = DrawerPage::PrivacyWallpaper;
+                    ov.page_anim = 0.0;
+                    ov.wp_scroll_y = 0.0;
                 }
             }
             UiHitId::NavTools => {
@@ -2009,6 +2074,15 @@ mod win_impl {
             UiHitId::ToggleClipboard => send_sc(ViewerShortcutAction::ToggleClipboard),
             UiHitId::ToggleNetHud => send_sc(ViewerShortcutAction::ToggleNetHud),
             UiHitId::TogglePrivacy => send_sc(ViewerShortcutAction::TogglePrivacyScreen),
+            UiHitId::SelectPrivacyWallpaper(idx) => {
+                if let Some(meta) = qlink_advanced::privacy_wallpapers::PRIVACY_WALLPAPERS.get(idx) {
+                    if let Ok(mut ui) = state.ui_state.lock() {
+                        ui.privacy_wallpaper = meta.id.to_string();
+                        ui.privacy_active = true;
+                    }
+                    send_sc(ViewerShortcutAction::SelectPrivacyWallpaper(meta.id));
+                }
+            }
             UiHitId::ColorStandard => send_sc(ViewerShortcutAction::SetColorStandard),
             UiHitId::ColorTrue444 => send_sc(ViewerShortcutAction::SetColorTrue444),
             UiHitId::ToggleRelayAssist => send_sc(ViewerShortcutAction::ToggleRelayAssist),
@@ -2724,6 +2798,19 @@ mod win_impl {
             state.dxgi_zero_copy_active.store(dxgi_zc, Ordering::Release);
             state.nv12_shader_active.store(nv12_shader, Ordering::Release);
             renderer.ensure_fonts(s);
+            let need_wp_thumbs = state
+                .interact
+                .lock()
+                .map(|ov| ov.sidebar_open && ov.page == DrawerPage::PrivacyWallpaper)
+                .unwrap_or(false);
+            if need_wp_thumbs {
+                renderer.ensure_wallpaper_thumbs();
+            }
+            let wp_thumbs = if need_wp_thumbs {
+                renderer.wp_thumb_bmps.clone()
+            } else {
+                Vec::new()
+            };
 
             // Zero-contention frame swap:
             // - When Dedicated D3D11 Single-Pass Presenter is active (`nv12_shader == true`), video
@@ -3319,7 +3406,8 @@ mod win_impl {
                         DrawerPage::Quality => 394.0 * s,
                         DrawerPage::Screen => 292.0 * s,
                         DrawerPage::Peripherals => 152.0 * s,
-                        DrawerPage::Security => 332.0 * s,
+                        DrawerPage::Security => 380.0 * s,
+                        DrawerPage::PrivacyWallpaper => 560.0 * s,
                         DrawerPage::Tools => 352.0 * s,
                         DrawerPage::More => 152.0 * s,
                         DrawerPage::SystemActions => 396.0 * s,
@@ -3361,6 +3449,9 @@ mod win_impl {
                     let hovered_now = ov.hovered;
                     let cur_page = ov.page;
                     let scale_fill_now = ov.scale_fill;
+                    let mut next_wp_viewport = ov.wp_viewport_rect;
+                    let mut next_wp_max_scroll = ov.wp_max_scroll;
+                    let initial_wp_scroll_y = ov.wp_scroll_y;
                     let now_for_confirm = Instant::now();
                     let pending_power = ov
                         .pending_power_confirm
@@ -3561,6 +3652,7 @@ mod win_impl {
                             DrawerPage::Screen => "屏幕",
                             DrawerPage::Peripherals => "外设",
                             DrawerPage::Security => "安全",
+                            DrawerPage::PrivacyWallpaper => "隐私屏保",
                             DrawerPage::Tools => "工具",
                             DrawerPage::More => "更多",
                             DrawerPage::SystemActions => "系统快捷操作",
@@ -3674,7 +3766,12 @@ mod win_impl {
                                 draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Signal, in_l + 18.0 * s, y + 18.0 * s, 15.0 * s, if ui.is_relay_only { rgba(255, 180, 0, 1.0) } else if ui.relay_assist { accent } else { txt_sec });
                                 draw_text(&rt, &brush, &fonts.body_bold, "使用中转改善网络", d2d_rect(in_l + 36.0 * s, y + 6.0 * s, in_r - 56.0 * s, y + 26.0 * s), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
                                 draw_toggle_switch(&rt, &brush, d2d_rect(in_r - 48.0 * s, y + 8.0 * s, in_r - 12.0 * s, y + 28.0 * s), ui.relay_assist);
-                                draw_text(&rt, &brush, &fonts.sub, "优先辅助P2P打洞提速，P2P不可用时切纯中转（仅本局生效）", d2d_rect(in_l + 12.0 * s, y + 28.0 * s, in_r - 12.0 * s, y + relay_h - 4.0 * s), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                let assist_sub = if ui.disallow_pure_relay {
+                                    "优先辅助P2P打洞提速；中转服务维护中，暂不切纯中转（仅本局生效）"
+                                } else {
+                                    "优先辅助P2P打洞提速，P2P不可用时切纯中转（仅本局生效）"
+                                };
+                                draw_text(&rt, &brush, &fonts.sub, assist_sub, d2d_rect(in_l + 12.0 * s, y + 28.0 * s, in_r - 12.0 * s, y + relay_h - 4.0 * s), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
                                 push_hit(relay_rc, UiHitId::ToggleRelayAssist);
                                 y += relay_h + 8.0 * s;
 
@@ -3799,13 +3896,167 @@ mod win_impl {
                                     }
                                     push_hit(rrc, *id);
                                 }
-                                y += row_h * rows.len() as f32 + 12.0 * s;
+                                y += row_h * rows.len() as f32 + 10.0 * s;
+                                let wp_meta = qlink_advanced::privacy_wallpapers::wallpaper_meta(&ui.privacy_wallpaper);
+                                let wp_nav_rc = d2d_rect(in_l, y, in_r, y + row_h);
+                                fill_rrect(&rt, &brush, wp_nav_rc, 11.0 * s, if hovered_now == UiHitId::NavPrivacyWallpaper { card_hov } else { card_bg });
+                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Shield, in_l + 18.0 * s, y + row_h * 0.5, 15.0 * s, accent);
+                                draw_text(&rt, &brush, &fonts.body, "隐私屏保壁纸", d2d_rect(in_l + 36.0 * s, y, in_l + 150.0 * s, y + row_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                draw_text(&rt, &brush, &fonts.sub, wp_meta.label, d2d_rect(in_l + 145.0 * s, y, in_r - 24.0 * s, y + row_h), accent, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::ChevronRight, in_r - 13.0 * s, y + row_h * 0.5, 11.0 * s, txt_sec);
+                                push_hit(wp_nav_rc, UiHitId::NavPrivacyWallpaper);
+                                y += row_h + 10.0 * s;
                                 if y + 38.0 * s <= bottom_limit {
                                     let lock_rc = d2d_rect(in_l, y, in_r, y + 38.0 * s);
                                     fill_rrect(&rt, &brush, lock_rc, 10.0 * s, if hovered_now == UiHitId::LockWorkstation { card_hov } else { card_bg });
                                     draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Lock, in_l + 18.0 * s, y + 19.0 * s, 15.0 * s, rgba(255, 159, 10, 1.0));
                                     draw_text(&rt, &brush, &fonts.body, "立即锁定远端电脑 (Win+L)", d2d_rect(in_l + 36.0 * s, y, in_r - 12.0 * s, y + 38.0 * s), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
                                     push_hit(lock_rc, UiHitId::LockWorkstation);
+                                }
+                            }
+                            DrawerPage::PrivacyWallpaper => {
+                                let cur_wp = qlink_advanced::privacy_wallpapers::normalize_wallpaper_id(&ui.privacy_wallpaper);
+                                let cur_meta = qlink_advanced::privacy_wallpapers::wallpaper_meta(cur_wp);
+
+                                // Top Switch Card matching Security / Screen cards
+                                let sw_rc = d2d_rect(in_l, y, in_r, y + row_h);
+                                fill_rrect(&rt, &brush, sw_rc, 11.0 * s, if hovered_now == UiHitId::TogglePrivacy { card_hov } else { card_bg });
+                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Shield, in_l + 18.0 * s, y + row_h * 0.5, 15.0 * s, if ui.privacy_active { accent } else { txt_sec });
+                                draw_text(&rt, &brush, &fonts.body, "开启防窥隐私屏", d2d_rect(in_l + 36.0 * s, y, in_r - 56.0 * s, y + row_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                draw_toggle_switch(&rt, &brush, d2d_rect(in_r - 48.0 * s, y + 10.0 * s, in_r - 12.0 * s, y + 30.0 * s), ui.privacy_active);
+                                push_hit(sw_rc, UiHitId::TogglePrivacy);
+                                y += row_h + 10.0 * s;
+
+                                draw_text(&rt, &brush, &fonts.section, "选择屏保壁纸", d2d_rect(in_l + 2.0 * s, y, in_l + 130.0 * s, y + 16.0 * s), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                draw_text(&rt, &brush, &fonts.sub, cur_meta.label, d2d_rect(in_l + 120.0 * s, y, in_r - 2.0 * s, y + 16.0 * s), accent, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                                y += 20.0 * s;
+
+                                let grid_top = y;
+                                let grid_bottom = bottom_limit.max(grid_top + 40.0 * s);
+                                let view_h = (grid_bottom - grid_top).max(1.0);
+                                let grid_vp = d2d_rect(in_l, grid_top, in_r, grid_bottom);
+                                next_wp_viewport = grid_vp;
+
+                                let col_gap = 8.0 * s;
+                                let row_gap = 8.0 * s;
+                                let sb_track_w = 5.0 * s;
+                                let grid_w = (in_w - sb_track_w - 3.0 * s).max(120.0 * s);
+                                let card_w = (grid_w - col_gap) * 0.5;
+                                let thumb_pad = 4.0 * s;
+                                let thumb_w = (card_w - thumb_pad * 2.0).max(40.0 * s);
+                                let thumb_h = thumb_w * 9.0 / 16.0;
+                                let lbl_h = 22.0 * s;
+                                let card_h = thumb_pad + thumb_h + lbl_h;
+                                let row_count = (qlink_advanced::privacy_wallpapers::PRIVACY_WALLPAPERS.len() + 1) / 2;
+                                let content_h = if row_count > 0 {
+                                    row_count as f32 * card_h + (row_count - 1) as f32 * row_gap
+                                } else {
+                                    0.0
+                                };
+                                let max_scroll = (content_h - view_h).max(0.0);
+                                next_wp_max_scroll = max_scroll;
+                                let scroll_y = initial_wp_scroll_y.clamp(0.0, max_scroll);
+
+                                rt.PushAxisAlignedClip(&grid_vp, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                                for (idx, item) in qlink_advanced::privacy_wallpapers::PRIVACY_WALLPAPERS.iter().enumerate() {
+                                    let row_i = idx / 2;
+                                    let col_i = idx % 2;
+                                    let cx0 = in_l + col_i as f32 * (card_w + col_gap);
+                                    let cy0 = grid_top + row_i as f32 * (card_h + row_gap) - scroll_y;
+                                    let card_rc = d2d_rect(cx0, cy0, cx0 + card_w, cy0 + card_h);
+                                    if card_rc.bottom < grid_top || card_rc.top > grid_bottom {
+                                        continue;
+                                    }
+
+                                    let hit_id = UiHitId::SelectPrivacyWallpaper(idx);
+                                    let sel = item.id == cur_wp;
+                                    let hov = hovered_now == hit_id;
+                                    let bg = if sel {
+                                        if hov { rgba(24, 138, 255, 0.34 * ui_a) } else { active_bg }
+                                    } else if hov {
+                                        card_hov
+                                    } else {
+                                        card_bg
+                                    };
+                                    fill_rrect(&rt, &brush, card_rc, 10.0 * s, bg);
+
+                                    let thumb_rc = d2d_rect(
+                                        cx0 + thumb_pad,
+                                        cy0 + thumb_pad,
+                                        cx0 + card_w - thumb_pad,
+                                        cy0 + thumb_pad + thumb_h,
+                                    );
+                                    if let Some(Some(bmp)) = wp_thumbs.get(idx) {
+                                        rt.DrawBitmap(
+                                            bmp,
+                                            Some(&thumb_rc),
+                                            ui_a,
+                                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                            None,
+                                        );
+                                    } else {
+                                        fill_rrect(&rt, &brush, thumb_rc, 6.0 * s, rgba(6, 8, 12, ui_a));
+                                        draw_vector_icon(
+                                            &factory,
+                                            &rt,
+                                            &brush,
+                                            st_ref,
+                                            IconKind::Lock,
+                                            (thumb_rc.left + thumb_rc.right) * 0.5,
+                                            (thumb_rc.top + thumb_rc.bottom) * 0.5,
+                                            13.0 * s,
+                                            rgba(164, 172, 188, 0.72 * ui_a),
+                                        );
+                                    }
+                                    stroke_rrect(
+                                        &rt,
+                                        &brush,
+                                        thumb_rc,
+                                        6.0 * s,
+                                        if sel { rgba(0, 122, 255, 0.85 * ui_a) } else { rgba(255, 255, 255, 0.12 * ui_a) },
+                                        if sel { 1.4 * s } else { 0.8 * s },
+                                    );
+
+                                    if sel {
+                                        stroke_rrect(&rt, &brush, card_rc, 10.0 * s, rgba(0, 122, 255, 0.78 * ui_a), 1.3 * s);
+                                        let chk_r = 7.5 * s;
+                                        let chk_x = thumb_rc.right - chk_r - 3.0 * s;
+                                        let chk_y = thumb_rc.top + chk_r + 3.0 * s;
+                                        brush.SetColor(&rgba(0, 122, 255, 0.96 * ui_a));
+                                        rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt(chk_x, chk_y), radiusX: chk_r, radiusY: chk_r }, &brush);
+                                        draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Check, chk_x, chk_y, 7.0 * s, rgba(255, 255, 255, ui_a));
+                                    }
+
+                                    let lbl_rc = d2d_rect(cx0 + 3.0 * s, thumb_rc.bottom + 1.0 * s, cx0 + card_w - 3.0 * s, card_rc.bottom - 1.0 * s);
+                                    draw_text(
+                                        &rt,
+                                        &brush,
+                                        if sel { &fonts.body_bold } else { &fonts.tile },
+                                        item.label,
+                                        lbl_rc,
+                                        if sel { rgba(96, 172, 255, ui_a) } else { txt_pri },
+                                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                                    );
+
+                                    let hit_top = card_rc.top.max(grid_top);
+                                    let hit_bot = card_rc.bottom.min(grid_bottom);
+                                    if hit_bot > hit_top + 4.0 * s {
+                                        push_hit(d2d_rect(card_rc.left, hit_top, card_rc.right, hit_bot), hit_id);
+                                    }
+                                }
+                                rt.PopAxisAlignedClip();
+
+                                if max_scroll > 1.0 {
+                                    let track_x = in_r - sb_track_w;
+                                    let thumb_bar_h = (view_h * (view_h / content_h)).clamp(24.0 * s, view_h * 0.85);
+                                    let bar_y = grid_top + (scroll_y / max_scroll) * (view_h - thumb_bar_h);
+                                    fill_rrect(
+                                        &rt,
+                                        &brush,
+                                        d2d_rect(track_x + 1.0 * s, bar_y, in_r - 1.0 * s, bar_y + thumb_bar_h),
+                                        2.0 * s,
+                                        rgba(255, 255, 255, 0.24 * ui_a),
+                                    );
                                 }
                             }
                             DrawerPage::Tools => {
@@ -3944,6 +4195,9 @@ mod win_impl {
                         }
                     }
                     rt.PopAxisAlignedClip();
+                    ov.wp_viewport_rect = next_wp_viewport;
+                    ov.wp_max_scroll = next_wp_max_scroll;
+                    ov.wp_scroll_y = ov.wp_scroll_y.clamp(0.0, next_wp_max_scroll);
                 }
 
                 // ==================== 5. Unified Direct2D Virtual Mouse Cursor (Fallback Only!) ====================
@@ -4366,6 +4620,14 @@ mod win_impl {
                             ov.fab_y_ratio = (ov.fab_press_y_ratio + dy / ch).clamp(0.10, 0.90);
                             handled_by_ui = true;
                             need_repaint = true;
+                        } else if ov.wp_dragging {
+                            let dy = y - ov.wp_press_pt.1;
+                            if dy.abs() > 6.0 || (x - ov.wp_press_pt.0).abs() > 6.0 {
+                                ov.wp_drag_moved = true;
+                            }
+                            ov.wp_scroll_y = (ov.wp_press_scroll_y - dy).clamp(0.0, ov.wp_max_scroll);
+                            handled_by_ui = true;
+                            need_repaint = true;
                         } else {
                             let hit = hit_test_ui(&ov, x, y);
                             if hit != ov.hovered {
@@ -4424,7 +4686,7 @@ mod win_impl {
                         if !apply_native_hw_cursor(hwnd, state, x, y) {
                             SetCursor(None);
                             if let Ok(mut ov) = state.interact.lock() {
-                                if ov.last_cursor_paint.elapsed() >= Duration::from_millis(8) {
+                                if ov.last_cursor_paint.elapsed() >= Duration::from_millis(16) {
                                     ov.last_cursor_paint = Instant::now();
                                     need_repaint = true;
                                 }
@@ -4461,6 +4723,18 @@ mod win_impl {
                             ov.fab_drag_moved = false;
                             ov.fab_press_pt = (x, y);
                             ov.fab_press_y_ratio = ov.fab_y_ratio;
+                            let _ = SetCapture(hwnd);
+                            return LRESULT(0);
+                        }
+                        if ov.sidebar_open
+                            && ov.page == DrawerPage::PrivacyWallpaper
+                            && ov.wp_max_scroll > 0.5
+                            && pt_in_d2d(ov.wp_viewport_rect, x, y)
+                        {
+                            ov.wp_dragging = true;
+                            ov.wp_drag_moved = false;
+                            ov.wp_press_pt = (x, y);
+                            ov.wp_press_scroll_y = ov.wp_scroll_y;
                             let _ = SetCapture(hwnd);
                             return LRESULT(0);
                         }
@@ -4543,25 +4817,46 @@ mod win_impl {
                 if let Some(state) = get_state(hwnd) {
                     let mut was_fab = false;
                     let mut was_moved = false;
+                    let mut was_wp_drag = false;
+                    let mut wp_moved = false;
+                    let mut wp_tap_hit = UiHitId::None;
                     let mut was_remote_left_down = false;
                     let mut over_ui = false;
                     if let Ok(mut ov) = state.interact.lock() {
                         was_remote_left_down = ov.left_down;
                         ov.left_down = false;
+                        let x = (lparam.0 & 0xFFFF) as i16 as f32;
+                        let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                         if ov.fab_dragging {
                             was_fab = true;
                             was_moved = ov.fab_drag_moved;
                             ov.fab_dragging = false;
                             ov.fab_drag_moved = false;
                         }
-                        let x = (lparam.0 & 0xFFFF) as i16 as f32;
-                        let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                        if ov.wp_dragging {
+                            was_wp_drag = true;
+                            wp_moved = ov.wp_drag_moved;
+                            ov.wp_dragging = false;
+                            ov.wp_drag_moved = false;
+                            if !wp_moved {
+                                wp_tap_hit = hit_test_ui(&ov, x, y);
+                            }
+                        }
                         over_ui = is_over_overlay(&ov, x, y);
                     }
                     if was_fab {
                         let _ = ReleaseCapture();
                         if !was_moved {
                             dispatch_ui_click(hwnd, state, UiHitId::FabToggle);
+                        } else {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        return LRESULT(0);
+                    }
+                    if was_wp_drag {
+                        let _ = ReleaseCapture();
+                        if !wp_moved && wp_tap_hit != UiHitId::None {
+                            dispatch_ui_click(hwnd, state, wp_tap_hit);
                         } else {
                             let _ = InvalidateRect(hwnd, None, false);
                         }
@@ -4648,16 +4943,31 @@ mod win_impl {
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL_MSG => {
                 if let Some(state) = get_state(hwnd) {
-                    let over_ui = state
-                        .interact
-                        .lock()
-                        .map(|ov| is_over_overlay(&ov, ov.mouse_x, ov.mouse_y))
-                        .unwrap_or(false);
+                    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                    let mut scrolled_drawer = false;
+                    let mut over_ui = false;
+                    if let Ok(mut ov) = state.interact.lock() {
+                        if msg == WM_MOUSEWHEEL
+                            && delta != 0
+                            && ov.sidebar_open
+                            && ov.page == DrawerPage::PrivacyWallpaper
+                            && ov.wp_max_scroll > 0.5
+                            && pt_in_d2d(ov.sidebar_rect, ov.mouse_x, ov.mouse_y)
+                        {
+                            let step = (delta as f32 / 120.0) * 56.0;
+                            ov.wp_scroll_y = (ov.wp_scroll_y - step).clamp(0.0, ov.wp_max_scroll);
+                            scrolled_drawer = true;
+                        }
+                        over_ui = is_over_overlay(&ov, ov.mouse_x, ov.mouse_y);
+                    }
+                    if scrolled_drawer {
+                        let _ = InvalidateRect(hwnd, None, false);
+                        return LRESULT(0);
+                    }
                     let view_only = state.ui_state.lock().map(|u| u.view_only).unwrap_or(false);
                     if !over_ui && !view_only && state.has_frame.load(Ordering::Relaxed) {
                         // Phase 1.4 Trackpad Gestures: preserve exact raw i16 sub-detent WHEEL_DELTA
                         // for both vertical (WM_MOUSEWHEEL) & horizontal (WM_MOUSEHWHEEL) gestures!
-                        let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
                         if delta != 0 {
                             let (dx, dy) = if msg == WM_MOUSEHWHEEL_MSG {
                                 (delta, 0i16)

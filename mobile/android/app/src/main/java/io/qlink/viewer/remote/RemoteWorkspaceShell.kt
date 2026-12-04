@@ -598,30 +598,70 @@ fun RemoteWorkspaceShell(
 
             // Screen Annotation Drawing Overlay (Watch-Only & Controller modes)
             var annStrokeSeq by remember { mutableStateOf(1L) }
-            val annStrokes = remember { mutableStateListOf<List<Offset>>() }
+            val annStrokes = remember { mutableStateListOf<Pair<List<Offset>, Long>>() }
             val currentStroke = remember { mutableStateListOf<Offset>() }
+            var annSize by remember { mutableStateOf(IntSize(1, 1)) }
+            val curAnnAspect by rememberUpdatedState(effectiveAspect.coerceIn(0.3f, 4.0f))
+            val curAnnZoom by rememberUpdatedState(zoomScale)
+            val curAnnPan by rememberUpdatedState(panOffset)
+            LaunchedEffect(annStrokes.size) {
+                while (annStrokes.isNotEmpty()) {
+                    delay(250L)
+                    val now = System.currentTimeMillis()
+                    annStrokes.removeAll { now - it.second >= 8000L }
+                }
+            }
+            fun mapAnnTouchToDesktop(pt: Offset, canvasSize: IntSize): Offset {
+                val bw = canvasSize.width.coerceAtLeast(1).toFloat()
+                val bh = canvasSize.height.coerceAtLeast(1).toFloat()
+                val aspect = curAnnAspect
+                val vidW = if (bw / bh > aspect) bh * aspect else bw
+                val vidH = if (bw / bh > aspect) bh else bw / aspect
+                val vx0 = (bw - vidW) * 0.5f
+                val vy0 = (bh - vidH) * 0.5f
+                val z = curAnnZoom.coerceAtLeast(1f)
+                val unzoomedX = (pt.x - bw * 0.5f - curAnnPan.x) / z + bw * 0.5f
+                val unzoomedY = (pt.y - bh * 0.5f - curAnnPan.y) / z + bh * 0.5f
+                val nx = ((unzoomedX - vx0) / vidW.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                val ny = ((unzoomedY - vy0) / vidH.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                return Offset(nx, ny)
+            }
+            fun mapDesktopToAnnScreen(norm: Offset, bw: Float, bh: Float): Offset {
+                val aspect = curAnnAspect
+                val vidW = if (bw / bh > aspect) bh * aspect else bw
+                val vidH = if (bw / bh > aspect) bh else bw / aspect
+                val vx0 = (bw - vidW) * 0.5f
+                val vy0 = (bh - vidH) * 0.5f
+                val baseX = vx0 + norm.x * vidW
+                val baseY = vy0 + norm.y * vidH
+                val z = curAnnZoom.coerceAtLeast(1f)
+                return Offset(
+                    (baseX - bw * 0.5f) * z + bw * 0.5f + curAnnPan.x,
+                    (baseY - bh * 0.5f) * z + bh * 0.5f + curAnnPan.y,
+                )
+            }
             if (!isInAndroidPip && controller.annotateMode && isConnected && hasFirstVideoFrame && !controller.showDrawer && !controller.showKeymapEditor) {
                 androidx.compose.foundation.Canvas(
                     modifier = Modifier
                         .fillMaxSize()
+                        .onSizeChanged { annSize = it }
                         .pointerInput(Unit) {
                             detectDragGestures(
                                 onDragStart = { start ->
                                     annStrokeSeq += 1L
                                     currentStroke.clear()
-                                    val nx = (start.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                    val ny = (start.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                    currentStroke.add(Offset(nx, ny))
+                                    val pt = mapAnnTouchToDesktop(start, annSize)
+                                    currentStroke.add(pt)
                                     controller.nativeClient.sendAnnotationStroke(
                                         annStrokeSeq,
                                         0xFFFF3B5C.toInt(),
                                         4f,
-                                        floatArrayOf(nx, ny),
+                                        floatArrayOf(pt.x, pt.y),
                                     )
                                 },
                                 onDragEnd = {
                                     if (currentStroke.isNotEmpty()) {
-                                        annStrokes.add(currentStroke.toList())
+                                        annStrokes.add(currentStroke.toList() to System.currentTimeMillis())
                                         currentStroke.clear()
                                     }
                                 },
@@ -630,11 +670,10 @@ fun RemoteWorkspaceShell(
                                 },
                             ) { change, _ ->
                                 change.consume()
-                                val nx = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                val ny = (change.position.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                val pt = mapAnnTouchToDesktop(change.position, annSize)
                                 val last = currentStroke.lastOrNull()
-                                if (last == null || kotlin.math.hypot((nx - last.x).toDouble(), (ny - last.y).toDouble()) >= 0.004) {
-                                    currentStroke.add(Offset(nx, ny))
+                                if (last == null || kotlin.math.hypot((pt.x - last.x).toDouble(), (pt.y - last.y).toDouble()) >= 0.004) {
+                                    currentStroke.add(pt)
                                     if (currentStroke.size <= 160) {
                                         val flat = FloatArray(currentStroke.size * 2)
                                         for (i in currentStroke.indices) {
@@ -658,14 +697,14 @@ fun RemoteWorkspaceShell(
                         for (i in 0 until pts.size - 1) {
                             drawLine(
                                 color = strokeColor,
-                                start = Offset(pts[i].x * size.width, pts[i].y * size.height),
-                                end = Offset(pts[i + 1].x * size.width, pts[i + 1].y * size.height),
+                                start = mapDesktopToAnnScreen(pts[i], size.width, size.height),
+                                end = mapDesktopToAnnScreen(pts[i + 1], size.width, size.height),
                                 strokeWidth = 6f,
                                 cap = androidx.compose.ui.graphics.StrokeCap.Round,
                             )
                         }
                     }
-                    annStrokes.forEach(::drawNormStroke)
+                    annStrokes.forEach { (pts, _) -> drawNormStroke(pts) }
                     drawNormStroke(currentStroke)
                 }
             }
@@ -1366,6 +1405,7 @@ private fun RemoteVideoTouchStage(
                 controller.fullscreenWindowGuideActive,
             ) {
                 val tapSlopPx = with(density) { 14.dp.toPx() }
+                val longPressSlopPx = with(density) { 6.dp.toPx() }
                 val twoFingerSlopPx = with(density) { 18.dp.toPx() }
                 val doubleTapDragSlopPx = with(density) { 8.dp.toPx() }
                 var lastTapUpMs = 0L
@@ -1384,8 +1424,8 @@ private fun RemoteVideoTouchStage(
                     var dragButtonHeld = false
                     var liveCursorX = curCursorX
                     var liveCursorY = curCursorY
-                    val isPotentialDoubleTapDrag =
-                        (controller.inputMode == ControlInputMode.MOUSE_POINTER) && (downTime - lastTapUpMs < 320L)
+                    // Disable quick-swipe double-tap-drag in virtual mouse mode so normal swiping never triggers accidental drag/text selection.
+                    val isPotentialDoubleTapDrag = false
 
                     if (!controller.viewOnly && controller.inputMode == ControlInputMode.TOUCH) {
                         val (nx, ny) = mapTouchToDesktop(downPos)
@@ -1399,12 +1439,12 @@ private fun RemoteVideoTouchStage(
                         }
                     }
 
-                    // Req 8c: 380ms stationary long-press enters Left-Button Drag Selection mode!
+                    // Req 8c: 600ms strictly stationary long-press activates Left-Button Drag Selection mode!
                     var longPressJob: Job? = null
                     if (!controller.viewOnly && !(controller.inputMode == ControlInputMode.TOUCH && controller.tabletTouchMode)) {
                         longPressJob = scope.launch {
-                            delay(380L)
-                            if (!multiTouch && !dragButtonHeld && movedTotalPx < tapSlopPx) {
+                            delay(600L)
+                            if (!multiTouch && !dragButtonHeld && movedTotalPx < longPressSlopPx) {
                                 longPressFired = true
                                 dragButtonHeld = true
                                 activeDragSelect = true
@@ -1469,7 +1509,7 @@ private fun RemoteVideoTouchStage(
                                 val dy = cur.y - prevPos.y
                                 movedTotalPx += hypot(dx, dy)
                                 prevPos = cur
-                                if (movedTotalPx >= tapSlopPx) {
+                                if (movedTotalPx >= longPressSlopPx) {
                                     longPressJob?.cancel()
                                 }
 
@@ -1486,7 +1526,7 @@ private fun RemoteVideoTouchStage(
                                     val relDx = dx / denomW
                                     val relDy = dy / denomH
                                     val stepMag = hypot(relDx, relDy)
-                                    val accel = if (controller.smartMouseEnabled) (1f + min(1.35f, stepMag * 15f)) else 1f
+                                    val accel = if (controller.smartMouseEnabled) (1f + min(0.75f, stepMag * 9f)) else 1f
                                     val gain = controller.pointerSpeed * accel
                                     val nx = (liveCursorX + relDx * gain).coerceIn(0f, 1f)
                                     val ny = (liveCursorY + relDy * gain).coerceIn(0f, 1f)

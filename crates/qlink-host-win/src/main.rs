@@ -78,9 +78,12 @@ struct Args {
     /// Auto-generate a random 6-digit one-time remote assistance code on startup
     #[arg(long, default_value_t = false)]
     random_assist_code: bool,
-    /// Auto-enable crash-safe privacy screen (black physical monitor, visible to Viewer)
+    /// Auto-enable crash-safe privacy screen (physical monitor curtain, visible to Viewer)
     #[arg(long, default_value_t = false)]
     privacy_screen: bool,
+    /// Default privacy screensaver wallpaper ID (e.g. `tech_grid`, `crt_green`, `solid_black`)
+    #[arg(long, default_value = "tech_grid")]
+    privacy_wallpaper: String,
     /// Auto-mute Host physical speakers while Viewer is connected (auto-restored on disconnect)
     #[arg(long, default_value_t = false)]
     mute_host: bool,
@@ -446,6 +449,7 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    set_global_privacy_wallpaper(&args.privacy_wallpaper);
     if let Some(ref spec) = args.allow_overlay_nic {
         std::env::set_var("QLINK_ALLOW_OVERLAY_NICS", spec);
     }
@@ -542,6 +546,11 @@ async fn main() -> Result<()> {
                             Some("query_sessions") => {
                                 emit_host_sessions_event();
                             }
+                            Some("set_privacy_wallpaper") => {
+                                if let Some(wp) = val.get("wallpaper").and_then(|v| v.as_str()) {
+                                    set_global_privacy_wallpaper(wp);
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -583,6 +592,32 @@ fn global_overlay() -> &'static Arc<physical_overlay::PhysicalOverlayManager> {
     static GLOBAL: std::sync::OnceLock<Arc<physical_overlay::PhysicalOverlayManager>> =
         std::sync::OnceLock::new();
     GLOBAL.get_or_init(physical_overlay::PhysicalOverlayManager::new)
+}
+
+fn global_privacy_wallpaper_slot() -> &'static std::sync::Mutex<String> {
+    static WALLPAPER: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+    WALLPAPER.get_or_init(|| {
+        std::sync::Mutex::new(
+            qlink_advanced::privacy_wallpapers::DEFAULT_PRIVACY_WALLPAPER_ID.to_string(),
+        )
+    })
+}
+
+fn set_global_privacy_wallpaper(raw: &str) -> String {
+    let norm = qlink_advanced::privacy_wallpapers::normalize_wallpaper_id(raw).to_string();
+    if let Ok(mut g) = global_privacy_wallpaper_slot().lock() {
+        *g = norm.clone();
+    }
+    norm
+}
+
+fn get_global_privacy_wallpaper() -> String {
+    global_privacy_wallpaper_slot()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| {
+            qlink_advanced::privacy_wallpapers::DEFAULT_PRIVACY_WALLPAPER_ID.to_string()
+        })
 }
 
 fn prune_failures(q: &mut std::collections::VecDeque<Instant>, now: Instant) {
@@ -813,6 +848,7 @@ async fn serve_peer(
     // turning Privacy Screen ON immediately hides physical annotations & popups; turning it OFF
     // (remote command OR physical Ctrl+Alt+Shift+P) replays valid <60s popups and drops expired ones!
     let privacy = qlink_advanced::privacy_screen::PrivacyScreen::new();
+    privacy.set_wallpaper(&get_global_privacy_wallpaper());
     {
         let ov_hook = overlay_mgr.clone();
         privacy.set_on_state_change(Arc::new(move |active| {
@@ -1158,7 +1194,7 @@ async fn serve_peer(
                 break;
             }
             let age = ready.completed_at.elapsed();
-            if !ready.keyframe && age > Duration::from_millis(50) {
+            if !ready.keyframe && age > Duration::from_millis(90) {
                 dropping = true;
                 video_idr.store(true, Ordering::Release);
                 continue;
@@ -1249,6 +1285,7 @@ async fn serve_peer(
             assigned_role: role_snap.role,
             active_controller_id: role_snap.controller_device_id,
             viewer_count: role_snap.viewer_count,
+            privacy_wallpaper: privacy.wallpaper_id(),
         }
     };
 
@@ -1520,6 +1557,11 @@ async fn serve_peer(
                                 let _ = qlink_advanced::lock_screen::lock_workstation();
                             }
                             HostActionKind::SetPrivacyScreen => {
+                                let wp_arg = cmd.arg.trim();
+                                if !wp_arg.is_empty() {
+                                    let norm = set_global_privacy_wallpaper(wp_arg);
+                                    privacy.set_wallpaper(&norm);
+                                }
                                 privacy.set_enabled(cmd.enabled);
                                 privacy_mode_val.store(if cmd.enabled { 2 } else { 0 }, Ordering::Relaxed);
                                 if !cmd.enabled {
@@ -2039,13 +2081,11 @@ impl VramEncodeWorker {
                     if new_br != last_bitrate {
                         let accepted = encoder.set_bitrate_kbps(new_br);
                         let instant = encoder.supports_instant_bitrate_reconfigure();
-                        let big_delta = !instant
-                            && last_bitrate > 0
-                            && (new_br.abs_diff(last_bitrate) * 100 / last_bitrate) >= 25;
+                        let big_delta = last_bitrate > 0
+                            && (new_br.abs_diff(last_bitrate) * 100 / last_bitrate) >= 50;
                         last_bitrate = new_br;
-                        if !accepted
-                            || (big_delta
-                                && last_bitrate_rebuild.elapsed() >= Duration::from_millis(1500))
+                        if (!accepted || (!instant && big_delta))
+                            && last_bitrate_rebuild.elapsed() >= Duration::from_millis(4000)
                         {
                             last_bitrate_rebuild = Instant::now();
                             needs_rebuild_for_enc.store(true, Ordering::Release);
@@ -2184,10 +2224,10 @@ impl VramEncodeWorker {
                             } else if encoder.is_zero_copy() {
                                 consecutive_empty_zero_copy =
                                     consecutive_empty_zero_copy.saturating_add(1);
-                                if consecutive_empty_zero_copy >= 5 {
+                                if consecutive_empty_zero_copy >= 24 {
                                     tracing::warn!(
                                         encoder = %encoder.name(),
-                                        "Zero-copy encode produced 5 consecutive empty outputs; switching to compact NV12 readback"
+                                        "Zero-copy encode produced 24 consecutive empty outputs; switching to compact NV12 readback"
                                     );
                                     encoder.disable_zero_copy();
                                     consecutive_empty_zero_copy = 0;

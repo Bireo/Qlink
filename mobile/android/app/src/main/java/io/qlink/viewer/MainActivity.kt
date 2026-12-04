@@ -337,6 +337,7 @@ private fun QlinkAndroidRoot(
     var activeRemoteName by remember { mutableStateOf("") }
     var activeViewOnly by remember { mutableStateOf(false) }
     var forceRelay by remember { mutableStateOf(prefs.getBoolean("force_relay", false)) }
+    var allowPureRelay by remember { mutableStateOf(true) }
     // Per-session ONLY relay speed optimization (always defaults to false = Direct/P2P, auto-resets on exit!)
     var sessionRelayBoost by remember { mutableStateOf(false) }
     val remoteUiPrefs = remember { activity.getSharedPreferences("qlink_remote_ui_v2", Context.MODE_PRIVATE) }
@@ -467,13 +468,35 @@ private fun QlinkAndroidRoot(
         }
     }
 
-    // Periodic device list auto-refresh while logged in and not in remote session
-    LaunchedEffect(authToken, activeRemoteTargetId) {
+    // Periodic device list auto-refresh + relay policy sync while logged in and not in remote session
+    LaunchedEffect(authToken, hubHttp, activeRemoteTargetId) {
         if (authToken.isNotBlank() && activeRemoteTargetId == null) {
+            runCatching { HubAccountClient.health(hubHttp) }.onSuccess { h ->
+                allowPureRelay = h.allowPureRelay
+                remoteController.allowPureRelay = h.allowPureRelay
+                nativeClient.setAllowPureRelay(h.allowPureRelay)
+                if (!h.allowPureRelay && forceRelay) {
+                    forceRelay = false
+                    prefs.edit().putBoolean("force_relay", false).apply()
+                }
+            }
             refreshDevices(silent = false)
+            var tick = 0
             while (true) {
                 delay(4_000)
+                tick++
                 refreshDevices(silent = true)
+                if (tick % 4 == 0) {
+                    runCatching { HubAccountClient.health(hubHttp) }.onSuccess { h ->
+                        allowPureRelay = h.allowPureRelay
+                        remoteController.allowPureRelay = h.allowPureRelay
+                        nativeClient.setAllowPureRelay(h.allowPureRelay)
+                        if (!h.allowPureRelay && forceRelay) {
+                            forceRelay = false
+                            prefs.edit().putBoolean("force_relay", false).apply()
+                        }
+                    }
+                }
             }
         }
     }
@@ -591,9 +614,13 @@ private fun QlinkAndroidRoot(
                     return@launch
                 }
             }
+            if (forceRelayOverride == true && !allowPureRelay) {
+                showToast("中转服务维护中，暂不可用")
+                return@launch
+            }
             // Strictly separate Forced Relay (Settings `forceRelay` / explicit override) from
             // Relay-Assisted P2P ("优化连接" in-session drawer toggle).
-            val effectiveForceRelay = forceRelayOverride ?: forceRelay
+            val effectiveForceRelay = if (allowPureRelay) (forceRelayOverride ?: forceRelay) else false
             val effectiveRelayAssist = (relayAssistOverride ?: false) && !effectiveForceRelay
             recordRecentConnection(activity, targetId, title)
             sessionRelayBoost = effectiveRelayAssist
@@ -607,6 +634,7 @@ private fun QlinkAndroidRoot(
                 nativeClient.setAssistCode(assistCode)
             }
             remoteController.reloadPrefsFromStorage()
+            remoteController.allowPureRelay = allowPureRelay
             remoteController.viewOnly = viewOnly
             remoteController.soundEnabled = !audioMuted
             remoteController.forceRelayBoost = effectiveRelayAssist
@@ -632,6 +660,7 @@ private fun QlinkAndroidRoot(
                 stunAddr = "stun.miwifi.com:3478",
                 forceRelay = effectiveForceRelay,
                 relayAssist = effectiveRelayAssist,
+                allowPureRelay = allowPureRelay,
                 listener = object : QlinkListener {
                 override fun onState(stateCode: Int, route: String, detail: String) {
                     fun localizeDetail(raw: String): String {
@@ -1060,7 +1089,7 @@ private fun QlinkAndroidRoot(
                             deviceName = ftDev.label,
                             hubWsUrl = HubAccountClient.httpToWs(hubHttp),
                             targetId = ftDev.deviceId,
-                            forceRelay = forceRelay,
+                            forceRelay = if (allowPureRelay) forceRelay else false,
                             controller = remoteController,
                             onDismiss = { detailFileTransferTarget = null },
                         )
@@ -1069,7 +1098,7 @@ private fun QlinkAndroidRoot(
                         RemoteTerminalModal(
                             hubWsUrl = HubAccountClient.httpToWs(hubHttp),
                             targetId = termDev.deviceId,
-                            forceRelay = forceRelay,
+                            forceRelay = if (allowPureRelay) forceRelay else false,
                             controller = remoteController,
                             onDismiss = { detailTerminalTarget = null },
                         )
@@ -1155,13 +1184,26 @@ private fun QlinkAndroidRoot(
                                         localDeviceId = localDeviceId,
                                         hubHttp = hubHttp,
                                         forceRelay = forceRelay,
+                                        allowPureRelay = allowPureRelay,
                                         defaultMuted = defaultMuted,
                                         keepScreenOn = keepScreenOn,
                                         showHud = showHud,
                                         showMouseButtons = showMouseButtons,
                                         onToggleForceRelay = {
-                                            forceRelay = !forceRelay
-                                            prefs.edit().putBoolean("force_relay", forceRelay).apply()
+                                            if (!allowPureRelay) {
+                                                showToast("中转服务维护中，暂不可用")
+                                            } else {
+                                                forceRelay = !forceRelay
+                                                prefs.edit().putBoolean("force_relay", forceRelay).apply()
+                                            }
+                                        },
+                                        onAllowPureRelayChanged = { allow ->
+                                            allowPureRelay = allow
+                                            remoteController.allowPureRelay = allow
+                                            if (!allow && forceRelay) {
+                                                forceRelay = false
+                                                prefs.edit().putBoolean("force_relay", false).apply()
+                                            }
                                         },
                                         onToggleDefaultMuted = {
                                             defaultMuted = !defaultMuted
@@ -3636,11 +3678,13 @@ private fun ProfileTab(
     localDeviceId: String,
     hubHttp: String,
     forceRelay: Boolean,
+    allowPureRelay: Boolean,
     defaultMuted: Boolean,
     keepScreenOn: Boolean,
     showHud: Boolean,
     showMouseButtons: Boolean,
     onToggleForceRelay: () -> Unit,
+    onAllowPureRelayChanged: (Boolean) -> Unit,
     onToggleDefaultMuted: () -> Unit,
     onToggleKeepScreenOn: () -> Unit,
     onToggleHud: () -> Unit,
@@ -4393,6 +4437,77 @@ private fun ProfileTab(
                                                     )
                                                 }
                                             }
+                                        }
+                                    }
+
+                                    HorizontalDivider(color = DividerGray)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        val effectiveAllowRelay = healthInfo?.allowPureRelay ?: allowPureRelay
+                                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                            Text("强制中转连接", fontSize = 14.5.sp, color = TextPrimary)
+                                            Text(
+                                                if (effectiveAllowRelay) "跳过直连与 P2P 打洞，全程走服务器中转"
+                                                else "中转服务维护中，暂不可用（不影响 P2P 辅助打洞）",
+                                                fontSize = 11.5.sp,
+                                                color = if (effectiveAllowRelay) TextSecondary else Color(0xFFD97706),
+                                            )
+                                        }
+                                        AppleCupertinoSwitch(
+                                            checked = effectiveAllowRelay && forceRelay,
+                                            onCheckedChange = {
+                                                if (!effectiveAllowRelay) {
+                                                    onToast("中转服务维护中，暂不可用")
+                                                } else {
+                                                    onToggleForceRelay()
+                                                }
+                                            },
+                                            inactiveTrackColor = Color(0xFFE2E5EC),
+                                        )
+                                    }
+
+                                    if (isAdmin) {
+                                        val effectiveAllowRelay = healthInfo?.allowPureRelay ?: allowPureRelay
+                                        HorizontalDivider(color = DividerGray)
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                                Text("全局纯服务器中转（管理员）", fontSize = 14.5.sp, color = TextPrimary)
+                                                Text(
+                                                    "关闭后全软件隐藏/禁用纯中转与中转回退（客户端提示维护中），仅保留 P2P 打洞辅助",
+                                                    fontSize = 11.5.sp,
+                                                    color = TextSecondary,
+                                                )
+                                            }
+                                            AppleCupertinoSwitch(
+                                                checked = effectiveAllowRelay,
+                                                onCheckedChange = { target ->
+                                                    if (busy || token.isBlank()) return@AppleCupertinoSwitch
+                                                    busy = true
+                                                    scope.launch {
+                                                        runCatching {
+                                                            HubAccountClient.setRelayPolicy(hubHttp, token, target)
+                                                        }.onSuccess { nextAllow ->
+                                                            onAllowPureRelayChanged(nextAllow)
+                                                            healthInfo = healthInfo?.copy(allowPureRelay = nextAllow)
+                                                            onToast(
+                                                                if (nextAllow) "已开启全网纯服务器中转"
+                                                                else "已关闭纯服务器中转（客户端将提示中转服务维护中）"
+                                                            )
+                                                        }.onFailure { err ->
+                                                            onToast(err.message ?: "切换失败")
+                                                        }
+                                                        busy = false
+                                                    }
+                                                },
+                                                inactiveTrackColor = Color(0xFFE2E5EC),
+                                            )
                                         }
                                     }
 

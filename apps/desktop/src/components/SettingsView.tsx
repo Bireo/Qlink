@@ -43,6 +43,7 @@ import {
   hubLatestUpdate,
   hubLogoutAll,
   hubSendBindCode,
+  hubSetRelayPolicy,
   hubUpdateDevice,
   hubUpdateProfile,
   hubVerifyBind,
@@ -78,6 +79,10 @@ import {
   verifyClientPin,
 } from "../utils/security";
 import { AnimatedCheckSvg, AnimatedCountdownRing, ArcSpinnerSvg } from "./AnimatedIcons";
+import {
+  getPrivacyWallpaperLabel,
+  PRIVACY_WALLPAPER_PRESETS,
+} from "../assets/privacyWallpapers";
 
 export { DEFAULT_PREFS };
 export type { Prefs, ThemeMode, CloseAction };
@@ -87,6 +92,8 @@ interface SettingsViewProps {
   user: AccountUser;
   token: string;
   localInfo: LocalDeviceInfo | null;
+  allowPureRelay?: boolean;
+  onAllowPureRelayChanged?: (allow: boolean) => void;
   initialTab?: SettingsTab;
   onUpdatePrefs: (patch: Partial<Prefs>, applyHost?: boolean) => Promise<void> | void;
   onToggleAllowHost: () => Promise<void>;
@@ -122,6 +129,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   user,
   token,
   localInfo,
+  allowPureRelay = true,
+  onAllowPureRelayChanged,
   initialTab = "general",
   onUpdatePrefs,
   onToggleAllowHost,
@@ -148,6 +157,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   // Security & Account states
   const [showLockConfig, setShowLockConfig] = useState(false);
+  const [showPrivacyWallpaperConfig, setShowPrivacyWallpaperConfig] = useState(false);
   const [lockCurPin, setLockCurPin] = useState("");
   const [lockNewPin, setLockNewPin] = useState("");
   const [lockConfirmPin, setLockConfirmPin] = useState("");
@@ -219,11 +229,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     return () => clearTimeout(t);
   }, [bindCooldown]);
 
+  const [relayPolicyBusy, setRelayPolicyBusy] = useState(false);
+
   const runHealthCheck = async (targetUrl?: string) => {
     setPinging(true);
     try {
       const h = await hubHealth(targetUrl || prefs.hubHttp);
       setHealth(h);
+      if (typeof h.allow_pure_relay === "boolean") {
+        onAllowPureRelayChanged?.(h.allow_pure_relay);
+      }
     } catch {
       setHealth(null);
       onToast("无法连接到服务器");
@@ -1270,10 +1285,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </span>
                   <div className="set-meta">
                     <div className="set-title">被控时默认开启防窥隐私屏</div>
-                    <div className="set-sub">远控接入时自动黑屏，防止旁人窥视本机画面</div>
+                    <div className="set-sub">
+                      远控接入时自动展示防窥屏保壁纸（当前：{getPrivacyWallpaperLabel(prefs.privacyWallpaper)}），防止旁人窥视本机画面
+                    </div>
                   </div>
                 </div>
                 <div className="set-item-right">
+                  <button
+                    className="privacy-wp-pill"
+                    onClick={() => setShowPrivacyWallpaperConfig((v) => !v)}
+                    title="选择隐私屏保壁纸"
+                  >
+                    <span>{getPrivacyWallpaperLabel(prefs.privacyWallpaper)}</span>
+                    <ChevronDown
+                      size={14}
+                      style={{
+                        transform: showPrivacyWallpaperConfig ? "rotate(180deg)" : "none",
+                        transition: "transform 0.2s",
+                      }}
+                    />
+                  </button>
                   <span className="switch-state">{prefs.privacyScreen ? "开" : "关"}</span>
                   <button
                     className={`switch ${prefs.privacyScreen ? "on" : ""}`}
@@ -1284,6 +1315,46 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   />
                 </div>
               </div>
+
+              {showPrivacyWallpaperConfig && (
+                <div className="set-subpanel panel-anim">
+                  <div className="set-sub" style={{ marginBottom: 10 }}>
+                    选择被控端防窥隐私屏显示的壁纸风格，自动适配不同显示器比例与多屏分辨率（支持快捷键 Ctrl+Alt+P 紧急解除）。
+                  </div>
+                  <div className="privacy-wp-grid">
+                    {PRIVACY_WALLPAPER_PRESETS.map((wp) => {
+                      const active = prefs.privacyWallpaper === wp.id;
+                      return (
+                        <button
+                          key={wp.id}
+                          type="button"
+                          className={`privacy-wp-card ${active ? "active" : ""}`}
+                          onClick={() => {
+                            void onUpdatePrefs({ privacyWallpaper: wp.id }, true);
+                            onToast(`隐私屏保壁纸已设为「${wp.label}」`);
+                          }}
+                        >
+                          <div className="privacy-wp-thumb">
+                            {wp.thumb ? (
+                              <img src={wp.thumb} alt={wp.label} loading="lazy" />
+                            ) : (
+                              <div className="privacy-wp-solid-black">
+                                <Lock size={15} />
+                              </div>
+                            )}
+                            {active && (
+                              <span className="privacy-wp-badge" aria-hidden="true">
+                                <Check size={11} />
+                              </span>
+                            )}
+                          </div>
+                          <span className="privacy-wp-name">{wp.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* 客户端锁定（带真实 PIN 保护，还原截图 7 底部） */}
@@ -1917,21 +1988,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               )}
 
-              <div className="set-item">
-                <div className="set-item-left">
-                  <div className="set-meta">
-                    <div className="set-title">强制中转连接</div>
-                    <div className="set-sub">跳过局域网与 P2P 打洞，全程走服务器加密中转</div>
+              {(() => {
+                const effectiveAllowRelay = health?.allow_pure_relay ?? allowPureRelay;
+                return (
+                  <div className="set-item">
+                    <div className="set-item-left">
+                      <div className="set-meta">
+                        <div className="set-title">强制中转连接</div>
+                        <div className="set-sub">
+                          {effectiveAllowRelay
+                            ? "跳过局域网与 P2P 打洞，全程走服务器加密中转"
+                            : "中转服务维护中，暂不可用（不影响直连与 P2P 辅助打洞）"}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="set-item-right">
+                      <span className="switch-state">
+                        {!effectiveAllowRelay ? "维护中" : prefs.forceRelay ? "开" : "关"}
+                      </span>
+                      <button
+                        className={`switch ${effectiveAllowRelay && prefs.forceRelay ? "on" : ""}`}
+                        onClick={() => {
+                          if (!effectiveAllowRelay) {
+                            onToast("中转服务维护中，暂不可用");
+                            return;
+                          }
+                          void onUpdatePrefs({ forceRelay: !prefs.forceRelay });
+                        }}
+                      />
+                    </div>
                   </div>
-                </div>
-                <div className="set-item-right">
-                  <span className="switch-state">{prefs.forceRelay ? "开" : "关"}</span>
-                  <button
-                    className={`switch ${prefs.forceRelay ? "on" : ""}`}
-                    onClick={() => void onUpdatePrefs({ forceRelay: !prefs.forceRelay })}
-                  />
-                </div>
-              </div>
+                );
+              })()}
 
               <div className="set-item">
                 <div className="set-item-left">
@@ -1950,8 +2038,56 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
 
               {isAdminUser(user) ? (
-                <div className="set-item" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
-                  <div className="set-title">服务器节点（管理员）</div>
+                <>
+                  <div className="set-item">
+                    <div className="set-item-left">
+                      <div className="set-meta">
+                        <div className="set-title">全局纯服务器中转（管理员）</div>
+                        <div className="set-sub">
+                          关闭后全软件停止纯中转与中转回退（客户端显示中转服务维护中），仅保留 P2P 打洞辅助
+                        </div>
+                      </div>
+                    </div>
+                    <div className="set-item-right">
+                      <span className="switch-state">
+                        {(health?.allow_pure_relay ?? allowPureRelay) ? "开启" : "已关闭"}
+                      </span>
+                      <button
+                        disabled={relayPolicyBusy}
+                        className={`switch ${(health?.allow_pure_relay ?? allowPureRelay) ? "on" : ""}`}
+                        onClick={async () => {
+                          if (!token) {
+                            onToast("请先登录管理员账号");
+                            return;
+                          }
+                          const cur = health?.allow_pure_relay ?? allowPureRelay;
+                          const target = !cur;
+                          setRelayPolicyBusy(true);
+                          try {
+                            const res = await hubSetRelayPolicy(prefs.hubHttp, token, target);
+                            const nextAllow = Boolean(res.allow_pure_relay);
+                            setHealth((prev) => (prev ? { ...prev, allow_pure_relay: nextAllow } : prev));
+                            onAllowPureRelayChanged?.(nextAllow);
+                            if (!nextAllow && prefs.forceRelay) {
+                              void onUpdatePrefs({ forceRelay: false });
+                            }
+                            onToast(
+                              nextAllow
+                                ? "已开启全网纯服务器中转"
+                                : "已关闭纯服务器中转（客户端将提示中转服务维护中）"
+                            );
+                          } catch (e: unknown) {
+                            onToast(`切换失败: ${e instanceof Error ? e.message : String(e)}`);
+                          } finally {
+                            setRelayPolicyBusy(false);
+                          }
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="set-item" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
+                    <div className="set-title">服务器节点（管理员）</div>
                   <div className="inline-row">
                     <input
                       className="input mono"
@@ -1984,6 +2120,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </button>
                   </div>
                 </div>
+                </>
               ) : (
                 <div className="set-item">
                   <div className="set-item-left">

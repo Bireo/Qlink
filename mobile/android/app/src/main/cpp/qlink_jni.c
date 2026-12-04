@@ -143,6 +143,13 @@ JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSetAssistCode(JNIE
     if (code) (*env)->ReleaseStringUTFChars(env, jCode, code);
 }
 
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSetAllowPureRelay(JNIEnv *env, jobject thiz, jlong handle, jboolean allow) {
+    (void)env;
+    (void)thiz;
+    if (!handle) return;
+    qlink_client_set_allow_pure_relay((QlinkClient *)(uintptr_t)handle, allow == JNI_TRUE);
+}
+
 JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeSubmitAssistCode(JNIEnv *env, jobject thiz, jlong handle, jstring jCode) {
     (void)thiz;
     if (!handle || !jCode) return -1;

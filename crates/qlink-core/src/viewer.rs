@@ -11,7 +11,7 @@ use anyhow::{anyhow, Result};
 use qlink_media::fec::{FecDecoder, ReconstructedFrame};
 use qlink_media::telemetry::SegmentedLatencyTracker;
 use qlink_net::connector::{
-    gather_candidates_with_report, race_free_first_with_assist, RouteKind, WonPath,
+    gather_candidates_with_report, race_free_first_with_policy, RouteKind, WonPath,
 };
 use qlink_net::identity::DeviceIdentity;
 use qlink_net::lan_discovery::DirectLanTarget;
@@ -115,18 +115,31 @@ impl ViewerSession {
         opts: ViewerConnectOptions,
         relay_assist: bool,
     ) -> Result<Self> {
+        Self::connect_with_policy(identity, opts, relay_assist, true).await
+    }
+
+    pub async fn connect_with_policy(
+        identity: &DeviceIdentity,
+        opts: ViewerConnectOptions,
+        relay_assist: bool,
+        allow_pure_relay: bool,
+    ) -> Result<Self> {
+        if opts.force_relay && !allow_pure_relay {
+            return Err(anyhow!("中转服务维护中，暂不可用"));
+        }
         let mut last_err = None;
         for attempt in 0..2 {
             // If first attempt hits a transient timeout (e.g. cold mobile NAT/STUN/Host signaling recovery),
             // automatically promote attempt 2 to `relay_assist = true` so the user connects on the first tap
             // without ever having to wait for and manually tap "Reconnect".
             let attempt_relay_assist = relay_assist || attempt > 0;
-            match Self::connect_once(identity, opts.clone(), attempt_relay_assist).await {
+            match Self::connect_once(identity, opts.clone(), attempt_relay_assist, allow_pure_relay).await {
                 Ok(session) => return Ok(session),
                 Err(e) => {
                     let msg = e.to_string();
                     let low = msg.to_ascii_lowercase();
                     let non_retryable = msg.contains("权限")
+                        || msg.contains("维护")
                         || msg.contains("拒绝")
                         || msg.contains("不在线")
                         || msg.contains("本机")
@@ -161,9 +174,13 @@ impl ViewerSession {
         identity: &DeviceIdentity,
         opts: ViewerConnectOptions,
         relay_assist: bool,
+        allow_pure_relay: bool,
     ) -> Result<Self> {
         if canonical_device_id(&opts.target_device_id) == canonical_device_id(&identity.device_id) {
             return Err(anyhow!("不能远程控制本机设备"));
+        }
+        if opts.force_relay && !allow_pure_relay {
+            return Err(anyhow!("中转服务维护中，暂不可用"));
         }
         let (sig_tx, mut sig_rx) = connect_signaling(&opts.hub_ws_url).await?;
         let (mux_sock, mux_handle, mut channels) = bind_mux_socket(0)?;
@@ -200,14 +217,18 @@ impl ViewerSession {
         rand::thread_rng().fill_bytes(&mut sid_bytes);
         let session_id = hex::encode(sid_bytes);
 
-        // Pre-arm WebSocket Relay Tunnel fallback on the exact same signaling WS!
-        let mut sid16 = [0u8; 16];
-        sid16.copy_from_slice(session_id.as_bytes());
-        mux_handle.set_ws_relay(Some(WsRelayRoute {
-            sig_tx: sig_tx.clone(),
-            session_id_16: sid16,
-            virtual_peer: RELAY_VIRTUAL_PEER_V4,
-        }));
+        // Pre-arm WebSocket Relay Tunnel fallback on the exact same signaling WS only when allowed!
+        if allow_pure_relay {
+            let mut sid16 = [0u8; 16];
+            sid16.copy_from_slice(session_id.as_bytes());
+            mux_handle.set_ws_relay(Some(WsRelayRoute {
+                sig_tx: sig_tx.clone(),
+                session_id_16: sid16,
+                virtual_peer: RELAY_VIRTUAL_PEER_V4,
+            }));
+        } else {
+            mux_handle.set_ws_relay(None);
+        }
 
         sig_tx
             .send(SignalEnvelope::wrap(SignalBody::ConnectRequest(
@@ -288,14 +309,19 @@ impl ViewerSession {
         } else {
             opts.p2p_grace
         };
-        let mut won = race_free_first_with_assist(
+        let mut won = race_free_first_with_policy(
             &mux_handle,
             &mut channels.probe_rx,
             probe_key,
             &resp.candidates,
-            resp.relay_grant.as_ref(),
+            if allow_pure_relay {
+                resp.relay_grant.as_ref()
+            } else {
+                None
+            },
             opts.force_relay,
             relay_assist && !opts.force_relay,
+            allow_pure_relay,
             effective_grace,
             cand_report.nat_type,
         )
@@ -329,16 +355,19 @@ impl ViewerSession {
             probe_rx_bg
         });
 
-        let has_relay_backup = resp.relay_grant.is_some() || mux_handle.has_ws_relay();
+        let has_relay_backup = allow_pure_relay
+            && (resp
+                .relay_grant
+                .as_ref()
+                .is_some_and(|g| !g.session_token.is_empty())
+                || mux_handle.has_ws_relay());
         let udp_relay_has_ws_backup =
             won.route == RouteKind::RelayBackup && mux_handle.relay_route().is_some() && mux_handle.has_ws_relay();
         let first_timeout = if won.route != RouteKind::RelayBackup && has_relay_backup {
             // Fast 3.2s direct handshake timeout: if Windows Firewall or asymmetric NAT drops QUIC
-            // after probe PONG, immediately hot-fallback to Relay instead of hanging 10s & failing!
+            // after probe PONG, try alternate direct paths then hot-fallback to Relay!
             Duration::from_millis(3200)
         } else if udp_relay_has_ws_backup {
-            // Fast 3.2s UDP Relay timeout when WebSocket Relay is armed as Tier 3B safety net:
-            // if carrier/firewall blocks UDP 3479, immediately hot-fallback to HTTPS/WSS Relay!
             Duration::from_millis(3200)
         } else {
             Duration::from_secs(8)
@@ -354,6 +383,56 @@ impl ViewerSession {
                 .map_err(|e| anyhow!("QUIC handshake failed: {e}"))
         }
         .await;
+
+        // Before giving up on Direct/P2P when `first_try` stalls (e.g. partial IPv6/virtual-NIC mismatch),
+        // try up to 2 alternate direct candidates (preferring opposite IP family first).
+        let first_try = match first_try {
+            Ok(c) => Ok(c),
+            Err(first_err) if won.route != RouteKind::RelayBackup && !opts.force_relay => {
+                let mut alt_direct: Vec<SocketAddr> = remote_direct_candidates
+                    .iter()
+                    .copied()
+                    .filter(|a| *a != won.peer_addr)
+                    .collect();
+                alt_direct.sort_by_key(|a| a.is_ipv6() == won.peer_addr.is_ipv6());
+                let mut rescued_conn = None;
+                for alt in alt_direct.into_iter().take(2) {
+                    tracing::info!(
+                        failed_peer = %won.peer_addr,
+                        alt_peer = %alt,
+                        error = %first_err,
+                        "Primary direct QUIC stalled; probing alternate direct candidate before Relay"
+                    );
+                    let alt_target = normalize_target(mux_handle.local_addr(), alt);
+                    if let Ok(connecting) =
+                        endpoint.connect_with(client_cfg.clone(), alt_target, "qlink.local")
+                    {
+                        if let Ok(Ok(c)) =
+                            tokio::time::timeout(Duration::from_millis(1400), connecting).await
+                        {
+                            won.peer_addr = alt;
+                            won.route = match alt {
+                                SocketAddr::V4(v4) if v4.ip().is_private() || v4.ip().is_loopback() => {
+                                    RouteKind::LanDirect
+                                }
+                                SocketAddr::V6(v6) if qlink_net::nic::is_public_v6(*v6.ip()) => {
+                                    RouteKind::Ipv6Direct
+                                }
+                                SocketAddr::V6(_) => RouteKind::LanDirect,
+                                SocketAddr::V4(_) => RouteKind::Ipv4P2p,
+                            };
+                            rescued_conn = Some(c);
+                            break;
+                        }
+                    }
+                }
+                match rescued_conn {
+                    Some(c) => Ok(c),
+                    None => Err(first_err),
+                }
+            }
+            Err(e) => Err(e),
+        };
 
         let conn = match first_try {
             Ok(c) => {
@@ -445,6 +524,17 @@ impl ViewerSession {
                     }
                 }
             }
+            Err(direct_err) if won.route != RouteKind::RelayBackup && !allow_pure_relay => {
+                ws_pump.abort();
+                ping_responder.abort();
+                tracing::warn!(
+                    route = won.route.label(),
+                    peer = %won.peer_addr,
+                    error = %direct_err,
+                    "Direct QUIC handshake failed while pure relay is in maintenance"
+                );
+                return Err(anyhow!("中转服务维护中，直连建立失败，请检查网络后重试"));
+            }
             Err(e) => {
                 ws_pump.abort();
                 ping_responder.abort();
@@ -466,24 +556,28 @@ impl ViewerSession {
 
         // Phase 2.2: Arm Logical Peer Alias table on MuxHandle so Relay -> P2P hot promotion
         // and >400ms unilateral Relay Token blackhole self-rescue operate transparently beneath `quinn`.
-        let armed_relay = match mux_handle.relay_route() {
-            Some(r) => Some(r),
-            None => match resp.relay_grant.as_ref() {
-                Some(grant) => {
-                    match (
-                        qlink_net::connector::resolve_relay_addr(&grant.relay_udp_addr).await,
-                        <[u8; 16]>::try_from(grant.session_token.as_slice()),
-                    ) {
-                        (Some(server_addr), Ok(token)) => Some(RelayRoute {
-                            server_addr,
-                            session_token: token,
-                            virtual_peer: RELAY_VIRTUAL_PEER_V4,
-                        }),
-                        _ => None,
+        let armed_relay = if !allow_pure_relay {
+            None
+        } else {
+            match mux_handle.relay_route() {
+                Some(r) => Some(r),
+                None => match resp.relay_grant.as_ref() {
+                    Some(grant) => {
+                        match (
+                            qlink_net::connector::resolve_relay_addr(&grant.relay_udp_addr).await,
+                            <[u8; 16]>::try_from(grant.session_token.as_slice()),
+                        ) {
+                            (Some(server_addr), Ok(token)) => Some(RelayRoute {
+                                server_addr,
+                                session_token: token,
+                                virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                            }),
+                            _ => None,
+                        }
                     }
-                }
-                None => None,
-            },
+                    None => None,
+                },
+            }
         };
         let actual_remote = unwrap_v4_mapped(conn.remote_address());
         let initial_physical = if actual_remote == RELAY_VIRTUAL_PEER_V4 {

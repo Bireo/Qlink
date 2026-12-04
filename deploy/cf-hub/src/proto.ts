@@ -147,6 +147,10 @@ export function encodeConnectReject(sessionId: string, error: string): Uint8Arra
   return wrapEnvelope(4, concatBytes(...parts));
 }
 
+export function isConnectRequestForceRelay(fields: RawField[]): boolean {
+  return getVarintField(fields, 8) !== 0n;
+}
+
 export function encodeHostGrantEcho(sessionId: string, hostPublicKey: Uint8Array): Uint8Array {
   const parts: Uint8Array[] = [];
   if (sessionId) parts.push(fieldString(1, sessionId));

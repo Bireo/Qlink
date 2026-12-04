@@ -18,7 +18,7 @@ qlink-media.workspace = true
 qlink-net.workspace = true
 qlink-proto.workspace = true
 qlink-tools.workspace = true
-qlink-advanced.workspace = true
+qlink-advanced = { path = "../qlink-advanced", features = ["privacy-wallpapers-full"] }
 qlink-win-codec.workspace = true
 serde.workspace = true
 serde_json.workspace = true

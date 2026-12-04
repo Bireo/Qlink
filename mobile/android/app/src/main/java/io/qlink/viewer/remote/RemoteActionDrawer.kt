@@ -35,7 +35,7 @@ enum class DrawerRoute(val allowsExpandedHeight: Boolean) {
     PERIPH_GAMEPAD(false),
     PERIPH_KEYBOARD(true),
     SECURITY(true),
-    SECURITY_PRIVACY(false),
+    SECURITY_PRIVACY(true),
     TOOLS(true),
     MORE(true),
     MORE_NETWORK(true),
@@ -613,7 +613,11 @@ private fun QualitySubPage(
                 RemoteSwitchRow(
                     title = "使用中转改善网络",
                     icon = Icons.Rounded.SwapHoriz,
-                    subtitle = "优先借助中转辅助 P2P 打洞降低延迟、提升帧率与画质；P2P 完全不可用时自动切换纯中转。仅本次远控生效，退出自动关闭。",
+                    subtitle = if (controller.allowPureRelay) {
+                        "优先借助中转辅助 P2P 打洞降低延迟、提升帧率与画质；P2P 完全不可用时自动切换纯中转。仅本次远控生效，退出自动关闭。"
+                    } else {
+                        "优先借助中转辅助 P2P 打洞提速；中转服务维护中，暂不切换纯中转。仅本次远控生效，退出自动关闭。"
+                    },
                     checked = controller.forceRelayBoost,
                     onCheckedChange = {
                         controller.forceRelayBoost = it
@@ -949,7 +953,13 @@ private fun SecuritySubPage(
 private fun SecurityPrivacySubPage(controller: RemoteSessionController, onBack: () -> Unit) {
     Column(modifier = Modifier.fillMaxSize()) {
         RemoteDrawerHeader("被控端防窥模式", onBack)
-        Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
             RemoteCardGroup {
                 PrivacyMode.entries.forEachIndexed { idx, mode ->
                     val sel = controller.privacyMode == mode
@@ -976,6 +986,74 @@ private fun SecurityPrivacySubPage(controller: RemoteSessionController, onBack: 
                         Text(mode.label, color = Color.White, fontSize = 14.5.sp)
                     }
                     if (idx < PrivacyMode.entries.lastIndex) RemoteRowDivider()
+                }
+            }
+
+            AnimatedVisibility(visible = controller.privacyMode == PrivacyMode.PRIVACY_SCREEN) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "屏保壁纸风格",
+                        color = RemoteColors.TextSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(start = 4.dp),
+                    )
+                    RemoteCardGroup {
+                        PrivacyWallpaper.entries.chunked(2).forEachIndexed { rowIdx, pair ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                pair.forEach { wp ->
+                                    val selected = controller.privacyWallpaper == wp
+                                    Row(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(
+                                                if (selected) RemoteColors.PrimaryBlue.copy(alpha = 0.22f)
+                                                else RemoteColors.CardSurfaceAlt
+                                            )
+                                            .clickable {
+                                                controller.applyPrivacyWallpaper(wp)
+                                                controller.inlineToast = "隐私屏保已切换为「${wp.label}」"
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(12.dp)
+                                                .clip(CircleShape)
+                                                .background(Color(wp.accentHex))
+                                        )
+                                        Text(
+                                            wp.label,
+                                            color = if (selected) Color(0xFF60ACFF) else Color.White,
+                                            fontSize = 13.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        if (selected) {
+                                            Icon(
+                                                Icons.Rounded.Check,
+                                                contentDescription = null,
+                                                tint = RemoteColors.PrimaryBlue,
+                                                modifier = Modifier.size(15.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                                if (pair.size == 1) Spacer(Modifier.weight(1f))
+                            }
+                            if (rowIdx < (PrivacyWallpaper.entries.size + 1) / 2 - 1) {
+                                RemoteRowDivider()
+                            }
+                        }
+                    }
                 }
             }
         }

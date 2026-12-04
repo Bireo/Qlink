@@ -32,6 +32,7 @@ export interface HubHealth {
   version?: string;
   latest_client_version?: string;
   online_hosts: number;
+  allow_pure_relay?: boolean;
   stun: string;
   wechat_enabled: boolean;
   email_otp_enabled: boolean;
@@ -150,9 +151,11 @@ export interface ViewerLaunchOptions {
   target_device_id: string;
   assist_code?: string;
   force_relay?: boolean;
+  disallow_pure_relay?: boolean;
   gamepad?: boolean;
   mic?: boolean;
   privacy_screen?: boolean;
+  privacy_wallpaper?: string;
   mute_host?: boolean;
   no_clipboard?: boolean;
   view_only?: boolean;
@@ -172,6 +175,7 @@ export interface HostLaunchOptions {
   fps: number;
   bitrate_kbps: number;
   privacy_screen: boolean;
+  privacy_wallpaper?: string;
   mute_host: boolean;
   clipboard: boolean;
   gamepad: boolean;
@@ -440,6 +444,29 @@ export async function hubHealth(hubHttp: string): Promise<HubHealth> {
   const res = await apiFetch<Omit<HubHealth, "latencyMs">>(hubHttp, "/health", { method: "GET" });
   const latencyMs = Math.max(1, Math.round(performance.now() - start));
   return { ...res, latencyMs };
+}
+
+export async function hubGetRelayPolicy(
+  hubHttp: string,
+  token: string
+): Promise<{ ok: boolean; allow_pure_relay: boolean }> {
+  return apiFetch(hubHttp, "/api/admin/relay-policy", { method: "GET" }, token);
+}
+
+export async function hubSetRelayPolicy(
+  hubHttp: string,
+  token: string,
+  allowPureRelay: boolean
+): Promise<{ ok: boolean; allow_pure_relay: boolean }> {
+  return apiFetch(
+    hubHttp,
+    "/api/admin/relay-policy",
+    {
+      method: "POST",
+      body: JSON.stringify({ allow_pure_relay: allowPureRelay }),
+    },
+    token
+  );
 }
 
 export async function hubRegister(

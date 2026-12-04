@@ -44,6 +44,7 @@ struct RemoteDesktopView: View {
     @State private var activeTargetName = ""
     @State private var activeViewOnly = false
     @State private var audioMuted = false
+    @State private var allowPureRelay = true
     /// Per-session only relay optimization (always defaults to false = Direct/P2P, auto-resets on exit!)
     @State private var sessionRelayBoost = false
     @State private var controlLeaseTask: Task<Void, Never>? = nil
@@ -213,7 +214,7 @@ struct RemoteDesktopView: View {
                                 deviceName: ftDev.displayLabel,
                                 hubWsUrl: HubAccountClient.httpToWs(hubHttp),
                                 targetId: ftDev.device_id,
-                                forceRelay: forceRelay,
+                                forceRelay: allowPureRelay ? forceRelay : false,
                                 bridge: bridge,
                                 onDismiss: { detailFileTarget = nil }
                             )
@@ -223,7 +224,7 @@ struct RemoteDesktopView: View {
                             IOSRemoteTerminalSheet(
                                 hubWsUrl: HubAccountClient.httpToWs(hubHttp),
                                 targetId: tDev.device_id,
-                                forceRelay: forceRelay,
+                                forceRelay: allowPureRelay ? forceRelay : false,
                                 bridge: bridge,
                                 onDismiss: { detailTerminalTarget = nil }
                             )
@@ -392,10 +393,26 @@ struct RemoteDesktopView: View {
             } catch {
                 // Keep retrying silently on transient network hiccup
             }
+            if let h = try? await HubAccountClient.health(hubHttp: hubHttp) {
+                let allow = h.allow_pure_relay ?? true
+                allowPureRelay = allow
+                remoteStore.allowPureRelay = allow
+                bridge.setAllowPureRelay(allow)
+                if !allow && forceRelay { forceRelay = false }
+            }
             await refreshDevices(silent: false)
+            var tick = 0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 4_000_000_000)
+                tick += 1
                 await refreshDevices(silent: true)
+                if tick % 4 == 0, let h = try? await HubAccountClient.health(hubHttp: hubHttp) {
+                    let allow = h.allow_pure_relay ?? true
+                    allowPureRelay = allow
+                    remoteStore.allowPureRelay = allow
+                    bridge.setAllowPureRelay(allow)
+                    if !allow && forceRelay { forceRelay = false }
+                }
             }
         }
     }
@@ -539,9 +556,13 @@ struct RemoteDesktopView: View {
                 }
             }
 
+            if forceRelayOverride == true && !allowPureRelay {
+                showToast("中转服务维护中，暂不可用")
+                return
+            }
             // Strictly separate Forced Relay (Settings `forceRelay` / explicit override) from
             // Relay-Assisted P2P ("优化连接" in-session drawer toggle).
-            let effectiveForceRelay = forceRelayOverride ?? forceRelay
+            let effectiveForceRelay = allowPureRelay ? (forceRelayOverride ?? forceRelay) : false
             let effectiveRelayAssist = (relayAssistOverride ?? false) && !effectiveForceRelay
             sessionRelayBoost = effectiveRelayAssist
             activeTargetId = targetId
@@ -554,6 +575,7 @@ struct RemoteDesktopView: View {
                 bridge.setAssistCode(assistCode ?? "")
             }
             remoteStore.syncPrefsFromDefaults()
+            remoteStore.allowPureRelay = allowPureRelay
             remoteStore.viewOnly = viewOnly
             remoteStore.soundEnabled = !muted
             remoteStore.forceRelayBoost = effectiveRelayAssist
@@ -566,7 +588,7 @@ struct RemoteDesktopView: View {
             UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
             let wsUrl = HubAccountClient.httpToWs(hub)
             IOSRecentConnectionStore.record(deviceId: targetId, alias: title, assistCode: assistCode)
-            bridge.connect(hubUrl: wsUrl, targetId: targetId, forceRelay: effectiveForceRelay, relayAssist: effectiveRelayAssist)
+            bridge.connect(hubUrl: wsUrl, targetId: targetId, forceRelay: effectiveForceRelay, relayAssist: effectiveRelayAssist, allowPureRelay: allowPureRelay)
 
             // Maintain exclusive control lease & listen for incoming nudge capsules ("C 想控制此设备")
             // Only heartbeat while genuinely connected (never hold a stale lease after disconnect/error!).
@@ -731,10 +753,16 @@ struct RemoteDesktopView: View {
                         localDeviceId: bridge.localDeviceId,
                         hubHttp: $hubHttp,
                         forceRelay: $forceRelay,
+                        allowPureRelay: allowPureRelay,
                         defaultMuted: $defaultMuted,
                         keepScreenAwake: $keepScreenAwake,
                         showHud: $showHud,
                         showMouseButtons: $showMouseButtons,
+                        onAllowPureRelayChanged: { allow in
+                            allowPureRelay = allow
+                            remoteStore.allowPureRelay = allow
+                            if !allow && forceRelay { forceRelay = false }
+                        },
                         onUserUpdated: { updated, newTok in
                             currentUser = updated
                             savedDisplayName = updated.display_name
@@ -814,10 +842,16 @@ struct RemoteDesktopView: View {
                         localDeviceId: bridge.localDeviceId,
                         hubHttp: $hubHttp,
                         forceRelay: $forceRelay,
+                        allowPureRelay: allowPureRelay,
                         defaultMuted: $defaultMuted,
                         keepScreenAwake: $keepScreenAwake,
                         showHud: $showHud,
                         showMouseButtons: $showMouseButtons,
+                        onAllowPureRelayChanged: { allow in
+                            allowPureRelay = allow
+                            remoteStore.allowPureRelay = allow
+                            if !allow && forceRelay { forceRelay = false }
+                        },
                         onUserUpdated: { updated, newTok in
                             currentUser = updated
                             savedDisplayName = updated.display_name
@@ -2676,10 +2710,12 @@ private struct IOSProfileTab: View {
     let localDeviceId: String
     @Binding var hubHttp: String
     @Binding var forceRelay: Bool
+    let allowPureRelay: Bool
     @Binding var defaultMuted: Bool
     @Binding var keepScreenAwake: Bool
     @Binding var showHud: Bool
     @Binding var showMouseButtons: Bool
+    let onAllowPureRelayChanged: (Bool) -> Void
     let onUserUpdated: (AccountUser, String?) -> Void
     let onSavedHub: () -> Void
     let onScanQr: () -> Void
@@ -3519,6 +3555,75 @@ private struct IOSProfileTab: View {
                                         .padding(.horizontal, 14)
                                         .padding(.vertical, 7)
                                         .background(qBrandBlue, in: Capsule())
+                                    }
+                                }
+
+                                Divider()
+                                let effectiveAllowRelay = health?.allow_pure_relay ?? allowPureRelay
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("强制中转连接").font(.subheadline).foregroundStyle(qTextPrimary)
+                                        Text(effectiveAllowRelay ? "跳过直连与 P2P 打洞，全程走服务器中转" : "中转服务维护中，暂不可用（不影响 P2P 辅助打洞）")
+                                            .font(.caption2)
+                                            .foregroundStyle(effectiveAllowRelay ? qTextSecondary : .orange)
+                                    }
+                                    Spacer()
+                                    Toggle(
+                                        "",
+                                        isOn: Binding(
+                                            get: { effectiveAllowRelay && forceRelay },
+                                            set: { val in
+                                                if !effectiveAllowRelay {
+                                                    onToast("中转服务维护中，暂不可用")
+                                                } else {
+                                                    forceRelay = val
+                                                }
+                                            }
+                                        )
+                                    )
+                                    .labelsHidden()
+                                    .tint(qBrandBlue)
+                                }
+
+                                if user?.isAdminAccount == true {
+                                    Divider()
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("全局纯服务器中转（管理员）").font(.subheadline).foregroundStyle(qTextPrimary)
+                                            Text("关闭后全软件隐藏/禁用纯中转与中转回退（客户端提示维护中），仅保留 P2P 打洞辅助")
+                                                .font(.caption2)
+                                                .foregroundStyle(qTextSecondary)
+                                        }
+                                        Spacer()
+                                        Toggle(
+                                            "",
+                                            isOn: Binding(
+                                                get: { health?.allow_pure_relay ?? allowPureRelay },
+                                                set: { target in
+                                                    guard !busy, !token.isEmpty else { return }
+                                                    busy = true
+                                                    Task { @MainActor in
+                                                        defer { busy = false }
+                                                        do {
+                                                            let nextAllow = try await HubAccountClient.setRelayPolicy(
+                                                                hubHttp: hubHttp,
+                                                                token: token,
+                                                                allowPureRelay: target
+                                                            )
+                                                            onAllowPureRelayChanged(nextAllow)
+                                                            if let h = try? await HubAccountClient.health(hubHttp: hubHttp) {
+                                                                health = h
+                                                            }
+                                                            onToast(nextAllow ? "已开启全网纯服务器中转" : "已关闭纯服务器中转（客户端将提示中转服务维护中）")
+                                                        } catch {
+                                                            onToast(error.localizedDescription)
+                                                        }
+                                                    }
+                                                }
+                                            )
+                                        )
+                                        .labelsHidden()
+                                        .tint(qBrandBlue)
                                     }
                                 }
 

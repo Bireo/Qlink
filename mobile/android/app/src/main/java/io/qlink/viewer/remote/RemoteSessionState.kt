@@ -25,6 +25,22 @@ enum class PrivacyMode(val code: Int, val label: String) {
     MONITOR_OFF(1, "关闭显示屏"),
     PRIVACY_SCREEN(2, "隐私屏保"),
 }
+enum class PrivacyWallpaper(val id: String, val label: String, val accentHex: Long) {
+    TECH_GRID("tech_grid", "科技网格", 0xFF38B2FF),
+    PIXEL_CITY("pixel_city", "深夜像素", 0xFF5C8AE6),
+    OLED_BLACK("oled_black", "OLED极简", 0xFF409CFF),
+    CYBER_RAIN("cyber_rain", "霓虹雨夜", 0xFF28D4E8),
+    CRT_GREEN("crt_green", "CRT终端", 0xFF2EE078),
+    DEEP_SPACE("deep_space", "深空星环", 0xFF8494FF),
+    RAINY_WINDOW("rainy_window", "雨夜窗景", 0xFF74A8D6),
+    AURORA_FOREST("aurora_forest", "极光雪林", 0xFF36DAB2),
+    RETRO_HANDHELD("retro_handheld", "复古掌机", 0xFFA4BC72),
+    SYNTHWAVE("synthwave", "蒸汽波网", 0xFFD66CF0),
+    INK_ZEN("ink_zen", "水墨禅意", 0xFF92A2B2),
+    WARM_STUDY("warm_study", "暖光书房", 0xFFEEA852),
+    CERAMIC_DAY("ceramic_day", "磨砂陶瓷", 0xFFD0D8E2),
+    SOLID_BLACK("solid_black", "纯黑息屏", 0xFF1C1E24),
+}
 enum class AutoHideToolbarMode(val label: String) {
     NEVER("不隐藏"),
     FULLSCREEN("全屏隐藏"),
@@ -124,6 +140,7 @@ class RemoteSessionController(
     var customBitrateKbps by mutableIntStateOf(prefs.getInt("custom_bitrate_kbps", 8000))
     var trueColor444 by mutableStateOf(prefs.getBoolean("true_color_444", false))
     var forceRelayBoost by mutableStateOf(false)
+    var allowPureRelay by mutableStateOf(true)
 
     // Screen settings
     val displays = mutableStateListOf<RemoteDisplayItem>()
@@ -149,6 +166,11 @@ class RemoteSessionController(
     var restoreHostSoundOnExit by mutableStateOf(prefs.getBoolean("restore_host_sound", true))
     var privacyMode by mutableStateOf(
         PrivacyMode.entries.firstOrNull { it.code == prefs.getInt("privacy_mode", 0) } ?: PrivacyMode.OFF
+    )
+    var privacyWallpaper by mutableStateOf(
+        PrivacyWallpaper.entries.firstOrNull {
+            it.id == (prefs.getString("privacy_wallpaper", "tech_grid") ?: "tech_grid")
+        } ?: PrivacyWallpaper.TECH_GRID
     )
     var clipboardSyncEnabled by mutableStateOf(prefs.getBoolean("clipboard_sync", true))
 
@@ -236,6 +258,7 @@ class RemoteSessionController(
             .putBoolean("host_muted", hostMuted)
             .putBoolean("restore_host_sound", restoreHostSoundOnExit)
             .putInt("privacy_mode", privacyMode.code)
+            .putString("privacy_wallpaper", privacyWallpaper.id)
             .putBoolean("clipboard_sync", clipboardSyncEnabled)
             .putBoolean("show_hud", showDesktopNetworkHud)
             .putInt("auto_hide_toolbar", autoHideToolbar.ordinal)
@@ -273,9 +296,16 @@ class RemoteSessionController(
                 nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_TURN_OFF_MONITOR, true, "")
             }
             PrivacyMode.PRIVACY_SCREEN -> {
-                nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_PRIVACY_SCREEN, true, "")
+                nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_PRIVACY_SCREEN, true, privacyWallpaper.id)
             }
         }
+    }
+
+    fun applyPrivacyWallpaper(wp: PrivacyWallpaper) {
+        privacyWallpaper = wp
+        privacyMode = PrivacyMode.PRIVACY_SCREEN
+        persist()
+        nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_PRIVACY_SCREEN, true, wp.id)
     }
 
     fun applyHostMute(muted: Boolean) {

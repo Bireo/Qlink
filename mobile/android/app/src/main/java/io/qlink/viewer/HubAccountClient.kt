@@ -41,6 +41,7 @@ data class HubHealth(
     val smsOtpEnabled: Boolean,
     val emailOtpEnabled: Boolean,
     val wechatEnabled: Boolean,
+    val allowPureRelay: Boolean = true,
     val latencyMs: Long,
 )
 
@@ -235,8 +236,15 @@ object HubAccountClient {
             smsOtpEnabled = res.optBoolean("sms_otp_enabled", false),
             emailOtpEnabled = res.optBoolean("email_otp_enabled", false),
             wechatEnabled = res.optBoolean("wechat_enabled", false),
+            allowPureRelay = res.optBoolean("allow_pure_relay", true),
             latencyMs = latency,
         )
+    }
+
+    suspend fun setRelayPolicy(hubHttp: String, token: String, allowPureRelay: Boolean): Boolean {
+        val body = JSONObject().put("allow_pure_relay", allowPureRelay)
+        val res = request(hubHttp, "POST", "/api/admin/relay-policy", body, token)
+        return res.optBoolean("allow_pure_relay", allowPureRelay)
     }
 
     suspend fun sendCode(

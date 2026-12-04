@@ -10,6 +10,7 @@ services:
       QLINK_HUB_RELAY_BIND: "0.0.0.0:3479"
       QLINK_HUB_PUBLIC_HOST: "${QLINK_PUBLIC_HOST:-127.0.0.1}"
       QLINK_RELAY_MAX_MBPS: "${QLINK_RELAY_MAX_MBPS:-50}"
+      QLINK_ALLOW_PURE_RELAY: "${QLINK_ALLOW_PURE_RELAY:-true}"
       QLINK_TRUSTED_PROXIES: "${QLINK_TRUSTED_PROXIES:-127.0.0.1,::1}"
       QLINK_ALLOWED_ORIGINS: "${QLINK_ALLOWED_ORIGINS:-tauri://localhost,http://tauri.localhost,https://tauri.localhost,https://typeflow.l.cd}"
       QLINK_REQUIRE_SIGNATURE: "${QLINK_REQUIRE_SIGNATURE:-false}"
@@ -47,9 +48,9 @@ services:
     volumes:
       - qlink_hub_data:/data
     ports:
-      - "127.0.0.1:9000:9000/tcp"
-      - "3478:3478/udp"
-      - "3479:3479/udp"
+      - "${QLINK_HOST_WS_BIND:-127.0.0.1:9000}:9000/tcp"
+      - "${QLINK_HOST_STUN_PORT:-3478}:3478/udp"
+      - "${QLINK_HOST_RELAY_PORT:-3479}:3479/udp"
 
 volumes:
   qlink_hub_data:

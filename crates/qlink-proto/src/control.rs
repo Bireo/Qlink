@@ -370,6 +370,9 @@ pub struct HostStatus {
     /// Total currently connected read-only Viewers on this Host.
     #[prost(uint32, tag = "24")]
     pub viewer_count: u32,
+    /// Active privacy screen wallpaper preset ID (e.g. `"tech_grid"`, `"solid_black"`).
+    #[prost(string, tag = "25")]
+    pub privacy_wallpaper: String,
 }
 
 /// Authoritative per-session role enforced at the Host protocol layer (`INP-15`, `INP-16`, `VIEW-01..12`).

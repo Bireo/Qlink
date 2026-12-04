@@ -12,4 +12,5 @@ pub mod assist_auth;
 pub mod gamepad;
 pub mod lock_screen;
 pub mod privacy_screen;
+pub mod privacy_wallpapers;
 pub mod wol;

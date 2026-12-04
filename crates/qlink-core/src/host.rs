@@ -110,24 +110,27 @@ fn compute_backlog_limit(
     now: Instant,
 ) -> usize {
     let base = if route == RouteKind::LanDirect {
-        448 * 1024
+        (448 * 1024)
+            .max((kbps as usize).saturating_mul(65) / 8)
+            .min(1536 * 1024)
     } else {
-        // 45 ms of wire bitrate absorbs VBR high-detail frames without spurious P-frame drops
-        let dynamic_45ms = ((kbps as usize).saturating_mul(45) / 8).clamp(96 * 1024, 320 * 1024);
+        // 45 ms of wire bitrate absorbs VBR high-detail frames without spurious P-frame drops;
+        // allow high-bitrate PC->PC links up to 640 KiB while keeping cellular/relay strictly bounded.
+        let dynamic_45ms = ((kbps as usize).saturating_mul(45) / 8).clamp(96 * 1024, 640 * 1024);
         match route {
             // Relay shares WAN/ECS bottleneck: keep send queue strictly bounded (<=96 KB)
             // so bufferbloat can NEVER snowball into multi-second latency spikes!
             RouteKind::RelayBackup => dynamic_45ms.min(96 * 1024),
-            _ if hotspot_link => dynamic_45ms.min(224 * 1024),
+            _ if hotspot_link => dynamic_45ms.min(256 * 1024),
             _ => dynamic_45ms,
         }
     };
     let fps_clamped = fps.clamp(15, 144) as u64;
     let grace = Duration::from_millis(((2000 / fps_clamped).clamp(25, 80)) as u64);
-    let max_cap = if route == RouteKind::RelayBackup {
-        192 * 1024
-    } else {
-        512 * 1024
+    let max_cap = match route {
+        RouteKind::RelayBackup => 192 * 1024,
+        RouteKind::LanDirect => 2048 * 1024,
+        _ => 768 * 1024,
     };
     if let Some((idr_at, idr_bytes)) = last_idr {
         if now.saturating_duration_since(idr_at) <= grace {

@@ -34,10 +34,11 @@ struct HubHealth: Codable {
     let sms_otp_enabled: Bool?
     let email_otp_enabled: Bool?
     let wechat_enabled: Bool?
+    let allow_pure_relay: Bool?
     var latencyMs: Int = 0
 
     enum CodingKeys: String, CodingKey {
-        case status, online_hosts, sms_otp_enabled, email_otp_enabled, wechat_enabled
+        case status, online_hosts, sms_otp_enabled, email_otp_enabled, wechat_enabled, allow_pure_relay
     }
 }
 
@@ -542,5 +543,21 @@ enum HubAccountClient {
             ],
             token: token
         )
+    }
+
+    private struct RelayPolicyResp: Codable {
+        let ok: Bool?
+        let allow_pure_relay: Bool
+    }
+
+    static func setRelayPolicy(hubHttp: String, token: String, allowPureRelay: Bool) async throws -> Bool {
+        let res: RelayPolicyResp = try await request(
+            hubHttp: hubHttp,
+            method: "POST",
+            path: "/api/admin/relay-policy",
+            body: ["allow_pure_relay": allowPureRelay],
+            token: token
+        )
+        return res.allow_pure_relay
     }
 }

@@ -527,6 +527,19 @@ pub struct MuxUdpSocket {
 }
 
 impl MuxUdpSocket {
+    fn try_send_datagram(sock: &UdpSocket, payload: &[u8], target: SocketAddr) -> io::Result<()> {
+        match sock.try_send_to(payload, target) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
+            Err(e) => {
+                // UDP is best-effort: a single unreachable IPv6/TUN/VPN address must NOT
+                // abort `quinn::Connecting` in 0ms and force premature fallback to Relay!
+                tracing::debug!(error = %e, %target, "Absorbing transient UDP send error");
+                Ok(())
+            }
+        }
+    }
+
     fn send_via_target(
         &self,
         sock: &UdpSocket,
@@ -537,8 +550,7 @@ impl MuxUdpSocket {
         match target {
             PhysicalTarget::Direct(peer) => {
                 let dst = normalize_target(local_addr, *peer);
-                sock.try_send_to(contents, dst)?;
-                Ok(())
+                Self::try_send_datagram(sock, contents, dst)
             }
             PhysicalTarget::UdpRelay(route) => {
                 let mut wrapped = Vec::with_capacity(RELAY_HEADER_LEN + contents.len());
@@ -546,8 +558,7 @@ impl MuxUdpSocket {
                 wrapped.extend_from_slice(&route.session_token);
                 wrapped.extend_from_slice(contents);
                 let dst = normalize_target(local_addr, route.server_addr);
-                sock.try_send_to(&wrapped, dst)?;
-                Ok(())
+                Self::try_send_datagram(sock, &wrapped, dst)
             }
             PhysicalTarget::WsRelay => {
                 if let Some(ws) = self.ws_relay.read().unwrap().as_ref() {
@@ -645,8 +656,7 @@ impl AsyncUdpSocket for MuxUdpSocket {
             }
         }
         let target = normalize_target(local_addr, dest);
-        sock.try_send_to(transmit.contents, target)?;
-        Ok(())
+        Self::try_send_datagram(&sock, transmit.contents, target)
     }
 
     fn poll_recv(

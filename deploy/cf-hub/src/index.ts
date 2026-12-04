@@ -20,6 +20,7 @@ import {
   getBytesField,
   getStringField,
   getVarintField,
+  isConnectRequestForceRelay,
   parseFields,
   stampConnectRequestSameAccount,
   verifyEd25519Signature,
@@ -275,6 +276,22 @@ export default {
 export class QlinkHubDO extends DurableObject<Env> {
   private sql: SqlStorage;
   private serverSecret: Uint8Array;
+
+  private getAllowPureRelay(): boolean {
+    const row = this.sql
+      .exec(`SELECT v FROM meta WHERE k = 'allow_pure_relay'`)
+      .toArray()[0] as { v: string } | undefined;
+    if (!row) return true;
+    return row.v !== "false" && row.v !== "0";
+  }
+
+  private setAllowPureRelay(allow: boolean): boolean {
+    this.sql.exec(
+      `INSERT OR REPLACE INTO meta (k, v) VALUES ('allow_pure_relay', ?)`,
+      allow ? "true" : "false"
+    );
+    return allow;
+  }
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -990,6 +1007,25 @@ export class QlinkHubDO extends DurableObject<Env> {
       return jsonResp({ ok: true, ip: targetIp });
     }
 
+    if (path === "/api/admin/relay-policy" && request.method === "GET") {
+      const user = await this.requireAccount(request);
+      if (!user) return jsonResp({ error: "未登录或登录已过期" }, 401);
+      if (!user.is_admin) return jsonResp({ error: "仅管理员可访问此接口", code: "admin_required" }, 403);
+      return jsonResp({ ok: true, allow_pure_relay: this.getAllowPureRelay() });
+    }
+
+    if (path === "/api/admin/relay-policy" && request.method === "POST") {
+      const user = await this.requireAccount(request);
+      if (!user) return jsonResp({ error: "未登录或登录已过期" }, 401);
+      if (!user.is_admin) return jsonResp({ error: "仅管理员可访问此接口", code: "admin_required" }, 403);
+      const body = (await request.json().catch(() => ({}))) as { allow_pure_relay?: boolean };
+      if (typeof body.allow_pure_relay !== "boolean") {
+        return jsonResp({ error: "缺少 allow_pure_relay 参数" }, 400);
+      }
+      const allow = this.setAllowPureRelay(body.allow_pure_relay);
+      return jsonResp({ ok: true, allow_pure_relay: allow });
+    }
+
     if (path === "/health" && request.method === "GET") {
       const emailProvider = detectEmailProvider(this.env);
       const smsProvider = detectSmsProvider(this.env);
@@ -999,6 +1035,7 @@ export class QlinkHubDO extends DurableObject<Env> {
         version: HUB_VERSION,
         latest_client_version: LATEST_CLIENT_VERSION,
         online_hosts: this.getOnlineHosts().size,
+        allow_pure_relay: this.getAllowPureRelay(),
         stun: this.env.PUBLIC_STUN_ADDR || "stun.cloudflare.com:3478",
         wechat_enabled: Boolean(this.env.WECHAT_APP_ID && this.env.WECHAT_APP_SECRET),
         email_otp_enabled: Boolean(emailProvider),
@@ -1605,7 +1642,7 @@ export class QlinkHubDO extends DurableObject<Env> {
     if (path === "/api/auth/me" && request.method === "GET") {
       const user = await this.requireAccount(request);
       if (!user) return jsonResp({ error: "未登录或登录已过期" }, 401);
-      return jsonResp({ user });
+      return jsonResp({ user, allow_pure_relay: this.getAllowPureRelay() });
     }
 
     if (path === "/api/auth/logout-all" && request.method === "POST") {
@@ -2281,6 +2318,7 @@ export class QlinkHubDO extends DurableObject<Env> {
     // Fast-path: E2EE QUIC WebSocket Relay Tunnel (`[0x04 | 16-byte session_id | quic_datagram]`)
     // Strictly routed only between the authenticated Host and Viewer paired on `session_id`.
     if (raw.length > 17 && raw[0] === 0x04) {
+      if (!this.getAllowPureRelay()) return;
       const sessionId = td.decode(raw.subarray(1, 17));
       const senderMeta = ws.deserializeAttachment() as WsMeta | null;
       if (!senderMeta) return;
@@ -2386,6 +2424,11 @@ export class QlinkHubDO extends DurableObject<Env> {
           // Cryptographically verify viewer_device_id matches viewer_public_key (prevents same_account spoofing!)
           if (viewerPubKey.length !== 32 || deriveDeviceIdFromPubkey(viewerPubKey) !== viewerId) {
             ws.send(encodeConnectReject(sessionId, "客户端身份校验失败"));
+            return;
+          }
+
+          if (!this.getAllowPureRelay() && isConnectRequestForceRelay(f)) {
+            ws.send(encodeConnectReject(sessionId, "中转服务维护中，暂不可用"));
             return;
           }
 

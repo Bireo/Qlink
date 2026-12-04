@@ -84,6 +84,9 @@ struct Args {
     /// Request Host to enable crash-safe privacy screen on connect
     #[arg(long, default_value_t = false)]
     privacy_screen: bool,
+    /// Preferred privacy screensaver wallpaper ID sent to Host (e.g. `tech_grid`, `crt_green`, `solid_black`)
+    #[arg(long, default_value = "tech_grid")]
+    privacy_wallpaper: String,
     /// Request Host to mute physical speakers on connect
     #[arg(long, default_value_t = false)]
     mute_host: bool,
@@ -123,6 +126,9 @@ struct Args {
     /// One-shot physical-screen message popup sent to Host (works in both Controller and Viewer mode!)
     #[arg(long, value_name = "TEXT")]
     send_popup: Option<String>,
+    /// Disallow pure server relay fallback & forced relay (server maintenance policy; keeps P2P assist punching)
+    #[arg(long, default_value_t = false)]
+    disallow_pure_relay: bool,
 }
 
 #[cfg(windows)]
@@ -313,6 +319,9 @@ async fn main() -> Result<()> {
     let mut host_display_count = 1u32;
     let mut host_active_display = 0u32;
     let mut host_privacy_active = args.privacy_screen;
+    let mut host_privacy_wallpaper =
+        qlink_advanced::privacy_wallpapers::normalize_wallpaper_id(&args.privacy_wallpaper)
+            .to_string();
     let mut host_muted_active = args.mute_host;
     let mut lock_on_disconnect = false;
     let init_fps = args.fps.clamp(15, 144);
@@ -647,12 +656,12 @@ async fn main() -> Result<()> {
                             last_output_at = Instant::now();
                         } else {
                             fed_since_output = fed_since_output.saturating_add(1);
-                            if fed_since_output >= 25 && last_output_at.elapsed() >= Duration::from_millis(1500) {
+                            if fed_since_output >= 45 && last_output_at.elapsed() >= Duration::from_millis(2200) {
                                 tracing::warn!(
                                     codec = incoming_codec.label(),
                                     fed_since_output,
                                     use_zero_copy,
-                                    "Decoder produced 0 outputs for >1.5s; flushing & requesting fresh IDR"
+                                    "Decoder produced 0 outputs for >2.2s; flushing & requesting fresh IDR"
                                 );
                                 dec.flush();
                                 waiting_keyframe = true;
@@ -662,10 +671,10 @@ async fn main() -> Result<()> {
                                 let _ = idr_req_tx.try_send(unit.frame_id);
                                 if use_zero_copy {
                                     zero_copy_stalls = zero_copy_stalls.saturating_add(1);
-                                    if zero_copy_stalls >= 2 {
+                                    if zero_copy_stalls >= 4 {
                                         tracing::warn!(
                                             codec = incoming_codec.label(),
-                                            "Zero-copy DXVA decoder stalled twice; falling back to CPU decode path"
+                                            "Zero-copy DXVA decoder stalled repeated times; falling back to CPU decode path"
                                         );
                                         force_cpu_decode = true;
                                         decoder = qlink_win_codec::codec::open_video_decoder_for_codec(
@@ -712,7 +721,7 @@ async fn main() -> Result<()> {
     // Force H.264 decoder flush + keyframe gate on every new/reconnected session
     decoder_reset_flag.store(true, std::sync::atomic::Ordering::Release);
     println!("Connecting to {} via {} (relay_assist={}, force_relay={}) ...", target, args.hub_url, relay_assist_session, cli_force_relay_active);
-    let connect_fut = ViewerSession::connect_with_relay_assist(
+    let connect_fut = ViewerSession::connect_with_policy(
         &identity,
         ViewerConnectOptions {
             hub_ws_url: args.hub_url.clone(),
@@ -722,6 +731,7 @@ async fn main() -> Result<()> {
             p2p_grace: Duration::from_millis(args.p2p_grace_ms),
         },
         relay_assist_session,
+        !args.disallow_pure_relay,
     );
 
     let mut session = if !args.headless && !is_one_shot_cli {
@@ -1085,6 +1095,7 @@ async fn main() -> Result<()> {
                    mic_on: bool,
                    clip: bool,
                    privacy: bool,
+                   privacy_wp: &str,
                    net_hud: bool,
                    disp_cnt: u32,
                    active_disp: u32,
@@ -1117,6 +1128,7 @@ async fn main() -> Result<()> {
                 mic_active: mic_on,
                 clipboard_enabled: clip,
                 privacy_active: privacy,
+                privacy_wallpaper: privacy_wp.to_string(),
                 show_net_hud: net_hud,
                 display_count: disp_cnt,
                 active_display: active_disp,
@@ -1152,6 +1164,7 @@ async fn main() -> Result<()> {
                 present_jitter_p99_ms: snap.present_jitter_p99_ms,
                 hw_cursor_active: w.is_hw_cursor_active(),
                 mouse_locked: w.is_mouse_locked(),
+                disallow_pure_relay: args.disallow_pure_relay,
             });
         }
     };
@@ -1166,6 +1179,7 @@ async fn main() -> Result<()> {
         true_color_444: bool,
         scale_pct: u32,
         privacy_active: bool,
+        privacy_wallpaper: &str,
         host_muted: bool,
         lock_on_exit: bool,
     ) {
@@ -1202,7 +1216,7 @@ async fn main() -> Result<()> {
                 .send_control(ControlPayload::HostCommand(qlink_proto::control::HostCommand {
                     action: qlink_proto::control::HostActionKind::SetPrivacyScreen as i32,
                     enabled: true,
-                    arg: String::new(),
+                    arg: privacy_wallpaper.to_string(),
                 }))
                 .await;
         }
@@ -1248,6 +1262,7 @@ async fn main() -> Result<()> {
         local_mic_enabled.load(std::sync::atomic::Ordering::Relaxed),
         clipboard_enabled,
         host_privacy_active,
+        &host_privacy_wallpaper,
         show_net_hud,
         host_display_count,
         host_active_display,
@@ -1463,7 +1478,11 @@ async fn main() -> Result<()> {
                         let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
                             action: HostActionKind::SetPrivacyScreen as i32,
                             enabled: host_privacy_active,
-                            arg: String::new(),
+                            arg: if host_privacy_active {
+                                host_privacy_wallpaper.clone()
+                            } else {
+                                String::new()
+                            },
                         })).await;
                     }
                     ViewerShortcutAction::ExitPrivacy => {
@@ -1473,6 +1492,25 @@ async fn main() -> Result<()> {
                             enabled: false,
                             arg: String::new(),
                         })).await;
+                    }
+                    ViewerShortcutAction::SelectPrivacyWallpaper(wp_id) => {
+                        host_privacy_wallpaper =
+                            qlink_advanced::privacy_wallpapers::normalize_wallpaper_id(wp_id)
+                                .to_string();
+                        host_privacy_active = true;
+                        let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
+                            action: HostActionKind::SetPrivacyScreen as i32,
+                            enabled: true,
+                            arg: host_privacy_wallpaper.clone(),
+                        })).await;
+                        #[cfg(windows)]
+                        if let Some(ref w) = gui {
+                            let label = qlink_advanced::privacy_wallpapers::wallpaper_meta(
+                                &host_privacy_wallpaper,
+                            )
+                            .label;
+                            w.show_nudge_pill(format!("隐私屏保已切换为「{label}」"));
+                        }
                     }
                     ViewerShortcutAction::SendCad => {
                         if !live_view_only {
@@ -1584,7 +1622,11 @@ async fn main() -> Result<()> {
                         #[cfg(windows)]
                         if let Some(ref w) = gui {
                             w.clear_frame_for_reconnect(if relay_assist_session {
-                                "正在启用中转辅助 P2P 加速连接..."
+                                if args.disallow_pure_relay {
+                                    "正在启用 P2P 辅助打洞优化..."
+                                } else {
+                                    "正在启用中转辅助 P2P 加速连接..."
+                                }
                             } else {
                                 "正在切换回常规直连模式..."
                             });
@@ -1743,6 +1785,7 @@ async fn main() -> Result<()> {
                     local_mic_enabled.load(std::sync::atomic::Ordering::Relaxed),
                     clipboard_enabled,
                     host_privacy_active,
+                    &host_privacy_wallpaper,
                     show_net_hud,
                     host_display_count,
                     host_active_display,
@@ -1842,6 +1885,7 @@ async fn main() -> Result<()> {
                             local_mic_enabled.load(std::sync::atomic::Ordering::Relaxed),
                             clipboard_enabled,
                             host_privacy_active,
+                            &host_privacy_wallpaper,
                             show_net_hud,
                             host_display_count,
                             host_active_display,
@@ -1917,6 +1961,7 @@ async fn main() -> Result<()> {
                                 true_color_444,
                                 scale_pct_sel,
                                 host_privacy_active,
+                                &host_privacy_wallpaper,
                                 host_muted_active,
                                 lock_on_disconnect,
                             )
@@ -1932,6 +1977,13 @@ async fn main() -> Result<()> {
                         }
                         host_active_display = st.active_display;
                         host_privacy_active = st.privacy_screen_active;
+                        if !st.privacy_wallpaper.trim().is_empty() {
+                            host_privacy_wallpaper =
+                                qlink_advanced::privacy_wallpapers::normalize_wallpaper_id(
+                                    &st.privacy_wallpaper,
+                                )
+                                .to_string();
+                        }
                         host_muted_active = st.host_muted;
                         if !st.encoder_name.is_empty() {
                             host_encoder_name = st.encoder_name.clone();
@@ -2039,6 +2091,7 @@ async fn main() -> Result<()> {
                         local_mic_enabled.load(std::sync::atomic::Ordering::Relaxed),
                         clipboard_enabled,
                         host_privacy_active,
+                        &host_privacy_wallpaper,
                         show_net_hud,
                         host_display_count,
                         host_active_display,

@@ -151,12 +151,18 @@ pub struct BoundDevice {
     pub last_seen_ms: u64,
 }
 
+fn default_allow_pure_relay() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedState {
     server_secret_hex: String,
     accounts: HashMap<String, AccountRecord>,
     /// Keyed by `device_id` (1 device belongs to at most 1 owner account at a time).
     devices: HashMap<String, BoundDevice>,
+    #[serde(default = "default_allow_pure_relay")]
+    allow_pure_relay: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -204,11 +210,28 @@ impl AccountStore {
     fn fresh_state() -> PersistedState {
         let mut secret = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut secret);
+        let allow_pure_relay = std::env::var("QLINK_ALLOW_PURE_RELAY")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+            .unwrap_or(true);
         PersistedState {
             server_secret_hex: hex::encode(secret),
             accounts: HashMap::new(),
             devices: HashMap::new(),
+            allow_pure_relay,
         }
+    }
+
+    pub fn allow_pure_relay(&self) -> bool {
+        self.state.read().unwrap().allow_pure_relay
+    }
+
+    pub fn set_allow_pure_relay(&self, allow: bool) -> Result<bool> {
+        {
+            let mut guard = self.state.write().unwrap();
+            guard.allow_pure_relay = allow;
+        }
+        self.flush_if_needed()?;
+        Ok(allow)
     }
 
     fn flush_if_needed(&self) -> Result<()> {
@@ -1124,5 +1147,18 @@ mod tests {
         // Logout-all revokes current token
         store.logout_all(&user.id).unwrap();
         assert!(store.verify_token(&tok3).is_none());
+
+        // Relay policy toggle persists cleanly across restarts
+        let policy_path = std::env::temp_dir().join(format!(
+            "qlink-relay-policy-test-{}.json",
+            now_ms()
+        ));
+        let disk_store = AccountStore::open(Some(policy_path.clone())).unwrap();
+        assert!(disk_store.allow_pure_relay());
+        assert!(!disk_store.set_allow_pure_relay(false).unwrap());
+        let reopened = AccountStore::open(Some(policy_path.clone())).unwrap();
+        assert!(!reopened.allow_pure_relay());
+        assert!(reopened.set_allow_pure_relay(true).unwrap());
+        let _ = std::fs::remove_file(&policy_path);
     }
 }

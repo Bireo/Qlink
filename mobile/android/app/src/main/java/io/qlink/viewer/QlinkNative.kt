@@ -68,6 +68,10 @@ class QlinkNative(identityPath: String?) {
         if (isReady()) runCatching { nativeSetAssistCode(handle, code?.trim()?.takeIf { it.isNotEmpty() }) }
     }
 
+    fun setAllowPureRelay(allow: Boolean) {
+        if (isReady()) runCatching { nativeSetAllowPureRelay(handle, allow) }
+    }
+
     fun submitAssistCode(code: String): Int {
         if (!isReady()) return -1
         return runCatching { nativeSubmitAssistCode(handle, code.trim()) }.getOrDefault(-1)
@@ -79,6 +83,7 @@ class QlinkNative(identityPath: String?) {
         stunAddr: String?,
         forceRelay: Boolean,
         relayAssist: Boolean = false,
+        allowPureRelay: Boolean = true,
         listener: QlinkListener,
     ) {
         disconnect()
@@ -86,6 +91,7 @@ class QlinkNative(identityPath: String?) {
             listener.onState(STATE_ERROR, "", "底层通信引擎初始化失败: ${loadError ?: "unknown"}")
             return
         }
+        setAllowPureRelay(allowPureRelay)
         cbCtx = nativeConnect(handle, hubUrl, targetId, stunAddr, forceRelay, relayAssist, listener)
     }
 
@@ -228,6 +234,7 @@ class QlinkNative(identityPath: String?) {
     private external fun nativeCreate(idPath: String?): Long
     private external fun nativeDeviceId(handle: Long): String
     private external fun nativeSetAssistCode(handle: Long, code: String?)
+    private external fun nativeSetAllowPureRelay(handle: Long, allow: Boolean)
     private external fun nativeSubmitAssistCode(handle: Long, code: String): Int
     private external fun nativeConnect(handle: Long, hubUrl: String, targetId: String, stunAddr: String?, forceRelay: Boolean, relayAssist: Boolean, listener: QlinkListener): Long
     private external fun nativeSendMouseAbs(handle: Long, x: Float, y: Float)

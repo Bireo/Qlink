@@ -265,8 +265,19 @@ impl OverlayCore {
                     .rev()
                     .find(|s| s.sender_id == ev.sender_id && s.stroke_id == ev.stroke_id)
                 {
-                    let space = MAX_POINTS_PER_STROKE.saturating_sub(existing.points.len());
-                    existing.points.extend(pts.into_iter().take(space));
+                    let is_cumulative_prefix = !existing.points.is_empty()
+                        && pts.len() >= existing.points.len()
+                        && existing
+                            .points
+                            .iter()
+                            .zip(pts.iter())
+                            .all(|(a, b)| (a.0 - b.0).abs() < 1e-5 && (a.1 - b.1).abs() < 1e-5);
+                    if is_cumulative_prefix {
+                        existing.points = pts.into_iter().take(MAX_POINTS_PER_STROKE).collect();
+                    } else {
+                        let space = MAX_POINTS_PER_STROKE.saturating_sub(existing.points.len());
+                        existing.points.extend(pts.into_iter().take(space));
+                    }
                     existing.expires_at = expires_at;
                 } else {
                     while self.strokes.len() >= MAX_ACTIVE_STROKES {
@@ -1252,5 +1263,41 @@ mod tests {
         let (px, py, pw, ph) = compute_popup_rect_in_monitor(mon, 0);
         assert!(px >= mon.0 && px + pw <= mon.0 + mon.2 as i32);
         assert!(py >= mon.1 && py + ph <= mon.1 + mon.3 as i32);
+    }
+
+    #[test]
+    fn view_annotation_cumulative_updates_do_not_duplicate_points() {
+        let mut core = OverlayCore::default();
+        let t0 = Instant::now();
+        let send_stroke = |core: &mut OverlayCore, pts: &[(f32, f32)], t: Instant| {
+            core.handle_annotation(
+                &AnnotationEvent {
+                    sender_id: "QL-VIEWER-01".into(),
+                    sender_name: "Mobile".into(),
+                    display_index: 0,
+                    op: AnnotationOp::Stroke as i32,
+                    stroke_id: 7,
+                    color_argb: 0xFFFF3B5C,
+                    thickness: 4.0,
+                    points: pts
+                        .iter()
+                        .map(|&(x, y)| AnnotationPoint { x, y })
+                        .collect(),
+                    ttl_ms: 8000,
+                },
+                t,
+            )
+        };
+        assert!(send_stroke(&mut core, &[(0.1, 0.2)], t0));
+        assert!(send_stroke(&mut core, &[(0.1, 0.2), (0.3, 0.4)], t0));
+        assert!(send_stroke(
+            &mut core,
+            &[(0.1, 0.2), (0.3, 0.4), (0.5, 0.6)],
+            t0
+        ));
+        assert_eq!(core.strokes().len(), 1);
+        assert_eq!(core.strokes()[0].points.len(), 3);
+        assert!((core.strokes()[0].points[0].0 - 0.1).abs() < 1e-5);
+        assert!((core.strokes()[0].points[2].0 - 0.5).abs() < 1e-5);
     }
 }

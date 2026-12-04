@@ -2,6 +2,38 @@ import { DEFAULT_HUB_HTTP } from "../api/hub";
 
 export type ThemeMode = "system" | "light" | "dark";
 export type CloseAction = "quit" | "minimize";
+export type PrivacyWallpaperId =
+  | "tech_grid"
+  | "pixel_city"
+  | "oled_black"
+  | "cyber_rain"
+  | "crt_green"
+  | "deep_space"
+  | "rainy_window"
+  | "aurora_forest"
+  | "retro_handheld"
+  | "synthwave"
+  | "ink_zen"
+  | "warm_study"
+  | "ceramic_day"
+  | "solid_black";
+
+export const VALID_PRIVACY_WALLPAPER_IDS: readonly PrivacyWallpaperId[] = [
+  "tech_grid",
+  "pixel_city",
+  "oled_black",
+  "cyber_rain",
+  "crt_green",
+  "deep_space",
+  "rainy_window",
+  "aurora_forest",
+  "retro_handheld",
+  "synthwave",
+  "ink_zen",
+  "warm_study",
+  "ceramic_day",
+  "solid_black",
+];
 export type AssistAuthMode = "temp_only" | "custom_fixed" | "same_account_or_temp";
 export type AssistConnectMethod = "code" | "same_account_and_code";
 export type ProxyMode = "none" | "http" | "socks5";
@@ -65,6 +97,7 @@ export interface Prefs {
   fps: number;
   bitrateKbps: number;
   privacyScreen: boolean;
+  privacyWallpaper: PrivacyWallpaperId;
   muteHost: boolean;
   clipboard: boolean;
   gamepad: boolean;
@@ -144,6 +177,7 @@ export const DEFAULT_PREFS: Prefs = {
   fps: 60,
   bitrateKbps: 8000,
   privacyScreen: false,
+  privacyWallpaper: "tech_grid",
   muteHost: false,
   clipboard: true,
   gamepad: true,

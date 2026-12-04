@@ -58,6 +58,61 @@ enum IOSPrivacyMode: UInt32, CaseIterable, Identifiable {
     }
 }
 
+enum IOSPrivacyWallpaper: String, CaseIterable, Identifiable {
+    case techGrid = "tech_grid"
+    case pixelCity = "pixel_city"
+    case oledBlack = "oled_black"
+    case cyberRain = "cyber_rain"
+    case crtGreen = "crt_green"
+    case deepSpace = "deep_space"
+    case rainyWindow = "rainy_window"
+    case auroraForest = "aurora_forest"
+    case retroHandheld = "retro_handheld"
+    case synthwave = "synthwave"
+    case inkZen = "ink_zen"
+    case warmStudy = "warm_study"
+    case ceramicDay = "ceramic_day"
+    case solidBlack = "solid_black"
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .techGrid: return "科技网格"
+        case .pixelCity: return "深夜像素"
+        case .oledBlack: return "OLED极简"
+        case .cyberRain: return "霓虹雨夜"
+        case .crtGreen: return "CRT终端"
+        case .deepSpace: return "深空星环"
+        case .rainyWindow: return "雨夜窗景"
+        case .auroraForest: return "极光雪林"
+        case .retroHandheld: return "复古掌机"
+        case .synthwave: return "蒸汽波网"
+        case .inkZen: return "水墨禅意"
+        case .warmStudy: return "暖光书房"
+        case .ceramicDay: return "磨砂陶瓷"
+        case .solidBlack: return "纯黑息屏"
+        }
+    }
+    var swatchColor: Color {
+        switch self {
+        case .techGrid: return Color(red: 0.22, green: 0.70, blue: 1.0)
+        case .pixelCity: return Color(red: 0.36, green: 0.54, blue: 0.90)
+        case .oledBlack: return Color(red: 0.25, green: 0.61, blue: 1.0)
+        case .cyberRain: return Color(red: 0.16, green: 0.83, blue: 0.91)
+        case .crtGreen: return Color(red: 0.18, green: 0.88, blue: 0.47)
+        case .deepSpace: return Color(red: 0.52, green: 0.58, blue: 1.0)
+        case .rainyWindow: return Color(red: 0.45, green: 0.66, blue: 0.84)
+        case .auroraForest: return Color(red: 0.21, green: 0.85, blue: 0.70)
+        case .retroHandheld: return Color(red: 0.64, green: 0.74, blue: 0.45)
+        case .synthwave: return Color(red: 0.84, green: 0.42, blue: 0.94)
+        case .inkZen: return Color(red: 0.57, green: 0.64, blue: 0.70)
+        case .warmStudy: return Color(red: 0.93, green: 0.66, blue: 0.32)
+        case .ceramicDay: return Color(red: 0.82, green: 0.85, blue: 0.89)
+        case .solidBlack: return Color(red: 0.11, green: 0.12, blue: 0.14)
+        }
+    }
+}
+
 enum IOSAutoHideToolbarMode: Int, CaseIterable {
     case never = 0
     case fullscreen = 1
@@ -117,6 +172,7 @@ final class RemoteSessionStore: ObservableObject {
     @Published var customBitrateKbps: Double
     @Published var trueColor444: Bool
     @Published var forceRelayBoost = false
+    @Published var allowPureRelay = true
     @Published var annotateMode = false
 
     // Screen
@@ -139,6 +195,7 @@ final class RemoteSessionStore: ObservableObject {
     @Published var hostMuted: Bool
     @Published var restoreHostSoundOnExit: Bool
     @Published var privacyMode: IOSPrivacyMode
+    @Published var privacyWallpaper: IOSPrivacyWallpaper
     @Published var clipboardSyncEnabled: Bool
 
     // More
@@ -184,6 +241,7 @@ final class RemoteSessionStore: ObservableObject {
         hostMuted = defaults.bool(forKey: "qlink.sec.mutehost")
         restoreHostSoundOnExit = defaults.object(forKey: "qlink.sec.restoremute") as? Bool ?? true
         privacyMode = IOSPrivacyMode(rawValue: UInt32(defaults.integer(forKey: "qlink.sec.privacy"))) ?? .off
+        privacyWallpaper = IOSPrivacyWallpaper(rawValue: defaults.string(forKey: "qlink.sec.privacy.wp") ?? "tech_grid") ?? .techGrid
         clipboardSyncEnabled = defaults.object(forKey: "qlink.sec.clip") as? Bool ?? true
 
         showDesktopNetworkHud = defaults.object(forKey: "qlink.hud.show") as? Bool ?? true
@@ -268,6 +326,7 @@ final class RemoteSessionStore: ObservableObject {
         defaults.set(hostMuted, forKey: "qlink.sec.mutehost")
         defaults.set(restoreHostSoundOnExit, forKey: "qlink.sec.restoremute")
         defaults.set(Int(privacyMode.rawValue), forKey: "qlink.sec.privacy")
+        defaults.set(privacyWallpaper.rawValue, forKey: "qlink.sec.privacy.wp")
         defaults.set(clipboardSyncEnabled, forKey: "qlink.sec.clip")
         defaults.set(showDesktopNetworkHud, forKey: "qlink.hud.show")
         defaults.set(autoHideToolbar.rawValue, forKey: "qlink.toolbar.autohide")
@@ -306,8 +365,15 @@ final class RemoteSessionStore: ObservableObject {
         case .monitorOff:
             bridge.sendHostCommand(action: QLINK_HOST_ACTION_TURN_OFF_MONITOR, enabled: true)
         case .privacyScreen:
-            bridge.sendHostCommand(action: QLINK_HOST_ACTION_PRIVACY_SCREEN, enabled: true)
+            bridge.sendHostCommand(action: QLINK_HOST_ACTION_PRIVACY_SCREEN, enabled: true, arg: privacyWallpaper.rawValue)
         }
+    }
+
+    func applyPrivacyWallpaper(_ wp: IOSPrivacyWallpaper, bridge: QlinkBridge) {
+        privacyWallpaper = wp
+        privacyMode = .privacyScreen
+        persist()
+        bridge.sendHostCommand(action: QLINK_HOST_ACTION_PRIVACY_SCREEN, enabled: true, arg: wp.rawValue)
     }
 
     func applyHostMute(_ muted: Bool, bridge: QlinkBridge) {

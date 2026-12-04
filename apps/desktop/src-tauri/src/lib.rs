@@ -180,6 +180,7 @@ struct HostLaunchOptions {
     fps: u32,
     bitrate_kbps: u32,
     privacy_screen: bool,
+    privacy_wallpaper: Option<String>,
     mute_host: bool,
     clipboard: bool,
     gamepad: bool,
@@ -197,9 +198,11 @@ struct ViewerLaunchOptions {
     target_device_id: String,
     assist_code: Option<String>,
     force_relay: Option<bool>,
+    disallow_pure_relay: Option<bool>,
     gamepad: Option<bool>,
     mic: Option<bool>,
     privacy_screen: Option<bool>,
+    privacy_wallpaper: Option<String>,
     mute_host: Option<bool>,
     no_clipboard: Option<bool>,
     view_only: Option<bool>,
@@ -1789,6 +1792,12 @@ fn start_host_daemon(
     if opts.privacy_screen {
         cmd.arg("--privacy-screen");
     }
+    if let Some(ref wp) = opts.privacy_wallpaper {
+        let trimmed = wp.trim();
+        if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            cmd.arg("--privacy-wallpaper").arg(trimmed);
+        }
+    }
     if opts.mute_host {
         cmd.arg("--mute-host");
     }
@@ -1997,7 +2006,10 @@ fn launch_viewer(
     if let Some(code) = assist_code {
         cmd.arg("--assist-code").arg(code);
     }
-    if opts.force_relay.unwrap_or(false) {
+    let disallow_pure_relay = opts.disallow_pure_relay.unwrap_or(false);
+    if disallow_pure_relay {
+        cmd.arg("--disallow-pure-relay");
+    } else if opts.force_relay.unwrap_or(false) {
         cmd.arg("--force-relay");
     }
     if opts.gamepad.unwrap_or(false) {
@@ -2008,6 +2020,12 @@ fn launch_viewer(
     }
     if opts.privacy_screen.unwrap_or(false) {
         cmd.arg("--privacy-screen");
+    }
+    if let Some(ref wp) = opts.privacy_wallpaper {
+        let trimmed = wp.trim();
+        if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            cmd.arg("--privacy-wallpaper").arg(trimmed);
+        }
     }
     if opts.mute_host.unwrap_or(false) {
         cmd.arg("--mute-host");

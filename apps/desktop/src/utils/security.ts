@@ -7,6 +7,8 @@ import {
   ProxyConfig,
   QuickLaunchItem,
   SavedPartnerFavorite,
+  VALID_PRIVACY_WALLPAPER_IDS,
+  PrivacyWallpaperId,
 } from "../types/desktop";
 
 /**
@@ -471,6 +473,11 @@ export function loadSafePrefs(storageGet: (key: string) => string | null): Prefs
         typeof parsed.bitrateKbps === "number"
           ? Math.min(50000, Math.max(500, Math.round(parsed.bitrateKbps)))
           : DEFAULT_PREFS.bitrateKbps,
+      privacyWallpaper:
+        typeof parsed.privacyWallpaper === "string" &&
+        (VALID_PRIVACY_WALLPAPER_IDS as readonly string[]).includes(parsed.privacyWallpaper)
+          ? (parsed.privacyWallpaper as PrivacyWallpaperId)
+          : DEFAULT_PREFS.privacyWallpaper,
       assistConnectMethod: ["code", "same_account_and_code"].includes(parsed.assistConnectMethod)
         ? parsed.assistConnectMethod
         : DEFAULT_PREFS.assistConnectMethod,
