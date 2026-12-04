@@ -19,6 +19,12 @@ const RESYNC_GAP: u32 = 256;
 /// After this many consecutive concealed frames, jump to the newest frame instead of
 /// smearing the last one forever.
 const MAX_CONCEAL_RUN: u32 = 5;
+/// Concealment only makes sense for an isolated loss. The Host deliberately stops sending
+/// after ~6 silent frames (a game cutscene, a music gap, nobody talking), so the next packet
+/// can arrive with a large sequence jump while the listener has already heard real silence.
+/// Once that much wall-clock time has passed since the last real frame, resync instead of
+/// smearing the old sound across the pause.
+const CONCEAL_MAX_WALL: Duration = Duration::from_millis(120);
 
 pub struct AudioJitterBuffer {
     frames: BTreeMap<u32, Vec<i16>>,
@@ -28,6 +34,8 @@ pub struct AudioJitterBuffer {
     depth: Duration,
     last_pcm: Vec<i16>,
     first_push: Option<Instant>,
+    /// When the last *real* frame was released for playback.
+    last_play_at: Option<Instant>,
     conceal_run: u32,
 }
 
@@ -39,6 +47,7 @@ impl Default for AudioJitterBuffer {
             depth: Duration::from_millis(u64::from(FRAME_MS)),
             last_pcm: vec![0; FRAME_SAMPLES],
             first_push: None,
+            last_play_at: None,
             conceal_run: 0,
         }
     }
@@ -131,6 +140,7 @@ impl AudioJitterBuffer {
             };
             if let Some(pcm) = self.frames.remove(&expect) {
                 self.last_pcm = pcm.clone();
+                self.last_play_at = Some(now);
                 out.push(pcm);
                 self.next_seq = Some(expect.wrapping_add(1));
                 continue;
@@ -143,12 +153,25 @@ impl AudioJitterBuffer {
             if Duration::from_millis(waited) < self.depth {
                 break;
             }
+            let pause_elapsed = self
+                .last_play_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= CONCEAL_MAX_WALL);
+            if pause_elapsed {
+                // Host silence pause: resync directly to the earliest fresh frame instead of
+                // smearing stale audio across a pause the listener already heard as silence.
+                let Some((&earliest, _)) = self.frames.iter().next() else {
+                    break;
+                };
+                self.next_seq = Some(earliest);
+                self.conceal_run = 0;
+                continue;
+            }
             if self.conceal_run >= MAX_CONCEAL_RUN {
                 // Long outage: jump to the newest frame instead of smearing the last one.
                 // Drop anything older than it first — belt and braces, so a skipped frame can
                 // never be left buffered behind `next_seq` where the next gap calculation would
                 // read a huge wrapped distance and smear its way back to it.
-                self.frames.retain(|&k, _| k >= newest);
+                self.frames.retain(|&k, _| k.wrapping_sub(newest) < 0x8000_0000);
                 self.next_seq = Some(newest);
                 self.conceal_run = 0;
                 continue;
@@ -228,5 +251,29 @@ mod tests {
         assert_eq!(out[0][0], 1000);
         assert_ne!(out[1][0], 0, "concealment must not be digital silence");
         assert_eq!(out[2][0], 3000);
+    }
+
+    #[test]
+    fn silence_pause_resyncs_without_smearing_old_audio() {
+        let mut jb = AudioJitterBuffer::new();
+        let t0 = Instant::now();
+        let mut out = jb.push(1, vec![1000; FRAME_SAMPLES], t0);
+        out.extend(jb.drain_ready(t0 + Duration::from_millis(40)));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0][0], 1000);
+
+        // Host stops sending during a 500 ms silence pause while `seq` keeps advancing.
+        // When audio resumes at seq 26, it must play immediately with zero concealed frames.
+        let resumed = jb.push(
+            26,
+            vec![2600; FRAME_SAMPLES],
+            t0 + Duration::from_millis(540),
+        );
+        let values: Vec<i16> = resumed.iter().map(|c| c[0]).collect();
+        assert_eq!(
+            values,
+            vec![2600],
+            "resuming after a silence pause must resync directly without smearing old audio"
+        );
     }
 }
