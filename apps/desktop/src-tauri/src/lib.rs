@@ -2857,27 +2857,98 @@ fn commit_and_launch_update(
     #[cfg(windows)]
     {
         // Launch unified Qlink Setup/Updater in seamless --update mode at the exact same screen coordinates
-        let mut cmd = Command::new(&target);
-        cmd.arg("--update")
-            .arg("--relaunch")
-            .arg("--wait-pid")
-            .arg(std::process::id().to_string())
-            .arg("--theme")
-            .arg(if resolved_dark { "dark" } else { "light" });
+        let mut launch_args: Vec<String> = vec![
+            "--update".to_string(),
+            "--relaunch".to_string(),
+            "--wait-pid".to_string(),
+            std::process::id().to_string(),
+            "--theme".to_string(),
+            if resolved_dark { "dark" } else { "light" }.to_string(),
+        ];
         if let Some(dir) = install_dir {
-            cmd.arg("--install-dir").arg(dir);
+            launch_args.push("--install-dir".to_string());
+            launch_args.push(dir.to_string_lossy().to_string());
         }
         if let Some(pos) = updater_pos {
-            cmd.arg("--x")
-                .arg(pos.x.to_string())
-                .arg("--y")
-                .arg(pos.y.to_string());
+            launch_args.push("--x".to_string());
+            launch_args.push(pos.x.to_string());
+            launch_args.push("--y".to_string());
+            launch_args.push(pos.y.to_string());
         }
-        cmd.stdin(Stdio::null())
+        let mut cmd = Command::new(&target);
+        cmd.args(&launch_args)
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        cmd.spawn()
-            .map_err(|e| format!("启动安装程序失败: {e}"))?;
+        if let Err(e) = cmd.spawn() {
+            // Fallback to ShellExecuteW("runas") if CreateProcessW fails with ERROR_ELEVATION_REQUIRED (740)
+            if e.raw_os_error() == Some(740) {
+                use std::ffi::{c_void, OsStr};
+                use std::os::windows::ffi::OsStrExt;
+                #[link(name = "shell32")]
+                extern "system" {
+                    fn ShellExecuteW(
+                        hwnd: *mut c_void,
+                        lp_operation: *const u16,
+                        lp_file: *const u16,
+                        lp_parameters: *const u16,
+                        lp_directory: *const u16,
+                        n_show_cmd: i32,
+                    ) -> isize;
+                }
+                let quote_arg = |a: &str| -> String {
+                    if !a.is_empty() && !a.bytes().any(|b| b == b' ' || b == b'\t' || b == b'"') {
+                        return a.to_string();
+                    }
+                    let mut out = String::from("\"");
+                    let mut bs = 0usize;
+                    for ch in a.chars() {
+                        match ch {
+                            '\\' => bs += 1,
+                            '"' => {
+                                out.extend(std::iter::repeat('\\').take(bs * 2 + 1));
+                                out.push('"');
+                                bs = 0;
+                            }
+                            _ => {
+                                out.extend(std::iter::repeat('\\').take(bs));
+                                bs = 0;
+                                out.push(ch);
+                            }
+                        }
+                    }
+                    out.extend(std::iter::repeat('\\').take(bs * 2));
+                    out.push('"');
+                    out
+                };
+                let to_wide = |s: &str| -> Vec<u16> {
+                    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+                };
+                let params_str = launch_args
+                    .iter()
+                    .map(|a| quote_arg(a))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let verb = to_wide("runas");
+                let file = to_wide(&target.to_string_lossy());
+                let params = to_wide(&params_str);
+                let res = unsafe {
+                    ShellExecuteW(
+                        std::ptr::null_mut(),
+                        verb.as_ptr(),
+                        file.as_ptr(),
+                        params.as_ptr(),
+                        std::ptr::null(),
+                        1,
+                    )
+                };
+                if res <= 32 {
+                    return Err(format!("启动安装程序失败: 提权被拒绝或取消 (code {res})"));
+                }
+            } else {
+                return Err(format!("启动安装程序失败: {e}"));
+            }
+        }
     }
 
     let handle = app.clone();

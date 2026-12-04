@@ -13,6 +13,154 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+const ELEVATED_RELAUNCH_FLAG: &str = "--elevated-relaunch";
+
+fn quote_win_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.bytes().any(|b| b == b' ' || b == b'\t' || b == b'"') {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(windows)]
+fn is_process_elevated() -> bool {
+    use std::ffi::c_void;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION: u32 = 20;
+
+    #[repr(C)]
+    struct TokenElevation {
+        token_is_elevated: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    unsafe {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            return false;
+        }
+        let mut elev = TokenElevation {
+            token_is_elevated: 0,
+        };
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_ELEVATION,
+            &mut elev as *mut _ as *mut c_void,
+            std::mem::size_of::<TokenElevation>() as u32,
+            &mut ret_len,
+        );
+        let _ = CloseHandle(token);
+        ok != 0 && elev.token_is_elevated != 0
+    }
+}
+
+#[cfg(windows)]
+fn relaunch_elevated_via_shell_execute(self_exe: &Path, orig_args: &[String]) -> Result<(), i32> {
+    use std::ffi::{c_void, OsStr};
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    let to_wide = |s: &str| -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+
+    let mut params_parts: Vec<String> = orig_args.iter().map(|a| quote_win_arg(a)).collect();
+    params_parts.push(ELEVATED_RELAUNCH_FLAG.to_string());
+    let params_str = params_parts.join(" ");
+
+    let verb = to_wide("runas");
+    let file = to_wide(&self_exe.to_string_lossy());
+    let params = to_wide(&params_str);
+    let dir_str = self_exe
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let dir = to_wide(&dir_str);
+
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            if dir.len() > 1 {
+                dir.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if res > 32 {
+        Ok(())
+    } else {
+        Err(res as i32)
+    }
+}
+
 #[cfg(windows)]
 fn show_error_box(title: &str, msg: &str) {
     use std::ffi::OsStr;
@@ -62,6 +210,32 @@ fn schedule_uninstall_self_cleanup(self_exe: &Path, install_dir: &Path) {
 
 fn run() -> Result<(), String> {
     let self_exe = env::current_exe().map_err(|e| format!("无法获取安装程序路径: {e}"))?;
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+
+    // Keep manifest asInvoker so legacy non-elevated Qlink (<1.1.8) can spawn this setup via CreateProcessW
+    // without hitting ERROR_ELEVATION_REQUIRED (os error 740), then cleanly self-elevate via ShellExecuteW("runas").
+    #[cfg(windows)]
+    {
+        let already_relaunched = raw_args
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(ELEVATED_RELAUNCH_FLAG));
+        if !already_relaunched && !is_process_elevated() {
+            match relaunch_elevated_via_shell_execute(&self_exe, &raw_args) {
+                Ok(()) => return Ok(()),
+                // SE_ERR_ACCESSDENIED (5) is returned when the user clicks "No" / Cancel on the UAC prompt.
+                Err(5) => return Ok(()),
+                Err(_) => {
+                    // Fall through to non-elevated execution as a last-resort fallback.
+                }
+            }
+        }
+    }
+
+    let orig_args: Vec<String> = raw_args
+        .into_iter()
+        .filter(|a| !a.eq_ignore_ascii_case(ELEVATED_RELAUNCH_FLAG))
+        .collect();
+
     let (footer, meta) = read_footer_and_meta(&self_exe)?;
 
     let pid = std::process::id();
@@ -93,7 +267,6 @@ fn run() -> Result<(), String> {
     }
 
     let cleanup_marker = temp_dir.join("cleanup_install_dir.txt");
-    let orig_args: Vec<String> = env::args().skip(1).collect();
 
     let mut cmd = Command::new(&ui_exe);
     cmd.current_dir(&temp_dir)
@@ -133,5 +306,25 @@ fn main() {
     if let Err(e) = run() {
         show_error_box("Qlink 安装程序", &e);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quote_win_arg;
+
+    #[test]
+    fn quotes_windows_shell_execute_args_safely() {
+        assert_eq!(quote_win_arg("--update"), "--update");
+        assert_eq!(
+            quote_win_arg(r"C:\Program Files\Qlink"),
+            r#""C:\Program Files\Qlink""#
+        );
+        assert_eq!(
+            quote_win_arg(r"C:\Program Files\Qlink\"),
+            r#""C:\Program Files\Qlink\\""#
+        );
+        assert_eq!(quote_win_arg(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(quote_win_arg(""), r#""""#);
     }
 }
