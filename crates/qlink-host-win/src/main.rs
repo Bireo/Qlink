@@ -1749,7 +1749,11 @@ async fn serve_peer(
                                 // Dynamic quality/FPS/bitrate/auto/scale command from Viewer settings drawer:
                                 // e.g. arg = "quality:auto=0,fps=60,bitrate=14000,chroma=420,scale=100"
                                 // or shorthand numeric kbps e.g. "8000"
-                                if let Some(rest) = cmd.arg.strip_prefix("quality:") {
+                                if let Some(_rest) = cmd.arg.strip_prefix("quality:") {
+                                    // Shared parser: every field is optional, so a Viewer that only
+                                    // changed the frame rate sends only `fps=` and the Host leaves
+                                    // every other parameter untouched.
+                                    let delta = qlink_proto::quality::parse_quality_command(&cmd.arg);
                                     let prev_auto = auto_quality_flag.load(Ordering::Relaxed);
                                     let prev_hf = high_fidelity_mode.load(Ordering::Relaxed);
                                     let prev_fps = target_fps.load(Ordering::Relaxed);
@@ -1757,46 +1761,35 @@ async fn serve_peer(
                                     let prev_br = target_bitrate.load(Ordering::Relaxed);
                                     let prev_cap_w = max_encode_w.load(Ordering::Acquire);
                                     let prev_cap_h = max_encode_h.load(Ordering::Acquire);
+                                    if let Some(is_auto) = delta.auto {
+                                        auto_quality_flag.store(is_auto, Ordering::Relaxed);
+                                    }
+                                    if let Some(f) = delta.fps {
+                                        user_fps_ceiling.store(f, Ordering::Relaxed);
+                                        target_fps.store(f, Ordering::Relaxed);
+                                    }
+                                    // An explicit bitrate must NEVER pin Auto mode: in Auto the Governor
+                                    // owns the bitrate, and honouring an echoed value here is what used
+                                    // to lock the session to the startup bitrate.
                                     let mut explicit_bitrate = false;
-                                    let mut explicit_chroma = false;
-                                    for part in rest.split(',') {
-                                        if let Some((k, v)) = part.split_once('=') {
-                                            match k.trim() {
-                                                "auto" => {
-                                                    let is_auto = matches!(v.trim(), "1" | "true" | "on");
-                                                    auto_quality_flag.store(is_auto, Ordering::Relaxed);
-                                                }
-                                                "fps" => {
-                                                    if let Ok(f) = v.trim().parse::<u32>() {
-                                                        let clamped = f.clamp(15, 144);
-                                                        user_fps_ceiling.store(clamped, Ordering::Relaxed);
-                                                        target_fps.store(clamped, Ordering::Relaxed);
-                                                    }
-                                                }
-                                                "bitrate" => {
-                                                    if let Ok(br) = v.trim().parse::<u32>() {
-                                                        explicit_bitrate = true;
-                                                        let clamped = br.clamp(1000, 50_000);
-                                                        base_bitrate_kbps.store(clamped, Ordering::Relaxed);
-                                                    }
-                                                }
-                                                "chroma" => {
-                                                    explicit_chroma = true;
-                                                    let want_c444 = v.trim() == "444";
-                                                    high_fidelity_mode.store(want_c444, Ordering::Relaxed);
-                                                    user_allow_444.store(want_c444, Ordering::Relaxed);
-                                                    // VID-08 + R13: toggle HEVC 4:4:4 dynamically while preserving dual-end HW gate
-                                                    let eff_444 = want_c444 && peer_hevc_444_cap.load(Ordering::Acquire);
-                                                    peer_hevc_444_decode.store(eff_444, Ordering::Release);
-                                                }
-                                                "scale" => {
-                                                    if let Ok(sc) = v.trim().parse::<u32>() {
-                                                        user_scale_pct.store(sc.clamp(25, 100), Ordering::Relaxed);
-                                                    }
-                                                }
-                                                _ => {}
-                                            }
+                                    if let Some(br) = delta.bitrate {
+                                        if delta.auto != Some(true) {
+                                            explicit_bitrate = true;
+                                            base_bitrate_kbps.store(br, Ordering::Relaxed);
                                         }
+                                    }
+                                    let mut explicit_chroma = false;
+                                    if let Some(want_c444) = delta.chroma_444 {
+                                        explicit_chroma = true;
+                                        high_fidelity_mode.store(want_c444, Ordering::Relaxed);
+                                        user_allow_444.store(want_c444, Ordering::Relaxed);
+                                        // VID-08 + R13: toggle HEVC 4:4:4 dynamically while preserving dual-end HW gate
+                                        let eff_444 =
+                                            want_c444 && peer_hevc_444_cap.load(Ordering::Acquire);
+                                        peer_hevc_444_decode.store(eff_444, Ordering::Release);
+                                    }
+                                    if let Some(sc) = delta.scale {
+                                        user_scale_pct.store(sc, Ordering::Relaxed);
                                     }
                                     let requested_444 = high_fidelity_mode.load(Ordering::Relaxed);
                                     let chroma_changed = explicit_chroma && (requested_444 != prev_hf);
