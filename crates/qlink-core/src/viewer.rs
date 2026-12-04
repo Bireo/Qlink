@@ -124,6 +124,19 @@ impl ViewerSession {
         relay_assist: bool,
         allow_pure_relay: bool,
     ) -> Result<Self> {
+        Self::connect_with_policy_ex(identity, opts, relay_assist, allow_pure_relay, false).await
+    }
+
+    /// Same as [`Self::connect_with_policy`], plus `tools_only` for the Desktop file-transfer
+    /// worker: negotiates the `qlink-file/1` ALPN, never installs a media pipeline, and lets the
+    /// Host join it as a non-controlling tools session alongside an active remote desktop.
+    pub async fn connect_with_policy_ex(
+        identity: &DeviceIdentity,
+        opts: ViewerConnectOptions,
+        relay_assist: bool,
+        allow_pure_relay: bool,
+        tools_only: bool,
+    ) -> Result<Self> {
         if opts.force_relay && !allow_pure_relay {
             return Err(anyhow!("中转服务维护中，暂不可用"));
         }
@@ -133,7 +146,7 @@ impl ViewerSession {
             // automatically promote attempt 2 to `relay_assist = true` so the user connects on the first tap
             // without ever having to wait for and manually tap "Reconnect".
             let attempt_relay_assist = relay_assist || attempt > 0;
-            match Self::connect_once(identity, opts.clone(), attempt_relay_assist, allow_pure_relay).await {
+            match Self::connect_once(identity, opts.clone(), attempt_relay_assist, allow_pure_relay, tools_only).await {
                 Ok(session) => return Ok(session),
                 Err(e) => {
                     let msg = e.to_string();
@@ -175,6 +188,7 @@ impl ViewerSession {
         opts: ViewerConnectOptions,
         relay_assist: bool,
         allow_pure_relay: bool,
+        tools_only: bool,
     ) -> Result<Self> {
         if canonical_device_id(&opts.target_device_id) == canonical_device_id(&identity.device_id) {
             return Err(anyhow!("不能远程控制本机设备"));
@@ -373,7 +387,18 @@ impl ViewerSession {
             Duration::from_secs(8)
         };
 
-        let client_cfg = identity.quic_client_config(host_pubkey)?;
+        let client_cfg = if tools_only {
+            identity.quic_client_config_with_mtu_and_alpn(
+                Some(host_pubkey),
+                1200,
+                &[
+                    qlink_net::identity::ALPN_QLINK_FILE,
+                    qlink_net::identity::ALPN_QLINK,
+                ],
+            )?
+        } else {
+            identity.quic_client_config(host_pubkey)?
+        };
         let connect_addr = normalize_target(mux_handle.local_addr(), won.peer_addr);
         let first_try = async {
             let connecting = endpoint.connect_with(client_cfg.clone(), connect_addr, "qlink.local")?;
@@ -621,10 +646,14 @@ impl ViewerSession {
         {
             let aud_conn = conn.clone();
             let aud_tx = audio_tx.clone();
+            let tools_only_audio = tools_only;
             tokio::spawn(async move {
                 let mut audio_v2_opened = false;
                 while let Ok(Some(msg)) = read_control(&mut ctrl_recv).await {
-                    if !audio_v2_opened
+                    // Tools-only (file worker) sessions never open the audio stream: the Host
+                    // does not capture audio for them, and this saves a needless Bi-Stream.
+                    if !tools_only_audio
+                        && !audio_v2_opened
                         && matches!(
                             msg.payload,
                             Some(ControlPayload::HostStatus(ref st)) if st.auth_accepted
@@ -684,6 +713,11 @@ impl ViewerSession {
         let dg_latency = latency.clone();
         let dg_mux = mux_handle.clone();
         tokio::spawn(async move {
+            // File-transfer workers install no media pipeline: no FEC reassembly, no IDR
+            // requests, no blackhole watchdog. The QUIC connection solely carries tool streams.
+            if tools_only {
+                return;
+            }
             let mut decoder = FecDecoder::new();
             decoder.set_rtt_ms(dg_conn.rtt().as_secs_f64() * 1000.0);
             let mut migration_ctrl = PathMigrationController::new(PathMigrationConfig::default());

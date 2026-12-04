@@ -45,6 +45,9 @@ struct SessionRecord {
     same_account: bool,
     connected_at_ms: u64,
     role: SessionRole,
+    /// File-transfer-only session (`qlink-file/1` ALPN): never holds the controller lease,
+    /// never preempts a controller, and is not blocked by an active controller.
+    tools_only: bool,
     perms: Arc<SessionToolPermissions>,
     role_tx: watch::Sender<ControlRoleUpdate>,
     on_demote: Arc<dyn Fn() + Send + Sync>,
@@ -156,6 +159,7 @@ impl HostSessionHub {
                     same_account,
                     connected_at_ms: now_unix_ms(),
                     role: assign_role,
+                    tools_only: false,
                     perms,
                     role_tx,
                     on_demote,
@@ -184,12 +188,13 @@ impl HostSessionHub {
         (my_update, rx)
     }
 
-    /// Returns an active session owned by a DIFFERENT `viewer_device_id`, if any.
+    /// Returns an active *control* session owned by a DIFFERENT `viewer_device_id`, if any.
+    /// File-transfer tools sessions are ignored: they never block a real remote-control join.
     pub fn active_other_viewer(&self, viewer_device_id: &str) -> Option<HostSessionSummary> {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.sessions
             .values()
-            .find(|rec| rec.viewer_device_id != viewer_device_id)
+            .find(|rec| !rec.tools_only && rec.viewer_device_id != viewer_device_id)
             .map(|rec| HostSessionSummary {
                 session_id: rec.session_id.clone(),
                 viewer_device_id: rec.viewer_device_id.clone(),
@@ -214,6 +219,7 @@ impl HostSessionHub {
         on_demote: Arc<dyn Fn() + Send + Sync>,
         stop_flag: Arc<std::sync::atomic::AtomicBool>,
         close_handle: Option<qlink_core::host::HostPeerCloseHandle>,
+        tools_only: bool,
     ) -> Result<(ControlRoleUpdate, watch::Receiver<ControlRoleUpdate>), HostSessionSummary> {
         let mut stale_to_close: Vec<(
             Arc<std::sync::atomic::AtomicBool>,
@@ -223,26 +229,36 @@ impl HostSessionHub {
         let outcome = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
-            // Reject ANY different device while a remote session is already active (strict 1-to-1!)
-            if let Some(other) = g
-                .sessions
-                .values()
-                .find(|rec| rec.viewer_device_id != viewer_device_id)
-            {
-                return Err(HostSessionSummary {
-                    session_id: other.session_id.clone(),
-                    viewer_device_id: other.viewer_device_id.clone(),
-                    sender_name: other.sender_name.clone(),
-                    same_account: other.same_account,
-                    connected_at_ms: other.connected_at_ms,
-                });
+            // Reject ANY different device while a remote session is already active (strict 1-to-1!).
+            // Tools (file-transfer) sessions are read-only viewers and are exempt in both directions:
+            // they never block a controller, and an active controller never blocks them.
+            if !tools_only {
+                if let Some(other) = g
+                    .sessions
+                    .values()
+                    .find(|rec| !rec.tools_only && rec.viewer_device_id != viewer_device_id)
+                {
+                    return Err(HostSessionSummary {
+                        session_id: other.session_id.clone(),
+                        viewer_device_id: other.viewer_device_id.clone(),
+                        sender_name: other.sender_name.clone(),
+                        same_account: other.same_account,
+                        connected_at_ms: other.connected_at_ms,
+                    });
+                }
             }
 
-            // Preempt any stale session from the exact same `viewer_device_id` (reconnect / relay toggle)
+            // Preempt any stale session from the exact same `viewer_device_id` (reconnect / relay toggle).
+            // Only same-kind sessions preempt each other: a file worker must NEVER evict the user's
+            // active remote desktop session, and a desktop reconnect must not evict a file worker.
             let stale_sids: Vec<String> = g
                 .sessions
                 .iter()
-                .filter(|(sid, rec)| rec.viewer_device_id == viewer_device_id && *sid != &session_id)
+                .filter(|(sid, rec)| {
+                    rec.viewer_device_id == viewer_device_id
+                        && *sid != &session_id
+                        && rec.tools_only == tools_only
+                })
                 .map(|(sid, _)| sid.clone())
                 .collect();
             let preserved_connected_at = stale_sids
@@ -259,7 +275,7 @@ impl HostSessionHub {
                 }
             }
 
-            let assign_role = if requested_role == SessionRole::Viewer {
+            let assign_role = if tools_only || requested_role == SessionRole::Viewer {
                 SessionRole::Viewer
             } else {
                 g.lease_epoch = g.lease_epoch.saturating_add(1);
@@ -287,6 +303,7 @@ impl HostSessionHub {
                     same_account,
                     connected_at_ms: preserved_connected_at.unwrap_or_else(now_unix_ms),
                     role: assign_role,
+                    tools_only,
                     perms,
                     role_tx,
                     on_demote,
@@ -315,11 +332,14 @@ impl HostSessionHub {
     }
 
     /// Snapshot of all live incoming remote sessions for Host UI ("本机被控中").
+    /// File-transfer-only sessions are omitted: they are not remote control and must not
+    /// make the Host display a misleading "正在被控" state.
     pub fn active_sessions_snapshot(&self) -> Vec<HostSessionSummary> {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<HostSessionSummary> = g
             .sessions
             .values()
+            .filter(|rec| !rec.tools_only)
             .map(|rec| HostSessionSummary {
                 session_id: rec.session_id.clone(),
                 viewer_device_id: rec.viewer_device_id.clone(),
@@ -449,6 +469,18 @@ impl HostSessionHub {
             };
             let caller_same_acct = caller.same_account;
             let caller_role = caller.role;
+            let caller_tools_only = caller.tools_only;
+
+            // File-transfer (tools) sessions are permanently read-only viewers: they may never
+            // claim the controller lease, regardless of what they request.
+            if caller_tools_only && req.claim {
+                self.rejected_forgeries.fetch_add(1, Ordering::AcqRel);
+                tracing::warn!(
+                    session = %session_id,
+                    "Rejected controller claim from file-transfer-only session"
+                );
+                return Err("file-transfer session cannot claim controller role".into());
+            }
 
             // 1. Replay / stale epoch protection (`VIEW-07`)
             if req.expected_epoch != 0 && req.expected_epoch != g.lease_epoch {
@@ -820,6 +852,7 @@ mod tests {
                 Arc::new(move || demoted_a_cb.store(true, Ordering::Release)),
                 stop_a.clone(),
                 None,
+                false,
             )
             .expect("first controller must be accepted");
         assert_eq!(upd_a.role, SessionRole::Controller as i32);
@@ -838,6 +871,7 @@ mod tests {
                 Arc::new(|| {}),
                 Arc::new(AtomicBool::new(false)),
                 None,
+                false,
             )
             .unwrap_err();
         assert_eq!(err.viewer_device_id, "DEV-A");
@@ -857,6 +891,7 @@ mod tests {
             Arc::new(|| {}),
             stop_a2.clone(),
             None,
+            false,
         )
         .expect("same device reconnect must succeed");
         assert!(stop_a.load(Ordering::Acquire), "old stale session must be stopped");
@@ -880,7 +915,87 @@ mod tests {
             Arc::new(|| {}),
             Arc::new(AtomicBool::new(false)),
             None,
+            false,
         )
         .expect("after host disconnect, next controller can connect");
+    }
+
+    #[test]
+    fn tools_only_session_coexists_with_controller_and_cannot_claim_control() {
+        let hub = HostSessionHub::new();
+        let perms_ctrl = SessionToolPermissions::new(false);
+        let (_upd, _rx) = hub
+            .try_join_exclusive(
+                "sess-ctrl".into(),
+                "DEV-A".into(),
+                "PC-A".into(),
+                true,
+                SessionRole::Unspecified,
+                perms_ctrl.clone(),
+                Arc::new(|| {}),
+                Arc::new(AtomicBool::new(false)),
+                None,
+                false,
+            )
+            .expect("controller join");
+        assert!(perms_ctrl.is_controller());
+        assert_eq!(hub.active_sessions_snapshot().len(), 1);
+
+        // A file-transfer (tools) session from the SAME device must NOT evict the controller.
+        let stop_file = Arc::new(AtomicBool::new(false));
+        let perms_file = SessionToolPermissions::new(false);
+        perms_file.set_file_tools(true);
+        let (file_upd, _file_rx) = hub
+            .try_join_exclusive(
+                "sess-file".into(),
+                "DEV-A".into(),
+                "PC-A".into(),
+                true,
+                SessionRole::Unspecified,
+                perms_file.clone(),
+                Arc::new(|| {}),
+                stop_file.clone(),
+                None,
+                true,
+            )
+            .expect("tools session must join alongside an active controller");
+        assert_eq!(file_upd.role, SessionRole::Viewer as i32);
+        assert!(!stop_file.load(Ordering::Acquire), "tools session must stay alive");
+        assert!(perms_ctrl.is_controller(), "controller must keep the lease");
+        assert_eq!(
+            hub.active_sessions_snapshot().len(),
+            1,
+            "Host UI must not list file-transfer sessions as remote control"
+        );
+        assert!(perms_file.can_upload(), "tools sessions may upload files");
+        assert!(!perms_file.is_controller());
+
+        // A tools session may never claim the controller lease.
+        let epoch = hub.snapshot_for("sess-file").lease_epoch;
+        let claim = hub.handle_role_request(
+            "sess-file",
+            &ControlRoleRequest {
+                claim: true,
+                release: false,
+                lease_token: String::new(),
+                expected_epoch: epoch,
+            },
+        );
+        assert!(claim.is_err(), "tools session must never become controller");
+
+        // Strict 1-to-1 still applies between real control sessions.
+        let other = hub.try_join_exclusive(
+            "sess-other".into(),
+            "DEV-B".into(),
+            "PC-B".into(),
+            true,
+            SessionRole::Viewer,
+            SessionToolPermissions::new(false),
+            Arc::new(|| {}),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            false,
+        );
+        assert!(other.is_err(), "second device must still be rejected");
     }
 }

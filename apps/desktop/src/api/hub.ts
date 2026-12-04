@@ -846,7 +846,8 @@ export const native = {
     remotePath: string,
     localPath: string,
     assistCode?: string,
-    proxyUrl?: string
+    proxyUrl?: string,
+    progressTag?: string
   ) =>
     invoke<string>("remote_download_file", {
       hubWsUrl,
@@ -855,6 +856,7 @@ export const native = {
       localPath,
       assistCode: assistCode ?? null,
       proxyUrl: proxyUrl ?? null,
+      tag: progressTag ?? null,
     }),
   remoteUploadFile: (
     hubWsUrl: string,
@@ -862,7 +864,8 @@ export const native = {
     localPath: string,
     remotePath: string,
     assistCode?: string,
-    proxyUrl?: string
+    proxyUrl?: string,
+    progressTag?: string
   ) =>
     invoke<string>("remote_upload_file", {
       hubWsUrl,
@@ -871,6 +874,7 @@ export const native = {
       remotePath,
       assistCode: assistCode ?? null,
       proxyUrl: proxyUrl ?? null,
+      tag: progressTag ?? null,
     }),
   remoteLockHost: (
     hubWsUrl: string,

@@ -2799,7 +2799,7 @@ dependencies = [
 
 [[package]]
 name = "qlink-desktop"
-version = "1.1.8"
+version = "1.1.9"
 dependencies = [
  "base64 0.22.1",
  "directories",
@@ -2812,6 +2812,7 @@ dependencies = [
  "sha2 0.10.9",
  "tauri",
  "tauri-build",
+ "tokio",
 ]
 
 [[package]]

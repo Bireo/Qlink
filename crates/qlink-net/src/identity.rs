@@ -20,6 +20,29 @@ use std::sync::Arc;
 
 pub const ALPN_QLINK: &[u8] = b"qlink/1";
 
+/// Dedicated ALPN for file-transfer-only ("tools") sessions. Negotiated during the TLS
+/// handshake — i.e. BEFORE the Host reads `Hello` — so the Host can:
+///   1. join the session as a read-only Viewer WITHOUT preempting an active controller,
+///   2. skip screen capture / audio capture entirely,
+///   3. still allow uploads through the `file_tools` permission bit.
+/// Older Hosts only advertise `ALPN_QLINK`, so a tools client (which offers both) simply
+/// falls back to a normal session — fully backward compatible.
+pub const ALPN_QLINK_FILE: &[u8] = b"qlink-file/1";
+
+/// Returns the ALPN protocol negotiated for a QUIC connection, if any.
+pub fn negotiated_alpn(conn: &quinn::Connection) -> Option<Vec<u8>> {
+    conn.handshake_data().and_then(|data| {
+        data.downcast::<quinn::crypto::rustls::HandshakeData>()
+            .ok()
+            .and_then(|handshake| handshake.protocol.clone())
+    })
+}
+
+/// True when the peer negotiated the file-transfer-only tools ALPN.
+pub fn is_file_tools_connection(conn: &quinn::Connection) -> bool {
+    negotiated_alpn(conn).as_deref() == Some(ALPN_QLINK_FILE)
+}
+
 #[derive(Clone)]
 pub struct DeviceIdentity {
     signing_key: SigningKey,
@@ -133,7 +156,10 @@ impl DeviceIdentity {
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_client_cert_verifier(verifier)
             .with_single_cert(vec![cert], key)?;
-        tls.alpn_protocols = vec![ALPN_QLINK.to_vec()];
+        // Server preference order: a client offering ONLY `qlink/1` (every existing viewer)
+        // still negotiates `qlink/1`; a file-IPC client offering both negotiates the
+        // dedicated tools ALPN, which lets the Host skip capture and coexist with a controller.
+        tls.alpn_protocols = vec![ALPN_QLINK_FILE.to_vec(), ALPN_QLINK.to_vec()];
 
         let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
         let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
@@ -153,6 +179,20 @@ impl DeviceIdentity {
         expected_host_pubkey: Option<[u8; 32]>,
         initial_mtu: u16,
     ) -> Result<quinn::ClientConfig> {
+        self.quic_client_config_with_mtu_and_alpn(expected_host_pubkey, initial_mtu, &[ALPN_QLINK])
+    }
+
+    /// Builds a QUIC `ClientConfig` with an explicit ALPN preference list.
+    ///
+    /// File-transfer workers pass `&[ALPN_QLINK_FILE, ALPN_QLINK]` so a modern Host negotiates
+    /// the tools ALPN (capture disabled, coexists with a controller) while an older Host that
+    /// only advertises `qlink/1` still accepts the connection as a normal session.
+    pub fn quic_client_config_with_mtu_and_alpn(
+        &self,
+        expected_host_pubkey: Option<[u8; 32]>,
+        initial_mtu: u16,
+        alpn: &[&[u8]],
+    ) -> Result<quinn::ClientConfig> {
         let (cert, key) = self.build_tls_cert_and_key()?;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let verifier = Arc::new(PinnedEd25519Verifier {
@@ -164,7 +204,7 @@ impl DeviceIdentity {
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_client_auth_cert(vec![cert], key)?;
-        tls.alpn_protocols = vec![ALPN_QLINK.to_vec()];
+        tls.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
 
         let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
         let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
@@ -389,5 +429,102 @@ mod tests {
         let extracted = extract_ed25519_pubkey_from_cert(cert.as_ref()).unwrap();
         assert_eq!(extracted, id.public_key_bytes());
         assert!(id.device_id.starts_with("QL-"));
+    }
+
+    #[tokio::test]
+    async fn alpn_selects_file_tools_only_when_client_offers_it() {
+        use std::time::Duration;
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let host = DeviceIdentity::generate();
+            let viewer = DeviceIdentity::generate();
+
+            let server_cfg = host
+                .quic_server_config(Some(viewer.public_key_bytes()))
+                .unwrap();
+            let server = quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap())
+                .unwrap();
+            let server_addr = server.local_addr().unwrap();
+            let client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+
+            // 1. File-transfer worker: offers [qlink-file/1, qlink/1] -> Host must pick the
+            //    dedicated tools ALPN so it can skip capture and coexist with a controller.
+            let tools_cfg = viewer
+                .quic_client_config_with_mtu_and_alpn(
+                    Some(host.public_key_bytes()),
+                    1200,
+                    &[ALPN_QLINK_FILE, ALPN_QLINK],
+                )
+                .unwrap();
+            let connecting = client
+                .connect_with(tools_cfg, server_addr, "qlink.local")
+                .unwrap();
+            let (tools_res, server_res) =
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(
+                        async { connecting.await.map_err(|e| e.to_string()) },
+                        async {
+                            match server.accept().await {
+                                Some(incoming) => incoming.await.map_err(|e| e.to_string()),
+                                None => Err("server endpoint closed".to_string()),
+                            }
+                        }
+                    )
+                })
+                .await
+                .expect("tools ALPN handshake timed out");
+            let tools_conn = tools_res.expect("tools client handshake failed");
+            let server_side = server_res.expect("server handshake failed");
+
+            assert_eq!(
+                negotiated_alpn(&tools_conn).as_deref(),
+                Some(ALPN_QLINK_FILE),
+                "tools client must negotiate qlink-file/1"
+            );
+            assert!(
+                is_file_tools_connection(&server_side),
+                "host must detect the file-tools ALPN"
+            );
+
+            // 2. A regular viewer offers only qlink/1 -> the same dual-ALPN Host must still
+            //    negotiate the classic protocol (backward compatibility).
+            let normal_cfg = viewer
+                .quic_client_config_with_mtu(Some(host.public_key_bytes()), 1200)
+                .unwrap();
+            let normal_connecting = client
+                .connect_with(normal_cfg, server_addr, "qlink.local")
+                .unwrap();
+            let (normal_res, normal_server_res) =
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(
+                        async { normal_connecting.await.map_err(|e| e.to_string()) },
+                        async {
+                            match server.accept().await {
+                                Some(incoming) => incoming.await.map_err(|e| e.to_string()),
+                                None => Err("server endpoint closed".to_string()),
+                            }
+                        }
+                    )
+                })
+                .await
+                .expect("normal ALPN handshake timed out");
+            let normal_conn = normal_res.expect("normal client handshake failed");
+            let normal_server_side = normal_server_res.expect("normal server handshake failed");
+
+            assert_eq!(
+                negotiated_alpn(&normal_conn).as_deref(),
+                Some(ALPN_QLINK),
+                "regular viewer must keep qlink/1"
+            );
+            assert!(
+                !is_file_tools_connection(&normal_server_side),
+                "normal sessions must not be treated as file-tools"
+            );
+
+            server.close(0u32.into(), b"done");
+            client.close(0u32.into(), b"done");
+        })
+        .await
+        .expect("ALPN negotiation test timed out");
     }
 }

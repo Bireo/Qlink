@@ -37,6 +37,9 @@ pub const STREAM_AUDIO_V2: u8 = 0x05;
 /// - Read-only `FileRequest::{List, Stat, Download}` remain permitted under `--file-root` sandbox (`VIEW-03`).
 pub struct SessionToolPermissions {
     is_controller: AtomicBool,
+    /// File-transfer-only session (`qlink-file/1` ALPN): may upload/download but never inject
+    /// input, open terminals/port-forwards, or hold the controller lease.
+    file_tools: AtomicBool,
     revoke_notify: Notify,
     rejected_viewer_ops: AtomicU64,
 }
@@ -45,6 +48,7 @@ impl SessionToolPermissions {
     pub fn new(is_controller: bool) -> Arc<Self> {
         Arc::new(Self {
             is_controller: AtomicBool::new(is_controller),
+            file_tools: AtomicBool::new(false),
             revoke_notify: Notify::new(),
             rejected_viewer_ops: AtomicU64::new(0),
         })
@@ -53,6 +57,23 @@ impl SessionToolPermissions {
     #[inline]
     pub fn is_controller(&self) -> bool {
         self.is_controller.load(Ordering::Acquire)
+    }
+
+    /// Enables the file-transfer-only capability set (upload/download without control rights).
+    #[inline]
+    pub fn set_file_tools(&self, enabled: bool) {
+        self.file_tools.store(enabled, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_file_tools(&self) -> bool {
+        self.file_tools.load(Ordering::Acquire)
+    }
+
+    /// File upload is allowed for the controller and for file-transfer-only sessions.
+    #[inline]
+    pub fn can_upload(&self) -> bool {
+        self.is_controller() || self.is_file_tools()
     }
 
     pub fn set_controller(&self, controller: bool) {
@@ -278,4 +299,20 @@ pub fn spawn_host_tool_dispatcher_with_media(
             });
         }
     })
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::SessionToolPermissions;
+
+    #[test]
+    fn file_tools_sessions_can_upload_without_control() {
+        let perms = SessionToolPermissions::new(false);
+        assert!(!perms.can_upload(), "a plain viewer must not upload");
+        perms.set_file_tools(true);
+        assert!(perms.can_upload(), "a file-tools viewer may upload");
+        assert!(!perms.is_controller(), "file-tools must never hold control");
+        perms.set_file_tools(false);
+        assert!(!perms.can_upload(), "revoking file-tools restores download-only");
+    }
 }

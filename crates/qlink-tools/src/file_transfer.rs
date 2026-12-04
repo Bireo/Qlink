@@ -546,7 +546,7 @@ pub async fn handle_host_stream_with_perms(
             truncate_if_zero,
         } => {
             if let Some(p) = perms {
-                if !p.is_controller() {
+                if !p.can_upload() {
                     p.record_rejected();
                     tracing::warn!(
                         path = %remote_path,
@@ -587,7 +587,7 @@ pub async fn handle_host_stream_with_perms(
             let mut buf = vec![0u8; CHUNK_SIZE];
             while remaining > 0 {
                 if let Some(p) = perms {
-                    if !p.is_controller() {
+                    if !p.can_upload() {
                         p.record_rejected();
                         tracing::info!(
                             path = %remote_path,

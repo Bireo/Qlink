@@ -660,6 +660,11 @@ async fn serve_peer(
 ) {
     let mut ctrl_seq = 1u64;
 
+    // File-transfer workers negotiate `qlink-file/1` during the TLS handshake — i.e. BEFORE
+    // `Hello`. That lets us join them as a non-controlling tools session (never preempting an
+    // active remote desktop) and skip screen/audio capture entirely.
+    let tools_only = qlink_net::identity::is_file_tools_connection(&peer.conn);
+
     // Security (Anti-Self-Control): a desktop host must NEVER allow controlling itself.
     let canon_id = |s: &str| -> String {
         s.chars()
@@ -687,32 +692,38 @@ async fn serve_peer(
     }
 
     // Security (Strict 1-to-1): reject any second device before auth/capture if another controller is active!
-    if let Some(active) =
-        session_hub::HostSessionHub::global().active_other_viewer(&peer.viewer_device_id)
-    {
-        tracing::warn!(
-            incoming_viewer = %peer.viewer_device_id,
-            active_viewer = %active.viewer_device_id,
-            "Rejected concurrent viewer (strict 1-to-1 remote control enforced)"
-        );
-        let _ = peer
-            .send_control(qlink_proto::control::ControlMessage {
-                seq: ctrl_seq,
-                ts_ms: 0,
-                payload: Some(ControlPayload::HostStatus(
-                    qlink_proto::control::HostStatus {
-                        auth_accepted: false,
-                        auth_message: format!(
-                            "该设备正在被「{}」控制中（仅支持一对一远控）",
-                            active.sender_name
-                        ),
-                        ..Default::default()
-                    },
-                )),
-            })
-            .await;
-        peer.close();
-        return;
+    // File-transfer tools sessions (negotiated `qlink-file/1` ALPN) are exempt: they are read-only
+    // viewers with no input/clipboard/terminal access, so they may coexist with a controller.
+    // Only SAME-ACCOUNT tools sessions get the exemption — a guest using an assist code keeps
+    // the original strict 1-to-1 rule.
+    if !(tools_only && peer.same_account) {
+        if let Some(active) =
+            session_hub::HostSessionHub::global().active_other_viewer(&peer.viewer_device_id)
+        {
+            tracing::warn!(
+                incoming_viewer = %peer.viewer_device_id,
+                active_viewer = %active.viewer_device_id,
+                "Rejected concurrent viewer (strict 1-to-1 remote control enforced)"
+            );
+            let _ = peer
+                .send_control(qlink_proto::control::ControlMessage {
+                    seq: ctrl_seq,
+                    ts_ms: 0,
+                    payload: Some(ControlPayload::HostStatus(
+                        qlink_proto::control::HostStatus {
+                            auth_accepted: false,
+                            auth_message: format!(
+                                "该设备正在被「{}」控制中（仅支持一对一远控）",
+                                active.sender_name
+                            ),
+                            ..Default::default()
+                        },
+                    )),
+                })
+                .await;
+            peer.close();
+            return;
+        }
     }
 
     // Security: when host disables external remote assistance, hard-reject all non-same-account peers
@@ -925,6 +936,12 @@ async fn serve_peer(
     let input_worker = InputWorkerHandle::spawn();
     let stop = Arc::new(AtomicBool::new(false));
     let session_perms = qlink_tools::SessionToolPermissions::new(false);
+    if tools_only && peer.same_account {
+        // Same-account file-transfer sessions may upload/download files but never inject input,
+        // open a terminal, port-forward, or hold the controller lease. Guest (assist-code)
+        // tools sessions stay download-only, exactly like a guest Viewer.
+        session_perms.set_file_tools(true);
+    }
 
     // Join process-wide STRICT 1-to-1 exclusive session coordinator (zero multi-viewer/hijack backdoors!)
     let (initial_role_update, mut role_rx) = {
@@ -946,6 +963,7 @@ async fn serve_peer(
             }),
             stop.clone(),
             Some(peer.close_handle()),
+            tools_only,
         ) {
             Ok(pair) => {
                 emit_host_sessions_event();
@@ -1077,8 +1095,11 @@ async fn serve_peer(
     let worker_proto_v2 = peer_protocol_v2.clone();
     let worker_hevc_444 = peer_hevc_444_decode.clone();
 
-    // Dedicated OS thread owns DXGI + Media Foundation COM objects cleanly
-    std::thread::spawn(move || {
+    // Dedicated OS thread owns DXGI + Media Foundation COM objects cleanly.
+    // File-transfer-only sessions skip capture/encode entirely: no GPU, no encoder, no
+    // 20 Mbps of keyframe traffic competing with the transfer.
+    if !tools_only {
+        std::thread::spawn(move || {
         #[cfg(windows)]
         run_win_capture_encode_loop(
             cfg,
@@ -1131,10 +1152,11 @@ async fn serve_peer(
             cursor_tx,
             stream_state_tx,
         );
-    });
+        });
+    }
 
     // Dedicated OS thread for WASAPI Loopback desktop audio capture (48kHz stereo IMA-ADPCM)
-    if cfg.audio_enabled {
+    if cfg.audio_enabled && !tools_only {
         let audio_stop = stop.clone();
         std::thread::spawn(move || {
             #[cfg(windows)]
@@ -1149,7 +1171,7 @@ async fn serve_peer(
     // Dedicated background thread for Win32 clipboard polling so OpenClipboard never stalls input/control!
     let (clip_out_tx, mut clip_out_rx) = mpsc::channel::<qlink_proto::control::ClipboardSync>(4);
     let (clip_in_tx, clip_in_rx) = std::sync::mpsc::channel::<qlink_proto::control::ClipboardSync>();
-    if cfg.clipboard_enabled {
+    if cfg.clipboard_enabled && !tools_only {
         let clip_stop = stop.clone();
         let clip_dev_id = host_device_id.clone();
         let clip_perms = session_perms.clone();
@@ -1187,6 +1209,11 @@ async fn serve_peer(
     let video_target_bitrate = target_bitrate.clone();
     let video_target_fps = target_fps.clone();
     let video_tx_task = tokio::spawn(async move {
+        // Tools-only (file-transfer) sessions carry no media: exit immediately so the
+        // connection is left entirely to the file stream.
+        if tools_only {
+            return;
+        }
         let mut timeline = WallClockTimeline::default();
         let mono_origin = Instant::now();
         let mut frame_id = 1u32;

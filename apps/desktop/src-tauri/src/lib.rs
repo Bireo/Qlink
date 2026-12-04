@@ -1,9 +1,13 @@
 use qlink_net::identity::DeviceIdentity;
 use qlink_net::nic::gather_physical_candidates;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write as _};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
 #[cfg(windows)]
@@ -61,6 +65,21 @@ struct PendingUpdateTask {
     dark: bool,
 }
 
+type FileWorkerPending = Arc<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<serde_json::Value>>>>;
+
+/// One long-lived `qlink-viewer-win --file-ipc` companion process per target device.
+/// It keeps a single authenticated QUIC session open and serves `ls` / `download` /
+/// `upload` requests over newline-delimited JSON on stdin, so repeated file operations
+/// no longer pay a fresh hole-punch + QUIC/TLS handshake (previously up to 4.5 s each).
+struct FileWorker {
+    child: Child,
+    stdin: Arc<Mutex<ChildStdin>>,
+    pending: FileWorkerPending,
+    next_id: u64,
+    last_used: Instant,
+    alive: Arc<AtomicBool>,
+}
+
 struct AppState {
     identity: DeviceIdentity,
     identity_path: PathBuf,
@@ -73,6 +92,7 @@ struct AppState {
     prevent_sleep: Mutex<bool>,
     close_action: Mutex<String>,
     pending_update: Mutex<Option<PendingUpdateTask>>,
+    file_session_cache: Mutex<HashMap<String, FileWorker>>,
 }
 
 #[derive(Serialize)]
@@ -2246,6 +2266,242 @@ fn launch_remote_shell(
     Ok(())
 }
 
+/// Idle file workers are reaped after this long so an abandoned transfer session never
+/// holds a controller lease (and the target device) forever.
+const FILE_WORKER_IDLE_TTL: Duration = Duration::from_secs(300);
+
+fn spawn_file_worker_stderr(stderr: std::process::ChildStderr, tail: Arc<Mutex<String>>) {
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            let mut buf = lock_unpoisoned(&tail);
+            if buf.len() > 3072 {
+                buf.clear();
+            }
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+    });
+}
+
+fn spawn_file_worker_reader(
+    app: AppHandle,
+    stdout: ChildStdout,
+    pending: FileWorkerPending,
+    alive: Arc<AtomicBool>,
+    stderr_tail: Arc<Mutex<String>>,
+) {
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            match value.get("event").and_then(|v| v.as_str()).unwrap_or_default() {
+                // Progress is forwarded straight to the WebView so the transfer card can show
+                // live bytes/rate without the command having to return early.
+                "progress" => {
+                    let _ = app.emit("file-transfer-progress", &value);
+                }
+                "done" | "error" => {
+                    let id = value.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if let Some(tx) = lock_unpoisoned(&pending).remove(&id) {
+                        let _ = tx.send(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        alive.store(false, Ordering::Release);
+        let detail = lock_unpoisoned(&stderr_tail).trim().to_string();
+        let message = if detail.is_empty() {
+            "文件传输服务已退出".to_string()
+        } else {
+            format!("文件传输服务已退出: {detail}")
+        };
+        for (_, tx) in lock_unpoisoned(&pending).drain() {
+            let _ = tx.send(serde_json::json!({ "event": "error", "message": message }));
+        }
+    });
+}
+
+fn spawn_file_worker(
+    app: &AppHandle,
+    state: &AppState,
+    target_id: &str,
+    hub_ws_url: &str,
+    assist_code: Option<&str>,
+    proxy_url: Option<&str>,
+) -> Result<FileWorker, String> {
+    let bin = resolve_companion_bin(app, "qlink-viewer-win")?;
+    let mut cmd = Command::new(&bin);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.arg("--hub-url")
+        .arg(hub_ws_url)
+        .arg("--identity")
+        .arg(&state.identity_path)
+        .arg("--target")
+        .arg(target_id)
+        .arg("--file-ipc");
+    if let Some(code) = assist_code {
+        cmd.arg("--assist-code").arg(code);
+    }
+    if let Some(proxy) = proxy_url {
+        cmd.env("QLINK_PROXY_URL", proxy);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("启动文件传输服务失败: {e}"))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "无法获取文件服务 stdin".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法获取文件服务 stdout".to_string())?;
+    let stderr = child.stderr.take();
+    let pending: FileWorkerPending = Arc::new(Mutex::new(HashMap::new()));
+    let alive = Arc::new(AtomicBool::new(true));
+    let stderr_tail = Arc::new(Mutex::new(String::new()));
+    if let Some(stderr) = stderr {
+        spawn_file_worker_stderr(stderr, stderr_tail.clone());
+    }
+    spawn_file_worker_reader(
+        app.clone(),
+        stdout,
+        pending.clone(),
+        alive.clone(),
+        stderr_tail.clone(),
+    );
+    Ok(FileWorker {
+        child,
+        stdin: Arc::new(Mutex::new(stdin)),
+        pending,
+        next_id: 1,
+        last_used: Instant::now(),
+        alive,
+    })
+}
+
+fn acquire_file_worker(
+    app: &AppHandle,
+    state: &AppState,
+    target_id: &str,
+    hub_ws_url: &str,
+    assist_code: Option<&str>,
+    proxy_url: Option<&str>,
+) -> Result<(Arc<Mutex<ChildStdin>>, FileWorkerPending, u64), String> {
+    let mut cache = lock_unpoisoned(&state.file_session_cache);
+    let stale: Vec<String> = cache
+        .iter()
+        .filter(|(_, w)| {
+            !w.alive.load(Ordering::Acquire) || w.last_used.elapsed() > FILE_WORKER_IDLE_TTL
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in stale {
+        if let Some(mut worker) = cache.remove(&key) {
+            let _ = worker.child.kill();
+            let _ = worker.child.wait();
+        }
+    }
+    if !cache.contains_key(target_id) {
+        let worker = spawn_file_worker(app, state, target_id, hub_ws_url, assist_code, proxy_url)?;
+        cache.insert(target_id.to_string(), worker);
+    }
+    let worker = cache.get_mut(target_id).expect("file worker inserted above");
+    worker.last_used = Instant::now();
+    let id = worker.next_id;
+    worker.next_id = worker.next_id.wrapping_add(1);
+    Ok((worker.stdin.clone(), worker.pending.clone(), id))
+}
+
+fn drop_file_worker(state: &AppState, target_id: &str) {
+    let mut cache = lock_unpoisoned(&state.file_session_cache);
+    if let Some(mut worker) = cache.remove(target_id) {
+        let _ = worker.child.kill();
+        let _ = worker.child.wait();
+    }
+}
+
+/// Sends one request to the persistent file worker and awaits its matching `done`/`error`
+/// response. Progress events arrive out-of-band via the `file-transfer-progress` Tauri event.
+#[allow(clippy::too_many_arguments)]
+async fn file_worker_call(
+    app: &AppHandle,
+    state: &AppState,
+    hub_ws_url: &str,
+    target_id: &str,
+    assist_code: Option<&str>,
+    proxy_url: Option<&str>,
+    op: &str,
+    path: &str,
+    remote: &str,
+    local: &str,
+    tag: &str,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    let (stdin, pending, id) =
+        acquire_file_worker(app, state, target_id, hub_ws_url, assist_code, proxy_url)?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    lock_unpoisoned(&pending).insert(id, tx);
+    let request = serde_json::json!({
+        "id": id,
+        "op": op,
+        "path": path,
+        "remote": remote,
+        "local": local,
+        "tag": tag,
+    });
+    {
+        let mut sink = lock_unpoisoned(&stdin);
+        if writeln!(sink, "{request}")
+            .and_then(|_| sink.flush())
+            .is_err()
+        {
+            lock_unpoisoned(&pending).remove(&id);
+            drop(sink);
+            drop_file_worker(state, target_id);
+            return Err("文件传输服务写入失败（进程已退出）".to_string());
+        }
+    }
+    let response = match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(value)) => value,
+        Ok(Err(_)) => {
+            drop_file_worker(state, target_id);
+            return Err("文件传输服务意外退出".to_string());
+        }
+        Err(_) => {
+            lock_unpoisoned(&pending).remove(&id);
+            drop_file_worker(state, target_id);
+            return Err("文件传输超时，请重试".to_string());
+        }
+    };
+    match response
+        .get("event")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+    {
+        "done" => Ok(response
+            .get("result")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null)),
+        "error" => Err(response
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("文件传输失败")
+            .to_string()),
+        _ => Err("文件传输服务返回未知响应".to_string()),
+    }
+}
+
 fn format_command_failure(output: &std::process::Output, fallback: &str) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if !stderr.is_empty() {
@@ -2275,56 +2531,45 @@ async fn remote_list_dir(
     let safe_dir = validate_path_arg(&remote_dir, "远端目录路径")?;
     let safe_code = validate_optional_assist_code(&assist_code)?;
     let safe_proxy = validate_optional_proxy_url(&proxy_url)?;
-    let bin = resolve_companion_bin(&app, "qlink-viewer-win")?;
-    let identity_path = state.identity_path.clone();
 
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut cmd = Command::new(&bin);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd.arg("--hub-url")
-            .arg(&ws_url)
-            .arg("--identity")
-            .arg(&identity_path)
-            .arg("--target")
-            .arg(&target_id)
-            .arg("--ls")
-            .arg(&safe_dir);
-        if let Some(code) = safe_code {
-            cmd.arg("--assist-code").arg(code);
+    let result = file_worker_call(
+        &app,
+        state.inner(),
+        &ws_url,
+        &target_id,
+        safe_code.as_deref(),
+        safe_proxy.as_deref(),
+        "ls",
+        &safe_dir,
+        "",
+        "",
+        &format!("ls:{safe_dir}"),
+        Duration::from_secs(30),
+    )
+    .await?;
+
+    let mut entries = Vec::new();
+    if let Some(list) = result.get("entries").and_then(|v| v.as_array()) {
+        for entry in list {
+            let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(safe_name) = sanitize_remote_entry_name(name) else {
+                continue;
+            };
+            let is_dir = entry
+                .get("is_dir")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let size = entry.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            entries.push(RemoteDirEntry {
+                name: safe_name,
+                is_dir,
+                size,
+            });
         }
-        if let Some(proxy) = safe_proxy {
-            cmd.env("QLINK_PROXY_URL", proxy);
-        }
-        let output = cmd.output().map_err(|e| format!("执行远端列目录失败: {e}"))?;
-        if !output.status.success() {
-            return Err(format_command_failure(&output, "读取远端目录失败"));
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut entries = Vec::new();
-        for line in stdout.lines() {
-            let trimmed = line.trim_end();
-            if trimmed.starts_with("<DIR>") || trimmed.starts_with("     ") {
-                let is_dir = trimmed.starts_with("<DIR>");
-                let rest = trimmed[5..].trim_start();
-                let mut parts = rest.splitn(2, char::is_whitespace);
-                if let (Some(size_s), Some(name_s)) = (parts.next(), parts.next()) {
-                    if let Ok(size) = size_s.trim().parse::<u64>() {
-                        if let Some(safe_name) = sanitize_remote_entry_name(name_s) {
-                            entries.push(RemoteDirEntry {
-                                name: safe_name,
-                                is_dir,
-                                size,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        Ok(entries)
-    })
-    .await
-    .map_err(|e| format!("后台任务异常: {e}"))?
+    }
+    Ok(entries)
 }
 
 #[tauri::command]
@@ -2337,6 +2582,7 @@ async fn remote_download_file(
     local_path: String,
     assist_code: Option<String>,
     proxy_url: Option<String>,
+    tag: Option<String>,
 ) -> Result<String, String> {
     let ws_url = validate_ws_url(&hub_ws_url)?.to_string();
     let target_id = validate_device_id(&target_device_id)?;
@@ -2346,42 +2592,44 @@ async fn remote_download_file(
     let safe_local = validate_path_arg(&local_path, "本地文件路径")?;
     let safe_code = validate_optional_assist_code(&assist_code)?;
     let safe_proxy = validate_optional_proxy_url(&proxy_url)?;
-    let bin = resolve_companion_bin(&app, "qlink-viewer-win")?;
-    let identity_path = state.identity_path.clone();
+    let worker_tag = tag
+        .map(|t| {
+            t.chars()
+                .filter(|c| !c.is_control())
+                .take(128)
+                .collect::<String>()
+        })
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| format!("download:{safe_remote}"));
 
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut cmd = Command::new(&bin);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd.arg("--hub-url")
-            .arg(&ws_url)
-            .arg("--identity")
-            .arg(&identity_path)
-            .arg("--target")
-            .arg(&target_id)
-            .arg("--download")
-            .arg(&safe_remote)
-            .arg("--local")
-            .arg(&safe_local);
-        if let Some(code) = safe_code {
-            cmd.arg("--assist-code").arg(code);
-        }
-        if let Some(proxy) = safe_proxy {
-            cmd.env("QLINK_PROXY_URL", proxy);
-        }
-        let output = cmd.output().map_err(|e| format!("文件下载失败: {e}"))?;
-        if !output.status.success() {
-            return Err(format_command_failure(&output, "文件下载失败"));
-        }
-        let msg = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .last()
-            .unwrap_or("下载完成")
-            .to_string();
-        Ok(msg)
-    })
-    .await
-    .map_err(|e| format!("后台任务异常: {e}"))?
+    let result = file_worker_call(
+        &app,
+        state.inner(),
+        &ws_url,
+        &target_id,
+        safe_code.as_deref(),
+        safe_proxy.as_deref(),
+        "download",
+        "",
+        &safe_remote,
+        &safe_local,
+        &worker_tag,
+        Duration::from_secs(30 * 60),
+    )
+    .await?;
+
+    let transferred = result
+        .get("transferred")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let resumed = result
+        .get("resumed_from")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    Ok(format!(
+        "下载完成: {} 字节（断点续传自 {}）",
+        transferred, resumed
+    ))
 }
 
 #[tauri::command]
@@ -2394,6 +2642,7 @@ async fn remote_upload_file(
     remote_path: String,
     assist_code: Option<String>,
     proxy_url: Option<String>,
+    tag: Option<String>,
 ) -> Result<String, String> {
     let ws_url = validate_ws_url(&hub_ws_url)?.to_string();
     let target_id = validate_device_id(&target_device_id)?;
@@ -2403,42 +2652,44 @@ async fn remote_upload_file(
     let safe_remote = validate_path_arg(&remote_path, "远端文件路径")?;
     let safe_code = validate_optional_assist_code(&assist_code)?;
     let safe_proxy = validate_optional_proxy_url(&proxy_url)?;
-    let bin = resolve_companion_bin(&app, "qlink-viewer-win")?;
-    let identity_path = state.identity_path.clone();
+    let worker_tag = tag
+        .map(|t| {
+            t.chars()
+                .filter(|c| !c.is_control())
+                .take(128)
+                .collect::<String>()
+        })
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| format!("upload:{safe_remote}"));
 
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut cmd = Command::new(&bin);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd.arg("--hub-url")
-            .arg(&ws_url)
-            .arg("--identity")
-            .arg(&identity_path)
-            .arg("--target")
-            .arg(&target_id)
-            .arg("--upload")
-            .arg(&safe_local)
-            .arg("--remote")
-            .arg(&safe_remote);
-        if let Some(code) = safe_code {
-            cmd.arg("--assist-code").arg(code);
-        }
-        if let Some(proxy) = safe_proxy {
-            cmd.env("QLINK_PROXY_URL", proxy);
-        }
-        let output = cmd.output().map_err(|e| format!("文件上传失败: {e}"))?;
-        if !output.status.success() {
-            return Err(format_command_failure(&output, "文件上传失败"));
-        }
-        let msg = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .last()
-            .unwrap_or("上传完成")
-            .to_string();
-        Ok(msg)
-    })
-    .await
-    .map_err(|e| format!("后台任务异常: {e}"))?
+    let result = file_worker_call(
+        &app,
+        state.inner(),
+        &ws_url,
+        &target_id,
+        safe_code.as_deref(),
+        safe_proxy.as_deref(),
+        "upload",
+        "",
+        &safe_remote,
+        &safe_local,
+        &worker_tag,
+        Duration::from_secs(30 * 60),
+    )
+    .await?;
+
+    let transferred = result
+        .get("transferred")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let resumed = result
+        .get("resumed_from")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    Ok(format!(
+        "上传完成: {} 字节（断点续传自 {}）",
+        transferred, resumed
+    ))
 }
 
 #[tauri::command]
@@ -2983,6 +3234,7 @@ pub fn run() {
         prevent_sleep: Mutex::new(false),
         close_action: Mutex::new("minimize".to_string()),
         pending_update: Mutex::new(None),
+        file_session_cache: Mutex::new(HashMap::new()),
     };
 
     let app = tauri::Builder::default()
@@ -3081,6 +3333,11 @@ pub fn run() {
             for (_, mut ch) in procs.drain() {
                 let _ = ch.kill();
                 let _ = ch.wait();
+            }
+            let mut file_workers = lock_unpoisoned(&st.file_session_cache);
+            for (_, mut worker) in file_workers.drain() {
+                let _ = worker.child.kill();
+                let _ = worker.child.wait();
             }
         }
     });

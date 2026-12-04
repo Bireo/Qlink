@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   AccountDevice,
   httpToWsUrl,
@@ -33,6 +34,10 @@ export interface TransferRecord {
   status: "running" | "done" | "error";
   detail: string;
   time: string;
+  /** Live byte counters streamed from the persistent file worker. */
+  done?: number;
+  total?: number;
+  rateBps?: number;
 }
 
 interface FileTransferViewProps {
@@ -221,6 +226,43 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
     setTransfers((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)));
   }, []);
 
+  // Live progress from the persistent file worker (one QUIC session, throttled ~8 events/s).
+  const progressSamples = useRef<Map<string, { t: number; done: number }>>(new Map());
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    void listen<{ tag?: string; done?: number; total?: number }>(
+      "file-transfer-progress",
+      (ev) => {
+        const tag = ev.payload?.tag;
+        if (!tag) return;
+        const done = Number(ev.payload?.done ?? 0);
+        const total = Number(ev.payload?.total ?? 0);
+        const now = Date.now();
+        const prev = progressSamples.current.get(tag);
+        let rateBps: number | undefined;
+        if (prev && now > prev.t) {
+          rateBps = Math.max(0, ((done - prev.done) * 1000) / (now - prev.t));
+        }
+        progressSamples.current.set(tag, { t: now, done });
+        setTransfers((list) =>
+          list.map((r) =>
+            r.id === tag
+              ? { ...r, done, total, rateBps: rateBps ?? r.rateBps }
+              : r
+          )
+        );
+      }
+    ).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   const uploadLocalPaths = useCallback(
     async (paths: string[]) => {
       if (!activeDevice || !activeDevice.online) {
@@ -261,7 +303,8 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
             fullLocal,
             remoteDest,
             undefined,
-            buildSafeProxyUrl(prefs.proxy)
+            buildSafeProxyUrl(prefs.proxy),
+            recId
           );
           updateRecord(recId, { status: "done", detail: msg || "上传完成" });
           onToast(`已发送「${safeName}」至 ${devName}`);
@@ -341,7 +384,8 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
         remoteFull,
         localFull,
         undefined,
-        buildSafeProxyUrl(prefs.proxy)
+        buildSafeProxyUrl(prefs.proxy),
+        recId
       );
       updateRecord(recId, { status: "done", detail: msg || `已保存至 ${targetLocalDir}` });
       onToast(`已下载「${safeName}」到本地`);
@@ -776,7 +820,12 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
                   {rec.fileName}
                 </span>
                 <span className="ft-act-detail" title={rec.detail}>
-                  {rec.detail}
+                  {rec.status === "running" && rec.total
+                    ? `${formatBytes(rec.done ?? 0)} / ${formatBytes(rec.total)} (${Math.min(
+                        100,
+                        Math.floor(((rec.done ?? 0) * 100) / rec.total)
+                      )}%)${rec.rateBps ? ` · ${formatBytes(rec.rateBps)}/s` : ""}`
+                    : rec.detail}
                 </span>
                 <span className={`ft-act-status ${rec.status}`}>
                   {rec.status === "running" ? (

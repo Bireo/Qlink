@@ -129,6 +129,12 @@ struct Args {
     /// Disallow pure server relay fallback & forced relay (server maintenance policy; keeps P2P assist punching)
     #[arg(long, default_value_t = false)]
     disallow_pure_relay: bool,
+    /// Persistent file-transfer IPC worker: stay connected and serve newline-delimited JSON
+    /// requests (`ls` / `download` / `upload`) on stdin until EOF. Used by the Desktop app so
+    /// repeated file operations reuse ONE authenticated QUIC session instead of paying a fresh
+    /// 4.5s hole-punch + handshake per operation.
+    #[arg(long, default_value_t = false)]
+    file_ipc: bool,
 }
 
 #[cfg(windows)]
@@ -209,7 +215,8 @@ async fn main() -> Result<()> {
         || args.ls.is_some()
         || args.download.is_some()
         || args.upload.is_some()
-        || args.shell.is_some();
+        || args.shell.is_some()
+        || args.file_ipc;
 
     let (input_tx, mut input_rx) = mpsc::channel::<InputEvent>(256);
     let fast_mouse = std::sync::Arc::new(window::FastMouseCoalescer::default());
@@ -721,7 +728,7 @@ async fn main() -> Result<()> {
     // Force H.264 decoder flush + keyframe gate on every new/reconnected session
     decoder_reset_flag.store(true, std::sync::atomic::Ordering::Release);
     println!("Connecting to {} via {} (relay_assist={}, force_relay={}) ...", target, args.hub_url, relay_assist_session, cli_force_relay_active);
-    let connect_fut = ViewerSession::connect_with_policy(
+    let connect_fut = ViewerSession::connect_with_policy_ex(
         &identity,
         ViewerConnectOptions {
             hub_ws_url: args.hub_url.clone(),
@@ -732,6 +739,7 @@ async fn main() -> Result<()> {
         },
         relay_assist_session,
         !args.disallow_pure_relay,
+        args.file_ipc,
     );
 
     let mut session = if !args.headless && !is_one_shot_cli {
@@ -815,7 +823,7 @@ async fn main() -> Result<()> {
             supports_nv12_srv_shader: true,
             supports_fast_input_v2: true,
             hevc_444_decode: hevc_444_hw_decode,
-            requested_role: if live_view_only {
+            requested_role: if live_view_only || args.file_ipc {
                 qlink_proto::control::SessionRole::Viewer as i32
             } else {
                 qlink_proto::control::SessionRole::Controller as i32
@@ -946,6 +954,14 @@ async fn main() -> Result<()> {
                 arg: String::new(),
             }))
             .await;
+    }
+
+    // Persistent file-transfer IPC worker (Desktop App): keep this ONE authenticated QUIC
+    // session alive and serve `ls` / `download` / `upload` requests from stdin until EOF.
+    if args.file_ipc {
+        run_file_ipc_server(&session).await?;
+        session.close();
+        return Ok(());
     }
 
     // One-shot Phase 3 CLI efficiency modes (--ls / --download / --upload / --shell)
@@ -2161,6 +2177,183 @@ async fn main() -> Result<()> {
     if !is_one_shot_cli && !args.headless {
         tokio::time::sleep(Duration::from_millis(60)).await;
         std::process::exit(0);
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct FileIpcRequest {
+    #[serde(default)]
+    id: u64,
+    op: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    remote: String,
+    #[serde(default)]
+    local: String,
+    /// Opaque client tag echoed back on every progress event (used by the Desktop UI to
+    /// correlate a progress stream with the card that started it).
+    #[serde(default)]
+    tag: String,
+}
+
+/// Writes one newline-delimited JSON object to stdout and flushes immediately.
+/// The Desktop App reads these lines from the child process pipe.
+fn ipc_emit(value: serde_json::Value) {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    let _ = serde_json::to_writer(&mut out, &value);
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
+}
+
+/// Throttles progress events to ≤8/s (plus the final 100% tick) so a 1 GB transfer never
+/// floods the parent process pipe with 16k JSON lines.
+struct IpcProgress {
+    id: u64,
+    tag: String,
+    last_emit: Instant,
+}
+
+impl IpcProgress {
+    fn new(id: u64, tag: &str) -> Self {
+        Self {
+            id,
+            tag: tag.to_string(),
+            last_emit: Instant::now(),
+        }
+    }
+
+    fn tick(&mut self, done: u64, total: u64) {
+        let finished = total > 0 && done >= total;
+        if finished || self.last_emit.elapsed() >= Duration::from_millis(120) {
+            self.last_emit = Instant::now();
+            ipc_emit(serde_json::json!({
+                "id": self.id,
+                "event": "progress",
+                "tag": self.tag,
+                "done": done,
+                "total": total,
+            }));
+        }
+    }
+}
+
+async fn handle_file_ipc_request(
+    session: &ViewerSession,
+    req: &FileIpcRequest,
+) -> Result<serde_json::Value> {
+    match req.op.as_str() {
+        "ping" => Ok(serde_json::json!({ "ok": true })),
+        "ls" => {
+            let entries = tokio::time::timeout(
+                Duration::from_secs(20),
+                qlink_tools::file_transfer::list_remote_dir(&session.conn, &req.path),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("读取远程目录超时，请重试"))??;
+            Ok(serde_json::json!({ "path": req.path, "entries": entries }))
+        }
+        "download" => {
+            if req.remote.is_empty() || req.local.is_empty() {
+                anyhow::bail!("download requires `remote` and `local`");
+            }
+            let mut progress = IpcProgress::new(req.id, &req.tag);
+            let report = qlink_tools::file_transfer::download_file_resumable(
+                &session.conn,
+                &req.remote,
+                std::path::Path::new(&req.local),
+                0,
+                |done, total| progress.tick(done, total),
+            )
+            .await?;
+            Ok(serde_json::json!({
+                "transferred": report.transferred_bytes,
+                "resumed_from": report.resumed_from_offset,
+                "total": report.total_size,
+                "blake3": report.chunk_blake3_hex,
+            }))
+        }
+        "upload" => {
+            if req.remote.is_empty() || req.local.is_empty() {
+                anyhow::bail!("upload requires `local` and `remote`");
+            }
+            let mut progress = IpcProgress::new(req.id, &req.tag);
+            let report = qlink_tools::file_transfer::upload_file_resumable(
+                &session.conn,
+                std::path::Path::new(&req.local),
+                &req.remote,
+                |done, total| progress.tick(done, total),
+            )
+            .await?;
+            Ok(serde_json::json!({
+                "transferred": report.transferred_bytes,
+                "resumed_from": report.resumed_from_offset,
+                "total": report.total_size,
+                "blake3": report.chunk_blake3_hex,
+            }))
+        }
+        other => anyhow::bail!("unknown file ipc op: {other}"),
+    }
+}
+
+/// Serves newline-delimited JSON file requests over stdin until EOF / `{"op":"shutdown"}`.
+/// Requests are handled sequentially: the Desktop UI is the only client and it serializes
+/// transfers per target, so one in-flight operation at a time is exactly what we want.
+async fn run_file_ipc_server(session: &ViewerSession) -> Result<()> {
+    use tokio::io::AsyncBufReadExt;
+
+    ipc_emit(serde_json::json!({
+        "id": 0u64,
+        "event": "ready",
+        "route": session.path.route.label(),
+        "rtt_ms": session.conn.rtt().as_secs_f64() * 1000.0,
+    }));
+
+    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    while let Some(line) = lines.next_line().await? {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let req: FileIpcRequest = match serde_json::from_str(line) {
+            Ok(r) => r,
+            Err(e) => {
+                ipc_emit(serde_json::json!({
+                    "id": 0u64,
+                    "event": "error",
+                    "message": format!("bad request json: {e}"),
+                }));
+                continue;
+            }
+        };
+        if req.op == "shutdown" {
+            ipc_emit(serde_json::json!({ "id": req.id, "event": "done", "result": { "ok": true } }));
+            break;
+        }
+        // If the QUIC session died (host restart / network change), exit so the parent
+        // observes EOF, drops the cached worker and transparently reconnects on the next op.
+        if session.conn.close_reason().is_some() {
+            ipc_emit(serde_json::json!({
+                "id": req.id,
+                "event": "error",
+                "message": "QUIC 会话已断开，请重试",
+            }));
+            break;
+        }
+        match handle_file_ipc_request(session, &req).await {
+            Ok(result) => ipc_emit(serde_json::json!({
+                "id": req.id,
+                "event": "done",
+                "result": result,
+            })),
+            Err(e) => ipc_emit(serde_json::json!({
+                "id": req.id,
+                "event": "error",
+                "message": e.to_string(),
+            })),
+        }
     }
     Ok(())
 }
