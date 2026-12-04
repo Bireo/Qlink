@@ -3219,7 +3219,7 @@ private struct IOSProfileTab: View {
                         icon: "info.circle",
                         title: "关于 Qlink",
                         subtitle: "端到端加密 · QUIC + RS-FEC 低延迟引擎",
-                        trailingValue: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.6")"
+                        trailingValue: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.8")"
                     ) { activeSubPage = .about }
                 }
                 .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))

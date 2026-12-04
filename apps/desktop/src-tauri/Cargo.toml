@@ -2,7 +2,7 @@
 
 [package]
 name = "qlink-desktop"
-version = "1.1.7"
+version = "1.1.8"
 edition = "2021"
 description = "Qlink Formal Desktop App (Tauri 2)"
 

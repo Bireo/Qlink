@@ -1741,7 +1741,7 @@ async fn nudge_device_handler(
     )
 }
 
-pub const LATEST_CLIENT_VERSION: &str = "1.1.7";
+pub const LATEST_CLIENT_VERSION: &str = "1.1.8";
 const DEFAULT_PUBLIC_ORIGIN: &str = "https://8.156.41.13";
 
 fn load_update_manifest() -> Option<serde_json::Value> {
