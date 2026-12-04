@@ -82,8 +82,17 @@ impl AudioJitterBuffer {
     pub fn push(&mut self, seq: u32, pcm: Vec<i16>, now: Instant) -> Vec<Vec<i16>> {
         self.first_push.get_or_insert(now);
         if let Some(expect) = self.next_seq {
-            if seq.wrapping_sub(expect) >= RESYNC_GAP {
-                // u32 wrap or a huge jump: resync rather than stall audio forever.
+            let d = seq.wrapping_sub(expect);
+            // Half-range sequence comparison: `d` in 1..2^31 is ahead of us, anything in
+            // 2^31..=u32::MAX is *behind* us. A late or duplicated datagram must be dropped:
+            // buffering it would later be replayed after a concealment jump and rewind the
+            // stream, which is exactly the "syllables backwards" symptom this buffer exists
+            // to prevent.
+            if d >= 0x8000_0000 {
+                return Vec::new();
+            }
+            if d >= RESYNC_GAP {
+                // Genuine jump forward (session restart): resync rather than stall forever.
                 self.next_seq = Some(seq);
                 self.frames.clear();
                 self.conceal_run = 0;
@@ -136,6 +145,10 @@ impl AudioJitterBuffer {
             }
             if self.conceal_run >= MAX_CONCEAL_RUN {
                 // Long outage: jump to the newest frame instead of smearing the last one.
+                // Drop anything older than it first — belt and braces, so a skipped frame can
+                // never be left buffered behind `next_seq` where the next gap calculation would
+                // read a huge wrapped distance and smear its way back to it.
+                self.frames.retain(|&k, _| k >= newest);
                 self.next_seq = Some(newest);
                 self.conceal_run = 0;
                 continue;
@@ -150,6 +163,50 @@ impl AudioJitterBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_duplicate_is_dropped_and_never_rewinds_playback() {
+        let mut jb = AudioJitterBuffer::new();
+        let t0 = Instant::now();
+        let mut out = jb.push(1, vec![100; FRAME_SAMPLES], t0);
+        out.extend(jb.drain_ready(t0 + Duration::from_millis(40)));
+        // seq 1 shows up again, late: it must be dropped, not buffered for a replay.
+        out.extend(jb.push(1, vec![999; FRAME_SAMPLES], t0 + Duration::from_millis(60)));
+        out.extend(jb.push(2, vec![200; FRAME_SAMPLES], t0 + Duration::from_millis(70)));
+        out.extend(jb.drain_ready(t0 + Duration::from_millis(200)));
+        let values: Vec<i16> = out.iter().map(|c| c[0]).collect();
+        assert_eq!(
+            values,
+            vec![100, 200],
+            "a late duplicate must be dropped, not replayed out of order"
+        );
+    }
+
+    #[test]
+    fn playback_never_goes_backwards_after_a_long_outage() {
+        let mut jb = AudioJitterBuffer::new();
+        let t0 = Instant::now();
+        let mut out = jb.push(1, vec![1; FRAME_SAMPLES], t0);
+        out.extend(jb.drain_ready(t0 + Duration::from_millis(40)));
+        // A long gap, then frames arrive again.
+        for (i, seq) in (20u32..=25).enumerate() {
+            out.extend(jb.push(
+                seq,
+                vec![seq as i16; FRAME_SAMPLES],
+                t0 + Duration::from_millis(60 + i as u64 * 10),
+            ));
+        }
+        out.extend(jb.drain_ready(t0 + Duration::from_millis(900)));
+        let values: Vec<i16> = out.iter().map(|c| c[0]).collect();
+        assert_eq!(values.first(), Some(&1));
+        assert_eq!(values.last(), Some(&25), "must end on the newest real frame");
+        let real: Vec<i16> = values.iter().copied().filter(|&v| v >= 20).collect();
+        assert_eq!(
+            real,
+            vec![20, 21, 22, 23, 24, 25],
+            "real frames must play in order, exactly once each"
+        );
+    }
 
     #[test]
     fn depth_is_never_below_one_frame() {
