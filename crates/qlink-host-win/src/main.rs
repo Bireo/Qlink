@@ -1297,6 +1297,7 @@ async fn serve_peer(
                     }
                     // Immediately cut bitrate by 25% when send backlog drops >= 3 frames so the
                     // pipe drains in <200ms without waiting for delayed Viewer Telemetry!
+                    // Rate-change rebuilds on MF MFTs are debounced inside the encode worker (>=15% / 1.5s).
                     if !video_sender.is_lan()
                         && backlog_drop_streak >= 3
                         && last_local_backoff.elapsed() >= Duration::from_millis(800)
@@ -1968,15 +1969,16 @@ async fn serve_peer(
                             fps_cap,
                         );
                         // In Auto Quality mode, always follow Governor.
-                        // In Manual Quality mode, STILL engage emergency congestion protection whenever
-                        // severe loss (>=10%) or high RTT (>=200ms) strikes (or ramp back up to user_ceil
-                        // once congestion clears) so manual 16-45 Mbps presets can NEVER cause a 55% loss death spiral!
+                        // In Manual Quality mode, engage emergency congestion protection whenever
+                        // cellular/WAN loss (>=5%), RTT spike (>=180ms), or relay occurs (and ramp
+                        // smoothly back up to user_ceil once congestion clears) so 30M presets never
+                        // trigger a 5G/WAN backlog deadlock!
                         if let Some(kbps) = decision.bitrate_kbps {
                             let clamped = kbps.clamp(1_000, br_cap.max(1_000));
                             let allow_manual_adapt = !is_auto_q
                                 && ((clamped < cur_br
-                                    && (t.loss_percent >= 12.0
-                                        || effective_rtt_ms >= 280.0
+                                    && (t.loss_percent >= 5.0
+                                        || effective_rtt_ms >= 180.0
                                         || peer.path.route.is_relay()))
                                     || (clamped > cur_br && cur_br < br_cap));
                             if is_auto_q || allow_manual_adapt {
@@ -1999,7 +2001,7 @@ async fn serve_peer(
                             let allow = if is_auto_q {
                                 true
                             } else {
-                                t.loss_percent >= 10.0 || effective_rtt_ms >= 200.0
+                                t.loss_percent >= 6.0 || effective_rtt_ms >= 200.0
                             };
                             let stepping_up = next_fps > cur_fps;
                             if allow
@@ -3038,9 +3040,15 @@ fn run_win_capture_encode_loop(
             let new_br = target_bitrate.load(Ordering::Relaxed);
             if new_br != last_bitrate {
                 if let Some(ref enc) = fallback_encoder {
+                    let instant = enc.supports_instant_bitrate_reconfigure();
                     let accepted = enc.set_bitrate_kbps(new_br);
+                    let delta_ratio = new_br.abs_diff(last_bitrate) as f32
+                        / last_bitrate.max(1) as f32;
                     last_bitrate = new_br;
-                    if !accepted && last_bitrate_rebuild.elapsed() >= Duration::from_millis(1500) {
+                    if (!accepted || (!instant && delta_ratio >= 0.15))
+                        && last_bitrate_rebuild.elapsed() >= Duration::from_millis(1500)
+                    {
+                        last_bitrate_rebuild = Instant::now();
                         need_bitrate_reconfig = true;
                     } else {
                         publish_fallback_state(

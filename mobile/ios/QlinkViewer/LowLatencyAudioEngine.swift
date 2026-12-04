@@ -1,19 +1,22 @@
 import AVFoundation
 
 /// Low-latency 48kHz Stereo/Mono PCM audio player using AVAudioEngine.
-/// Runs all CoreAudio / AVAudioSession operations on a dedicated serial queue with a strict
-/// bounded pending-buffer cap so Rust FFI callbacks and the UI Main Thread NEVER block or deadlock.
+/// Runs all CoreAudio / AVAudioSession operations on a dedicated serial queue with
+/// generation-fenced reset on reconnect and bounded buffering so stale buffers from a
+/// previous session NEVER cause 10-14s post-reconnect silence or fade-chop artifacts.
 final class LowLatencyAudioEngine {
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
     private let audioQueue = DispatchQueue(label: "io.qlink.ios.audio", qos: .userInitiated)
-    private let countLock = NSLock()
+    private let stateLock = NSLock()
     private var format: AVAudioFormat?
     private var nodeAttached = false
     private var started = false
     private var pendingBuffers: Int = 0
-    private var maxPendingBuffers: Int = 6
+    private var maxPendingBuffers: Int = 10
     private var needsFadeIn: Bool = true
+    private var lastWriteUptime: TimeInterval = 0
+    private var generation: UInt64 = 0
     private var interruptionObserver: NSObjectProtocol?
 
     init() {
@@ -33,8 +36,9 @@ final class LowLatencyAudioEngine {
                     }
                 } else if type == .ended, self.started {
                     try? AVAudioSession.sharedInstance().setActive(true)
-                    try? self.engine.start()
-                    self.player.play()
+                    if (try? self.engine.start()) != nil || self.engine.isRunning {
+                        self.player.play()
+                    }
                 }
             }
         }
@@ -46,29 +50,67 @@ final class LowLatencyAudioEngine {
         }
     }
 
-    /// Non-blocking enqueue safe to call directly from Rust FFI threads.
-    func writePcm(sampleRate: UInt32, channels: UInt16, samples: [Int16]) {
-        guard !samples.isEmpty else { return }
-        countLock.lock()
-        if pendingBuffers >= maxPendingBuffers {
-            // Drop excess packet cleanly to keep audio latency bounded (<120ms) and prevent memory bloat
-            needsFadeIn = true
-            countLock.unlock()
-            return
-        }
-        let applyFade = needsFadeIn || pendingBuffers == 0
-        needsFadeIn = false
-        pendingBuffers += 1
-        countLock.unlock()
+    /// Resets engine & generation immediately when starting a new connection or reconnecting,
+    /// discarding any unplayed buffers or completion callbacks from the previous session.
+    func resetForNewSession() {
+        stateLock.lock()
+        generation &+= 1
+        let targetGen = generation
+        pendingBuffers = 0
+        needsFadeIn = true
+        lastWriteUptime = 0
+        stateLock.unlock()
 
         audioQueue.async { [weak self] in
             guard let self else { return }
+            self.stateLock.lock()
+            let stillCurrent = (self.generation == targetGen)
+            self.stateLock.unlock()
+            guard stillCurrent else { return }
+            if self.started {
+                self.player.stop()
+                self.player.reset()
+                self.engine.stop()
+                self.started = false
+            }
+        }
+    }
+
+    /// Non-blocking enqueue safe to call directly from Rust FFI threads.
+    func writePcm(sampleRate: UInt32, channels: UInt16, samples: [Int16]) {
+        guard !samples.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+
+        stateLock.lock()
+        if pendingBuffers >= maxPendingBuffers {
+            // Drop excess packet cleanly to keep audio latency bounded (<200ms)
+            needsFadeIn = true
+            stateLock.unlock()
+            return
+        }
+        // Only apply 1ms fade-in after genuine silence/underrun (>= 85ms gap) or reset/drop;
+        // NEVER chop every normal 20ms packet when `pendingBuffers == 0`!
+        let genuineGap = lastWriteUptime > 0 && (now - lastWriteUptime) > 0.085
+        let applyFade = needsFadeIn || genuineGap
+        needsFadeIn = false
+        lastWriteUptime = now
+        pendingBuffers += 1
+        let enqueueGen = generation
+        stateLock.unlock()
+
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let validGen = (self.generation == enqueueGen)
+            self.stateLock.unlock()
+            guard validGen else { return }
+
             let chCount = max(1, min(2, Int(channels)))
             if !self.started {
                 self.setupLocked(sampleRate: Double(sampleRate), channels: AVAudioChannelCount(chCount))
             }
             guard self.started, let fmt = self.format else {
-                self.decrementPending()
+                self.decrementPending(expectedGen: enqueueGen)
                 return
             }
             let stride = Int(fmt.channelCount)
@@ -76,7 +118,7 @@ final class LowLatencyAudioEngine {
             guard frameCount > 0,
                   let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frameCount),
                   let ch0 = buf.floatChannelData?[0] else {
-                self.decrementPending()
+                self.decrementPending(expectedGen: enqueueGen)
                 return
             }
             buf.frameLength = frameCount
@@ -94,19 +136,25 @@ final class LowLatencyAudioEngine {
             if !self.engine.isRunning {
                 try? self.engine.start()
             }
+            guard self.engine.isRunning else {
+                self.decrementPending(expectedGen: enqueueGen)
+                return
+            }
             if !self.player.isPlaying {
                 self.player.play()
             }
             self.player.scheduleBuffer(buf) { [weak self] in
-                self?.decrementPending()
+                self?.decrementPending(expectedGen: enqueueGen)
             }
         }
     }
 
-    private func decrementPending() {
-        countLock.lock()
-        if pendingBuffers > 0 { pendingBuffers -= 1 }
-        countLock.unlock()
+    private func decrementPending(expectedGen: UInt64) {
+        stateLock.lock()
+        if generation == expectedGen && pendingBuffers > 0 {
+            pendingBuffers -= 1
+        }
+        stateLock.unlock()
     }
 
     private func setupLocked(sampleRate: Double, channels: AVAudioChannelCount) {
@@ -137,17 +185,6 @@ final class LowLatencyAudioEngine {
     }
 
     func stop() {
-        audioQueue.async { [weak self] in
-            guard let self else { return }
-            if self.started {
-                self.player.stop()
-                self.player.reset()
-                self.engine.stop()
-                self.started = false
-            }
-            self.countLock.lock()
-            self.pendingBuffers = 0
-            self.countLock.unlock()
-        }
+        resetForNewSession()
     }
 }

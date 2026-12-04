@@ -6,7 +6,9 @@
 //! repeating the previous frame with a short fade instead of digital silence —
 //! silence is what makes a lost packet audible as a click.
 
-use crate::audio::AUDIO_FRAME_SAMPLES;
+use crate::audio::{
+    decode_stereo_adpcm, AudioXorFecDecoder, OpusStereoDecoder, AUDIO_FRAME_SAMPLES,
+};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -74,14 +76,20 @@ impl AudioJitterBuffer {
     }
 
     fn conceal(&mut self) -> Vec<i16> {
-        // Repeat the last frame with a short fade so the seam is not a click.
-        // Digital silence is what makes a lost packet audible as a dropout.
+        // Repeat the last frame with progressive attenuation (decaying smoothly across consecutive
+        // losses instead of holding full-scale periodic amplitude that causes buzzing).
         let mut out = self.last_pcm.clone();
+        let base_attenuation = 0.78f32.powi(self.conceal_run.min(5) as i32);
         let ramp = 48usize.min(out.len() / 2);
-        for i in 0..ramp {
-            let g = 1.0 - (i as f32 / ramp as f32) * 0.25;
-            out[i * 2] = (out[i * 2] as f32 * g) as i16;
-            out[i * 2 + 1] = (out[i * 2 + 1] as f32 * g) as i16;
+        for (i, pair) in out.chunks_exact_mut(2).enumerate() {
+            let fade = if i < ramp {
+                1.0 - (i as f32 / ramp as f32) * 0.25
+            } else {
+                0.75
+            };
+            let g = base_attenuation * fade;
+            pair[0] = (pair[0] as f32 * g) as i16;
+            pair[1] = (pair[1] as f32 * g) as i16;
         }
         self.conceal_run = self.conceal_run.saturating_add(1);
         out
@@ -183,6 +191,206 @@ impl AudioJitterBuffer {
     }
 }
 
+#[derive(Clone)]
+enum EncodedFrame {
+    Opus(Vec<u8>),
+    Adpcm(Vec<u8>),
+}
+
+/// Ordered audio receiver combining XOR-FEC recovery, jitter buffering, and strictly
+/// sequence-ordered stateful Opus decoding + native Opus PLC.
+///
+/// Decoding encoded Opus packets *only* in ascending `seq` order inside `drain_ready`
+/// eliminates out-of-order XOR-FEC corruption of the stateful Opus decoder's MDCT state.
+pub struct OrderedAudioReceiver {
+    frames: BTreeMap<u32, EncodedFrame>,
+    next_seq: Option<u32>,
+    depth: Duration,
+    first_push: Option<Instant>,
+    last_play_at: Option<Instant>,
+    conceal_run: u32,
+    opus_dec: Option<OpusStereoDecoder>,
+    opus_fec: AudioXorFecDecoder,
+    fallback_pcm: Vec<i16>,
+    last_arrival: Option<(Instant, u32)>,
+    jitter_ms: f64,
+}
+
+impl Default for OrderedAudioReceiver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OrderedAudioReceiver {
+    pub fn new() -> Self {
+        Self {
+            frames: BTreeMap::new(),
+            next_seq: None,
+            depth: Duration::from_millis(u64::from(FRAME_MS)),
+            first_push: None,
+            last_play_at: None,
+            conceal_run: 0,
+            opus_dec: OpusStereoDecoder::new().ok(),
+            opus_fec: AudioXorFecDecoder::new(),
+            fallback_pcm: vec![0; FRAME_SAMPLES],
+            last_arrival: None,
+            jitter_ms: 0.0,
+        }
+    }
+
+    pub fn buffered(&self) -> usize {
+        self.frames.len()
+    }
+
+    fn observe_arrival(&mut self, ts_48k: u32, now: Instant) {
+        if let Some((prev_at, prev_ts)) = self.last_arrival {
+            let arrival_ms = now.saturating_duration_since(prev_at).as_secs_f64() * 1000.0;
+            let ts_ms = f64::from(ts_48k.wrapping_sub(prev_ts)) / 48.0;
+            let dev = (arrival_ms - ts_ms).abs();
+            if dev < 500.0 {
+                self.jitter_ms = self.jitter_ms * 0.9 + dev * 0.1;
+                let ms = ((self.jitter_ms * 2.0) as u64).clamp(u64::from(FRAME_MS), 120);
+                self.depth = Duration::from_millis(ms);
+            }
+        }
+        self.last_arrival = Some((now, ts_48k));
+    }
+
+    fn insert_encoded(&mut self, seq: u32, frame: EncodedFrame, now: Instant) {
+        self.first_push.get_or_insert(now);
+        if let Some(expect) = self.next_seq {
+            let d = seq.wrapping_sub(expect);
+            if d >= 0x8000_0000 {
+                return;
+            }
+            if d >= RESYNC_GAP {
+                self.next_seq = Some(seq);
+                self.frames.clear();
+                self.conceal_run = 0;
+                if let Ok(fresh) = OpusStereoDecoder::new() {
+                    self.opus_dec = Some(fresh);
+                }
+            }
+        }
+        self.frames.entry(seq).or_insert(frame);
+        while self.frames.len() > MAX_FRAMES {
+            let Some(k) = self.frames.keys().next().copied() else {
+                break;
+            };
+            self.frames.remove(&k);
+        }
+    }
+
+    /// Feeds one incoming audio packet (`MEDIA_AUDIO_OPUS`, `MEDIA_AUDIO_OPUS_FEC`, or `MEDIA_AUDIO_ADPCM`)
+    /// and returns playable 48kHz stereo PCM frames in strict sequence order.
+    pub fn push_packet(
+        &mut self,
+        kind: u8,
+        seq: u32,
+        ts_48k: u32,
+        payload: &[u8],
+        now: Instant,
+    ) -> Vec<Vec<i16>> {
+        if kind == qlink_proto::media::MEDIA_AUDIO_OPUS_FEC {
+            if let Some((rec_seq, rec_payload)) = self.opus_fec.push_parity(payload) {
+                self.insert_encoded(rec_seq, EncodedFrame::Opus(rec_payload), now);
+            }
+            return self.drain_ready(now);
+        }
+        if kind == qlink_proto::media::MEDIA_AUDIO_OPUS {
+            self.observe_arrival(ts_48k, now);
+            if let Some((rec_seq, rec_payload)) = self.opus_fec.push_data(seq, payload) {
+                self.insert_encoded(rec_seq, EncodedFrame::Opus(rec_payload), now);
+            }
+            self.insert_encoded(seq, EncodedFrame::Opus(payload.to_vec()), now);
+            return self.drain_ready(now);
+        }
+        if kind == qlink_proto::media::MEDIA_AUDIO_ADPCM {
+            self.observe_arrival(ts_48k, now);
+            self.insert_encoded(seq, EncodedFrame::Adpcm(payload.to_vec()), now);
+            return self.drain_ready(now);
+        }
+        Vec::new()
+    }
+
+    pub fn drain_ready(&mut self, now: Instant) -> Vec<Vec<i16>> {
+        let mut out = Vec::new();
+        if self.next_seq.is_none() {
+            let Some(started) = self.first_push else {
+                return out;
+            };
+            if now.saturating_duration_since(started) < self.depth {
+                return out;
+            }
+            let Some(&lowest) = self.frames.keys().next() else {
+                return out;
+            };
+            self.next_seq = Some(lowest);
+        }
+        loop {
+            let Some(expect) = self.next_seq else {
+                break;
+            };
+            if let Some(frame) = self.frames.remove(&expect) {
+                let decoded = match frame {
+                    EncodedFrame::Opus(pkt) => self.opus_dec.as_mut().and_then(|d| d.decode_packet(&pkt)),
+                    EncodedFrame::Adpcm(pkt) => decode_stereo_adpcm(&pkt),
+                };
+                if let Some(pcm) = decoded {
+                    self.fallback_pcm = pcm.clone();
+                    self.last_play_at = Some(now);
+                    self.conceal_run = 0;
+                    out.push(pcm);
+                }
+                self.next_seq = Some(expect.wrapping_add(1));
+                continue;
+            }
+            let Some((&newest, _)) = self.frames.iter().next_back() else {
+                break;
+            };
+            let waited = u64::from(newest.wrapping_sub(expect)) * u64::from(FRAME_MS);
+            if Duration::from_millis(waited) < self.depth {
+                break;
+            }
+            let pause_elapsed = self
+                .last_play_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= CONCEAL_MAX_WALL);
+            if pause_elapsed {
+                let Some((&earliest, _)) = self.frames.iter().next() else {
+                    break;
+                };
+                self.next_seq = Some(earliest);
+                self.conceal_run = 0;
+                continue;
+            }
+            if self.conceal_run >= MAX_CONCEAL_RUN {
+                self.frames.retain(|&k, _| k.wrapping_sub(newest) < 0x8000_0000);
+                self.next_seq = Some(newest);
+                self.conceal_run = 0;
+                continue;
+            }
+            let plc_pcm = self
+                .opus_dec
+                .as_mut()
+                .and_then(|d| d.conceal())
+                .unwrap_or_else(|| {
+                    let mut p = self.fallback_pcm.clone();
+                    let gain = 0.70f32.powi(self.conceal_run.min(5) as i32);
+                    for s in &mut p {
+                        *s = (*s as f32 * gain) as i16;
+                    }
+                    p
+                });
+            self.fallback_pcm = plc_pcm.clone();
+            self.conceal_run = self.conceal_run.saturating_add(1);
+            out.push(plc_pcm);
+            self.next_seq = Some(expect.wrapping_add(1));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,5 +483,107 @@ mod tests {
             vec![2600],
             "resuming after a silence pause must resync directly without smearing old audio"
         );
+    }
+
+    #[test]
+    fn ordered_receiver_decodes_xor_fec_in_sequence_order_and_conceals_cleanly() {
+        let mut enc = crate::audio::OpusStereoEncoder::new().unwrap();
+        let mut fec_enc = crate::audio::AudioXorFecEncoder::new();
+        let mut rx = OrderedAudioReceiver::new();
+        let t0 = Instant::now();
+
+        let mut packets = Vec::new();
+        let mut parity = None;
+        for seq in 0..8u32 {
+            let mut pcm = Vec::with_capacity(FRAME_SAMPLES);
+            for i in 0..AUDIO_FRAME_SAMPLES {
+                let t = ((seq as usize) * AUDIO_FRAME_SAMPLES + i) as f32 / 48_000.0;
+                let s = ((t * 440.0 * std::f32::consts::TAU).sin() * 20_000.0) as i16;
+                pcm.push(s);
+                pcm.push(s);
+            }
+            let pkt = enc.encode_packet(&pcm).unwrap();
+            if let Some(p) = fec_enc.push(seq, &pkt) {
+                if seq < 4 {
+                    parity = Some(p);
+                }
+            }
+            packets.push(pkt);
+        }
+
+        let mut out = Vec::new();
+        // Drop seq 2, send seq 0, 1, 3, then XOR parity (recovering seq 2 BEFORE decoding!)
+        for seq in [0u32, 1, 3] {
+            let at = t0 + Duration::from_millis(u64::from(seq) * 20);
+            out.extend(rx.push_packet(
+                qlink_proto::media::MEDIA_AUDIO_OPUS,
+                seq,
+                seq * AUDIO_FRAME_SAMPLES as u32,
+                &packets[seq as usize],
+                at,
+            ));
+        }
+        out.extend(rx.push_packet(
+            qlink_proto::media::MEDIA_AUDIO_OPUS_FEC,
+            3,
+            3 * AUDIO_FRAME_SAMPLES as u32,
+            &parity.unwrap(),
+            t0 + Duration::from_millis(65),
+        ));
+        // Now drop seq 5 permanently without parity -> triggers Opus CELT PLC!
+        for seq in [4u32, 6, 7] {
+            let at = t0 + Duration::from_millis(u64::from(seq) * 20);
+            out.extend(rx.push_packet(
+                qlink_proto::media::MEDIA_AUDIO_OPUS,
+                seq,
+                seq * AUDIO_FRAME_SAMPLES as u32,
+                &packets[seq as usize],
+                at,
+            ));
+        }
+        out.extend(rx.drain_ready(t0 + Duration::from_millis(200)));
+        assert_eq!(out.len(), 8, "all 8 slots (including XOR-FEC and Opus PLC) must output cleanly");
+        for chunk in &out {
+            assert_eq!(chunk.len(), FRAME_SAMPLES);
+            let sat = chunk.iter().filter(|&&s| s.unsigned_abs() >= 32700).count();
+            assert_eq!(sat, 0, "ordered Opus decode + PLC must not clip");
+        }
+    }
+
+    #[test]
+    fn ordered_receiver_tracks_conceal_run_across_consecutive_losses() {
+        let mut enc = crate::audio::OpusStereoEncoder::new().unwrap();
+        let mut rx = OrderedAudioReceiver::new();
+        let t0 = Instant::now();
+        let mut pcm = Vec::with_capacity(FRAME_SAMPLES);
+        for i in 0..AUDIO_FRAME_SAMPLES {
+            let s = ((i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 12_000.0) as i16;
+            pcm.push(s);
+            pcm.push(s);
+        }
+        let pkt = enc.encode_packet(&pcm).unwrap();
+        let _ = rx.push_packet(qlink_proto::media::MEDIA_AUDIO_OPUS, 0, 0, &pkt, t0);
+        let first = rx.drain_ready(t0 + Duration::from_millis(25));
+        assert_eq!(first.len(), 1);
+
+        // Drop seq 1..=7; deliver seq 8, 9, 10 separated so each push hits drain_ready incrementally
+        let mut out = Vec::new();
+        for seq in 8..=10u32 {
+            let at = t0 + Duration::from_millis(25 + u64::from(seq) * 5);
+            out.extend(rx.push_packet(
+                qlink_proto::media::MEDIA_AUDIO_OPUS,
+                seq,
+                seq * AUDIO_FRAME_SAMPLES as u32,
+                &pkt,
+                at,
+            ));
+        }
+        // Bounded concealment (<= MAX_CONCEAL_RUN) before snapping forward to newest real frame
+        assert!(
+            out.len() <= MAX_CONCEAL_RUN as usize + 3,
+            "consecutive losses must stay bounded by MAX_CONCEAL_RUN even when future packets keep arriving, got {}",
+            out.len()
+        );
+        assert!(rx.conceal_run == 0, "conceal_run must reset once real seq 8..=10 decode");
     }
 }

@@ -190,14 +190,16 @@ pub fn decode_stereo_adpcm(packet: &[u8]) -> Option<Vec<i16>> {
     Some(out)
 }
 
-/// Target bitrate for stereo 48kHz Opus desktop audio (~96 kbps = ~240 bytes / 20ms frame).
-pub const OPUS_TARGET_BITRATE_BPS: i32 = 96_000;
+/// Target bitrate for stereo 48kHz Opus desktop audio (~128 kbps = ~320 bytes / 20ms frame).
+/// Uses pure CELT fullband (`Application::Audio` without forcing SILK in-band FEC) because
+/// 0-RTT XOR-FEC (`AUDIO_FEC_GROUP_SIZE`) already protects packet loss without degrading music/game audio.
+pub const OPUS_TARGET_BITRATE_BPS: i32 = 128_000;
 /// Maximum Opus packet payload size per 20ms frame (fits easily inside a single QUIC datagram).
 pub const OPUS_MAX_PACKET_BYTES: usize = 640;
 /// Number of consecutive Opus packets protected by one 0-RTT XOR-parity FEC datagram (+25% overhead).
 pub const AUDIO_FEC_GROUP_SIZE: usize = 4;
 
-/// Pure-Rust 48kHz stereo Opus encoder (~96 kbps, low-latency, in-band FEC enabled, zero C/C++ deps).
+/// Pure-Rust 48kHz stereo Opus encoder (~128 kbps CELT fullband, low-latency, zero C/C++ deps).
 pub struct OpusStereoEncoder {
     encoder: mousiki::Encoder,
     out_buf: [u8; OPUS_MAX_PACKET_BYTES],
@@ -205,17 +207,20 @@ pub struct OpusStereoEncoder {
 
 impl OpusStereoEncoder {
     pub fn new() -> Result<Self, String> {
+        // IMPORTANT: `Application::Audio` + `inband_fec(false)` keeps mousiki in Fullband CELT mode.
+        // Using `Application::Voip` with `inband_fec(true)` + `packet_loss_perc(10)` triggers
+        // mousiki's `MODE_SILK_ONLY` speech gate, producing severe DC bias and ±32768 clipping on
+        // desktop music and game audio! Packet loss is already handled by `AudioXorFecEncoder` + PLC.
         let mut encoder = mousiki::Encoder::new(
             AUDIO_SAMPLE_RATE,
             mousiki::Channels::Stereo,
-            mousiki::Application::Voip,
+            mousiki::Application::Audio,
         )
         .map_err(|e| format!("Opus encoder init failed: {e:?}"))?;
         let _ = encoder.set_bitrate(mousiki::Bitrate::Bits(OPUS_TARGET_BITRATE_BPS));
         let _ = encoder.set_max_bandwidth(mousiki::Bandwidth::Fullband);
         let _ = encoder.set_complexity(5);
-        let _ = encoder.set_inband_fec(true);
-        let _ = encoder.set_packet_loss_perc(10);
+        let _ = encoder.set_inband_fec(false);
         Ok(Self {
             encoder,
             out_buf: [0u8; OPUS_MAX_PACKET_BYTES],
@@ -559,8 +564,8 @@ mod tests {
             }
             let pkt = enc.encode_packet(&pcm).expect("opus encode");
             assert!(
-                pkt.len() < 400,
-                "96kbps 20ms Opus packet should be ~240B (far below 968B ADPCM), got {}B",
+                pkt.len() <= OPUS_MAX_PACKET_BYTES,
+                "128kbps 20ms Opus packet must fit inside OPUS_MAX_PACKET_BYTES ({OPUS_MAX_PACKET_BYTES}B), got {}B",
                 pkt.len()
             );
             total_bytes += pkt.len();
@@ -569,8 +574,8 @@ mod tests {
         }
         let avg_bytes = total_bytes / 10;
         assert!(
-            avg_bytes < 320,
-            "average 96kbps Opus frame must stay well below 320B (got {avg_bytes}B vs 968B ADPCM)"
+            avg_bytes < 360,
+            "average 128kbps Opus frame must cut bandwidth by >60% vs 968B ADPCM (got {avg_bytes}B)"
         );
     }
 
@@ -610,5 +615,44 @@ mod tests {
         assert_eq!(rec_payload, packets[2].1, "recovered Opus bytes must match bit-for-bit");
         let decoded = dec.decode_packet(&rec_payload).expect("recovered Opus must decode");
         assert_eq!(decoded.len(), AUDIO_FRAME_SAMPLES * 2);
+    }
+
+    #[test]
+    fn opus_stereo_preserves_waveform_without_dc_bias_or_clipping() {
+        let mut enc = OpusStereoEncoder::new().expect("opus encoder");
+        let mut dec = OpusStereoDecoder::new().expect("opus decoder");
+
+        let mut out_all = Vec::new();
+        for f in 0..40usize {
+            let mut pcm = Vec::with_capacity(AUDIO_FRAME_SAMPLES * 2);
+            for i in 0..AUDIO_FRAME_SAMPLES {
+                let sidx = f * AUDIO_FRAME_SAMPLES + i;
+                let t = sidx as f32 / AUDIO_SAMPLE_RATE as f32;
+                let l = (((t * 440.0 * std::f32::consts::TAU).sin() * 0.5
+                    + (t * 2400.0 * std::f32::consts::TAU).sin() * 0.25
+                    + (t * 9500.0 * std::f32::consts::TAU).sin() * 0.20)
+                    * 27_000.0) as i16;
+                let r = (((t * 330.0 * std::f32::consts::TAU).sin() * 0.5
+                    + (t * 4800.0 * std::f32::consts::TAU).sin() * 0.30)
+                    * 27_000.0) as i16;
+                pcm.push(l);
+                pcm.push(r);
+            }
+            let pkt = enc.encode_packet(&pcm).expect("opus encode");
+            let dec_pcm = dec.decode_packet(&pkt).expect("opus decode");
+            out_all.extend_from_slice(&dec_pcm);
+        }
+        let start = 4800usize;
+        let end = out_all.len() - 4800;
+        let max_abs = out_all[start..end].iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
+        let mean: f64 = out_all[start..end].iter().map(|&s| f64::from(s)).sum::<f64>()
+            / (end - start) as f64;
+        let saturated = out_all[start..end]
+            .iter()
+            .filter(|&&s| s.unsigned_abs() >= 32700)
+            .count();
+        assert_eq!(saturated, 0, "CELT Opus must not saturate/clip 27k peak signal");
+        assert!(max_abs <= 31_500, "unexpected peak overshoot: {max_abs}");
+        assert!(mean.abs() < 80.0, "unexpected DC bias in Opus output: {mean:.1}");
     }
 }

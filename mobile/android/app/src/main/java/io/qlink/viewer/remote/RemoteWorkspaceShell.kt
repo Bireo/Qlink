@@ -368,11 +368,12 @@ fun RemoteWorkspaceShell(
     // Active first-frame IDR watchdog (paused while waiting for assist-code prompt)
     LaunchedEffect(isConnected, hasFirstVideoFrame, controller.authChallengeRequired) {
         if (!isConnected || hasFirstVideoFrame) return@LaunchedEffect
+        delay(500)
         while (isConnected && !hasFirstVideoFrame) {
             if (!controller.authChallengeRequired) {
                 controller.nativeClient.requestIdr()
             }
-            delay(400)
+            delay(900)
         }
     }
 

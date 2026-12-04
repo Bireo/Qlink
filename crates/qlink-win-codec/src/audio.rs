@@ -88,13 +88,13 @@ mod wasapi {
         encoding: SampleEncoding,
     }
 
-    struct ResampleState {
-        prev_l: f32,
-        prev_r: f32,
-        has_prev: bool,
-        frac_pos: f64,
+    pub(super) struct ResampleState {
+        pub(super) prev_l: f32,
+        pub(super) prev_r: f32,
+        pub(super) has_prev: bool,
+        pub(super) frac_pos: f64,
         /// Reusable scratch buffer to avoid per-packet heap allocations on non-48kHz endpoints.
-        scratch: Vec<(f32, f32)>,
+        pub(super) scratch: Vec<(f32, f32)>,
     }
 
     impl Default for ResampleState {
@@ -153,36 +153,55 @@ mod wasapi {
         })
     }
 
+/// Smooth soft-limiter converting normalized float32 samples into 16-bit PCM.
+    /// Values within `[-0.92, 0.92]` pass bit-exact linearly, while >1.0 float peaks
+    /// from Windows mixer APOs / EQ / surround downmix roll off smoothly without hard square-wave clipping.
     #[inline]
-    fn f32_to_i16(v: f32) -> i16 {
-        let clamped = if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
-        (clamped * 32767.0).round() as i16
+    pub(super) fn f32_to_i16(v: f32) -> i16 {
+        if !v.is_finite() {
+            return 0;
+        }
+        let abs_v = v.abs();
+        let limited = if abs_v <= 0.92 {
+            v
+        } else {
+            let excess = (abs_v - 0.92) / 0.08;
+            let shaped = 0.92 + 0.08 * excess.tanh();
+            v.signum() * shaped
+        };
+        (limited.clamp(-1.0, 1.0) * 32767.0).round() as i16
     }
 
     #[inline]
-    fn downmix_frame_to_stereo(samples: &[f32]) -> (f32, f32) {
+    pub(super) fn downmix_frame_to_stereo(samples: &[f32]) -> (f32, f32) {
         match samples.len() {
             0 => (0.0, 0.0),
             1 => (samples[0], samples[0]),
             2 => (samples[0], samples[1]),
-            // 5.1 / 7.1 / multichannel: FL=0, FR=1, FC=2 (0.707 to both), LFE=3, SL/RL=4, SR/RR=5
+            // 5.1 / 7.1 / multichannel: normalize by exact channel mix weight sum so full-scale
+            // multi-channel / spatial audio streams stay within unity headroom without clipping.
             n => {
                 let mut l = samples[0];
                 let mut r = samples[1];
+                let mut w_sum = 1.0f32;
                 if n >= 3 {
                     let c = samples[2] * 0.707;
                     l += c;
                     r += c;
+                    w_sum += 0.707;
                 }
                 if n >= 6 {
                     l += samples[4] * 0.5;
                     r += samples[5] * 0.5;
+                    w_sum += 0.5;
                 }
                 if n >= 8 {
                     l += samples[6] * 0.5;
                     r += samples[7] * 0.5;
+                    w_sum += 0.5;
                 }
-                (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0))
+                let scale = 1.0 / w_sum;
+                (l * scale, r * scale)
             }
         }
     }
@@ -197,6 +216,35 @@ mod wasapi {
             nBlockAlign: block_align,
             wBitsPerSample: 16,
             cbSize: 0,
+        }
+    }
+
+    /// Resamples a contiguous stereo scratch buffer (including optional `prev` sample at index 0)
+    /// into 48 kHz i16 stereo samples while preserving exact sub-sample phase across blocks.
+    pub(super) fn resample_stereo_block(
+        rs: &mut ResampleState,
+        stereo: &[(f32, f32)],
+        ratio: f64,
+        out: &mut Vec<i16>,
+    ) {
+        if stereo.len() >= 2 {
+            let mut pos = rs.frac_pos;
+            let limit = (stereo.len() - 1) as f64;
+            while pos < limit {
+                let (l, r) = super::resample_stereo_sample(stereo, pos, ratio);
+                out.push(f32_to_i16(l));
+                out.push(f32_to_i16(r));
+                pos += ratio;
+            }
+            rs.frac_pos = (pos - limit).max(0.0);
+            let last = stereo[stereo.len() - 1];
+            rs.prev_l = last.0;
+            rs.prev_r = last.1;
+            rs.has_prev = true;
+        } else if let Some(&(l, r)) = stereo.last() {
+            rs.prev_l = l;
+            rs.prev_r = r;
+            rs.has_prev = true;
         }
     }
 
@@ -369,26 +417,7 @@ mod wasapi {
                                 stereo.push(downmix_frame_to_stereo(&ch_scratch[..nf.channels]));
                             }
                         }
-                        if stereo.len() >= 2 {
-                            let start_offset = if rs.has_prev { 1.0 } else { 0.0 };
-                            let mut pos = start_offset + rs.frac_pos;
-                            let limit = (stereo.len() - 1) as f64;
-                            while pos < limit {
-                                let (l, r) = super::resample_stereo_sample(&stereo, pos, ratio);
-                                out.push(f32_to_i16(l));
-                                out.push(f32_to_i16(r));
-                                pos += ratio;
-                            }
-                            rs.frac_pos = pos - limit;
-                            let last = stereo[stereo.len() - 1];
-                            rs.prev_l = last.0;
-                            rs.prev_r = last.1;
-                            rs.has_prev = true;
-                        } else if let Some(&(l, r)) = stereo.last() {
-                            rs.prev_l = l;
-                            rs.prev_r = r;
-                            rs.has_prev = true;
-                        }
+                        resample_stereo_block(&mut rs, &stereo, ratio, out);
                         rs.scratch = stereo;
                     }
                     self.capture.ReleaseBuffer(frames)?;
@@ -695,5 +724,57 @@ mod tests {
             ib_rms > 0.65,
             "1kHz in-band tone must pass through cleanly, got rms={ib_rms:.3}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn continuous_44100_to_48000_resampler_never_skips_packet_boundary_samples() {
+        let ratio = 44_100.0f64 / f64::from(AUDIO_SAMPLE_RATE);
+        let total_src = 441 * 4;
+        let all_src: Vec<(f32, f32)> = (0..total_src)
+            .map(|i| {
+                let s = ((i as f64 * 440.0 * std::f64::consts::TAU / 44_100.0).sin() * 0.8) as f32;
+                (s, s)
+            })
+            .collect();
+
+        let mut chunked_out = Vec::new();
+        let mut rs = wasapi::ResampleState::default();
+        for pkt in all_src.chunks(441) {
+            let mut buf = Vec::with_capacity(pkt.len() + 1);
+            if rs.has_prev {
+                buf.push((rs.prev_l, rs.prev_r));
+            }
+            buf.extend_from_slice(pkt);
+            wasapi::resample_stereo_block(&mut rs, &buf, ratio, &mut chunked_out);
+        }
+
+        // Compare output frame count & zero max step discontinuity across 441-sample packet seams!
+        let out_frames = chunked_out.len() / 2;
+        assert!(
+            (1915..=1925).contains(&out_frames),
+            "4x441 @ 44.1kHz -> 48kHz must yield ~1920 frames, got {out_frames}"
+        );
+        let mut max_step = 0i32;
+        for f in 1..out_frames {
+            let diff = (i32::from(chunked_out[f * 2]) - i32::from(chunked_out[(f - 1) * 2])).abs();
+            max_step = max_step.max(diff);
+        }
+        // Analytical max slope of 440 Hz @ 48 kHz * 0.8 * 32767 = 26214 * 2*pi*440/48000 ≈ 1510
+        assert!(
+            max_step < 2100,
+            "packet boundary phase jump detected in resampler: max_step={max_step}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn multichannel_downmix_and_soft_limiter_avoid_square_clipping() {
+        // 7.1 full-scale surround input must remain strictly within [-1.0, 1.0] soft-limited range
+        let surround = [0.95f32; 8];
+        let (l, r) = wasapi::downmix_frame_to_stereo(&surround);
+        let pcm_l = wasapi::f32_to_i16(l);
+        let pcm_r = wasapi::f32_to_i16(r);
+        assert!(pcm_l < 32767 && pcm_r < 32767, "7.1 downmix should leave soft-limit headroom");
     }
 }

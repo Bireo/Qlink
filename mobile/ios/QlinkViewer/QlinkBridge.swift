@@ -316,6 +316,7 @@ final class QlinkBridge: ObservableObject {
         lastTelemetryExAt = .distantPast
         telemetry = RemoteTelemetry(routeName: "智能选路")
         statusText = "正在连接服务器..."
+        audioEngine.resetForNewSession()
         videoController.resetForNewSession()
         let ud = Unmanaged.passUnretained(self).toOpaque()
         let cbs = QlinkCallbacks(
@@ -325,8 +326,18 @@ final class QlinkBridge: ObservableObject {
                 let bridge = Unmanaged<QlinkBridge>.fromOpaque(ud).takeUnretainedValue()
                 let route = routePtr.map { String(cString: $0) } ?? ""
                 let detail = detailPtr.map { String(cString: $0) } ?? ""
+                if code == QLINK_STATE_CONNECTING || code == QLINK_STATE_DISCONNECTED || code == QLINK_STATE_ERROR {
+                    bridge.audioEngine.resetForNewSession()
+                    if code == QLINK_STATE_CONNECTING {
+                        bridge.videoController.resetForNewSession()
+                    }
+                }
                 Task { @MainActor in
                     switch code {
+                    case QLINK_STATE_CONNECTING:
+                        bridge.isConnected = false
+                        bridge.hasFirstVideoFrame = false
+                        bridge.statusText = QlinkBridge.localizeStatusDetail(detail)
                     case QLINK_STATE_CONNECTED:
                         bridge.isConnected = true
                         var t = bridge.telemetry
@@ -721,6 +732,8 @@ final class QlinkBridge: ObservableObject {
 
     func disconnect() {
         setMicCaptureEnabled(false)
+        audioEngine.resetForNewSession()
+        videoController.resetForNewSession()
         isConnected = false
         hasFirstVideoFrame = false
         ptyConnected = false

@@ -115,22 +115,22 @@ fn compute_backlog_limit(
             .max((kbps as usize).saturating_mul(32) / 8)
             .min(768 * 1024)
     } else {
-        // Tight 15 ms wire-rate backlog budget (floor 24 KiB instead of 96 KiB!) so a 4-6 Mbps
-        // P2P link never permanently queues 130-250ms of stale datagrams inside Quinn's send buffer.
-        let dynamic_15ms = ((kbps as usize).saturating_mul(15) / 8).clamp(24 * 1024, 160 * 1024);
+        // Tight ~20 ms wire-rate P-frame backlog budget (floor 32 KiB) so slow links stay
+        // responsive without queueing 200ms+ of stale delta frames inside Quinn's buffer.
+        let dynamic_20ms = ((kbps as usize).saturating_mul(20) / 8).clamp(32 * 1024, 192 * 1024);
         match route {
-            RouteKind::RelayBackup => dynamic_15ms.min(64 * 1024),
-            _ if hotspot_link => dynamic_15ms.min(96 * 1024),
-            _ => dynamic_15ms,
+            RouteKind::RelayBackup => dynamic_20ms.min(80 * 1024),
+            _ if hotspot_link => dynamic_20ms.min(112 * 1024),
+            _ => dynamic_20ms,
         }
     };
     let fps_clamped = fps.clamp(15, 144) as u64;
-    let grace = Duration::from_millis(((2000 / fps_clamped).clamp(25, 60)) as u64);
+    let grace = Duration::from_millis(((2000 / fps_clamped).clamp(25, 65)) as u64);
     let max_cap = match route {
-        RouteKind::RelayBackup => 128 * 1024,
+        RouteKind::RelayBackup => 192 * 1024,
         RouteKind::LanDirect => 1024 * 1024,
-        _ if hotspot_link => 160 * 1024,
-        _ => 192 * 1024,
+        _ if hotspot_link => 256 * 1024,
+        _ => 384 * 1024,
     };
     if let Some((idr_at, idr_bytes)) = last_idr {
         if now.saturating_duration_since(idr_at) <= grace {
@@ -138,6 +138,15 @@ fn compute_backlog_limit(
         }
     }
     base
+}
+
+fn compute_keyframe_backlog_limit(route: RouteKind, hotspot_link: bool, limit: usize) -> usize {
+    match route {
+        RouteKind::LanDirect => 1024 * 1024,
+        RouteKind::RelayBackup => limit.saturating_mul(2).clamp(96 * 1024, 256 * 1024),
+        _ if hotspot_link => limit.saturating_mul(2).clamp(112 * 1024, 288 * 1024),
+        _ => limit.saturating_mul(3).clamp(160 * 1024, 384 * 1024),
+    }
 }
 
 #[derive(Clone)]
@@ -253,16 +262,9 @@ impl HostVideoSender {
         }
         let queued = self.queued_bytes();
         let limit = self.backlog_limit();
-        // Gate BOTH P-frames AND keyframes under severe non-LAN backlog! Previously keyframes
-        // bypassed `backlog_limit()`, so a single P-frame drop (`Ok(0)`) triggered a 60-IDR/sec
-        // flood that stuffed `quinn`'s datagram FIFO & 5G RLC buffers into 2800-4000ms spikes!
-        let keyframe_limit = if self.route == RouteKind::LanDirect {
-            1024 * 1024
-        } else {
-            limit
-                .saturating_mul(2)
-                .clamp(48 * 1024, 192 * 1024)
-        };
+        // Gate both delta frames and runaway IDR floods, while keeping keyframe headroom well
+        // above 48 KiB (160-384 KiB on P2P) so 1080p/1440p recovery IDRs never permanently deadlock!
+        let keyframe_limit = compute_keyframe_backlog_limit(self.route, self.hotspot_link, limit);
         if (!meta.keyframe && queued > limit) || (meta.keyframe && queued > keyframe_limit) {
             return Ok(0);
         }
@@ -301,9 +303,16 @@ impl HostVideoSender {
         let startup_pacing = self.route != RouteKind::LanDirect && elapsed_ms < 800;
         // Fast zero-sleep path:
         // - LAN direct up to 256 shards (~300 KiB) so 2K/4K LAN IDRs never stall in pacer;
-        // - Direct P2P small P-frames (<= 16 shards, ~18 KiB) so P2P interactive latency drops to ~40ms!
+        // - Verified low-RTT (<25ms) wired/nearby P2P small P-frames (<= 16 shards).
+        // Cellular 5G / WAN links (RTT >= 25ms) MUST always use MicroPacer dispersion to avoid burst loss!
         let low_rtt_direct = (self.route == RouteKind::LanDirect && count <= 256)
-            || (!is_relay && !self.hotspot_link && !startup_pacing && !meta.keyframe && count <= 16);
+            || (!is_relay
+                && !self.hotspot_link
+                && !startup_pacing
+                && !meta.keyframe
+                && count <= 16
+                && rtt_ms > 0.0
+                && rtt_ms < 25.0);
         let raw_wire_kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
         let wire_kbps = if startup_pacing {
             let progress = (elapsed_ms as f32 / 800.0).clamp(0.0, 1.0);
@@ -1817,9 +1826,9 @@ mod relay_negotiation_tests {
     #[test]
     fn red_team_post_idr_backlog_grace_prevents_self_oscillating_idr_storm() {
         let t0 = Instant::now();
-        // Normal cross-network P2P at 12 Mbps, 60fps: 45ms VBR backlog ceiling (96 KiB floor)
+        // Normal cross-network P2P at 12 Mbps, 60fps: tight 20ms backlog ceiling (~30-32 KiB)
         let steady = compute_backlog_limit(RouteKind::Ipv4P2p, false, 12_000, 60, None, t0);
-        assert_eq!(steady, 96 * 1024);
+        assert_eq!(steady, 32 * 1024);
         // Right after emitting a 200 KiB IDR, P1 arriving 16ms later sees grace ceiling = 264 KiB
         // so P1 is NOT dropped by the IDR's own in-flight bytes!
         let during_grace = compute_backlog_limit(
@@ -1840,6 +1849,12 @@ mod relay_negotiation_tests {
             Some((t0, 200 * 1024)),
             t0 + Duration::from_millis(60),
         );
-        assert_eq!(after_grace, 96 * 1024);
+        assert_eq!(after_grace, 32 * 1024);
+
+        // Keyframe backlog ceiling must keep >= 160 KiB recovery headroom on P2P (never 48 KiB deadlock!)
+        let kf_p2p = compute_keyframe_backlog_limit(RouteKind::Ipv6Direct, false, steady);
+        assert!(kf_p2p >= 160 * 1024, "P2P keyframe limit too low: {kf_p2p}");
+        let kf_relay = compute_keyframe_backlog_limit(RouteKind::RelayBackup, false, steady);
+        assert!(kf_relay >= 96 * 1024, "Relay keyframe limit too low: {kf_relay}");
     }
 }

@@ -272,7 +272,12 @@ impl FecDecoder {
     }
 
     fn keyframe_expire_limit(&self) -> Duration {
-        KEYFRAME_EXPIRE
+        if self.rtt_ms > 0.0 {
+            let ms = (self.rtt_ms * 2.6).clamp(KEYFRAME_EXPIRE.as_millis() as f64, 480.0);
+            Duration::from_millis(ms as u64)
+        } else {
+            KEYFRAME_EXPIRE
+        }
     }
 
     fn pframe_effective_grace(&self, assembly: &FrameAssembly) -> Duration {
