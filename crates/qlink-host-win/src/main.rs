@@ -1174,6 +1174,7 @@ async fn serve_peer(
         drop(clip_out_tx);
     }
     let mut last_client_idr_req = Instant::now() - Duration::from_secs(2);
+    let mut last_fps_step = Instant::now();
 
     // Dedicated async video datagram sender decoupled from control/input loop:
     // receives directly from the capture/encode worker via keyframe-priority FrameQueueRx!
@@ -1939,6 +1940,46 @@ async fn serve_peer(
                             if is_auto_q || allow_manual_adapt {
                                 target_bitrate.store(clamped, Ordering::Relaxed);
                                 video_sender_ctrl.set_rate_hints(clamped, cur_fps);
+                            }
+                        }
+                        // Apply the Governor's FPS decision. Without this, the FPS ladder is dead code:
+                        // once the bitrate bottoms out at FLOOR_KBPS the ladder is the only remaining
+                        // lever, and dropping it means the link stays at a frame rate it cannot carry.
+                        if let Some(next_fps) = qlink_media::governor::map_fps_decision(
+                            decision.fps,
+                            cur_fps,
+                            fps_cap,
+                        ) {
+                            // Never let adaptive FPS fight an explicit low-latency LAN session, and never
+                            // step UP more than once per 4 s: every FPS change rebuilds the encoder on MF,
+                            // and a rebuild emits an IDR. An unthrottled ladder would trade a stutter for
+                            // an IDR storm. Down-steps stay immediate because they relieve congestion.
+                            let allow = if is_auto_q {
+                                true
+                            } else {
+                                t.loss_percent >= 10.0 || effective_rtt_ms >= 200.0
+                            };
+                            let stepping_up = next_fps > cur_fps;
+                            if allow
+                                && next_fps != cur_fps
+                                && (!stepping_up || last_fps_step.elapsed() >= Duration::from_secs(4))
+                            {
+                                target_fps.store(next_fps, Ordering::Relaxed);
+                                // Re-read the bitrate: the Governor may have moved it earlier in this
+                                // same telemetry tick, so `cur_br` can already be stale here.
+                                video_sender_ctrl.set_rate_hints(
+                                    target_bitrate.load(Ordering::Relaxed),
+                                    next_fps,
+                                );
+                                if stepping_up {
+                                    last_fps_step = Instant::now();
+                                }
+                                tracing::info!(
+                                    viewer = %peer.viewer_device_id,
+                                    old = cur_fps,
+                                    new = next_fps,
+                                    "Governor applied FPS ladder step"
+                                );
                             }
                         }
                     }
