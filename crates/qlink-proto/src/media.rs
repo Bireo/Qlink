@@ -8,8 +8,9 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 pub const MEDIA_VIDEO_SHARD: u8 = 0x10;
 /// v2.2 Video FEC shard datagram with 10us segmented telemetry & extended capability flags (28B header).
 pub const MEDIA_VIDEO_SHARD_V2: u8 = 0x11;
+/// 48kHz stereo Opus audio (~96 kbps, ~240B per 20ms frame with in-band FEC; negotiated via `Hello.supports_opus_audio`).
 pub const MEDIA_AUDIO_OPUS: u8 = 0x20;
-/// 48kHz stereo IMA-ADPCM (4:1 compression, self-contained 20ms frame = 968B < 1200B MTU).
+/// 48kHz stereo IMA-ADPCM (4:1 compression, self-contained 20ms frame = 968B < 1200B MTU; legacy fallback).
 pub const MEDIA_AUDIO_ADPCM: u8 = 0x21;
 /// Viewer -> Host bidirectional remote microphone (48kHz stereo IMA-ADPCM, 20ms = 968B).
 pub const MEDIA_MIC_ADPCM: u8 = 0x22;
@@ -23,6 +24,8 @@ pub const MEDIA_INPUT_MOUSE_REL: u8 = 0x25;
 pub const MEDIA_INPUT_WHEEL: u8 = 0x26;
 /// Viewer -> Host 0-RTT companion datagram for discrete key / mouse-button events (14 bytes, ordered via input_seq).
 pub const MEDIA_INPUT_DISCRETE: u8 = 0x27;
+/// 0-RTT XOR-parity FEC datagram covering a group of 4 consecutive `MEDIA_AUDIO_OPUS` packets.
+pub const MEDIA_AUDIO_OPUS_FEC: u8 = 0x28;
 
 /// Flags for `VideoShardHeader` (`0x10` uses bits 0..1; `0x11` additionally uses bits 2..5).
 pub const FLAG_KEYFRAME: u8 = 0x01;
@@ -230,7 +233,8 @@ impl AudioPacketHeader {
         if data.len() < AUDIO_HEADER_LEN
             || (data[0] != MEDIA_AUDIO_OPUS
                 && data[0] != MEDIA_AUDIO_ADPCM
-                && data[0] != MEDIA_MIC_ADPCM)
+                && data[0] != MEDIA_MIC_ADPCM
+                && data[0] != MEDIA_AUDIO_OPUS_FEC)
         {
             return None;
         }

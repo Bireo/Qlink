@@ -4,6 +4,7 @@
 //! - Bounded DependencyGate, 90kHz wall-clock pacing, and viewer batch decode scheduler
 
 pub mod audio;
+pub mod audio_jitter;
 pub mod fec;
 pub mod governor;
 pub mod pacer;

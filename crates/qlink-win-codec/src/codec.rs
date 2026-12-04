@@ -429,6 +429,29 @@ pub fn negotiate_hevc_444(
     codec == VideoCodecKind::Hevc && host_nvenc_444 && viewer_hevc_444_decode
 }
 
+/// Intra-refresh replaces periodic full IDRs with a rolling slice refresh. It removes the
+/// multi-hundred-kilobyte keyframe burst that a low-bitrate link cannot deliver inside the
+/// receiver's 320 ms assembly budget — but it makes fine detail pulse over the refresh
+/// period, so it is only worth it when a full IDR is genuinely unaffordable.
+///
+/// Threshold: below 0.05 bits per pixel per frame, a full IDR costs more than ~1 s of wire
+/// time on the same link and cannot be rescued by FEC or NACK. LAN never needs it.
+pub fn should_enable_intra_refresh(
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    is_lan: bool,
+) -> bool {
+    if is_lan {
+        return false;
+    }
+    let pixels = u64::from(width.max(1)) * u64::from(height.max(1));
+    let bits_per_pixel =
+        (u64::from(bitrate_kbps) * 1000) as f64 / (pixels as f64 * f64::from(fps.max(1)));
+    bits_per_pixel < 0.05
+}
+
 /// Phase 3B unified encoder factory:
 /// 1. When `prefer_hardware` and `shared_d3d11` is on an NVIDIA adapter (Optimus iGPU safely skipped!),
 ///    attempts isolated Native NVENC (`nvEncodeAPI64.dll` ULL P1 + `<1ms` reconfigure + Intra-Refresh

@@ -1019,12 +1019,13 @@ async fn serve_peer(
     // (4 slots absorb brief encode/network bursts without triggering false IDR storms while
     // keyframes still supersede stale frames immediately).
     let (video_q_tx, mut video_q_rx) = qlink_media::pipeline::frame_queue::<EncodedUnit>(4);
-    let (audio_tx, mut audio_rx) = mpsc::channel::<(u32, u32, Vec<u8>)>(16);
+    let (audio_tx, mut audio_rx) = mpsc::channel::<(u8, u32, u32, Vec<u8>)>(24);
     let mut fast_mouse_rx = peer.take_fast_mouse_rx();
     let mut fast_input_rx = peer.take_fast_input_rx();
     let force_idr_flag = Arc::new(AtomicBool::new(true));
     // v2.2 capability negotiation flags (updated upon receiving Viewer `Hello`):
     let peer_protocol_v2 = Arc::new(AtomicBool::new(false));
+    let peer_supports_opus = Arc::new(AtomicBool::new(false));
     let peer_hw_cursor_passthrough = Arc::new(AtomicBool::new(false));
     let hw_cursor_omitted_active = Arc::new(AtomicBool::new(false));
     let resend_cursor_flag = Arc::new(AtomicBool::new(false));
@@ -1094,6 +1095,10 @@ async fn serve_peer(
     let worker_codec = negotiated_codec.clone();
     let worker_proto_v2 = peer_protocol_v2.clone();
     let worker_hevc_444 = peer_hevc_444_decode.clone();
+    // Snapshot at session start: LAN links can afford full IDRs, everything else is judged by
+    // bits-per-pixel. A later Relay->P2P promotion only makes keyframes cheaper, so keeping the
+    // conservative answer is safe.
+    let worker_route_lan = peer.path.route.is_lan();
 
     // Dedicated OS thread owns DXGI + Media Foundation COM objects cleanly.
     // File-transfer-only sessions skip capture/encode entirely: no GPU, no encoder, no
@@ -1123,6 +1128,7 @@ async fn serve_peer(
             worker_codec,
             worker_proto_v2,
             worker_hevc_444,
+            worker_route_lan,
             cursor_tx,
             stream_state_tx,
         );
@@ -1149,20 +1155,22 @@ async fn serve_peer(
             worker_codec,
             worker_proto_v2,
             worker_hevc_444,
+            worker_route_lan,
             cursor_tx,
             stream_state_tx,
         );
         });
     }
 
-    // Dedicated OS thread for WASAPI Loopback desktop audio capture (48kHz stereo IMA-ADPCM)
+    // Dedicated OS thread for WASAPI Loopback desktop audio capture (Opus 96kbps + XOR-FEC when negotiated, ADPCM fallback)
     if cfg.audio_enabled && !tools_only {
         let audio_stop = stop.clone();
+        let audio_opus = peer_supports_opus.clone();
         std::thread::spawn(move || {
             #[cfg(windows)]
-            run_win_audio_loop(audio_tx, audio_stop);
+            run_win_audio_loop(audio_tx, audio_stop, audio_opus);
             #[cfg(not(windows))]
-            let _ = (audio_tx, audio_stop);
+            let _ = (audio_tx, audio_stop, audio_opus);
         });
     } else {
         drop(audio_tx);
@@ -1196,6 +1204,7 @@ async fn serve_peer(
         drop(clip_out_tx);
     }
     let mut last_client_idr_req = Instant::now() - Duration::from_secs(2);
+    let mut last_fps_step = Instant::now();
 
     // Dedicated async video datagram sender decoupled from control/input loop:
     // receives directly from the capture/encode worker via keyframe-priority FrameQueueRx!
@@ -1325,16 +1334,11 @@ async fn serve_peer(
     let audio_sender = peer.audio_sender();
     let audio_stop_tx = stop.clone();
     let audio_tx_task = tokio::spawn(async move {
-        while let Some((aseq, ats, apayload)) = audio_rx.recv().await {
+        while let Some((akind, aseq, ats, apayload)) = audio_rx.recv().await {
             if audio_stop_tx.load(Ordering::Acquire) {
                 break;
             }
-            let _ = audio_sender.send_audio_packet(
-                qlink_proto::media::MEDIA_AUDIO_ADPCM,
-                aseq,
-                ats,
-                &apayload,
-            );
+            let _ = audio_sender.send_audio_packet(akind, aseq, ats, &apayload);
         }
     });
 
@@ -1536,6 +1540,7 @@ async fn serve_peer(
                         let prev_444 = peer_hevc_444_decode.swap(want_444, Ordering::AcqRel);
                         peer_hw_cursor_passthrough
                             .store(v2 && h.supports_hw_cursor_passthrough, Ordering::Release);
+                        peer_supports_opus.store(h.supports_opus_audio, Ordering::Release);
                         if v2 && h.supports_hw_cursor_passthrough {
                             resend_cursor_flag.store(true, Ordering::Release);
                         }
@@ -1769,7 +1774,11 @@ async fn serve_peer(
                                 // Dynamic quality/FPS/bitrate/auto/scale command from Viewer settings drawer:
                                 // e.g. arg = "quality:auto=0,fps=60,bitrate=14000,chroma=420,scale=100"
                                 // or shorthand numeric kbps e.g. "8000"
-                                if let Some(rest) = cmd.arg.strip_prefix("quality:") {
+                                if let Some(_rest) = cmd.arg.strip_prefix("quality:") {
+                                    // Shared parser: every field is optional, so a Viewer that only
+                                    // changed the frame rate sends only `fps=` and the Host leaves
+                                    // every other parameter untouched.
+                                    let delta = qlink_proto::quality::parse_quality_command(&cmd.arg);
                                     let prev_auto = auto_quality_flag.load(Ordering::Relaxed);
                                     let prev_hf = high_fidelity_mode.load(Ordering::Relaxed);
                                     let prev_fps = target_fps.load(Ordering::Relaxed);
@@ -1777,46 +1786,35 @@ async fn serve_peer(
                                     let prev_br = target_bitrate.load(Ordering::Relaxed);
                                     let prev_cap_w = max_encode_w.load(Ordering::Acquire);
                                     let prev_cap_h = max_encode_h.load(Ordering::Acquire);
+                                    if let Some(is_auto) = delta.auto {
+                                        auto_quality_flag.store(is_auto, Ordering::Relaxed);
+                                    }
+                                    if let Some(f) = delta.fps {
+                                        user_fps_ceiling.store(f, Ordering::Relaxed);
+                                        target_fps.store(f, Ordering::Relaxed);
+                                    }
+                                    // An explicit bitrate must NEVER pin Auto mode: in Auto the Governor
+                                    // owns the bitrate, and honouring an echoed value here is what used
+                                    // to lock the session to the startup bitrate.
                                     let mut explicit_bitrate = false;
-                                    let mut explicit_chroma = false;
-                                    for part in rest.split(',') {
-                                        if let Some((k, v)) = part.split_once('=') {
-                                            match k.trim() {
-                                                "auto" => {
-                                                    let is_auto = matches!(v.trim(), "1" | "true" | "on");
-                                                    auto_quality_flag.store(is_auto, Ordering::Relaxed);
-                                                }
-                                                "fps" => {
-                                                    if let Ok(f) = v.trim().parse::<u32>() {
-                                                        let clamped = f.clamp(15, 144);
-                                                        user_fps_ceiling.store(clamped, Ordering::Relaxed);
-                                                        target_fps.store(clamped, Ordering::Relaxed);
-                                                    }
-                                                }
-                                                "bitrate" => {
-                                                    if let Ok(br) = v.trim().parse::<u32>() {
-                                                        explicit_bitrate = true;
-                                                        let clamped = br.clamp(1000, 50_000);
-                                                        base_bitrate_kbps.store(clamped, Ordering::Relaxed);
-                                                    }
-                                                }
-                                                "chroma" => {
-                                                    explicit_chroma = true;
-                                                    let want_c444 = v.trim() == "444";
-                                                    high_fidelity_mode.store(want_c444, Ordering::Relaxed);
-                                                    user_allow_444.store(want_c444, Ordering::Relaxed);
-                                                    // VID-08 + R13: toggle HEVC 4:4:4 dynamically while preserving dual-end HW gate
-                                                    let eff_444 = want_c444 && peer_hevc_444_cap.load(Ordering::Acquire);
-                                                    peer_hevc_444_decode.store(eff_444, Ordering::Release);
-                                                }
-                                                "scale" => {
-                                                    if let Ok(sc) = v.trim().parse::<u32>() {
-                                                        user_scale_pct.store(sc.clamp(25, 100), Ordering::Relaxed);
-                                                    }
-                                                }
-                                                _ => {}
-                                            }
+                                    if let Some(br) = delta.bitrate {
+                                        if delta.auto != Some(true) {
+                                            explicit_bitrate = true;
+                                            base_bitrate_kbps.store(br, Ordering::Relaxed);
                                         }
+                                    }
+                                    let mut explicit_chroma = false;
+                                    if let Some(want_c444) = delta.chroma_444 {
+                                        explicit_chroma = true;
+                                        high_fidelity_mode.store(want_c444, Ordering::Relaxed);
+                                        user_allow_444.store(want_c444, Ordering::Relaxed);
+                                        // VID-08 + R13: toggle HEVC 4:4:4 dynamically while preserving dual-end HW gate
+                                        let eff_444 =
+                                            want_c444 && peer_hevc_444_cap.load(Ordering::Acquire);
+                                        peer_hevc_444_decode.store(eff_444, Ordering::Release);
+                                    }
+                                    if let Some(sc) = delta.scale {
+                                        user_scale_pct.store(sc, Ordering::Relaxed);
                                     }
                                     let requested_444 = high_fidelity_mode.load(Ordering::Relaxed);
                                     let chroma_changed = explicit_chroma && (requested_444 != prev_hf);
@@ -1862,12 +1860,10 @@ async fn serve_peer(
                                     let br_now = target_bitrate.load(Ordering::Relaxed);
                                     let fps_now = target_fps.load(Ordering::Relaxed);
                                     let scale_pct = user_scale_pct.load(Ordering::Relaxed);
-                                    // Always honor native resolution ceiling (up to 4K) when scale=100% instead of
-                                    // silently crushing 2K/4K displays to 1080p whenever bitrate < 14 Mbps!
-                                    let (cap_w, cap_h) = (
-                                        cfg.max_width.max(3840),
-                                        cfg.max_height.max(2160),
-                                    );
+                                    // Respect configured resolution ceiling (default 3840x2160) without silently
+                                    // overriding explicit CLI `--max-width/--max-height` or triggering a spurious
+                                    // encoder rebuild on the Viewer's initial sync!
+                                    let (cap_w, cap_h) = (cfg.max_width, cfg.max_height);
                                     max_encode_w.store(cap_w, Ordering::Release);
                                     max_encode_h.store(cap_h, Ordering::Release);
                                     // Avoid redundant encoder rebuild + double/triple IDR burst when Viewer's
@@ -1968,6 +1964,46 @@ async fn serve_peer(
                                 video_sender_ctrl.set_rate_hints(clamped, cur_fps);
                             }
                         }
+                        // Apply the Governor's FPS decision. Without this, the FPS ladder is dead code:
+                        // once the bitrate bottoms out at FLOOR_KBPS the ladder is the only remaining
+                        // lever, and dropping it means the link stays at a frame rate it cannot carry.
+                        if let Some(next_fps) = qlink_media::governor::map_fps_decision(
+                            decision.fps,
+                            cur_fps,
+                            fps_cap,
+                        ) {
+                            // Never let adaptive FPS fight an explicit low-latency LAN session, and never
+                            // step UP more than once per 4 s: every FPS change rebuilds the encoder on MF,
+                            // and a rebuild emits an IDR. An unthrottled ladder would trade a stutter for
+                            // an IDR storm. Down-steps stay immediate because they relieve congestion.
+                            let allow = if is_auto_q {
+                                true
+                            } else {
+                                t.loss_percent >= 10.0 || effective_rtt_ms >= 200.0
+                            };
+                            let stepping_up = next_fps > cur_fps;
+                            if allow
+                                && next_fps != cur_fps
+                                && (!stepping_up || last_fps_step.elapsed() >= Duration::from_secs(4))
+                            {
+                                target_fps.store(next_fps, Ordering::Relaxed);
+                                // Re-read the bitrate: the Governor may have moved it earlier in this
+                                // same telemetry tick, so `cur_br` can already be stale here.
+                                video_sender_ctrl.set_rate_hints(
+                                    target_bitrate.load(Ordering::Relaxed),
+                                    next_fps,
+                                );
+                                if stepping_up {
+                                    last_fps_step = Instant::now();
+                                }
+                                tracing::info!(
+                                    viewer = %peer.viewer_device_id,
+                                    old = cur_fps,
+                                    new = next_fps,
+                                    "Governor applied FPS ladder step"
+                                );
+                            }
+                        }
                     }
                     Some(ControlPayload::Clipboard(clip)) if cfg.clipboard_enabled => {
                         if !session_perms.is_controller() {
@@ -2063,6 +2099,7 @@ fn open_negotiated_video_encoder(
     dev: Option<&windows::Win32::Graphics::Direct3D11::ID3D11Device>,
     allow_sw_fallback: bool,
     enable_hevc_444: bool,
+    is_lan: bool,
 ) -> anyhow::Result<(Box<dyn qlink_win_codec::codec::VideoEncoder>, u32)> {
     qlink_win_codec::codec::open_best_video_encoder_phase3b(
         want_codec,
@@ -2074,9 +2111,18 @@ fn open_negotiated_video_encoder(
         dev,
         allow_sw_fallback,
         enable_hevc_444,
-        // Disable periodic 2s intra-refresh sweep (RS-FEC + NACK + on-demand IDR handle loss
-        // cleanly without periodic VBV-overflow "sharp -> blurry -> sharp" breathing!).
-        false,
+        // Intra-refresh only where a full IDR is genuinely unaffordable: on a low-bpp WAN /
+        // relay link a multi-hundred-kilobyte keyframe costs more than a second of wire time
+        // and cannot be rescued by FEC or NACK, so it must never be produced at all. On LAN
+        // and at healthy bitrates periodic IDRs are fine and intra-refresh would only make
+        // fine detail breathe.
+        qlink_win_codec::codec::should_enable_intra_refresh(
+            enc_w,
+            enc_h,
+            cur_fps,
+            bitrate_kbps,
+            is_lan,
+        ),
         false,
     )
 }
@@ -2117,6 +2163,7 @@ impl VramEncodeWorker {
         peer_hevc_444: bool,
         prefer_hw: bool,
         allow_sw_fallback: bool,
+        is_lan: bool,
         video_q_tx: Arc<qlink_media::pipeline::FrameQueueTx<EncodedUnit>>,
         stop_global: Arc<AtomicBool>,
         force_idr: Arc<AtomicBool>,
@@ -2160,6 +2207,7 @@ impl VramEncodeWorker {
             Some(dev),
             allow_sw_fallback,
             allow_444,
+            is_lan,
         )?;
         let active_codec = encoder.codec();
         let active_is_hw = encoder.is_hardware();
@@ -2471,6 +2519,7 @@ fn run_win_capture_encode_loop(
     negotiated_codec: Arc<AtomicU8>,
     peer_protocol_v2: Arc<AtomicBool>,
     peer_hevc_444_decode: Arc<AtomicBool>,
+    route_is_lan: bool,
     cursor_tx: mpsc::Sender<qlink_proto::control::CursorShape>,
     stream_state_tx: watch::Sender<ActiveStreamState>,
 ) {
@@ -2537,6 +2586,7 @@ fn run_win_capture_encode_loop(
             active_hevc_444,
             cfg.prefer_hw,
             true,
+            route_is_lan,
             video_q_tx.clone(),
             stop.clone(),
             force_idr.clone(),
@@ -2603,6 +2653,7 @@ fn run_win_capture_encode_loop(
             shared_dev,
             true,
             false,
+            route_is_lan,
         ) {
             Ok((enc, afps)) => {
                 fallback_applied_fps = afps;
@@ -2688,6 +2739,7 @@ fn run_win_capture_encode_loop(
                     peer_444,
                     cfg.prefer_hw,
                     allow_sw_fallback,
+                    route_is_lan,
                     video_q_tx.clone(),
                     stop.clone(),
                     force_idr.clone(),
@@ -2733,6 +2785,7 @@ fn run_win_capture_encode_loop(
             dev,
             allow_sw_fallback,
             false,
+            route_is_lan,
         ) {
             Ok((enc, afps)) => {
                 *fallback_applied_fps = afps;
@@ -3462,8 +3515,15 @@ fn run_win_capture_encode_loop(
 }
 
 #[cfg(windows)]
-fn run_win_audio_loop(tx: mpsc::Sender<(u32, u32, Vec<u8>)>, stop: Arc<AtomicBool>) {
-    use qlink_win_codec::audio::{StereoAdpcmEncoder, WasapiLoopback, AUDIO_FRAME_SAMPLES};
+fn run_win_audio_loop(
+    tx: mpsc::Sender<(u8, u32, u32, Vec<u8>)>,
+    stop: Arc<AtomicBool>,
+    use_opus: Arc<AtomicBool>,
+) {
+    use qlink_win_codec::audio::{
+        AudioXorFecEncoder, OpusStereoEncoder, StereoAdpcmEncoder, WasapiLoopback,
+        AUDIO_FRAME_SAMPLES,
+    };
     let loopback = match WasapiLoopback::open() {
         Ok(l) => l,
         Err(e) => {
@@ -3474,6 +3534,8 @@ fn run_win_audio_loop(tx: mpsc::Sender<(u32, u32, Vec<u8>)>, stop: Arc<AtomicBoo
     let frame_i16 = AUDIO_FRAME_SAMPLES * 2;
     let mut pcm_accum: Vec<i16> = Vec::with_capacity(frame_i16 * 4);
     let mut adpcm = StereoAdpcmEncoder::new();
+    let mut opus = OpusStereoEncoder::new().ok();
+    let mut opus_fec = AudioXorFecEncoder::new();
     let mut seq = 1u32;
     let mut ts_48k = 0u32;
     let mut silent_tail_frames = 0u32;
@@ -3495,10 +3557,49 @@ fn run_win_audio_loop(tx: mpsc::Sender<(u32, u32, Vec<u8>)>, stop: Arc<AtomicBoo
                 silent_tail_frames = 0;
             }
             if silent_tail_frames <= 6 {
-                let encoded = adpcm.encode_packet(&chunk);
-                let _ = tx.try_send((seq, ts_48k, encoded));
+                if use_opus.load(Ordering::Acquire) {
+                    if let Some(ref mut enc) = opus {
+                        if let Some(encoded) = enc.encode_packet(&chunk) {
+                            let fec_pkt = opus_fec.push(seq, &encoded);
+                            let _ = tx.try_send((
+                                qlink_proto::media::MEDIA_AUDIO_OPUS,
+                                seq,
+                                ts_48k,
+                                encoded,
+                            ));
+                            if let Some(parity) = fec_pkt {
+                                let _ = tx.try_send((
+                                    qlink_proto::media::MEDIA_AUDIO_OPUS_FEC,
+                                    seq,
+                                    ts_48k,
+                                    parity,
+                                ));
+                            }
+                        }
+                    } else {
+                        let encoded = adpcm.encode_packet(&chunk);
+                        let _ = tx.try_send((
+                            qlink_proto::media::MEDIA_AUDIO_ADPCM,
+                            seq,
+                            ts_48k,
+                            encoded,
+                        ));
+                    }
+                } else {
+                    let encoded = adpcm.encode_packet(&chunk);
+                    let _ = tx.try_send((
+                        qlink_proto::media::MEDIA_AUDIO_ADPCM,
+                        seq,
+                        ts_48k,
+                        encoded,
+                    ));
+                }
             } else {
                 adpcm.reset();
+                if let Some(ref mut enc) = opus {
+                    enc.reset();
+                }
+                opus_fec.reset();
             }
             seq = seq.wrapping_add(1);
             ts_48k = ts_48k.wrapping_add(AUDIO_FRAME_SAMPLES as u32);

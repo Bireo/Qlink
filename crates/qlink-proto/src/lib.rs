@@ -6,6 +6,7 @@
 
 pub mod control;
 pub mod media;
+pub mod quality;
 pub mod signaling;
 
 pub use prost::Message;

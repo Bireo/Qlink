@@ -2,9 +2,54 @@
 //! Re-exports the cross-platform pure-Rust IMA-ADPCM codec from `qlink-media`.
 
 pub use qlink_media::audio::{
-    decode_stereo_adpcm, encode_stereo_adpcm, StereoAdpcmEncoder, AUDIO_CHANNELS,
+    decode_stereo_adpcm, encode_stereo_adpcm, AudioXorFecDecoder, AudioXorFecEncoder,
+    OpusStereoDecoder, OpusStereoEncoder, StereoAdpcmEncoder, AUDIO_CHANNELS,
     AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE,
 };
+
+/// Zero-allocation stereo resampling helper.
+///
+/// - When downsampling (`ratio > 1.0`, e.g. 96 kHz / 192 kHz -> 48 kHz), applies a Hann-windowed
+///   low-pass anti-aliasing filter around `pos` (half-width = `ratio`) to prevent high-frequency
+///   studio-rate content from folding back into the audible band.
+/// - When upsampling (`ratio <= 1.0`, e.g. 44.1 kHz -> 48 kHz), performs smooth linear interpolation.
+#[inline]
+pub fn resample_stereo_sample(stereo: &[(f32, f32)], pos: f64, ratio: f64) -> (f32, f32) {
+    if ratio <= 1.05 {
+        let idx = (pos.floor() as usize).min(stereo.len().saturating_sub(2));
+        let t = (pos - idx as f64) as f32;
+        let (l0, r0) = stereo[idx];
+        let (l1, r1) = stereo[idx + 1];
+        return (l0 + (l1 - l0) * t, r0 + (r1 - r0) * t);
+    }
+    let radius = ratio.ceil() as isize;
+    let center = pos.floor() as isize;
+    let max_idx = (stereo.len() - 1) as isize;
+    let mut sum_l = 0.0f64;
+    let mut sum_r = 0.0f64;
+    let mut w_sum = 0.0f64;
+    let inv_radius = 1.0 / ratio;
+    for k in (center - radius)..=(center + radius) {
+        if k < 0 || k > max_idx {
+            continue;
+        }
+        let d = (k as f64 - pos).abs() * inv_radius;
+        if d < 1.0 {
+            // Raised-cosine (Hann) low-pass kernel with cutoff matched to target Nyquist.
+            let w = 0.5 * (1.0 + (std::f64::consts::PI * d).cos());
+            let (sl, sr) = stereo[k as usize];
+            sum_l += f64::from(sl) * w;
+            sum_r += f64::from(sr) * w;
+            w_sum += w;
+        }
+    }
+    if w_sum > 1e-9 {
+        ((sum_l / w_sum) as f32, (sum_r / w_sum) as f32)
+    } else {
+        let idx = (pos.round() as usize).min(stereo.len() - 1);
+        stereo[idx]
+    }
+}
 
 #[cfg(windows)]
 mod wasapi {
@@ -48,6 +93,8 @@ mod wasapi {
         prev_r: f32,
         has_prev: bool,
         frac_pos: f64,
+        /// Reusable scratch buffer to avoid per-packet heap allocations on non-48kHz endpoints.
+        scratch: Vec<(f32, f32)>,
     }
 
     impl Default for ResampleState {
@@ -57,6 +104,7 @@ mod wasapi {
                 prev_r: 0.0,
                 has_prev: false,
                 frac_pos: 0.0,
+                scratch: Vec::new(),
             }
         }
     }
@@ -286,7 +334,12 @@ mod wasapi {
                         }
                     } else {
                         // Continuous linear resampling from native rate (e.g. 44.1kHz / 96kHz) -> 48kHz
-                        let mut stereo: Vec<(f32, f32)> = Vec::with_capacity(frame_count + 1);
+                        // Reuses `rs.scratch` to keep the real-time WASAPI capture thread allocation-free.
+                        let mut stereo = std::mem::take(&mut rs.scratch);
+                        stereo.clear();
+                        if stereo.capacity() < frame_count + 1 {
+                            stereo.reserve(frame_count + 1 - stereo.capacity());
+                        }
                         if rs.has_prev {
                             stereo.push((rs.prev_l, rs.prev_r));
                         }
@@ -321,12 +374,9 @@ mod wasapi {
                             let mut pos = start_offset + rs.frac_pos;
                             let limit = (stereo.len() - 1) as f64;
                             while pos < limit {
-                                let idx = pos.floor() as usize;
-                                let t = (pos - idx as f64) as f32;
-                                let (l0, r0) = stereo[idx];
-                                let (l1, r1) = stereo[idx + 1];
-                                out.push(f32_to_i16(l0 + (l1 - l0) * t));
-                                out.push(f32_to_i16(r0 + (r1 - r0) * t));
+                                let (l, r) = super::resample_stereo_sample(&stereo, pos, ratio);
+                                out.push(f32_to_i16(l));
+                                out.push(f32_to_i16(r));
                                 pos += ratio;
                             }
                             rs.frac_pos = pos - limit;
@@ -339,6 +389,7 @@ mod wasapi {
                             rs.prev_r = r;
                             rs.has_prev = true;
                         }
+                        rs.scratch = stereo;
                     }
                     self.capture.ReleaseBuffer(frames)?;
                 }
@@ -591,3 +642,58 @@ mod wasapi {
 
 #[cfg(windows)]
 pub use wasapi::{LocalSpeakerMuteGuard, WasapiLoopback, WasapiMicCapture, WasapiPlayer};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anti_aliasing_downsampler_attenuates_ultrasonic_tone_on_192khz_to_48khz() {
+        // 48 kHz ultrasonic tone sampled at 192 kHz (alias frequency for 48 kHz target = DC/0Hz under raw decimation).
+        let src_rate = 192_000.0f64;
+        let ratio = src_rate / f64::from(AUDIO_SAMPLE_RATE); // 4.0
+        let n = 4096usize;
+        let ultrasonic: Vec<(f32, f32)> = (0..n)
+            .map(|i| {
+                let s = ((i as f64 * 48_000.0 * std::f64::consts::TAU / src_rate).sin()) as f32;
+                (s, s)
+            })
+            .collect();
+        let mut energy = 0.0f64;
+        let mut count = 0usize;
+        let mut pos = 8.0f64;
+        while pos < (n - 8) as f64 {
+            let (l, _) = resample_stereo_sample(&ultrasonic, pos, ratio);
+            energy += f64::from(l) * f64::from(l);
+            count += 1;
+            pos += ratio;
+        }
+        let rms = (energy / count as f64).sqrt();
+        assert!(
+            rms < 0.15,
+            "anti-aliased 192->48kHz downsampler must strongly attenuate 48kHz ultrasonic alias, got rms={rms:.3}"
+        );
+
+        // Verify 1 kHz in-band signal is preserved cleanly.
+        let inband: Vec<(f32, f32)> = (0..n)
+            .map(|i| {
+                let s = ((i as f64 * 1_000.0 * std::f64::consts::TAU / src_rate).sin()) as f32;
+                (s, s)
+            })
+            .collect();
+        let mut ib_energy = 0.0f64;
+        let mut ib_count = 0usize;
+        let mut pos = 8.0f64;
+        while pos < (n - 8) as f64 {
+            let (l, _) = resample_stereo_sample(&inband, pos, ratio);
+            ib_energy += f64::from(l) * f64::from(l);
+            ib_count += 1;
+            pos += ratio;
+        }
+        let ib_rms = (ib_energy / ib_count as f64).sqrt();
+        assert!(
+            ib_rms > 0.65,
+            "1kHz in-band tone must pass through cleanly, got rms={ib_rms:.3}"
+        );
+    }
+}

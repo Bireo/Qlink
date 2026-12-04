@@ -219,16 +219,20 @@ impl MicroPacer {
         }
     }
 
-    /// Computes pacing dispersion span scaled to wire bitrate (2..12ms for P-frames, 4..28ms for large IDRs)
-    /// so 2560x1600/4K keyframes never burst at 200+ Mbps and overflow WAN/Wi-Fi/Relay UDP queues,
-    /// while staying tightly bounded so high-FPS frames never pile up.
+    /// Computes pacing dispersion span scaled to wire bitrate.
+    ///
+    /// The upper bound is a *latency* budget, not a throughput cap: a frame may never be
+    /// compressed into less wire time than the link needs to carry it, or every router /
+    /// Wi-Fi / relay queue on the path overflows at once (which is what made large IDRs
+    /// arrive incomplete and trigger an IDR storm). Keyframes may use up to 220 ms; the
+    /// receiver's `KEYFRAME_EXPIRE` is 320 ms, leaving >=100 ms for RTT and reassembly.
     pub fn compute_spread_window(total_bytes: usize, wire_kbps: u32, is_keyframe: bool) -> Duration {
         let target_bps = (wire_kbps.max(1_000) as f64) * 1000.0 * 1.25;
         let raw_ms = (total_bytes as f64 * 8.0) / target_bps * 1000.0;
         let clamped_ms = if is_keyframe {
-            raw_ms.clamp(4.0, 28.0)
+            raw_ms.clamp(4.0, 220.0)
         } else {
-            raw_ms.clamp(2.0, 12.0)
+            raw_ms.clamp(2.0, 16.0)
         };
         Duration::from_secs_f64(clamped_ms / 1000.0)
     }
@@ -310,6 +314,14 @@ impl MicroPacer {
                             break;
                         }
                     }
+                    // If protected keyframes at the head prevented evicting enough room, drop the
+                    // incoming P-frame rather than letting the queue blow past MAX_PACED_QUEUE_SHARDS
+                    // and inflate tail latency behind an in-flight IDR.
+                    if !is_keyframe && st.paced_queue.len() + shards.len() > MAX_PACED_QUEUE_SHARDS {
+                        st.stats.dropped_queue_overflow += shards.len() as u64;
+                        cv.notify_one();
+                        return;
+                    }
                 }
 
                 let mut last_ts = base;
@@ -377,12 +389,15 @@ impl MicroPacer {
 
     pub fn stats(&self) -> PacerStats {
         let (lock, _) = &*self.shared;
-        lock.lock().unwrap().stats
+        lock.lock().unwrap_or_else(|e| e.into_inner()).stats
     }
 
     pub fn cached_frames(&self) -> usize {
         let (lock, _) = &*self.shared;
-        lock.lock().unwrap().retransmit_ring.frame_count()
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retransmit_ring
+            .frame_count()
     }
 }
 
@@ -677,5 +692,25 @@ mod tests {
         );
         assert_eq!(pacer.cached_frames(), 1, "LAN bypass still populates RetransmitRing");
         assert_eq!(pacer.stats().lan_bypass_frames, 1);
+    }
+
+    #[test]
+    fn pframe_overflow_behind_protected_keyframe_never_exceeds_queue_cap() {
+        let pacer = MicroPacer::new(Arc::new(|_| {}));
+        // Enqueue two large keyframes at slow wire speed so paced_queue stays full with protected keyframes.
+        let kf1: Vec<Bytes> = (0..300u16).map(|i| Bytes::from(vec![(i & 0xFF) as u8; 1100])).collect();
+        let kf2: Vec<Bytes> = (0..220u16).map(|i| Bytes::from(vec![(i & 0xFF) as u8; 1100])).collect();
+        pacer.enqueue_frame(1, true, kf1, 2_000, 120.0, false);
+        pacer.enqueue_frame(2, true, kf2, 2_000, 120.0, false);
+        // Flood incoming P-frames while protected keyframes occupy the head of the queue.
+        for fid in 3..=12u32 {
+            let pf: Vec<Bytes> = (0..40u8).map(|i| Bytes::from(vec![i; 1100])).collect();
+            pacer.enqueue_frame(fid, false, pf, 2_000, 120.0, false);
+        }
+        let stats = pacer.stats();
+        assert!(
+            stats.dropped_queue_overflow > 0,
+            "incoming P-frames must be dropped when protected keyframes saturate MAX_PACED_QUEUE_SHARDS"
+        );
     }
 }

@@ -34,3 +34,19 @@ fn dropped_frame_blocks_dependents_until_keyframe_is_actually_queued() {
     assert_eq!(rx.try_recv().unwrap(), 5);
     assert!(gate.submit(&tx, 6, false));
 }
+
+#[test]
+fn governor_fps_decision_maps_to_target_fps() {
+    use qlink_media::governor::map_fps_decision;
+    // Some(Some(x)) -> step to x; Some(None) -> restore to the user ceiling; None -> no change.
+    assert_eq!(map_fps_decision(Some(Some(60)), 144, 144), Some(60));
+    assert_eq!(map_fps_decision(Some(None), 60, 144), Some(144));
+    assert_eq!(map_fps_decision(None, 60, 144), None);
+    // Never let a ladder step exceed the user's ceiling or fall below the floor.
+    assert_eq!(map_fps_decision(Some(Some(240)), 60, 144), Some(144));
+    assert_eq!(map_fps_decision(Some(Some(3)), 60, 144), Some(15));
+    // Restoring to a ceiling we are already at is a no-op (no needless encoder rebuild).
+    assert_eq!(map_fps_decision(Some(None), 144, 144), None);
+    // The ceiling itself is clamped to the supported 15..=144 range.
+    assert_eq!(map_fps_decision(Some(Some(200)), 60, 200), Some(144));
+}

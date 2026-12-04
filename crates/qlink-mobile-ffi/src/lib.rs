@@ -667,6 +667,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             hevc_444_decode: false,
                             requested_role: qlink_proto::control::SessionRole::Controller as i32,
                             sender_name: "mobile-viewer".into(),
+                            supports_opus_audio: true,
                         }))
                         .await;
                 });
@@ -816,6 +817,11 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let mut last_capture_mode = "DXGI".to_string();
             let mut last_codec_name = "H264".to_string();
             let mut auth_rejected = false;
+            let mut audio_jb = qlink_media::audio_jitter::AudioJitterBuffer::new();
+            let mut opus_dec = qlink_media::audio::OpusStereoDecoder::new().ok();
+            let mut opus_fec = qlink_media::audio::AudioXorFecDecoder::new();
+            let mut last_audio_arrival: Option<(Instant, u32)> = None;
+            let mut audio_jitter_ms = 0.0f64;
 
             loop {
                 tokio::select! {
@@ -961,25 +967,93 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     a = audio_rx.recv() => {
                         let Some(pkt) = a else { continue };
                         total_rx_bytes = total_rx_bytes.saturating_add(pkt.payload.len() as u64);
-                        if pkt.kind == MEDIA_AUDIO_ADPCM {
-                            if let Some(pcm) = decode_stereo_adpcm(&pkt.payload) {
+                        let now = Instant::now();
+                        if pkt.kind == qlink_proto::media::MEDIA_AUDIO_OPUS_FEC {
+                            if let Some((rec_seq, rec_payload)) = opus_fec.push_parity(&pkt.payload) {
+                                if let Some(pcm) = opus_dec.as_mut().and_then(|d| d.decode_packet(&rec_payload)) {
+                                    let playable = audio_jb.push(rec_seq, pcm, now);
+                                    if !playable.is_empty() {
+                                        with_live_cb(&task_cb, |cb| {
+                                            if let Some(f) = cb.on_audio_pcm {
+                                                for chunk in &playable {
+                                                    unsafe {
+                                                        f(cb.user_data, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, chunk.as_ptr(), chunk.len());
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if pkt.kind == qlink_proto::media::MEDIA_AUDIO_OPUS || pkt.kind == MEDIA_AUDIO_ADPCM {
+                            if let Some((prev_at, prev_ts)) = last_audio_arrival {
+                                let arrival_ms = now.saturating_duration_since(prev_at).as_secs_f64() * 1000.0;
+                                let ts_ms = f64::from(pkt.timestamp_48k.wrapping_sub(prev_ts)) / 48.0;
+                                let dev = (arrival_ms - ts_ms).abs();
+                                if dev < 500.0 {
+                                    audio_jitter_ms = audio_jitter_ms * 0.9 + dev * 0.1;
+                                    audio_jb.set_jitter(audio_jitter_ms as f32);
+                                }
+                            }
+                            last_audio_arrival = Some((now, pkt.timestamp_48k));
+                            let mut decoded_frames: Vec<(u32, Vec<i16>)> = Vec::with_capacity(2);
+                            if pkt.kind == qlink_proto::media::MEDIA_AUDIO_OPUS {
+                                if let Some((rec_seq, rec_payload)) = opus_fec.push_data(pkt.seq, &pkt.payload) {
+                                    if let Some(rec_pcm) = opus_dec.as_mut().and_then(|d| d.decode_packet(&rec_payload)) {
+                                        decoded_frames.push((rec_seq, rec_pcm));
+                                    }
+                                }
+                                if let Some(pcm) = opus_dec.as_mut().and_then(|d| d.decode_packet(&pkt.payload)) {
+                                    decoded_frames.push((pkt.seq, pcm));
+                                }
+                            } else if let Some(pcm) = decode_stereo_adpcm(&pkt.payload) {
+                                decoded_frames.push((pkt.seq, pcm));
+                            }
+                            for (seq, pcm) in decoded_frames {
+                                let playable = audio_jb.push(seq, pcm, now);
+                                if !playable.is_empty() {
+                                    with_live_cb(&task_cb, |cb| {
+                                        if let Some(f) = cb.on_audio_pcm {
+                                            for chunk in &playable {
+                                                unsafe {
+                                                    f(
+                                                        cb.user_data,
+                                                        AUDIO_SAMPLE_RATE,
+                                                        AUDIO_CHANNELS,
+                                                        chunk.as_ptr(),
+                                                        chunk.len(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    _ = stats_tick.tick() => {
+                        if audio_jb.buffered() > 0 {
+                            let playable = audio_jb.drain_ready(Instant::now());
+                            if !playable.is_empty() {
                                 with_live_cb(&task_cb, |cb| {
                                     if let Some(f) = cb.on_audio_pcm {
-                                        unsafe {
-                                            f(
-                                                cb.user_data,
-                                                AUDIO_SAMPLE_RATE,
-                                                AUDIO_CHANNELS,
-                                                pcm.as_ptr(),
-                                                pcm.len(),
-                                            );
+                                        for chunk in &playable {
+                                            unsafe {
+                                                f(
+                                                    cb.user_data,
+                                                    AUDIO_SAMPLE_RATE,
+                                                    AUDIO_CHANNELS,
+                                                    chunk.as_ptr(),
+                                                    chunk.len(),
+                                                );
+                                            }
                                         }
                                     }
                                 });
                             }
                         }
-                    }
-                    _ = stats_tick.tick() => {
                         let secs = last_stats.elapsed().as_secs_f32();
                         if secs >= 0.45 {
                             if connected_at.elapsed() >= Duration::from_secs(15) {

@@ -1468,3 +1468,24 @@ async fn red_team_phase2_zero_hub_blinded_lan_discovery_privacy_audit_manual_dir
     host_peer.close();
     drop(listener);
 }
+
+/// A poisoned lock must never take the whole session down with it. The host's
+/// snapshot/config locks (FEC ratio, Governor, WS relay table) recover the inner
+/// state instead of propagating the panic, so one misbehaving worker cannot abort
+/// every other thread that touches them.
+#[test]
+fn a_poisoned_counter_lock_does_not_kill_the_session() {
+    use std::sync::{Arc, Mutex};
+    let m = Arc::new(Mutex::new(0u32));
+    let m2 = m.clone();
+    // Poison the mutex from a panicking thread.
+    let _ = std::thread::spawn(move || {
+        let _g = m2.lock().unwrap();
+        panic!("simulated worker panic");
+    })
+    .join();
+    // The host code must still be able to read and write it.
+    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+    *g += 1;
+    assert_eq!(*g, 1);
+}

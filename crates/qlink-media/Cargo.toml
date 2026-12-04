@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 bytes.workspace = true
+mousiki.workspace = true
 qlink-proto.workspace = true
 reed-solomon-simd.workspace = true
 tokio.workspace = true

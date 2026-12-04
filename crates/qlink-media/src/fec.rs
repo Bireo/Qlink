@@ -114,19 +114,35 @@ pub fn encode_frame_v2_with_mtu(
         return Err(format!("frame too large for FEC ({k}+{m} shards)"));
     }
 
-    let mut data_shards = Vec::with_capacity(k);
+    // Zero-copy slice borrowing for all full shards: avoids `k` heap allocations and
+    // intermediate copies per frame (huge savings at 60-144 FPS, especially on LAN `m == 0`).
+    let mut tail_pad: Vec<u8> = Vec::new();
+    let mut data_slices: Vec<&[u8]> = Vec::with_capacity(k);
     for i in 0..k {
         let start = i * shard_len;
         let end = (start + shard_len).min(frame.len());
-        let mut shard = vec![0u8; shard_len];
-        if start < frame.len() {
-            shard[..end - start].copy_from_slice(&frame[start..end]);
+        if end.saturating_sub(start) == shard_len {
+            data_slices.push(&frame[start..end]);
+        } else {
+            tail_pad.clear();
+            tail_pad.resize(shard_len, 0);
+            if start < frame.len() {
+                tail_pad[..end - start].copy_from_slice(&frame[start..end]);
+            }
+            // Push placeholder; replaced with `&tail_pad[..]` right after loop (only last shard can be short).
+            data_slices.push(&[]);
         }
-        data_shards.push(shard);
+    }
+    if !tail_pad.is_empty() {
+        if let Some(slot) = data_slices.last_mut() {
+            if slot.is_empty() {
+                *slot = tail_pad.as_slice();
+            }
+        }
     }
 
     let parity_shards = if m > 0 {
-        reed_solomon_simd::encode(k, m, &data_shards)
+        reed_solomon_simd::encode(k, m, data_slices.iter().copied())
             .map_err(|e| format!("RS-FEC encode failed (k={k}, m={m}, len={shard_len}): {e}"))?
     } else {
         Vec::new()
@@ -137,7 +153,12 @@ pub fn encode_frame_v2_with_mtu(
         | (if v2.protocol_v2 { v2.extra_flags } else { 0 });
 
     let mut out = Vec::with_capacity(k + m);
-    for (idx, shard) in data_shards.iter().chain(parity_shards.iter()).enumerate() {
+    for (idx, shard) in data_slices
+        .iter()
+        .copied()
+        .chain(parity_shards.iter().map(Vec::as_slice))
+        .enumerate()
+    {
         let header = VideoShardHeader {
             codec: meta.codec,
             flags,
@@ -417,9 +438,10 @@ impl FecDecoder {
         if k == 0 || k + m > MAX_TOTAL_SHARDS || idx >= k + m || payload.is_empty() {
             return out;
         }
-        // Ignore frames we already delivered or superseded.
+        // Ignore frames we already delivered or superseded (u32 wrap-safe half-range comparison).
         if let Some(last) = self.last_completed_frame {
-            if hdr.frame_id <= last {
+            let delta = hdr.frame_id.wrapping_sub(last);
+            if delta == 0 || delta >= 0x8000_0000 {
                 return out;
             }
         }
@@ -557,6 +579,12 @@ impl FecDecoder {
         let newest_deferred = self.deferred_p_frames.keys().next_back().copied();
         let grace = self.reorder_grace;
         let kf_expire = self.keyframe_expire_limit();
+        // A keyframe is paced out at wire rate and may legitimately occupy the chain for up to
+        // `KEYFRAME_EXPIRE`. While it is still assembling, every P-frame behind it is unusable
+        // anyway, so their loss budget must NOT collapse to the short reorder grace just because
+        // a newer frame already completed -- that premature break would discard all deferred
+        // P-frames and turn a slow-but-healthy keyframe into an IDR storm.
+        let keyframe_in_flight = self.pending.values().any(|a| a.meta.is_keyframe());
         let expired: Vec<(u32, bool)> = self
             .pending
             .iter()
@@ -564,7 +592,7 @@ impl FecDecoder {
                 let is_kf = a.meta.is_keyframe();
                 let limit = if is_kf {
                     kf_expire
-                } else if newest_deferred.is_some_and(|d| d > id) {
+                } else if !keyframe_in_flight && newest_deferred.is_some_and(|d| d > id) {
                     self.pframe_effective_grace(a)
                 } else {
                     FRAME_EXPIRE

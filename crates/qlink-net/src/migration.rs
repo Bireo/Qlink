@@ -53,6 +53,26 @@ impl Default for PathMigrationConfig {
     }
 }
 
+impl PathMigrationConfig {
+    /// LAN-specific profile: a Wi-Fi channel scan, DFS radar check or roaming event can
+    /// silence a perfectly healthy link for 400-800 ms. Flipping to Relay on that costs
+    /// 100-300 ms of latency for the whole re-probe window, so wait longer before the
+    /// unilateral rescue and re-probe the direct path much sooner.
+    pub fn lan() -> Self {
+        Self {
+            probe_schedule: [
+                Duration::from_secs(3),
+                Duration::from_secs(10),
+                Duration::from_secs(30),
+            ],
+            required_consecutive_wins: 3,
+            dual_send_overlap: Duration::from_millis(200),
+            blackhole_rescue_after: Duration::from_millis(1_200),
+            make_before_break_after: Duration::from_millis(3_000),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MigrationAction {
     None,
@@ -96,6 +116,13 @@ impl PathMigrationController {
 
     pub fn config(&self) -> &PathMigrationConfig {
         &self.cfg
+    }
+
+    /// Swaps the timing profile in place, e.g. once the route is known to be `LanDirect`.
+    /// Resets the probe cadence so the new schedule applies from the start.
+    pub fn set_config(&mut self, cfg: PathMigrationConfig) {
+        self.cfg = cfg;
+        self.probe_attempt = 0;
     }
 
     /// Returns the next background Relay -> P2P probe interval (`10s -> 30s -> 60s`) and advances schedule.
@@ -342,5 +369,39 @@ mod tests {
             ctrl.evaluate_health(&mux),
             MigrationAction::TriggerMakeBeforeBreakReconnect { .. }
         ));
+    }
+
+    #[test]
+    fn lan_profile_waits_longer_before_flipping_to_relay() {
+        let lan = PathMigrationConfig::lan();
+        assert_eq!(lan.blackhole_rescue_after, Duration::from_millis(1_200));
+        assert_eq!(
+            PathMigrationConfig::default().blackhole_rescue_after,
+            Duration::from_millis(400)
+        );
+        assert_eq!(lan.probe_schedule[0], Duration::from_secs(3));
+    }
+
+    #[test]
+    fn lan_profile_reprobes_the_direct_path_sooner() {
+        let mut ctrl = PathMigrationController::new(PathMigrationConfig::lan());
+        assert_eq!(ctrl.next_probe_interval(), Duration::from_secs(3));
+        assert_eq!(ctrl.next_probe_interval(), Duration::from_secs(10));
+        assert_eq!(ctrl.next_probe_interval(), Duration::from_secs(30));
+        // Saturated at the last entry; must never panic.
+        assert_eq!(ctrl.next_probe_interval(), Duration::from_secs(30));
+
+        let mut wan = PathMigrationController::new(PathMigrationConfig::default());
+        assert_eq!(wan.next_probe_interval(), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn switching_to_the_lan_profile_takes_effect_immediately() {
+        let mut ctrl = PathMigrationController::new(PathMigrationConfig::default());
+        assert_eq!(ctrl.config().blackhole_rescue_after, Duration::from_millis(400));
+        ctrl.set_config(PathMigrationConfig::lan());
+        assert_eq!(ctrl.config().blackhole_rescue_after, Duration::from_millis(1_200));
+        // The new cadence restarts from the first entry.
+        assert_eq!(ctrl.next_probe_interval(), Duration::from_secs(3));
     }
 }

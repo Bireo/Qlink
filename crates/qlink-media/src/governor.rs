@@ -339,6 +339,20 @@ impl Governor {
     }
 }
 
+/// Maps a `GovernorDecision::fps` onto a concrete target frame rate.
+/// `None` means "no change"; `Some(None)` means "restore the user's ceiling".
+pub fn map_fps_decision(
+    decision: Option<Option<u32>>,
+    current_fps: u32,
+    ceiling_fps: u32,
+) -> Option<u32> {
+    let ceiling = ceiling_fps.clamp(15, 144);
+    match decision? {
+        Some(step) => Some(step.clamp(15, ceiling)),
+        None => Some(ceiling).filter(|&c| c != current_fps),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

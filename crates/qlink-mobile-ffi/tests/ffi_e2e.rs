@@ -203,17 +203,15 @@ async fn c_abi_mobile_client_connects_receives_video_audio_and_sends_text() {
         assert!(sink.video_bytes.load(Ordering::Acquire) >= fake_h264.len());
         assert!(sink.audio_samples.load(Ordering::Acquire) >= AUDIO_FRAME_SAMPLES * 2);
 
-        // 4) Phase 3A.2: Host -> Mobile HEVC (codec = 2) RS-FEC keyframe passthrough!
+        // 4) H.264-only mobile safety guard (41a3877): any transient HEVC (codec = 2) frame
+        //    must be safely ignored without reaching native H.264 decoders!
         let fake_hevc = vec![
             0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, // VPS
             0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, // SPS
             0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1, 0x72, // PPS
             0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0xBB, // IDR_W_RADL
         ];
-        for _ in 0..40 {
-            if sink.hevc_frames.load(Ordering::Acquire) >= 1 {
-                break;
-            }
+        for _ in 0..5 {
             host_peer
                 .send_video_frame(
                     &fake_hevc,
@@ -227,13 +225,40 @@ async fn c_abi_mobile_client_connects_receives_video_audio_and_sends_text() {
                     },
                 )
                 .unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(
+            sink.hevc_frames.load(Ordering::Acquire),
+            0,
+            "Mobile FFI must drop transient HEVC frames to avoid H.264 decoder freezes"
+        );
+        assert_eq!(sink.last_codec.load(Ordering::Acquire), 1);
+
+        // 5) Host -> Mobile 96kbps Opus (`0x20`) audio -> decoded PCM callback!
+        let mut opus_enc = qlink_media::audio::OpusStereoEncoder::new().unwrap();
+        let opus_pkt = opus_enc.encode_packet(&pcm).unwrap();
+        let before_opus_samples = sink.audio_samples.load(Ordering::Acquire);
+        for step in 0..30u32 {
+            if sink.audio_samples.load(Ordering::Acquire)
+                >= before_opus_samples + AUDIO_FRAME_SAMPLES * 2
+            {
+                break;
+            }
+            host_peer
+                .send_audio_packet(
+                    qlink_proto::media::MEDIA_AUDIO_OPUS,
+                    2 + step,
+                    48_000 + (step + 1) * AUDIO_FRAME_SAMPLES as u32,
+                    &opus_pkt,
+                )
+                .unwrap();
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(
-            sink.hevc_frames.load(Ordering::Acquire) >= 1,
-            "Mobile FFI must receive HEVC (codec=2) video frames cleanly"
+            sink.audio_samples.load(Ordering::Acquire)
+                >= before_opus_samples + AUDIO_FRAME_SAMPLES * 2,
+            "Mobile FFI must decode 96kbps Opus (0x20) audio into PCM"
         );
-        assert_eq!(sink.last_codec.load(Ordering::Acquire), 2);
 
         qlink_client_destroy(client);
     }
@@ -242,7 +267,7 @@ async fn c_abi_mobile_client_connects_receives_video_audio_and_sends_text() {
 }
 
 #[tokio::test]
-async fn phase3a_mobile_ffi_hello_advertises_hevc_and_h264() {
+async fn mobile_ffi_hello_advertises_h264_only_and_opus_audio() {
     let (bound, _hub) = start_hub(HubArgs {
         ws_bind: "127.0.0.1:0".parse().unwrap(),
         stun_bind: "127.0.0.1:0".parse().unwrap(),
@@ -315,15 +340,15 @@ async fn phase3a_mobile_ffi_hello_advertises_hevc_and_h264() {
         .unwrap()
         .expect("mobile FFI must send Hello on connect");
 
-        assert!(
-            hello.codecs.contains(&(qlink_proto::control::VideoCodec::H265 as i32)),
-            "Mobile Hello must advertise HEVC: {:?}",
+        assert_eq!(
+            hello.codecs,
+            vec![qlink_proto::control::VideoCodec::H264 as i32],
+            "Mobile Hello must advertise H264-only to prevent mobile H.265 decoder freezes: {:?}",
             hello.codecs
         );
         assert!(
-            hello.codecs.contains(&(qlink_proto::control::VideoCodec::H264 as i32)),
-            "Mobile Hello must advertise H264 fallback: {:?}",
-            hello.codecs
+            hello.supports_opus_audio,
+            "Mobile Hello must advertise Opus (0x20) audio support"
         );
         assert!(
             !hello.supports_hw_cursor_passthrough,

@@ -712,6 +712,10 @@ impl ViewerSession {
         let fb_tx = out_tx.clone();
         let dg_latency = latency.clone();
         let dg_mux = mux_handle.clone();
+        // LAN links deserve a more patient blackhole profile: a Wi-Fi channel scan, DFS radar
+        // check or roaming event can silence a healthy link for 400-800 ms, and flipping to
+        // Relay on that costs 100-300 ms of latency for the whole re-probe window.
+        let dg_route_is_lan = won.route == RouteKind::LanDirect;
         tokio::spawn(async move {
             // File-transfer workers install no media pipeline: no FEC reassembly, no IDR
             // requests, no blackhole watchdog. The QUIC connection solely carries tool streams.
@@ -721,6 +725,9 @@ impl ViewerSession {
             let mut decoder = FecDecoder::new();
             decoder.set_rtt_ms(dg_conn.rtt().as_secs_f64() * 1000.0);
             let mut migration_ctrl = PathMigrationController::new(PathMigrationConfig::default());
+            if dg_route_is_lan {
+                migration_ctrl.set_config(PathMigrationConfig::lan());
+            }
             let mono_origin = Instant::now();
             let mut tick = tokio::time::interval(Duration::from_millis(10));
             let mut last_fb = Instant::now();
