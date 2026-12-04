@@ -115,23 +115,22 @@ fn compute_backlog_limit(
             .max((kbps as usize).saturating_mul(32) / 8)
             .min(768 * 1024)
     } else {
-        // 30 ms of wire bitrate absorbs VBR frames while keeping non-LAN queuing tightly bounded.
-        let dynamic_30ms = ((kbps as usize).saturating_mul(30) / 8).clamp(96 * 1024, 256 * 1024);
+        // Tight 15 ms wire-rate backlog budget (floor 24 KiB instead of 96 KiB!) so a 4-6 Mbps
+        // P2P link never permanently queues 130-250ms of stale datagrams inside Quinn's send buffer.
+        let dynamic_15ms = ((kbps as usize).saturating_mul(15) / 8).clamp(24 * 1024, 160 * 1024);
         match route {
-            // Relay shares WAN/ECS bottleneck: keep send queue strictly bounded (<=96 KB)
-            // so bufferbloat can NEVER snowball into multi-second latency spikes!
-            RouteKind::RelayBackup => dynamic_30ms.min(96 * 1024),
-            _ if hotspot_link => dynamic_30ms.min(144 * 1024),
-            _ => dynamic_30ms,
+            RouteKind::RelayBackup => dynamic_15ms.min(64 * 1024),
+            _ if hotspot_link => dynamic_15ms.min(96 * 1024),
+            _ => dynamic_15ms,
         }
     };
     let fps_clamped = fps.clamp(15, 144) as u64;
-    let grace = Duration::from_millis(((2000 / fps_clamped).clamp(25, 80)) as u64);
+    let grace = Duration::from_millis(((2000 / fps_clamped).clamp(25, 60)) as u64);
     let max_cap = match route {
-        RouteKind::RelayBackup => 160 * 1024,
+        RouteKind::RelayBackup => 128 * 1024,
         RouteKind::LanDirect => 1024 * 1024,
-        _ if hotspot_link => 224 * 1024,
-        _ => 320 * 1024,
+        _ if hotspot_link => 160 * 1024,
+        _ => 192 * 1024,
     };
     if let Some((idr_at, idr_bytes)) = last_idr {
         if now.saturating_duration_since(idr_at) <= grace {
@@ -161,12 +160,16 @@ impl HostAudioSender {
             timestamp_48k,
         };
         let encoded = hdr.encode(payload);
-        if let Some(tx) = self.stream_tx.lock().ok().and_then(|g| g.clone()) {
-            // Non-blocking try_send into bounded 16-frame (~320ms) high-priority stream queue;
-            // if stream closed, fall back transparently to QUIC datagram.
-            match tx.try_send(encoded.clone()) {
-                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => return Ok(()),
-                Err(mpsc::error::TrySendError::Closed(_)) => {}
+        // Opus (0x20) + 0-RTT XOR-FEC (0x28) travel over zero-HOL QUIC Datagrams so audio never
+        // competes with video in BBR's reliable stream window; legacy ADPCM keeps STREAM_AUDIO_V2.
+        let prefer_dgram = kind == qlink_proto::media::MEDIA_AUDIO_OPUS
+            || kind == qlink_proto::media::MEDIA_AUDIO_OPUS_FEC;
+        if !prefer_dgram {
+            if let Some(tx) = self.stream_tx.lock().ok().and_then(|g| g.clone()) {
+                match tx.try_send(encoded.clone()) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => return Ok(()),
+                    Err(mpsc::error::TrySendError::Closed(_)) => {}
+                }
             }
         }
         self.conn.send_datagram(encoded)?;
@@ -224,7 +227,7 @@ impl HostVideoSender {
     ///
     /// Includes a short post-IDR grace allowance (`<= 2` frame intervals) sized to the IDR just sent,
     /// eliminating the self-oscillating "IDR fills backlog -> P1 dropped -> immediate new IDR" storm!
-    fn backlog_limit(&self) -> usize {
+    pub fn backlog_limit(&self) -> usize {
         let kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
         let fps = self.pacing_fps.load(AtomicOrdering::Relaxed);
         let last_idr = self.last_idr_state.lock().ok().and_then(|g| *g);
@@ -257,10 +260,8 @@ impl HostVideoSender {
             1024 * 1024
         } else {
             limit
-                .saturating_mul(3)
-                .checked_div(2)
-                .unwrap_or(limit)
-                .clamp(128 * 1024, 320 * 1024)
+                .saturating_mul(2)
+                .clamp(48 * 1024, 192 * 1024)
         };
         if (!meta.keyframe && queued > limit) || (meta.keyframe && queued > keyframe_limit) {
             return Ok(0);
@@ -296,16 +297,19 @@ impl HostVideoSender {
         // On non-LAN P2P links, always route the first 2.5s through MicroPacer with a smooth
         // ramp-up cap (3.5 Mbps -> target bitrate) so initial IDR + FEC frames never flood
         // home-router / 5G uplink buffers into a 1000ms+ startup latency spike!
-        let startup_pacing = self.route != RouteKind::LanDirect && elapsed_ms < 2500;
-        // LAN direct: fast-path frames <= 64 shards (~72-88 KiB) with cooperative yields; giant 2K/4K
-        // LAN IDRs (> 64 shards) and ALL non-LAN P2P/IPv6/Relay frames go through smooth wire-rate
-        // MicroPacer so routers & Wi-Fi/ISP UDP rings never suffer 200+ Mbps micro-bursts!
-        let low_rtt_direct = self.route == RouteKind::LanDirect && count <= 64;
+        let is_relay = self.route == RouteKind::RelayBackup;
+        let startup_pacing = self.route != RouteKind::LanDirect && elapsed_ms < 800;
+        // Fast zero-sleep path:
+        // - LAN direct up to 256 shards (~300 KiB) so 2K/4K LAN IDRs never stall in pacer;
+        // - Direct P2P small P-frames (<= 16 shards, ~18 KiB) so P2P interactive latency drops to ~40ms!
+        let low_rtt_direct = (self.route == RouteKind::LanDirect && count <= 256)
+            || (!is_relay && !self.hotspot_link && !startup_pacing && !meta.keyframe && count <= 16);
         let raw_wire_kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
         let wire_kbps = if startup_pacing {
-            let progress = (elapsed_ms as f32 / 2500.0).clamp(0.0, 1.0);
-            let ramp_cap = (3_500.0 + progress * (raw_wire_kbps.saturating_sub(3_500) as f32)) as u32;
-            raw_wire_kbps.min(ramp_cap.max(2_500))
+            let progress = (elapsed_ms as f32 / 800.0).clamp(0.0, 1.0);
+            let floor = if is_relay { 3_500.0 } else { 6_000.0 };
+            let ramp_cap = (floor + progress * (raw_wire_kbps.saturating_sub(floor as u32) as f32)) as u32;
+            raw_wire_kbps.min(ramp_cap.max(floor as u32))
         } else {
             raw_wire_kbps
         };
@@ -327,14 +331,15 @@ impl HostVideoSender {
                 }
             }
         } else {
-            // Cross-network P2P / Hotspot / Relay: offload smooth 2..6ms pacing to dedicated OS Micro-Pacer thread!
-            self.pacer.enqueue_frame(
+            // Cross-network P2P big frames / Hotspot / Relay: route-aware MicroPacer dispersion.
+            self.pacer.enqueue_frame_routed(
                 meta.frame_id,
                 meta.keyframe,
                 shards,
                 wire_kbps,
                 rtt_ms,
-                false,
+                self.route == RouteKind::LanDirect,
+                is_relay,
             );
         }
 

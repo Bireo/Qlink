@@ -1248,12 +1248,11 @@ async fn serve_peer(
             if dropping && !ready.keyframe {
                 continue;
             }
-            // Host-side fast congestion guard on non-LAN: if local QUIC RTT spikes >= 220ms
-            // (e.g. 5G RLC bufferbloat before delayed Viewer Telemetry arrives), step bitrate down
-            // immediately by 25% so latency drains instead of climbing to 3000-4000ms!
+            // Host-side fast congestion guard on non-LAN: only trigger under true severe spikes
+            // (>= 300ms RTT) so healthy P2P manual quality selections are never prematurely crushed.
             if !video_sender.is_lan()
-                && video_sender.rtt_ms() >= 220.0
-                && last_local_backoff.elapsed() >= Duration::from_millis(800)
+                && video_sender.rtt_ms() >= 300.0
+                && last_local_backoff.elapsed() >= Duration::from_millis(1200)
             {
                 last_local_backoff = Instant::now();
                 let cur_br = video_target_bitrate.load(Ordering::Relaxed);
@@ -1285,9 +1284,14 @@ async fn serve_peer(
                 Ok(0) => {
                     dropping = true;
                     backlog_drop_streak = backlog_drop_streak.saturating_add(1);
-                    // Rate-limit recovery IDR requests (>= 600ms) so backlog overflow NEVER
-                    // snowballs into a 60-IDR/sec flood into `quinn`'s send buffer!
-                    if last_backlog_idr.elapsed() >= Duration::from_millis(600) {
+                    // Once the pipe has drained below half limit, recover immediately (120ms cooldown)
+                    // instead of leaving a 600ms visual freeze; keep 600ms rate-limit while congested.
+                    let idr_cd = if video_sender.queued_bytes() <= video_sender.backlog_limit() / 2 {
+                        Duration::from_millis(120)
+                    } else {
+                        Duration::from_millis(600)
+                    };
+                    if last_backlog_idr.elapsed() >= idr_cd {
                         last_backlog_idr = Instant::now();
                         video_idr.store(true, Ordering::Release);
                     }
@@ -1781,13 +1785,28 @@ async fn serve_peer(
                                     let delta = qlink_proto::quality::parse_quality_command(&cmd.arg);
                                     let prev_auto = auto_quality_flag.load(Ordering::Relaxed);
                                     let prev_hf = high_fidelity_mode.load(Ordering::Relaxed);
-                                    let prev_fps = target_fps.load(Ordering::Relaxed);
+                                    let _prev_fps = target_fps.load(Ordering::Relaxed);
                                     let prev_scale = user_scale_pct.load(Ordering::Relaxed);
                                     let prev_br = target_bitrate.load(Ordering::Relaxed);
                                     let prev_cap_w = max_encode_w.load(Ordering::Acquire);
                                     let prev_cap_h = max_encode_h.load(Ordering::Acquire);
+                                    let mut switched_to_auto = false;
                                     if let Some(is_auto) = delta.auto {
                                         auto_quality_flag.store(is_auto, Ordering::Relaxed);
+                                        if is_auto && !prev_auto {
+                                            switched_to_auto = true;
+                                            let route_init = if peer.path.route.is_lan() {
+                                                20_000
+                                            } else if peer.path.route.is_relay() {
+                                                4_000
+                                            } else {
+                                                10_000
+                                            };
+                                            base_bitrate_kbps.store(route_init, Ordering::Relaxed);
+                                            user_bitrate_ceiling.store(50_000, Ordering::Relaxed);
+                                            target_bitrate.store(route_init, Ordering::Relaxed);
+                                            peer.on_manual_bitrate_change(route_init);
+                                        }
                                     }
                                     if let Some(f) = delta.fps {
                                         user_fps_ceiling.store(f, Ordering::Relaxed);
@@ -1868,19 +1887,20 @@ async fn serve_peer(
                                     max_encode_h.store(cap_h, Ordering::Release);
                                     // Avoid redundant encoder rebuild + double/triple IDR burst when Viewer's
                                     // initial `sync_live_session_prefs` echoes already-active stream parameters!
-                                    let bitrate_changed = br_now != prev_br;
-                                    let stream_params_changed = fps_now != prev_fps
-                                        || scale_pct != prev_scale
+                                    let bitrate_changed = br_now != prev_br || switched_to_auto;
+                                    let stream_params_changed = scale_pct != prev_scale
                                         || chroma_changed
                                         || cap_w != prev_cap_w
                                         || cap_h != prev_cap_h;
-                                    // Bitrate-only changes are applied in place by the encode worker via
-                                    // `set_bitrate_kbps` on the very next frame; no forced IDR, so dragging the
-                                    // mobile bitrate slider never floods keyframes or causes FPS dips.
-                                    let _ = bitrate_changed;
-                                    if stream_params_changed {
+                                    // Trigger `force_reconfig_flag` on explicit quality/bitrate change too:
+                                    // Native NVENC ignores it when `instant_bitrate_reconfig` is true (<1ms),
+                                    // while Media Foundation MFTs (which silently ignore `ICodecAPI::SetValue`)
+                                    // cleanly rebuild once so Smooth / HD / Original / 4K actually take effect!
+                                    if stream_params_changed || bitrate_changed {
                                         force_reconfig_flag.store(true, Ordering::Release);
-                                        force_idr_flag.store(true, Ordering::Release);
+                                        if stream_params_changed {
+                                            force_idr_flag.store(true, Ordering::Release);
+                                        }
                                     }
                                     video_sender_ctrl.set_rate_hints(br_now, fps_now);
                                     tracing::info!(
@@ -1955,8 +1975,8 @@ async fn serve_peer(
                             let clamped = kbps.clamp(1_000, br_cap.max(1_000));
                             let allow_manual_adapt = !is_auto_q
                                 && ((clamped < cur_br
-                                    && (t.loss_percent >= 10.0
-                                        || effective_rtt_ms >= 200.0
+                                    && (t.loss_percent >= 12.0
+                                        || effective_rtt_ms >= 280.0
                                         || peer.path.route.is_relay()))
                                     || (clamped > cur_br && cur_br < br_cap));
                             if is_auto_q || allow_manual_adapt {
@@ -2267,11 +2287,18 @@ impl VramEncodeWorker {
                     // preventing periodic 200ms encoder teardowns & FPS plunges during bitrate changes!
                     let new_br = target_bitrate.load(Ordering::Relaxed);
                     if new_br != last_bitrate {
+                        let instant = encoder.supports_instant_bitrate_reconfigure();
                         let accepted = encoder.set_bitrate_kbps(new_br);
+                        let delta_ratio = new_br.abs_diff(last_bitrate) as f32
+                            / last_bitrate.max(1) as f32;
                         last_bitrate = new_br;
-                        if !accepted
-                            && last_bitrate_rebuild.elapsed() >= Duration::from_millis(4000)
-                        {
+                        // Native NVENC applies bitrate in <1ms (`instant == true`).
+                        // Media Foundation MFTs return S_OK while silently ignoring bitrate changes,
+                        // so rebuild cleanly when bitrate moves >= 15% (debounced 1.5s) to guarantee
+                        // quality preset changes actually alter encoded bitrate!
+                        let need_mf_rebuild = (!accepted || (!instant && delta_ratio >= 0.15))
+                            && last_bitrate_rebuild.elapsed() >= Duration::from_millis(1500);
+                        if need_mf_rebuild {
                             last_bitrate_rebuild = Instant::now();
                             needs_rebuild_for_enc.store(true, Ordering::Release);
                         } else {
@@ -2944,8 +2971,10 @@ fn run_win_capture_encode_loop(
             want_v2_color,
             want_444,
         );
+        let _ = enc_fps;
+        // Decouple FPS changes from full GPU encoder teardown: capture `cadence` enforces exact
+        // target FPS with 0ms stutter and zero IDR burst! Only rebuild on resolution/codec/color/4:4:4.
         let need_cfg_change = (want_ew, want_eh) != (enc_w, enc_h)
-            || cur_fps != enc_fps
             || want_codec != active_codec
             || want_v2_color != active_v2_color
             || want_444 != active_hevc_444;
@@ -3033,7 +3062,9 @@ fn run_win_capture_encode_loop(
             waiter.sleep_for(delay);
         }
         let capture_started = Instant::now();
-        let wait_ms = frame_interval.as_millis().clamp(1, 8) as u32;
+        // Keep DXGI/WGC acquire timeout ultra-short (1-2ms) since `cadence.delay` already paced
+        // the frame boundary; avoids 16ms + 8ms double-wait frame-time jitter!
+        let wait_ms = frame_interval.as_millis().clamp(1, 2) as u32;
 
         // Cursor polling & R7 hardware cursor passthrough gate (runs on Capture thread)
         let cursor_changed = cursor_overlay.poll();

@@ -350,7 +350,10 @@ final class RemoteSessionStore: ObservableObject {
         let isAuto = !customBitrateMode && qualityPreset.isAuto
         let br = max(1000, min(50_000, effectiveBitrateKbps))
         let chroma = trueColor444 ? "444" : "420"
-        let hostScale = min(100, max(50, selectedScalePct))
+        // Smooth preset drops host render scale to 75% (unless user explicitly scaled lower) so
+        // switching between Smooth / HD / UHD / Original visibly changes both resolution & bitrate.
+        let presetScale = (!customBitrateMode && qualityPreset == .smooth) ? min(selectedScalePct, 75) : selectedScalePct
+        let hostScale = min(100, max(50, presetScale))
         let arg = "quality:auto=\(isAuto ? 1 : 0),fps=\(targetFps),bitrate=\(br),chroma=\(chroma),scale=\(hostScale)"
         bridge.sendHostCommand(action: QLINK_HOST_ACTION_QUALITY, enabled: true, arg: arg)
     }

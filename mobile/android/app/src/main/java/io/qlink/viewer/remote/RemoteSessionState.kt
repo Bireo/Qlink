@@ -279,7 +279,14 @@ class RemoteSessionController(
         val isAuto = !customBitrateMode && qualityPreset.isAuto
         val br = effectiveBitrateKbps.coerceIn(1000, 50_000)
         val chroma = if (trueColor444) "444" else "420"
-        val hostScale = selectedScalePct.coerceIn(50, 100)
+        // Smooth preset drops host render scale to 75% (unless user explicitly scaled lower) so
+        // switching between Smooth / HD / UHD / Original visibly changes both resolution & bitrate.
+        val presetScale = if (!customBitrateMode && qualityPreset == QualityPreset.SMOOTH) {
+            minOf(selectedScalePct, 75)
+        } else {
+            selectedScalePct
+        }
+        val hostScale = presetScale.coerceIn(50, 100)
         val arg = "quality:auto=${if (isAuto) 1 else 0},fps=$targetFps,bitrate=$br,chroma=$chroma,scale=$hostScale"
         nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_QUALITY, true, arg)
     }

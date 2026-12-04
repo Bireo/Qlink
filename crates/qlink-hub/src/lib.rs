@@ -1831,12 +1831,8 @@ async fn latest_update_handler(
     (StatusCode::OK, Json(build_effective_update_manifest(&origin)))
 }
 
-async fn altstore_source_handler(
-    State(_state): State<Arc<HubState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    let origin = resolve_public_origin(&headers);
-    let manifest = build_effective_update_manifest(&origin);
+fn build_altstore_source_payload(origin: &str) -> serde_json::Value {
+    let manifest = build_effective_update_manifest(origin);
     let version = manifest
         .get("version")
         .and_then(|v| v.as_str())
@@ -1867,27 +1863,41 @@ async fn altstore_source_handler(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("2026-01-01")
+        .unwrap_or("2026-12-04T13:10:00Z")
         .to_string();
     let source_url = format!("{origin}/api/update/altstore-source.json");
+    let icon_url = format!("{origin}/downloads/qlink-icon.png");
 
-    let payload = serde_json::json!({
+    // Dual-compatible AltStore v1 (flat fields required by 全能签 / 轻松签 / ESign / GBox — missing
+    // `iconURL` or top-level `version`/`downloadURL`/`versionDate`/`size` causes an immediate nil
+    // force-unwrap crash on launch!) + AltStore v2 (`versions` array for AltStore / SideStore).
+    serde_json::json!({
         "name": "Qlink 官方自签更新源",
         "identifier": "io.qlink.altstore.source",
         "subtitle": "Qlink 远程桌面 iOS 自签 IPA 自动更新源",
-        "description": "添加到 AltStore 或 SideStore 后，可自动检测 Qlink iOS 新版本并一键重签升级。",
+        "description": "添加到全能签、轻松签、AltStore 或 SideStore 后，可自动检测 Qlink iOS 新版本并一键重签升级。",
+        "iconURL": icon_url,
         "sourceURL": source_url,
         "website": origin,
-        "tintColor": "#007AFF",
+        "tintColor": "007AFF",
+        "userInfo": {},
         "apps": [
             {
                 "name": "Qlink 远程",
                 "bundleIdentifier": "io.qlink.ios",
                 "developerName": "Qlink",
                 "subtitle": "超低延迟端到端加密远程桌面",
+                "version": version,
+                "versionDate": release_date,
+                "versionDescription": notes,
+                "downloadURL": ios_url,
                 "localizedDescription": notes,
-                "tintColor": "#007AFF",
+                "iconURL": icon_url,
+                "tintColor": "007AFF",
+                "size": ios_size,
+                "beta": false,
                 "category": "utilities",
+                "screenshotURLs": [],
                 "versions": [
                     {
                         "version": version,
@@ -1901,8 +1911,15 @@ async fn altstore_source_handler(
             }
         ],
         "news": []
-    });
-    (StatusCode::OK, Json(payload))
+    })
+}
+
+async fn altstore_source_handler(
+    State(_state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let origin = resolve_public_origin(&headers);
+    (StatusCode::OK, Json(build_altstore_source_payload(&origin)))
 }
 
 async fn health_handler(State(state): State<Arc<HubState>>) -> impl IntoResponse {
@@ -2537,5 +2554,19 @@ mod update_tests {
             m["ios"]["altstore_source_url"].as_str(),
             Some("https://hub.example.com/api/update/altstore-source.json")
         );
+
+        let src = build_altstore_source_payload("https://hub.example.com");
+        assert_eq!(
+            src["iconURL"].as_str(),
+            Some("https://hub.example.com/downloads/qlink-icon.png")
+        );
+        let app = &src["apps"][0];
+        assert_eq!(app["iconURL"].as_str(), Some("https://hub.example.com/downloads/qlink-icon.png"));
+        assert_eq!(app["version"].as_str(), Some(LATEST_CLIENT_VERSION));
+        assert!(app["versionDate"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(app["downloadURL"].as_str().is_some_and(|s| s.ends_with(".ipa")));
+        assert!(app["size"].is_u64());
+        assert!(app["screenshotURLs"].is_array());
+        assert!(app["versions"].as_array().is_some_and(|v| !v.is_empty()));
     }
 }

@@ -237,6 +237,30 @@ impl MicroPacer {
         Duration::from_secs_f64(clamped_ms / 1000.0)
     }
 
+    /// Route-aware pacing dispersion window:
+    /// - P-frames stay ultra-tight (`1..5 ms`) to prevent frame-to-frame queuing jitter.
+    /// - Direct P2P keyframes cap at `35 ms` (prevents 200ms RTT/latency inflation!).
+    /// - Shared Relay keyframes cap at `120 ms` to protect ECS/WAN UDP rings.
+    pub fn compute_spread_window_for_route(
+        total_bytes: usize,
+        wire_kbps: u32,
+        is_keyframe: bool,
+        is_relay: bool,
+    ) -> Duration {
+        let target_bps = (wire_kbps.max(1_000) as f64) * 1000.0 * 1.35;
+        let raw_ms = (total_bytes as f64 * 8.0) / target_bps * 1000.0;
+        let clamped_ms = if is_keyframe {
+            if is_relay {
+                raw_ms.clamp(4.0, 120.0)
+            } else {
+                raw_ms.clamp(2.5, 35.0)
+            }
+        } else {
+            raw_ms.clamp(1.0, 5.0)
+        };
+        Duration::from_secs_f64(clamped_ms / 1000.0)
+    }
+
     /// Enqueues one FEC-encoded video frame for sending (non-blocking for Tokio workers!).
     ///
     /// - Always records shards into `RetransmitRing` so incoming `0x24` NACKs can rescue lost shards.
@@ -251,11 +275,24 @@ impl MicroPacer {
         rtt_ms: f64,
         is_lan: bool,
     ) {
+        self.enqueue_frame_routed(frame_id, is_keyframe, shards, wire_kbps, rtt_ms, is_lan, false);
+    }
+
+    pub fn enqueue_frame_routed(
+        &self,
+        frame_id: u32,
+        is_keyframe: bool,
+        shards: Vec<Bytes>,
+        wire_kbps: u32,
+        rtt_ms: f64,
+        is_lan: bool,
+        is_relay: bool,
+    ) {
         if shards.is_empty() {
             return;
         }
         let now = Instant::now();
-        let low_rtt_bypass = is_lan || (rtt_ms.is_finite() && rtt_ms > 0.0 && rtt_ms < 15.0);
+        let low_rtt_bypass = is_lan || (!is_relay && rtt_ms.is_finite() && rtt_ms > 0.0 && rtt_ms < 15.0);
 
         let (lock, cv) = &*self.shared;
         let direct_send_shards: Option<Vec<Bytes>> = {
@@ -273,17 +310,16 @@ impl MicroPacer {
                 let spread = if shards.len() <= 1 || low_rtt_bypass {
                     Duration::ZERO
                 } else {
-                    Self::compute_spread_window(total_bytes, wire_kbps, is_keyframe)
+                    Self::compute_spread_window_for_route(total_bytes, wire_kbps, is_keyframe, is_relay)
                 };
                 let step = if shards.len() > 1 && !spread.is_zero() {
                     spread / (shards.len() as u32)
                 } else {
                     Duration::ZERO
                 };
-                // Avoid piling up behind very old timestamps; anchor at max(now, last_release_at) capped to +10ms
-                // so consecutive frames remain smoothly paced without overflowing high-FPS queues.
+                // Keep consecutive-frame anchor tight (+3ms) so P2P frames never pile up into 100ms+ queuing.
                 let base = match st.last_release_at {
-                    Some(prev) if prev > now => prev.min(now + Duration::from_millis(10)),
+                    Some(prev) if prev > now => prev.min(now + Duration::from_millis(3)),
                     _ => now,
                 };
 
