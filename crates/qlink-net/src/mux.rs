@@ -287,16 +287,22 @@ impl MuxHandle {
         alias.switch_count
     }
 
-    /// Phase 2.2: Unilateral `< 600ms` blackhole self-rescue!
-    /// Immediately switches outbound traffic from a blackholed Direct P2P route back onto the pre-armed
-    /// UDP Relay route without waiting for signaling. The peer's `MuxUdpSocket::poll_recv` will detect
-    /// the valid `[0x03 | token]` envelope and automatically flip its own alias back to Relay too!
+    /// Phase 2.2: Unilateral blackhole self-rescue!
+    /// Switches outbound traffic from a blackholed Direct P2P route onto the pre-armed UDP Relay
+    /// route with a 1200ms dual-send overlap onto the previous Direct path so transient 5G/Wi-Fi
+    /// jitter NEVER causes a half-duplex ACK blackhole if the peer is still sending over Direct!
     pub fn trigger_unilateral_relay_rescue(&self) -> Option<RelayRoute> {
         let mut guard = self.peer_alias.write().unwrap();
         let alias = guard.as_mut()?;
         let relay = alias.armed_relay.clone()?;
-        alias.active = PhysicalTarget::UdpRelay(relay.clone());
-        alias.dual_send = None;
+        let prev = std::mem::replace(&mut alias.active, PhysicalTarget::UdpRelay(relay.clone()));
+        alias.dual_send = match prev {
+            PhysicalTarget::Direct(addr) => Some((
+                PhysicalTarget::Direct(addr),
+                Instant::now() + Duration::from_millis(1200),
+            )),
+            _ => None,
+        };
         alias.rescued_to_relay = true;
         alias.switch_count = alias.switch_count.saturating_add(1);
         Some(relay)
@@ -868,6 +874,7 @@ impl AsyncUdpSocket for MuxUdpSocket {
 
                     // 4) Standard QUIC packet -> lock-free read + atomic rx timestamp (zero hot-path write lock!)
                     let mut effective_addr = from_raw;
+                    let mut need_direct_heal = false;
                     if let Some(alias) = self.peer_alias.read().unwrap().as_ref() {
                         let matches_direct = matches!(alias.active, PhysicalTarget::Direct(p) if p == from)
                             || alias.known_direct == Some(from)
@@ -879,6 +886,32 @@ impl AsyncUdpSocket for MuxUdpSocket {
                             );
                             self.unanswered_since_ms_plus1.store(0, Ordering::Relaxed);
                             effective_addr = normalize_target(cur_local, alias.logical_peer);
+                            // Self-heal split-brain: if unilateral Relay rescue triggered during a brief
+                            // wireless jitter spike while Direct packets are STILL arriving from the peer
+                            // (and Relay wasn't active on the peer), immediately restore Direct outbound so
+                            // ACKs never blackhole onto an unregistered Relay!
+                            if alias.rescued_to_relay
+                                && matches!(alias.active, PhysicalTarget::UdpRelay(_))
+                            {
+                                need_direct_heal = true;
+                            }
+                        }
+                    }
+                    if need_direct_heal {
+                        if let Some(alias) = self.peer_alias.write().unwrap().as_mut() {
+                            if alias.rescued_to_relay
+                                && matches!(alias.active, PhysicalTarget::UdpRelay(_))
+                            {
+                                alias.active = PhysicalTarget::Direct(from);
+                                alias.known_direct = Some(from);
+                                alias.dual_send = None;
+                                alias.rescued_to_relay = false;
+                                alias.switch_count = alias.switch_count.saturating_add(1);
+                                tracing::info!(
+                                    peer = %from,
+                                    "Healed outbound alias back to Direct P2P after receiving live Direct QUIC traffic"
+                                );
+                            }
                         }
                     }
                     meta[0] = RecvMeta {

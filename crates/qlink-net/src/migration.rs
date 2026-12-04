@@ -129,33 +129,51 @@ impl PathMigrationController {
         }
     }
 
-    /// Evaluates live `MuxHandle` health for `> 400ms` P2P blackhole self-rescue and `> 3s` Make-Before-Break.
+    /// Evaluates live `MuxHandle` health for P2P blackhole self-rescue and `> 3s` Make-Before-Break.
     /// Uses `unanswered_tx_ms` (continuous outbound QUIC traffic with zero inbound response) so idle static
     /// desktops NEVER falsely trigger blackhole failover onto Relay!
     pub fn evaluate_health(&mut self, mux: &MuxHandle) -> MigrationAction {
+        self.evaluate_health_with_rtt(mux, 0.0)
+    }
+
+    /// RTT-aware health evaluation: keeps `cfg.blackhole_rescue_after` (400ms) on low-RTT LAN links,
+    /// while extending the rescue threshold to `max(cfg, 1400ms)` on WAN/IPv6/5G links (`rtt_ms >= 25ms`)
+    /// so normal cellular/wireless jitter spikes never falsely trip unilateral Relay failover.
+    pub fn evaluate_health_with_rtt(&mut self, mux: &MuxHandle, rtt_ms: f64) -> MigrationAction {
         let Some(alias) = mux.alias_snapshot() else {
             return MigrationAction::None;
         };
         let silent_ms = alias.unanswered_tx_ms;
+        let base_rescue_ms = self.cfg.blackhole_rescue_after.as_millis() as u64;
+        let wan_extended = rtt_ms.is_finite() && rtt_ms >= 25.0;
+        let rescue_after_ms = if wan_extended {
+            base_rescue_ms.max(1400)
+        } else {
+            base_rescue_ms
+        };
+        let cfg_mbb_ms = self.cfg.make_before_break_after.as_millis() as u64;
+        let mbb_after_ms = if wan_extended {
+            cfg_mbb_ms.max(rescue_after_ms.saturating_add(1600))
+        } else {
+            cfg_mbb_ms
+        };
 
         // Reset MBB flag whenever fresh QUIC traffic arrives or link is idle.
-        if silent_ms < self.cfg.blackhole_rescue_after.as_millis() as u64 {
+        if silent_ms < rescue_after_ms {
             self.mbb_triggered = false;
             return MigrationAction::None;
         }
 
-        // Tier 1 Rescue: Active Direct P2P silent > 400ms with armed Relay -> unilateral Token flip!
-        if matches!(alias.active, PhysicalTarget::Direct(_))
-            && silent_ms >= self.cfg.blackhole_rescue_after.as_millis() as u64
-        {
+        // Tier 1 Rescue: Active Direct P2P silent >= rescue_after_ms with armed Relay -> unilateral Token flip!
+        if matches!(alias.active, PhysicalTarget::Direct(_)) && silent_ms >= rescue_after_ms {
             if let Some(relay) = mux.trigger_unilateral_relay_rescue() {
                 let epoch = mux.alias_snapshot().map(|a| a.switch_count).unwrap_or(1);
                 return MigrationAction::UnilateralRelayRescue { relay, epoch };
             }
         }
 
-        // Tier 2 Extreme Fallback: Sustained > 3s silence -> Make-Before-Break dual-QUIC hot takeover!
-        if !self.mbb_triggered && silent_ms >= self.cfg.make_before_break_after.as_millis() as u64 {
+        // Tier 2 Extreme Fallback: Sustained silence -> Make-Before-Break reconnect!
+        if !self.mbb_triggered && silent_ms >= mbb_after_ms {
             self.mbb_triggered = true;
             return MigrationAction::TriggerMakeBeforeBreakReconnect { silent_ms };
         }

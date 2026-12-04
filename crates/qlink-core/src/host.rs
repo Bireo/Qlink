@@ -115,13 +115,13 @@ fn compute_backlog_limit(
             .max((kbps as usize).saturating_mul(32) / 8)
             .min(768 * 1024)
     } else {
-        // 30 ms of wire bitrate absorbs VBR frames while preventing WAN/IPv6/Wi-Fi queue bloat.
-        let dynamic_30ms = ((kbps as usize).saturating_mul(30) / 8).clamp(96 * 1024, 384 * 1024);
+        // 30 ms of wire bitrate absorbs VBR frames while keeping non-LAN queuing tightly bounded.
+        let dynamic_30ms = ((kbps as usize).saturating_mul(30) / 8).clamp(96 * 1024, 256 * 1024);
         match route {
             // Relay shares WAN/ECS bottleneck: keep send queue strictly bounded (<=96 KB)
             // so bufferbloat can NEVER snowball into multi-second latency spikes!
             RouteKind::RelayBackup => dynamic_30ms.min(96 * 1024),
-            _ if hotspot_link => dynamic_30ms.min(224 * 1024),
+            _ if hotspot_link => dynamic_30ms.min(144 * 1024),
             _ => dynamic_30ms,
         }
     };
@@ -130,7 +130,8 @@ fn compute_backlog_limit(
     let max_cap = match route {
         RouteKind::RelayBackup => 160 * 1024,
         RouteKind::LanDirect => 1024 * 1024,
-        _ => 512 * 1024,
+        _ if hotspot_link => 224 * 1024,
+        _ => 320 * 1024,
     };
     if let Some((idr_at, idr_bytes)) = last_idr {
         if now.saturating_duration_since(idr_at) <= grace {
@@ -204,6 +205,20 @@ impl HostVideoSender {
         self.max_shard_payload.load(AtomicOrdering::Relaxed)
     }
 
+    /// Current bytes queued inside `quinn`'s outgoing datagram send buffer.
+    pub fn queued_bytes(&self) -> usize {
+        QUIC_DGRAM_SEND_BUF_BYTES.saturating_sub(self.conn.datagram_send_buffer_space())
+    }
+
+    /// Current smoothed QUIC path RTT in milliseconds measured directly by the Host endpoint.
+    pub fn rtt_ms(&self) -> f64 {
+        self.conn.rtt().as_secs_f64() * 1000.0
+    }
+
+    pub fn is_lan(&self) -> bool {
+        self.route == RouteKind::LanDirect
+    }
+
     /// Bytes queued in the QUIC datagram send buffer beyond which delta frames are dropped whole
     /// (the caller then forces an IDR).
     ///
@@ -233,8 +248,21 @@ impl HostVideoSender {
         if self.conn.close_reason().is_some() {
             return Err(anyhow!("QUIC connection closed"));
         }
-        let queued = QUIC_DGRAM_SEND_BUF_BYTES.saturating_sub(self.conn.datagram_send_buffer_space());
-        if !meta.keyframe && queued > self.backlog_limit() {
+        let queued = self.queued_bytes();
+        let limit = self.backlog_limit();
+        // Gate BOTH P-frames AND keyframes under severe non-LAN backlog! Previously keyframes
+        // bypassed `backlog_limit()`, so a single P-frame drop (`Ok(0)`) triggered a 60-IDR/sec
+        // flood that stuffed `quinn`'s datagram FIFO & 5G RLC buffers into 2800-4000ms spikes!
+        let keyframe_limit = if self.route == RouteKind::LanDirect {
+            1024 * 1024
+        } else {
+            limit
+                .saturating_mul(3)
+                .checked_div(2)
+                .unwrap_or(limit)
+                .clamp(128 * 1024, 320 * 1024)
+        };
+        if (!meta.keyframe && queued > limit) || (meta.keyframe && queued > keyframe_limit) {
             return Ok(0);
         }
         let base_ratio = *self.fec_ratio.lock().unwrap();
@@ -347,10 +375,36 @@ impl HostPeer {
         self.max_shard_payload.load(AtomicOrdering::Relaxed)
     }
 
+    /// Current bytes queued inside `quinn`'s outgoing datagram send buffer.
+    pub fn queued_bytes(&self) -> usize {
+        QUIC_DGRAM_SEND_BUF_BYTES.saturating_sub(self.conn.datagram_send_buffer_space())
+    }
+
+    /// Current smoothed QUIC path RTT in milliseconds measured directly by the Host endpoint.
+    pub fn rtt_ms(&self) -> f64 {
+        self.conn.rtt().as_secs_f64() * 1000.0
+    }
+
+    pub fn is_lan(&self) -> bool {
+        self.path.route == RouteKind::LanDirect
+    }
+
     /// Resets Governor stale path memory after a Relay <-> P2P path promotion/failback.
     pub fn on_path_switched(&self, is_lan: bool, is_direct: bool) {
         if let Ok(mut g) = self.governor.lock() {
             g.on_path_switched(is_lan, is_direct);
+        }
+    }
+
+    /// Elapsed duration since this HostPeer session was established.
+    pub fn session_elapsed(&self) -> Duration {
+        self.session_started.elapsed()
+    }
+
+    /// Resets stale Governor backoff/ceiling state when the Viewer explicitly changes quality mid-session.
+    pub fn on_manual_bitrate_change(&self, kbps: u32) {
+        if let Ok(mut g) = self.governor.lock() {
+            g.on_manual_target_change(kbps);
         }
     }
 
@@ -1084,6 +1138,16 @@ async fn accept_peer_session(
     } else {
         PhysicalTarget::Direct(actual_remote)
     };
+    if won.route != RouteKind::LanDirect {
+        if let Some(ref r) = armed_relay {
+            let reg_mux = mux_handle.clone();
+            let srv = r.server_addr;
+            let tok = r.session_token;
+            tokio::spawn(async move {
+                let _ = reg_mux.register_with_relay(srv, tok).await;
+            });
+        }
+    }
     mux_handle.set_logical_peer_alias(actual_remote, initial_physical, armed_relay);
 
     // Phase 2.1: Dedicated persistent OS Micro-Pacer thread + 120ms/320ms RetransmitRing + NACK preemption.
@@ -1120,7 +1184,9 @@ async fn accept_peer_session(
     // loss is recovered with 0 RTT instead of waiting for Viewer telemetry (which arrives one RTT late).
     let cellular_link = won.hotspot_link && won.route != RouteKind::LanDirect;
     let mut governor = Governor::default();
-    governor.set_fast_ramp(won.route != RouteKind::RelayBackup);
+    // Only use aggressive +50%/2s fast ramp on LAN! On WAN/IPv6/5G links, gentle +25%/4s ramp
+    // prevents overshooting the uplink into 3000-4000ms cellular RLC bufferbloat sawtooths.
+    governor.set_fast_ramp(won.route == RouteKind::LanDirect);
     if cellular_link {
         governor.set_fec_floor(0.06);
         tracing::info!("Phone-hotspot link detected: FEC floor 6% + gentle pacing enabled");

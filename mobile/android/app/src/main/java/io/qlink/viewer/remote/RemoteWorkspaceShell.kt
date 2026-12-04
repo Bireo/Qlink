@@ -600,7 +600,29 @@ fun RemoteWorkspaceShell(
             var annStrokeSeq by remember { mutableStateOf(1L) }
             val annStrokes = remember { mutableStateListOf<Pair<List<Offset>, Long>>() }
             val currentStroke = remember { mutableStateListOf<Offset>() }
+            var annSentCount by remember { mutableStateOf(0) }
+            var annLastFlushMs by remember { mutableStateOf(0L) }
             var annSize by remember { mutableStateOf(IntSize(1, 1)) }
+            fun flushAnnDelta(force: Boolean) {
+                if (annSentCount >= currentStroke.size) return
+                val nowMs = System.currentTimeMillis()
+                val unsent = currentStroke.size - annSentCount
+                if (!force && unsent < 10 && nowMs - annLastFlushMs < 28L) return
+                val flat = FloatArray(unsent * 2)
+                for (i in 0 until unsent) {
+                    val p = currentStroke[annSentCount + i]
+                    flat[i * 2] = p.x
+                    flat[i * 2 + 1] = p.y
+                }
+                annSentCount = currentStroke.size
+                annLastFlushMs = nowMs
+                controller.nativeClient.sendAnnotationStroke(
+                    annStrokeSeq,
+                    0xFFFF3B5C.toInt(),
+                    4f,
+                    flat,
+                )
+            }
             val curAnnAspect by rememberUpdatedState(effectiveAspect.coerceIn(0.3f, 4.0f))
             val curAnnZoom by rememberUpdatedState(zoomScale)
             val curAnnPan by rememberUpdatedState(panOffset)
@@ -650,42 +672,32 @@ fun RemoteWorkspaceShell(
                                 onDragStart = { start ->
                                     annStrokeSeq += 1L
                                     currentStroke.clear()
+                                    annSentCount = 0
                                     val pt = mapAnnTouchToDesktop(start, annSize)
                                     currentStroke.add(pt)
-                                    controller.nativeClient.sendAnnotationStroke(
-                                        annStrokeSeq,
-                                        0xFFFF3B5C.toInt(),
-                                        4f,
-                                        floatArrayOf(pt.x, pt.y),
-                                    )
+                                    flushAnnDelta(force = true)
                                 },
                                 onDragEnd = {
+                                    flushAnnDelta(force = true)
                                     if (currentStroke.isNotEmpty()) {
                                         annStrokes.add(currentStroke.toList() to System.currentTimeMillis())
                                         currentStroke.clear()
                                     }
+                                    annSentCount = 0
                                 },
                                 onDragCancel = {
+                                    flushAnnDelta(force = true)
                                     currentStroke.clear()
+                                    annSentCount = 0
                                 },
                             ) { change, _ ->
                                 change.consume()
                                 val pt = mapAnnTouchToDesktop(change.position, annSize)
                                 val last = currentStroke.lastOrNull()
-                                if (last == null || kotlin.math.hypot((pt.x - last.x).toDouble(), (pt.y - last.y).toDouble()) >= 0.004) {
-                                    currentStroke.add(pt)
-                                    if (currentStroke.size <= 160) {
-                                        val flat = FloatArray(currentStroke.size * 2)
-                                        for (i in currentStroke.indices) {
-                                            flat[i * 2] = currentStroke[i].x
-                                            flat[i * 2 + 1] = currentStroke[i].y
-                                        }
-                                        controller.nativeClient.sendAnnotationStroke(
-                                            annStrokeSeq,
-                                            0xFFFF3B5C.toInt(),
-                                            4f,
-                                            flat,
-                                        )
+                                if (last == null || kotlin.math.hypot((pt.x - last.x).toDouble(), (pt.y - last.y).toDouble()) >= 0.0035) {
+                                    if (currentStroke.size < 1024) {
+                                        currentStroke.add(pt)
+                                        flushAnnDelta(force = false)
                                     }
                                 }
                             }
@@ -724,6 +736,7 @@ fun RemoteWorkspaceShell(
                             if (!controller.annotateMode) {
                                 currentStroke.clear()
                                 annStrokes.clear()
+                                annSentCount = 0
                             } else {
                                 controller.inlineToast = "已开启屏幕批注，在画面滑动即可标注"
                             }
@@ -745,6 +758,7 @@ fun RemoteWorkspaceShell(
                             onClick = {
                                 annStrokes.clear()
                                 currentStroke.clear()
+                                annSentCount = 0
                                 controller.nativeClient.clearAnnotations()
                             },
                             shape = CircleShape,

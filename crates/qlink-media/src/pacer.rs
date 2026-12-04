@@ -283,6 +283,15 @@ impl MicroPacer {
                     _ => now,
                 };
 
+                // Under WAN pacing congestion (> 64 queued shards), a fresh keyframe supersedes
+                // stale queued P-frame shards so recovery IDRs never queue behind obsolete deltas!
+                if is_keyframe && !low_rtt_bypass && st.paced_queue.len() > 64 {
+                    let before = st.paced_queue.len();
+                    st.paced_queue.retain(|s| s.is_keyframe);
+                    let evicted = before.saturating_sub(st.paced_queue.len());
+                    st.stats.dropped_queue_overflow += evicted as u64;
+                }
+
                 // Bound queue depth: drop oldest non-keyframe shards on extreme overload.
                 let needed = st.paced_queue.len() + shards.len();
                 if needed > MAX_PACED_QUEUE_SHARDS {

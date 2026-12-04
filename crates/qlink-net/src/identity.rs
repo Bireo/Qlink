@@ -179,7 +179,8 @@ impl DeviceIdentity {
 const MEDIA_INITIAL_WINDOW: u64 = 96 * 1024;
 
 /// Shared QUIC datagram send buffer size. Exported so `HostVideoSender` computes exact queued
-/// backlog (`QUIC_DGRAM_SEND_BUF_BYTES - conn.datagram_send_buffer_space()`) with zero drift!
+/// backlog (`QUIC_DGRAM_SEND_BUF_BYTES - conn.datagram_send_buffer_space()`) with zero drift,
+/// while route-aware `backlog_limit()` + `keyframe_limit` strictly bound WAN/5G/Relay queuing!
 pub const QUIC_DGRAM_SEND_BUF_BYTES: usize = 2 * 1024 * 1024;
 
 /// Shared QUIC transport tuning for Host and Viewer.

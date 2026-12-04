@@ -82,6 +82,16 @@ impl Governor {
         self.cap = Some(kbps.max(FLOOR_KBPS));
     }
 
+    /// Resets stale congestion ceilings when the user explicitly selects a new quality preset or
+    /// bitrate slider mid-session so the requested bitrate takes effect immediately.
+    pub fn on_manual_target_change(&mut self, kbps: u32) {
+        self.cap = Some(kbps.max(FLOOR_KBPS));
+        self.broken_at = None;
+        self.decreased_at = None;
+        self.applied = None;
+        self.rtt_over = 0;
+    }
+
     /// Sets the non-LAN FEC parity floor (clamped to `0.0..=0.2`).
     pub fn set_fec_floor(&mut self, floor: f32) {
         self.fec_floor = floor.clamp(0.0, 0.2);
@@ -150,8 +160,16 @@ impl Governor {
             let stale = self
                 .base_rtt_updated_at
                 .is_some_and(|at| now.duration_since(at) >= BASE_RTT_REFRESH);
-            if stale || self.base_rtt_ms.is_none_or(|b| rtt <= b) {
+            // Never let a congestion / bufferbloat spike poison `base_rtt_ms` upward during a
+            // periodic 45s refresh — only refresh upward when the link is genuinely clean!
+            let can_refresh_up = stale && loss_percent < CLEAN_LOSS_PERCENT && rtt < 160.0;
+            if self.base_rtt_ms.is_none_or(|b| rtt <= b) {
                 self.base_rtt_ms = Some(rtt);
+                self.base_rtt_updated_at = Some(now);
+            } else if can_refresh_up {
+                let prev = self.base_rtt_ms.unwrap_or(rtt);
+                // Blend slowly upward (25%) so a brief jitter blip cannot mask real queuing delay.
+                self.base_rtt_ms = Some(prev * 0.75 + rtt * 0.25);
                 self.base_rtt_updated_at = Some(now);
             }
         }

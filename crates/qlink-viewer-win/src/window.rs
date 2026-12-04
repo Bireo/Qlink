@@ -1219,6 +1219,67 @@ mod win_impl {
         dirty: bool,
     }
 
+    const MAX_LOCAL_ANN_POINTS: usize = 1024;
+    const ANN_FLUSH_INTERVAL: Duration = Duration::from_millis(25);
+    const ANN_LOCAL_BRIDGE_TTL: Duration = Duration::from_millis(450);
+
+    struct AnnotateDrawState {
+        drawing: bool,
+        stroke_id: u64,
+        current_pts: Vec<(f32, f32)>,
+        sent_len: usize,
+        last_flush: Instant,
+        /// Recently finished strokes kept briefly so local 0ms ink bridges seamlessly into the Host video frame.
+        recent_strokes: Vec<(Vec<(f32, f32)>, Instant)>,
+    }
+
+    impl Default for AnnotateDrawState {
+        fn default() -> Self {
+            Self {
+                drawing: false,
+                stroke_id: 0,
+                current_pts: Vec::with_capacity(128),
+                sent_len: 0,
+                last_flush: Instant::now() - Duration::from_secs(1),
+                recent_strokes: Vec::new(),
+            }
+        }
+    }
+
+    fn flush_annotation_delta(state: &SharedState, force: bool) {
+        let payload = state.annotate_draw.lock().ok().and_then(|mut ann| {
+            if ann.stroke_id == 0 || ann.sent_len >= ann.current_pts.len() {
+                return None;
+            }
+            let unsent = ann.current_pts.len() - ann.sent_len;
+            if !force && unsent < 12 && ann.last_flush.elapsed() < ANN_FLUSH_INTERVAL {
+                return None;
+            }
+            let delta: Vec<qlink_proto::control::AnnotationPoint> = ann.current_pts[ann.sent_len..]
+                .iter()
+                .map(|&(px, py)| qlink_proto::control::AnnotationPoint { x: px, y: py })
+                .collect();
+            let sid = ann.stroke_id;
+            ann.sent_len = ann.current_pts.len();
+            ann.last_flush = Instant::now();
+            Some((sid, delta))
+        });
+        if let Some((sid, points)) = payload {
+            let disp = state.ui_state.lock().map(|u| u.active_display).unwrap_or(0);
+            let _ = state.annotation_tx.try_send(qlink_proto::control::AnnotationEvent {
+                op: qlink_proto::control::AnnotationOp::Stroke as i32,
+                sender_id: String::new(),
+                sender_name: String::new(),
+                display_index: disp,
+                stroke_id: sid,
+                color_argb: 0xFFFF_3B5C,
+                thickness: 4.0,
+                ttl_ms: 8000,
+                points,
+            });
+        }
+    }
+
     struct SharedState {
         frame: Mutex<FrameBuffer>,
         title: Mutex<String>,
@@ -1245,7 +1306,7 @@ mod win_impl {
         annotation_tx: mpsc::Sender<qlink_proto::control::AnnotationEvent>,
         annotate_mode: AtomicBool,
         annotate_stroke_id: std::sync::atomic::AtomicU64,
-        annotate_points: Mutex<Vec<(f32, f32)>>,
+        annotate_draw: Mutex<AnnotateDrawState>,
         keymap: ViewerKeymapConfig,
         local_only_chords: Vec<ParsedChord>,
         fn_chords: Vec<(ParsedChord, ViewerShortcutAction)>,
@@ -1417,8 +1478,17 @@ mod win_impl {
             let next = !self.state.annotate_mode.load(Ordering::Acquire);
             self.state.annotate_mode.store(next, Ordering::Release);
             if !next {
-                if let Ok(mut pts) = self.state.annotate_points.lock() {
-                    pts.clear();
+                if let Ok(mut ann) = self.state.annotate_draw.lock() {
+                    ann.drawing = false;
+                    ann.current_pts.clear();
+                    ann.sent_len = 0;
+                    ann.recent_strokes.clear();
+                }
+            }
+            let h = self.state.hwnd.load(Ordering::Acquire);
+            if h != 0 {
+                unsafe {
+                    let _ = PostMessageW(HWND(h as *mut _), WM_APP_UI_SYNC, WPARAM(0), LPARAM(0));
                 }
             }
             next
@@ -1650,8 +1720,8 @@ mod win_impl {
             shortcut_tx,
             annotation_tx,
             annotate_mode: AtomicBool::new(false),
-            annotate_stroke_id: std::sync::atomic::AtomicU64::new(1),
-            annotate_points: Mutex::new(Vec::new()),
+            annotate_stroke_id: std::sync::atomic::AtomicU64::new(0),
+            annotate_draw: Mutex::new(AnnotateDrawState::default()),
             keymap,
             local_only_chords,
             fn_chords,
@@ -2108,6 +2178,12 @@ mod win_impl {
             }
             UiHitId::ToggleAnnotate => send_sc(ViewerShortcutAction::ToggleAnnotate),
             UiHitId::ClearAnnotations => {
+                if let Ok(mut ann) = state.annotate_draw.lock() {
+                    ann.drawing = false;
+                    ann.current_pts.clear();
+                    ann.sent_len = 0;
+                    ann.recent_strokes.clear();
+                }
                 let disp = state.ui_state.lock().map(|u| u.active_display).unwrap_or(0);
                 let _ = state.annotation_tx.try_send(qlink_proto::control::AnnotationEvent {
                     op: qlink_proto::control::AnnotationOp::ClearSender as i32,
@@ -2977,6 +3053,63 @@ mod win_impl {
                         );
                     }
                 }
+                }
+
+                // ==================== 1b. Zero-Latency Local Annotation Ink Preview ====================
+                // Renders active + just-finished strokes locally at 0ms while incremental deltas stream
+                // cleanly to the Host physical overlay at ~33Hz without stalling DWM/DXGI!
+                let local_ann_snap: Vec<Vec<(f32, f32)>> = state
+                    .annotate_draw
+                    .lock()
+                    .map(|mut ann| {
+                        let now = Instant::now();
+                        ann.recent_strokes
+                            .retain(|(_, ts)| now.saturating_duration_since(*ts) < ANN_LOCAL_BRIDGE_TTL);
+                        let mut out: Vec<Vec<(f32, f32)>> =
+                            ann.recent_strokes.iter().map(|(pts, _)| pts.clone()).collect();
+                        if !ann.current_pts.is_empty() {
+                            out.push(ann.current_pts.clone());
+                        }
+                        out
+                    })
+                    .unwrap_or_default();
+                if !local_ann_snap.is_empty() {
+                    let vr = compute_video_rect(cw, ch, fw, fh, ov.scale_fill);
+                    let vw_f = (vr.right - vr.left).max(1.0);
+                    let vh_f = (vr.bottom - vr.top).max(1.0);
+                    let stroke_col = rgba(255, 59, 92, 0.96);
+                    let stroke_w = (4.0 * s).clamp(2.5, 8.0);
+                    let mut screen_pts: Vec<(f32, f32)> = Vec::new();
+                    for pts in &local_ann_snap {
+                        screen_pts.clear();
+                        screen_pts.extend(
+                            pts.iter()
+                                .map(|&(nx, ny)| (vr.left + nx * vw_f, vr.top + ny * vh_f)),
+                        );
+                        if screen_pts.len() == 1 {
+                            let (px, py) = screen_pts[0];
+                            brush.SetColor(&stroke_col);
+                            rt.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: d2d_pt(px, py),
+                                    radiusX: stroke_w * 0.5,
+                                    radiusY: stroke_w * 0.5,
+                                },
+                                &brush,
+                            );
+                        } else if screen_pts.len() >= 2 {
+                            draw_poly(
+                                &factory,
+                                &rt,
+                                &brush,
+                                st_ref,
+                                &screen_pts,
+                                false,
+                                None,
+                                Some((stroke_col, stroke_w)),
+                            );
+                        }
+                    }
                 }
 
                 // ==================== 2. Top-Left Click-to-Toggle Network Telemetry HUD ====================
@@ -4406,9 +4539,30 @@ mod win_impl {
                             .lock()
                             .map(|ov| ov.is_animating(view_only))
                             .unwrap_or(false);
+                        // Flush any throttled annotation deltas & retire expired local bridge strokes
+                        flush_annotation_delta(state, false);
+                        let ann_pruned = state
+                            .annotate_draw
+                            .lock()
+                            .map(|mut ann| {
+                                let before = ann.recent_strokes.len();
+                                if before == 0 {
+                                    return false;
+                                }
+                                let now = Instant::now();
+                                ann.recent_strokes.retain(|(_, ts)| {
+                                    now.saturating_duration_since(*ts) < ANN_LOCAL_BRIDGE_TTL
+                                });
+                                ann.recent_strokes.len() != before
+                            })
+                            .unwrap_or(false);
                         // Tick smooth 60Hz animation during connecting, toolbar/drawer transitions,
-                        // OR while animated virtual cursor is shown
-                        if !has_frame || animating || (!hw_cur && (shape_id == 3 || shape_id == 11)) {
+                        // local annotation fade-out, OR while animated virtual cursor is shown
+                        if !has_frame
+                            || animating
+                            || ann_pruned
+                            || (!hw_cur && (shape_id == 3 || shape_id == 11))
+                        {
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                     }
@@ -4626,35 +4780,29 @@ mod win_impl {
                     let annotate_on = state.annotate_mode.load(Ordering::Acquire);
                     let view_only = state.ui_state.lock().map(|u| u.view_only).unwrap_or(false);
                     if annotate_on && !handled_by_ui && state.has_frame.load(Ordering::Relaxed) {
-                        let drawing = state.interact.lock().map(|ov| ov.left_down).unwrap_or(false);
-                        if drawing {
-                            if let Some((nx, ny)) = client_to_norm(hwnd, state, lparam) {
-                                if let Ok(mut pts) = state.annotate_points.lock() {
-                                    let push_it = pts.last().is_none_or(|&(lx, ly)| {
-                                        (nx - lx).abs() > 0.004 || (ny - ly).abs() > 0.004
+                        state.hw_cursor_active.store(false, Ordering::Release);
+                        if let Ok(cur) = LoadCursorW(None, IDC_CROSS) {
+                            SetCursor(cur);
+                        }
+                        let mut added_pt = false;
+                        if let Some((nx, ny)) = client_to_norm(hwnd, state, lparam) {
+                            if let Ok(mut ann) = state.annotate_draw.lock() {
+                                if ann.drawing {
+                                    let push_it = ann.current_pts.last().is_none_or(|&(lx, ly)| {
+                                        let dx = nx - lx;
+                                        let dy = ny - ly;
+                                        dx * dx + dy * dy >= 0.0035 * 0.0035
                                     });
-                                    if push_it && pts.len() < 240 {
-                                        pts.push((nx, ny));
-                                        let sid = state.annotate_stroke_id.load(Ordering::Relaxed);
-                                        let disp = state.ui_state.lock().map(|u| u.active_display).unwrap_or(0);
-                                        let wire_pts: Vec<qlink_proto::control::AnnotationPoint> = pts
-                                            .iter()
-                                            .map(|&(px, py)| qlink_proto::control::AnnotationPoint { x: px, y: py })
-                                            .collect();
-                                        let _ = state.annotation_tx.try_send(qlink_proto::control::AnnotationEvent {
-                                            op: qlink_proto::control::AnnotationOp::Stroke as i32,
-                                            sender_id: String::new(),
-                                            sender_name: String::new(),
-                                            display_index: disp,
-                                            stroke_id: sid,
-                                            color_argb: 0xFFFF_3B5C,
-                                            thickness: 4.0,
-                                            ttl_ms: 8000,
-                                            points: wire_pts,
-                                        });
+                                    if push_it && ann.current_pts.len() < MAX_LOCAL_ANN_POINTS {
+                                        ann.current_pts.push((nx, ny));
+                                        added_pt = true;
                                     }
                                 }
                             }
+                        }
+                        if added_pt {
+                            flush_annotation_delta(state, false);
+                            need_repaint = true;
                         }
                     } else if state.mouse_locked.load(Ordering::Acquire) {
                         // RawInput WM_INPUT handles relative deltas while locked; keep local cursor hidden.
@@ -4746,23 +4894,20 @@ mod win_impl {
                     let _ = SetFocus(hwnd);
                     if state.annotate_mode.load(Ordering::Acquire) && state.has_frame.load(Ordering::Relaxed) {
                         if let Some((nx, ny)) = client_to_norm(hwnd, state, lparam) {
-                            let sid = state.annotate_stroke_id.fetch_add(1, Ordering::AcqRel);
-                            if let Ok(mut pts) = state.annotate_points.lock() {
-                                pts.clear();
-                                pts.push((nx, ny));
+                            let sid = state
+                                .annotate_stroke_id
+                                .fetch_add(1, Ordering::AcqRel)
+                                .wrapping_add(1);
+                            if let Ok(mut ann) = state.annotate_draw.lock() {
+                                ann.drawing = true;
+                                ann.stroke_id = sid;
+                                ann.current_pts.clear();
+                                ann.current_pts.push((nx, ny));
+                                ann.sent_len = 0;
                             }
-                            let disp = state.ui_state.lock().map(|u| u.active_display).unwrap_or(0);
-                            let _ = state.annotation_tx.try_send(qlink_proto::control::AnnotationEvent {
-                                op: qlink_proto::control::AnnotationOp::Stroke as i32,
-                                sender_id: String::new(),
-                                sender_name: String::new(),
-                                display_index: disp,
-                                stroke_id: sid,
-                                color_argb: 0xFFFF_3B5C,
-                                thickness: 4.0,
-                                ttl_ms: 8000,
-                                points: vec![qlink_proto::control::AnnotationPoint { x: nx, y: ny }],
-                            });
+                            let _ = SetCapture(hwnd);
+                            flush_annotation_delta(state, true);
+                            let _ = InvalidateRect(hwnd, None, false);
                         }
                         return LRESULT(0);
                     }
@@ -4840,8 +4985,24 @@ mod win_impl {
                         return LRESULT(0);
                     }
                     if state.annotate_mode.load(Ordering::Acquire) {
-                        if let Ok(mut pts) = state.annotate_points.lock() {
-                            pts.clear();
+                        flush_annotation_delta(state, true);
+                        let was_drawing = state
+                            .annotate_draw
+                            .lock()
+                            .map(|mut ann| {
+                                let d = ann.drawing;
+                                ann.drawing = false;
+                                if !ann.current_pts.is_empty() {
+                                    let finished = std::mem::take(&mut ann.current_pts);
+                                    ann.recent_strokes.push((finished, Instant::now()));
+                                }
+                                ann.sent_len = 0;
+                                d
+                            })
+                            .unwrap_or(false);
+                        if was_drawing {
+                            let _ = ReleaseCapture();
+                            let _ = InvalidateRect(hwnd, None, false);
                         }
                         return LRESULT(0);
                     }
@@ -4879,6 +5040,12 @@ mod win_impl {
                         over_ui = is_over_overlay(&ov, x, y);
                     }
                     if state.annotate_mode.load(Ordering::Acquire) && button == 2 && pressed && !over_ui {
+                        if let Ok(mut ann) = state.annotate_draw.lock() {
+                            ann.drawing = false;
+                            ann.current_pts.clear();
+                            ann.sent_len = 0;
+                            ann.recent_strokes.clear();
+                        }
                         let disp = state.ui_state.lock().map(|u| u.active_display).unwrap_or(0);
                         let _ = state.annotation_tx.try_send(qlink_proto::control::AnnotationEvent {
                             op: qlink_proto::control::AnnotationOp::ClearSender as i32,
@@ -4891,6 +5058,7 @@ mod win_impl {
                             ttl_ms: 0,
                             points: Vec::new(),
                         });
+                        let _ = InvalidateRect(hwnd, None, false);
                         return LRESULT(0);
                     }
                     let view_only = state.ui_state.lock().map(|u| u.view_only).unwrap_or(false);

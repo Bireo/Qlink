@@ -1184,12 +1184,17 @@ async fn serve_peer(
     let video_disp_idx = target_display.clone();
     let video_idr = force_idr_flag.clone();
     let video_proto_v2 = peer_protocol_v2.clone();
+    let video_target_bitrate = target_bitrate.clone();
+    let video_target_fps = target_fps.clone();
     let video_tx_task = tokio::spawn(async move {
         let mut timeline = WallClockTimeline::default();
         let mono_origin = Instant::now();
         let mut frame_id = 1u32;
         let mut dropping = false;
         let mut sent_frames = 0u64;
+        let mut last_backlog_idr = Instant::now() - Duration::from_secs(5);
+        let mut backlog_drop_streak = 0u32;
+        let mut last_local_backoff = Instant::now() - Duration::from_secs(5);
         while let Some(ready) = video_q_rx.recv().await {
             if video_stop.load(Ordering::Acquire) {
                 break;
@@ -1197,12 +1202,30 @@ async fn serve_peer(
             let age = ready.completed_at.elapsed();
             if !ready.keyframe && age > Duration::from_millis(90) {
                 dropping = true;
-                video_idr.store(true, Ordering::Release);
+                if last_backlog_idr.elapsed() >= Duration::from_millis(600) {
+                    last_backlog_idr = Instant::now();
+                    video_idr.store(true, Ordering::Release);
+                }
                 continue;
             }
             // After a skipped frame, every delta frame references missing data: wait for the IDR.
             if dropping && !ready.keyframe {
                 continue;
+            }
+            // Host-side fast congestion guard on non-LAN: if local QUIC RTT spikes >= 220ms
+            // (e.g. 5G RLC bufferbloat before delayed Viewer Telemetry arrives), step bitrate down
+            // immediately by 25% so latency drains instead of climbing to 3000-4000ms!
+            if !video_sender.is_lan()
+                && video_sender.rtt_ms() >= 220.0
+                && last_local_backoff.elapsed() >= Duration::from_millis(800)
+            {
+                last_local_backoff = Instant::now();
+                let cur_br = video_target_bitrate.load(Ordering::Relaxed);
+                let next_br = (cur_br * 3 / 4).max(1_000);
+                if next_br < cur_br {
+                    video_target_bitrate.store(next_br, Ordering::Relaxed);
+                    video_sender.set_rate_hints(next_br, video_target_fps.load(Ordering::Relaxed));
+                }
             }
             let meta = FrameMeta {
                 codec: ready.codec,
@@ -1225,10 +1248,32 @@ async fn serve_peer(
             {
                 Ok(0) => {
                     dropping = true;
-                    video_idr.store(true, Ordering::Release);
+                    backlog_drop_streak = backlog_drop_streak.saturating_add(1);
+                    // Rate-limit recovery IDR requests (>= 600ms) so backlog overflow NEVER
+                    // snowballs into a 60-IDR/sec flood into `quinn`'s send buffer!
+                    if last_backlog_idr.elapsed() >= Duration::from_millis(600) {
+                        last_backlog_idr = Instant::now();
+                        video_idr.store(true, Ordering::Release);
+                    }
+                    // Immediately cut bitrate by 25% when send backlog drops >= 3 frames so the
+                    // pipe drains in <200ms without waiting for delayed Viewer Telemetry!
+                    if !video_sender.is_lan()
+                        && backlog_drop_streak >= 3
+                        && last_local_backoff.elapsed() >= Duration::from_millis(800)
+                    {
+                        last_local_backoff = Instant::now();
+                        backlog_drop_streak = 0;
+                        let cur_br = video_target_bitrate.load(Ordering::Relaxed);
+                        let next_br = (cur_br * 3 / 4).max(1_000);
+                        if next_br < cur_br {
+                            video_target_bitrate.store(next_br, Ordering::Relaxed);
+                            video_sender.set_rate_hints(next_br, video_target_fps.load(Ordering::Relaxed));
+                        }
+                    }
                 }
                 Ok(_) => {
                     dropping = false;
+                    backlog_drop_streak = 0;
                     sent_frames += 1;
                     if sent_frames == 1 || sent_frames % 120 == 0 {
                         tracing::info!(
@@ -1763,20 +1808,28 @@ async fn serve_peer(
                                             effective
                                         };
                                         user_bitrate_ceiling.store(route_safe_effective, Ordering::Relaxed);
+                                        let is_startup_sync =
+                                            peer.session_elapsed() < Duration::from_secs(3);
                                         if !is_auto || !prev_auto || chroma_changed {
-                                            // On non-LAN P2P/Relay, cap immediate jump to <= 8 Mbps (Relay <= 4 Mbps)
-                                            // on initial connect so manual 16-45 Mbps presets don't blast 55% loss at t=1s;
-                                            // Governor then ramps cleanly up to `user_bitrate_ceiling` as link proves clear!
-                                            let initial_target = if peer.path.route.is_lan() {
+                                            // During the initial 3s connect sync on non-LAN, cap the first
+                                            // burst to <= 4.5 Mbps (Relay/Hotspot <= 3 Mbps) so startup IDRs
+                                            // never flood uplink buffers. After 3s, honor explicit manual
+                                            // quality switches immediately on both Desktop and Mobile!
+                                            let next_target = if peer.path.route.is_lan() || !is_startup_sync {
                                                 route_safe_effective
-                                            } else if peer.path.route.is_relay() {
-                                                route_safe_effective.min(4_000)
+                                            } else if peer.path.route.is_relay() || peer.path.hotspot_link {
+                                                route_safe_effective.min(3_000)
                                             } else {
-                                                route_safe_effective.min(8_000)
+                                                route_safe_effective.min(4_500)
                                             };
-                                            target_bitrate.store(initial_target, Ordering::Relaxed);
+                                            target_bitrate.store(next_target, Ordering::Relaxed);
+                                            if !is_startup_sync {
+                                                peer.on_manual_bitrate_change(next_target);
+                                            }
                                         } else if peer.path.route.is_lan() {
                                             target_bitrate.fetch_max(route_safe_effective, Ordering::Relaxed);
+                                        } else if !is_startup_sync && !prev_auto {
+                                            peer.on_manual_bitrate_change(target_bitrate.load(Ordering::Relaxed));
                                         }
                                     }
                                     let br_now = target_bitrate.load(Ordering::Relaxed);
@@ -1792,13 +1845,16 @@ async fn serve_peer(
                                     max_encode_h.store(cap_h, Ordering::Release);
                                     // Avoid redundant encoder rebuild + double/triple IDR burst when Viewer's
                                     // initial `sync_live_session_prefs` echoes already-active stream parameters!
+                                    let bitrate_changed = br_now != prev_br;
                                     let stream_params_changed = fps_now != prev_fps
                                         || scale_pct != prev_scale
                                         || chroma_changed
                                         || cap_w != prev_cap_w
-                                        || cap_h != prev_cap_h
-                                        || (!is_auto && br_now != prev_br)
-                                        || (is_auto && br_now != prev_br && peer.path.route.is_lan());
+                                        || cap_h != prev_cap_h;
+                                    // Bitrate-only changes are applied in place by the encode worker via
+                                    // `set_bitrate_kbps` on the very next frame; no forced IDR, so dragging the
+                                    // mobile bitrate slider never floods keyframes or causes FPS dips.
+                                    let _ = bitrate_changed;
                                     if stream_params_changed {
                                         force_reconfig_flag.store(true, Ordering::Release);
                                         force_idr_flag.store(true, Ordering::Release);
@@ -1858,9 +1914,11 @@ async fn serve_peer(
                             user_ceil
                         };
                         let cur_br = target_bitrate.load(Ordering::Relaxed);
+                        let host_rtt_ms = peer.conn.rtt().as_secs_f64() * 1000.0;
+                        let effective_rtt_ms = f64::from(t.rtt_ms).max(host_rtt_ms);
                         let decision = peer.apply_telemetry(
                             t.loss_percent,
-                            Some(f64::from(t.rtt_ms)),
+                            Some(effective_rtt_ms),
                             br_cap,
                             cur_br,
                             cur_fps,
@@ -1875,7 +1933,7 @@ async fn serve_peer(
                             let allow_manual_adapt = !is_auto_q
                                 && ((clamped < cur_br
                                     && (t.loss_percent >= 10.0
-                                        || t.rtt_ms >= 200.0
+                                        || effective_rtt_ms >= 200.0
                                         || peer.path.route.is_relay()))
                                     || (clamped > cur_br && cur_br < br_cap));
                             if is_auto_q || allow_manual_adapt {
@@ -2129,15 +2187,14 @@ impl VramEncodeWorker {
                         continue;
                     };
 
-                    // Live bitrate check inside encode worker (Phase 3B Native NVENC executes in <1ms without rebuild!)
+                    // Live bitrate check inside encode worker (Native NVENC & MF ICodecAPI apply in-place).
+                    // Only trigger a full pipeline rebuild if `set_bitrate_kbps` is explicitly rejected,
+                    // preventing periodic 200ms encoder teardowns & FPS plunges during bitrate changes!
                     let new_br = target_bitrate.load(Ordering::Relaxed);
                     if new_br != last_bitrate {
                         let accepted = encoder.set_bitrate_kbps(new_br);
-                        let instant = encoder.supports_instant_bitrate_reconfigure();
-                        let big_delta = last_bitrate > 0
-                            && (new_br.abs_diff(last_bitrate) * 100 / last_bitrate) >= 50;
                         last_bitrate = new_br;
-                        if (!accepted || (!instant && big_delta))
+                        if !accepted
                             && last_bitrate_rebuild.elapsed() >= Duration::from_millis(4000)
                         {
                             last_bitrate_rebuild = Instant::now();
@@ -2873,13 +2930,8 @@ fn run_win_capture_encode_loop(
             if new_br != last_bitrate {
                 if let Some(ref enc) = fallback_encoder {
                     let accepted = enc.set_bitrate_kbps(new_br);
-                    let big_delta = last_bitrate > 0
-                        && (new_br.abs_diff(last_bitrate) * 100 / last_bitrate) >= 25;
                     last_bitrate = new_br;
-                    if !accepted
-                        || (big_delta
-                            && last_bitrate_rebuild.elapsed() >= Duration::from_millis(1500))
-                    {
+                    if !accepted && last_bitrate_rebuild.elapsed() >= Duration::from_millis(1500) {
                         need_bitrate_reconfig = true;
                     } else {
                         publish_fallback_state(

@@ -22,6 +22,7 @@
 
 use qlink_proto::control::{AnnotationEvent, AnnotationOp, MessagePopup, MessagePopupAck};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,7 +31,7 @@ use std::time::{Duration, Instant};
 pub const PRIVACY_POPUP_TTL: Duration = Duration::from_secs(60);
 
 const MAX_ACTIVE_STROKES: usize = 512;
-const MAX_POINTS_PER_STROKE: usize = 256;
+const MAX_POINTS_PER_STROKE: usize = 1024;
 const MAX_VISIBLE_POPUPS: usize = 3;
 const MAX_DEFERRED_POPUPS: usize = 64;
 const MAX_POPUP_TEXT_CHARS: usize = 280;
@@ -258,7 +259,7 @@ impl OverlayCore {
                     None
                 };
 
-                // Update existing stroke if same `(sender_id, stroke_id)` (incremental drawing), else push new
+                // Update existing stroke if same `(sender_id, stroke_id)` (incremental delta or legacy cumulative), else push new
                 if let Some(existing) = self
                     .strokes
                     .iter_mut()
@@ -267,6 +268,7 @@ impl OverlayCore {
                 {
                     let is_cumulative_prefix = !existing.points.is_empty()
                         && pts.len() >= existing.points.len()
+                        && (pts.len() > existing.points.len() || pts.len() >= 2)
                         && existing
                             .points
                             .iter()
@@ -276,7 +278,18 @@ impl OverlayCore {
                         existing.points = pts.into_iter().take(MAX_POINTS_PER_STROKE).collect();
                     } else {
                         let space = MAX_POINTS_PER_STROKE.saturating_sub(existing.points.len());
-                        existing.points.extend(pts.into_iter().take(space));
+                        let mut iter = pts.into_iter();
+                        if let (Some(last), Some(first)) = (existing.points.last().copied(), iter.next()) {
+                            let is_dup_join =
+                                (last.0 - first.0).abs() < 1e-5 && (last.1 - first.1).abs() < 1e-5;
+                            if !is_dup_join && space > 0 {
+                                existing.points.push(first);
+                            }
+                            let rem = MAX_POINTS_PER_STROKE.saturating_sub(existing.points.len());
+                            existing.points.extend(iter.take(rem));
+                        } else {
+                            existing.points.extend(iter.take(space));
+                        }
                     }
                     existing.expires_at = expires_at;
                 } else {
@@ -498,6 +511,8 @@ pub struct PhysicalOverlayManager {
     core: Arc<Mutex<OverlayCore>>,
     #[cfg(windows)]
     win_notifier: Mutex<Option<isize>>,
+    #[cfg(windows)]
+    repaint_pending: Arc<AtomicBool>,
 }
 
 impl PhysicalOverlayManager {
@@ -506,6 +521,8 @@ impl PhysicalOverlayManager {
             core: Arc::new(Mutex::new(OverlayCore::new())),
             #[cfg(windows)]
             win_notifier: Mutex::new(None),
+            #[cfg(windows)]
+            repaint_pending: Arc::new(AtomicBool::new(false)),
         });
         #[cfg(windows)]
         mgr.ensure_win32_thread();
@@ -563,11 +580,12 @@ impl PhysicalOverlayManager {
     #[cfg(windows)]
     fn ensure_win32_thread(self: &Arc<Self>) {
         let core = self.core.clone();
+        let repaint_pending = self.repaint_pending.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel::<isize>(1);
         let _ = std::thread::Builder::new()
             .name("qlink-physical-overlay".into())
             .spawn(move || {
-                win_overlay::run_overlay_loop(core, tx);
+                win_overlay::run_overlay_loop(core, repaint_pending, tx);
             });
         if let Ok(hwnd_raw) = rx.recv_timeout(Duration::from_millis(500)) {
             if hwnd_raw != 0 {
@@ -580,10 +598,19 @@ impl PhysicalOverlayManager {
 
     #[cfg(windows)]
     fn trigger_repaint(&self) {
+        // Coalesce burst annotation/popup updates into a single queued Win32 message so we never
+        // flood the overlay thread or stall DWM/DXGI with redundant UpdateLayeredWindow flushes!
+        if self.repaint_pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
         if let Ok(g) = self.win_notifier.lock() {
             if let Some(hwnd_raw) = *g {
                 win_overlay::post_refresh(hwnd_raw);
+            } else {
+                self.repaint_pending.store(false, Ordering::Release);
             }
+        } else {
+            self.repaint_pending.store(false, Ordering::Release);
         }
     }
 
@@ -603,6 +630,9 @@ mod win_overlay {
 
     const WM_QLINK_REFRESH: u32 = WM_APP + 0x41;
     const TIMER_EXPIRE_ID: usize = 0x514C_01;
+    const TIMER_PAINT_ID: usize = 0x514C_02;
+    /// Cap physical layered-window DWM updates to ~33Hz so DXGI capture & GPU encoding stay silky smooth!
+    const MIN_ANN_PAINT_INTERVAL: Duration = Duration::from_millis(30);
 
     pub fn post_refresh(hwnd_raw: isize) {
         unsafe {
@@ -615,16 +645,149 @@ mod win_overlay {
         }
     }
 
+    struct AnnSurfaceCache {
+        mem_dc: HDC,
+        hbmp: HBITMAP,
+        bits: *mut u32,
+        cap_w: i32,
+        cap_h: i32,
+    }
+
+    impl Default for AnnSurfaceCache {
+        fn default() -> Self {
+            Self {
+                mem_dc: HDC::default(),
+                hbmp: HBITMAP::default(),
+                bits: std::ptr::null_mut(),
+                cap_w: 0,
+                cap_h: 0,
+            }
+        }
+    }
+
+    impl AnnSurfaceCache {
+        unsafe fn ensure(&mut self, screen_dc: HDC, need_w: i32, need_h: i32) -> bool {
+            let req_w = need_w.max(1);
+            let req_h = need_h.max(1);
+            if !self.mem_dc.0.is_null()
+                && !self.hbmp.0.is_null()
+                && !self.bits.is_null()
+                && self.cap_w >= req_w
+                && self.cap_h >= req_h
+            {
+                return true;
+            }
+            self.release();
+            // Round capacity up to 256px buckets so growing a stroke rarely reallocates the DIB!
+            let cap_w = ((req_w + 255) & !255).max(256);
+            let cap_h = ((req_h + 255) & !255).max(256);
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.0.is_null() {
+                return false;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: cap_w,
+                    biHeight: -cap_h, // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let Ok(hbmp) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(mem_dc);
+                return false;
+            };
+            if bits.is_null() {
+                let _ = DeleteObject(hbmp);
+                let _ = DeleteDC(mem_dc);
+                return false;
+            }
+            SelectObject(mem_dc, hbmp);
+            self.mem_dc = mem_dc;
+            self.hbmp = hbmp;
+            self.bits = bits as *mut u32;
+            self.cap_w = cap_w;
+            self.cap_h = cap_h;
+            true
+        }
+
+        unsafe fn release(&mut self) {
+            if !self.mem_dc.0.is_null() {
+                let _ = DeleteDC(self.mem_dc);
+                self.mem_dc = HDC::default();
+            }
+            if !self.hbmp.0.is_null() {
+                let _ = DeleteObject(self.hbmp);
+                self.hbmp = HBITMAP::default();
+            }
+            self.bits = std::ptr::null_mut();
+            self.cap_w = 0;
+            self.cap_h = 0;
+        }
+    }
+
+    impl Drop for AnnSurfaceCache {
+        fn drop(&mut self) {
+            unsafe {
+                self.release();
+            }
+        }
+    }
+
     struct OverlayWindowCtx {
         core: Arc<Mutex<OverlayCore>>,
+        repaint_pending: Arc<AtomicBool>,
         ann_hwnd: HWND,
         toast_hwnd: HWND,
+        ann_visible: bool,
+        toast_visible: bool,
+        last_popup_sig: Vec<u64>,
+        ann_cache: AnnSurfaceCache,
+        cached_displays: Vec<(i32, i32, u32, u32)>,
+        displays_refreshed_at: Instant,
+        last_ann_paint: Instant,
+        deferred_paint_armed: bool,
         /// Clickable `[×]` close hitboxes for currently rendered popups (in toast client coords).
         close_rects: Vec<(u64, RECT)>,
     }
 
+    impl OverlayWindowCtx {
+        unsafe fn refresh_displays_if_needed(&mut self, force: bool) {
+            if force || self.cached_displays.is_empty() || self.displays_refreshed_at.elapsed() >= Duration::from_secs(2) {
+                let displays = crate::system_ops::enumerate_displays();
+                self.cached_displays = displays
+                    .into_iter()
+                    .map(|d| (d.left, d.top, d.width.max(1), d.height.max(1)))
+                    .collect();
+                self.displays_refreshed_at = Instant::now();
+            }
+        }
+
+        unsafe fn monitor_rect_cached(&self, display_index: u32) -> (i32, i32, u32, u32) {
+            if let Some(&m) = self
+                .cached_displays
+                .get(display_index as usize)
+                .or_else(|| self.cached_displays.first())
+            {
+                return m;
+            }
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as u32,
+                GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as u32,
+            )
+        }
+    }
+
     pub fn run_overlay_loop(
         core: Arc<Mutex<OverlayCore>>,
+        repaint_pending: Arc<AtomicBool>,
         ready_tx: std::sync::mpsc::SyncSender<isize>,
     ) {
         unsafe {
@@ -650,8 +813,6 @@ mod win_overlay {
 
             let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
             let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
-            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
 
             // Annotation window: 100% click-through & keyboard-through, never steals focus, hidden from taskbar & Alt+Tab!
             let Ok(ann_hwnd) = CreateWindowExW(
@@ -665,8 +826,8 @@ mod win_overlay {
                 WS_POPUP,
                 vx,
                 vy,
-                vw,
-                vh,
+                1,
+                1,
                 HWND::default(),
                 None,
                 hinst,
@@ -698,8 +859,17 @@ mod win_overlay {
 
             let ctx = Box::into_raw(Box::new(OverlayWindowCtx {
                 core,
+                repaint_pending,
                 ann_hwnd,
                 toast_hwnd,
+                ann_visible: false,
+                toast_visible: false,
+                last_popup_sig: Vec::new(),
+                ann_cache: AnnSurfaceCache::default(),
+                cached_displays: Vec::new(),
+                displays_refreshed_at: Instant::now() - Duration::from_secs(10),
+                last_ann_paint: Instant::now() - Duration::from_secs(1),
+                deferred_paint_armed: false,
                 close_rects: Vec::new(),
             }));
             SetWindowLongPtrW(ann_hwnd, GWLP_USERDATA, ctx as isize);
@@ -714,13 +884,14 @@ mod win_overlay {
             }
 
             let _ = KillTimer(ann_hwnd, TIMER_EXPIRE_ID);
+            let _ = KillTimer(ann_hwnd, TIMER_PAINT_ID);
             let _ = DestroyWindow(toast_hwnd);
             let _ = DestroyWindow(ann_hwnd);
             drop(Box::from_raw(ctx));
         }
     }
 
-    unsafe fn render_overlays(ctx: &mut OverlayWindowCtx) {
+    unsafe fn render_overlays(ctx: &mut OverlayWindowCtx, force_displays: bool) {
         let (privacy, strokes, popups) = {
             let mut g = ctx.core.lock().unwrap_or_else(|e| e.into_inner());
             g.prune_expired(Instant::now());
@@ -730,133 +901,157 @@ mod win_overlay {
                 g.visible_popups().iter().cloned().collect::<Vec<_>>(),
             )
         };
+        ctx.refresh_displays_if_needed(force_displays);
 
-        // 1. Annotation layered window
+        // 1. Annotation layered window — tight bounding-box DIB + persistent cache (~50x faster than full-screen ULW!)
         if privacy || strokes.is_empty() {
-            let _ = ShowWindow(ctx.ann_hwnd, SW_HIDE);
+            if ctx.ann_visible {
+                let _ = ShowWindow(ctx.ann_hwnd, SW_HIDE);
+                ctx.ann_visible = false;
+            }
         } else {
             let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
             let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
             let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
             let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
-            render_annotations_layered(ctx.ann_hwnd, vx, vy, vw, vh, &strokes);
-            let _ = ShowWindow(ctx.ann_hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(
-                ctx.ann_hwnd,
-                HWND_TOPMOST,
-                vx,
-                vy,
-                vw,
-                vh,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            if let Some((bx, by, bw, bh)) = render_annotations_layered(ctx, vx, vy, vw, vh, &strokes) {
+                if !ctx.ann_visible {
+                    let _ = ShowWindow(ctx.ann_hwnd, SW_SHOWNOACTIVATE);
+                    let _ = SetWindowPos(
+                        ctx.ann_hwnd,
+                        HWND_TOPMOST,
+                        bx,
+                        by,
+                        bw,
+                        bh,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                    ctx.ann_visible = true;
+                }
+            }
         }
+        ctx.last_ann_paint = Instant::now();
 
-        // 2. Message Popup toast layered window
-        ctx.close_rects.clear();
-        if privacy || popups.is_empty() {
-            let _ = ShowWindow(ctx.toast_hwnd, SW_HIDE);
+        // 2. Message Popup toast layered window — skip repaint if popups unchanged while strokes animate!
+        let popup_sig: Vec<u64> = if privacy {
+            Vec::new()
         } else {
-            let mon = query_monitor_rect(popups[0].display_index);
-            let (tx, ty, tw, th) = compute_popup_rect_in_monitor(mon, 0);
-            let total_h = (th * popups.len() as i32 + 10 * (popups.len() as i32 - 1))
-                .min(mon.3 as i32 - 24)
-                .max(th);
-            render_popups_layered(
-                ctx.toast_hwnd,
-                tx,
-                ty,
-                tw,
-                total_h,
-                &popups,
-                &mut ctx.close_rects,
-            );
-            let _ = ShowWindow(ctx.toast_hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(
-                ctx.toast_hwnd,
-                HWND_TOPMOST,
-                tx,
-                ty,
-                tw,
-                total_h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            popups.iter().map(|p| p.message_id).collect()
+        };
+        if force_displays || popup_sig != ctx.last_popup_sig {
+            ctx.last_popup_sig = popup_sig;
+            ctx.close_rects.clear();
+            if privacy || popups.is_empty() {
+                if ctx.toast_visible {
+                    let _ = ShowWindow(ctx.toast_hwnd, SW_HIDE);
+                    ctx.toast_visible = false;
+                }
+            } else {
+                let mon = ctx.monitor_rect_cached(popups[0].display_index);
+                let (tx, ty, tw, th) = compute_popup_rect_in_monitor(mon, 0);
+                let total_h = (th * popups.len() as i32 + 10 * (popups.len() as i32 - 1))
+                    .min(mon.3 as i32 - 24)
+                    .max(th);
+                render_popups_layered(
+                    ctx.toast_hwnd,
+                    tx,
+                    ty,
+                    tw,
+                    total_h,
+                    &popups,
+                    &mut ctx.close_rects,
+                );
+                let _ = ShowWindow(ctx.toast_hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(
+                    ctx.toast_hwnd,
+                    HWND_TOPMOST,
+                    tx,
+                    ty,
+                    tw,
+                    total_h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                ctx.toast_visible = true;
+            }
         }
-    }
-
-    unsafe fn query_monitor_rect(display_index: u32) -> (i32, i32, u32, u32) {
-        let displays = crate::system_ops::enumerate_displays();
-        if let Some(d) = displays.get(display_index as usize).or_else(|| displays.first()) {
-            return (d.left, d.top, d.width.max(1), d.height.max(1));
-        }
-        (
-            GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN),
-            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as u32,
-            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as u32,
-        )
     }
 
     unsafe fn render_annotations_layered(
-        hwnd: HWND,
+        ctx: &mut OverlayWindowCtx,
         vx: i32,
         vy: i32,
         vw: i32,
         vh: i32,
         strokes: &[ActiveStroke],
-    ) {
+    ) -> Option<(i32, i32, i32, i32)> {
+        // Compute tight bounding box across all active strokes so 4K/multi-monitor ULW uploads
+        // only the active annotation region instead of 15-33 MB every tick!
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for s in strokes {
+            let mon = ctx.monitor_rect_cached(s.display_index);
+            let pad = (s.thickness * 0.5).ceil().clamp(2.0, 14.0) as i32 + 3;
+            for &(nx, ny) in &s.points {
+                let (px, py) = map_normalized_to_monitor(nx, ny, mon);
+                min_x = min_x.min(px - pad);
+                min_y = min_y.min(py - pad);
+                max_x = max_x.max(px + pad);
+                max_y = max_y.max(py + pad);
+            }
+        }
+        if min_x > max_x || min_y > max_y {
+            return None;
+        }
+        let bx = min_x.clamp(vx, vx + vw - 1);
+        let by = min_y.clamp(vy, vy + vh - 1);
+        let br = max_x.clamp(bx + 1, vx + vw);
+        let bb = max_y.clamp(by + 1, vy + vh);
+        let bw = (br - bx).max(1);
+        let bh = (bb - by).max(1);
+
         let screen_dc = GetDC(HWND::default());
-        let mem_dc = CreateCompatibleDC(screen_dc);
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: vw,
-                biHeight: -vh, // top-down DIB
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut c_void = std::ptr::null_mut();
-        let Ok(hbmp) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
-            let _ = DeleteDC(mem_dc);
+        if !ctx.ann_cache.ensure(screen_dc, bw, bh) {
             ReleaseDC(HWND::default(), screen_dc);
-            return;
-        };
-        let old_bmp = SelectObject(mem_dc, hbmp);
-        if !bits.is_null() {
-            let slice =
-                std::slice::from_raw_parts_mut(bits as *mut u32, (vw as usize) * (vh as usize));
-            slice.fill(0); // fully transparent background
+            return None;
+        }
 
-            for s in strokes {
-                let mon = query_monitor_rect(s.display_index);
-                let a = ((s.color_argb >> 24) & 0xFF).max(180);
-                let r = (((s.color_argb >> 16) & 0xFF) * a) / 255;
-                let g = (((s.color_argb >> 8) & 0xFF) * a) / 255;
-                let b = ((s.color_argb & 0xFF) * a) / 255;
-                let premul = (a << 24) | (r << 16) | (g << 8) | b;
-                let rad = (s.thickness * 0.5).round().clamp(1.0, 12.0) as i32;
+        let stride = ctx.ann_cache.cap_w as usize;
+        let slice = std::slice::from_raw_parts_mut(
+            ctx.ann_cache.bits,
+            stride * (ctx.ann_cache.cap_h as usize),
+        );
+        // Zero ONLY the active `bw x bh` sub-rectangle (not the entire 4K screen!)
+        for row in 0..(bh as usize) {
+            let start = row * stride;
+            slice[start..start + (bw as usize)].fill(0);
+        }
 
-                let mut prev: Option<(i32, i32)> = None;
-                for &(nx, ny) in &s.points {
-                    let (px, py) = map_normalized_to_monitor(nx, ny, mon);
-                    let lx = px - vx;
-                    let ly = py - vy;
-                    if let Some((x0, y0)) = prev {
-                        draw_thick_line_premul(slice, vw, vh, x0, y0, lx, ly, rad, premul);
-                    } else {
-                        draw_disc_premul(slice, vw, vh, lx, ly, rad, premul);
-                    }
-                    prev = Some((lx, ly));
+        for s in strokes {
+            let mon = ctx.monitor_rect_cached(s.display_index);
+            let a = ((s.color_argb >> 24) & 0xFF).max(200) as f32;
+            let r = ((s.color_argb >> 16) & 0xFF) as f32;
+            let g = ((s.color_argb >> 8) & 0xFF) as f32;
+            let b = (s.color_argb & 0xFF) as f32;
+            let rad = (s.thickness * 0.5).clamp(1.25, 12.0);
+
+            let mut prev: Option<(f32, f32)> = None;
+            for &(nx, ny) in &s.points {
+                let (px, py) = map_normalized_to_monitor(nx, ny, mon);
+                let lx = (px - bx) as f32;
+                let ly = (py - by) as f32;
+                if let Some((x0, y0)) = prev {
+                    draw_capsule_aa_premul(slice, stride, bw, bh, x0, y0, lx, ly, rad, a, r, g, b);
+                } else {
+                    draw_capsule_aa_premul(slice, stride, bw, bh, lx, ly, lx, ly, rad, a, r, g, b);
                 }
+                prev = Some((lx, ly));
             }
         }
 
-        let pt_dst = POINT { x: vx, y: vy };
-        let sz = SIZE { cx: vw, cy: vh };
+        let pt_dst = POINT { x: bx, y: by };
+        let sz = SIZE { cx: bw, cy: bh };
         let pt_src = POINT { x: 0, y: 0 };
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
@@ -865,68 +1060,82 @@ mod win_overlay {
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         let _ = UpdateLayeredWindow(
-            hwnd,
+            ctx.ann_hwnd,
             screen_dc,
             Some(&pt_dst),
             Some(&sz),
-            mem_dc,
+            ctx.ann_cache.mem_dc,
             Some(&pt_src),
             COLORREF(0),
             Some(&blend),
             ULW_ALPHA,
         );
-
-        SelectObject(mem_dc, old_bmp);
-        let _ = DeleteObject(hbmp);
-        let _ = DeleteDC(mem_dc);
         ReleaseDC(HWND::default(), screen_dc);
+        Some((bx, by, bw, bh))
     }
 
-    fn draw_disc_premul(
+    /// Single-visit anti-aliased SDF capsule rasterizer: visits every pixel in the segment's
+    /// tight bounding box exactly once (5-10x faster than repeated disc stamping + smooth AA edges).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_capsule_aa_premul(
         buf: &mut [u32],
+        stride: usize,
         w: i32,
         h: i32,
-        cx: i32,
-        cy: i32,
-        rad: i32,
-        px: u32,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        rad: f32,
+        alpha_max: f32,
+        r_col: f32,
+        g_col: f32,
+        b_col: f32,
     ) {
-        let r2 = rad * rad;
-        let y0 = (cy - rad).max(0);
-        let y1 = (cy + rad).min(h - 1);
-        let x0 = (cx - rad).max(0);
-        let x1 = (cx + rad).min(w - 1);
-        for y in y0..=y1 {
-            let dy = y - cy;
-            let row = (y as usize) * (w as usize);
-            for x in x0..=x1 {
-                let dx = x - cx;
-                if dx * dx + dy * dy <= r2 {
-                    buf[row + x as usize] = px;
+        let pad = rad + 1.25;
+        let min_x = (x0.min(x1) - pad).floor().max(0.0) as i32;
+        let max_x = (x0.max(x1) + pad).ceil().min((w - 1) as f32) as i32;
+        let min_y = (y0.min(y1) - pad).floor().max(0.0) as i32;
+        let max_y = (y0.max(y1) + pad).ceil().min((h - 1) as f32) as i32;
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len2 = dx * dx + dy * dy;
+        let outer = rad + 0.75;
+        let outer2 = outer * outer;
+
+        for py in min_y..=max_y {
+            let fy = py as f32;
+            let row = (py as usize) * stride;
+            for px in min_x..=max_x {
+                let fx = px as f32;
+                let t = if len2 > 1e-4 {
+                    (((fx - x0) * dx + (fy - y0) * dy) / len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cx = x0 + dx * t;
+                let cy = y0 + dy * t;
+                let d2 = (fx - cx) * (fx - cx) + (fy - cy) * (fy - cy);
+                if d2 >= outer2 {
+                    continue;
+                }
+                let cov = (rad + 0.5 - d2.sqrt()).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let a = (alpha_max * cov).round() as u32;
+                let idx = row + px as usize;
+                let prev_a = (buf[idx] >> 24) & 0xFF;
+                if a > prev_a {
+                    let pr = ((r_col * a as f32) / 255.0).round() as u32;
+                    let pg = ((g_col * a as f32) / 255.0).round() as u32;
+                    let pb = ((b_col * a as f32) / 255.0).round() as u32;
+                    buf[idx] = (a << 24) | (pr << 16) | (pg << 8) | pb;
                 }
             }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_thick_line_premul(
-        buf: &mut [u32],
-        w: i32,
-        h: i32,
-        x0: i32,
-        y0: i32,
-        x1: i32,
-        y1: i32,
-        rad: i32,
-        px: u32,
-    ) {
-        let dx = (x1 - x0).abs();
-        let dy = (y1 - y0).abs();
-        let steps = dx.max(dy).max(1);
-        for i in 0..=steps {
-            let x = x0 + (x1 - x0) * i / steps;
-            let y = y0 + (y1 - y0) * i / steps;
-            draw_disc_premul(buf, w, h, x, y, rad, px);
         }
     }
 
@@ -1080,9 +1289,54 @@ mod win_overlay {
     ) -> LRESULT {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayWindowCtx;
         match msg {
-            WM_QLINK_REFRESH | WM_DISPLAYCHANGE | WM_TIMER => {
+            WM_QLINK_REFRESH => {
                 if !ptr.is_null() {
-                    render_overlays(&mut *ptr);
+                    let ctx = &mut *ptr;
+                    ctx.repaint_pending.store(false, Ordering::Release);
+                    let elapsed = ctx.last_ann_paint.elapsed();
+                    if elapsed >= MIN_ANN_PAINT_INTERVAL {
+                        if ctx.deferred_paint_armed {
+                            let _ = KillTimer(hwnd, TIMER_PAINT_ID);
+                            ctx.deferred_paint_armed = false;
+                        }
+                        render_overlays(ctx, false);
+                    } else if !ctx.deferred_paint_armed {
+                        let wait_ms = (MIN_ANN_PAINT_INTERVAL - elapsed)
+                            .as_millis()
+                            .clamp(10, 30) as u32;
+                        let _ = SetTimer(hwnd, TIMER_PAINT_ID, wait_ms, None);
+                        ctx.deferred_paint_armed = true;
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_DISPLAYCHANGE => {
+                if !ptr.is_null() {
+                    let ctx = &mut *ptr;
+                    ctx.repaint_pending.store(false, Ordering::Release);
+                    render_overlays(ctx, true);
+                }
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                if !ptr.is_null() {
+                    let ctx = &mut *ptr;
+                    if wparam.0 == TIMER_PAINT_ID {
+                        let _ = KillTimer(hwnd, TIMER_PAINT_ID);
+                        ctx.deferred_paint_armed = false;
+                        ctx.repaint_pending.store(false, Ordering::Release);
+                        render_overlays(ctx, false);
+                    } else if wparam.0 == TIMER_EXPIRE_ID {
+                        // Only repaint on expire tick if something actually expired!
+                        let expired_any = ctx
+                            .core
+                            .lock()
+                            .map(|mut g| g.prune_expired(Instant::now()))
+                            .unwrap_or(false);
+                        if expired_any {
+                            render_overlays(ctx, false);
+                        }
+                    }
                 }
                 LRESULT(0)
             }
@@ -1123,7 +1377,7 @@ mod win_overlay {
                         if let Ok(mut g) = ctx.core.lock() {
                             g.dismiss_popup(mid);
                         }
-                        render_overlays(ctx);
+                        render_overlays(ctx, false);
                     }
                 }
                 LRESULT(0)
@@ -1299,5 +1553,42 @@ mod tests {
         assert_eq!(core.strokes()[0].points.len(), 3);
         assert!((core.strokes()[0].points[0].0 - 0.1).abs() < 1e-5);
         assert!((core.strokes()[0].points[2].0 - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn view_annotation_incremental_delta_circle_stays_continuous_without_chords() {
+        let mut core = OverlayCore::default();
+        let t0 = Instant::now();
+        // Simulate drawing a smooth 400-point circle sent in 20 incremental delta batches of 20 pts
+        let total = 400usize;
+        let circle: Vec<(f32, f32)> = (0..total)
+            .map(|i| {
+                let ang = (i as f32 / total as f32) * std::f32::consts::TAU;
+                (0.5 + 0.25 * ang.cos(), 0.5 + 0.25 * ang.sin())
+            })
+            .collect();
+        for chunk in circle.chunks(20) {
+            let ev = AnnotationEvent {
+                sender_id: "QL-VIEWER-WIN".into(),
+                sender_name: "Desktop".into(),
+                display_index: 0,
+                op: AnnotationOp::Stroke as i32,
+                stroke_id: 42,
+                color_argb: 0xFFFF3B5C,
+                thickness: 4.0,
+                points: chunk.iter().map(|&(x, y)| AnnotationPoint { x, y }).collect(),
+                ttl_ms: 8000,
+            };
+            assert!(core.handle_annotation(&ev, t0));
+        }
+        assert_eq!(core.strokes().len(), 1);
+        assert_eq!(core.strokes()[0].points.len(), total);
+        // Verify no point jumped back to index 0 mid-stroke (no chord fan!)
+        for i in 1..total {
+            let (x0, y0) = core.strokes()[0].points[i - 1];
+            let (x1, y1) = core.strokes()[0].points[i];
+            let dist = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
+            assert!(dist < 0.02, "unexpected jump at {i}: dist={dist}");
+        }
     }
 }

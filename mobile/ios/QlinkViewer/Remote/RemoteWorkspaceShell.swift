@@ -240,6 +240,25 @@ struct IOSRemoteWorkspaceShell: View {
     @State private var annStrokeSeq: UInt64 = 1
     @State private var annStrokes: [(points: [CGPoint], createdAt: Date)] = []
     @State private var currentAnnStroke: [CGPoint] = []
+    @State private var annSentCount: Int = 0
+    @State private var annLastFlushAt: TimeInterval = 0
+
+    private func flushAnnDelta(force: Bool) {
+        guard annSentCount < currentAnnStroke.count else { return }
+        let now = Date().timeIntervalSinceReferenceDate
+        let unsent = currentAnnStroke.count - annSentCount
+        if !force && unsent < 10 && (now - annLastFlushAt) < 0.028 { return }
+        var flat: [Float] = []
+        flat.reserveCapacity(unsent * 2)
+        for idx in annSentCount..<currentAnnStroke.count {
+            let p = currentAnnStroke[idx]
+            flat.append(Float(p.x))
+            flat.append(Float(p.y))
+        }
+        annSentCount = currentAnnStroke.count
+        annLastFlushAt = now
+        bridge.sendAnnotationStroke(strokeId: annStrokeSeq, pointsXy: flat)
+    }
 
     private func openDrawerSmoothly() {
         drawerDismissToken &+= 1
@@ -954,6 +973,7 @@ struct IOSRemoteWorkspaceShell: View {
                                     if !store.annotateMode {
                                         currentAnnStroke.removeAll()
                                         annStrokes.removeAll()
+                                        annSentCount = 0
                                     } else {
                                         store.showTransientToast("已开启屏幕批注，在画面滑动即可标注")
                                     }
@@ -975,6 +995,7 @@ struct IOSRemoteWorkspaceShell: View {
                                     Button {
                                         annStrokes.removeAll()
                                         currentAnnStroke.removeAll()
+                                        annSentCount = 0
                                         bridge.clearAnnotations()
                                     } label: {
                                         Text("清除")
@@ -1179,6 +1200,7 @@ struct IOSRemoteWorkspaceShell: View {
                 store.annotateMode = false
                 currentAnnStroke.removeAll()
                 annStrokes.removeAll()
+                annSentCount = 0
             } else if store.showKeyboard {
                 withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
                     store.showKeyboard = false
@@ -1447,26 +1469,23 @@ struct IOSRemoteWorkspaceShell: View {
                                 let pt = CGPoint(x: nx, y: ny)
                                 if currentAnnStroke.isEmpty {
                                     annStrokeSeq &+= 1
+                                    annSentCount = 0
                                     currentAnnStroke.append(pt)
-                                    bridge.sendAnnotationStroke(strokeId: annStrokeSeq, pointsXy: [Float(nx), Float(ny)])
+                                    flushAnnDelta(force: true)
                                 } else if let last = currentAnnStroke.last,
-                                          hypot(nx - last.x, ny - last.y) >= 0.004,
-                                          currentAnnStroke.count < 160 {
+                                          hypot(nx - last.x, ny - last.y) >= 0.0035,
+                                          currentAnnStroke.count < 1024 {
                                     currentAnnStroke.append(pt)
-                                    var flat: [Float] = []
-                                    flat.reserveCapacity(currentAnnStroke.count * 2)
-                                    for p in currentAnnStroke {
-                                        flat.append(Float(p.x))
-                                        flat.append(Float(p.y))
-                                    }
-                                    bridge.sendAnnotationStroke(strokeId: annStrokeSeq, pointsXy: flat)
+                                    flushAnnDelta(force: false)
                                 }
                             }
                             .onEnded { _ in
+                                flushAnnDelta(force: true)
                                 if !currentAnnStroke.isEmpty {
                                     annStrokes.append((points: currentAnnStroke, createdAt: Date()))
                                     currentAnnStroke.removeAll()
                                 }
+                                annSentCount = 0
                             }
                     )
                     .task(id: annStrokes.count) {

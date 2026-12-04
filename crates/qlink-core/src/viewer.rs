@@ -804,8 +804,12 @@ impl ViewerSession {
                         for nack in out.nack_requests {
                             let _ = dg_conn.send_datagram(nack.encode());
                         }
-                        // Phase 2.2: Unilateral <600ms P2P blackhole self-rescue watchdog!
-                        match migration_ctrl.evaluate_health(&dg_mux) {
+                        // Phase 2.2: RTT-adaptive blackhole self-rescue watchdog:
+                        // - Low-RTT LAN/loopback (<25ms): rapid 400ms unilateral Relay rescue.
+                        // - WAN/IPv6/5G (>=25ms): 1400ms jitter allowance so wireless hiccups never
+                        //   falsely flip healthy Direct IPv6 onto Relay!
+                        let cur_rtt_ms = dg_conn.rtt().as_secs_f64() * 1000.0;
+                        match migration_ctrl.evaluate_health_with_rtt(&dg_mux, cur_rtt_ms) {
                             MigrationAction::UnilateralRelayRescue { relay, epoch } => {
                                 tracing::warn!(
                                     epoch,
