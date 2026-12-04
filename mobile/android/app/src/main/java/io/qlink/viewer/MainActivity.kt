@@ -473,7 +473,6 @@ private fun QlinkAndroidRoot(
         if (authToken.isNotBlank() && activeRemoteTargetId == null) {
             runCatching { HubAccountClient.health(hubHttp) }.onSuccess { h ->
                 allowPureRelay = h.allowPureRelay
-                remoteController.allowPureRelay = h.allowPureRelay
                 nativeClient.setAllowPureRelay(h.allowPureRelay)
                 if (!h.allowPureRelay && forceRelay) {
                     forceRelay = false
@@ -489,7 +488,6 @@ private fun QlinkAndroidRoot(
                 if (tick % 4 == 0) {
                     runCatching { HubAccountClient.health(hubHttp) }.onSuccess { h ->
                         allowPureRelay = h.allowPureRelay
-                        remoteController.allowPureRelay = h.allowPureRelay
                         nativeClient.setAllowPureRelay(h.allowPureRelay)
                         if (!h.allowPureRelay && forceRelay) {
                             forceRelay = false
@@ -536,6 +534,10 @@ private fun QlinkAndroidRoot(
 
     // Modular remote workspace controller (single source of truth for v2 UI + host commands)
     val remoteController = remember(nativeClient) { RemoteSessionController(activity, nativeClient) }
+    LaunchedEffect(allowPureRelay) {
+        remoteController.allowPureRelay = allowPureRelay
+        nativeClient.setAllowPureRelay(allowPureRelay)
+    }
 
     // Active remote control lease heartbeat + real-time incoming nudge capsule delivery ("C 想控制此设备")
     // Only heartbeat while genuinely connected (never keep a device stuck in "被控中" after disconnect/error!)
