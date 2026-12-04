@@ -1200,6 +1200,7 @@ private fun QlinkAndroidRoot(
                                         onAllowPureRelayChanged = { allow ->
                                             allowPureRelay = allow
                                             remoteController.allowPureRelay = allow
+                                            nativeClient.setAllowPureRelay(allow)
                                             if (!allow && forceRelay) {
                                                 forceRelay = false
                                                 prefs.edit().putBoolean("force_relay", false).apply()

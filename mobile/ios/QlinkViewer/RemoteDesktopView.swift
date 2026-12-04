@@ -761,6 +761,7 @@ struct RemoteDesktopView: View {
                         onAllowPureRelayChanged: { allow in
                             allowPureRelay = allow
                             remoteStore.allowPureRelay = allow
+                            bridge.setAllowPureRelay(allow)
                             if !allow && forceRelay { forceRelay = false }
                         },
                         onUserUpdated: { updated, newTok in
@@ -850,6 +851,7 @@ struct RemoteDesktopView: View {
                         onAllowPureRelayChanged: { allow in
                             allowPureRelay = allow
                             remoteStore.allowPureRelay = allow
+                            bridge.setAllowPureRelay(allow)
                             if !allow && forceRelay { forceRelay = false }
                         },
                         onUserUpdated: { updated, newTok in
