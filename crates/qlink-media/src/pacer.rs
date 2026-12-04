@@ -314,6 +314,14 @@ impl MicroPacer {
                             break;
                         }
                     }
+                    // If protected keyframes at the head prevented evicting enough room, drop the
+                    // incoming P-frame rather than letting the queue blow past MAX_PACED_QUEUE_SHARDS
+                    // and inflate tail latency behind an in-flight IDR.
+                    if !is_keyframe && st.paced_queue.len() + shards.len() > MAX_PACED_QUEUE_SHARDS {
+                        st.stats.dropped_queue_overflow += shards.len() as u64;
+                        cv.notify_one();
+                        return;
+                    }
                 }
 
                 let mut last_ts = base;
@@ -381,12 +389,15 @@ impl MicroPacer {
 
     pub fn stats(&self) -> PacerStats {
         let (lock, _) = &*self.shared;
-        lock.lock().unwrap().stats
+        lock.lock().unwrap_or_else(|e| e.into_inner()).stats
     }
 
     pub fn cached_frames(&self) -> usize {
         let (lock, _) = &*self.shared;
-        lock.lock().unwrap().retransmit_ring.frame_count()
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retransmit_ring
+            .frame_count()
     }
 }
 
@@ -681,5 +692,25 @@ mod tests {
         );
         assert_eq!(pacer.cached_frames(), 1, "LAN bypass still populates RetransmitRing");
         assert_eq!(pacer.stats().lan_bypass_frames, 1);
+    }
+
+    #[test]
+    fn pframe_overflow_behind_protected_keyframe_never_exceeds_queue_cap() {
+        let pacer = MicroPacer::new(Arc::new(|_| {}));
+        // Enqueue two large keyframes at slow wire speed so paced_queue stays full with protected keyframes.
+        let kf1: Vec<Bytes> = (0..300u16).map(|i| Bytes::from(vec![(i & 0xFF) as u8; 1100])).collect();
+        let kf2: Vec<Bytes> = (0..220u16).map(|i| Bytes::from(vec![(i & 0xFF) as u8; 1100])).collect();
+        pacer.enqueue_frame(1, true, kf1, 2_000, 120.0, false);
+        pacer.enqueue_frame(2, true, kf2, 2_000, 120.0, false);
+        // Flood incoming P-frames while protected keyframes occupy the head of the queue.
+        for fid in 3..=12u32 {
+            let pf: Vec<Bytes> = (0..40u8).map(|i| Bytes::from(vec![i; 1100])).collect();
+            pacer.enqueue_frame(fid, false, pf, 2_000, 120.0, false);
+        }
+        let stats = pacer.stats();
+        assert!(
+            stats.dropped_queue_overflow > 0,
+            "incoming P-frames must be dropped when protected keyframes saturate MAX_PACED_QUEUE_SHARDS"
+        );
     }
 }

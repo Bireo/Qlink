@@ -48,6 +48,8 @@ mod wasapi {
         prev_r: f32,
         has_prev: bool,
         frac_pos: f64,
+        /// Reusable scratch buffer to avoid per-packet heap allocations on non-48kHz endpoints.
+        scratch: Vec<(f32, f32)>,
     }
 
     impl Default for ResampleState {
@@ -57,6 +59,7 @@ mod wasapi {
                 prev_r: 0.0,
                 has_prev: false,
                 frac_pos: 0.0,
+                scratch: Vec::new(),
             }
         }
     }
@@ -286,7 +289,12 @@ mod wasapi {
                         }
                     } else {
                         // Continuous linear resampling from native rate (e.g. 44.1kHz / 96kHz) -> 48kHz
-                        let mut stereo: Vec<(f32, f32)> = Vec::with_capacity(frame_count + 1);
+                        // Reuses `rs.scratch` to keep the real-time WASAPI capture thread allocation-free.
+                        let mut stereo = std::mem::take(&mut rs.scratch);
+                        stereo.clear();
+                        if stereo.capacity() < frame_count + 1 {
+                            stereo.reserve(frame_count + 1 - stereo.capacity());
+                        }
                         if rs.has_prev {
                             stereo.push((rs.prev_l, rs.prev_r));
                         }
@@ -339,6 +347,7 @@ mod wasapi {
                             rs.prev_r = r;
                             rs.has_prev = true;
                         }
+                        rs.scratch = stereo;
                     }
                     self.capture.ReleaseBuffer(frames)?;
                 }

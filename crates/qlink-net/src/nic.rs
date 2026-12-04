@@ -14,7 +14,9 @@ const DENIED_INTERFACE_SUBSTRINGS: &[&str] = &[
     "mihomo",
     "sing-box",
     "singbox",
-    "meta",
+    "clash-meta",
+    "clash.meta",
+    "meta-tun",
     "v2ray",
     "zerotier",
     "tailscale",
@@ -704,6 +706,8 @@ mod tests {
         for bad in [
             "Wintun Userspace Tunnel",
             "Clash Meta",
+            "clash-meta",
+            "meta-tun",
             "vEthernet (WSL)",
             "vEthernet (Default Switch)",
             "ZeroTier One [abcdef]",
@@ -717,7 +721,7 @@ mod tests {
         ] {
             assert!(!is_physical_interface(bad), "should reject {bad}");
         }
-        for good in ["Ethernet", "Wi-Fi", "WLAN", "以太网", "eth0", "enp5s0", "wlan0", "en0"] {
+        for good in ["Ethernet", "Wi-Fi", "WLAN", "以太网", "eth0", "enp5s0", "wlan0", "en0", "MetaLAN Gigabit"] {
             assert!(is_physical_interface(good), "should allow {good}");
         }
     }

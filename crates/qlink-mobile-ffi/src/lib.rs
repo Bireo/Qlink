@@ -816,6 +816,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let mut last_capture_mode = "DXGI".to_string();
             let mut last_codec_name = "H264".to_string();
             let mut auth_rejected = false;
+            let mut audio_jb = qlink_media::audio_jitter::AudioJitterBuffer::new();
+            let mut last_audio_arrival: Option<(Instant, u32)> = None;
+            let mut audio_jitter_ms = 0.0f64;
 
             loop {
                 tokio::select! {
@@ -962,24 +965,60 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                         let Some(pkt) = a else { continue };
                         total_rx_bytes = total_rx_bytes.saturating_add(pkt.payload.len() as u64);
                         if pkt.kind == MEDIA_AUDIO_ADPCM {
+                            let now = Instant::now();
+                            if let Some((prev_at, prev_ts)) = last_audio_arrival {
+                                let arrival_ms = now.saturating_duration_since(prev_at).as_secs_f64() * 1000.0;
+                                let ts_ms = f64::from(pkt.timestamp_48k.wrapping_sub(prev_ts)) / 48.0;
+                                let dev = (arrival_ms - ts_ms).abs();
+                                if dev < 500.0 {
+                                    audio_jitter_ms = audio_jitter_ms * 0.9 + dev * 0.1;
+                                    audio_jb.set_jitter(audio_jitter_ms as f32);
+                                }
+                            }
+                            last_audio_arrival = Some((now, pkt.timestamp_48k));
                             if let Some(pcm) = decode_stereo_adpcm(&pkt.payload) {
+                                let playable = audio_jb.push(pkt.seq, pcm, now);
+                                if !playable.is_empty() {
+                                    with_live_cb(&task_cb, |cb| {
+                                        if let Some(f) = cb.on_audio_pcm {
+                                            for chunk in &playable {
+                                                unsafe {
+                                                    f(
+                                                        cb.user_data,
+                                                        AUDIO_SAMPLE_RATE,
+                                                        AUDIO_CHANNELS,
+                                                        chunk.as_ptr(),
+                                                        chunk.len(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    _ = stats_tick.tick() => {
+                        if audio_jb.buffered() > 0 {
+                            let playable = audio_jb.drain_ready(Instant::now());
+                            if !playable.is_empty() {
                                 with_live_cb(&task_cb, |cb| {
                                     if let Some(f) = cb.on_audio_pcm {
-                                        unsafe {
-                                            f(
-                                                cb.user_data,
-                                                AUDIO_SAMPLE_RATE,
-                                                AUDIO_CHANNELS,
-                                                pcm.as_ptr(),
-                                                pcm.len(),
-                                            );
+                                        for chunk in &playable {
+                                            unsafe {
+                                                f(
+                                                    cb.user_data,
+                                                    AUDIO_SAMPLE_RATE,
+                                                    AUDIO_CHANNELS,
+                                                    chunk.as_ptr(),
+                                                    chunk.len(),
+                                                );
+                                            }
                                         }
                                     }
                                 });
                             }
                         }
-                    }
-                    _ = stats_tick.tick() => {
                         let secs = last_stats.elapsed().as_secs_f32();
                         if secs >= 0.45 {
                             if connected_at.elapsed() >= Duration::from_secs(15) {

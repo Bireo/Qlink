@@ -1835,12 +1835,10 @@ async fn serve_peer(
                                     let br_now = target_bitrate.load(Ordering::Relaxed);
                                     let fps_now = target_fps.load(Ordering::Relaxed);
                                     let scale_pct = user_scale_pct.load(Ordering::Relaxed);
-                                    // Always honor native resolution ceiling (up to 4K) when scale=100% instead of
-                                    // silently crushing 2K/4K displays to 1080p whenever bitrate < 14 Mbps!
-                                    let (cap_w, cap_h) = (
-                                        cfg.max_width.max(3840),
-                                        cfg.max_height.max(2160),
-                                    );
+                                    // Respect configured resolution ceiling (default 3840x2160) without silently
+                                    // overriding explicit CLI `--max-width/--max-height` or triggering a spurious
+                                    // encoder rebuild on the Viewer's initial sync!
+                                    let (cap_w, cap_h) = (cfg.max_width, cfg.max_height);
                                     max_encode_w.store(cap_w, Ordering::Release);
                                     max_encode_h.store(cap_h, Ordering::Release);
                                     // Avoid redundant encoder rebuild + double/triple IDR burst when Viewer's
