@@ -8,6 +8,9 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 pub const MEDIA_VIDEO_SHARD: u8 = 0x10;
 /// v2.2 Video FEC shard datagram with 10us segmented telemetry & extended capability flags (28B header).
 pub const MEDIA_VIDEO_SHARD_V2: u8 = 0x11;
+/// Reserved: Opus was the original design but the shipped codec is IMA-ADPCM (`0x21`).
+/// The decoder still accepts this tag and the Viewer logs-and-drops it, so an old peer
+/// sending Opus produces a diagnosable warning instead of silence. Do not reuse the tag.
 pub const MEDIA_AUDIO_OPUS: u8 = 0x20;
 /// 48kHz stereo IMA-ADPCM (4:1 compression, self-contained 20ms frame = 968B < 1200B MTU).
 pub const MEDIA_AUDIO_ADPCM: u8 = 0x21;

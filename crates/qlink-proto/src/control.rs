@@ -56,6 +56,9 @@ pub struct Hello {
     pub sender_name: String,
 }
 
+/// Reserved. Every field of a capture reconfiguration currently travels as an
+/// `Unspecified` `HostCommand` with a `quality:` argument; this typed message was never
+/// wired up. Keep the tag allocated so a future typed migration cannot collide.
 #[derive(Clone, PartialEq, Message)]
 pub struct CaptureConfig {
     #[prost(enumeration = "VideoCodec", tag = "1")]
