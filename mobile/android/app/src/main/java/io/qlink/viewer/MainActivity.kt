@@ -4715,7 +4715,7 @@ private fun ProfileTab(
                                                 color = TextSecondary,
                                             )
                                         }
-                                        ApplePrimaryButton(
+                                        AppleCapsuleButton(
                                             text = if (checkingUpdate) "检查中..." else "检查更新",
                                             onClick = onCheckUpdate,
                                             enabled = !checkingUpdate,
