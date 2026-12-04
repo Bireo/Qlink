@@ -1076,6 +1076,10 @@ async fn serve_peer(
     let worker_codec = negotiated_codec.clone();
     let worker_proto_v2 = peer_protocol_v2.clone();
     let worker_hevc_444 = peer_hevc_444_decode.clone();
+    // Snapshot at session start: LAN links can afford full IDRs, everything else is judged by
+    // bits-per-pixel. A later Relay->P2P promotion only makes keyframes cheaper, so keeping the
+    // conservative answer is safe.
+    let worker_route_lan = peer.path.route.is_lan();
 
     // Dedicated OS thread owns DXGI + Media Foundation COM objects cleanly
     std::thread::spawn(move || {
@@ -1102,6 +1106,7 @@ async fn serve_peer(
             worker_codec,
             worker_proto_v2,
             worker_hevc_444,
+            worker_route_lan,
             cursor_tx,
             stream_state_tx,
         );
@@ -1128,6 +1133,7 @@ async fn serve_peer(
             worker_codec,
             worker_proto_v2,
             worker_hevc_444,
+            worker_route_lan,
             cursor_tx,
             stream_state_tx,
         );
@@ -2077,6 +2083,7 @@ fn open_negotiated_video_encoder(
     dev: Option<&windows::Win32::Graphics::Direct3D11::ID3D11Device>,
     allow_sw_fallback: bool,
     enable_hevc_444: bool,
+    is_lan: bool,
 ) -> anyhow::Result<(Box<dyn qlink_win_codec::codec::VideoEncoder>, u32)> {
     qlink_win_codec::codec::open_best_video_encoder_phase3b(
         want_codec,
@@ -2088,9 +2095,18 @@ fn open_negotiated_video_encoder(
         dev,
         allow_sw_fallback,
         enable_hevc_444,
-        // Disable periodic 2s intra-refresh sweep (RS-FEC + NACK + on-demand IDR handle loss
-        // cleanly without periodic VBV-overflow "sharp -> blurry -> sharp" breathing!).
-        false,
+        // Intra-refresh only where a full IDR is genuinely unaffordable: on a low-bpp WAN /
+        // relay link a multi-hundred-kilobyte keyframe costs more than a second of wire time
+        // and cannot be rescued by FEC or NACK, so it must never be produced at all. On LAN
+        // and at healthy bitrates periodic IDRs are fine and intra-refresh would only make
+        // fine detail breathe.
+        qlink_win_codec::codec::should_enable_intra_refresh(
+            enc_w,
+            enc_h,
+            cur_fps,
+            bitrate_kbps,
+            is_lan,
+        ),
         false,
     )
 }
@@ -2131,6 +2147,7 @@ impl VramEncodeWorker {
         peer_hevc_444: bool,
         prefer_hw: bool,
         allow_sw_fallback: bool,
+        is_lan: bool,
         video_q_tx: Arc<qlink_media::pipeline::FrameQueueTx<EncodedUnit>>,
         stop_global: Arc<AtomicBool>,
         force_idr: Arc<AtomicBool>,
@@ -2174,6 +2191,7 @@ impl VramEncodeWorker {
             Some(dev),
             allow_sw_fallback,
             allow_444,
+            is_lan,
         )?;
         let active_codec = encoder.codec();
         let active_is_hw = encoder.is_hardware();
@@ -2485,6 +2503,7 @@ fn run_win_capture_encode_loop(
     negotiated_codec: Arc<AtomicU8>,
     peer_protocol_v2: Arc<AtomicBool>,
     peer_hevc_444_decode: Arc<AtomicBool>,
+    route_is_lan: bool,
     cursor_tx: mpsc::Sender<qlink_proto::control::CursorShape>,
     stream_state_tx: watch::Sender<ActiveStreamState>,
 ) {
@@ -2551,6 +2570,7 @@ fn run_win_capture_encode_loop(
             active_hevc_444,
             cfg.prefer_hw,
             true,
+            route_is_lan,
             video_q_tx.clone(),
             stop.clone(),
             force_idr.clone(),
@@ -2617,6 +2637,7 @@ fn run_win_capture_encode_loop(
             shared_dev,
             true,
             false,
+            route_is_lan,
         ) {
             Ok((enc, afps)) => {
                 fallback_applied_fps = afps;
@@ -2702,6 +2723,7 @@ fn run_win_capture_encode_loop(
                     peer_444,
                     cfg.prefer_hw,
                     allow_sw_fallback,
+                    route_is_lan,
                     video_q_tx.clone(),
                     stop.clone(),
                     force_idr.clone(),
@@ -2747,6 +2769,7 @@ fn run_win_capture_encode_loop(
             dev,
             allow_sw_fallback,
             false,
+            route_is_lan,
         ) {
             Ok((enc, afps)) => {
                 *fallback_applied_fps = afps;

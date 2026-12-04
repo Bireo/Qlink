@@ -466,3 +466,16 @@ fn phase3b_rt3_native_nvenc_h264_ull_intra_refresh_and_session_churn_zero_leaks(
         "[PHASE 3B RT3 H.264 ULL + 10x Session Churn] H264_ULL_1080p_E2E={avg_ms:.2}ms/f (60/60 NV12 SRV) | 10/10 rapid NVENC create/reconfig/drop rounds PASSED (0 session leaks)"
     );
 }
+
+#[test]
+fn intra_refresh_is_enabled_only_when_keyframes_are_unaffordable() {
+    use qlink_win_codec::codec::should_enable_intra_refresh;
+    // 1080p144 at 8 Mbps = 0.027 bits/pixel -> IDR unaffordable, use intra-refresh.
+    assert!(should_enable_intra_refresh(1920, 1080, 144, 8_000, false));
+    // 1080p60 at 40 Mbps on LAN: full IDRs are fine (LAN short-circuits regardless).
+    assert!(!should_enable_intra_refresh(1920, 1080, 60, 40_000, true));
+    // 1440p144 at 40 Mbps = 0.075 bits/pixel -> full IDRs affordable, no breathing artifacts.
+    assert!(!should_enable_intra_refresh(2560, 1440, 144, 40_000, false));
+    // 1440p144 at 25 Mbps = 0.047 bits/pixel -> unaffordable again.
+    assert!(should_enable_intra_refresh(2560, 1440, 144, 25_000, false));
+}
