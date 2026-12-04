@@ -1297,6 +1297,12 @@ fn toggle_window_visibility(app: AppHandle) -> Result<bool, String> {
 fn get_autostart() -> bool {
     #[cfg(windows)]
     {
+        let mut task_cmd = Command::new("schtasks");
+        task_cmd.creation_flags(CREATE_NO_WINDOW);
+        task_cmd.args(["/Query", "/TN", "QlinkAutoStart"]);
+        if task_cmd.output().map(|o| o.status.success()).unwrap_or(false) {
+            return true;
+        }
         let mut cmd = Command::new("reg");
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd.args([
@@ -1317,34 +1323,63 @@ fn get_autostart() -> bool {
 fn set_autostart(enabled: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("reg");
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        // Always clean legacy HKCU\Run entry first (Windows silently blocks requireAdministrator exes in HKCU\Run).
+        let mut del_reg = Command::new("reg");
+        del_reg.creation_flags(CREATE_NO_WINDOW);
+        del_reg.args([
+            "delete",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "Qlink",
+            "/f",
+        ]);
+        let _ = del_reg.output();
+
         if enabled {
             let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径: {e}"))?;
-            let val = format!("\"{}\"", exe.to_string_lossy());
-            cmd.args([
-                "add",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "Qlink",
-                "/t",
-                "REG_SZ",
-                "/d",
-                &val,
-                "/f",
+            let tr = format!("\"{}\"", exe.to_string_lossy());
+            let mut task_cmd = Command::new("schtasks");
+            task_cmd.creation_flags(CREATE_NO_WINDOW);
+            task_cmd.args([
+                "/Create",
+                "/TN",
+                "QlinkAutoStart",
+                "/SC",
+                "ONLOGON",
+                "/RL",
+                "HIGHEST",
+                "/F",
+                "/TR",
+                &tr,
             ]);
+            let task_out = task_cmd
+                .output()
+                .map_err(|e| format!("创建高权限开机启动任务失败: {e}"))?;
+            if !task_out.status.success() {
+                // Fallback to HKCU\Run if schtasks is unavailable
+                let mut cmd = Command::new("reg");
+                cmd.creation_flags(CREATE_NO_WINDOW);
+                cmd.args([
+                    "add",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "Qlink",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &tr,
+                    "/f",
+                ]);
+                let out = cmd.output().map_err(|e| format!("更新开机启动失败: {e}"))?;
+                if !out.status.success() {
+                    return Err("无法写入开机启动项".into());
+                }
+            }
         } else {
-            cmd.args([
-                "delete",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "Qlink",
-                "/f",
-            ]);
-        }
-        let out = cmd.output().map_err(|e| format!("更新开机启动失败: {e}"))?;
-        if enabled && !out.status.success() {
-            return Err("无法写入开机启动项".into());
+            let mut del_task = Command::new("schtasks");
+            del_task.creation_flags(CREATE_NO_WINDOW);
+            del_task.args(["/Delete", "/TN", "QlinkAutoStart", "/F"]);
+            let _ = del_task.output();
         }
         Ok(())
     }
@@ -1659,6 +1694,50 @@ mod win_chrome {
 }
 
 #[cfg(windows)]
+fn detect_os_dark_theme() -> bool {
+    use std::ffi::c_void;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+        .encode_utf16()
+        .collect();
+    let value: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+    let mut data: u32 = 1;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            &mut data as *mut u32 as *mut c_void,
+            &mut size,
+        )
+    };
+    status == 0 && data == 0
+}
+
+#[cfg(not(windows))]
+fn detect_os_dark_theme() -> bool {
+    false
+}
+
+#[cfg(windows)]
 fn apply_dwm_chrome(win: &tauri::WebviewWindow, dark: bool) {
     win_chrome::apply(win, dark);
 }
@@ -1666,17 +1745,19 @@ fn apply_dwm_chrome(win: &tauri::WebviewWindow, dark: bool) {
 static ICON_LIGHT_RGBA: &[u8] = include_bytes!("../icons/icon-light-64.rgba");
 static ICON_DARK_RGBA: &[u8] = include_bytes!("../icons/icon-dark-64.rgba");
 
-fn apply_window_theme_chrome(win: &tauri::WebviewWindow, dark: bool) {
+fn apply_window_theme_chrome(win: &tauri::WebviewWindow, dark: bool, follow_system: bool) {
     let bg = if dark {
         tauri::window::Color(20, 22, 27, 255)
     } else {
         tauri::window::Color(245, 246, 248, 255)
     };
-    let _ = win.set_theme(Some(if dark {
-        tauri::Theme::Dark
+    let _ = win.set_theme(if follow_system {
+        None
+    } else if dark {
+        Some(tauri::Theme::Dark)
     } else {
-        tauri::Theme::Light
-    }));
+        Some(tauri::Theme::Light)
+    });
     let _ = win.set_background_color(Some(bg));
     let icon_bytes = if dark { ICON_DARK_RGBA } else { ICON_LIGHT_RGBA };
     let _ = win.set_icon(tauri::image::Image::new(icon_bytes, 64, 64));
@@ -1685,11 +1766,22 @@ fn apply_window_theme_chrome(win: &tauri::WebviewWindow, dark: bool) {
 }
 
 #[tauri::command]
-fn set_window_theme_bg(app: AppHandle, dark: bool) -> Result<(), String> {
+fn get_system_dark_theme() -> bool {
+    detect_os_dark_theme()
+}
+
+#[tauri::command]
+fn set_window_theme_bg(
+    app: AppHandle,
+    dark: bool,
+    follow_system: Option<bool>,
+) -> Result<bool, String> {
+    let follow = follow_system.unwrap_or(false);
+    let actual_dark = if follow { detect_os_dark_theme() } else { dark };
     if let Some(win) = app.get_webview_window("main") {
-        apply_window_theme_chrome(&win, dark);
+        apply_window_theme_chrome(&win, actual_dark, follow);
     }
-    Ok(())
+    Ok(actual_dark)
 }
 
 #[tauri::command]
@@ -2639,7 +2731,7 @@ async fn launch_standalone_updater(
     });
 
     if let Some(existing) = app.get_webview_window("updater") {
-        apply_window_theme_chrome(&existing, dark);
+        apply_window_theme_chrome(&existing, dark, false);
         let _ = existing.show();
         let _ = existing.unminimize();
         let _ = existing.set_focus();
@@ -2670,7 +2762,7 @@ async fn launch_standalone_updater(
             format!("创建独立更新窗口失败: {e}")
         })?;
 
-    apply_window_theme_chrome(&win, dark);
+    apply_window_theme_chrome(&win, dark, false);
     let _ = win.show();
     let _ = win.set_focus();
     // Hide the main window ONLY after the updater mini-window really exists, so a failure can
@@ -2826,27 +2918,35 @@ pub fn run() {
         .manage(state)
         .setup(|app| {
             if let Some(win) = app.get_webview_window("main") {
-                apply_window_theme_chrome(&win, true);
+                let os_dark = detect_os_dark_theme();
+                apply_window_theme_chrome(&win, os_dark, true);
             }
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main" {
-                    let st = window.state::<AppState>();
-                    if lock_unpoisoned(&st.close_action).as_str() == "minimize" {
-                        api.prevent_close();
-                        let _ = window.minimize();
-                    }
-                } else if window.label() == "updater" {
-                    let st = window.state::<AppState>();
-                    *lock_unpoisoned(&st.pending_update) = None;
-                    if let Some(main_win) = window.app_handle().get_webview_window("main") {
-                        let _ = main_win.show();
-                        let _ = main_win.unminimize();
-                        let _ = main_win.set_focus();
+            match event {
+                tauri::WindowEvent::ThemeChanged(_) if window.label() == "main" => {
+                    let os_dark = detect_os_dark_theme();
+                    let _ = window.emit("system-theme-changed", os_dark);
+                }
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    if window.label() == "main" {
+                        let st = window.state::<AppState>();
+                        if lock_unpoisoned(&st.close_action).as_str() == "minimize" {
+                            api.prevent_close();
+                            let _ = window.minimize();
+                        }
+                    } else if window.label() == "updater" {
+                        let st = window.state::<AppState>();
+                        *lock_unpoisoned(&st.pending_update) = None;
+                        if let Some(main_win) = window.app_handle().get_webview_window("main") {
+                            let _ = main_win.show();
+                            let _ = main_win.unminimize();
+                            let _ = main_win.set_focus();
+                        }
                     }
                 }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -2868,6 +2968,7 @@ pub fn run() {
             get_local_mac_addresses,
             toggle_window_visibility,
             set_window_compact,
+            get_system_dark_theme,
             set_window_theme_bg,
             start_local_hub,
             stop_local_hub,

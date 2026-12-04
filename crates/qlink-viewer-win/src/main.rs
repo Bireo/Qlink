@@ -656,12 +656,12 @@ async fn main() -> Result<()> {
                             last_output_at = Instant::now();
                         } else {
                             fed_since_output = fed_since_output.saturating_add(1);
-                            if fed_since_output >= 45 && last_output_at.elapsed() >= Duration::from_millis(2200) {
+                            if fed_since_output >= 24 && last_output_at.elapsed() >= Duration::from_millis(1200) {
                                 tracing::warn!(
                                     codec = incoming_codec.label(),
                                     fed_since_output,
                                     use_zero_copy,
-                                    "Decoder produced 0 outputs for >2.2s; flushing & requesting fresh IDR"
+                                    "Decoder produced 0 outputs for >1.2s; flushing & requesting fresh IDR"
                                 );
                                 dec.flush();
                                 waiting_keyframe = true;
@@ -671,7 +671,7 @@ async fn main() -> Result<()> {
                                 let _ = idr_req_tx.try_send(unit.frame_id);
                                 if use_zero_copy {
                                     zero_copy_stalls = zero_copy_stalls.saturating_add(1);
-                                    if zero_copy_stalls >= 4 {
+                                    if zero_copy_stalls >= 3 {
                                         tracing::warn!(
                                             codec = incoming_codec.label(),
                                             "Zero-copy DXVA decoder stalled repeated times; falling back to CPU decode path"
@@ -744,13 +744,14 @@ async fn main() -> Result<()> {
                 match res {
                     Ok(s) => s,
                     Err(e) => {
-                        if reconnect_attempts > 0 && reconnect_attempts < 3 {
+                        if reconnect_attempts > 0 && reconnect_attempts < 6 {
                             reconnect_attempts += 1;
                             #[cfg(windows)]
                             if let Some(ref w) = gui {
-                                w.clear_frame_for_reconnect(format!("网络波动，正在自动重连 ({reconnect_attempts}/3)..."));
+                                w.clear_frame_for_reconnect(format!("网络切换/波动，正在自动重连 ({reconnect_attempts}/6)..."));
                             }
-                            tokio::time::sleep(Duration::from_millis(650)).await;
+                            let wait_ms = if reconnect_attempts <= 2 { 450 } else { 900 };
+                            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                             continue 'session_loop;
                         }
                         #[cfg(windows)]
@@ -2137,13 +2138,14 @@ async fn main() -> Result<()> {
         continue 'session_loop;
     }
 
-    if !user_closed_window && !auth_rejected_fatal && !args.headless && reconnect_attempts < 3 {
+    if !user_closed_window && !auth_rejected_fatal && !args.headless && reconnect_attempts < 6 {
         reconnect_attempts += 1;
         #[cfg(windows)]
         if let Some(ref w) = gui {
-            w.clear_frame_for_reconnect(format!("连接中断，正在自动重连 ({reconnect_attempts}/3)..."));
+            w.clear_frame_for_reconnect(format!("网络切换或连接中断，正在自动重连 ({reconnect_attempts}/6)..."));
         }
-        tokio::time::sleep(Duration::from_millis(650)).await;
+        let wait_ms = if reconnect_attempts <= 2 { 350 } else { 800 };
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
         continue 'session_loop;
     }
 

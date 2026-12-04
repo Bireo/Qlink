@@ -358,6 +358,7 @@ pub async fn start_hub_with_security(
         Router::new()
             .route("/health", get(health_handler))
             .route("/api/update/latest", get(latest_update_handler))
+            .route("/api/update/altstore-source.json", get(altstore_source_handler))
             .merge(auth_routes)
             .merge(captcha_routes)
             .merge(api_routes)
@@ -1741,6 +1742,7 @@ async fn nudge_device_handler(
 }
 
 pub const LATEST_CLIENT_VERSION: &str = "1.1.7";
+const DEFAULT_PUBLIC_ORIGIN: &str = "https://8.156.41.13";
 
 fn load_update_manifest() -> Option<serde_json::Value> {
     let path = std::env::var("QLINK_UPDATE_MANIFEST_FILE")
@@ -1749,33 +1751,158 @@ fn load_update_manifest() -> Option<serde_json::Value> {
     serde_json::from_str(&text).ok()
 }
 
-async fn latest_update_handler(State(_state): State<Arc<HubState>>) -> impl IntoResponse {
-    if let Some(manifest) = load_update_manifest() {
-        return (StatusCode::OK, Json(manifest));
-    }
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "version": LATEST_CLIENT_VERSION,
-            "notes": "性能优化与体验升级",
-            "mandatory": false,
-            "windows": {
-                "url": format!("https://8.156.41.13/downloads/Qlink_{LATEST_CLIENT_VERSION}_x64-setup.exe"),
-                "sha256": "",
-                "size": 0
-            },
-            "android": {
-                "url": format!("https://8.156.41.13/downloads/Qlink-Android-{LATEST_CLIENT_VERSION}.apk"),
-                "sha256": "",
-                "size": 0
-            },
-            "ios": {
-                "url": format!("https://8.156.41.13/downloads/Qlink-iOS-{LATEST_CLIENT_VERSION}.ipa"),
-                "sha256": "",
-                "size": 0
+fn resolve_public_origin(headers: &HeaderMap) -> String {
+    let raw_host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').next().unwrap_or("").trim())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 255
+                && !s.contains('/')
+                && !s.contains(' ')
+                && !s.contains('@')
+        });
+    let Some(host) = raw_host else {
+        return DEFAULT_PUBLIC_ORIGIN.to_string();
+    };
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').next().unwrap_or("").trim().to_ascii_lowercase())
+        .filter(|p| p == "http" || p == "https")
+        .unwrap_or_else(|| {
+            if host.starts_with("127.0.0.1") || host.starts_with("localhost") {
+                "http".to_string()
+            } else {
+                "https".to_string()
             }
-        })),
-    )
+        });
+    format!("{proto}://{host}")
+}
+
+fn build_effective_update_manifest(origin: &str) -> serde_json::Value {
+    let altstore_url = format!("{origin}/api/update/altstore-source.json");
+    if let Some(mut manifest) = load_update_manifest() {
+        if let Some(ios) = manifest.get_mut("ios").and_then(|v| v.as_object_mut()) {
+            let missing_source = ios
+                .get("altstore_source_url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true);
+            if missing_source {
+                ios.insert(
+                    "altstore_source_url".to_string(),
+                    serde_json::Value::String(altstore_url),
+                );
+            }
+        }
+        return manifest;
+    }
+    serde_json::json!({
+        "version": LATEST_CLIENT_VERSION,
+        "notes": "性能优化与体验升级",
+        "mandatory": false,
+        "windows": {
+            "url": format!("{origin}/downloads/Qlink_{LATEST_CLIENT_VERSION}_x64-setup.exe"),
+            "sha256": "",
+            "size": 0
+        },
+        "android": {
+            "url": format!("{origin}/downloads/Qlink-Android-{LATEST_CLIENT_VERSION}.apk"),
+            "sha256": "",
+            "size": 0
+        },
+        "ios": {
+            "url": format!("{origin}/downloads/Qlink-iOS-{LATEST_CLIENT_VERSION}.ipa"),
+            "sha256": "",
+            "size": 0,
+            "altstore_source_url": altstore_url
+        }
+    })
+}
+
+async fn latest_update_handler(
+    State(_state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let origin = resolve_public_origin(&headers);
+    (StatusCode::OK, Json(build_effective_update_manifest(&origin)))
+}
+
+async fn altstore_source_handler(
+    State(_state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let origin = resolve_public_origin(&headers);
+    let manifest = build_effective_update_manifest(&origin);
+    let version = manifest
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(LATEST_CLIENT_VERSION)
+        .to_string();
+    let notes = manifest
+        .get("notes")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("性能优化与体验升级")
+        .to_string();
+    let ios_url = manifest
+        .pointer("/ios/url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("{origin}/downloads/Qlink-iOS-{version}.ipa"));
+    let ios_size = manifest
+        .pointer("/ios/size")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let release_date = manifest
+        .get("release_date")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("2026-01-01")
+        .to_string();
+    let source_url = format!("{origin}/api/update/altstore-source.json");
+
+    let payload = serde_json::json!({
+        "name": "Qlink 官方自签更新源",
+        "identifier": "io.qlink.altstore.source",
+        "subtitle": "Qlink 远程桌面 iOS 自签 IPA 自动更新源",
+        "description": "添加到 AltStore 或 SideStore 后，可自动检测 Qlink iOS 新版本并一键重签升级。",
+        "sourceURL": source_url,
+        "website": origin,
+        "tintColor": "#007AFF",
+        "apps": [
+            {
+                "name": "Qlink 远程",
+                "bundleIdentifier": "io.qlink.ios",
+                "developerName": "Qlink",
+                "subtitle": "超低延迟端到端加密远程桌面",
+                "localizedDescription": notes,
+                "tintColor": "#007AFF",
+                "category": "utilities",
+                "versions": [
+                    {
+                        "version": version,
+                        "date": release_date,
+                        "localizedDescription": notes,
+                        "downloadURL": ios_url,
+                        "size": ios_size,
+                        "minOSVersion": "16.0"
+                    }
+                ]
+            }
+        ],
+        "news": []
+    });
+    (StatusCode::OK, Json(payload))
 }
 
 async fn health_handler(State(state): State<Arc<HubState>>) -> impl IntoResponse {
@@ -2370,5 +2497,45 @@ async fn run_relay_server(sock: UdpSocket, state: Arc<HubState>) {
         if let Some(peer) = target {
             let _ = sock.send_to(&buf[..n], peer).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_origin_prefers_forwarded_and_sanitizes_host() {
+        let mut h = HeaderMap::new();
+        assert_eq!(resolve_public_origin(&h), DEFAULT_PUBLIC_ORIGIN);
+
+        h.insert(header::HOST, HeaderValue::from_static("hub.example.com"));
+        assert_eq!(resolve_public_origin(&h), "https://hub.example.com");
+
+        h.insert("x-forwarded-host", HeaderValue::from_static("dl.example.com:8443"));
+        h.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert_eq!(resolve_public_origin(&h), "https://dl.example.com:8443");
+
+        let mut bad = HeaderMap::new();
+        bad.insert(header::HOST, HeaderValue::from_static("evil.com/path"));
+        assert_eq!(resolve_public_origin(&bad), DEFAULT_PUBLIC_ORIGIN);
+    }
+
+    #[test]
+    fn manifest_and_altstore_urls_match_origin() {
+        let m = build_effective_update_manifest("https://hub.example.com");
+        assert_eq!(m["version"].as_str(), Some(LATEST_CLIENT_VERSION));
+        assert!(m["android"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://hub.example.com/downloads/Qlink-Android-"));
+        assert!(m["ios"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://hub.example.com/downloads/Qlink-iOS-"));
+        assert_eq!(
+            m["ios"]["altstore_source_url"].as_str(),
+            Some("https://hub.example.com/api/update/altstore-source.json")
+        );
     }
 }

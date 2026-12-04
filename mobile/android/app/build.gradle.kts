@@ -19,11 +19,25 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val ksPath = System.getenv("QLINK_ANDROID_KEYSTORE_PATH")?.trim().orEmpty()
+            if (ksPath.isNotEmpty() && file(ksPath).exists()) {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("QLINK_ANDROID_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("QLINK_ANDROID_KEY_ALIAS") ?: "qlink"
+                keyPassword = System.getenv("QLINK_ANDROID_KEY_PASSWORD") ?: storePassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Sign with debug key by default so generated APK is immediately installable on Android phones
-            signingConfig = signingConfigs.getByName("debug")
+            // Use persistent release keystore when configured so in-app APK updates overwrite cleanly;
+            // otherwise fall back to debug key so local/CI builds remain immediately installable.
+            val relCfg = signingConfigs.getByName("release")
+            signingConfig = if (relCfg.storeFile != null) relCfg else signingConfigs.getByName("debug")
         }
     }
 

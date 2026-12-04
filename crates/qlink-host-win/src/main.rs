@@ -991,16 +991,17 @@ async fn serve_peer(
         owned.session_perms = Some(session_perms.clone());
         Arc::new(owned)
     };
-    let tool_dispatcher = qlink_tools::spawn_host_tool_dispatcher_with_input(
+    let tool_dispatcher = qlink_tools::spawn_host_tool_dispatcher_with_media(
         peer.conn.clone(),
         tool_ctx,
         Some(peer.input_v2_handler()),
+        Some(peer.audio_v2_handler()),
     );
     // Direct keyframe-priority bounded queue between capture/encode worker and async QUIC sender
     // (4 slots absorb brief encode/network bursts without triggering false IDR storms while
     // keyframes still supersede stale frames immediately).
     let (video_q_tx, mut video_q_rx) = qlink_media::pipeline::frame_queue::<EncodedUnit>(4);
-    let (audio_tx, mut audio_rx) = mpsc::channel::<(u32, u32, Vec<u8>)>(8);
+    let (audio_tx, mut audio_rx) = mpsc::channel::<(u32, u32, Vec<u8>)>(16);
     let mut fast_mouse_rx = peer.take_fast_mouse_rx();
     let mut fast_input_rx = peer.take_fast_input_rx();
     let force_idr_flag = Arc::new(AtomicBool::new(true));
@@ -1247,10 +1248,33 @@ async fn serve_peer(
         }
     });
 
+    // Dedicated async audio sender decoupled from serve_peer's biased select! loop:
+    // uses high-priority (+8) ordered STREAM_AUDIO_V2 when negotiated, falling back to datagrams for legacy Viewers.
+    let audio_sender = peer.audio_sender();
+    let audio_stop_tx = stop.clone();
+    let audio_tx_task = tokio::spawn(async move {
+        while let Some((aseq, ats, apayload)) = audio_rx.recv().await {
+            if audio_stop_tx.load(Ordering::Acquire) {
+                break;
+            }
+            let _ = audio_sender.send_audio_packet(
+                qlink_proto::media::MEDIA_AUDIO_ADPCM,
+                aseq,
+                ats,
+                &apayload,
+            );
+        }
+    });
+
     let peer_session_id = peer.session_id.clone();
+    let cached_displays_json = Arc::new(std::sync::Mutex::new(
+        serde_json::to_string(&system_ops::enumerate_displays()).unwrap_or_else(|_| "[]".into()),
+    ));
     let build_host_status = |st_now: &ActiveStreamState| {
-        let displays = system_ops::enumerate_displays();
-        let displays_json = serde_json::to_string(&displays).unwrap_or_else(|_| "[]".into());
+        let displays_json = cached_displays_json
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "[]".into());
         let cap_mode = capture_mode_label
             .lock()
             .map(|g| g.clone())
@@ -1390,15 +1414,6 @@ async fn serve_peer(
                         })
                         .await;
                     ctrl_seq = ctrl_seq.wrapping_add(1);
-                    continue;
-                }
-                Some((aseq, ats, apayload)) = audio_rx.recv() => {
-                    let _ = peer.send_audio_packet(
-                        qlink_proto::media::MEDIA_AUDIO_ADPCM,
-                        aseq,
-                        ats,
-                        &apayload,
-                    );
                     continue;
                 }
                 Some(rumble) = rumble_rx.recv() => {
@@ -1614,6 +1629,10 @@ async fn serve_peer(
                                     target_display.store(idx, Ordering::Relaxed);
                                     reload_capture_flag.store(true, Ordering::Release);
                                     force_idr_flag.store(true, Ordering::Release);
+                                    if let Ok(mut g) = cached_displays_json.lock() {
+                                        *g = serde_json::to_string(&system_ops::enumerate_displays())
+                                            .unwrap_or_else(|_| "[]".into());
+                                    }
                                 }
                             }
                             HostActionKind::SetResolution => {
@@ -1636,6 +1655,10 @@ async fn serve_peer(
                                         target_display.store(idx, Ordering::Relaxed);
                                         reload_capture_flag.store(true, Ordering::Release);
                                         force_idr_flag.store(true, Ordering::Release);
+                                        if let Ok(mut g) = cached_displays_json.lock() {
+                                            *g = serde_json::to_string(&system_ops::enumerate_displays())
+                                                .unwrap_or_else(|_| "[]".into());
+                                        }
                                     }
                                 } else {
                                     match system_ops::parse_resolution_arg(trimmed) {
@@ -1646,6 +1669,10 @@ async fn serve_peer(
                                                 target_display.store(idx, Ordering::Relaxed);
                                                 reload_capture_flag.store(true, Ordering::Release);
                                                 force_idr_flag.store(true, Ordering::Release);
+                                                if let Ok(mut g) = cached_displays_json.lock() {
+                                                    *g = serde_json::to_string(&system_ops::enumerate_displays())
+                                                        .unwrap_or_else(|_| "[]".into());
+                                                }
                                             }
                                         }
                                         Err(e) => {
@@ -1730,15 +1757,26 @@ async fn serve_peer(
                                             base
                                         }
                                         .clamp(1000, 50_000);
-                                        user_bitrate_ceiling.store(effective, Ordering::Relaxed);
+                                        let route_safe_effective = if peer.path.route.is_relay() {
+                                            effective.min(10_000)
+                                        } else {
+                                            effective
+                                        };
+                                        user_bitrate_ceiling.store(route_safe_effective, Ordering::Relaxed);
                                         if !is_auto || !prev_auto || chroma_changed {
-                                            // Manual preset, manual->auto transition, or crisp high-fidelity toggle:
-                                            // honor the new effective bitrate immediately!
-                                            target_bitrate.store(effective, Ordering::Relaxed);
+                                            // On non-LAN P2P/Relay, cap immediate jump to <= 8 Mbps (Relay <= 4 Mbps)
+                                            // on initial connect so manual 16-45 Mbps presets don't blast 55% loss at t=1s;
+                                            // Governor then ramps cleanly up to `user_bitrate_ceiling` as link proves clear!
+                                            let initial_target = if peer.path.route.is_lan() {
+                                                route_safe_effective
+                                            } else if peer.path.route.is_relay() {
+                                                route_safe_effective.min(4_000)
+                                            } else {
+                                                route_safe_effective.min(8_000)
+                                            };
+                                            target_bitrate.store(initial_target, Ordering::Relaxed);
                                         } else if peer.path.route.is_lan() {
-                                            // On LAN Auto Quality, jump straight up to ceiling; on non-LAN P2P,
-                                            // keep smooth startup ramp-up so initial sync doesn't cause bufferbloat!
-                                            target_bitrate.fetch_max(effective, Ordering::Relaxed);
+                                            target_bitrate.fetch_max(route_safe_effective, Ordering::Relaxed);
                                         }
                                     }
                                     let br_now = target_bitrate.load(Ordering::Relaxed);
@@ -1810,23 +1848,37 @@ async fn serve_peer(
                     Some(ControlPayload::Telemetry(t)) => {
                         let cur_fps = target_fps.load(Ordering::Relaxed);
                         let fps_cap = user_fps_ceiling.load(Ordering::Relaxed);
-                        let br_cap = if auto_quality_flag.load(Ordering::Relaxed) {
+                        let is_auto_q = auto_quality_flag.load(Ordering::Relaxed);
+                        let user_ceil = user_bitrate_ceiling.load(Ordering::Relaxed);
+                        let br_cap = if is_auto_q {
                             50_000 // route ceiling (LAN 40 / direct 24 / relay 12 Mbps) applied in HostPeer
+                        } else if peer.path.route.is_relay() {
+                            user_ceil.min(10_000)
                         } else {
-                            user_bitrate_ceiling.load(Ordering::Relaxed)
+                            user_ceil
                         };
+                        let cur_br = target_bitrate.load(Ordering::Relaxed);
                         let decision = peer.apply_telemetry(
                             t.loss_percent,
                             Some(f64::from(t.rtt_ms)),
                             br_cap,
-                            target_bitrate.load(Ordering::Relaxed),
+                            cur_br,
                             cur_fps,
                             fps_cap,
                         );
-                        // Only adapt bitrate automatically when Auto Quality is ON (never override user manual choice!)
-                        if auto_quality_flag.load(Ordering::Relaxed) {
-                            if let Some(kbps) = decision.bitrate_kbps {
-                                let clamped = kbps.clamp(1_000, 50_000);
+                        // In Auto Quality mode, always follow Governor.
+                        // In Manual Quality mode, STILL engage emergency congestion protection whenever
+                        // severe loss (>=10%) or high RTT (>=200ms) strikes (or ramp back up to user_ceil
+                        // once congestion clears) so manual 16-45 Mbps presets can NEVER cause a 55% loss death spiral!
+                        if let Some(kbps) = decision.bitrate_kbps {
+                            let clamped = kbps.clamp(1_000, br_cap.max(1_000));
+                            let allow_manual_adapt = !is_auto_q
+                                && ((clamped < cur_br
+                                    && (t.loss_percent >= 10.0
+                                        || t.rtt_ms >= 200.0
+                                        || peer.path.route.is_relay()))
+                                    || (clamped > cur_br && cur_br < br_cap));
+                            if is_auto_q || allow_manual_adapt {
                                 target_bitrate.store(clamped, Ordering::Relaxed);
                                 video_sender_ctrl.set_rate_hints(clamped, cur_fps);
                             }
@@ -1902,6 +1954,7 @@ async fn serve_peer(
     session_hub::HostSessionHub::global().leave_session(&peer.session_id);
     emit_host_sessions_event();
     video_tx_task.abort();
+    audio_tx_task.abort();
     tool_dispatcher.abort();
     input_worker.shutdown();
     if lock_on_exit.load(Ordering::Relaxed) {
@@ -2224,10 +2277,10 @@ impl VramEncodeWorker {
                             } else if encoder.is_zero_copy() {
                                 consecutive_empty_zero_copy =
                                     consecutive_empty_zero_copy.saturating_add(1);
-                                if consecutive_empty_zero_copy >= 24 {
+                                if consecutive_empty_zero_copy >= 12 {
                                     tracing::warn!(
                                         encoder = %encoder.name(),
-                                        "Zero-copy encode produced 24 consecutive empty outputs; switching to compact NV12 readback"
+                                        "Zero-copy encode produced 12 consecutive empty outputs; switching to compact NV12 readback"
                                     );
                                     encoder.disable_zero_copy();
                                     consecutive_empty_zero_copy = 0;
@@ -3346,13 +3399,15 @@ fn run_win_audio_loop(tx: mpsc::Sender<(u32, u32, Vec<u8>)>, stop: Arc<AtomicBoo
     let mut ts_48k = 0u32;
     let mut silent_tail_frames = 0u32;
 
+    let waiter = qlink_win_codec::timer::HiResWaiter::new();
+    qlink_win_codec::timer::boost_media_thread_priority();
     while !stop.load(Ordering::Relaxed) && !tx.is_closed() {
         if loopback.drain_samples(&mut pcm_accum).is_err() {
             break;
         }
         while pcm_accum.len() >= frame_i16 {
             let chunk: Vec<i16> = pcm_accum.drain(..frame_i16).collect();
-            // Send 4 trailing silence frames (~80ms) before pausing transmission so the
+            // Send 6 trailing silence frames (~120ms) before pausing transmission so the
             // receiver's audio buffer drains smoothly without tail-cutoff clicks!
             let silent = chunk.iter().all(|&s| s.unsigned_abs() < 4);
             if silent {
@@ -3360,7 +3415,7 @@ fn run_win_audio_loop(tx: mpsc::Sender<(u32, u32, Vec<u8>)>, stop: Arc<AtomicBoo
             } else {
                 silent_tail_frames = 0;
             }
-            if silent_tail_frames <= 4 {
+            if silent_tail_frames <= 6 {
                 let encoded = adpcm.encode_packet(&chunk);
                 let _ = tx.try_send((seq, ts_48k, encoded));
             } else {
@@ -3369,7 +3424,7 @@ fn run_win_audio_loop(tx: mpsc::Sender<(u32, u32, Vec<u8>)>, stop: Arc<AtomicBoo
             seq = seq.wrapping_add(1);
             ts_48k = ts_48k.wrapping_add(AUDIO_FRAME_SAMPLES as u32);
         }
-        std::thread::sleep(Duration::from_millis(8));
+        waiter.sleep_for(Duration::from_millis(5));
     }
 }
 

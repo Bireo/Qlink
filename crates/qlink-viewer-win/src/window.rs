@@ -398,8 +398,6 @@ mod win_impl {
         NudgeDismiss,
         DrawerBack,
         DrawerCollapse,
-        WatchExit,
-        WatchFullscreen,
         NavQuality,
         NavScreen,
         NavPeripherals,
@@ -1915,7 +1913,7 @@ mod win_impl {
         };
         match id {
             UiHitId::None => {}
-            UiHitId::ConnectingExit | UiHitId::WatchExit | UiHitId::ExitSession | UiHitId::NudgeDisconnect => unsafe {
+            UiHitId::ConnectingExit | UiHitId::ExitSession | UiHitId::NudgeDisconnect => unsafe {
                 let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             },
             UiHitId::NudgeDismiss => {
@@ -2042,7 +2040,7 @@ mod win_impl {
                     ov.page_anim = 0.0;
                 }
             }
-            UiHitId::WatchFullscreen | UiHitId::ToggleFullscreen => {
+            UiHitId::ToggleFullscreen => {
                 toggle_fullscreen(hwnd, state);
             }
             UiHitId::ToggleScaleFill => {
@@ -3114,7 +3112,7 @@ mod win_impl {
 
                 // ==================== 2a. Watch-Only / Screen Annotation Top-Right Quick Pill ====================
                 let annotate_active_now = state.annotate_mode.load(Ordering::Acquire);
-                if ui.view_only || annotate_active_now {
+                if (ui.view_only || annotate_active_now) && !ov.sidebar_open {
                     let pill_h = 30.0 * s;
                     let pill_y = 12.0 * s;
                     let mut right_edge = cw - 14.0 * s;
@@ -3273,28 +3271,7 @@ mod win_impl {
                     ov.hit_boxes.push(HitBox { rect: close_rc, id: UiHitId::NudgeDismiss });
                 }
 
-                // ==================== 3. Watch-Only Mode Top-Right Minimal Pills ====================
-                if ui.view_only && !ov.sidebar_open {
-                    let pill_h = 32.0 * s;
-                    let top = 12.0 * s;
-                    let exit_w = 72.0 * s;
-                    let fs_w = 96.0 * s;
-                    let gap = 8.0 * s;
-                    let exit_rc = d2d_rect(cw - 14.0 * s - exit_w, top, cw - 14.0 * s, top + pill_h);
-                    let fs_rc = d2d_rect(exit_rc.left - gap - fs_w, top, exit_rc.left - gap, top + pill_h);
-
-                    fill_rrect(&rt, &brush, fs_rc, pill_h * 0.5, if ov.hovered == UiHitId::WatchFullscreen { rgba(44, 48, 58, 0.94) } else { rgba(26, 28, 34, 0.84) });
-                    stroke_rrect(&rt, &brush, fs_rc, pill_h * 0.5, rgba(255, 255, 255, 0.14), 0.9 * s);
-                    draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Fullscreen, fs_rc.left + 16.0 * s, fs_rc.top + pill_h * 0.5, 13.0 * s, rgba(255, 255, 255, 0.92));
-                    draw_text(&rt, &brush, &fonts.body_bold, if is_fs { "退出全屏" } else { "画面全屏" }, d2d_rect(fs_rc.left + 26.0 * s, fs_rc.top, fs_rc.right - 8.0 * s, fs_rc.bottom), rgba(255, 255, 255, 0.94), DWRITE_TEXT_ALIGNMENT_CENTER);
-                    ov.hit_boxes.push(HitBox { rect: fs_rc, id: UiHitId::WatchFullscreen });
-
-                    fill_rrect(&rt, &brush, exit_rc, pill_h * 0.5, if ov.hovered == UiHitId::WatchExit { rgba(226, 56, 56, 0.96) } else { rgba(204, 44, 44, 0.88) });
-                    draw_text(&rt, &brush, &fonts.body_bold, "退出", exit_rc, rgba(255, 255, 255, 0.98), DWRITE_TEXT_ALIGNMENT_CENTER);
-                    ov.hit_boxes.push(HitBox { rect: exit_rc, id: UiHitId::WatchExit });
-                }
-
-                // ==================== 4. Three-State Floating Right Sidebar (Slim Rail / Docked Drawer / Hidden Orb) ====================
+                // ==================== 3. Three-State Floating Right Sidebar (Slim Rail / Docked Drawer / Hidden Orb) ====================
                 let margin = 12.0 * s;
                 let _ = ov.advance_animations(ui.view_only);
                 let rail_ease = ease_out_cubic(ov.rail_anim);

@@ -1047,12 +1047,13 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
 
             if user_disconnected.load(std::sync::atomic::Ordering::Acquire)
                 || auth_rejected
-                || reconnect_attempts >= 2
+                || reconnect_attempts >= 5
             {
                 break;
             }
             reconnect_attempts += 1;
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            let wait_ms = if reconnect_attempts <= 2 { 350 } else { 800 };
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
         }
 
         emit_state(&task_cb, QLINK_STATE_DISCONNECTED, last_route_label, "Closed");

@@ -796,7 +796,9 @@ export const native = {
   getLocalMacAddresses: () => invoke<string[]>("get_local_mac_addresses"),
   toggleWindowVisibility: () => invoke<boolean>("toggle_window_visibility"),
   setWindowCompact: (compact: boolean) => invoke<void>("set_window_compact", { compact }),
-  setWindowThemeBg: (dark: boolean) => invoke<void>("set_window_theme_bg", { dark }),
+  getSystemDarkTheme: () => invoke<boolean>("get_system_dark_theme"),
+  setWindowThemeBg: (dark: boolean, followSystem = false) =>
+    invoke<boolean>("set_window_theme_bg", { dark, followSystem }),
   startLocalHub: (publicHost?: string) =>
     invoke<string>("start_local_hub", { publicHost: publicHost ?? null }),
   stopLocalHub: () => invoke<void>("stop_local_hub"),

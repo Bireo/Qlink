@@ -185,6 +185,17 @@ impl Governor {
         let soft_congested =
             loss_percent >= SOFT_LOSS_PERCENT || self.rtt_over >= RTT_CONFIRMATIONS;
         let congested = severe_loss || soft_congested;
+        // Congestion-collapse FEC guard: when massive loss (>=20%) or RTT queue explosion occurs,
+        // piling +50% extra FEC parity onto an already saturated link worsens packet loss & latency.
+        // Cap FEC to 16% during congestion collapse so bitrate backoff can drain the bottleneck!
+        let fec_parity_ratio = if loss_percent >= 20.0
+            || severe_rtt
+            || (loss_percent >= 12.0 && self.rtt_over >= 1)
+        {
+            fec_parity_ratio.min(0.16)
+        } else {
+            fec_parity_ratio
+        };
         let settled = self
             .decreased_at
             .is_none_or(|at| now.duration_since(at) >= RECOVERY_AFTER_DECREASE);
@@ -206,7 +217,9 @@ impl Governor {
             } else {
                 (current * 3 / 4).max(FLOOR_KBPS).min(current)
             };
-            let gate = if severe_loss {
+            let gate = if loss_percent >= 20.0 || severe_rtt {
+                Duration::from_millis(800)
+            } else if severe_loss {
                 DECREASE_AFTER
             } else {
                 Duration::from_millis(1500)

@@ -345,6 +345,11 @@ private fun QlinkAndroidRoot(
     var defaultMuted by remember { mutableStateOf(prefs.getBoolean("default_muted", false)) }
     var showHud by remember { mutableStateOf(remoteUiPrefs.getBoolean("show_hud", prefs.getBoolean("show_hud", true))) }
     var showMouseButtons by remember { mutableStateOf(remoteUiPrefs.getBoolean("show_mouse_buttons", prefs.getBoolean("show_vmouse", true))) }
+    var autoCheckUpdate by remember { mutableStateOf(prefs.getBoolean("auto_check_update", true)) }
+    var pendingUpdateManifest by remember { mutableStateOf<UpdateManifest?>(null) }
+    var checkingUpdate by remember { mutableStateOf(false) }
+    var dismissedUpdateVersion by remember { mutableStateOf("") }
+    val currentAppVersion = remember { AppUpdater.currentAppVersion(ctx) }
     var isConnected by remember { mutableStateOf(false) }
     var hasFirstVideoFrame by remember { mutableStateOf(false) }
     var sessionStatus by remember { mutableStateOf("正在连接...") }
@@ -496,6 +501,47 @@ private fun QlinkAndroidRoot(
                     }
                 }
             }
+        }
+    }
+
+    fun checkAppUpdate(manual: Boolean) {
+        if (checkingUpdate) return
+        checkingUpdate = true
+        scope.launch {
+            runCatching {
+                AppUpdater.fetchLatestUpdate(hubHttp)
+            }.onSuccess { manifest ->
+                val latest = manifest.version.trim()
+                if (AppUpdater.isNewerVersion(latest, currentAppVersion)) {
+                    if (!manual && !manifest.mandatory) {
+                        val skipped = prefs.getString("skipped_update_version", "").orEmpty().trim()
+                        if (skipped == latest || dismissedUpdateVersion == latest) {
+                            checkingUpdate = false
+                            return@onSuccess
+                        }
+                    }
+                    pendingUpdateManifest = manifest
+                } else if (manual) {
+                    showToast("当前已是最新版本 v$currentAppVersion")
+                }
+            }.onFailure { err ->
+                if (manual) {
+                    showToast(err.message ?: "检查更新失败，请稍后重试")
+                }
+            }
+            checkingUpdate = false
+        }
+    }
+
+    // Automatic silent update check on startup + every 4 hours when autoCheckUpdate is enabled
+    LaunchedEffect(hubHttp, autoCheckUpdate, activeRemoteTargetId) {
+        if (!autoCheckUpdate || activeRemoteTargetId != null) return@LaunchedEffect
+        delay(2_500)
+        while (true) {
+            if (activeRemoteTargetId == null) {
+                checkAppUpdate(manual = false)
+            }
+            delay(4L * 60L * 60L * 1000L)
         }
     }
 
@@ -1238,6 +1284,13 @@ private fun QlinkAndroidRoot(
                                             persistSession(newTok ?: authToken, updated)
                                         },
                                         onScanQr = { showQrScanner = true },
+                                        autoCheckUpdate = autoCheckUpdate,
+                                        checkingUpdate = checkingUpdate,
+                                        onToggleAutoCheckUpdate = {
+                                            autoCheckUpdate = !autoCheckUpdate
+                                            prefs.edit().putBoolean("auto_check_update", autoCheckUpdate).apply()
+                                        },
+                                        onCheckUpdate = { checkAppUpdate(manual = true) },
                                         activeSubPage = profileSubPage,
                                         onChangeSubPage = { profileSubPage = it },
                                         onToast = ::showToast,
@@ -1260,6 +1313,26 @@ private fun QlinkAndroidRoot(
                         )
                     }
                 }
+            }
+        }
+
+        pendingUpdateManifest?.let { updateManifest ->
+            if (activeRemoteTargetId == null) {
+                AppUpdateDialog(
+                    manifest = updateManifest,
+                    currentVersion = currentAppVersion,
+                    onDismiss = {
+                        dismissedUpdateVersion = updateManifest.version
+                        pendingUpdateManifest = null
+                    },
+                    onSkipVersion = { ver ->
+                        prefs.edit().putString("skipped_update_version", ver).apply()
+                        dismissedUpdateVersion = ver
+                        pendingUpdateManifest = null
+                        showToast("已忽略 v$ver，可在「关于」页随时手动检查更新")
+                    },
+                    onToast = ::showToast,
+                )
             }
         }
 
@@ -3695,6 +3768,10 @@ private fun ProfileTab(
     onUpdateHub: (String) -> Unit,
     onUserUpdated: (AccountUser, String?) -> Unit,
     onScanQr: () -> Unit,
+    autoCheckUpdate: Boolean,
+    checkingUpdate: Boolean,
+    onToggleAutoCheckUpdate: () -> Unit,
+    onCheckUpdate: () -> Unit,
     activeSubPage: String?,
     onChangeSubPage: (String?) -> Unit,
     onToast: (String) -> Unit,
@@ -4610,6 +4687,60 @@ private fun ProfileTab(
                                     InfoKvRow("加密协议", "Ed25519 + TLS 1.3 QUIC")
                                     HorizontalDivider(color = DividerGray)
                                     InfoKvRow("网络架构", "LAN / IPv6 / P2P 打洞 / 中转热备")
+                                }
+                            }
+
+                            Spacer(Modifier.height(12.dp))
+
+                            Card(
+                                shape = RoundedCornerShape(22.dp),
+                                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(18.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                            Text("软件更新", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                                            Text(
+                                                "应用内自动检测、校验并下载新版 APK 覆盖安装",
+                                                fontSize = 12.sp,
+                                                color = TextSecondary,
+                                            )
+                                        }
+                                        ApplePrimaryButton(
+                                            text = if (checkingUpdate) "检查中..." else "检查更新",
+                                            onClick = onCheckUpdate,
+                                            enabled = !checkingUpdate,
+                                            containerColor = BrandBlue,
+                                            height = 36.dp,
+                                            horizontalPadding = 16.dp,
+                                            fontSizeSp = 13f,
+                                        )
+                                    }
+                                    HorizontalDivider(color = DividerGray)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                            Text("启动时自动检查更新", fontSize = 14.5.sp, color = TextPrimary)
+                                            Text("发现新版本时弹出升级提示（远程控制时不打扰）", fontSize = 11.5.sp, color = TextSecondary)
+                                        }
+                                        AppleCupertinoSwitch(
+                                            checked = autoCheckUpdate,
+                                            onCheckedChange = { onToggleAutoCheckUpdate() },
+                                            inactiveTrackColor = Color(0xFFE2E5EC),
+                                        )
+                                    }
                                 }
                             }
                         }

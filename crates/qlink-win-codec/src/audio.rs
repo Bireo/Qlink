@@ -10,10 +10,134 @@ pub use qlink_media::audio::{
 mod wasapi {
     use super::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
     use anyhow::{anyhow, Result};
+    use std::cell::RefCell;
     use windows::Win32::Media::Audio::*;
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
     };
+
+    const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
+    const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
+    // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = {00000003-0000-0010-8000-00AA00389B71}
+    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_BYTES: [u8; 16] = [
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+        0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+    ];
+    // KSDATAFORMAT_SUBTYPE_PCM = {00000001-0000-0010-8000-00AA00389B71}
+    const KSDATAFORMAT_SUBTYPE_PCM_BYTES: [u8; 16] = [
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+        0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+    ];
+
+    #[derive(Clone, Copy)]
+    enum SampleEncoding {
+        Float32,
+        Int16,
+        Int32,
+    }
+
+    #[derive(Clone, Copy)]
+    struct NativeLoopbackFormat {
+        sample_rate: u32,
+        channels: usize,
+        encoding: SampleEncoding,
+    }
+
+    struct ResampleState {
+        prev_l: f32,
+        prev_r: f32,
+        has_prev: bool,
+        frac_pos: f64,
+    }
+
+    impl Default for ResampleState {
+        fn default() -> Self {
+            Self {
+                prev_l: 0.0,
+                prev_r: 0.0,
+                has_prev: false,
+                frac_pos: 0.0,
+            }
+        }
+    }
+
+    unsafe fn parse_mix_format(fmt_ptr: *const WAVEFORMATEX) -> Option<NativeLoopbackFormat> {
+        if fmt_ptr.is_null() {
+            return None;
+        }
+        let wf = std::ptr::read_unaligned(fmt_ptr);
+        let channels = usize::from(wf.nChannels);
+        let sample_rate = wf.nSamplesPerSec;
+        let bits = wf.wBitsPerSample;
+        if channels == 0 || channels > 8 || !(8_000..=384_000).contains(&sample_rate) {
+            return None;
+        }
+        let tag = wf.wFormatTag;
+        let encoding = if tag == WAVE_FORMAT_IEEE_FLOAT_TAG && bits == 32 {
+            SampleEncoding::Float32
+        } else if tag == WAVE_FORMAT_PCM as u16 && bits == 16 {
+            SampleEncoding::Int16
+        } else if tag == WAVE_FORMAT_PCM as u16 && bits == 32 {
+            SampleEncoding::Int32
+        } else if tag == WAVE_FORMAT_EXTENSIBLE_TAG && wf.cbSize >= 22 {
+            let ext_bytes = std::slice::from_raw_parts(
+                (fmt_ptr as *const u8).add(std::mem::size_of::<WAVEFORMATEX>()),
+                22,
+            );
+            // WAVEFORMATEXTENSIBLE after WAVEFORMATEX: wValidBitsPerSample (2B), dwChannelMask (4B), SubFormat (16B)
+            let subfmt = &ext_bytes[6..22];
+            if subfmt == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_BYTES && bits == 32 {
+                SampleEncoding::Float32
+            } else if subfmt == KSDATAFORMAT_SUBTYPE_PCM_BYTES && bits == 16 {
+                SampleEncoding::Int16
+            } else if subfmt == KSDATAFORMAT_SUBTYPE_PCM_BYTES && bits == 32 {
+                SampleEncoding::Int32
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        };
+        Some(NativeLoopbackFormat {
+            sample_rate,
+            channels,
+            encoding,
+        })
+    }
+
+    #[inline]
+    fn f32_to_i16(v: f32) -> i16 {
+        let clamped = if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+        (clamped * 32767.0).round() as i16
+    }
+
+    #[inline]
+    fn downmix_frame_to_stereo(samples: &[f32]) -> (f32, f32) {
+        match samples.len() {
+            0 => (0.0, 0.0),
+            1 => (samples[0], samples[0]),
+            2 => (samples[0], samples[1]),
+            // 5.1 / 7.1 / multichannel: FL=0, FR=1, FC=2 (0.707 to both), LFE=3, SL/RL=4, SR/RR=5
+            n => {
+                let mut l = samples[0];
+                let mut r = samples[1];
+                if n >= 3 {
+                    let c = samples[2] * 0.707;
+                    l += c;
+                    r += c;
+                }
+                if n >= 6 {
+                    l += samples[4] * 0.5;
+                    r += samples[5] * 0.5;
+                }
+                if n >= 8 {
+                    l += samples[6] * 0.5;
+                    r += samples[7] * 0.5;
+                }
+                (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0))
+            }
+        }
+    }
 
     fn pcm_48k_stereo_format() -> WAVEFORMATEX {
         let block_align = AUDIO_CHANNELS * 2;
@@ -31,6 +155,8 @@ mod wasapi {
     pub struct WasapiLoopback {
         client: IAudioClient,
         capture: IAudioCaptureClient,
+        native_fmt: NativeLoopbackFormat,
+        resampler: RefCell<ResampleState>,
     }
 
     impl WasapiLoopback {
@@ -41,21 +167,69 @@ mod wasapi {
                     CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
                 let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
                 let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-                let fmt = pcm_48k_stereo_format();
-                let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
-                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-                client
-                    .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 400_000, 0, &fmt, None)
-                    .map_err(|e| anyhow!("WASAPI Loopback Initialize failed: {e}"))?;
+
+                // Primary path: capture using endpoint's native GetMixFormat() (typically 32-bit float)
+                // WITHOUT AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM! Avoids Windows 11 24H2/25H2 loopback
+                // SRC/downmix tearing & hoarse audio on Realtek/Dolby/Nahimic spatial audio endpoints.
+                let mut opened_native: Option<NativeLoopbackFormat> = None;
+                if let Ok(mix_ptr) = client.GetMixFormat() {
+                    if let Some(parsed) = parse_mix_format(mix_ptr) {
+                        if client
+                            .Initialize(
+                                AUDCLNT_SHAREMODE_SHARED,
+                                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                                600_000,
+                                0,
+                                mix_ptr,
+                                None,
+                            )
+                            .is_ok()
+                        {
+                            opened_native = Some(parsed);
+                        }
+                    }
+                    CoTaskMemFree(Some(mix_ptr as *const std::ffi::c_void));
+                }
+
+                let native_fmt = if let Some(nf) = opened_native {
+                    nf
+                } else {
+                    // Fallback: let WASAPI convert if endpoint uses an exotic non-PCM/non-float format
+                    let fmt = pcm_48k_stereo_format();
+                    let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                    client
+                        .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 600_000, 0, &fmt, None)
+                        .map_err(|e| anyhow!("WASAPI Loopback Initialize failed: {e}"))?;
+                    NativeLoopbackFormat {
+                        sample_rate: AUDIO_SAMPLE_RATE,
+                        channels: AUDIO_CHANNELS as usize,
+                        encoding: SampleEncoding::Int16,
+                    }
+                };
                 let capture: IAudioCaptureClient = client.GetService()?;
                 client.Start()?;
-                tracing::info!("WASAPI Loopback desktop audio capture started (48kHz stereo)");
-                Ok(Self { client, capture })
+                tracing::info!(
+                    src_rate = native_fmt.sample_rate,
+                    src_channels = native_fmt.channels,
+                    native = opened_native.is_some(),
+                    "WASAPI Loopback desktop audio capture started -> 48kHz stereo"
+                );
+                Ok(Self {
+                    client,
+                    capture,
+                    native_fmt,
+                    resampler: RefCell::new(ResampleState::default()),
+                })
             }
         }
 
         pub fn drain_samples(&self, out: &mut Vec<i16>) -> Result<()> {
+            let nf = self.native_fmt;
+            let mut rs = self.resampler.borrow_mut();
+            let mut ch_scratch = [0.0f32; 8];
+            let ratio = nf.sample_rate as f64 / AUDIO_SAMPLE_RATE as f64;
             unsafe {
                 loop {
                     let pkt_len = self.capture.GetNextPacketSize()?;
@@ -67,12 +241,104 @@ mod wasapi {
                     let mut flags = 0u32;
                     self.capture
                         .GetBuffer(&mut data_ptr, &mut frames, &mut flags, None, None)?;
-                    let sample_count = (frames as usize) * (AUDIO_CHANNELS as usize);
-                    if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null() {
-                        out.resize(out.len() + sample_count, 0);
+                    let frame_count = frames as usize;
+                    if (flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32)) != 0 {
+                        rs.has_prev = false;
+                        rs.frac_pos = 0.0;
+                    }
+                    let is_silent =
+                        (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null();
+
+                    if nf.sample_rate == AUDIO_SAMPLE_RATE {
+                        if is_silent {
+                            out.resize(out.len() + frame_count * 2, 0);
+                            rs.prev_l = 0.0;
+                            rs.prev_r = 0.0;
+                            rs.has_prev = true;
+                        } else if matches!(nf.encoding, SampleEncoding::Int16) && nf.channels == 2 {
+                            let slice =
+                                std::slice::from_raw_parts(data_ptr as *const i16, frame_count * 2);
+                            out.extend_from_slice(slice);
+                        } else {
+                            out.reserve(frame_count * 2);
+                            for f in 0..frame_count {
+                                let base = f * nf.channels;
+                                for c in 0..nf.channels {
+                                    ch_scratch[c] = match nf.encoding {
+                                        SampleEncoding::Float32 => {
+                                            *(data_ptr as *const f32).add(base + c)
+                                        }
+                                        SampleEncoding::Int16 => {
+                                            f32::from(*(data_ptr as *const i16).add(base + c))
+                                                / 32768.0
+                                        }
+                                        SampleEncoding::Int32 => {
+                                            (*(data_ptr as *const i32).add(base + c) as f64
+                                                / 2_147_483_648.0)
+                                                as f32
+                                        }
+                                    };
+                                }
+                                let (l, r) = downmix_frame_to_stereo(&ch_scratch[..nf.channels]);
+                                out.push(f32_to_i16(l));
+                                out.push(f32_to_i16(r));
+                            }
+                        }
                     } else {
-                        let slice = std::slice::from_raw_parts(data_ptr as *const i16, sample_count);
-                        out.extend_from_slice(slice);
+                        // Continuous linear resampling from native rate (e.g. 44.1kHz / 96kHz) -> 48kHz
+                        let mut stereo: Vec<(f32, f32)> = Vec::with_capacity(frame_count + 1);
+                        if rs.has_prev {
+                            stereo.push((rs.prev_l, rs.prev_r));
+                        }
+                        if is_silent {
+                            for _ in 0..frame_count {
+                                stereo.push((0.0, 0.0));
+                            }
+                        } else {
+                            for f in 0..frame_count {
+                                let base = f * nf.channels;
+                                for c in 0..nf.channels {
+                                    ch_scratch[c] = match nf.encoding {
+                                        SampleEncoding::Float32 => {
+                                            *(data_ptr as *const f32).add(base + c)
+                                        }
+                                        SampleEncoding::Int16 => {
+                                            f32::from(*(data_ptr as *const i16).add(base + c))
+                                                / 32768.0
+                                        }
+                                        SampleEncoding::Int32 => {
+                                            (*(data_ptr as *const i32).add(base + c) as f64
+                                                / 2_147_483_648.0)
+                                                as f32
+                                        }
+                                    };
+                                }
+                                stereo.push(downmix_frame_to_stereo(&ch_scratch[..nf.channels]));
+                            }
+                        }
+                        if stereo.len() >= 2 {
+                            let start_offset = if rs.has_prev { 1.0 } else { 0.0 };
+                            let mut pos = start_offset + rs.frac_pos;
+                            let limit = (stereo.len() - 1) as f64;
+                            while pos < limit {
+                                let idx = pos.floor() as usize;
+                                let t = (pos - idx as f64) as f32;
+                                let (l0, r0) = stereo[idx];
+                                let (l1, r1) = stereo[idx + 1];
+                                out.push(f32_to_i16(l0 + (l1 - l0) * t));
+                                out.push(f32_to_i16(r0 + (r1 - r0) * t));
+                                pos += ratio;
+                            }
+                            rs.frac_pos = pos - limit;
+                            let last = stereo[stereo.len() - 1];
+                            rs.prev_l = last.0;
+                            rs.prev_r = last.1;
+                            rs.has_prev = true;
+                        } else if let Some(&(l, r)) = stereo.last() {
+                            rs.prev_l = l;
+                            rs.prev_r = r;
+                            rs.has_prev = true;
+                        }
                     }
                     self.capture.ReleaseBuffer(frames)?;
                 }
@@ -93,6 +359,7 @@ mod wasapi {
         client: IAudioClient,
         render: IAudioRenderClient,
         buffer_frames: u32,
+        last_write_at: RefCell<std::time::Instant>,
     }
 
     impl WasapiPlayer {
@@ -106,10 +373,9 @@ mod wasapi {
                 let fmt = pcm_48k_stereo_format();
                 let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                     | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-                // 160ms shared render ring + 40ms silence pre-fill eliminates underrun crackles
-                // and burst packet drops on Wi-Fi / P2P jitter while staying low-latency!
+                // 200ms shared render ring + 40ms initial silence cushion absorbs Wi-Fi/P2P jitter cleanly
                 client
-                    .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1_600_000, 0, &fmt, None)
+                    .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &fmt, None)
                     .map_err(|e| anyhow!("WASAPI Player Initialize failed: {e}"))?;
                 let buffer_frames = client.GetBufferSize()?;
                 let render: IAudioRenderClient = client.GetService()?;
@@ -126,6 +392,7 @@ mod wasapi {
                     client,
                     render,
                     buffer_frames,
+                    last_write_at: RefCell::new(std::time::Instant::now()),
                 })
             }
         }
@@ -135,14 +402,14 @@ mod wasapi {
             if frames_wanted == 0 {
                 return Ok(());
             }
+            let gap = self.last_write_at.borrow().elapsed();
+            *self.last_write_at.borrow_mut() = std::time::Instant::now();
             unsafe {
-                // Wait briefly (up to ~24ms) if a short network burst temporarily filled the ring,
-                // instead of dropping a 20ms audio chunk mid-waveform (which caused clicks/tearing!).
                 let mut padding = self.client.GetCurrentPadding()?;
-                // Cap max buffered audio to ~110ms (5280 frames) so playback latency never drifts.
-                let soft_cap = self.buffer_frames.min(5280).max(frames_wanted);
+                // Cap max buffered audio to ~140ms (6720 frames) so playback latency stays tight without drops.
+                let soft_cap = self.buffer_frames.min(6720).max(frames_wanted);
                 if padding + frames_wanted > soft_cap {
-                    for _ in 0..6 {
+                    for _ in 0..8 {
                         std::thread::sleep(std::time::Duration::from_millis(4));
                         padding = self.client.GetCurrentPadding()?;
                         if padding + frames_wanted <= soft_cap {
@@ -150,8 +417,10 @@ mod wasapi {
                         }
                     }
                 }
-                // Re-cushion gently with 20ms silence if ring completely drained during network stall
-                if padding == 0 && self.buffer_frames >= frames_wanted * 2 {
+                let underran = padding == 0;
+                // Only add a tiny 20ms re-cushion after a genuine silence/network pause (>= 80ms),
+                // NEVER inject hard 20ms silence blocks mid-waveform on tiny 1-2ms scheduler hiccups!
+                if underran && gap >= std::time::Duration::from_millis(80) && self.buffer_frames >= frames_wanted * 2 {
                     let cushion = (AUDIO_SAMPLE_RATE / 50).min(self.buffer_frames - frames_wanted);
                     if cushion > 0 {
                         if let Ok(zptr) = self.render.GetBuffer(cushion) {
@@ -170,11 +439,20 @@ mod wasapi {
                     return Ok(());
                 }
                 let ptr = self.render.GetBuffer(frames_wanted)?;
-                std::ptr::copy_nonoverlapping(
-                    pcm.as_ptr(),
+                let dst = std::slice::from_raw_parts_mut(
                     ptr as *mut i16,
                     (frames_wanted as usize) * 2,
                 );
+                dst.copy_from_slice(&pcm[..(frames_wanted as usize) * 2]);
+                // Apply 1ms (48-frame) click-free fade-in when resuming from an underrun
+                if underran {
+                    let ramp = (frames_wanted as usize).min(48);
+                    for i in 0..ramp {
+                        let g = (i as f32) / (ramp as f32);
+                        dst[i * 2] = (dst[i * 2] as f32 * g) as i16;
+                        dst[i * 2 + 1] = (dst[i * 2 + 1] as f32 * g) as i16;
+                    }
+                }
                 self.render.ReleaseBuffer(frames_wanted, 0)?;
                 Ok(())
             }

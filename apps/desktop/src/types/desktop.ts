@@ -171,7 +171,7 @@ export const DEFAULT_PROXY: ProxyConfig = {
 
 export const DEFAULT_PREFS: Prefs = {
   hubHttp: DEFAULT_HUB_HTTP,
-  theme: "light",
+  theme: "system",
   closeAction: "minimize",
   autoQuality: true,
   fps: 60,

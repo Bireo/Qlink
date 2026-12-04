@@ -709,7 +709,7 @@ fun RemoteWorkspaceShell(
                 }
             }
 
-            // Req 14: Watch-Only Mode minimal controls — Annotate, Clear, Rotate Screen, and Exit!
+            // Req 14: Watch-Only Mode minimal controls — Annotate & Clear (Rotate/Exit live in the Floating Orb drawer)
             if (!isInAndroidPip && (controller.viewOnly || controller.annotateMode) && !controller.showDrawer && !controller.showKeymapEditor && isConnected && hasFirstVideoFrame) {
                 Row(
                     modifier = Modifier
@@ -755,36 +755,6 @@ fun RemoteWorkspaceShell(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text("清除", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                    }
-                    if (controller.viewOnly) {
-                        Surface(
-                            onClick = ::toggleOrientation,
-                            shape = CircleShape,
-                            color = Color(0xDC24262B),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Icon(Icons.Rounded.ScreenRotation, contentDescription = "旋转屏幕", tint = Color.White, modifier = Modifier.size(14.dp))
-                                Text("旋转屏幕", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                        Surface(
-                            onClick = onExit,
-                            shape = CircleShape,
-                            color = RemoteColors.DangerRed,
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Icon(Icons.Rounded.Close, contentDescription = "退出", tint = Color.White, modifier = Modifier.size(14.dp))
-                                Text("退出", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }

@@ -16,6 +16,8 @@ const MAX_REORDER_WINDOW: usize = 64;
 
 /// Dedicated QUIC auxiliary Bi-Stream discriminator for v2.2 high-priority (+10) input stream.
 pub const STREAM_INPUT_V2: u8 = 0x04;
+/// Dedicated QUIC auxiliary Bi-Stream discriminator for v2.3 high-priority (+8) ordered tear-free audio stream.
+pub const STREAM_AUDIO_V2: u8 = 0x05;
 
 /// Strictly ordered deduplicator for discrete keyboard and mouse-button input events.
 #[derive(Debug, Default)]

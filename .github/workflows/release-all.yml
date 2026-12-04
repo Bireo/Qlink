@@ -46,8 +46,19 @@ jobs:
         run: bash mobile/android/build-rust-android.sh
       - name: Build Signed Installable Android APK v1.1.7
         working-directory: mobile/android
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          QLINK_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          QLINK_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          QLINK_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            echo "$ANDROID_KEYSTORE_B64" | base64 -d > /tmp/qlink-release.jks
+            export QLINK_ANDROID_KEYSTORE_PATH="/tmp/qlink-release.jks"
+            echo "Using persistent release keystore for seamless in-app APK upgrades."
+          fi
           gradle testReleaseUnitTest assembleRelease --no-daemon
+          rm -f /tmp/qlink-release.jks
           cp app/build/outputs/apk/release/app-release.apk "../../Qlink-Android-${RELEASE_VER}.apk"
       - name: Verify APK ELF Integrity (No Build Paths, Single .so, 16KB Page Alignment)
         run: |

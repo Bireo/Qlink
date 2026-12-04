@@ -943,7 +943,7 @@ struct IOSRemoteWorkspaceShell: View {
                     }
                 }
 
-                // Req 14: Watch-Only Mode minimal controls — Annotate, Clear, Rotate Screen, and Exit!
+                // Req 14: Watch-Only Mode minimal controls — Annotate & Clear (Rotate/Exit live in the Floating Orb drawer)
                 if (store.viewOnly || store.annotateMode) && !store.showDrawer && !store.showKeymapEditor && bridge.isConnected && bridge.hasFirstVideoFrame {
                     VStack {
                         HStack {
@@ -983,36 +983,6 @@ struct IOSRemoteWorkspaceShell: View {
                                             .padding(.horizontal, 11)
                                             .frame(height: 34)
                                             .background(Color(white: 0.16).opacity(0.86), in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-
-                                if store.viewOnly {
-                                    Button(action: toggleOrientation) {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: "rotate.right")
-                                                .font(.system(size: 13, weight: .semibold))
-                                            Text("旋转屏幕")
-                                                .font(.system(size: 12, weight: .semibold))
-                                        }
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 11)
-                                        .frame(height: 34)
-                                        .background(Color(white: 0.16).opacity(0.86), in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-
-                                    Button(action: onExit) {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: "xmark")
-                                                .font(.system(size: 12, weight: .bold))
-                                            Text("退出")
-                                                .font(.system(size: 12, weight: .semibold))
-                                        }
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 11)
-                                        .frame(height: 34)
-                                        .background(RemotePalette.dangerRed.opacity(0.88), in: Capsule())
                                     }
                                     .buttonStyle(.plain)
                                 }

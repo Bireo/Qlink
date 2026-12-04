@@ -219,14 +219,16 @@ impl MicroPacer {
         }
     }
 
-    /// Computes pacing dispersion span (2..6ms for P-frames, 2.5..8ms for large IDR keyframes) at 1.35x wire bitrate.
+    /// Computes pacing dispersion span scaled to wire bitrate (2..12ms for P-frames, 4..28ms for large IDRs)
+    /// so 2560x1600/4K keyframes never burst at 200+ Mbps and overflow WAN/Wi-Fi/Relay UDP queues,
+    /// while staying tightly bounded so high-FPS frames never pile up.
     pub fn compute_spread_window(total_bytes: usize, wire_kbps: u32, is_keyframe: bool) -> Duration {
-        let target_bps = (wire_kbps.max(1_000) as f64) * 1000.0 * 1.35;
+        let target_bps = (wire_kbps.max(1_000) as f64) * 1000.0 * 1.25;
         let raw_ms = (total_bytes as f64 * 8.0) / target_bps * 1000.0;
         let clamped_ms = if is_keyframe {
-            raw_ms.clamp(2.5, 8.0)
+            raw_ms.clamp(4.0, 28.0)
         } else {
-            raw_ms.clamp(2.0, 6.0)
+            raw_ms.clamp(2.0, 12.0)
         };
         Duration::from_secs_f64(clamped_ms / 1000.0)
     }
@@ -274,9 +276,10 @@ impl MicroPacer {
                 } else {
                     Duration::ZERO
                 };
-                // Avoid piling up behind very old timestamps; anchor at max(now, last_release_at) capped to +4ms.
+                // Avoid piling up behind very old timestamps; anchor at max(now, last_release_at) capped to +10ms
+                // so consecutive frames remain smoothly paced without overflowing high-FPS queues.
                 let base = match st.last_release_at {
-                    Some(prev) if prev > now => prev.min(now + Duration::from_millis(4)),
+                    Some(prev) if prev > now => prev.min(now + Duration::from_millis(10)),
                     _ => now,
                 };
 

@@ -25,6 +25,8 @@ pub const STREAM_TERMINAL: u8 = 0x02;
 pub const STREAM_FILE_TRANSFER: u8 = 0x03;
 /// Dedicated high-priority (+10) v2.2 input Bi-Stream handled by `qlink-core::host`.
 pub const STREAM_INPUT_V2: u8 = 0x04;
+/// Dedicated high-priority (+8) v2.3 ordered audio Bi-Stream handled by `qlink-core::host`.
+pub const STREAM_AUDIO_V2: u8 = 0x05;
 
 /// Dynamic per-session protocol-layer permission gate (`INP-16`, `VIEW-03`, `VIEW-06`).
 ///
@@ -146,6 +148,21 @@ pub fn spawn_host_tool_dispatcher_with_input(
         Arc<dyn Fn(quinn::SendStream, quinn::RecvStream) + Send + Sync + 'static>,
     >,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_host_tool_dispatcher_with_media(conn, ctx, on_input_stream, None)
+}
+
+/// Unified Host auxiliary Bi-Stream dispatcher forwarding tools (`0x01..0x03`), high-priority
+/// input (`STREAM_INPUT_V2 = 0x04`), and ordered tear-free audio (`STREAM_AUDIO_V2 = 0x05`).
+pub fn spawn_host_tool_dispatcher_with_media(
+    conn: quinn::Connection,
+    ctx: Arc<ToolHostContext>,
+    on_input_stream: Option<
+        Arc<dyn Fn(quinn::SendStream, quinn::RecvStream) + Send + Sync + 'static>,
+    >,
+    on_audio_stream: Option<
+        Arc<dyn Fn(quinn::SendStream, quinn::RecvStream) + Send + Sync + 'static>,
+    >,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             let (mut send, mut recv) = match conn.accept_bi().await {
@@ -157,6 +174,7 @@ pub fn spawn_host_tool_dispatcher_with_input(
             };
             let ctx = ctx.clone();
             let on_input = on_input_stream.clone();
+            let on_audio = on_audio_stream.clone();
             tokio::spawn(async move {
                 let mut kind = [0u8; 1];
                 if let Err(e) = recv.read_exact(&mut kind).await {
@@ -237,6 +255,14 @@ pub fn spawn_host_tool_dispatcher_with_input(
                         // R8: Dedicated v2.2 Input Bi-Stream runs at highest QUIC stream priority (+10).
                         let _ = send.set_priority(10);
                         if let Some(handler) = on_input {
+                            handler(send, recv);
+                        }
+                        Ok(())
+                    }
+                    STREAM_AUDIO_V2 => {
+                        // Dedicated v2.3 Ordered Audio Bi-Stream runs at high QUIC stream priority (+8).
+                        let _ = send.set_priority(8);
+                        if let Some(handler) = on_audio {
                             handler(send, recv);
                         }
                         Ok(())

@@ -290,11 +290,43 @@ export default function App() {
 
   // Theme resolution & DOM application
   useEffect(() => {
+    const syncOsTheme = () => {
+      void native
+        .getSystemDarkTheme()
+        .then((dark) => setSysDark(Boolean(dark)))
+        .catch(() => {
+          if (window.matchMedia) {
+            setSysDark(window.matchMedia("(prefers-color-scheme: dark)").matches);
+          }
+        });
+    };
+    syncOsTheme();
+
     const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
-    if (!mq) return;
-    const handler = (e: MediaQueryListEvent) => setSysDark(e.matches);
-    mq.addEventListener("change", handler);
-    return () => mq.removeEventListener("change", handler);
+    const mqHandler = (e: MediaQueryListEvent) => {
+      // Cross-check with OS registry so WebView2 override never reports stale state
+      void native
+        .getSystemDarkTheme()
+        .then((dark) => setSysDark(Boolean(dark)))
+        .catch(() => setSysDark(e.matches));
+    };
+    mq?.addEventListener("change", mqHandler);
+    window.addEventListener("focus", syncOsTheme);
+
+    let unlistenTheme: (() => void) | null = null;
+    void listen<boolean>("system-theme-changed", (ev) => {
+      setSysDark(Boolean(ev.payload));
+    })
+      .then((fn) => {
+        unlistenTheme = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      mq?.removeEventListener("change", mqHandler);
+      window.removeEventListener("focus", syncOsTheme);
+      if (unlistenTheme) unlistenTheme();
+    };
   }, []);
 
   const resolvedTheme: "light" | "dark" =
@@ -311,8 +343,16 @@ export default function App() {
       document.head.appendChild(link);
     }
     link.href = iconHref;
-    void native.setWindowThemeBg(resolvedTheme === "dark").catch(() => {});
-  }, [resolvedTheme]);
+    const followSystem = prefs.theme === "system";
+    void native
+      .setWindowThemeBg(resolvedTheme === "dark", followSystem)
+      .then((actualDark) => {
+        if (followSystem) {
+          setSysDark((prev) => (prev === Boolean(actualDark) ? prev : Boolean(actualDark)));
+        }
+      })
+      .catch(() => {});
+  }, [resolvedTheme, prefs.theme]);
 
   // Keep server pure-relay policy synced periodically so admin changes propagate immediately
   useEffect(() => {

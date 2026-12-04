@@ -12,7 +12,8 @@ final class LowLatencyAudioEngine {
     private var nodeAttached = false
     private var started = false
     private var pendingBuffers: Int = 0
-    private var maxPendingBuffers: Int = 4
+    private var maxPendingBuffers: Int = 6
+    private var needsFadeIn: Bool = true
     private var interruptionObserver: NSObjectProtocol?
 
     init() {
@@ -50,10 +51,13 @@ final class LowLatencyAudioEngine {
         guard !samples.isEmpty else { return }
         countLock.lock()
         if pendingBuffers >= maxPendingBuffers {
-            // Drop excess packet cleanly to keep audio latency bounded (<80ms) and prevent memory bloat
+            // Drop excess packet cleanly to keep audio latency bounded (<120ms) and prevent memory bloat
+            needsFadeIn = true
             countLock.unlock()
             return
         }
+        let applyFade = needsFadeIn || pendingBuffers == 0
+        needsFadeIn = false
         pendingBuffers += 1
         countLock.unlock()
 
@@ -78,11 +82,13 @@ final class LowLatencyAudioEngine {
             buf.frameLength = frameCount
             let ch1 = stride >= 2 ? buf.floatChannelData?[1] : nil
             let scale: Float = 1.0 / 32768.0
+            let rampFrames = applyFade ? min(48, Int(frameCount)) : 0
             for i in 0..<Int(frameCount) {
                 let base = i * stride
-                ch0[i] = Float(samples[base]) * scale
+                let gain: Float = (rampFrames > 0 && i < rampFrames) ? (Float(i) / Float(rampFrames)) : 1.0
+                ch0[i] = Float(samples[base]) * scale * gain
                 if let ch1, base + 1 < samples.count {
-                    ch1[i] = Float(samples[base + 1]) * scale
+                    ch1[i] = Float(samples[base + 1]) * scale * gain
                 }
             }
             if !self.engine.isRunning {

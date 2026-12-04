@@ -603,7 +603,7 @@ impl ViewerSession {
         // 6-slot keyframe-priority receiver queue: absorbs brief decode/OS scheduler jitter without
         // triggering false IDR storms, while fresh keyframes still evict stale frames immediately.
         let (video_tx, video_rx) = qlink_media::pipeline::frame_queue::<ReconstructedFrame>(6);
-        let (audio_tx, audio_rx) = mpsc::channel::<AudioDatagram>(8);
+        let (audio_tx, audio_rx) = mpsc::channel::<AudioDatagram>(32);
         let latency = Arc::new(Mutex::new(SegmentedLatencyTracker::default()));
 
         tokio::spawn(async move {
@@ -614,13 +614,69 @@ impl ViewerSession {
             }
         });
 
-        tokio::spawn(async move {
-            while let Ok(Some(msg)) = read_control(&mut ctrl_recv).await {
-                if in_tx.send(msg).await.is_err() {
-                    break;
+        // Control stream reader: once the Host confirms auth (`HostStatus { auth_accepted: true }`),
+        // Control Stream 0 and `tool_dispatcher` are guaranteed live, so open dedicated high-priority
+        // (+8) ordered audio Bi-Stream (`STREAM_AUDIO_V2 = 0x05`). Legacy Hosts close unknown stream
+        // 0x05 cleanly and continue delivering audio via QUIC datagrams!
+        {
+            let aud_conn = conn.clone();
+            let aud_tx = audio_tx.clone();
+            tokio::spawn(async move {
+                let mut audio_v2_opened = false;
+                while let Ok(Some(msg)) = read_control(&mut ctrl_recv).await {
+                    if !audio_v2_opened
+                        && matches!(
+                            msg.payload,
+                            Some(ControlPayload::HostStatus(ref st)) if st.auth_accepted
+                        )
+                    {
+                        audio_v2_opened = true;
+                        let c = aud_conn.clone();
+                        let tx = aud_tx.clone();
+                        tokio::spawn(async move {
+                            let Ok((mut send, mut recv)) = c.open_bi().await else {
+                                return;
+                            };
+                            let _ = send.set_priority(8);
+                            if send
+                                .write_all(&[crate::input_order::STREAM_AUDIO_V2])
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            let _keep_send = send;
+                            let mut len_buf = [0u8; 2];
+                            while recv.read_exact(&mut len_buf).await.is_ok() {
+                                let frame_len = u16::from_be_bytes(len_buf) as usize;
+                                if !(9..=4096).contains(&frame_len) {
+                                    break;
+                                }
+                                let mut buf = vec![0u8; frame_len];
+                                if recv.read_exact(&mut buf).await.is_err() {
+                                    break;
+                                }
+                                if let Some((ahdr, apayload)) =
+                                    qlink_proto::media::AudioPacketHeader::decode(bytes::Bytes::from(
+                                        buf,
+                                    ))
+                                {
+                                    let _ = tx.try_send(AudioDatagram {
+                                        kind: ahdr.kind,
+                                        seq: ahdr.seq,
+                                        timestamp_48k: ahdr.timestamp_48k,
+                                        payload: apayload,
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    if in_tx.send(msg).await.is_err() {
+                        break;
+                    }
                 }
-            }
-        });
+            });
+        }
 
         // Spawn QUIC Datagram + RS-FEC reassembler + Phase 2.1 R9 gated 0x24 NACK + Phase 2.2 blackhole watchdog
         let dg_conn = conn.clone();
@@ -761,8 +817,10 @@ impl ViewerSession {
                             MigrationAction::TriggerMakeBeforeBreakReconnect { silent_ms } => {
                                 tracing::warn!(
                                     silent_ms,
-                                    "Sustained >3s path silence: Make-Before-Break hot takeover recommended"
+                                    "Sustained >3s path silence (network switch / blackhole): closing stale QUIC socket to trigger immediate auto-reconnect"
                                 );
+                                dg_conn.close(2u32.into(), b"network switch blackhole reconnect");
+                                break;
                             }
                             _ => {}
                         }

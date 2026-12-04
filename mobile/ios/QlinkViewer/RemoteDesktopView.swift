@@ -13,6 +13,7 @@ private let qTextSecondary = Color(red: 0.431, green: 0.431, blue: 0.451)
 struct RemoteDesktopView: View {
     @StateObject private var bridge = QlinkBridge()
     @StateObject private var remoteStore = RemoteSessionStore()
+    @StateObject private var updateManager = AppUpdateManager()
 
     @State private var detailFileTarget: AccountDevice? = nil
     @State private var detailTerminalTarget: AccountDevice? = nil
@@ -27,6 +28,7 @@ struct RemoteDesktopView: View {
     @AppStorage("qlink_v2_keep_awake") private var keepScreenAwake = true
     @AppStorage("qlink.hud.show") private var showHud = true
     @AppStorage("qlink.mouse.btns") private var showMouseButtons = true
+    @AppStorage("qlink_v2_auto_check_update") private var autoCheckUpdate = true
 
     @State private var currentUser: AccountUser?
     @State private var devices: [AccountDevice] = []
@@ -415,6 +417,25 @@ struct RemoteDesktopView: View {
                 }
             }
         }
+        .task(id: "\(hubHttp)|\(autoCheckUpdate)|\(activeTargetId ?? "")") {
+            guard autoCheckUpdate, activeTargetId == nil else { return }
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            while !Task.isCancelled {
+                if activeTargetId == nil {
+                    await updateManager.checkForUpdate(hubHttp: hubHttp, manual: false, onToast: showToast)
+                }
+                try? await Task.sleep(nanoseconds: 4 * 60 * 60 * 1_000_000_000)
+            }
+        }
+        .sheet(isPresented: $updateManager.showUpdateSheet) {
+            AppUpdateSheet(
+                manager: updateManager,
+                hubHttp: hubHttp,
+                onToast: showToast
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
     }
 
     private func showToast(_ msg: String) {
@@ -779,6 +800,8 @@ struct RemoteDesktopView: View {
                                 showQrScanner = true
                             }
                         },
+                        updateManager: updateManager,
+                        autoCheckUpdate: $autoCheckUpdate,
                         onToast: showToast,
                         onLogout: logout
                     )
@@ -865,6 +888,8 @@ struct RemoteDesktopView: View {
                             Task { await refreshDevices(silent: false) }
                         },
                         onScanQr: { showQrScanner = true },
+                        updateManager: updateManager,
+                        autoCheckUpdate: $autoCheckUpdate,
                         onToast: showToast,
                         onLogout: logout
                     )
@@ -2721,6 +2746,8 @@ private struct IOSProfileTab: View {
     let onUserUpdated: (AccountUser, String?) -> Void
     let onSavedHub: () -> Void
     let onScanQr: () -> Void
+    @ObservedObject var updateManager: AppUpdateManager
+    @Binding var autoCheckUpdate: Bool
     let onToast: (String) -> Void
     let onLogout: () -> Void
 
@@ -3686,13 +3713,76 @@ private struct IOSProfileTab: View {
                     case .about:
                         subPageCard {
                             VStack(alignment: .leading, spacing: 11) {
-                                row("客户端版本", "iOS v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.6")")
+                                row("客户端版本", "iOS v\(updateManager.currentVersion)")
                                 Divider()
                                 row("系统环境", "iOS \(UIDevice.current.systemVersion)")
                                 Divider()
                                 row("加密协议", "Ed25519 + TLS 1.3 QUIC")
                                 Divider()
                                 row("网络架构", "LAN / IPv6 / P2P 打洞 / 中转热备")
+                            }
+                        }
+
+                        subPageCard {
+                            VStack(alignment: .leading, spacing: 12) {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("软件更新（自签 IPA）")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(qTextPrimary)
+                                        Text("自动检测新版本，支持应用内下载 IPA 分享给签名工具，或添加 AltStore / SideStore 自动更新源。")
+                                            .font(.caption)
+                                            .foregroundStyle(qTextSecondary)
+                                    }
+                                    Spacer()
+                                    Button(updateManager.checking ? "检查中..." : "检查更新") {
+                                        Task {
+                                            await updateManager.checkForUpdate(hubHttp: hubHttp, manual: true, onToast: onToast)
+                                        }
+                                    }
+                                    .disabled(updateManager.checking)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(qBrandBlue, in: Capsule())
+                                }
+
+                                Divider()
+
+                                Toggle(isOn: $autoCheckUpdate) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("启动时自动检查更新")
+                                            .font(.subheadline)
+                                            .foregroundStyle(qTextPrimary)
+                                        Text("发现新版本时弹窗提示（远程控制时不打扰）")
+                                            .font(.caption)
+                                            .foregroundStyle(qTextSecondary)
+                                    }
+                                }
+                                .tint(qBrandBlue)
+
+                                Divider()
+
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("AltStore / SideStore 自动更新源")
+                                            .font(.subheadline)
+                                            .foregroundStyle(qTextPrimary)
+                                        Text("添加一次后，在自签工具内即可检测并一键重签升级")
+                                            .font(.caption)
+                                            .foregroundStyle(qTextSecondary)
+                                    }
+                                    Spacer()
+                                    Button("复制源地址") {
+                                        updateManager.copyAltStoreSource(hubHttp: hubHttp, onToast: onToast)
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(qBrandBlue)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(qBrandBlueSoft, in: Capsule())
+                                }
                             }
                         }
                     }

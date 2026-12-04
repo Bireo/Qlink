@@ -142,7 +142,7 @@ test("Red-Team 6: Resilient localStorage loaders survive tampering, invalid sche
   });
   const loaded = mod.loadSafePrefs((k) => (k === "qlink_prefs_v5" ? poisoned : null));
   assert.ok(loaded.hubHttp.startsWith("https://"));
-  assert.equal(loaded.theme, "light");
+  assert.equal(loaded.theme, "system");
   assert.equal(loaded.fps, 144);
   assert.equal(loaded.bitrateKbps, 500);
   assert.equal(loaded.clientLockEnabled, false);

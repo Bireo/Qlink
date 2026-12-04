@@ -797,29 +797,71 @@ pub fn remove_shortcuts() {
 
 pub fn set_autostart_registry(exe_path: &Path, enabled: bool) {
     #[cfg(windows)]
-    unsafe {
-        let sub = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
-        let mut hkey: isize = 0;
-        let st = RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            sub.as_ptr(),
-            0,
-            std::ptr::null(),
-            0,
-            KEY_WRITE,
-            std::ptr::null(),
-            &mut hkey,
-            std::ptr::null_mut(),
-        );
-        if st == 0 && hkey != 0 {
-            if enabled {
-                let cmd = format!("\"{}\"", exe_path.display());
-                reg_set_string(hkey, "Qlink", &cmd);
-            } else {
+    {
+        // Always clean legacy HKCU\Run entry (Windows blocks requireAdministrator exes in HKCU\Run)
+        unsafe {
+            let sub = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+            let mut hkey: isize = 0;
+            let st = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sub.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            );
+            if st == 0 && hkey != 0 {
                 let vn = to_wide("Qlink");
                 let _ = RegDeleteValueW(hkey, vn.as_ptr());
+                RegCloseKey(hkey);
             }
-            RegCloseKey(hkey);
+        }
+        if enabled {
+            let tr = format!("\"{}\"", exe_path.display());
+            let mut task_cmd = Command::new("schtasks");
+            task_cmd.creation_flags(CREATE_NO_WINDOW);
+            task_cmd.args([
+                "/Create",
+                "/TN",
+                "QlinkAutoStart",
+                "/SC",
+                "ONLOGON",
+                "/RL",
+                "HIGHEST",
+                "/F",
+                "/TR",
+                &tr,
+            ]);
+            let ok = task_cmd.output().map(|o| o.status.success()).unwrap_or(false);
+            if !ok {
+                unsafe {
+                    let sub = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+                    let mut hkey: isize = 0;
+                    let st = RegCreateKeyExW(
+                        HKEY_CURRENT_USER,
+                        sub.as_ptr(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        KEY_WRITE,
+                        std::ptr::null(),
+                        &mut hkey,
+                        std::ptr::null_mut(),
+                    );
+                    if st == 0 && hkey != 0 {
+                        reg_set_string(hkey, "Qlink", &tr);
+                        RegCloseKey(hkey);
+                    }
+                }
+            }
+        } else {
+            let mut del_task = Command::new("schtasks");
+            del_task.creation_flags(CREATE_NO_WINDOW);
+            del_task.args(["/Delete", "/TN", "QlinkAutoStart", "/F"]);
+            let _ = del_task.output();
         }
     }
     #[cfg(not(windows))]

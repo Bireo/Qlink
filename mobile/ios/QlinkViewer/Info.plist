@@ -22,6 +22,11 @@
     <string>10107</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
+    <key>LSApplicationQueriesSchemes</key>
+    <array>
+        <string>altstore</string>
+        <string>sidestore</string>
+    </array>
     <key>UIUserInterfaceStyle</key>
     <string>Light</string>
     <key>NSLocalNetworkUsageDescription</key>

@@ -78,6 +78,7 @@ pub struct HostPeer {
     fast_input_tx: mpsc::Sender<InputEvent>,
     fast_input_rx: mpsc::Receiver<InputEvent>,
     discrete_seq: Arc<Mutex<DiscreteInputSequencer>>,
+    audio_stream_tx: Arc<Mutex<Option<mpsc::Sender<bytes::Bytes>>>>,
     governor: Arc<Mutex<Governor>>,
     fec_ratio: Arc<Mutex<f32>>,
     idr_requested: Arc<std::sync::atomic::AtomicBool>,
@@ -110,27 +111,26 @@ fn compute_backlog_limit(
     now: Instant,
 ) -> usize {
     let base = if route == RouteKind::LanDirect {
-        (448 * 1024)
-            .max((kbps as usize).saturating_mul(65) / 8)
-            .min(1536 * 1024)
+        (384 * 1024)
+            .max((kbps as usize).saturating_mul(32) / 8)
+            .min(768 * 1024)
     } else {
-        // 45 ms of wire bitrate absorbs VBR high-detail frames without spurious P-frame drops;
-        // allow high-bitrate PC->PC links up to 640 KiB while keeping cellular/relay strictly bounded.
-        let dynamic_45ms = ((kbps as usize).saturating_mul(45) / 8).clamp(96 * 1024, 640 * 1024);
+        // 30 ms of wire bitrate absorbs VBR frames while preventing WAN/IPv6/Wi-Fi queue bloat.
+        let dynamic_30ms = ((kbps as usize).saturating_mul(30) / 8).clamp(96 * 1024, 384 * 1024);
         match route {
             // Relay shares WAN/ECS bottleneck: keep send queue strictly bounded (<=96 KB)
             // so bufferbloat can NEVER snowball into multi-second latency spikes!
-            RouteKind::RelayBackup => dynamic_45ms.min(96 * 1024),
-            _ if hotspot_link => dynamic_45ms.min(256 * 1024),
-            _ => dynamic_45ms,
+            RouteKind::RelayBackup => dynamic_30ms.min(96 * 1024),
+            _ if hotspot_link => dynamic_30ms.min(224 * 1024),
+            _ => dynamic_30ms,
         }
     };
     let fps_clamped = fps.clamp(15, 144) as u64;
     let grace = Duration::from_millis(((2000 / fps_clamped).clamp(25, 80)) as u64);
     let max_cap = match route {
-        RouteKind::RelayBackup => 192 * 1024,
-        RouteKind::LanDirect => 2048 * 1024,
-        _ => 768 * 1024,
+        RouteKind::RelayBackup => 160 * 1024,
+        RouteKind::LanDirect => 1024 * 1024,
+        _ => 512 * 1024,
     };
     if let Some((idr_at, idr_bytes)) = last_idr {
         if now.saturating_duration_since(idr_at) <= grace {
@@ -138,6 +138,39 @@ fn compute_backlog_limit(
         }
     }
     base
+}
+
+#[derive(Clone)]
+pub struct HostAudioSender {
+    conn: quinn::Connection,
+    stream_tx: Arc<Mutex<Option<mpsc::Sender<bytes::Bytes>>>>,
+}
+
+impl HostAudioSender {
+    pub fn send_audio_packet(
+        &self,
+        kind: u8,
+        seq: u32,
+        timestamp_48k: u32,
+        payload: &[u8],
+    ) -> Result<()> {
+        let hdr = qlink_proto::media::AudioPacketHeader {
+            kind,
+            seq,
+            timestamp_48k,
+        };
+        let encoded = hdr.encode(payload);
+        if let Some(tx) = self.stream_tx.lock().ok().and_then(|g| g.clone()) {
+            // Non-blocking try_send into bounded 16-frame (~320ms) high-priority stream queue;
+            // if stream closed, fall back transparently to QUIC datagram.
+            match tx.try_send(encoded.clone()) {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => return Ok(()),
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
+        }
+        self.conn.send_datagram(encoded)?;
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -236,11 +269,10 @@ impl HostVideoSender {
         // ramp-up cap (3.5 Mbps -> target bitrate) so initial IDR + FEC frames never flood
         // home-router / 5G uplink buffers into a 1000ms+ startup latency spike!
         let startup_pacing = self.route != RouteKind::LanDirect && elapsed_ms < 2500;
-        let low_rtt_direct = self.route == RouteKind::LanDirect
-            || (!startup_pacing
-                && self.route != RouteKind::RelayBackup
-                && !self.hotspot_link
-                && rtt_ms < 15.0);
+        // LAN direct: fast-path frames <= 64 shards (~72-88 KiB) with cooperative yields; giant 2K/4K
+        // LAN IDRs (> 64 shards) and ALL non-LAN P2P/IPv6/Relay frames go through smooth wire-rate
+        // MicroPacer so routers & Wi-Fi/ISP UDP rings never suffer 200+ Mbps micro-bursts!
+        let low_rtt_direct = self.route == RouteKind::LanDirect && count <= 64;
         let raw_wire_kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
         let wire_kbps = if startup_pacing {
             let progress = (elapsed_ms as f32 / 2500.0).clamp(0.0, 1.0);
@@ -364,6 +396,47 @@ impl HostPeer {
                 }
             });
         })
+    }
+
+    /// Returns a handler closure for `STREAM_AUDIO_V2 (0x05)` to register with `qlink-tools`'s
+    /// unified `accept_bi` dispatcher so Viewer audio runs on a dedicated priority +8 reliable stream.
+    pub fn audio_v2_handler(
+        &self,
+    ) -> Arc<dyn Fn(quinn::SendStream, quinn::RecvStream) + Send + Sync + 'static> {
+        let slot = self.audio_stream_tx.clone();
+        Arc::new(move |mut send, _recv| {
+            let _ = send.set_priority(8);
+            let (tx, mut rx) = mpsc::channel::<bytes::Bytes>(16);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(tx);
+            }
+            let slot_cleanup = slot.clone();
+            tokio::spawn(async move {
+                let _keep_recv = _recv;
+                while let Some(pkt) = rx.recv().await {
+                    let len = pkt.len();
+                    if len == 0 || len > 4096 {
+                        continue;
+                    }
+                    let hdr = (len as u16).to_be_bytes();
+                    if send.write_all(&hdr).await.is_err() || send.write_all(&pkt).await.is_err() {
+                        break;
+                    }
+                }
+                if let Ok(mut g) = slot_cleanup.lock() {
+                    *g = None;
+                }
+            });
+        })
+    }
+
+    /// Returns a decoupled cloneable audio sender that prefers high-priority `STREAM_AUDIO_V2 (+8)`
+    /// when negotiated by the Viewer and falls back automatically to QUIC Datagram for legacy Viewers.
+    pub fn audio_sender(&self) -> HostAudioSender {
+        HostAudioSender {
+            conn: self.conn.clone(),
+            stream_tx: self.audio_stream_tx.clone(),
+        }
     }
 
     /// Standalone acceptor for `STREAM_INPUT_V2 (0x04)` when `qlink-tools` is not mounted (e.g. unit/E2E tests).
@@ -1238,6 +1311,7 @@ async fn accept_peer_session(
         fast_input_tx,
         fast_input_rx,
         discrete_seq,
+        audio_stream_tx: Arc::new(Mutex::new(None)),
         governor,
         fec_ratio: Arc::new(Mutex::new(if cellular_link { 0.10 } else { 0.08 })),
         idr_requested,
@@ -1599,6 +1673,7 @@ async fn accept_direct_lan_connection(
         fast_input_tx,
         fast_input_rx,
         discrete_seq,
+        audio_stream_tx: Arc::new(Mutex::new(None)),
         governor: Arc::new(Mutex::new(governor)),
         fec_ratio: Arc::new(Mutex::new(0.08)),
         idr_requested,

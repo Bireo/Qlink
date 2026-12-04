@@ -245,9 +245,10 @@ mod win_privacy {
     use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
-        EndPaint, EnumDisplayMonitors, FillRect, GetDC, GetStockObject, InvalidateRect, ReleaseDC,
-        SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER,
-        BI_RGB, BLACK_BRUSH, DIB_RGB_COLORS, HALFTONE, HBITMAP, HBRUSH, HDC, PAINTSTRUCT, SRCCOPY,
+        EndPaint, EnumDisplayMonitors, FillRect, GdiFlush, GetDC, GetStockObject, InvalidateRect,
+        ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, UpdateWindow,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH, DIB_RGB_COLORS, HALFTONE, HBITMAP,
+        HBRUSH, HDC, PAINTSTRUCT, SRCCOPY,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -368,7 +369,7 @@ mod win_privacy {
                 biWidth: vw,
                 biHeight: -vh, // top-down
                 biPlanes: 1,
-                biBitCount: 32,
+                biBitCount: 24, // 24bpp BI_RGB has no alpha byte that HALFTONE StretchBlt/DWM layered window can zero out
                 biCompression: BI_RGB.0,
                 ..Default::default()
             },
@@ -414,6 +415,7 @@ mod win_privacy {
                     if bgra.len() >= expected {
                         std::ptr::copy_nonoverlapping(bgra.as_ptr(), src_bits as *mut u8, expected);
                     }
+                    let _ = GdiFlush();
                     let src_dc = CreateCompatibleDC(screen_dc);
                     if !src_dc.0.is_null() {
                         let old_src = SelectObject(src_dc, src_bmp);
@@ -447,12 +449,15 @@ mod win_privacy {
                             );
                         }
 
+                        let _ = GdiFlush();
                         let _ = SelectObject(src_dc, old_src);
                         let _ = DeleteDC(src_dc);
                     }
                 }
                 let _ = DeleteObject(src_bmp);
             }
+        } else if wp_id != SOLID_BLACK_WALLPAPER_ID {
+            tracing::warn!(wallpaper = %wp_id, "Privacy wallpaper decode returned None; showing black fallback");
         }
 
         let _ = old_dst;
@@ -545,6 +550,7 @@ mod win_privacy {
             );
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = InvalidateRect(hwnd, None, false);
+            let _ = UpdateWindow(hwnd);
 
             active_flag.store(true, Ordering::Release);
             if let Some(ref cb) = on_change {

@@ -19,6 +19,9 @@ targets:
         CFBundleShortVersionString: "1.1.7"
         CFBundleVersion: "10107"
         LSRequiresIPhoneOS: true
+        LSApplicationQueriesSchemes:
+          - altstore
+          - sidestore
         UIUserInterfaceStyle: Light
         NSLocalNetworkUsageDescription: "Qlink 使用本地网络优先建立免费超低延迟局域网直连远程控制。"
         NSCameraUsageDescription: "Qlink 需要使用相机扫描电脑端登录二维码，以安全授权电脑端登录您的账号。"
