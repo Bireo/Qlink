@@ -219,16 +219,20 @@ impl MicroPacer {
         }
     }
 
-    /// Computes pacing dispersion span scaled to wire bitrate (2..12ms for P-frames, 4..28ms for large IDRs)
-    /// so 2560x1600/4K keyframes never burst at 200+ Mbps and overflow WAN/Wi-Fi/Relay UDP queues,
-    /// while staying tightly bounded so high-FPS frames never pile up.
+    /// Computes pacing dispersion span scaled to wire bitrate.
+    ///
+    /// The upper bound is a *latency* budget, not a throughput cap: a frame may never be
+    /// compressed into less wire time than the link needs to carry it, or every router /
+    /// Wi-Fi / relay queue on the path overflows at once (which is what made large IDRs
+    /// arrive incomplete and trigger an IDR storm). Keyframes may use up to 220 ms; the
+    /// receiver's `KEYFRAME_EXPIRE` is 320 ms, leaving >=100 ms for RTT and reassembly.
     pub fn compute_spread_window(total_bytes: usize, wire_kbps: u32, is_keyframe: bool) -> Duration {
         let target_bps = (wire_kbps.max(1_000) as f64) * 1000.0 * 1.25;
         let raw_ms = (total_bytes as f64 * 8.0) / target_bps * 1000.0;
         let clamped_ms = if is_keyframe {
-            raw_ms.clamp(4.0, 28.0)
+            raw_ms.clamp(4.0, 220.0)
         } else {
-            raw_ms.clamp(2.0, 12.0)
+            raw_ms.clamp(2.0, 16.0)
         };
         Duration::from_secs_f64(clamped_ms / 1000.0)
     }
