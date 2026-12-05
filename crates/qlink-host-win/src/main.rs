@@ -24,7 +24,7 @@ use qlink_core::{DeviceIdentity, FrameMeta};
 use qlink_media::pipeline::WallClockTimeline;
 use qlink_proto::control::{ControlPayload, VideoCodec};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
@@ -201,16 +201,7 @@ fn compute_scaled_dimensions(
     qlink_win_codec::color::align_even(scaled_w, scaled_h)
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct ActiveStreamState {
-    fps: u32,
-    bitrate_kbps: u32,
-    width: u32,
-    height: u32,
-    encoder_name: String,
-    encoder_hw: bool,
-    codec_name: String,
-}
+use capture_registry::ActiveStreamState;
 
 #[cfg(windows)]
 fn host_supported_hw_encoders() -> &'static [qlink_win_codec::codec::VideoCodecKind] {
@@ -508,6 +499,7 @@ async fn main() -> Result<()> {
         allow_file_transfer: !args.no_file_transfer,
         session_perms: None,
         reject_bulk_on_interactive: false,
+        bulk_pacer: None,
     });
 
     let (peer_tx, mut peer_rx) = mpsc::channel::<HostPeer>(8);
@@ -678,16 +670,44 @@ fn assist_lockout_active() -> bool {
     q.len() >= ASSIST_FAIL_LIMIT
 }
 
-struct EncodedUnit {
-    data: Vec<u8>,
-    codec: u8,
-    keyframe: bool,
-    completed_at: Instant,
-    capture_started: Instant,
-    cap_delta_10us: u16,
-    enc_delta_10us: u16,
-    extra_flags: u8,
+/// Process-wide per-viewer `LinkCoordinator` registry so interactive `qlink/2` telemetry
+/// immediately paces/pauses concurrent `qlink-bulk/2` file transfers for the same viewer.
+fn link_coordinator_for_viewer(
+    viewer_device_id: &str,
+    route: qlink_net::connector::RouteKind,
+    initial_bw_kbps: u32,
+) -> Arc<std::sync::Mutex<qlink_media::link_coordinator::LinkCoordinator>> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static REG: OnceLock<
+        std::sync::Mutex<
+            HashMap<String, Arc<std::sync::Mutex<qlink_media::link_coordinator::LinkCoordinator>>>,
+        >,
+    > = OnceLock::new();
+    let budget_route = if route.is_lan() {
+        qlink_media::link_coordinator::RouteBudgetKind::LanDirect
+    } else if route.is_relay() {
+        qlink_media::link_coordinator::RouteBudgetKind::RelayBackup
+    } else {
+        qlink_media::link_coordinator::RouteBudgetKind::DirectP2p
+    };
+    let map = REG.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = g
+        .entry(viewer_device_id.to_string())
+        .or_insert_with(|| {
+            Arc::new(std::sync::Mutex::new(
+                qlink_media::link_coordinator::LinkCoordinator::new(budget_route, initial_bw_kbps),
+            ))
+        })
+        .clone();
+    if let Ok(mut coord) = entry.lock() {
+        coord.set_route(budget_route);
+    }
+    entry
 }
+
+// Encoded video frames are fanned out zero-copy via `capture_registry::SharedEncodedFrame`.
 
 /// S1: Builds strictly Host-local capability policy from CLI/env switches (Hub MUST NOT relax).
 fn load_local_capability_policy(
@@ -911,7 +931,11 @@ async fn serve_peer(
                     }
                 } else if matches!(
                     msg.payload,
-                    Some(ControlPayload::HostCommand(_) | ControlPayload::Hello(_))
+                    Some(
+                        ControlPayload::HostCommand(_)
+                            | ControlPayload::Hello(_)
+                            | ControlPayload::BindBulk(_)
+                    )
                 ) && early_controls.len() < 16
                 {
                     early_controls.push_back(msg);
@@ -1116,17 +1140,6 @@ async fn serve_peer(
         }
     };
 
-    // Register non-tools session in process-wide CaptureRegistry (I1/I2/I6 ownership tracking)
-    let _capture_subscription = if !tools_only {
-        let is_ctrl = initial_role_update.role == qlink_proto::control::SessionRole::Controller as i32;
-        let reg = capture_registry::CaptureRegistry::global();
-        // v2.0 baseline prefers HEVC on High; legacy H.264-only viewers downgrade to Low upon Hello.
-        let (tier, codec) = reg.choose_tier_for_viewer(0, is_ctrl, true);
-        reg.subscribe(0, tier, codec, peer.session_id.clone(), is_ctrl).ok()
-    } else {
-        None
-    };
-
     // S1 authoritative capability evaluation (Host-local policy, fail-closed on rollback / unbound file conn).
     let initial_assigned_role = qlink_proto::control::SessionRole::try_from(initial_role_update.role)
         .unwrap_or(qlink_proto::control::SessionRole::Viewer);
@@ -1171,6 +1184,18 @@ async fn serve_peer(
     // Phase 3 + INP-16 + VIEW-03: Accept auxiliary QUIC Bi-Streams with protocol-layer role enforcement.
     // Viewers are strictly restricted to Download-Only file transfer (`ListDir`/`Stat`/`Download` under
     // `--file-root`) and blocked from file Upload, ConPTY Terminal, and Port Forwarding!
+    let viewer_link_coord = link_coordinator_for_viewer(
+        &peer.viewer_device_id,
+        peer.path.route,
+        if peer.path.route.is_lan() {
+            100_000
+        } else if peer.path.route.is_relay() {
+            8_000
+        } else {
+            30_000
+        },
+    );
+    let bulk_pacer_coord = viewer_link_coord.clone();
     let tool_ctx = {
         let mut owned = (*tool_ctx).clone();
         if peer.same_account && !owned.allow_file_transfer {
@@ -1181,6 +1206,12 @@ async fn serve_peer(
             && std::env::var("QLINK_STRICT_BULK_ALPN")
                 .ok()
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        owned.bulk_pacer = Some(Arc::new(move |chunk_bytes: usize| {
+            bulk_pacer_coord
+                .lock()
+                .map(|mut c| c.bulk_pace_delay(chunk_bytes, Instant::now()))
+                .unwrap_or(Duration::ZERO)
+        }));
         Arc::new(owned)
     };
     let tool_dispatcher = qlink_tools::spawn_host_tool_dispatcher_with_media(
@@ -1189,26 +1220,13 @@ async fn serve_peer(
         Some(peer.input_v2_handler()),
         Some(peer.audio_v2_handler()),
     );
-    // Direct keyframe-priority bounded queue between capture/encode worker and async QUIC sender
-    // (4 slots absorb brief encode/network bursts without triggering false IDR storms while
-    // keyframes still supersede stale frames immediately).
-    let (video_q_tx, mut video_q_rx) = qlink_media::pipeline::frame_queue::<EncodedUnit>(4);
-    let (audio_tx, mut audio_rx) = mpsc::channel::<(u8, u32, u32, Vec<u8>)>(24);
     let mut fast_mouse_rx = peer.take_fast_mouse_rx();
     let mut fast_input_rx = peer.take_fast_input_rx();
-    let force_idr_flag = Arc::new(AtomicBool::new(true));
-    // v2.0 capability negotiation flags (v2 `0x11` framing is mandatory on v2.0):
-    let peer_protocol_v2 = Arc::new(AtomicBool::new(true));
     let peer_supports_opus = Arc::new(AtomicBool::new(false));
-    let peer_hw_cursor_passthrough = Arc::new(AtomicBool::new(false));
-    let hw_cursor_omitted_active = Arc::new(AtomicBool::new(false));
-    let resend_cursor_flag = Arc::new(AtomicBool::new(false));
-    let negotiated_codec = Arc::new(AtomicU8::new(VideoCodec::H264 as u8));
     let peer_hevc_444_cap = Arc::new(AtomicBool::new(false));
     // Default to 4:2:0 (faster, smaller IDRs, universal DXVA NV12 SRV zero-copy) until Viewer
     // explicitly opts into "真彩 4:4:4" (`quality:chroma=444`).
     let user_allow_444 = Arc::new(AtomicBool::new(false));
-    let peer_hevc_444_decode = Arc::new(AtomicBool::new(false));
     // M4: Centralized TuningProfile + resolution-tiered LAN Auto startup (6M-12M instead of blind 20M)
     // + unified NetSqc & IdrArbiter eliminating multi-writer conflicts.
     let tuning_profile = qlink_media::tuning::TuningProfile::load_from_env();
@@ -1244,21 +1262,118 @@ async fn serve_peer(
     )));
     let net_sqc_tx = net_sqc.clone();
     let idr_arbiter_tx = idr_arbiter.clone();
-    let target_bitrate = Arc::new(AtomicU32::new(start_kbps));
-    let target_fps = Arc::new(AtomicU32::new(cfg.fps));
-    let target_display = Arc::new(AtomicU32::new(0));
-    let reload_capture_flag = Arc::new(AtomicBool::new(false));
-    let force_reconfig_flag = Arc::new(AtomicBool::new(false));
-    let capture_mode_label = Arc::new(std::sync::Mutex::new("DXGI".to_string()));
-    let active_monitor_rect = Arc::new(std::sync::Mutex::new((0i32, 0i32, 0u32, 0u32)));
-    let max_encode_w = Arc::new(AtomicU32::new(cfg.max_width));
-    let max_encode_h = Arc::new(AtomicU32::new(cfg.max_height));
-    let peer_max_w = Arc::new(AtomicU32::new(0));
-    let peer_max_h = Arc::new(AtomicU32::new(0));
-    let quality_intent_mode = Arc::new(AtomicU8::new(
-        qlink_proto::control::QualityIntentMode::Auto as u8,
-    ));
-    let auto_quality_flag = Arc::new(AtomicBool::new(cfg.auto_quality));
+
+    // v2.0 Single-Owner Process-Wide CaptureRegistry & Dual-Rendition Fanout (I1/I2/I3/I6):
+    // First subscriber on `(0, tier)` spawns ONE capture+encode producer; subsequent Viewers
+    // attach zero-copy via `Arc<SharedEncodedFrame>` without spawning duplicate DXGI/NVENC sessions!
+    let mut active_tier = capture_registry::RenditionTier::High;
+    let worker_route_lan = peer.path.route.is_lan();
+    let worker_route_metered = peer.path.route.is_relay() || peer.path.hotspot_link;
+    let (capture_sub_opt, mut producer_ctrl) = if !tools_only {
+        let is_ctrl = initial_assigned_role == qlink_proto::control::SessionRole::Controller;
+        let reg = capture_registry::CaptureRegistry::global();
+        let (tier, init_codec) = if is_ctrl {
+            (capture_registry::RenditionTier::High, VideoCodec::H264)
+        } else if let Some(high_codec) = reg.active_high_codec(0) {
+            (capture_registry::RenditionTier::High, high_codec)
+        } else {
+            (capture_registry::RenditionTier::High, VideoCodec::H264)
+        };
+        active_tier = tier;
+        match reg.subscribe_with_producer(
+            0,
+            tier,
+            init_codec,
+            peer.session_id.clone(),
+            is_ctrl,
+            || {
+                capture_registry::VideoProducerControl::new(
+                    cfg.fps,
+                    start_kbps,
+                    cfg.max_width,
+                    cfg.max_height,
+                    cfg.auto_quality,
+                    cfg.prefer_hw,
+                    init_codec,
+                )
+            },
+        ) {
+            Ok((sub, ctrl, should_spawn)) => {
+                if should_spawn {
+                    let reg_bg = reg.clone();
+                    let ctrl_bg = ctrl.clone();
+                    let cfg_bg = cfg.clone();
+                    std::thread::spawn(move || {
+                        #[cfg(windows)]
+                        run_win_capture_encode_loop(
+                            cfg_bg,
+                            reg_bg,
+                            0,
+                            tier,
+                            ctrl_bg,
+                            worker_route_lan,
+                            worker_route_metered,
+                        );
+                        #[cfg(not(windows))]
+                        {
+                            let _ = (cfg_bg, worker_route_lan, worker_route_metered);
+                            reg_bg.force_release_producer(0, tier, &ctrl_bg);
+                        }
+                    });
+                }
+                (Some(sub), ctrl)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "CaptureRegistry admission rejected session");
+                (
+                    None,
+                    capture_registry::VideoProducerControl::new(
+                        cfg.fps,
+                        start_kbps,
+                        cfg.max_width,
+                        cfg.max_height,
+                        cfg.auto_quality,
+                        cfg.prefer_hw,
+                        VideoCodec::H264,
+                    ),
+                )
+            }
+        }
+    } else {
+        (
+            None,
+            capture_registry::VideoProducerControl::new(
+                cfg.fps,
+                start_kbps,
+                cfg.max_width,
+                cfg.max_height,
+                cfg.auto_quality,
+                cfg.prefer_hw,
+                VideoCodec::H264,
+            ),
+        )
+    };
+    let (sub_switch_tx, mut sub_switch_rx) =
+        mpsc::unbounded_channel::<capture_registry::SubscriptionHandle>();
+
+    let mut force_idr_flag = producer_ctrl.force_idr.clone();
+    let mut peer_protocol_v2 = producer_ctrl.peer_protocol_v2.clone();
+    let mut peer_hw_cursor_passthrough = producer_ctrl.peer_hw_cursor_passthrough.clone();
+    let mut resend_cursor_flag = producer_ctrl.resend_cursor.clone();
+    let mut negotiated_codec = producer_ctrl.negotiated_codec.clone();
+    let mut peer_hevc_444_decode = producer_ctrl.peer_hevc_444_decode.clone();
+    let mut target_bitrate = producer_ctrl.target_bitrate.clone();
+    let mut target_fps = producer_ctrl.target_fps.clone();
+    let mut target_display = producer_ctrl.target_display.clone();
+    let mut reload_capture_flag = producer_ctrl.reload_capture.clone();
+    let mut force_reconfig_flag = producer_ctrl.force_reconfig.clone();
+    let mut active_monitor_rect = producer_ctrl.active_monitor_rect.clone();
+    let mut max_encode_w = producer_ctrl.max_encode_w.clone();
+    let mut max_encode_h = producer_ctrl.max_encode_h.clone();
+    let mut peer_max_w = producer_ctrl.peer_max_w.clone();
+    let mut peer_max_h = producer_ctrl.peer_max_h.clone();
+    let mut quality_intent_mode = producer_ctrl.quality_intent_mode.clone();
+    let mut auto_quality_flag = producer_ctrl.auto_quality.clone();
     let user_fps_ceiling = Arc::new(AtomicU32::new(cfg.fps));
     let user_bitrate_ceiling = Arc::new(AtomicU32::new(cfg.bitrate_kbps));
     let base_bitrate_kbps = Arc::new(AtomicU32::new(start_kbps));
@@ -1266,128 +1381,33 @@ async fn serve_peer(
     let lock_on_exit = Arc::new(AtomicBool::new(false));
     let restore_mute_on_exit = Arc::new(AtomicBool::new(true));
     let privacy_mode_val = Arc::new(AtomicU32::new(if cfg.privacy_screen { 2 } else { 0 }));
-    let show_native_cursor = Arc::new(AtomicBool::new(true));
-    let (cursor_tx, mut cursor_rx) = mpsc::channel::<qlink_proto::control::CursorShape>(8);
-    let user_scale_pct = Arc::new(AtomicU32::new(100));
-    let (stream_state_tx, mut stream_state_rx) = watch::channel(ActiveStreamState {
-        fps: cfg.fps,
-        bitrate_kbps: start_kbps,
-        width: 0,
-        height: 0,
-        encoder_name: String::new(),
-        encoder_hw: cfg.prefer_hw,
-        codec_name: "H264".into(),
-    });
+    let mut show_native_cursor = producer_ctrl.show_native_cursor.clone();
+    let mut user_scale_pct = producer_ctrl.user_scale_pct.clone();
+    let mut stream_state_rx = producer_ctrl.stream_state_tx.subscribe();
+    let mut cursor_rx = producer_ctrl.cursor_tx.subscribe();
+    let mut cursor_rx_open = !tools_only;
 
-    let worker_stop = stop.clone();
-    let worker_idr = force_idr_flag.clone();
-    let worker_bitrate = target_bitrate.clone();
-    let worker_fps = target_fps.clone();
-    let worker_display = target_display.clone();
-    let worker_reload = reload_capture_flag.clone();
-    let worker_reconfig = force_reconfig_flag.clone();
-    let worker_cap_mode = capture_mode_label.clone();
-    let worker_mon_rect = active_monitor_rect.clone();
-    let worker_max_w = max_encode_w.clone();
-    let worker_max_h = max_encode_h.clone();
-    let worker_peer_max_w = peer_max_w.clone();
-    let worker_peer_max_h = peer_max_h.clone();
-    let worker_auto_quality = auto_quality_flag.clone();
-    let worker_intent_mode = quality_intent_mode.clone();
-    let worker_scale_pct = user_scale_pct.clone();
-    let worker_show_cursor = show_native_cursor.clone();
-    let worker_hw_cursor_peer = peer_hw_cursor_passthrough.clone();
-    let worker_hw_cursor_omitted = hw_cursor_omitted_active.clone();
-    let worker_resend_cursor = resend_cursor_flag.clone();
-    let worker_codec = negotiated_codec.clone();
-    let worker_proto_v2 = peer_protocol_v2.clone();
-    let worker_hevc_444 = peer_hevc_444_decode.clone();
-    // Snapshot at session start: LAN links can afford full IDRs, everything else is judged by
-    // bits-per-pixel. A later Relay->P2P promotion only makes keyframes cheaper, so keeping the
-    // conservative answer is safe.
-    let worker_route_lan = peer.path.route.is_lan();
-    let worker_route_metered = peer.path.route.is_relay() || peer.path.hotspot_link;
-
-    // Dedicated OS thread owns DXGI + Media Foundation COM objects cleanly.
-    // File-transfer-only sessions skip capture/encode entirely: no GPU, no encoder, no
-    // 20 Mbps of keyframe traffic competing with the transfer.
-    if !tools_only {
-        std::thread::spawn(move || {
-        #[cfg(windows)]
-        run_win_capture_encode_loop(
-            cfg,
-            video_q_tx,
-            worker_stop,
-            worker_idr,
-            worker_bitrate,
-            worker_fps,
-            worker_display,
-            worker_reload,
-            worker_reconfig,
-            worker_cap_mode,
-            worker_mon_rect,
-            worker_max_w,
-            worker_max_h,
-            worker_peer_max_w,
-            worker_peer_max_h,
-            worker_auto_quality,
-            worker_intent_mode,
-            worker_scale_pct,
-            worker_show_cursor,
-            worker_hw_cursor_peer,
-            worker_hw_cursor_omitted,
-            worker_resend_cursor,
-            worker_codec,
-            worker_proto_v2,
-            worker_hevc_444,
-            worker_route_lan,
-            worker_route_metered,
-            cursor_tx,
-            stream_state_tx,
+    // v2.0 Single-Owner Process-Wide WASAPI AudioRegistry:
+    // At most ONE WASAPI loopback thread + dual-codec (Opus/ADPCM) zero-copy fanout across all peers!
+    let audio_sub_opt = if cfg.audio_enabled && !tools_only {
+        let audio_reg = audio_registry::AudioRegistry::global();
+        let sub = audio_reg.subscribe(
+            peer.session_id.clone(),
+            audio_registry::AudioCodecChoice::Adpcm,
         );
-        #[cfg(not(windows))]
-        let _ = (
-            cfg,
-            video_q_tx,
-            worker_stop,
-            worker_idr,
-            worker_bitrate,
-            worker_fps,
-            worker_display,
-            worker_reload,
-            worker_reconfig,
-            worker_cap_mode,
-            worker_mon_rect,
-            worker_max_w,
-            worker_max_h,
-            worker_scale_pct,
-            worker_show_cursor,
-            worker_hw_cursor_peer,
-            worker_hw_cursor_omitted,
-            worker_resend_cursor,
-            worker_codec,
-            worker_proto_v2,
-            worker_hevc_444,
-            worker_route_lan,
-            cursor_tx,
-            stream_state_tx,
-        );
-        });
-    }
-
-    // Dedicated OS thread for WASAPI Loopback desktop audio capture (Opus 96kbps + XOR-FEC when negotiated, ADPCM fallback)
-    if cfg.audio_enabled && !tools_only {
-        let audio_stop = stop.clone();
-        let audio_opus = peer_supports_opus.clone();
-        std::thread::spawn(move || {
-            #[cfg(windows)]
-            run_win_audio_loop(audio_tx, audio_stop, audio_opus);
-            #[cfg(not(windows))]
-            let _ = (audio_tx, audio_stop, audio_opus);
-        });
+        if audio_reg.try_claim_capture_owner() {
+            let reg_bg = audio_reg.clone();
+            std::thread::spawn(move || {
+                #[cfg(windows)]
+                run_shared_win_audio_loop(reg_bg);
+                #[cfg(not(windows))]
+                reg_bg.release_capture_owner();
+            });
+        }
+        Some(sub)
     } else {
-        drop(audio_tx);
-    }
+        None
+    };
 
     // Dedicated background thread for Win32 clipboard polling so OpenClipboard never stalls input/control!
     let (clip_out_tx, mut clip_out_rx) = mpsc::channel::<qlink_proto::control::ClipboardSync>(4);
@@ -1434,6 +1454,9 @@ async fn serve_peer(
     let video_tx_task = tokio::spawn(async move {
         // Tools-only (file-transfer) sessions carry no media: exit immediately so the
         // connection is left entirely to the file stream.
+        let Some(mut active_sub) = capture_sub_opt else {
+            return;
+        };
         if tools_only {
             return;
         }
@@ -1445,14 +1468,26 @@ async fn serve_peer(
         let mut last_backlog_idr = Instant::now() - Duration::from_secs(5);
         let mut backlog_drop_streak = 0u32;
         let mut last_local_backoff = Instant::now() - Duration::from_secs(5);
-        while let Some(ready) = video_q_rx.recv().await {
+        loop {
+            let ready = tokio::select! {
+                biased;
+                Some(new_sub) = sub_switch_rx.recv() => {
+                    active_sub = new_sub;
+                    dropping = true;
+                    continue;
+                }
+                item = active_sub.rx.recv() => {
+                    let Some(f) = item else { break };
+                    f
+                }
+            };
             if video_stop.load(Ordering::Acquire) {
                 break;
             }
             if !video_perms.has_cap(qlink_proto::capability::CAP_VIEW) {
                 continue;
             }
-            let age = ready.completed_at.elapsed();
+            let age = ready.encoded_at.elapsed();
             if !ready.keyframe && age > Duration::from_millis(90) {
                 dropping = true;
                 qlink_media::metrics::emit_decision_trace(
@@ -1491,8 +1526,9 @@ async fn serve_peer(
             if dropping && !ready.keyframe {
                 continue;
             }
-            // M4: Route send-side severe RTT pressure through unified `NetSqc` (0 multi-writer conflicts!)
-            if !video_sender.is_lan()
+            // M4: Route send-side severe RTT pressure through unified `NetSqc` (Controller only on shared High)
+            if video_perms.is_controller()
+                && !video_sender.is_lan()
                 && video_sender.rtt_ms() >= 300.0
                 && last_local_backoff.elapsed() >= Duration::from_millis(1200)
             {
@@ -1513,7 +1549,7 @@ async fn serve_peer(
                 codec: ready.codec,
                 display_index: video_disp_idx.load(Ordering::Relaxed) as u8,
                 frame_id,
-                rtp_ts_90k: timeline.stamp(ready.completed_at),
+                rtp_ts_90k: timeline.stamp(ready.encoded_at),
                 keyframe: ready.keyframe,
                 new_frame: true,
             };
@@ -1541,8 +1577,10 @@ async fn serve_peer(
                         last_backlog_idr = Instant::now();
                         video_idr.store(true, Ordering::Release);
                     }
-                    // M4: Route backlog streak pressure through `NetSqc` (sole bitrate writer!).
-                    if !video_sender.is_lan()
+                    // M4: Route backlog streak pressure through `NetSqc` (Controller only so slow viewers
+                    // never degrade Controller's shared rendition bitrate!).
+                    if video_perms.is_controller()
+                        && !video_sender.is_lan()
                         && backlog_drop_streak >= 3
                         && last_local_backoff.elapsed() >= Duration::from_millis(800)
                     {
@@ -1568,7 +1606,7 @@ async fn serve_peer(
                     sent_frames += 1;
                     if sent_frames == 1 || sent_frames % 120 == 0 {
                         tracing::info!(
-                            capture_encode_ms = ready.completed_at.duration_since(ready.capture_started).as_secs_f64() * 1000.0,
+                            capture_encode_ms = ready.encoded_at.duration_since(ready.capture_started).as_secs_f64() * 1000.0,
                             queue_ms = age.as_secs_f64() * 1000.0,
                             capture_to_send_ms = ready.capture_started.elapsed().as_secs_f64() * 1000.0,
                             "Video pipeline sample (excludes network transit and client display)"
@@ -1590,14 +1628,17 @@ async fn serve_peer(
     let audio_stop_tx = stop.clone();
     let audio_perms = session_perms.clone();
     let audio_tx_task = tokio::spawn(async move {
-        while let Some((akind, aseq, ats, apayload)) = audio_rx.recv().await {
+        let Some(mut audio_sub) = audio_sub_opt else {
+            return;
+        };
+        while let Some(pkt) = audio_sub.rx.recv().await {
             if audio_stop_tx.load(Ordering::Acquire) {
                 break;
             }
             if !audio_perms.has_cap(qlink_proto::capability::CAP_SYSTEM_AUDIO) {
                 continue;
             }
-            let _ = audio_sender.send_audio_packet(akind, aseq, ats, &apayload);
+            let _ = audio_sender.send_audio_packet(pkt.kind, pkt.seq, pkt.timestamp_48k, &pkt.data);
         }
     });
 
@@ -1605,42 +1646,44 @@ async fn serve_peer(
     let cached_displays_json = Arc::new(std::sync::Mutex::new(
         serde_json::to_string(&system_ops::enumerate_displays()).unwrap_or_else(|_| "[]".into()),
     ));
-    let build_host_status = |st_now: &ActiveStreamState| {
-        let displays_json = cached_displays_json
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| "[]".into());
-        let cap_mode = capture_mode_label
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| "DXGI".into());
-        let role_snap = session_hub::HostSessionHub::global().snapshot_for(&peer_session_id);
-        qlink_proto::control::HostStatus {
-            auth_accepted: true,
-            auth_message: "ok".into(),
-            privacy_screen_active: privacy.is_active(),
-            host_muted: host_muted_flag.load(Ordering::Acquire),
-            gamepad_driver_ready: gamepad_ready_flag.load(Ordering::Acquire),
-            displays_json,
-            active_display: target_display.load(Ordering::Relaxed),
-            capture_mode: cap_mode,
-            codec_name: if st_now.codec_name.is_empty() {
-                "H264".into()
-            } else {
-                st_now.codec_name.clone()
-            },
-            privacy_mode: privacy_mode_val.load(Ordering::Relaxed),
-            supports_fast_mouse: true,
-            active_fps: st_now.fps,
-            active_bitrate_kbps: st_now.bitrate_kbps,
-            active_width: st_now.width,
-            active_height: st_now.height,
-            encoder_name: st_now.encoder_name.clone(),
-            encoder_hw: st_now.encoder_hw,
-            protocol_version: 2,
-            supports_hw_cursor_passthrough: true,
-            supports_fast_input_v2: true,
-            hw_cursor_omitted_active: hw_cursor_omitted_active.load(Ordering::Acquire),
+    let build_host_status =
+        |st_now: &ActiveStreamState, ctrl: &capture_registry::VideoProducerControl| {
+            let displays_json = cached_displays_json
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "[]".into());
+            let cap_mode = ctrl
+                .capture_mode_label
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "DXGI".into());
+            let role_snap = session_hub::HostSessionHub::global().snapshot_for(&peer_session_id);
+            qlink_proto::control::HostStatus {
+                auth_accepted: true,
+                auth_message: "ok".into(),
+                privacy_screen_active: privacy.is_active(),
+                host_muted: host_muted_flag.load(Ordering::Acquire),
+                gamepad_driver_ready: gamepad_ready_flag.load(Ordering::Acquire),
+                displays_json,
+                active_display: ctrl.target_display.load(Ordering::Relaxed),
+                capture_mode: cap_mode,
+                codec_name: if st_now.codec_name.is_empty() {
+                    "H264".into()
+                } else {
+                    st_now.codec_name.clone()
+                },
+                privacy_mode: privacy_mode_val.load(Ordering::Relaxed),
+                supports_fast_mouse: true,
+                active_fps: st_now.fps,
+                active_bitrate_kbps: st_now.bitrate_kbps,
+                active_width: st_now.width,
+                active_height: st_now.height,
+                encoder_name: st_now.encoder_name.clone(),
+                encoder_hw: st_now.encoder_hw,
+                protocol_version: 2,
+                supports_hw_cursor_passthrough: true,
+                supports_fast_input_v2: true,
+                hw_cursor_omitted_active: ctrl.hw_cursor_omitted_active.load(Ordering::Acquire),
             assigned_role: role_snap.role,
             active_controller_id: role_snap.controller_device_id,
             viewer_count: role_snap.viewer_count,
@@ -1664,7 +1707,7 @@ async fn serve_peer(
             .send_control(qlink_proto::control::ControlMessage {
                 seq: ctrl_seq,
                 ts_ms: 0,
-                payload: Some(ControlPayload::HostStatus(build_host_status(&st_now))),
+                payload: Some(ControlPayload::HostStatus(build_host_status(&st_now, &producer_ctrl))),
             })
             .await;
         ctrl_seq = ctrl_seq.wrapping_add(1);
@@ -1741,7 +1784,7 @@ async fn serve_peer(
                         .send_control(qlink_proto::control::ControlMessage {
                             seq: ctrl_seq,
                             ts_ms: 0,
-                            payload: Some(ControlPayload::HostStatus(build_host_status(&st_now))),
+                            payload: Some(ControlPayload::HostStatus(build_host_status(&st_now, &producer_ctrl))),
                         })
                         .await;
                     ctrl_seq = ctrl_seq.wrapping_add(1);
@@ -1754,7 +1797,7 @@ async fn serve_peer(
                         .send_control(qlink_proto::control::ControlMessage {
                             seq: ctrl_seq,
                             ts_ms: 0,
-                            payload: Some(ControlPayload::HostStatus(build_host_status(&st_now))),
+                            payload: Some(ControlPayload::HostStatus(build_host_status(&st_now, &producer_ctrl))),
                         })
                         .await;
                     ctrl_seq = ctrl_seq.wrapping_add(1);
@@ -1772,14 +1815,22 @@ async fn serve_peer(
                     }
                     continue;
                 }
-                Some(cursor_shape) = cursor_rx.recv() => {
-                    let msg = qlink_proto::control::ControlMessage {
-                        seq: ctrl_seq,
-                        ts_ms: 0,
-                        payload: Some(ControlPayload::Cursor(cursor_shape)),
-                    };
-                    ctrl_seq = ctrl_seq.wrapping_add(1);
-                    let _ = peer.send_control(msg).await;
+                res = cursor_rx.recv(), if cursor_rx_open => {
+                    match res {
+                        Ok(cursor_shape) => {
+                            let msg = qlink_proto::control::ControlMessage {
+                                seq: ctrl_seq,
+                                ts_ms: 0,
+                                payload: Some(ControlPayload::Cursor(cursor_shape)),
+                            };
+                            ctrl_seq = ctrl_seq.wrapping_add(1);
+                            let _ = peer.send_control(msg).await;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            cursor_rx_open = false;
+                        }
+                    }
                     continue;
                 }
                 Some(clip) = clip_out_rx.recv(), if cfg.clipboard_enabled => {
@@ -1801,21 +1852,38 @@ async fn serve_peer(
         match msg.payload {
                     Some(ControlPayload::Hello(h)) => {
                         let v2 = true;
-                        let prev_v2 = peer_protocol_v2.swap(v2, Ordering::AcqRel);
-                        if h.max_width >= 640 && h.max_height >= 360 {
-                            let pw = peer_max_w.swap(h.max_width, Ordering::AcqRel);
-                            let ph = peer_max_h.swap(h.max_height, Ordering::AcqRel);
-                            if pw != h.max_width || ph != h.max_height {
-                                force_reconfig_flag.store(true, Ordering::Release);
-                            }
-                        }
+                        let cap_reg = capture_registry::CaptureRegistry::global();
+                        let can_mutate_producer = session_perms.is_controller()
+                            || cap_reg.subscriber_count(0, active_tier) <= 1;
+                        let prev_v2 = peer_protocol_v2.load(Ordering::Acquire);
                         let cap_444 = v2 && h.hevc_444_decode;
                         peer_hevc_444_cap.store(cap_444, Ordering::Release);
                         let want_444 = cap_444 && user_allow_444.load(Ordering::Relaxed);
-                        let prev_444 = peer_hevc_444_decode.swap(want_444, Ordering::AcqRel);
-                        peer_hw_cursor_passthrough
-                            .store(v2 && h.supports_hw_cursor_passthrough, Ordering::Release);
+                        let prev_444 = peer_hevc_444_decode.load(Ordering::Acquire);
+                        if can_mutate_producer {
+                            peer_protocol_v2.store(v2, Ordering::Release);
+                            if h.max_width >= 640 && h.max_height >= 360 {
+                                let pw = peer_max_w.swap(h.max_width, Ordering::AcqRel);
+                                let ph = peer_max_h.swap(h.max_height, Ordering::AcqRel);
+                                if pw != h.max_width || ph != h.max_height {
+                                    force_reconfig_flag.store(true, Ordering::Release);
+                                }
+                            }
+                            peer_hevc_444_decode.store(want_444, Ordering::Release);
+                            peer_hw_cursor_passthrough
+                                .store(v2 && h.supports_hw_cursor_passthrough, Ordering::Release);
+                        }
                         peer_supports_opus.store(h.supports_opus_audio, Ordering::Release);
+                        if !tools_only && cfg.audio_enabled {
+                            audio_registry::AudioRegistry::global().update_codec(
+                                &peer.session_id,
+                                if h.supports_opus_audio {
+                                    audio_registry::AudioCodecChoice::Opus
+                                } else {
+                                    audio_registry::AudioCodecChoice::Adpcm
+                                },
+                            );
+                        }
                         if v2 && h.supports_hw_cursor_passthrough {
                             resend_cursor_flag.store(true, Ordering::Release);
                         }
@@ -1879,15 +1947,108 @@ async fn serve_peer(
                                     qlink_win_codec::codec::VideoCodecKind::from_wire_u8(c as u8)
                                 })
                                 .collect();
-                            let best = qlink_win_codec::codec::negotiate_best_codec(
-                                host_supported_hw_encoders(),
-                                &viewer_codecs,
-                            );
-                            let prev = negotiated_codec.swap(best.to_wire_u8(), Ordering::AcqRel);
-                            if prev != best.to_wire_u8() || prev_v2 != v2 || prev_444 != want_444 {
-                                force_reconfig_flag.store(true, Ordering::Release);
+                            let viewer_supports_hevc = viewer_codecs
+                                .contains(&qlink_win_codec::codec::VideoCodecKind::Hevc);
+                            let can_mutate_now = live_role == qlink_proto::control::SessionRole::Controller
+                                || cap_reg.subscriber_count(0, active_tier) <= 1;
+                            if can_mutate_now {
+                                let best = qlink_win_codec::codec::negotiate_best_codec(
+                                    host_supported_hw_encoders(),
+                                    &viewer_codecs,
+                                );
+                                let proto_c = match best {
+                                    qlink_win_codec::codec::VideoCodecKind::Hevc => VideoCodec::H265,
+                                    qlink_win_codec::codec::VideoCodecKind::Av1 => VideoCodec::Av1,
+                                    qlink_win_codec::codec::VideoCodecKind::H264 => VideoCodec::H264,
+                                };
+                                cap_reg.update_rendition_codec(0, active_tier, proto_c);
+                                let prev = negotiated_codec.swap(best.to_wire_u8(), Ordering::AcqRel);
+                                if prev != best.to_wire_u8() || prev_v2 != v2 || prev_444 != want_444 {
+                                    force_reconfig_flag.store(true, Ordering::Release);
+                                }
+                                best.label()
+                            } else {
+                                // Non-controller Viewer joining a live High HEVC/AV1 stream without HEVC
+                                // support seamlessly shifts to Low(H.264) without degrading Controller!
+                                let high_is_hevc = matches!(
+                                    cap_reg.active_high_codec(0),
+                                    Some(VideoCodec::H265 | VideoCodec::Av1)
+                                );
+                                if !tools_only
+                                    && active_tier == capture_registry::RenditionTier::High
+                                    && high_is_hevc
+                                    && !viewer_supports_hevc
+                                {
+                                    cap_reg.unsubscribe(0, capture_registry::RenditionTier::High, &peer.session_id);
+                                    if let Ok((low_sub, low_ctrl, spawn_low)) = cap_reg.subscribe_with_producer(
+                                        0,
+                                        capture_registry::RenditionTier::Low,
+                                        VideoCodec::H264,
+                                        peer.session_id.clone(),
+                                        false,
+                                        || {
+                                            capture_registry::VideoProducerControl::new(
+                                                cfg.fps.min(60),
+                                                start_kbps.min(6_000),
+                                                cfg.max_width.min(1920),
+                                                cfg.max_height.min(1080),
+                                                true,
+                                                cfg.prefer_hw,
+                                                VideoCodec::H264,
+                                            )
+                                        },
+                                    ) {
+                                        active_tier = capture_registry::RenditionTier::Low;
+                                        producer_ctrl = low_ctrl.clone();
+                                        force_idr_flag = producer_ctrl.force_idr.clone();
+                                        peer_protocol_v2 = producer_ctrl.peer_protocol_v2.clone();
+                                        peer_hw_cursor_passthrough = producer_ctrl.peer_hw_cursor_passthrough.clone();
+                                        resend_cursor_flag = producer_ctrl.resend_cursor.clone();
+                                        negotiated_codec = producer_ctrl.negotiated_codec.clone();
+                                        peer_hevc_444_decode = producer_ctrl.peer_hevc_444_decode.clone();
+                                        target_bitrate = producer_ctrl.target_bitrate.clone();
+                                        target_fps = producer_ctrl.target_fps.clone();
+                                        target_display = producer_ctrl.target_display.clone();
+                                        reload_capture_flag = producer_ctrl.reload_capture.clone();
+                                        force_reconfig_flag = producer_ctrl.force_reconfig.clone();
+                                        active_monitor_rect = producer_ctrl.active_monitor_rect.clone();
+                                        max_encode_w = producer_ctrl.max_encode_w.clone();
+                                        max_encode_h = producer_ctrl.max_encode_h.clone();
+                                        peer_max_w = producer_ctrl.peer_max_w.clone();
+                                        peer_max_h = producer_ctrl.peer_max_h.clone();
+                                        quality_intent_mode = producer_ctrl.quality_intent_mode.clone();
+                                        auto_quality_flag = producer_ctrl.auto_quality.clone();
+                                        show_native_cursor = producer_ctrl.show_native_cursor.clone();
+                                        user_scale_pct = producer_ctrl.user_scale_pct.clone();
+                                        stream_state_rx = producer_ctrl.stream_state_tx.subscribe();
+                                        cursor_rx = producer_ctrl.cursor_tx.subscribe();
+                                        let _ = sub_switch_tx.send(low_sub);
+                                        if spawn_low {
+                                            let reg_bg = cap_reg.clone();
+                                            let ctrl_bg = low_ctrl;
+                                            let cfg_bg = cfg.clone();
+                                            std::thread::spawn(move || {
+                                                run_win_capture_encode_loop(
+                                                    cfg_bg,
+                                                    reg_bg,
+                                                    0,
+                                                    capture_registry::RenditionTier::Low,
+                                                    ctrl_bg,
+                                                    worker_route_lan,
+                                                    worker_route_metered,
+                                                );
+                                            });
+                                        }
+                                    }
+                                    "H264"
+                                } else {
+                                    qlink_win_codec::codec::VideoCodecKind::from_wire_u8(
+                                        negotiated_codec.load(Ordering::Acquire),
+                                    )
+                                    .unwrap_or(qlink_win_codec::codec::VideoCodecKind::H264)
+                                    .label()
+                                }
                             }
-                            best.label()
                         };
                         #[cfg(not(windows))]
                         let picked_codec = {
@@ -1914,7 +2075,7 @@ async fn serve_peer(
                             .send_control(qlink_proto::control::ControlMessage {
                                 seq: ctrl_seq,
                                 ts_ms: 0,
-                                payload: Some(ControlPayload::HostStatus(build_host_status(&st_now))),
+                                payload: Some(ControlPayload::HostStatus(build_host_status(&st_now, &producer_ctrl))),
                             })
                             .await;
                         ctrl_seq = ctrl_seq.wrapping_add(1);
@@ -2271,7 +2432,7 @@ async fn serve_peer(
                             .send_control(qlink_proto::control::ControlMessage {
                                 seq: ctrl_seq,
                                 ts_ms: 0,
-                                payload: Some(ControlPayload::HostStatus(build_host_status(&st_now))),
+                                payload: Some(ControlPayload::HostStatus(build_host_status(&st_now, &producer_ctrl))),
                             })
                             .await;
                         ctrl_seq = ctrl_seq.wrapping_add(1);
@@ -2311,6 +2472,17 @@ async fn serve_peer(
                                     bulk_caps = format_args!("0x{:04x}", bulk_caps),
                                     "M3 qlink-bulk/2 bound to primary session capability epoch"
                                 );
+                                let st_now = stream_state_rx.borrow().clone();
+                                let _ = peer
+                                    .send_control(qlink_proto::control::ControlMessage {
+                                        seq: ctrl_seq,
+                                        ts_ms: 0,
+                                        payload: Some(ControlPayload::HostStatus(
+                                            build_host_status(&st_now, &producer_ctrl),
+                                        )),
+                                    })
+                                    .await;
+                                ctrl_seq = ctrl_seq.wrapping_add(1);
                             } else {
                                 tracing::warn!(
                                     viewer = %peer.viewer_device_id,
@@ -2326,6 +2498,11 @@ async fn serve_peer(
                             None,
                             "quality_intent_view_denied",
                         ) {
+                            continue;
+                        }
+                        if !session_perms.is_controller()
+                            && capture_registry::CaptureRegistry::global().subscriber_count(0, active_tier) > 1
+                        {
                             continue;
                         }
                         quality_intent_mode.store(qi.mode.clamp(0, 3) as u8, Ordering::Release);
@@ -2358,6 +2535,11 @@ async fn serve_peer(
                         force_reconfig_flag.store(true, Ordering::Release);
                     }
                     Some(ControlPayload::CodecFallback(fb)) => {
+                        if !session_perms.is_controller()
+                            && capture_registry::CaptureRegistry::global().subscriber_count(0, active_tier) > 1
+                        {
+                            continue;
+                        }
                         if let Some(target_c) =
                             qlink_win_codec::codec::VideoCodecKind::from_proto_i32(fb.to_codec)
                         {
@@ -2411,6 +2593,18 @@ async fn serve_peer(
                         let cur_br = target_bitrate.load(Ordering::Relaxed);
                         let host_rtt_ms = peer.conn.rtt().as_secs_f64() * 1000.0;
                         let effective_rtt_ms = f64::from(t.rtt_ms).max(host_rtt_ms);
+                        // M3: Feed live interactive demand & latency into shared LinkCoordinator so
+                        // any concurrent `qlink-bulk/2` file transfer yields immediately on spikes!
+                        if let Ok(mut coord) = viewer_link_coord.lock() {
+                            let est_bw = if peer.path.route.is_lan() {
+                                cur_br.saturating_mul(3).max(80_000)
+                            } else if peer.path.route.is_relay() {
+                                cur_br.saturating_add(2_000)
+                            } else {
+                                cur_br.saturating_mul(2).max(20_000)
+                            };
+                            coord.update(est_bw, cur_br, effective_rtt_ms, Instant::now());
+                        }
                         // M4: Feed v2.0 3-domain telemetry into converged `NetSqc` first so local
                         // decode drops (`local_drop_frames > 0` with clean transport) NEVER halve
                         // LAN network bitrate or inflate FEC!
@@ -2432,6 +2626,11 @@ async fn serve_peer(
                                 Instant::now(),
                             )
                         });
+                        if !session_perms.is_controller()
+                            && capture_registry::CaptureRegistry::global().subscriber_count(0, active_tier) > 1
+                        {
+                            continue;
+                        }
                         if sqc_dec.is_some_and(|d| d.step_down_operating_point) {
                             tracing::info!(
                                 local_drops = t.local_drop_frames,
@@ -2570,7 +2769,7 @@ async fn serve_peer(
                             .send_control(qlink_proto::control::ControlMessage {
                                 seq: ctrl_seq,
                                 ts_ms: 0,
-                                payload: Some(ControlPayload::HostStatus(build_host_status(&st_now))),
+                                payload: Some(ControlPayload::HostStatus(build_host_status(&st_now, &producer_ctrl))),
                             })
                             .await;
                         ctrl_seq = ctrl_seq.wrapping_add(1);
@@ -2600,6 +2799,10 @@ async fn serve_peer(
 
     stop.store(true, Ordering::Release);
     overlay_mgr.clear_sender(&peer.viewer_device_id);
+    if !tools_only {
+        capture_registry::CaptureRegistry::global().unsubscribe(0, active_tier, &peer.session_id);
+        audio_registry::AudioRegistry::global().unsubscribe(&peer.session_id);
+    }
     session_hub::HostSessionHub::global().leave_session(&peer.session_id);
     emit_host_sessions_event();
     video_tx_task.abort();
@@ -2694,7 +2897,10 @@ impl VramEncodeWorker {
         prefer_hw: bool,
         allow_sw_fallback: bool,
         is_lan: bool,
-        video_q_tx: Arc<qlink_media::pipeline::FrameQueueTx<EncodedUnit>>,
+        capture_reg: Arc<capture_registry::CaptureRegistry>,
+        disp_key: u32,
+        tier: capture_registry::RenditionTier,
+        frame_seq: Arc<AtomicU32>,
         stop_global: Arc<AtomicBool>,
         force_idr: Arc<AtomicBool>,
         target_bitrate: Arc<AtomicU32>,
@@ -2791,7 +2997,6 @@ impl VramEncodeWorker {
 
                 while !stop_global.load(Ordering::Relaxed)
                     && !stop_local_for_enc.load(Ordering::Relaxed)
-                    && !video_q_tx.is_closed()
                 {
                     let Some(slot) =
                         ring_for_enc.acquire_latest_for_encode(Duration::from_millis(25))
@@ -2974,26 +3179,21 @@ impl VramEncodeWorker {
                                     }
                                     wait_idr_after_drop = false;
                                 }
-                                match video_q_tx.push(
-                                    EncodedUnit {
-                                        data: pkt.data,
-                                        codec: wire_codec,
-                                        keyframe,
-                                        completed_at,
-                                        capture_started,
-                                        cap_delta_10us,
-                                        enc_delta_10us,
-                                        extra_flags,
-                                    },
+                                let wire_bytes = pkt.data.len();
+                                let fid = frame_seq.fetch_add(1, Ordering::Relaxed);
+                                let shared = Arc::new(capture_registry::SharedEncodedFrame {
+                                    frame_id: fid,
+                                    codec: wire_codec,
                                     keyframe,
-                                ) {
-                                    qlink_media::pipeline::PushOutcome::Queued { .. } => {}
-                                    qlink_media::pipeline::PushOutcome::Closed => return,
-                                    qlink_media::pipeline::PushOutcome::Dropped => {
-                                        wait_idr_after_drop = true;
-                                        force_idr.store(true, Ordering::Release);
-                                    }
-                                }
+                                    data: Arc::from(pkt.data),
+                                    wire_bytes,
+                                    encoded_at: completed_at,
+                                    capture_started,
+                                    cap_delta_10us,
+                                    enc_delta_10us,
+                                    extra_flags,
+                                });
+                                let _ = capture_reg.fanout_frame(disp_key, tier, shared);
                             }
                             if produced {
                                 consecutive_encode_errors = 0;
@@ -3102,45 +3302,68 @@ impl Drop for VramEncodeWorker {
 }
 
 #[cfg(windows)]
-#[allow(clippy::too_many_arguments)]
 fn run_win_capture_encode_loop(
     cfg: StreamConfig,
-    video_q_tx: qlink_media::pipeline::FrameQueueTx<EncodedUnit>,
-    stop: Arc<AtomicBool>,
-    force_idr: Arc<AtomicBool>,
-    target_bitrate: Arc<AtomicU32>,
-    target_fps: Arc<AtomicU32>,
-    target_display: Arc<AtomicU32>,
-    reload_capture: Arc<AtomicBool>,
-    force_reconfig: Arc<AtomicBool>,
-    capture_mode_label: Arc<std::sync::Mutex<String>>,
-    active_monitor_rect: Arc<std::sync::Mutex<(i32, i32, u32, u32)>>,
-    max_encode_w: Arc<AtomicU32>,
-    max_encode_h: Arc<AtomicU32>,
-    peer_max_w: Arc<AtomicU32>,
-    peer_max_h: Arc<AtomicU32>,
-    auto_quality: Arc<AtomicBool>,
-    quality_intent_mode: Arc<AtomicU8>,
-    user_scale_pct: Arc<AtomicU32>,
-    show_native_cursor: Arc<AtomicBool>,
-    peer_hw_cursor_passthrough: Arc<AtomicBool>,
-    hw_cursor_omitted_active: Arc<AtomicBool>,
-    resend_cursor_flag: Arc<AtomicBool>,
-    negotiated_codec: Arc<AtomicU8>,
-    peer_protocol_v2: Arc<AtomicBool>,
-    peer_hevc_444_decode: Arc<AtomicBool>,
+    capture_reg: Arc<capture_registry::CaptureRegistry>,
+    disp_key: u32,
+    tier: capture_registry::RenditionTier,
+    ctrl: Arc<capture_registry::VideoProducerControl>,
     route_is_lan: bool,
     route_is_metered: bool,
-    cursor_tx: mpsc::Sender<qlink_proto::control::CursorShape>,
-    stream_state_tx: watch::Sender<ActiveStreamState>,
 ) {
     use qlink_win_codec::codec::VideoCodecKind;
     use qlink_win_codec::gpu_convert::ColorSpaceMode;
 
+    struct ProducerExitGuard {
+        reg: Arc<capture_registry::CaptureRegistry>,
+        disp_key: u32,
+        tier: capture_registry::RenditionTier,
+        ctrl: Arc<capture_registry::VideoProducerControl>,
+    }
+    impl Drop for ProducerExitGuard {
+        fn drop(&mut self) {
+            self.ctrl.stop.store(true, Ordering::Release);
+            self.reg
+                .force_release_producer(self.disp_key, self.tier, &self.ctrl);
+        }
+    }
+    let _exit_guard = ProducerExitGuard {
+        reg: capture_reg.clone(),
+        disp_key,
+        tier,
+        ctrl: ctrl.clone(),
+    };
+
+    let stop = ctrl.stop.clone();
+    let force_idr = ctrl.force_idr.clone();
+    let target_bitrate = ctrl.target_bitrate.clone();
+    let target_fps = ctrl.target_fps.clone();
+    let target_display = ctrl.target_display.clone();
+    let reload_capture = ctrl.reload_capture.clone();
+    let force_reconfig = ctrl.force_reconfig.clone();
+    let capture_mode_label = ctrl.capture_mode_label.clone();
+    let active_monitor_rect = ctrl.active_monitor_rect.clone();
+    let max_encode_w = ctrl.max_encode_w.clone();
+    let max_encode_h = ctrl.max_encode_h.clone();
+    let peer_max_w = ctrl.peer_max_w.clone();
+    let peer_max_h = ctrl.peer_max_h.clone();
+    let auto_quality = ctrl.auto_quality.clone();
+    let quality_intent_mode = ctrl.quality_intent_mode.clone();
+    let user_scale_pct = ctrl.user_scale_pct.clone();
+    let show_native_cursor = ctrl.show_native_cursor.clone();
+    let peer_hw_cursor_passthrough = ctrl.peer_hw_cursor_passthrough.clone();
+    let hw_cursor_omitted_active = ctrl.hw_cursor_omitted_active.clone();
+    let resend_cursor_flag = ctrl.resend_cursor.clone();
+    let negotiated_codec = ctrl.negotiated_codec.clone();
+    let peer_protocol_v2 = ctrl.peer_protocol_v2.clone();
+    let peer_hevc_444_decode = ctrl.peer_hevc_444_decode.clone();
+    let cursor_tx = ctrl.cursor_tx.clone();
+    let stream_state_tx = ctrl.stream_state_tx.clone();
+    let frame_seq = ctrl.frame_seq.clone();
+
     let startup_started = Instant::now();
     qlink_win_codec::timer::boost_media_thread_priority();
     let waiter = qlink_win_codec::timer::HiResWaiter::new();
-    let video_q_tx = Arc::new(video_q_tx);
 
     // Declared before capture resources so their handles are dropped before desktop restoration.
     let mut input_desktop = desktop::InputDesktop::new().map_err(|e| {
@@ -3198,7 +3421,10 @@ fn run_win_capture_encode_loop(
             cfg.prefer_hw,
             true,
             route_is_lan,
-            video_q_tx.clone(),
+            capture_reg.clone(),
+            disp_key,
+            tier,
+            frame_seq.clone(),
             stop.clone(),
             force_idr.clone(),
             target_bitrate.clone(),
@@ -3355,7 +3581,10 @@ fn run_win_capture_encode_loop(
                     cfg.prefer_hw,
                     allow_sw_fallback,
                     route_is_lan,
-                    video_q_tx.clone(),
+                    capture_reg.clone(),
+                    disp_key,
+                    tier,
+                    frame_seq.clone(),
                     stop.clone(),
                     force_idr.clone(),
                     target_bitrate.clone(),
@@ -3415,7 +3644,21 @@ fn run_win_capture_encode_loop(
         }
     };
 
-    while !stop.load(Ordering::Relaxed) && !video_q_tx.is_closed() {
+    let mut empty_since: Option<Instant> = None;
+    while !stop.load(Ordering::Relaxed) {
+        if capture_reg.has_subscribers(disp_key, tier) {
+            empty_since = None;
+        } else {
+            let started = *empty_since.get_or_insert_with(Instant::now);
+            if started.elapsed() >= Duration::from_millis(200)
+                && capture_reg.release_producer_if_empty(disp_key, tier, &ctrl)
+            {
+                stop.store(true, Ordering::Release);
+                break;
+            }
+            waiter.sleep_for(Duration::from_millis(15));
+            continue;
+        }
         let want_disp = target_display.load(Ordering::Relaxed);
         let cur_fps = target_fps.load(Ordering::Relaxed).clamp(5, 144);
         let want_codec = VideoCodecKind::from_wire_u8(negotiated_codec.load(Ordering::Acquire))
@@ -3734,7 +3977,7 @@ fn run_win_capture_encode_loop(
             cursor_overlay.force_resend_shape();
         }
         if let Some(shape) = cursor_overlay.take_shape_update() {
-            let _ = cursor_tx.try_send(shape);
+            let _ = cursor_tx.send(shape);
         }
         let draw_cursor = show_native_cursor.load(Ordering::Relaxed);
         // R7 Hardware Cursor Passthrough: active whenever Viewer supports HW cursor passthrough,
@@ -4149,26 +4392,21 @@ fn run_win_capture_encode_loop(
                         }
                         wait_idr_after_drop = false;
                     }
-                    match video_q_tx.push(
-                        EncodedUnit {
-                            data: pkt.data,
-                            codec: wire_codec,
-                            keyframe,
-                            completed_at,
-                            capture_started,
-                            cap_delta_10us,
-                            enc_delta_10us,
-                            extra_flags,
-                        },
+                    let wire_bytes = pkt.data.len();
+                    let fid = frame_seq.fetch_add(1, Ordering::Relaxed);
+                    let shared = Arc::new(capture_registry::SharedEncodedFrame {
+                        frame_id: fid,
+                        codec: wire_codec,
                         keyframe,
-                    ) {
-                        qlink_media::pipeline::PushOutcome::Queued { .. } => {}
-                        qlink_media::pipeline::PushOutcome::Closed => return,
-                        qlink_media::pipeline::PushOutcome::Dropped => {
-                            wait_idr_after_drop = true;
-                            force_idr.store(true, Ordering::Release);
-                        }
-                    }
+                        data: Arc::from(pkt.data),
+                        wire_bytes,
+                        encoded_at: completed_at,
+                        capture_started,
+                        cap_delta_10us,
+                        enc_delta_10us,
+                        extra_flags,
+                    });
+                    let _ = capture_reg.fanout_frame(disp_key, tier, shared);
                 }
                 if produced {
                     last_emit = completed_at;
@@ -4220,15 +4458,29 @@ fn run_win_capture_encode_loop(
 }
 
 #[cfg(windows)]
-fn run_win_audio_loop(
-    tx: mpsc::Sender<(u8, u32, u32, Vec<u8>)>,
-    stop: Arc<AtomicBool>,
-    use_opus: Arc<AtomicBool>,
-) {
+fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
+    use audio_registry::{AudioCodecChoice, SharedAudioPacket};
     use qlink_win_codec::audio::{
         AudioXorFecEncoder, OpusStereoEncoder, StereoAdpcmEncoder, WasapiLoopback,
         AUDIO_FRAME_SAMPLES,
     };
+
+    struct AudioOwnerGuard {
+        reg: Arc<audio_registry::AudioRegistry>,
+        released: bool,
+    }
+    impl Drop for AudioOwnerGuard {
+        fn drop(&mut self) {
+            if !self.released {
+                self.reg.release_capture_owner();
+            }
+        }
+    }
+    let mut owner_guard = AudioOwnerGuard {
+        reg: reg.clone(),
+        released: false,
+    };
+
     let loopback = match WasapiLoopback::open() {
         Ok(l) => l,
         Err(e) => {
@@ -4244,10 +4496,25 @@ fn run_win_audio_loop(
     let mut seq = 1u32;
     let mut ts_48k = 0u32;
     let mut silent_tail_frames = 0u32;
+    let mut empty_since: Option<Instant> = None;
 
     let waiter = qlink_win_codec::timer::HiResWaiter::new();
     qlink_win_codec::timer::boost_media_thread_priority();
-    while !stop.load(Ordering::Relaxed) && !tx.is_closed() {
+    loop {
+        let (want_opus, want_adpcm) = reg.active_codec_demands();
+        if !want_opus && !want_adpcm {
+            let started = *empty_since.get_or_insert_with(Instant::now);
+            if started.elapsed() >= Duration::from_millis(500)
+                && reg.release_capture_owner_if_empty()
+            {
+                owner_guard.released = true;
+                break;
+            }
+            waiter.sleep_for(Duration::from_millis(20));
+            continue;
+        }
+        empty_since = None;
+
         if loopback.drain_samples(&mut pcm_accum).is_err() {
             break;
         }
@@ -4262,42 +4529,50 @@ fn run_win_audio_loop(
                 silent_tail_frames = 0;
             }
             if silent_tail_frames <= 6 {
-                if use_opus.load(Ordering::Acquire) {
+                let mut need_adpcm = want_adpcm;
+                if want_opus {
                     if let Some(ref mut enc) = opus {
                         if let Some(encoded) = enc.encode_packet(&chunk) {
                             let fec_pkt = opus_fec.push(seq, &encoded);
-                            let _ = tx.try_send((
-                                qlink_proto::media::MEDIA_AUDIO_OPUS,
-                                seq,
-                                ts_48k,
-                                encoded,
-                            ));
-                            if let Some(parity) = fec_pkt {
-                                let _ = tx.try_send((
-                                    qlink_proto::media::MEDIA_AUDIO_OPUS_FEC,
+                            let _ = reg.fanout(
+                                AudioCodecChoice::Opus,
+                                SharedAudioPacket {
+                                    kind: qlink_proto::media::MEDIA_AUDIO_OPUS,
                                     seq,
-                                    ts_48k,
-                                    parity,
-                                ));
+                                    timestamp_48k: ts_48k,
+                                    data: Arc::from(encoded),
+                                },
+                            );
+                            if let Some(parity) = fec_pkt {
+                                let _ = reg.fanout(
+                                    AudioCodecChoice::Opus,
+                                    SharedAudioPacket {
+                                        kind: qlink_proto::media::MEDIA_AUDIO_OPUS_FEC,
+                                        seq,
+                                        timestamp_48k: ts_48k,
+                                        data: Arc::from(parity),
+                                    },
+                                );
                             }
                         }
                     } else {
-                        let encoded = adpcm.encode_packet(&chunk);
-                        let _ = tx.try_send((
-                            qlink_proto::media::MEDIA_AUDIO_ADPCM,
-                            seq,
-                            ts_48k,
-                            encoded,
-                        ));
+                        need_adpcm = true;
                     }
-                } else {
+                }
+                if need_adpcm {
                     let encoded = adpcm.encode_packet(&chunk);
-                    let _ = tx.try_send((
-                        qlink_proto::media::MEDIA_AUDIO_ADPCM,
+                    let pkt = SharedAudioPacket {
+                        kind: qlink_proto::media::MEDIA_AUDIO_ADPCM,
                         seq,
-                        ts_48k,
-                        encoded,
-                    ));
+                        timestamp_48k: ts_48k,
+                        data: Arc::from(encoded),
+                    };
+                    if want_adpcm {
+                        let _ = reg.fanout(AudioCodecChoice::Adpcm, pkt.clone());
+                    }
+                    if want_opus && opus.is_none() {
+                        let _ = reg.fanout(AudioCodecChoice::Opus, pkt);
+                    }
                 }
             } else {
                 adpcm.reset();

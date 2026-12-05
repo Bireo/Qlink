@@ -134,12 +134,28 @@ impl AudioRegistry {
     }
 
     pub fn try_claim_capture_owner(&self) -> bool {
+        let g = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_empty() {
+            return false;
+        }
         self.capture_running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
 
+    /// Atomically releases capture ownership ONLY if no subscribers remain (eliminates TOCTOU race).
+    pub fn release_capture_owner_if_empty(&self) -> bool {
+        let g = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_empty() {
+            self.capture_running.store(false, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn release_capture_owner(&self) {
+        let _g = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
         self.capture_running.store(false, Ordering::Release);
     }
 
@@ -175,11 +191,11 @@ mod tests {
     #[test]
     fn single_capture_fans_out_opus_and_adpcm_independently_without_blocking() {
         let reg = Arc::new(AudioRegistry::new());
-        assert!(reg.try_claim_capture_owner());
-        assert!(!reg.try_claim_capture_owner(), "only one capture owner allowed");
-
+        assert!(!reg.try_claim_capture_owner(), "cannot claim without subscribers");
         let mut sub_opus = reg.subscribe("s-1".into(), AudioCodecChoice::Opus);
         let mut sub_adpcm = reg.subscribe("s-2".into(), AudioCodecChoice::Adpcm);
+        assert!(reg.try_claim_capture_owner());
+        assert!(!reg.try_claim_capture_owner(), "only one capture owner allowed");
         assert_eq!(reg.active_codec_demands(), (true, true));
 
         let opus_pkt = SharedAudioPacket {
@@ -205,7 +221,12 @@ mod tests {
         assert_eq!(reg.active_codec_demands(), (false, true));
         drop(sub_adpcm);
         assert_eq!(reg.subscriber_count(), 0);
-        reg.release_capture_owner();
+        assert!(reg.release_capture_owner_if_empty());
+        assert!(!reg.try_claim_capture_owner());
+        let _sub3 = reg.subscribe("s3".into(), AudioCodecChoice::Opus);
         assert!(reg.try_claim_capture_owner());
+        assert!(!reg.release_capture_owner_if_empty());
+        drop(_sub3);
+        assert!(reg.release_capture_owner_if_empty());
     }
 }

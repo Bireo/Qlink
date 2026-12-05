@@ -66,6 +66,7 @@ struct RingInner {
     slots: Vec<RingSlot>,
     latest_slot: Option<usize>,
     last_valid_slot: Option<usize>,
+    pending_republish: Option<CapturedSlotMeta>,
     next_seq: u64,
     shutdown: bool,
     stats: VramRingStats,
@@ -98,6 +99,24 @@ impl Drop for ConsumedVramSlot {
             if slot.state == SlotState::InUseByEncoder {
                 slot.state = SlotState::Free;
                 slot.meta = None;
+            }
+        }
+        // Immediately promote any deferred `republish_last` (e.g. `want_idr` that arrived while
+        // the encoder held this slot) so IDR turnaround never stalls waiting for the next tick!
+        if !inner.shutdown && inner.latest_slot.is_none() {
+            if let Some(idx) = inner.last_valid_slot {
+                if inner.slots[idx].state == SlotState::Free {
+                    if let Some(pending) = inner.pending_republish.take() {
+                        let seq = inner.next_seq;
+                        inner.next_seq += 1;
+                        inner.slots[idx].state = SlotState::LatestReady;
+                        inner.slots[idx].seq = seq;
+                        inner.slots[idx].meta = Some(pending);
+                        inner.latest_slot = Some(idx);
+                        inner.stats.frames_produced += 1;
+                        self.ring.ready_cv.notify_one();
+                    }
+                }
             }
         }
     }
@@ -156,6 +175,7 @@ impl VramInputRing {
                     slots,
                     latest_slot: None,
                     last_valid_slot: None,
+                    pending_republish: None,
                     next_seq: 1,
                     shutdown: false,
                     stats: VramRingStats::default(),
@@ -216,6 +236,9 @@ impl VramInputRing {
         }
         meta.hdr_tonemapped = false;
         let mut inner = self.inner.lock().unwrap();
+        if inner.pending_republish.take().is_some_and(|p| p.force_idr) {
+            meta.force_idr = true;
+        }
         let seq = inner.next_seq;
         inner.next_seq += 1;
         inner.slots[slot_idx].state = SlotState::LatestReady;
@@ -240,6 +263,7 @@ impl VramInputRing {
         };
         match inner.slots[idx].state {
             SlotState::Free => {
+                inner.pending_republish = None;
                 let seq = inner.next_seq;
                 inner.next_seq += 1;
                 inner.slots[idx].state = SlotState::LatestReady;
@@ -260,7 +284,22 @@ impl VramInputRing {
                 }
                 true
             }
-            SlotState::Filling | SlotState::InUseByEncoder => false,
+            SlotState::Filling | SlotState::InUseByEncoder => {
+                // Defer into `pending_republish` so `ConsumedVramSlot::drop` immediately wakes
+                // the encode thread with `force_idr` preserved (zero dropped/delayed IDRs!).
+                match inner.pending_republish.as_mut() {
+                    Some(existing) => {
+                        existing.force_idr |= meta.force_idr;
+                        existing.extra_flags = meta.extra_flags;
+                        existing.cursor_baked_needed = meta.cursor_baked_needed;
+                        existing.cursor_patch = meta.cursor_patch;
+                        existing.capture_started = meta.capture_started;
+                        existing.cap_delta_10us = meta.cap_delta_10us;
+                    }
+                    None => inner.pending_republish = Some(meta),
+                }
+                true
+            }
         }
     }
 
@@ -342,8 +381,18 @@ impl VramInputRing {
 
         // 3. Publish as `LatestReady` and wake Encode consumer thread immediately
         let mut inner = self.inner.lock().unwrap();
+        if inner.pending_republish.take().is_some_and(|p| p.force_idr) {
+            meta.force_idr = true;
+        }
         if let Some(prev_idx) = inner.latest_slot {
             if prev_idx != slot_idx && inner.slots[prev_idx].state == SlotState::LatestReady {
+                if inner.slots[prev_idx]
+                    .meta
+                    .as_ref()
+                    .is_some_and(|m| m.force_idr)
+                {
+                    meta.force_idr = true;
+                }
                 inner.slots[prev_idx].state = SlotState::Free;
                 inner.slots[prev_idx].meta = None;
                 inner.stats.frames_superseded += 1;
@@ -550,6 +599,53 @@ mod tests {
             p50_us < 300,
             "R12 redline: capture CopyResource lock hold P50 must be < 300us (<0.3ms), got {p50_us}us"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn republish_last_while_in_use_by_encoder_promotes_idr_immediately_on_drop() -> Result<()> {
+        crate::mf_h264::ensure_mf_started()?;
+        let gpu = GpuConverter::new_bt709(640, 360, 640, 360, None)?;
+        let ring = VramInputRing::new(gpu.device(), 640, 360)?;
+        let seed = vec![0x22u8; 640 * 360 * 4];
+        ring.publish_bgra_cpu_seed(
+            &seed,
+            640 * 4,
+            CapturedSlotMeta {
+                capture_started: Instant::now(),
+                cap_delta_10us: 10,
+                extra_flags: 0,
+                hdr_tonemapped: false,
+                cursor_baked_needed: false,
+                cursor_patch: None,
+                force_idr: false,
+            },
+        )?;
+
+        // Encoder acquires the only published slot (`InUseByEncoder`)
+        let in_flight = ring
+            .acquire_latest_for_encode(Duration::from_millis(50))
+            .expect("must acquire seeded slot");
+        assert!(!in_flight.meta.force_idr);
+
+        // Static-desktop IDR request arrives WHILE encoder still holds the slot!
+        let queued = ring.republish_last(CapturedSlotMeta {
+            capture_started: Instant::now(),
+            cap_delta_10us: 5,
+            extra_flags: 0,
+            hdr_tonemapped: false,
+            cursor_baked_needed: false,
+            cursor_patch: None,
+            force_idr: true,
+        });
+        assert!(queued, "republish_last during InUseByEncoder must queue pending_republish");
+
+        // Releasing the in-flight slot must immediately promote the pending IDR frame!
+        drop(in_flight);
+        let promoted = ring
+            .acquire_latest_for_encode(Duration::from_millis(20))
+            .expect("pending_republish must wake encoder immediately on slot drop");
+        assert!(promoted.meta.force_idr, "promoted slot must preserve force_idr=true");
         Ok(())
     }
 }

@@ -7,18 +7,115 @@
 //! - I6: Lock hierarchy `CaptureRegistry -> Rendition -> Subscription`; last subscriber leaving triggers clean teardown.
 #![allow(dead_code)]
 
-use qlink_proto::control::VideoCodec;
+use qlink_proto::control::{CursorShape, QualityIntentMode, VideoCodec};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc, watch};
 
 pub const MAX_ACTIVE_RENDITIONS: usize = 2;
 pub const MAX_CONCURRENT_VIEWERS: usize = 4;
 pub const CAPTURE_GRACE_PERIOD: Duration = Duration::from_secs(10);
 pub const RENDITION_GRACE_PERIOD: Duration = Duration::from_secs(5);
 const SUBSCRIBER_QUEUE_CAP: usize = 4;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActiveStreamState {
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub width: u32,
+    pub height: u32,
+    pub encoder_name: String,
+    pub encoder_hw: bool,
+    pub codec_name: String,
+}
+
+/// Shared runtime controls owned by a single `(display_index, tier)` capture+encode producer.
+/// Controller mutates bitrate/FPS/resolution/codec; Viewers read status and may only request IDR.
+pub struct VideoProducerControl {
+    pub stop: Arc<AtomicBool>,
+    pub force_idr: Arc<AtomicBool>,
+    pub target_bitrate: Arc<AtomicU32>,
+    pub target_fps: Arc<AtomicU32>,
+    pub target_display: Arc<AtomicU32>,
+    pub reload_capture: Arc<AtomicBool>,
+    pub force_reconfig: Arc<AtomicBool>,
+    pub capture_mode_label: Arc<Mutex<String>>,
+    pub active_monitor_rect: Arc<Mutex<(i32, i32, u32, u32)>>,
+    pub max_encode_w: Arc<AtomicU32>,
+    pub max_encode_h: Arc<AtomicU32>,
+    pub peer_max_w: Arc<AtomicU32>,
+    pub peer_max_h: Arc<AtomicU32>,
+    pub auto_quality: Arc<AtomicBool>,
+    pub quality_intent_mode: Arc<AtomicU8>,
+    pub user_scale_pct: Arc<AtomicU32>,
+    pub show_native_cursor: Arc<AtomicBool>,
+    pub peer_hw_cursor_passthrough: Arc<AtomicBool>,
+    pub hw_cursor_omitted_active: Arc<AtomicBool>,
+    pub resend_cursor: Arc<AtomicBool>,
+    pub negotiated_codec: Arc<AtomicU8>,
+    pub peer_protocol_v2: Arc<AtomicBool>,
+    pub peer_hevc_444_decode: Arc<AtomicBool>,
+    pub stream_state_tx: watch::Sender<ActiveStreamState>,
+    pub cursor_tx: broadcast::Sender<CursorShape>,
+    pub frame_seq: Arc<AtomicU32>,
+}
+
+impl VideoProducerControl {
+    pub fn new(
+        init_fps: u32,
+        init_bitrate_kbps: u32,
+        max_w: u32,
+        max_h: u32,
+        auto_quality: bool,
+        prefer_hw: bool,
+        init_codec: VideoCodec,
+    ) -> Arc<Self> {
+        let (stream_state_tx, _) = watch::channel(ActiveStreamState {
+            fps: init_fps,
+            bitrate_kbps: init_bitrate_kbps,
+            width: 0,
+            height: 0,
+            encoder_name: String::new(),
+            encoder_hw: prefer_hw,
+            codec_name: if init_codec == VideoCodec::H265 {
+                "HEVC".into()
+            } else {
+                "H264".into()
+            },
+        });
+        let (cursor_tx, _) = broadcast::channel(16);
+        Arc::new(Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            force_idr: Arc::new(AtomicBool::new(true)),
+            target_bitrate: Arc::new(AtomicU32::new(init_bitrate_kbps)),
+            target_fps: Arc::new(AtomicU32::new(init_fps)),
+            target_display: Arc::new(AtomicU32::new(0)),
+            reload_capture: Arc::new(AtomicBool::new(false)),
+            force_reconfig: Arc::new(AtomicBool::new(false)),
+            capture_mode_label: Arc::new(Mutex::new("DXGI".to_string())),
+            active_monitor_rect: Arc::new(Mutex::new((0, 0, 0, 0))),
+            max_encode_w: Arc::new(AtomicU32::new(max_w)),
+            max_encode_h: Arc::new(AtomicU32::new(max_h)),
+            peer_max_w: Arc::new(AtomicU32::new(0)),
+            peer_max_h: Arc::new(AtomicU32::new(0)),
+            auto_quality: Arc::new(AtomicBool::new(auto_quality)),
+            quality_intent_mode: Arc::new(AtomicU8::new(QualityIntentMode::Auto as u8)),
+            user_scale_pct: Arc::new(AtomicU32::new(100)),
+            show_native_cursor: Arc::new(AtomicBool::new(true)),
+            peer_hw_cursor_passthrough: Arc::new(AtomicBool::new(false)),
+            hw_cursor_omitted_active: Arc::new(AtomicBool::new(false)),
+            resend_cursor: Arc::new(AtomicBool::new(false)),
+            negotiated_codec: Arc::new(AtomicU8::new(init_codec as u8)),
+            peer_protocol_v2: Arc::new(AtomicBool::new(true)),
+            peer_hevc_444_decode: Arc::new(AtomicBool::new(false)),
+            stream_state_tx,
+            cursor_tx,
+            frame_seq: Arc::new(AtomicU32::new(1)),
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RenditionTier {
@@ -35,6 +132,10 @@ pub struct SharedEncodedFrame {
     pub data: Arc<[u8]>,
     pub wire_bytes: usize,
     pub encoded_at: Instant,
+    pub capture_started: Instant,
+    pub cap_delta_10us: u16,
+    pub enc_delta_10us: u16,
+    pub extra_flags: u8,
 }
 
 #[derive(Clone)]
@@ -68,6 +169,7 @@ struct RenditionState {
     codec: VideoCodec,
     direct_consumer: bool,
     subscribers: HashMap<String, SubscriberSender>,
+    producer: Option<Arc<VideoProducerControl>>,
     last_empty_at: Option<Instant>,
 }
 
@@ -184,6 +286,7 @@ impl CaptureRegistry {
                     codec,
                     direct_consumer,
                     subscribers: HashMap::new(),
+                    producer: None,
                     last_empty_at: None,
                 },
             );
@@ -213,6 +316,186 @@ impl CaptureRegistry {
             dropped_frames,
             registry: self.clone(),
         })
+    }
+
+    /// Subscribes a viewer and either attaches to the live producer for `(display_index, tier)`
+    /// (`should_spawn = false`, requesting an immediate IDR) or installs a new producer
+    /// (`should_spawn = true`). Guarantees I1/I2 single capture+encode ownership per rendition!
+    pub fn subscribe_with_producer<F>(
+        self: &Arc<Self>,
+        display_index: u32,
+        tier: RenditionTier,
+        codec: VideoCodec,
+        session_id: String,
+        is_controller: bool,
+        make_ctrl: F,
+    ) -> Result<(SubscriptionHandle, Arc<VideoProducerControl>, bool), String>
+    where
+        F: FnOnce() -> Arc<VideoProducerControl>,
+    {
+        let mut g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
+        let total_subs: usize = g
+            .values()
+            .flat_map(|d| d.renditions.values())
+            .map(|r| r.subscribers.len())
+            .sum();
+        if total_subs >= MAX_CONCURRENT_VIEWERS {
+            return Err(format!(
+                "viewer limit reached (max {MAX_CONCURRENT_VIEWERS} concurrent sessions)"
+            ));
+        }
+        let entry = g
+            .entry(display_index)
+            .or_insert_with(|| DisplayCaptureEntry {
+                display_index,
+                renditions: HashMap::new(),
+                last_empty_at: None,
+            });
+        entry.last_empty_at = None;
+
+        if !entry.renditions.contains_key(&tier) {
+            if entry.renditions.len() >= MAX_ACTIVE_RENDITIONS {
+                return Err(format!(
+                    "rendition budget exhausted (max {MAX_ACTIVE_RENDITIONS} per display)"
+                ));
+            }
+            let direct_consumer = !entry.renditions.values().any(|r| r.direct_consumer);
+            entry.renditions.insert(
+                tier,
+                RenditionState {
+                    tier,
+                    codec,
+                    direct_consumer,
+                    subscribers: HashMap::new(),
+                    producer: None,
+                    last_empty_at: None,
+                },
+            );
+        }
+
+        let (tx, rx) = mpsc::channel(SUBSCRIBER_QUEUE_CAP);
+        let dropped_frames = Arc::new(AtomicU64::new(0));
+        let rend = entry.renditions.get_mut(&tier).unwrap();
+        rend.last_empty_at = None;
+        rend.subscribers.insert(
+            session_id.clone(),
+            SubscriberSender {
+                session_id: session_id.clone(),
+                is_controller,
+                tier,
+                tx,
+                dropped_frames: dropped_frames.clone(),
+                needs_idr: Arc::new(AtomicBool::new(true)),
+            },
+        );
+        let (ctrl, should_spawn) = if let Some(existing) = rend.producer.as_ref() {
+            existing.force_idr.store(true, Ordering::Release);
+            (existing.clone(), false)
+        } else {
+            let created = make_ctrl();
+            rend.producer = Some(created.clone());
+            (created, true)
+        };
+        Ok((
+            SubscriptionHandle {
+                session_id,
+                display_index,
+                tier,
+                rx,
+                dropped_frames,
+                registry: self.clone(),
+            },
+            ctrl,
+            should_spawn,
+        ))
+    }
+
+    pub fn subscriber_count(&self, display_index: u32, tier: RenditionTier) -> usize {
+        let g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
+        g.get(&display_index)
+            .and_then(|d| d.renditions.get(&tier))
+            .map_or(0, |r| r.subscribers.len())
+    }
+
+    pub fn has_subscribers(&self, display_index: u32, tier: RenditionTier) -> bool {
+        self.subscriber_count(display_index, tier) > 0
+    }
+
+    pub fn update_rendition_codec(
+        &self,
+        display_index: u32,
+        tier: RenditionTier,
+        codec: VideoCodec,
+    ) {
+        let mut g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rend) = g
+            .get_mut(&display_index)
+            .and_then(|d| d.renditions.get_mut(&tier))
+        {
+            rend.codec = codec;
+        }
+    }
+
+    pub fn active_high_codec(&self, display_index: u32) -> Option<VideoCodec> {
+        let g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
+        g.get(&display_index)
+            .and_then(|d| d.renditions.get(&RenditionTier::High))
+            .map(|r| r.codec)
+    }
+
+    /// Atomically clears the producer ONLY if no subscribers remain and `ctrl` is still the active
+    /// producer (race-free shutdown; prevents leaking capture/encoder handles or killing a new joiner).
+    pub fn release_producer_if_empty(
+        &self,
+        display_index: u32,
+        tier: RenditionTier,
+        ctrl: &Arc<VideoProducerControl>,
+    ) -> bool {
+        let mut g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = g.get_mut(&display_index) else {
+            return true;
+        };
+        let should_clear = entry.renditions.get(&tier).is_none_or(|r| {
+            r.subscribers.is_empty()
+                && r.producer
+                    .as_ref()
+                    .is_none_or(|p| Arc::ptr_eq(p, ctrl))
+        });
+        if !should_clear {
+            return false;
+        }
+        entry.renditions.remove(&tier);
+        if entry.renditions.is_empty() {
+            g.remove(&display_index);
+        }
+        true
+    }
+
+    /// Unconditionally clears this producer slot if `ctrl` is still registered (used on fatal error).
+    pub fn force_release_producer(
+        &self,
+        display_index: u32,
+        tier: RenditionTier,
+        ctrl: &Arc<VideoProducerControl>,
+    ) {
+        let mut g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = g.get_mut(&display_index) {
+            if let Some(rend) = entry.renditions.get_mut(&tier) {
+                if rend.producer.as_ref().is_some_and(|p| Arc::ptr_eq(p, ctrl)) {
+                    rend.producer = None;
+                }
+            }
+            if entry
+                .renditions
+                .get(&tier)
+                .is_some_and(|r| r.subscribers.is_empty() && r.producer.is_none())
+            {
+                entry.renditions.remove(&tier);
+            }
+            if entry.renditions.is_empty() {
+                g.remove(&display_index);
+            }
+        }
     }
 
     /// Non-blocking `Arc` fanout to all subscribers of `(display_index, tier)`.
@@ -346,6 +629,10 @@ mod tests {
                 data: Arc::from(b"nalu".as_slice()),
                 wire_bytes: 4,
                 encoded_at: Instant::now(),
+                capture_started: Instant::now(),
+                cap_delta_10us: 10,
+                enc_delta_10us: 20,
+                extra_flags: 0,
             });
             reg.fanout_frame(0, RenditionTier::High, f);
             let got = ctrl.rx.try_recv().expect("controller must receive frame immediately");
@@ -360,6 +647,47 @@ mod tests {
         drop(slow);
         let (reaped_d, reaped_r) = reg.reap_expired(Instant::now() + Duration::from_secs(15));
         assert_eq!((reaped_d, reaped_r), (1, 1));
+        assert_eq!(reg.snapshot().active_displays, 0);
+    }
+
+    #[test]
+    fn shared_producer_spawns_once_for_multiple_viewers_and_releases_when_empty() {
+        let reg = Arc::new(CaptureRegistry::new());
+        let (sub1, ctrl1, spawn1) = reg
+            .subscribe_with_producer(
+                0,
+                RenditionTier::High,
+                VideoCodec::H264,
+                "ctrl-1".into(),
+                true,
+                || VideoProducerControl::new(60, 8000, 1920, 1080, true, true, VideoCodec::H264),
+            )
+            .unwrap();
+        assert!(spawn1, "first subscriber must spawn the single shared producer");
+        ctrl1.force_idr.store(false, Ordering::Release);
+
+        let (sub2, ctrl2, spawn2) = reg
+            .subscribe_with_producer(
+                0,
+                RenditionTier::High,
+                VideoCodec::H264,
+                "viewer-2".into(),
+                false,
+                || unreachable!("must reuse live producer for second viewer"),
+            )
+            .unwrap();
+        assert!(!spawn2, "second subscriber must share existing producer");
+        assert!(Arc::ptr_eq(&ctrl1, &ctrl2));
+        assert!(
+            ctrl1.force_idr.load(Ordering::Acquire),
+            "joining viewer must request immediate IDR on shared producer"
+        );
+
+        // Cannot release while subscribers remain
+        drop(sub1);
+        assert!(!reg.release_producer_if_empty(0, RenditionTier::High, &ctrl1));
+        drop(sub2);
+        assert!(reg.release_producer_if_empty(0, RenditionTier::High, &ctrl1));
         assert_eq!(reg.snapshot().active_displays, 0);
     }
 }

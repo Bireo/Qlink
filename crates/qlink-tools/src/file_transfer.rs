@@ -468,10 +468,21 @@ pub async fn handle_host_stream(
 
 /// Host-side handler enforcing dynamic Controller vs read-only Viewer permissions (`INP-16`, `VIEW-03`, `VIEW-06`).
 pub async fn handle_host_stream_with_perms(
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    file_root: Option<&Path>,
+    perms: Option<&crate::SessionToolPermissions>,
+) -> Result<()> {
+    handle_host_stream_with_perms_paced(send, recv, file_root, perms, None).await
+}
+
+/// Host-side handler with optional M3 `LinkCoordinator` pacing so bulk downloads never starve video/input.
+pub async fn handle_host_stream_with_perms_paced(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     file_root: Option<&Path>,
     perms: Option<&crate::SessionToolPermissions>,
+    bulk_pacer: Option<&crate::BulkPaceFn>,
 ) -> Result<()> {
     let req: FileRequest = read_json_frame(&mut recv).await?;
     match req {
@@ -665,6 +676,12 @@ pub async fn handle_host_stream_with_perms(
                     break;
                 }
                 hasher.update(&buf[..n]);
+                if let Some(pacer) = bulk_pacer {
+                    let delay = pacer(n);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
                 send.write_all(&buf[..n]).await?;
                 remaining -= n as u64;
             }
@@ -1000,6 +1017,20 @@ pub async fn upload_file_resumable<F>(
     conn: &quinn::Connection,
     local_path: &Path,
     remote_path: &str,
+    on_progress: F,
+) -> Result<TransferReport>
+where
+    F: FnMut(u64, u64),
+{
+    upload_file_resumable_paced(conn, local_path, remote_path, None, on_progress).await
+}
+
+/// Resumable upload with optional M3 `LinkCoordinator` pacer so uploads yield to interactive traffic.
+pub async fn upload_file_resumable_paced<F>(
+    conn: &quinn::Connection,
+    local_path: &Path,
+    remote_path: &str,
+    bulk_pacer: Option<&crate::BulkPaceFn>,
     mut on_progress: F,
 ) -> Result<TransferReport>
 where
@@ -1062,6 +1093,12 @@ where
         let n = file.read(&mut buf[..want]).await?;
         if n == 0 {
             break;
+        }
+        if let Some(pacer) = bulk_pacer {
+            let delay = pacer(n);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
         }
         send.write_all(&buf[..n]).await?;
         hasher.update(&buf[..n]);

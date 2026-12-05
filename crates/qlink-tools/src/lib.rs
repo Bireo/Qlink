@@ -338,6 +338,10 @@ impl SessionToolPermissions {
     }
 }
 
+/// Optional bulk-stream pacing hook (e.g. `qlink_media::link_coordinator::LinkCoordinator`)
+/// returning how long to yield before sending `chunk_bytes` so bulk traffic never starves video/input.
+pub type BulkPaceFn = Arc<dyn Fn(usize) -> std::time::Duration + Send + Sync>;
+
 /// Shared daemon-level context for Host tool streams.
 ///
 /// Kept alive across Viewer disconnects so persistent `ConPTY` terminal sessions
@@ -354,6 +358,8 @@ pub struct ToolHostContext {
     /// When `true` (v2.0 strict dual-congestion-domain mode on interactive `qlink/2`),
     /// reject bulk streams (`0x01`/`0x02`/`0x03`) so they MUST run on `qlink-bulk/2`.
     pub reject_bulk_on_interactive: bool,
+    /// Optional M3 `LinkCoordinator` pacer applied to bulk file download chunks.
+    pub bulk_pacer: Option<BulkPaceFn>,
 }
 
 impl Default for ToolHostContext {
@@ -366,6 +372,7 @@ impl Default for ToolHostContext {
             allow_file_transfer: true,
             session_perms: None,
             reject_bulk_on_interactive: false,
+            bulk_pacer: None,
         }
     }
 }
@@ -526,11 +533,12 @@ pub fn spawn_host_tool_dispatcher_with_media(
                             let _ = file_transfer::write_error_response(&mut send, "file transfer disabled on host").await;
                             return;
                         }
-                        file_transfer::handle_host_stream_with_perms(
+                        file_transfer::handle_host_stream_with_perms_paced(
                             send,
                             recv,
                             ctx.file_root.as_deref(),
                             ctx.session_perms.as_deref(),
+                            ctx.bulk_pacer.as_ref(),
                         )
                         .await
                     }

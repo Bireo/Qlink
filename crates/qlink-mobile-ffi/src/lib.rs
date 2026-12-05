@@ -217,6 +217,8 @@ struct ActiveSession {
     pending_challenge: Arc<Mutex<Option<qlink_proto::control::AuthChallenge>>>,
     live_cb: Arc<Mutex<Option<QlinkCallbacks>>>,
     live_conn: Arc<Mutex<Option<quinn::Connection>>>,
+    live_session_id: Arc<Mutex<Option<String>>>,
+    link_coord: Arc<Mutex<qlink_media::link_coordinator::LinkCoordinator>>,
     task: tokio::task::JoinHandle<()>,
     tx_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -593,8 +595,17 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
     let identity = client.identity.clone();
     let live_cb = Arc::new(Mutex::new(Some(callbacks)));
     let live_conn: Arc<Mutex<Option<quinn::Connection>>> = Arc::new(Mutex::new(None));
+    let live_session_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let link_coord = Arc::new(Mutex::new(
+        qlink_media::link_coordinator::LinkCoordinator::new(
+            qlink_media::link_coordinator::RouteBudgetKind::DirectP2p,
+            24_000,
+        ),
+    ));
     let task_cb = live_cb.clone();
     let task_conn = live_conn.clone();
+    let task_session_id = live_session_id.clone();
+    let task_link_coord = link_coord.clone();
     let task_event_cb = client.event_cb.clone();
     let task_assist_code = client.assist_code.clone();
     let task_video_caps = client.video_caps.clone();
@@ -669,7 +680,20 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             if let Ok(mut g) = task_conn.lock() {
                 *g = Some(session.conn.clone());
             }
+            if let Ok(mut g) = task_session_id.lock() {
+                *g = Some(session.session_id.clone());
+            }
             let route = session.path.route;
+            if let Ok(mut coord) = task_link_coord.lock() {
+                let b_route = if route.is_lan() {
+                    qlink_media::link_coordinator::RouteBudgetKind::LanDirect
+                } else if route.is_relay() {
+                    qlink_media::link_coordinator::RouteBudgetKind::RelayBackup
+                } else {
+                    qlink_media::link_coordinator::RouteBudgetKind::DirectP2p
+                };
+                coord.set_route(b_route);
+            }
             let connected_route_label = if effective_relay_assist && !route.is_relay() {
                 format!("{} (中转辅助)", route.label())
             } else {
@@ -1135,6 +1159,17 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                     }
                                 }
                             });
+                            if let Ok(mut coord) = task_link_coord.lock() {
+                                let kbps_u32 = kbps.max(0.0).round() as u32;
+                                let est_bw = if route.is_lan() {
+                                    kbps_u32.saturating_mul(3).max(80_000)
+                                } else if route.is_relay() {
+                                    kbps_u32.saturating_add(2_000)
+                                } else {
+                                    kbps_u32.saturating_mul(2).max(20_000)
+                                };
+                                coord.update(est_bw, kbps_u32, f64::from(rtt_ms), Instant::now());
+                            }
                             emit_event_json(&task_event_cb, &serde_json::json!({
                                 "type": "telemetry_ex",
                                 "rtt_ms": rtt_ms,
@@ -1181,6 +1216,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             if let Ok(mut g) = task_conn.lock() {
                 *g = None;
             }
+            if let Ok(mut g) = task_session_id.lock() {
+                *g = None;
+            }
             session.close();
 
             if user_disconnected.load(std::sync::atomic::Ordering::Acquire)
@@ -1206,6 +1244,8 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             pending_challenge,
             live_cb,
             live_conn,
+            live_session_id,
+            link_coord,
             task,
             tx_task: None,
         })
@@ -1541,22 +1581,28 @@ async fn resolve_file_conn(
     force_relay: bool,
 ) -> anyhow::Result<quinn::Connection> {
     let norm_target = canonical_device_id(target_device_id);
-    // 1. Reuse active live remote-desktop QUIC session if connected to the same target (0 ms!)
-    if let Ok(guard) = client.active.lock() {
-        if let Some(active) = guard.as_ref() {
-            if active.target_device_id == norm_target {
-                if let Ok(cg) = active.live_conn.lock() {
-                    if let Some(conn) = cg.as_ref() {
-                        if conn.close_reason().is_none() {
-                            return Ok(conn.clone());
-                        }
-                    }
-                }
+    // Extract active primary session metadata (for Ed25519-signed `BindBulk` + fallback).
+    let (active_primary_sid, fallback_live_conn) = client
+        .active
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            let active = guard.as_ref()?;
+            if active.target_device_id != norm_target {
+                return None;
             }
-        }
-    }
+            let sid = active.live_session_id.lock().ok().and_then(|g| g.clone());
+            let conn = active
+                .live_conn
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .filter(|c| c.close_reason().is_none());
+            Some((sid, conn))
+        })
+        .unwrap_or((None, None));
 
-    // 2. Reuse cached dedicated file-transfer QUIC session if still alive
+    // 1. Reuse cached dedicated `qlink-bulk/2` (Cubic) file-transfer QUIC session if still alive
     let mut cache = client.file_cache.lock().await;
     if let Some(cached) = cache.as_ref() {
         if cached.target_device_id == norm_target && cached.session.conn.close_reason().is_none() {
@@ -1564,11 +1610,12 @@ async fn resolve_file_conn(
         }
     }
 
-    // 3. Establish a fresh QUIC session for file transfer (honoring explicit force_relay & relay policy!)
+    // 2. Establish a fresh isolated `qlink-bulk/2` (Cubic, tools_only=true) session (zero Host capture!)
+    //    and send Ed25519-signed `BindBulk` AFTER Host auth completes so capability upgrade is deterministic.
     let allow_pure_relay = client
         .allow_pure_relay
         .load(std::sync::atomic::Ordering::Acquire);
-    let mut session = ViewerSession::connect_with_policy(
+    let mut session = match ViewerSession::connect_with_policy_ex(
         &client.identity,
         ViewerConnectOptions {
             hub_ws_url: hub_ws_url.to_string(),
@@ -1579,18 +1626,44 @@ async fn resolve_file_conn(
         },
         false,
         allow_pure_relay,
+        true,
     )
-    .await?;
+    .await
+    {
+        Ok(s) => s,
+        Err(bulk_err) => {
+            if let Some(live) = fallback_live_conn {
+                tracing::warn!(
+                    error = %bulk_err,
+                    "qlink-bulk/2 dial failed; falling back to active interactive QUIC session"
+                );
+                return Ok(live);
+            }
+            return Err(bulk_err);
+        }
+    };
 
     // The Host's first control message is deterministic: either `AuthChallenge` (code-gated
     // third-party assist) or the initial `HostStatus` snapshot (same-account / already allowed).
-    // Tool streams are only served after that point, so wait for it instead of a short guess,
-    // otherwise file listing hangs forever on an unanswered challenge.
+    // If a busy/minimal host does not service a second bulk peer within 2.5s and an active live
+    // connection already exists, gracefully fall back to `fallback_live_conn`.
     let preset_code = client.assist_code.lock().ok().and_then(|g| g.clone());
-    let first = tokio::time::timeout(Duration::from_secs(8), session.recv_control())
-        .await
-        .map_err(|_| anyhow::anyhow!("等待被控端响应超时，请确认对方在线且已开启被控"))?
-        .ok_or_else(|| anyhow::anyhow!("被控端已断开连接"))?;
+    let ctrl_wait = if fallback_live_conn.is_some() {
+        Duration::from_millis(2500)
+    } else {
+        Duration::from_secs(8)
+    };
+    let first = match tokio::time::timeout(ctrl_wait, session.recv_control()).await {
+        Ok(Some(msg)) => msg,
+        _ => {
+            session.conn.close(0u32.into(), b"bulk handshake fallback");
+            if let Some(live) = fallback_live_conn {
+                tracing::warn!("qlink-bulk/2 control handshake timed out; falling back to active interactive QUIC session");
+                return Ok(live);
+            }
+            anyhow::bail!("等待被控端响应超时，请确认对方在线且已开启被控");
+        }
+    };
     match first.payload {
         Some(ControlPayload::AuthChallenge(ch)) => {
             let Some(code) = preset_code.filter(|c| !c.trim().is_empty()) else {
@@ -1613,6 +1686,25 @@ async fn resolve_file_conn(
             anyhow::bail!("被控端拒绝连接: {}", st.auth_message);
         }
         _ => {}
+    }
+
+    // M3: Bind this `qlink-bulk/2` session to the active primary interactive session's capability
+    // epoch via Ed25519 signature and wait for the Host's `HostStatus` acknowledgement barrier.
+    if let Some(ref pid) = active_primary_sid {
+        if session.send_bind_bulk(&client.identity, pid).await.is_ok() {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, session.recv_control()).await {
+                    Ok(Some(msg)) => {
+                        if matches!(msg.payload, Some(ControlPayload::HostStatus(_))) {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
     }
 
     let conn = session.conn.clone();
@@ -1808,12 +1900,30 @@ pub unsafe extern "C" fn qlink_client_file_upload(
         return -1;
     };
 
+    let upload_pacer: Option<qlink_tools::BulkPaceFn> = client
+        .active
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            let active = guard.as_ref()?;
+            if active.target_device_id != canonical_device_id(&target) {
+                return None;
+            }
+            let coord = active.link_coord.clone();
+            Some(Arc::new(move |bytes: usize| {
+                coord
+                    .lock()
+                    .map(|mut c| c.bulk_pace_delay(bytes, Instant::now()))
+                    .unwrap_or(Duration::ZERO)
+            }) as qlink_tools::BulkPaceFn)
+        });
     let res = client.rt.block_on(async {
         let conn = resolve_file_conn(client, &hub, &target, force_relay).await?;
-        let report = match qlink_tools::file_transfer::upload_file_resumable(
+        let report = match qlink_tools::file_transfer::upload_file_resumable_paced(
             &conn,
             Path::new(&lpath),
             &rpath,
+            upload_pacer.as_ref(),
             |_, _| {},
         )
         .await

@@ -140,6 +140,42 @@ impl ViewerSession {
         Self::connect_with_policy_ex(identity, opts, relay_assist, allow_pure_relay, false).await
     }
 
+    /// Sends an Ed25519-signed `BindBulk` binding this `qlink-bulk/2` connection to an active
+    /// primary interactive session's capability epoch on the Host (M3).
+    pub async fn send_bind_bulk(
+        &self,
+        identity: &DeviceIdentity,
+        primary_session_id: &str,
+    ) -> Result<()> {
+        let mut nonce = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
+        let msg = qlink_net::identity::canonical_bind_bulk_message(primary_session_id, &nonce);
+        let sig = identity.sign(&msg);
+        self.send_control(ControlPayload::BindBulk(qlink_proto::control::BindBulk {
+            session_id: primary_session_id.to_string(),
+            nonce: nonce.to_vec(),
+            ed25519_sig: sig.to_vec(),
+            ts_ms: now_ms(),
+        }))
+        .await
+    }
+
+    /// Opens an isolated `qlink-bulk/2` (Cubic) bulk/tools connection (`tools_only = true`) and,
+    /// when `primary_session_id` is supplied, immediately binds it via Ed25519-signed `BindBulk`.
+    pub async fn connect_bulk_bound(
+        identity: &DeviceIdentity,
+        opts: ViewerConnectOptions,
+        allow_pure_relay: bool,
+        primary_session_id: Option<&str>,
+    ) -> Result<Self> {
+        let session =
+            Self::connect_with_policy_ex(identity, opts, false, allow_pure_relay, true).await?;
+        if let Some(pid) = primary_session_id.filter(|s| !s.is_empty()) {
+            session.send_bind_bulk(identity, pid).await?;
+        }
+        Ok(session)
+    }
+
     /// Same as [`Self::connect_with_policy`], plus `tools_only` for the Desktop file-transfer
     /// worker: negotiates the `qlink-file/1` ALPN, never installs a media pipeline, and lets the
     /// Host join it as a non-controlling tools session alongside an active remote desktop.
@@ -738,8 +774,14 @@ impl ViewerSession {
         let dg_ext_local_drops = external_local_drops.clone();
         tokio::spawn(async move {
             // File-transfer workers install no media pipeline: no FEC reassembly, no IDR
-            // requests, no blackhole watchdog. The QUIC connection solely carries tool streams.
+            // requests, no blackhole watchdog. Flush QUIC Stream 0 with a no-op ControlMessage
+            // (QUIC streams are lazy until the first byte is written) so the Host accepts Stream 0 immediately.
             if tools_only {
+                let _ = fb_tx.try_send(ControlMessage {
+                    seq: 0,
+                    ts_ms: now_ms(),
+                    payload: None,
+                });
                 return;
             }
             let mut decoder = FecDecoder::new();
