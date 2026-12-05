@@ -7,6 +7,7 @@ pub mod audio;
 pub mod audio_jitter;
 pub mod fec;
 pub mod governor;
+pub mod metrics;
 pub mod pacer;
 pub mod pipeline;
 pub mod telemetry;

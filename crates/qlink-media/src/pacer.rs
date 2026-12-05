@@ -330,6 +330,20 @@ impl MicroPacer {
                     st.paced_queue.retain(|s| s.is_keyframe);
                     let evicted = before.saturating_sub(st.paced_queue.len());
                     st.stats.dropped_queue_overflow += evicted as u64;
+                    if evicted > 0 {
+                        crate::metrics::emit_decision_trace(
+                            crate::metrics::ControllerSource::MicroPacer,
+                            crate::metrics::DecisionParam::PacerFrameDropped,
+                            before as f64,
+                            st.paced_queue.len() as f64,
+                            "keyframe_evict_stale_pframes",
+                            crate::metrics::DecisionContext {
+                                rtt_ms,
+                                queued_bytes: evicted,
+                                ..Default::default()
+                            },
+                        );
+                    }
                 }
 
                 // Bound queue depth: drop oldest non-keyframe shards on extreme overload.
@@ -355,6 +369,19 @@ impl MicroPacer {
                     // and inflate tail latency behind an in-flight IDR.
                     if !is_keyframe && st.paced_queue.len() + shards.len() > MAX_PACED_QUEUE_SHARDS {
                         st.stats.dropped_queue_overflow += shards.len() as u64;
+                        crate::metrics::emit_decision_trace(
+                            crate::metrics::ControllerSource::MicroPacer,
+                            crate::metrics::DecisionParam::PacerFrameDropped,
+                            st.paced_queue.len() as f64,
+                            shards.len() as f64,
+                            "pacer_queue_overflow_drop_incoming",
+                            crate::metrics::DecisionContext {
+                                rtt_ms,
+                                queued_bytes: st.paced_queue.len(),
+                                backlog_limit: MAX_PACED_QUEUE_SHARDS,
+                                ..Default::default()
+                            },
+                        );
                         cv.notify_one();
                         return;
                     }
@@ -415,6 +442,17 @@ impl MicroPacer {
         let shards = st.retransmit_ring.lookup_nack(&nack, now);
         let count = shards.len();
         if count > 0 {
+            crate::metrics::emit_decision_trace(
+                crate::metrics::ControllerSource::MicroPacer,
+                crate::metrics::DecisionParam::NackPreempted,
+                0.0,
+                count as f64,
+                "nack_shard_preemption",
+                crate::metrics::DecisionContext {
+                    queued_bytes: st.high_prio_nack.len(),
+                    ..Default::default()
+                },
+            );
             for s in shards {
                 st.high_prio_nack.push_back(s);
             }

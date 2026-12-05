@@ -171,6 +171,14 @@ impl ViewerSession {
                             || msg.contains("QUIC handshake")
                             || msg.contains("signaling"));
                     if retryable {
+                        qlink_media::metrics::emit_decision_trace(
+                            qlink_media::metrics::ControllerSource::Reconnect,
+                            qlink_media::metrics::DecisionParam::ReconnectTriggered,
+                            attempt as f64,
+                            (attempt + 1) as f64,
+                            "transient_connect_retry",
+                            qlink_media::metrics::DecisionContext::default(),
+                        );
                         tracing::warn!(attempt = attempt + 1, error = %msg, "Transient connect failure; retrying once with relay-assist in 350ms");
                         last_err = Some(e);
                         tokio::time::sleep(Duration::from_millis(350)).await;
@@ -860,6 +868,14 @@ impl ViewerSession {
                                 let _ = dg_mux.register_with_relay(relay.server_addr, relay.session_token).await;
                             }
                             MigrationAction::TriggerMakeBeforeBreakReconnect { silent_ms } => {
+                                qlink_media::metrics::emit_decision_trace(
+                                    qlink_media::metrics::ControllerSource::Reconnect,
+                                    qlink_media::metrics::DecisionParam::ReconnectTriggered,
+                                    0.0,
+                                    silent_ms as f64,
+                                    "path_silence_blackhole",
+                                    qlink_media::metrics::DecisionContext::default(),
+                                );
                                 tracing::warn!(
                                     silent_ms,
                                     "Sustained >3s path silence (network switch / blackhole): closing stale QUIC socket to trigger immediate auto-reconnect"

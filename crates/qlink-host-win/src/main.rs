@@ -1238,9 +1238,35 @@ async fn serve_peer(
             let age = ready.completed_at.elapsed();
             if !ready.keyframe && age > Duration::from_millis(90) {
                 dropping = true;
+                qlink_media::metrics::emit_decision_trace(
+                    qlink_media::metrics::ControllerSource::BacklogGate,
+                    qlink_media::metrics::DecisionParam::FrameDropped,
+                    0.0,
+                    age.as_secs_f64() * 1000.0,
+                    "stale_encode_queue_age_gt_90ms",
+                    qlink_media::metrics::DecisionContext {
+                        rtt_ms: video_sender.rtt_ms(),
+                        queued_bytes: video_sender.queued_bytes(),
+                        backlog_limit: video_sender.backlog_limit(),
+                        ..Default::default()
+                    },
+                );
                 if last_backlog_idr.elapsed() >= Duration::from_millis(600) {
                     last_backlog_idr = Instant::now();
                     video_idr.store(true, Ordering::Release);
+                    qlink_media::metrics::emit_decision_trace(
+                        qlink_media::metrics::ControllerSource::IdrLimiter,
+                        qlink_media::metrics::DecisionParam::IdrRequested,
+                        0.0,
+                        1.0,
+                        "stale_queue_age_idr",
+                        qlink_media::metrics::DecisionContext {
+                            rtt_ms: video_sender.rtt_ms(),
+                            queued_bytes: video_sender.queued_bytes(),
+                            backlog_limit: video_sender.backlog_limit(),
+                            ..Default::default()
+                        },
+                    );
                 }
                 continue;
             }
@@ -1260,6 +1286,19 @@ async fn serve_peer(
                 if next_br < cur_br {
                     video_target_bitrate.store(next_br, Ordering::Relaxed);
                     video_sender.set_rate_hints(next_br, video_target_fps.load(Ordering::Relaxed));
+                    qlink_media::metrics::emit_decision_trace(
+                        qlink_media::metrics::ControllerSource::BacklogGate,
+                        qlink_media::metrics::DecisionParam::BitrateKbps,
+                        f64::from(cur_br),
+                        f64::from(next_br),
+                        "video_tx_fast_rtt_gt_300ms_backoff",
+                        qlink_media::metrics::DecisionContext {
+                            rtt_ms: video_sender.rtt_ms(),
+                            queued_bytes: video_sender.queued_bytes(),
+                            backlog_limit: video_sender.backlog_limit(),
+                            ..Default::default()
+                        },
+                    );
                 }
             }
             let meta = FrameMeta {
@@ -1294,6 +1333,19 @@ async fn serve_peer(
                     if last_backlog_idr.elapsed() >= idr_cd {
                         last_backlog_idr = Instant::now();
                         video_idr.store(true, Ordering::Release);
+                        qlink_media::metrics::emit_decision_trace(
+                            qlink_media::metrics::ControllerSource::IdrLimiter,
+                            qlink_media::metrics::DecisionParam::IdrRequested,
+                            0.0,
+                            idr_cd.as_millis() as f64,
+                            "backlog_drop_idr",
+                            qlink_media::metrics::DecisionContext {
+                                rtt_ms: video_sender.rtt_ms(),
+                                queued_bytes: video_sender.queued_bytes(),
+                                backlog_limit: video_sender.backlog_limit(),
+                                ..Default::default()
+                            },
+                        );
                     }
                     // Immediately cut bitrate by 25% when send backlog drops >= 3 frames so the
                     // pipe drains in <200ms without waiting for delayed Viewer Telemetry!
@@ -1309,6 +1361,19 @@ async fn serve_peer(
                         if next_br < cur_br {
                             video_target_bitrate.store(next_br, Ordering::Relaxed);
                             video_sender.set_rate_hints(next_br, video_target_fps.load(Ordering::Relaxed));
+                            qlink_media::metrics::emit_decision_trace(
+                                qlink_media::metrics::ControllerSource::BacklogGate,
+                                qlink_media::metrics::DecisionParam::BitrateKbps,
+                                f64::from(cur_br),
+                                f64::from(next_br),
+                                "video_tx_backlog_streak_backoff",
+                                qlink_media::metrics::DecisionContext {
+                                    rtt_ms: video_sender.rtt_ms(),
+                                    queued_bytes: video_sender.queued_bytes(),
+                                    backlog_limit: video_sender.backlog_limit(),
+                                    ..Default::default()
+                                },
+                            );
                         }
                     }
                 }
@@ -1943,6 +2008,17 @@ async fn serve_peer(
                         if last_client_idr_req.elapsed() >= Duration::from_millis(120) {
                             last_client_idr_req = Instant::now();
                             force_idr_flag.store(true, Ordering::Release);
+                            qlink_media::metrics::emit_decision_trace(
+                                qlink_media::metrics::ControllerSource::IdrLimiter,
+                                qlink_media::metrics::DecisionParam::IdrRequested,
+                                0.0,
+                                1.0,
+                                "viewer_request_idr",
+                                qlink_media::metrics::DecisionContext {
+                                    rtt_ms: peer.rtt_ms(),
+                                    ..Default::default()
+                                },
+                            );
                         }
                     }
                     Some(ControlPayload::Telemetry(t)) => {
@@ -1984,6 +2060,22 @@ async fn serve_peer(
                             if is_auto_q || allow_manual_adapt {
                                 target_bitrate.store(clamped, Ordering::Relaxed);
                                 video_sender_ctrl.set_rate_hints(clamped, cur_fps);
+                                qlink_media::metrics::emit_decision_trace(
+                                    qlink_media::metrics::ControllerSource::Governor,
+                                    qlink_media::metrics::DecisionParam::BitrateKbps,
+                                    f64::from(cur_br),
+                                    f64::from(clamped),
+                                    if is_auto_q {
+                                        "telemetry_governor_auto_bitrate"
+                                    } else {
+                                        "telemetry_governor_manual_guard_bitrate"
+                                    },
+                                    qlink_media::metrics::DecisionContext {
+                                        rtt_ms: effective_rtt_ms,
+                                        loss_percent: t.loss_percent,
+                                        ..Default::default()
+                                    },
+                                );
                             }
                         }
                         // Apply the Governor's FPS decision. Without this, the FPS ladder is dead code:
@@ -2014,6 +2106,18 @@ async fn serve_peer(
                                 video_sender_ctrl.set_rate_hints(
                                     target_bitrate.load(Ordering::Relaxed),
                                     next_fps,
+                                );
+                                qlink_media::metrics::emit_decision_trace(
+                                    qlink_media::metrics::ControllerSource::Governor,
+                                    qlink_media::metrics::DecisionParam::TargetFps,
+                                    f64::from(cur_fps),
+                                    f64::from(next_fps),
+                                    "telemetry_governor_fps_step",
+                                    qlink_media::metrics::DecisionContext {
+                                        rtt_ms: effective_rtt_ms,
+                                        loss_percent: t.loss_percent,
+                                        ..Default::default()
+                                    },
                                 );
                                 if stepping_up {
                                     last_fps_step = Instant::now();

@@ -266,6 +266,23 @@ impl HostVideoSender {
         // above 48 KiB (160-384 KiB on P2P) so 1080p/1440p recovery IDRs never permanently deadlock!
         let keyframe_limit = compute_keyframe_backlog_limit(self.route, self.hotspot_link, limit);
         if (!meta.keyframe && queued > limit) || (meta.keyframe && queued > keyframe_limit) {
+            qlink_media::metrics::emit_decision_trace(
+                qlink_media::metrics::ControllerSource::BacklogGate,
+                qlink_media::metrics::DecisionParam::FrameDropped,
+                if meta.keyframe { 1.0 } else { 0.0 },
+                queued as f64,
+                if meta.keyframe {
+                    "keyframe_backlog_exceeded"
+                } else {
+                    "pframe_backlog_exceeded"
+                },
+                qlink_media::metrics::DecisionContext {
+                    rtt_ms: self.rtt_ms(),
+                    queued_bytes: queued,
+                    backlog_limit: if meta.keyframe { keyframe_limit } else { limit },
+                    ..Default::default()
+                },
+            );
             return Ok(0);
         }
         let base_ratio = *self.fec_ratio.lock().unwrap_or_else(|e| e.into_inner());
@@ -356,6 +373,19 @@ impl HostVideoSender {
             if let Ok(mut g) = self.last_idr_state.lock() {
                 *g = Some((Instant::now(), wire_bytes));
             }
+            qlink_media::metrics::emit_decision_trace(
+                qlink_media::metrics::ControllerSource::IdrLimiter,
+                qlink_media::metrics::DecisionParam::IdrEmitted,
+                0.0,
+                wire_bytes as f64,
+                "idr_sent_paced",
+                qlink_media::metrics::DecisionContext {
+                    rtt_ms,
+                    queued_bytes: queued,
+                    backlog_limit: keyframe_limit,
+                    ..Default::default()
+                },
+            );
         }
         Ok(count)
     }
@@ -408,6 +438,17 @@ impl HostPeer {
         if let Ok(mut g) = self.governor.lock() {
             g.on_path_switched(is_lan, is_direct);
         }
+        qlink_media::metrics::emit_decision_trace(
+            qlink_media::metrics::ControllerSource::PathMigration,
+            qlink_media::metrics::DecisionParam::PathSwitched,
+            if is_lan { 0.0 } else if is_direct { 1.0 } else { 2.0 },
+            self.rtt_ms(),
+            "host_peer_on_path_switched",
+            qlink_media::metrics::DecisionContext {
+                rtt_ms: self.rtt_ms(),
+                ..Default::default()
+            },
+        );
     }
 
     /// Elapsed duration since this HostPeer session was established.
@@ -651,7 +692,39 @@ impl HostPeer {
             Instant::now(),
         );
         drop(g);
-        *self.fec_ratio.lock().unwrap_or_else(|e| e.into_inner()) = decision.fec_parity_ratio;
+        let prev_fec = {
+            let mut f = self.fec_ratio.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = *f;
+            *f = decision.fec_parity_ratio;
+            prev
+        };
+        let dec_ctx = qlink_media::metrics::DecisionContext {
+            rtt_ms: rtt_ms.unwrap_or(0.0),
+            loss_percent,
+            ..Default::default()
+        };
+        if (decision.fec_parity_ratio - prev_fec).abs() >= 0.005 {
+            qlink_media::metrics::emit_decision_trace(
+                qlink_media::metrics::ControllerSource::Governor,
+                qlink_media::metrics::DecisionParam::FecRatio,
+                f64::from(prev_fec),
+                f64::from(decision.fec_parity_ratio),
+                "governor_fec_update",
+                dec_ctx,
+            );
+        }
+        if let Some(next_kbps) = decision.bitrate_kbps {
+            if next_kbps != current_kbps {
+                qlink_media::metrics::emit_decision_trace(
+                    qlink_media::metrics::ControllerSource::Governor,
+                    qlink_media::metrics::DecisionParam::BitrateKbps,
+                    f64::from(current_kbps),
+                    f64::from(next_kbps),
+                    "governor_observe_bitrate",
+                    dec_ctx,
+                );
+            }
+        }
         decision
     }
 
@@ -1340,6 +1413,14 @@ async fn accept_peer_session(
                     if let Ok(mut g) = ctrl_gov.lock() {
                         g.on_path_switched(sw.route_kind == 0, sw.route_kind <= 2);
                     }
+                    qlink_media::metrics::emit_decision_trace(
+                        qlink_media::metrics::ControllerSource::PathMigration,
+                        qlink_media::metrics::DecisionParam::PathSwitched,
+                        f64::from(sw.route_kind),
+                        f64::from(sw.overlap_ms),
+                        "switch_path_control_msg",
+                        qlink_media::metrics::DecisionContext::default(),
+                    );
                     tracing::info!(
                         epoch = sw.epoch,
                         peer = %peer_addr,
