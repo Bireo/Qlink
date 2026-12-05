@@ -95,7 +95,7 @@ object AppUpdater {
         return runCatching {
             @Suppress("DEPRECATION")
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "1.1.10"
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "1.1.11"
     }
 
     fun parseManifestJson(text: String, baseHttp: String): UpdateManifest? {
