@@ -257,12 +257,13 @@ mod win_privacy {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
         GetSystemMetrics, GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW,
-        SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, TranslateMessage, GWLP_USERDATA, HWND_TOPMOST, LWA_ALPHA, MSG,
-        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        SWP_NOACTIVATE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_DESTROY,
-        WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_HOTKEY, WM_PAINT, WNDCLASSW, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        SendMessageW, SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA, HWND_BROADCAST, HWND_TOPMOST,
+        LWA_ALPHA, MSG, SC_MONITORPOWER, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_APP,
+        WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_HOTKEY, WM_PAINT, WM_SYSCOMMAND,
+        WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     const HOTKEY_EMERGENCY_EXIT: i32 = 0x514C; // "QL" Ctrl+Alt+Shift+P
@@ -535,6 +536,23 @@ mod win_privacy {
             // Critical: Exclude this privacy curtain from DXGI/WGC screen capture so remote Viewer
             // continues seeing the real desktop with zero blackout!
             let affinity_ok = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok();
+            if !affinity_ok {
+                // Fail-safe: NEVER display an opaque curtain that DXGI would capture (blinding Viewer).
+                // Tear down the overlay and fall back to hardware monitor power-off (`SC_MONITORPOWER`).
+                tracing::warn!(
+                    "WDA_EXCLUDEFROMCAPTURE rejected by OS/driver; aborting curtain to avoid remote blackout and falling back to monitor power-off"
+                );
+                let _ = DestroyWindow(hwnd);
+                let _ = SendMessageW(
+                    HWND_BROADCAST,
+                    WM_SYSCOMMAND,
+                    WPARAM(SC_MONITORPOWER as usize),
+                    LPARAM(2),
+                );
+                active_flag.store(false, Ordering::Release);
+                let _ = ready_tx.send(0);
+                return;
+            }
             // Global emergency dismiss hotkeys: Ctrl + Alt + Shift + P AND Ctrl + Alt + P
             let _ = RegisterHotKey(
                 hwnd,

@@ -326,6 +326,11 @@ pub async fn start_hub_with_security(
             .route("/api/auth/me", get(me_handler))
             .route("/api/auth/refresh", post(refresh_token_handler))
             .route("/api/auth/logout-all", post(logout_all_handler))
+            .route("/api/account/sessions", get(list_sessions_handler))
+            .route("/api/account/sessions/{sid}", delete(revoke_session_handler))
+            .route("/api/account/2fa/setup", post(totp_setup_handler))
+            .route("/api/account/2fa/confirm", post(totp_confirm_handler))
+            .route("/api/account/2fa/disable", post(totp_disable_handler))
             .route("/api/auth/qr/create", post(qr_create_handler))
             .route("/api/auth/qr/status", get(qr_status_handler))
             .route("/api/auth/qr/scan", post(qr_scan_handler))
@@ -1132,6 +1137,13 @@ async fn qr_cancel_handler(
 struct LoginReq {
     username: String,
     password: String,
+    #[serde(default)]
+    totp_code: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TotpCodeReq {
+    code: String,
 }
 
 async fn login_handler(
@@ -1144,7 +1156,10 @@ async fn login_handler(
     if let Err(err) = check_captcha_gate(&state, ip, "/api/auth/login", &headers, false) {
         return err;
     }
-    match state.accounts.login(&req.username, &req.password) {
+    match state
+        .accounts
+        .login_with_totp(&req.username, &req.password, req.totp_code.as_deref())
+    {
         Ok((token, user)) => (
             StatusCode::OK,
             Json(serde_json::json!({ "token": token, "user": user })),
@@ -1158,6 +1173,75 @@ async fn login_handler(
                 Json(serde_json::json!({ "error": e.to_string() })),
             )
         }
+    }
+}
+
+async fn list_sessions_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(user) = extract_bearer(&headers).and_then(|t| state.accounts.verify_token(t)) else {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "未登录或登录已过期" })));
+    };
+    let sessions = state.accounts.list_sessions(&user.id);
+    (StatusCode::OK, Json(serde_json::json!({ "sessions": sessions })))
+}
+
+async fn revoke_session_handler(
+    State(state): State<Arc<HubState>>,
+    Path(sid): Path<String>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(user) = extract_bearer(&headers).and_then(|t| state.accounts.verify_token(t)) else {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "未登录或登录已过期" })));
+    };
+    match state.accounts.revoke_session(&user.id, &sid) {
+        Ok(revoked) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "revoked": revoked }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn totp_setup_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(user) = extract_bearer(&headers).and_then(|t| state.accounts.verify_token(t)) else {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "未登录或登录已过期" })));
+    };
+    match state.accounts.setup_totp(&user.id) {
+        Ok((secret_b32, otpauth_uri)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "secret": secret_b32, "otpauth_uri": otpauth_uri })),
+        ),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn totp_confirm_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<TotpCodeReq>,
+) -> impl IntoResponse {
+    let Some(user) = extract_bearer(&headers).and_then(|t| state.accounts.verify_token(t)) else {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "未登录或登录已过期" })));
+    };
+    match state.accounts.confirm_totp(&user.id, &req.code) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "totp_enabled": true }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn totp_disable_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<TotpCodeReq>,
+) -> impl IntoResponse {
+    let Some(user) = extract_bearer(&headers).and_then(|t| state.accounts.verify_token(t)) else {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "未登录或登录已过期" })));
+    };
+    match state.accounts.disable_totp(&user.id, &req.code) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "totp_enabled": false }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))),
     }
 }
 

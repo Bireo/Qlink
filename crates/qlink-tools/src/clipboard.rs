@@ -10,12 +10,40 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Max synced clipboard text payload (1 MiB).
 pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 
+/// Directional sync policy for clipboard isolation (v2.0 M1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardDirection {
+    Bidirectional,
+    SendOnly,
+    ReceiveOnly,
+    Disabled,
+}
+
+/// Detects high-risk credential patterns (private keys, JWTs, API tokens) so UI can warn before syncing.
+pub fn contains_sensitive_hint(text: &str) -> bool {
+    let t = text.trim();
+    if t.contains("-----BEGIN ") && t.contains("PRIVATE KEY-----") {
+        return true;
+    }
+    if t.starts_with("sk-") && t.len() >= 24 && !t.contains(char::is_whitespace) {
+        return true;
+    }
+    if t.starts_with("AKIA") && t.len() == 20 && t.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return true;
+    }
+    if t.starts_with("eyJ") && t.matches('.').count() == 2 && t.len() >= 40 && !t.contains(char::is_whitespace) {
+        return true;
+    }
+    false
+}
+
 /// Stateful anti-echo tracker shared by both Host and Viewer clipboard sync loops.
 pub struct ClipboardTracker {
     device_id: String,
     last_hash: Option<[u8; 32]>,
     last_seq_num: u32,
     out_seq: AtomicU64,
+    direction: ClipboardDirection,
 }
 
 impl ClipboardTracker {
@@ -25,7 +53,16 @@ impl ClipboardTracker {
             last_hash: None,
             last_seq_num: os_clipboard_sequence(),
             out_seq: AtomicU64::new(1),
+            direction: ClipboardDirection::Bidirectional,
         }
+    }
+
+    pub fn set_direction(&mut self, dir: ClipboardDirection) {
+        self.direction = dir;
+    }
+
+    pub fn direction(&self) -> ClipboardDirection {
+        self.direction
     }
 
     /// Polls the OS clipboard; returns `Some(ClipboardSync)` ONLY when local clipboard text
@@ -43,6 +80,12 @@ impl ClipboardTracker {
 
     /// Pure logic entrypoint (also unit-testable without touching the real OS clipboard).
     pub fn on_local_text(&mut self, text: String) -> Option<ClipboardSync> {
+        if matches!(
+            self.direction,
+            ClipboardDirection::ReceiveOnly | ClipboardDirection::Disabled
+        ) {
+            return None;
+        }
         if text.is_empty() || text.len() > MAX_CLIPBOARD_BYTES {
             return None;
         }
@@ -60,6 +103,12 @@ impl ClipboardTracker {
 
     /// Applies an incoming `ClipboardSync` from the remote peer, returning `true` if applied.
     pub fn apply_remote(&mut self, msg: &ClipboardSync) -> bool {
+        if matches!(
+            self.direction,
+            ClipboardDirection::SendOnly | ClipboardDirection::Disabled
+        ) {
+            return false;
+        }
         if msg.source_id == self.device_id || msg.text.is_empty() || msg.text.len() > MAX_CLIPBOARD_BYTES {
             return false;
         }
@@ -75,6 +124,12 @@ impl ClipboardTracker {
 
     /// Pure-logic variant for unit tests (updates dedup hash without touching host OS clipboard).
     pub fn accept_remote_dry_run(&mut self, msg: &ClipboardSync) -> bool {
+        if matches!(
+            self.direction,
+            ClipboardDirection::SendOnly | ClipboardDirection::Disabled
+        ) {
+            return false;
+        }
         if msg.source_id == self.device_id || msg.text.is_empty() || msg.text.len() > MAX_CLIPBOARD_BYTES {
             return false;
         }
@@ -236,5 +291,15 @@ mod tests {
         let reply = host.on_local_text("updated on host".into()).unwrap();
         assert_eq!(reply.source_id, "QL-HOST");
         assert!(viewer.accept_remote_dry_run(&reply));
+
+        // Directional isolation + sensitive credential hint detection
+        viewer.set_direction(ClipboardDirection::ReceiveOnly);
+        assert!(viewer.on_local_text("blocked outbound".into()).is_none());
+        host.set_direction(ClipboardDirection::SendOnly);
+        assert!(!host.accept_remote_dry_run(&msg));
+
+        assert!(contains_sensitive_hint("-----BEGIN OPENSSH PRIVATE KEY-----\nabc"));
+        assert!(contains_sensitive_hint("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!contains_sensitive_hint("regular meeting notes 2026"));
     }
 }

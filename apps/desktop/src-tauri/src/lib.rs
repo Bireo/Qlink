@@ -3053,6 +3053,9 @@ fn commit_and_launch_update(
     file_name: String,
     expected_sha256: Option<String>,
     dark: Option<bool>,
+    manifest_version: Option<String>,
+    manifest_min_version: Option<String>,
+    manifest_sig_hex: Option<String>,
 ) -> Result<(), String> {
     use sha2::{Digest as _, Sha256};
     if !file_name.starts_with("Qlink_")
@@ -3069,16 +3072,59 @@ fn commit_and_launch_update(
         let _ = std::fs::remove_file(&target);
         return Err("下载的安装包不完整，请重试".into());
     }
+    let actual_sha = hex::encode(Sha256::digest(&bytes));
     if let Some(exp) = expected_sha256
         .as_deref()
         .map(str::trim)
         .filter(|s| s.len() == 64)
     {
-        let actual = hex::encode(Sha256::digest(&bytes));
-        if !actual.eq_ignore_ascii_case(exp) {
+        if !actual_sha.eq_ignore_ascii_case(exp) {
             let _ = std::fs::remove_file(&target);
             return Err("安装包 SHA-256 校验失败，已中止更新".into());
         }
+    }
+    // v2.0 Supply-Chain Gate: verify offline Ed25519 root signature whenever root pubkey is configured.
+    if let Ok(pk_hex) = std::env::var("QLINK_UPDATE_ROOT_PUBKEY") {
+        let pk_bytes = hex::decode(pk_hex.trim())
+            .ok()
+            .and_then(|v| <[u8; 32]>::try_from(v).ok())
+            .ok_or_else(|| "更新根公钥配置无效".to_string())?;
+        let sig_hex = manifest_sig_hex
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                let _ = std::fs::remove_file(&target);
+                "更新清单缺少离线 Ed25519 签名，已拒绝执行".to_string()
+            })?;
+        let ver = manifest_version.as_deref().unwrap_or("");
+        let min_ver = manifest_min_version.as_deref().unwrap_or("2.0.0");
+        if !qlink_net::identity::verify_signed_update_manifest(
+            ver,
+            &file_name,
+            &actual_sha,
+            min_ver,
+            sig_hex,
+            &pk_bytes,
+        ) {
+            let _ = std::fs::remove_file(&target);
+            return Err("更新清单离线 Ed25519 签名验证失败，已删除可疑安装包".into());
+        }
+    }
+    // Record rollback marker alongside current binary so failed upgrades can recover cleanly.
+    if let Ok(exe_path) = std::env::current_exe() {
+        let rollback_meta = std::env::temp_dir()
+            .join("QlinkUpdates")
+            .join("rollback-slot.json");
+        let _ = std::fs::write(
+            &rollback_meta,
+            serde_json::json!({
+                "previous_exe": exe_path.to_string_lossy(),
+                "previous_version": env!("CARGO_PKG_VERSION"),
+                "target_installer": file_name,
+                "target_sha256": actual_sha,
+            })
+            .to_string(),
+        );
     }
 
     // Stop helper daemons & viewer windows so unified installer can overwrite cleanly without file locks

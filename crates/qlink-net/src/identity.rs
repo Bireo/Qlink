@@ -278,6 +278,43 @@ pub fn verify_ed25519(pubkey: &[u8], message: &[u8], signature: &[u8]) -> bool {
     vk.verify(message, &Signature::from_bytes(&sig_arr)).is_ok()
 }
 
+/// Canonical signing payload for offline-root-signed v2.0 update manifests.
+pub fn canonical_update_manifest_message(
+    version: &str,
+    file_name: &str,
+    sha256_hex: &str,
+    min_version: &str,
+) -> String {
+    format!(
+        "QLINK-UPDATE-V2\n{}\n{}\n{}\n{}",
+        version.trim(),
+        file_name.trim(),
+        sha256_hex.trim().to_ascii_lowercase(),
+        min_version.trim(),
+    )
+}
+
+/// Verifies an offline Ed25519 root signature over a release update manifest before executing
+/// any installer binary (prevents compromised update server or DNS MITM -> RCE).
+pub fn verify_signed_update_manifest(
+    version: &str,
+    file_name: &str,
+    actual_sha256_hex: &str,
+    min_version: &str,
+    signature_hex: &str,
+    root_pubkey_32: &[u8; 32],
+) -> bool {
+    let sha = actual_sha256_hex.trim();
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Ok(sig_bytes) = hex::decode(signature_hex.trim()) else {
+        return false;
+    };
+    let msg = canonical_update_manifest_message(version, file_name, sha, min_version);
+    verify_ed25519(root_pubkey_32, msg.as_bytes(), &sig_bytes)
+}
+
 /// Extracts the 32-byte raw Ed25519 public key from a DER X.509 certificate by finding the
 /// RFC 8410 Ed25519 SubjectPublicKeyInfo header (`30 2a 30 05 06 03 2b 65 70 03 21 00` + 32 bytes).
 pub fn extract_ed25519_pubkey_from_cert(cert_der: &[u8]) -> Option<[u8; 32]> {
@@ -526,5 +563,40 @@ mod tests {
         })
         .await
         .expect("ALPN negotiation test timed out");
+    }
+
+    #[test]
+    fn signed_update_manifest_rejects_tampering() {
+        let root = DeviceIdentity::generate();
+        let pk = root.public_key_bytes();
+        let sha = "a".repeat(64);
+        let msg = canonical_update_manifest_message("2.0.0", "Qlink_2.0.0_x64-setup.exe", &sha, "2.0.0");
+        let sig_hex = hex::encode(root.sign(msg.as_bytes()));
+        assert!(verify_signed_update_manifest(
+            "2.0.0",
+            "Qlink_2.0.0_x64-setup.exe",
+            &sha,
+            "2.0.0",
+            &sig_hex,
+            &pk
+        ));
+        // Tampered hash or version MUST fail
+        let bad_sha = "b".repeat(64);
+        assert!(!verify_signed_update_manifest(
+            "2.0.0",
+            "Qlink_2.0.0_x64-setup.exe",
+            &bad_sha,
+            "2.0.0",
+            &sig_hex,
+            &pk
+        ));
+        assert!(!verify_signed_update_manifest(
+            "2.0.1",
+            "Qlink_2.0.0_x64-setup.exe",
+            &sha,
+            "2.0.0",
+            &sig_hex,
+            &pk
+        ));
     }
 }

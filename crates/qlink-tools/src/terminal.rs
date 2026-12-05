@@ -12,12 +12,24 @@ use crate::STREAM_TERMINAL;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc};
 
 /// 256 KiB scrollback ring buffer per persistent terminal session.
 pub const SCROLLBACK_CAPACITY: usize = 256 * 1024;
+/// Maximum concurrent persistent terminal sessions per Host daemon.
+pub const MAX_TERMINAL_SESSIONS: usize = 8;
+/// Idle detached terminal session reclamation TTL (30 minutes).
+pub const TERMINAL_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 
 // Client -> Host opcodes
 const OP_ATTACH: u8 = 0x01;
@@ -74,6 +86,7 @@ impl ScrollbackRing {
         if data.len() >= self.cap {
             self.buf.clear();
             self.buf.extend(&data[data.len() - self.cap..]);
+            self.trim_leading_utf8_continuation();
             return;
         }
         let overflow = (self.buf.len() + data.len()).saturating_sub(self.cap);
@@ -81,6 +94,19 @@ impl ScrollbackRing {
             self.buf.pop_front();
         }
         self.buf.extend(data);
+        if overflow > 0 {
+            self.trim_leading_utf8_continuation();
+        }
+    }
+
+    /// Drops up to 3 orphaned UTF-8 continuation bytes (`10xxxxxx`) at the ring head so
+    /// replayed scrollback never starts mid-character with garbled replacement glyphs.
+    fn trim_leading_utf8_continuation(&mut self) {
+        let mut dropped = 0;
+        while dropped < 3 && self.buf.front().is_some_and(|&b| (b & 0xC0) == 0x80) {
+            self.buf.pop_front();
+            dropped += 1;
+        }
     }
 
     fn snapshot(&self) -> Vec<u8> {
@@ -100,12 +126,22 @@ struct TerminalSession {
     scrollback: Arc<Mutex<ScrollbackRing>>,
     output_tx: broadcast::Sender<Vec<u8>>,
     cmd_tx: std::sync::mpsc::Sender<PtyCommand>,
+    last_activity_secs: Arc<AtomicU64>,
+    attached_clients: Arc<AtomicUsize>,
 }
 
-/// Daemon-wide registry of persistent terminal sessions (survives Viewer disconnects).
-#[derive(Default)]
+/// Daemon-wide registry of persistent terminal sessions (survives Viewer disconnects),
+/// bounded by `max_sessions` (default 8) and `idle_ttl` (default 30 min) reclamation.
 pub struct TerminalRegistry {
     sessions: Mutex<HashMap<String, Arc<TerminalSession>>>,
+    max_sessions: usize,
+    idle_ttl_secs: u64,
+}
+
+impl Default for TerminalRegistry {
+    fn default() -> Self {
+        Self::with_limits(MAX_TERMINAL_SESSIONS, TERMINAL_IDLE_TTL)
+    }
 }
 
 impl TerminalRegistry {
@@ -113,8 +149,44 @@ impl TerminalRegistry {
         Self::default()
     }
 
+    pub fn with_limits(max_sessions: usize, idle_ttl: Duration) -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            max_sessions: max_sessions.max(1),
+            idle_ttl_secs: idle_ttl.as_secs().max(1),
+        }
+    }
+
+    /// Reclaims exited sessions and detached sessions idle longer than `idle_ttl_secs`.
+    pub fn evict_idle_and_dead(&self) -> usize {
+        self.evict_idle_and_dead_at(now_unix_secs())
+    }
+
+    fn evict_idle_and_dead_at(&self, now_secs: u64) -> usize {
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut to_remove = Vec::new();
+        for (sid, sess) in map.iter() {
+            let dead = !sess.alive.load(Ordering::Acquire);
+            let detached = sess.attached_clients.load(Ordering::Acquire) == 0;
+            let last = sess.last_activity_secs.load(Ordering::Acquire);
+            let idle_expired = detached && now_secs.saturating_sub(last) >= self.idle_ttl_secs;
+            if dead || idle_expired {
+                to_remove.push((sid.clone(), idle_expired));
+            }
+        }
+        let count = to_remove.len();
+        for (sid, kill_proc) in to_remove {
+            if let Some(sess) = map.remove(&sid) {
+                if kill_proc {
+                    let _ = sess.cmd_tx.send(PtyCommand::Kill);
+                }
+            }
+        }
+        count
+    }
+
     pub fn active_session_ids(&self) -> Vec<String> {
-        let map = self.sessions.lock().unwrap();
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         map.iter()
             .filter(|(_, s)| s.alive.load(Ordering::Acquire))
             .map(|(k, _)| k.clone())
@@ -128,12 +200,25 @@ impl TerminalRegistry {
         rows: u16,
         shell: Option<&str>,
     ) -> Result<(Arc<TerminalSession>, bool)> {
-        let mut map = self.sessions.lock().unwrap();
+        self.evict_idle_and_dead();
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = map.get(session_id) {
             if existing.alive.load(Ordering::Acquire) {
+                existing.last_activity_secs.store(now_unix_secs(), Ordering::Release);
                 let _ = existing.cmd_tx.send(PtyCommand::Resize(cols, rows));
                 return Ok((existing.clone(), true));
             }
+            map.remove(session_id);
+        }
+        let alive_count = map
+            .values()
+            .filter(|s| s.alive.load(Ordering::Acquire))
+            .count();
+        if alive_count >= self.max_sessions {
+            return Err(anyhow!(
+                "terminal session limit reached (max {})",
+                self.max_sessions
+            ));
         }
         let spawned = spawn_pty_session(cols, rows, shell)?;
         let arc = Arc::new(spawned);
@@ -226,6 +311,22 @@ pub async fn handle_host_stream_tracked(
             write_error_frame(&mut send, &format!("failed to start terminal: {e}")).await?;
             return Err(e);
         }
+    };
+    struct AttachedGuard {
+        attached_clients: Arc<AtomicUsize>,
+        last_activity_secs: Arc<AtomicU64>,
+    }
+    impl Drop for AttachedGuard {
+        fn drop(&mut self) {
+            self.last_activity_secs.store(now_unix_secs(), Ordering::Release);
+            self.attached_clients.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    session.attached_clients.fetch_add(1, Ordering::AcqRel);
+    session.last_activity_secs.store(now_unix_secs(), Ordering::Release);
+    let _attach_guard = AttachedGuard {
+        attached_clients: session.attached_clients.clone(),
+        last_activity_secs: session.last_activity_secs.clone(),
     };
     if let Some(ref slot) = attached_sid {
         if let Ok(mut g) = slot.lock() {
@@ -686,6 +787,8 @@ fn spawn_windows_conpty(cols: u16, rows: u16, shell: Option<&str>) -> Result<Ter
             scrollback,
             output_tx,
             cmd_tx,
+            last_activity_secs: Arc::new(AtomicU64::new(now_unix_secs())),
+            attached_clients: Arc::new(AtomicUsize::new(0)),
         })
     }
 }
@@ -768,6 +871,8 @@ fn spawn_piped_shell(shell: Option<&str>) -> Result<TerminalSession> {
         scrollback,
         output_tx,
         cmd_tx,
+        last_activity_secs: Arc::new(AtomicU64::new(now_unix_secs())),
+        attached_clients: Arc::new(AtomicUsize::new(0)),
     })
 }
 
@@ -776,7 +881,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scrollback_ring_retains_latest_256k_tail() {
+    fn scrollback_ring_retains_latest_256k_tail_and_utf8_boundary() {
         let mut ring = ScrollbackRing::new(16);
         ring.push(b"0123456789");
         ring.push(b"abcdefghij");
@@ -784,5 +889,12 @@ mod tests {
 
         ring.push(b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
         assert_eq!(ring.snapshot(), b"KLMNOPQRSTUVWXYZ");
+
+        // Multi-byte UTF-8 ("你好世界" = 12 bytes) sliced mid-codepoint must drop orphan continuation bytes
+        let mut u8_ring = ScrollbackRing::new(10);
+        u8_ring.push("你好世界".as_bytes());
+        let snap = u8_ring.snapshot();
+        assert!(std::str::from_utf8(&snap).is_ok(), "scrollback head must remain valid UTF-8");
+        assert_eq!(std::str::from_utf8(&snap).unwrap(), "好世界");
     }
 }

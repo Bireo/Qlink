@@ -11,9 +11,95 @@ use crate::STREAM_FILE_TRANSFER;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
+
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Returns a unique sibling staging path `<target>.qlink-part-<ts>-<seq>` so failed or
+/// revoked uploads never destroy an existing target file.
+fn make_staging_path(target: &Path) -> PathBuf {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = target
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("upload"));
+    name.push(format!(".qlink-part-{ts}-{seq}"));
+    target.with_file_name(name)
+}
+
+/// Atomically replaces `final_path` with `staging_path` after durable `sync_all`.
+pub async fn atomic_commit(staging_path: &Path, final_path: &Path) -> Result<()> {
+    let src = staging_path.to_path_buf();
+    let dst = final_path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows::core::PCWSTR;
+            use windows::Win32::Storage::FileSystem::{
+                MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+            };
+            let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+            let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+            unsafe {
+                MoveFileExW(
+                    PCWSTR(src_w.as_ptr()),
+                    PCWSTR(dst_w.as_ptr()),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            }
+            .with_context(|| format!("atomic MoveFileExW {:?} -> {:?}", src, dst))?;
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::rename(&src, &dst)
+                .with_context(|| format!("atomic rename {:?} -> {:?}", src, dst))?;
+            Ok(())
+        }
+    })
+    .await?
+}
+
+/// Checks whether the volume containing `dir` has enough free space for `required_bytes`.
+pub fn preflight_disk_space(dir: &Path, required_bytes: u64) -> Result<()> {
+    if required_bytes == 0 {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let check_dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let wide: Vec<u16> = check_dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut free_avail = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free_avail), None, None).is_ok()
+        };
+        if ok && free_avail < required_bytes {
+            return Err(anyhow!(
+                "insufficient disk space: need {required_bytes} bytes, available {free_avail} bytes"
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (dir, required_bytes);
+    }
+    Ok(())
+}
 
 const CHUNK_SIZE: usize = 64 * 1024;
 const MAX_JSON_HEADER_BYTES: usize = 4 * 1024 * 1024;
@@ -618,17 +704,31 @@ pub async fn handle_host_stream_with_perms(
                 if !parent.as_os_str().is_empty() {
                     let _ = fs::create_dir_all(parent).await;
                 }
+                if let Err(e) = preflight_disk_space(parent, data_bytes) {
+                    return write_error_response(&mut send, &e.to_string()).await;
+                }
             }
+            // v2.0 atomic commit: full/fresh uploads (offset==0 && truncate_if_zero) write into a
+            // sibling `.qlink-part-*` staging file and atomically rename ONLY after full transfer + fsync,
+            // guaranteeing an interrupted or revoked upload NEVER destroys the existing target file!
+            let use_staging = offset == 0 && truncate_if_zero;
+            let write_path = if use_staging {
+                make_staging_path(&target)
+            } else {
+                target.clone()
+            };
             let mut opts = OpenOptions::new();
             opts.create(true).write(true).read(true);
-            if offset == 0 && truncate_if_zero {
+            if use_staging {
                 opts.truncate(true);
             }
-            let mut file = match opts.open(&target).await {
+            let mut file = match opts.open(&write_path).await {
                 Ok(f) => f,
                 Err(e) => return write_error_response(&mut send, &format!("open for write failed: {e}")).await,
             };
-            file.seek(SeekFrom::Start(offset)).await?;
+            if offset > 0 {
+                file.seek(SeekFrom::Start(offset)).await?;
+            }
 
             write_json_frame(&mut send, &FileResponse::UploadReady { offset }).await?;
 
@@ -644,8 +744,8 @@ pub async fn handle_host_stream_with_perms(
                         "file_upload_revoked_mid_stream",
                     ) {
                         drop(file);
-                        if offset == 0 && truncate_if_zero {
-                            let _ = fs::remove_file(&target).await;
+                        if use_staging {
+                            let _ = fs::remove_file(&write_path).await;
                         }
                         return write_error_response(
                             &mut send,
@@ -657,29 +757,57 @@ pub async fn handle_host_stream_with_perms(
                 let want = (remaining as usize).min(buf.len());
                 let n = recv.read(&mut buf[..want]).await?.unwrap_or(0);
                 if n == 0 {
+                    drop(file);
+                    if use_staging {
+                        let _ = fs::remove_file(&write_path).await;
+                    }
                     return write_error_response(
                         &mut send,
                         &format!("unexpected EOF during upload ({written}/{data_bytes} bytes)"),
                     )
                     .await;
                 }
-                file.write_all(&buf[..n]).await?;
+                if let Err(e) = file.write_all(&buf[..n]).await {
+                    drop(file);
+                    if use_staging {
+                        let _ = fs::remove_file(&write_path).await;
+                    }
+                    return Err(e.into());
+                }
                 hasher.update(&buf[..n]);
                 remaining -= n as u64;
                 written += n as u64;
             }
             file.flush().await?;
-            let final_size = file.metadata().await?.len();
-
-            write_json_frame(
-                &mut send,
-                &FileResponse::UploadDone {
-                    written_bytes: written,
-                    final_size,
-                    blake3_hex: hasher.finalize().to_hex().to_string(),
-                },
-            )
-            .await?;
+            if use_staging {
+                file.sync_all().await?;
+                let final_size = file.metadata().await?.len();
+                drop(file);
+                if let Err(e) = atomic_commit(&write_path, &target).await {
+                    let _ = fs::remove_file(&write_path).await;
+                    return write_error_response(&mut send, &format!("atomic commit failed: {e}")).await;
+                }
+                write_json_frame(
+                    &mut send,
+                    &FileResponse::UploadDone {
+                        written_bytes: written,
+                        final_size,
+                        blake3_hex: hasher.finalize().to_hex().to_string(),
+                    },
+                )
+                .await?;
+            } else {
+                let final_size = file.metadata().await?.len();
+                write_json_frame(
+                    &mut send,
+                    &FileResponse::UploadDone {
+                        written_bytes: written,
+                        final_size,
+                        blake3_hex: hasher.finalize().to_hex().to_string(),
+                    },
+                )
+                .await?;
+            }
             let _ = send.finish();
         }
     }
@@ -994,5 +1122,25 @@ mod tests {
             root.join("sub").join("file.bin")
         );
         assert!(resolve_host_path("../../escape.txt", Some(root)).is_err());
+    }
+
+    #[tokio::test]
+    async fn atomic_commit_replaces_existing_file_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "qlink-atomic-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("important.dat");
+        std::fs::write(&target, b"ORIGINAL_DATA").unwrap();
+        let staging = super::make_staging_path(&target);
+        std::fs::write(&staging, b"NEW_VERIFIED_DATA").unwrap();
+        super::atomic_commit(&staging, &target).await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"NEW_VERIFIED_DATA");
+        assert!(!staging.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

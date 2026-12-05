@@ -72,6 +72,13 @@ pub struct AccountPublic {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AccountSessionInfo {
+    pub sid: String,
+    pub created_at_ms: u64,
+    pub exp_secs: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct AccountRecord {
     id: String,
     username: String,
@@ -97,6 +104,14 @@ struct AccountRecord {
     avatar: String,
     #[serde(default = "default_token_version")]
     token_version: u64,
+    #[serde(default)]
+    totp_secret_b32: Option<String>,
+    #[serde(default)]
+    totp_enabled: bool,
+    #[serde(default)]
+    active_sessions: Vec<AccountSessionInfo>,
+    #[serde(default)]
+    revoked_session_ids: Vec<String>,
     created_at_ms: u64,
 }
 
@@ -171,6 +186,8 @@ struct TokenClaims {
     u: String,
     #[serde(default = "default_token_version")]
     tv: u64,
+    #[serde(default)]
+    sid: String,
     exp: u64,
 }
 
@@ -317,6 +334,10 @@ impl AccountStore {
             bio: String::new(),
             avatar: String::new(),
             token_version: 1,
+            totp_secret_b32: None,
+            totp_enabled: false,
+            active_sessions: Vec::new(),
+            revoked_session_ids: Vec::new(),
             created_at_ms: now_ms(),
         };
 
@@ -432,6 +453,10 @@ impl AccountStore {
                     bio: String::new(),
                     avatar: String::new(),
                     token_version: 1,
+                    totp_secret_b32: None,
+                    totp_enabled: false,
+                    active_sessions: Vec::new(),
+                    revoked_session_ids: Vec::new(),
                     created_at_ms: now_ms(),
                 };
                 let public = rec.to_public();
@@ -527,6 +552,15 @@ impl AccountStore {
     }
 
     pub fn login(&self, raw_username: &str, password: &str) -> Result<(String, AccountPublic)> {
+        self.login_with_totp(raw_username, password, None)
+    }
+
+    pub fn login_with_totp(
+        &self,
+        raw_username: &str,
+        password: &str,
+        totp_code: Option<&str>,
+    ) -> Result<(String, AccountPublic)> {
         let username = normalize_username(raw_username)?;
         let now = now_secs();
         {
@@ -539,7 +573,7 @@ impl AccountStore {
             }
         }
 
-        let (matched_id, needs_upgrade, token, public) = {
+        let (matched_id, needs_upgrade, token, sid, exp_secs, public) = {
             let guard = self.state.read().unwrap();
             let Some(rec) = guard.accounts.values().find(|a| {
                 a.username == username
@@ -558,28 +592,53 @@ impl AccountStore {
                 self.record_login_failure(&username);
                 return Err(anyhow!("账号或密码错误"));
             }
+            if rec.totp_enabled {
+                let Some(secret_b32) = rec.totp_secret_b32.as_deref() else {
+                    return Err(anyhow!("账号 2FA 配置异常"));
+                };
+                let code = totp_code.map(str::trim).unwrap_or("");
+                if code.is_empty() {
+                    return Err(anyhow!("TOTP_REQUIRED: 请输入 6 位动态验证码"));
+                }
+                if !verify_totp_b32(secret_b32, code, now) {
+                    drop(guard);
+                    self.record_login_failure(&username);
+                    return Err(anyhow!("动态验证码不正确或已过期"));
+                }
+            }
             let secret = decode_secret(&guard.server_secret_hex);
-            let token = sign_token(&secret, &rec.id, &rec.username, rec.token_version.max(1));
-            (rec.id.clone(), legacy_upgrade, token, rec.to_public())
+            let (token, sid, exp_secs) =
+                sign_token_with_sid(&secret, &rec.id, &rec.username, rec.token_version.max(1));
+            (rec.id.clone(), legacy_upgrade, token, sid, exp_secs, rec.to_public())
         };
 
         // Reset failure counter on valid login
         self.login_failures.lock().unwrap().remove(&username);
 
-        // Transparently migrate legacy BLAKE3 hash -> Argon2id on successful login
-        if needs_upgrade {
-            if let Ok(phc) = hash_password_argon2id(password) {
-                {
-                    let mut guard = self.state.write().unwrap();
-                    if let Some(rec) = guard.accounts.get_mut(&matched_id) {
+        // Record active session & transparently migrate legacy BLAKE3 hash -> Argon2id
+        {
+            let mut guard = self.state.write().unwrap();
+            if let Some(rec) = guard.accounts.get_mut(&matched_id) {
+                rec.active_sessions.retain(|s| s.exp_secs > now);
+                rec.active_sessions.push(AccountSessionInfo {
+                    sid,
+                    created_at_ms: now_ms(),
+                    exp_secs,
+                });
+                if rec.active_sessions.len() > 32 {
+                    let excess = rec.active_sessions.len() - 32;
+                    rec.active_sessions.drain(0..excess);
+                }
+                if needs_upgrade {
+                    if let Ok(phc) = hash_password_argon2id(password) {
                         rec.password_phc = Some(phc);
                         rec.password_salt_hex.clear();
                         rec.password_hash_hex.clear();
                     }
                 }
-                let _ = self.flush_if_needed();
             }
         }
+        let _ = self.flush_if_needed();
 
         Ok((token, public))
     }
@@ -610,6 +669,9 @@ impl AccountStore {
         if claims.tv != rec.token_version.max(1) {
             return None;
         }
+        if !claims.sid.is_empty() && rec.revoked_session_ids.iter().any(|s| s == &claims.sid) {
+            return None;
+        }
         Some(rec.to_public())
     }
 
@@ -624,8 +686,120 @@ impl AccountStore {
         if claims.tv != rec.token_version.max(1) {
             return None;
         }
-        let fresh = sign_token(&secret, &rec.id, &rec.username, rec.token_version.max(1));
+        if !claims.sid.is_empty() && rec.revoked_session_ids.iter().any(|s| s == &claims.sid) {
+            return None;
+        }
+        let fresh = sign_token_preserving_sid(&secret, &rec.id, &rec.username, rec.token_version.max(1), &claims.sid);
         Some((fresh, rec.to_public()))
+    }
+
+    pub fn list_sessions(&self, account_id: &str) -> Vec<AccountSessionInfo> {
+        let now = now_secs();
+        let guard = self.state.read().unwrap();
+        guard
+            .accounts
+            .get(account_id)
+            .map(|r| {
+                r.active_sessions
+                    .iter()
+                    .filter(|s| s.exp_secs > now && !r.revoked_session_ids.contains(&s.sid))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn revoke_session(&self, account_id: &str, sid: &str) -> Result<bool> {
+        let sid_clean = sid.trim();
+        if sid_clean.is_empty() {
+            return Err(anyhow!("无效的会话 ID"));
+        }
+        let revoked = {
+            let mut guard = self.state.write().unwrap();
+            let rec = guard
+                .accounts
+                .get_mut(account_id)
+                .ok_or_else(|| anyhow!("账号不存在"))?;
+            let existed = rec.active_sessions.iter().any(|s| s.sid == sid_clean);
+            rec.active_sessions.retain(|s| s.sid != sid_clean);
+            if !rec.revoked_session_ids.iter().any(|s| s == sid_clean) {
+                rec.revoked_session_ids.push(sid_clean.to_string());
+                if rec.revoked_session_ids.len() > 128 {
+                    let excess = rec.revoked_session_ids.len() - 128;
+                    rec.revoked_session_ids.drain(0..excess);
+                }
+            }
+            existed
+        };
+        self.flush_if_needed()?;
+        Ok(revoked)
+    }
+
+    /// Generates a new RFC 6238 Base32 TOTP secret (not enforced until `confirm_totp` succeeds).
+    pub fn setup_totp(&self, account_id: &str) -> Result<(String, String)> {
+        let mut raw = [0u8; 20];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut raw);
+        let secret_b32 = data_encoding::BASE32_NOPAD.encode(&raw);
+        let uri = {
+            let mut guard = self.state.write().unwrap();
+            let rec = guard
+                .accounts
+                .get_mut(account_id)
+                .ok_or_else(|| anyhow!("账号不存在"))?;
+            rec.totp_secret_b32 = Some(secret_b32.clone());
+            rec.totp_enabled = false;
+            format!(
+                "otpauth://totp/Qlink:{}?secret={secret_b32}&issuer=Qlink&digits=6&period=30",
+                rec.username
+            )
+        };
+        self.flush_if_needed()?;
+        Ok((secret_b32, uri))
+    }
+
+    pub fn confirm_totp(&self, account_id: &str, code: &str) -> Result<()> {
+        let now = now_secs();
+        {
+            let mut guard = self.state.write().unwrap();
+            let rec = guard
+                .accounts
+                .get_mut(account_id)
+                .ok_or_else(|| anyhow!("账号不存在"))?;
+            let secret_b32 = rec
+                .totp_secret_b32
+                .as_deref()
+                .ok_or_else(|| anyhow!("请先初始化 2FA 密钥"))?;
+            if !verify_totp_b32(secret_b32, code.trim(), now) {
+                return Err(anyhow!("动态验证码不正确"));
+            }
+            rec.totp_enabled = true;
+        }
+        self.flush_if_needed()?;
+        Ok(())
+    }
+
+    pub fn disable_totp(&self, account_id: &str, code: &str) -> Result<()> {
+        let now = now_secs();
+        {
+            let mut guard = self.state.write().unwrap();
+            let rec = guard
+                .accounts
+                .get_mut(account_id)
+                .ok_or_else(|| anyhow!("账号不存在"))?;
+            if rec.totp_enabled {
+                let secret_b32 = rec
+                    .totp_secret_b32
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("2FA 状态异常"))?;
+                if !verify_totp_b32(secret_b32, code.trim(), now) {
+                    return Err(anyhow!("动态验证码不正确"));
+                }
+            }
+            rec.totp_enabled = false;
+            rec.totp_secret_b32 = None;
+        }
+        self.flush_if_needed()?;
+        Ok(())
     }
 
     pub fn update_profile(
@@ -1026,15 +1200,145 @@ fn derive_short_id(device_id: &str) -> String {
 }
 
 fn sign_token(secret: &[u8; 32], uid: &str, username: &str, token_version: u64) -> String {
+    sign_token_with_sid(secret, uid, username, token_version).0
+}
+
+fn sign_token_with_sid(
+    secret: &[u8; 32],
+    uid: &str,
+    username: &str,
+    token_version: u64,
+) -> (String, String, u64) {
+    let mut sid_bytes = [0u8; 12];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut sid_bytes);
+    let sid = hex::encode(sid_bytes);
+    let exp = now_secs() + TOKEN_TTL_SECS;
+    let tok = sign_token_preserving_sid(secret, uid, username, token_version, &sid);
+    (tok, sid, exp)
+}
+
+fn sign_token_preserving_sid(
+    secret: &[u8; 32],
+    uid: &str,
+    username: &str,
+    token_version: u64,
+    sid: &str,
+) -> String {
     let claims = TokenClaims {
         uid: uid.to_string(),
         u: username.to_string(),
         tv: token_version,
+        sid: sid.to_string(),
         exp: now_secs() + TOKEN_TTL_SECS,
     };
     let payload_b64 = BASE64URL_NOPAD.encode(&serde_json::to_vec(&claims).unwrap());
     let mac = blake3::keyed_hash(secret, payload_b64.as_bytes());
     format!("QLT1.{payload_b64}.{}", hex::encode(mac.as_bytes()))
+}
+
+// Minimal zero-dep RFC 3174 SHA-1 + RFC 2104 HMAC-SHA1 for standard RFC 6238 TOTP (Google Auth/1Password).
+fn sha1_digest(msg: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (msg.len() as u64) * 8;
+    let mut padded = msg.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        k_block[..20].copy_from_slice(&sha1_digest(key));
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut i_pad = Vec::with_capacity(64 + data.len());
+    let mut o_pad = Vec::with_capacity(64 + 20);
+    for &b in &k_block {
+        i_pad.push(b ^ 0x36);
+        o_pad.push(b ^ 0x5c);
+    }
+    i_pad.extend_from_slice(data);
+    o_pad.extend_from_slice(&sha1_digest(&i_pad));
+    sha1_digest(&o_pad)
+}
+
+pub fn totp_code_at(secret_raw: &[u8], unix_secs: u64) -> u32 {
+    let step = unix_secs / 30;
+    let mac = hmac_sha1(secret_raw, &step.to_be_bytes());
+    let offset = (mac[19] & 0x0f) as usize;
+    let bin = ((u32::from(mac[offset] & 0x7f)) << 24)
+        | ((u32::from(mac[offset + 1])) << 16)
+        | ((u32::from(mac[offset + 2])) << 8)
+        | u32::from(mac[offset + 3]);
+    bin % 1_000_000
+}
+
+pub fn verify_totp_b32(secret_b32: &str, code: &str, now_secs: u64) -> bool {
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(expected_num) = code.parse::<u32>() else {
+        return false;
+    };
+    let clean = secret_b32.trim().to_ascii_uppercase();
+    let Ok(secret_raw) = data_encoding::BASE32_NOPAD.decode(clean.as_bytes()) else {
+        return false;
+    };
+    for delta in [-30i64, 0, 30] {
+        let t = now_secs.saturating_add_signed(delta);
+        if totp_code_at(&secret_raw, t) == expected_num {
+            return true;
+        }
+    }
+    false
 }
 
 fn parse_and_verify_token(secret: &[u8; 32], token: &str) -> Option<TokenClaims> {
@@ -1160,5 +1464,37 @@ mod tests {
         assert!(!reopened.allow_pure_relay());
         assert!(reopened.set_allow_pure_relay(true).unwrap());
         let _ = std::fs::remove_file(&policy_path);
+    }
+
+    #[test]
+    fn rfc6238_totp_and_single_session_revocation() {
+        // RFC 6238 official SHA-1 test vector: secret="12345678901234567890", T=59 -> 94287082 -> 6-digit 287082
+        assert_eq!(totp_code_at(b"12345678901234567890", 59), 287082);
+
+        let store = AccountStore::open(None).unwrap();
+        let (_, user) = store.register("bob@qlink.io", "Password123!", None).unwrap();
+
+        // Two distinct login sessions; revoking session 1 must NOT invalidate session 2
+        let (tok_a, _) = store.login("bob@qlink.io", "Password123!").unwrap();
+        let (tok_b, _) = store.login("bob@qlink.io", "Password123!").unwrap();
+        let sessions = store.list_sessions(&user.id);
+        assert_eq!(sessions.len(), 2);
+        assert!(store.revoke_session(&user.id, &sessions[0].sid).unwrap());
+        assert!(store.verify_token(&tok_a).is_none());
+        assert!(store.verify_token(&tok_b).is_some());
+
+        // Setup + confirm TOTP 2FA -> password-only login fails closed, valid TOTP succeeds
+        let (secret_b32, uri) = store.setup_totp(&user.id).unwrap();
+        assert!(uri.starts_with("otpauth://totp/Qlink:"));
+        let raw_secret = data_encoding::BASE32_NOPAD.decode(secret_b32.as_bytes()).unwrap();
+        let valid_code = format!("{:06}", totp_code_at(&raw_secret, now_secs()));
+        store.confirm_totp(&user.id, &valid_code).unwrap();
+
+        let err = store.login("bob@qlink.io", "Password123!").unwrap_err();
+        assert!(err.to_string().contains("TOTP_REQUIRED"), "got: {err}");
+        let (tok_2fa, _) = store
+            .login_with_totp("bob@qlink.io", "Password123!", Some(&valid_code))
+            .unwrap();
+        assert!(store.verify_token(&tok_2fa).is_some());
     }
 }

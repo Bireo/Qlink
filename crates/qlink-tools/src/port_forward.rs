@@ -6,15 +6,106 @@
 
 use crate::STREAM_PORT_FORWARD;
 use anyhow::{anyhow, Context, Result};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context as TaskContext, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 const STATUS_OK: u8 = 0x00;
 const STATUS_ERR: u8 = 0x01;
+pub const MAX_CONCURRENT_FORWARDS: usize = 64;
+pub const DEFAULT_FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+static ACTIVE_FORWARDS: AtomicUsize = AtomicUsize::new(0);
+
+/// Host-side destination allowlist & concurrency boundary for port forwarding (v2.0 M1).
+#[derive(Clone, Debug)]
+pub struct PortForwardPolicy {
+    pub allow_loopback: bool,
+    pub allow_private_lan: bool,
+    /// Optional explicit allowlist of `host` or `host:port` entries (bypasses default blocks except invalid port).
+    pub allowed_targets: Vec<String>,
+    pub max_concurrent: usize,
+}
+
+impl Default for PortForwardPolicy {
+    fn default() -> Self {
+        Self {
+            allow_loopback: true,
+            allow_private_lan: false,
+            allowed_targets: Vec::new(),
+            max_concurrent: MAX_CONCURRENT_FORWARDS,
+        }
+    }
+}
+
+fn is_cloud_metadata_or_link_local(host: &str, ip: Option<IpAddr>) -> bool {
+    let lc = host.trim().to_ascii_lowercase();
+    if lc == "metadata.google.internal" || lc == "metadata" || lc == "169.254.169.254" || lc == "169.254.170.2" {
+        return true;
+    }
+    match ip {
+        Some(IpAddr::V4(v4)) => v4.is_link_local() || v4.is_unspecified() || v4.is_multicast(),
+        Some(IpAddr::V6(v6)) => {
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6.to_string().eq_ignore_ascii_case("fd00:ec2::254")
+        }
+        None => false,
+    }
+}
+
+/// Validates a port-forward destination against Host security policy before opening TCP.
+pub fn validate_forward_target(host: &str, port: u16, policy: &PortForwardPolicy) -> Result<()> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed.len() > 255 || port == 0 {
+        return Err(anyhow!("invalid port-forward target '{host}:{port}'"));
+    }
+    let spec = format!("{trimmed}:{port}");
+    if policy
+        .allowed_targets
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case(trimmed) || a.eq_ignore_ascii_case(&spec))
+    {
+        return Ok(());
+    }
+    let parsed_ip = trimmed.parse::<IpAddr>().ok();
+    if is_cloud_metadata_or_link_local(trimmed, parsed_ip) {
+        return Err(anyhow!("port-forward blocked: cloud metadata/link-local target '{trimmed}' denied"));
+    }
+    let is_loopback = trimmed.eq_ignore_ascii_case("localhost")
+        || parsed_ip.is_some_and(|ip| ip.is_loopback());
+    if is_loopback {
+        if policy.allow_loopback {
+            return Ok(());
+        }
+        return Err(anyhow!("port-forward blocked: loopback target '{trimmed}' denied by policy"));
+    }
+    if let Some(ip) = parsed_ip {
+        let is_private = match ip {
+            IpAddr::V4(v4) => v4.is_private(),
+            IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+        };
+        if is_private && !policy.allow_private_lan {
+            return Err(anyhow!(
+                "port-forward blocked: private LAN target '{trimmed}' requires explicit allowlist"
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct ActiveForwardGuard;
+impl Drop for ActiveForwardGuard {
+    fn drop(&mut self) {
+        ACTIVE_FORWARDS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Wraps a `quinn` `(SendStream, RecvStream)` pair as a single `AsyncRead + AsyncWrite`
 /// so we can run `tokio::io::copy_bidirectional` natively with zero extra buffering.
@@ -71,8 +162,17 @@ pub(crate) async fn write_connect_err(send: &mut quinn::SendStream, msg: &str) -
 
 /// Host-side handler for an incoming `STREAM_PORT_FORWARD` (`0x01`) Bi-Stream.
 pub async fn handle_host_stream(
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+) -> Result<()> {
+    handle_host_stream_with_policy(send, recv, &PortForwardPolicy::default()).await
+}
+
+/// Host-side handler enforcing destination allowlist, concurrency cap, and connect timeout.
+pub async fn handle_host_stream_with_policy(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
+    policy: &PortForwardPolicy,
 ) -> Result<()> {
     let mut len_buf = [0u8; 2];
     recv.read_exact(&mut len_buf).await?;
@@ -90,14 +190,40 @@ pub async fn handle_host_stream(
     recv.read_exact(&mut port_buf).await?;
     let target_port = u16::from_be_bytes(port_buf);
 
+    if let Err(e) = validate_forward_target(&target_host, target_port, policy) {
+        write_connect_err(&mut send, &e.to_string()).await?;
+        return Err(e);
+    }
+
+    let prev = ACTIVE_FORWARDS.fetch_add(1, Ordering::AcqRel);
+    let _guard = ActiveForwardGuard;
+    if prev >= policy.max_concurrent.max(1) {
+        let msg = format!(
+            "port-forward concurrency limit reached (max {})",
+            policy.max_concurrent.max(1)
+        );
+        write_connect_err(&mut send, &msg).await?;
+        return Err(anyhow!(msg));
+    }
+
     let target_spec = format!("{target_host}:{target_port}");
     tracing::debug!(target = %target_spec, "Host opening forwarded TCP connection");
 
-    let mut tcp = match TcpStream::connect(&target_spec).await {
-        Ok(s) => s,
-        Err(e) => {
+    let mut tcp = match tokio::time::timeout(
+        DEFAULT_FORWARD_CONNECT_TIMEOUT,
+        TcpStream::connect(&target_spec),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
             write_connect_err(&mut send, &format!("TCP connect to {target_spec} failed: {e}")).await?;
             return Err(e.into());
+        }
+        Err(_) => {
+            let msg = format!("TCP connect to {target_spec} timed out");
+            write_connect_err(&mut send, &msg).await?;
+            return Err(anyhow!(msg));
         }
     };
     let _ = tcp.set_nodelay(true);
@@ -261,4 +387,24 @@ async fn bridge_single_tcp(
     let mut quic_bi = QuicBiStream { send, recv };
     let _ = tokio::io::copy_bidirectional(tcp, &mut quic_bi).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn port_forward_policy_blocks_metadata_and_private_lan_by_default() {
+        let policy = PortForwardPolicy::default();
+        assert!(validate_forward_target("127.0.0.1", 8080, &policy).is_ok());
+        assert!(validate_forward_target("169.254.169.254", 80, &policy).is_err());
+        assert!(validate_forward_target("metadata.google.internal", 80, &policy).is_err());
+        assert!(validate_forward_target("192.168.1.10", 22, &policy).is_err());
+        assert!(validate_forward_target("10.0.0.5", 3389, &policy).is_err());
+
+        let mut allow_pol = policy.clone();
+        allow_pol.allowed_targets.push("192.168.1.10:22".into());
+        assert!(validate_forward_target("192.168.1.10", 22, &allow_pol).is_ok());
+        assert!(validate_forward_target("192.168.1.10", 3389, &allow_pol).is_err());
+    }
 }
