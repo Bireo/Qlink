@@ -166,6 +166,7 @@ export interface ViewerLaunchOptions {
   fps?: number;
   bitrate_kbps?: number;
   auto_quality?: boolean;
+  quality_intent?: string;
 }
 
 export interface HostLaunchOptions {

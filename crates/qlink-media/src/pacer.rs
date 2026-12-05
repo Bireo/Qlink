@@ -192,6 +192,19 @@ pub struct MicroPacer {
     worker: Option<JoinHandle<()>>,
 }
 
+/// Maximum shards allowed on the zero-sleep LAN direct burst path (`M4`).
+/// Large LAN IDRs (`> 36` shards, ~45 KiB+) use the 1.5-4.0ms light pacer window to prevent
+/// Wi-Fi / consumer-switch microburst tail drops while adding <= 4ms latency.
+pub const LAN_DIRECT_BURST_SHARDS: usize = 36;
+
+/// Outcome of enqueuing one frame into `MicroPacer` (enables upstream dependency/IDR feedback).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnqueueOutcome {
+    DirectSent,
+    Queued,
+    DroppedOverflow,
+}
+
 impl MicroPacer {
     /// Spawns one persistent elevated-priority OS thread that paces shards into `sink`.
     pub fn new(sink: DatagramSink) -> Self {
@@ -261,6 +274,13 @@ impl MicroPacer {
         Duration::from_secs_f64(clamped_ms / 1000.0)
     }
 
+    /// Light 1.5-4.0ms LAN dispersion window for large frames (`> LAN_DIRECT_BURST_SHARDS`).
+    pub fn compute_lan_light_spread_window(shard_count: usize) -> Duration {
+        let extra = shard_count.saturating_sub(LAN_DIRECT_BURST_SHARDS) as f64;
+        let ms = (1.5 + extra * 0.025).clamp(1.5, 4.0);
+        Duration::from_secs_f64(ms / 1000.0)
+    }
+
     /// Enqueues one FEC-encoded video frame for sending (non-blocking for Tokio workers!).
     ///
     /// - Always records shards into `RetransmitRing` so incoming `0x24` NACKs can rescue lost shards.
@@ -288,13 +308,42 @@ impl MicroPacer {
         is_lan: bool,
         is_relay: bool,
     ) {
+        let _ = self.enqueue_frame_routed_checked(
+            frame_id,
+            is_keyframe,
+            shards,
+            wire_kbps,
+            rtt_ms,
+            is_lan,
+            is_relay,
+        );
+    }
+
+    pub fn enqueue_frame_routed_checked(
+        &self,
+        frame_id: u32,
+        is_keyframe: bool,
+        shards: Vec<Bytes>,
+        wire_kbps: u32,
+        rtt_ms: f64,
+        is_lan: bool,
+        is_relay: bool,
+    ) -> EnqueueOutcome {
         if shards.is_empty() {
-            return;
+            return EnqueueOutcome::DirectSent;
         }
         let now = Instant::now();
-        let low_rtt_bypass = is_lan || (!is_relay && rtt_ms.is_finite() && rtt_ms > 0.0 && rtt_ms < 15.0);
+        // M4: Fix BOTH LAN burst short-circuits — LAN frames > 36 shards use light 1.5-4.0ms pacing!
+        let low_rtt_bypass = (is_lan && shards.len() <= LAN_DIRECT_BURST_SHARDS)
+            || (!is_lan
+                && !is_relay
+                && shards.len() <= 16
+                && rtt_ms.is_finite()
+                && rtt_ms > 0.0
+                && rtt_ms < 15.0);
 
         let (lock, cv) = &*self.shared;
+        let mut outcome = EnqueueOutcome::Queued;
         let direct_send_shards: Option<Vec<Bytes>> = {
             let mut st = lock.lock().unwrap();
             st.retransmit_ring
@@ -304,11 +353,14 @@ impl MicroPacer {
             if low_rtt_bypass && st.paced_queue.is_empty() && st.high_prio_nack.is_empty() {
                 st.stats.lan_bypass_frames += 1;
                 st.stats.shards_sent += shards.len() as u64;
+                outcome = EnqueueOutcome::DirectSent;
                 Some(shards)
             } else {
                 let total_bytes: usize = shards.iter().map(|s| s.len()).sum();
                 let spread = if shards.len() <= 1 || low_rtt_bypass {
                     Duration::ZERO
+                } else if is_lan {
+                    Self::compute_lan_light_spread_window(shards.len())
                 } else {
                     Self::compute_spread_window_for_route(total_bytes, wire_kbps, is_keyframe, is_relay)
                 };
@@ -383,7 +435,7 @@ impl MicroPacer {
                             },
                         );
                         cv.notify_one();
-                        return;
+                        return EnqueueOutcome::DroppedOverflow;
                     }
                 }
 
@@ -409,6 +461,7 @@ impl MicroPacer {
                 (self.sink)(shard);
             }
         }
+        outcome
     }
 
     /// Records a frame's shards in `RetransmitRing` when the caller emits shards directly on a

@@ -321,11 +321,12 @@ impl HostVideoSender {
         // home-router / 5G uplink buffers into a 1000ms+ startup latency spike!
         let is_relay = self.route == RouteKind::RelayBackup;
         let startup_pacing = self.route != RouteKind::LanDirect && elapsed_ms < 800;
-        // Fast zero-sleep path:
-        // - LAN direct up to 256 shards (~300 KiB) so 2K/4K LAN IDRs never stall in pacer;
+        // Fast zero-sleep path (M4):
+        // - LAN direct up to 36 shards (~45 KiB); larger 2K/4K LAN IDRs use 1.5-4.0ms light pacer
+        //   dispersion to eliminate Wi-Fi / consumer-switch microburst tail drops!
         // - Verified low-RTT (<25ms) wired/nearby P2P small P-frames (<= 16 shards).
-        // Cellular 5G / WAN links (RTT >= 25ms) MUST always use MicroPacer dispersion to avoid burst loss!
-        let low_rtt_direct = (self.route == RouteKind::LanDirect && count <= 256)
+        let low_rtt_direct = (self.route == RouteKind::LanDirect
+            && count <= qlink_media::pacer::LAN_DIRECT_BURST_SHARDS)
             || (!is_relay
                 && !self.hotspot_link
                 && !startup_pacing
@@ -360,8 +361,8 @@ impl HostVideoSender {
                 }
             }
         } else {
-            // Cross-network P2P big frames / Hotspot / Relay: route-aware MicroPacer dispersion.
-            self.pacer.enqueue_frame_routed(
+            // Cross-network P2P / large LAN IDR (>36 shards) / Hotspot / Relay: MicroPacer dispersion.
+            if self.pacer.enqueue_frame_routed_checked(
                 meta.frame_id,
                 meta.keyframe,
                 shards,
@@ -369,7 +370,10 @@ impl HostVideoSender {
                 rtt_ms,
                 self.route == RouteKind::LanDirect,
                 is_relay,
-            );
+            ) == qlink_media::pacer::EnqueueOutcome::DroppedOverflow
+            {
+                return Ok(0);
+            }
         }
 
         if meta.keyframe {

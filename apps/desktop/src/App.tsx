@@ -1282,6 +1282,7 @@ export default function App() {
         fps: prefs.fps,
         bitrate_kbps: prefs.bitrateKbps,
         auto_quality: prefs.autoQuality,
+        quality_intent: prefs.qualityIntent,
       });
       const modeLabel = opts?.viewOnly
         ? "观看模式"

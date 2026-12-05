@@ -108,6 +108,13 @@ interface SettingsViewProps {
 
 export type SettingsTab = "general" | "security" | "keyboard" | "network" | "media";
 
+const QUALITY_INTENTS = [
+  { id: "auto", label: "智能自适应", sub: "均衡" },
+  { id: "office_text", label: "办公锐利", sub: "文字优先" },
+  { id: "gaming", label: "电竞极速", sub: "帧率优先" },
+  { id: "power_save", label: "省电模式", sub: "低功耗" },
+] as const;
+
 // Aligned 1:1 with iOS/Android mobile presets — strictly controls quality/bitrate ONLY, NEVER modifies FPS!
 const QUALITY_PRESETS = [
   { id: "auto", label: "自动", sub: "--", autoQuality: true, bitrateKbps: 8000 },
@@ -2208,6 +2215,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     >
                       <span>{p.label}</span>
                       <span className="chip-sub">{p.sub}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="set-item">
+                <div className="set-item-left">
+                  <div className="set-meta">
+                    <div className="set-title">场景意图模式 (v2.0)</div>
+                    <div className="set-sub">控制编码器在文字锐度、动态帧率与功耗之间的自适应偏好</div>
+                  </div>
+                </div>
+                <div className="inline-row" style={{ gap: 6 }}>
+                  {QUALITY_INTENTS.map((m) => (
+                    <button
+                      key={m.id}
+                      className={`chip-btn quality-chip ${prefs.qualityIntent === m.id ? "active" : ""}`}
+                      onClick={() => void onUpdatePrefs({ qualityIntent: m.id }, true)}
+                    >
+                      <span>{m.label}</span>
+                      <span className="chip-sub">{m.sub}</span>
                     </button>
                   ))}
                 </div>

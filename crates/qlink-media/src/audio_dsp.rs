@@ -316,9 +316,14 @@ mod tests {
             erle_db >= 12.0,
             "AEC must achieve >= 12 dB echo return loss enhancement, got {erle_db:.1} dB"
         );
+        let budget = if cfg!(debug_assertions) {
+            Duration::from_millis(8)
+        } else {
+            Duration::from_millis(2)
+        };
         assert!(
-            elapsed_per_frame < Duration::from_millis(2),
-            "AEC must stay under 2ms per 10ms frame, got {elapsed_per_frame:?}"
+            elapsed_per_frame < budget,
+            "AEC must stay under {budget:?} per 10ms frame, got {elapsed_per_frame:?}"
         );
     }
 

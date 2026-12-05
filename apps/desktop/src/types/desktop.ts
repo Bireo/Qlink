@@ -89,11 +89,14 @@ export interface ActivityNotice {
   tone: "info" | "success" | "warn";
 }
 
+export type QualityIntentId = "auto" | "office_text" | "gaming" | "power_save";
+
 export interface Prefs {
   hubHttp: string;
   theme: ThemeMode;
   closeAction: CloseAction;
   autoQuality: boolean;
+  qualityIntent: QualityIntentId;
   fps: number;
   bitrateKbps: number;
   privacyScreen: boolean;
@@ -174,6 +177,7 @@ export const DEFAULT_PREFS: Prefs = {
   theme: "system",
   closeAction: "minimize",
   autoQuality: true,
+  qualityIntent: "auto",
   fps: 60,
   bitrateKbps: 8000,
   privacyScreen: false,

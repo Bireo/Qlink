@@ -1209,17 +1209,41 @@ async fn serve_peer(
     // explicitly opts into "真彩 4:4:4" (`quality:chroma=444`).
     let user_allow_444 = Arc::new(AtomicBool::new(false));
     let peer_hevc_444_decode = Arc::new(AtomicBool::new(false));
-    // LAN with Auto Quality: start high (20 Mbps) immediately.
-    // Non-LAN P2P / Relay with Auto Quality: start conservatively (<=4 Mbps) so initial IDR + FEC
-    // frames never saturate home/5G uplink queues into a 1000ms+ startup delay spike, then let
-    // the bandwidth Governor ramp smoothly up to `cfg.bitrate_kbps` within ~1.5-2s.
+    // M4: Centralized TuningProfile + resolution-tiered LAN Auto startup (6M-12M instead of blind 20M)
+    // + unified NetSqc & IdrArbiter eliminating multi-writer conflicts.
+    let tuning_profile = qlink_media::tuning::TuningProfile::load_from_env();
     let start_kbps = if cfg.auto_quality && peer.path.route.is_lan() {
-        cfg.bitrate_kbps.max(20_000)
+        tuning_profile.lan_startup_bitrate_kbps(cfg.max_width.min(3840), cfg.max_height.min(2160))
     } else if cfg.auto_quality {
         cfg.bitrate_kbps.min(4_000)
     } else {
         cfg.bitrate_kbps
     };
+    let sqc_route = if peer.path.route.is_lan() {
+        qlink_media::sqc::SqcRouteKind::LanDirect
+    } else if peer.path.route.is_relay() {
+        qlink_media::sqc::SqcRouteKind::RelayBackup
+    } else {
+        qlink_media::sqc::SqcRouteKind::DirectP2p
+    };
+    let idr_route = if peer.path.route.is_lan() {
+        qlink_media::idr::IdrRouteClass::LanDirect
+    } else if peer.path.route.is_relay() {
+        qlink_media::idr::IdrRouteClass::RelayBackup
+    } else {
+        qlink_media::idr::IdrRouteClass::DirectP2p
+    };
+    let net_sqc = Arc::new(std::sync::Mutex::new(qlink_media::sqc::NetSqc::new(
+        sqc_route,
+        start_kbps,
+        tuning_profile.clone(),
+    )));
+    let idr_arbiter = Arc::new(std::sync::Mutex::new(qlink_media::idr::IdrArbiter::new(
+        idr_route,
+        tuning_profile.clone(),
+    )));
+    let net_sqc_tx = net_sqc.clone();
+    let idr_arbiter_tx = idr_arbiter.clone();
     let target_bitrate = Arc::new(AtomicU32::new(start_kbps));
     let target_fps = Arc::new(AtomicU32::new(cfg.fps));
     let target_display = Arc::new(AtomicU32::new(0));
@@ -1467,31 +1491,22 @@ async fn serve_peer(
             if dropping && !ready.keyframe {
                 continue;
             }
-            // Host-side fast congestion guard on non-LAN: only trigger under true severe spikes
-            // (>= 300ms RTT) so healthy P2P manual quality selections are never prematurely crushed.
+            // M4: Route send-side severe RTT pressure through unified `NetSqc` (0 multi-writer conflicts!)
             if !video_sender.is_lan()
                 && video_sender.rtt_ms() >= 300.0
                 && last_local_backoff.elapsed() >= Duration::from_millis(1200)
             {
                 last_local_backoff = Instant::now();
-                let cur_br = video_target_bitrate.load(Ordering::Relaxed);
-                let next_br = (cur_br * 3 / 4).max(1_000);
-                if next_br < cur_br {
-                    video_target_bitrate.store(next_br, Ordering::Relaxed);
-                    video_sender.set_rate_hints(next_br, video_target_fps.load(Ordering::Relaxed));
-                    qlink_media::metrics::emit_decision_trace(
-                        qlink_media::metrics::ControllerSource::BacklogGate,
-                        qlink_media::metrics::DecisionParam::BitrateKbps,
-                        f64::from(cur_br),
-                        f64::from(next_br),
-                        "video_tx_fast_rtt_gt_300ms_backoff",
-                        qlink_media::metrics::DecisionContext {
-                            rtt_ms: video_sender.rtt_ms(),
-                            queued_bytes: video_sender.queued_bytes(),
-                            backlog_limit: video_sender.backlog_limit(),
-                            ..Default::default()
-                        },
-                    );
+                if let Ok(mut sqc) = net_sqc_tx.lock() {
+                    let dec = sqc.on_send_pressure(video_sender.rtt_ms(), 0, Instant::now());
+                    let cur_br = video_target_bitrate.load(Ordering::Relaxed);
+                    if dec.video_bitrate_kbps < cur_br {
+                        video_target_bitrate.store(dec.video_bitrate_kbps, Ordering::Relaxed);
+                        video_sender.set_rate_hints(
+                            dec.video_bitrate_kbps,
+                            video_target_fps.load(Ordering::Relaxed),
+                        );
+                    }
                 }
             }
             let meta = FrameMeta {
@@ -1516,57 +1531,34 @@ async fn serve_peer(
                 Ok(0) => {
                     dropping = true;
                     backlog_drop_streak = backlog_drop_streak.saturating_add(1);
-                    // Once the pipe has drained below half limit, recover immediately (120ms cooldown)
-                    // instead of leaving a 600ms visual freeze; keep 600ms rate-limit while congested.
-                    let idr_cd = if video_sender.queued_bytes() <= video_sender.backlog_limit() / 2 {
-                        Duration::from_millis(120)
-                    } else {
-                        Duration::from_millis(600)
-                    };
-                    if last_backlog_idr.elapsed() >= idr_cd {
+                    let idr_allowed = idr_arbiter_tx
+                        .lock()
+                        .ok()
+                        .is_some_and(|mut a| {
+                            a.request(qlink_media::idr::IdrReason::BacklogDrop, Instant::now())
+                        });
+                    if idr_allowed {
                         last_backlog_idr = Instant::now();
                         video_idr.store(true, Ordering::Release);
-                        qlink_media::metrics::emit_decision_trace(
-                            qlink_media::metrics::ControllerSource::IdrLimiter,
-                            qlink_media::metrics::DecisionParam::IdrRequested,
-                            0.0,
-                            idr_cd.as_millis() as f64,
-                            "backlog_drop_idr",
-                            qlink_media::metrics::DecisionContext {
-                                rtt_ms: video_sender.rtt_ms(),
-                                queued_bytes: video_sender.queued_bytes(),
-                                backlog_limit: video_sender.backlog_limit(),
-                                ..Default::default()
-                            },
-                        );
                     }
-                    // Immediately cut bitrate by 25% when send backlog drops >= 3 frames so the
-                    // pipe drains in <200ms without waiting for delayed Viewer Telemetry!
-                    // Rate-change rebuilds on MF MFTs are debounced inside the encode worker (>=15% / 1.5s).
+                    // M4: Route backlog streak pressure through `NetSqc` (sole bitrate writer!).
                     if !video_sender.is_lan()
                         && backlog_drop_streak >= 3
                         && last_local_backoff.elapsed() >= Duration::from_millis(800)
                     {
                         last_local_backoff = Instant::now();
+                        let streak = backlog_drop_streak;
                         backlog_drop_streak = 0;
-                        let cur_br = video_target_bitrate.load(Ordering::Relaxed);
-                        let next_br = (cur_br * 3 / 4).max(1_000);
-                        if next_br < cur_br {
-                            video_target_bitrate.store(next_br, Ordering::Relaxed);
-                            video_sender.set_rate_hints(next_br, video_target_fps.load(Ordering::Relaxed));
-                            qlink_media::metrics::emit_decision_trace(
-                                qlink_media::metrics::ControllerSource::BacklogGate,
-                                qlink_media::metrics::DecisionParam::BitrateKbps,
-                                f64::from(cur_br),
-                                f64::from(next_br),
-                                "video_tx_backlog_streak_backoff",
-                                qlink_media::metrics::DecisionContext {
-                                    rtt_ms: video_sender.rtt_ms(),
-                                    queued_bytes: video_sender.queued_bytes(),
-                                    backlog_limit: video_sender.backlog_limit(),
-                                    ..Default::default()
-                                },
-                            );
+                        if let Ok(mut sqc) = net_sqc_tx.lock() {
+                            let dec = sqc.on_send_pressure(video_sender.rtt_ms(), streak, Instant::now());
+                            let cur_br = video_target_bitrate.load(Ordering::Relaxed);
+                            if dec.video_bitrate_kbps < cur_br {
+                                video_target_bitrate.store(dec.video_bitrate_kbps, Ordering::Relaxed);
+                                video_sender.set_rate_hints(
+                                    dec.video_bitrate_kbps,
+                                    video_target_fps.load(Ordering::Relaxed),
+                                );
+                            }
                         }
                     }
                 }
@@ -2136,12 +2128,18 @@ async fn serve_peer(
                                         if is_auto && !prev_auto {
                                             switched_to_auto = true;
                                             let route_init = if peer.path.route.is_lan() {
-                                                20_000
+                                                tuning_profile.lan_startup_bitrate_kbps(
+                                                    max_encode_w.load(Ordering::Acquire).min(3840),
+                                                    max_encode_h.load(Ordering::Acquire).min(2160),
+                                                )
                                             } else if peer.path.route.is_relay() {
                                                 4_000
                                             } else {
                                                 10_000
                                             };
+                                            if let Ok(mut sqc) = net_sqc.lock() {
+                                                sqc.sync_manual_bitrate(route_init);
+                                            }
                                             base_bitrate_kbps.store(route_init, Ordering::Relaxed);
                                             user_bitrate_ceiling.store(50_000, Ordering::Relaxed);
                                             target_bitrate.store(route_init, Ordering::Relaxed);
@@ -2413,8 +2411,37 @@ async fn serve_peer(
                         let cur_br = target_bitrate.load(Ordering::Relaxed);
                         let host_rtt_ms = peer.conn.rtt().as_secs_f64() * 1000.0;
                         let effective_rtt_ms = f64::from(t.rtt_ms).max(host_rtt_ms);
+                        // M4: Feed v2.0 3-domain telemetry into converged `NetSqc` first so local
+                        // decode drops (`local_drop_frames > 0` with clean transport) NEVER halve
+                        // LAN network bitrate or inflate FEC!
+                        let v2_transport_loss = if t.telemetry_schema_ver >= 2 {
+                            t.transport_loss_percent
+                        } else {
+                            t.loss_percent
+                        };
+                        let sqc_dec = net_sqc.lock().ok().map(|mut sqc| {
+                            sqc.on_telemetry(
+                                qlink_media::sqc::TelemetrySampleV2 {
+                                    transport_loss_pct: v2_transport_loss,
+                                    fec_unrec_frames: t.fec_unrecoverable_frames,
+                                    local_drop_frames: t.local_drop_frames,
+                                    rtt_ms: effective_rtt_ms,
+                                    actual_bitrate_kbps: cur_br,
+                                    bitrate_ceiling_kbps: br_cap,
+                                },
+                                Instant::now(),
+                            )
+                        });
+                        if sqc_dec.is_some_and(|d| d.step_down_operating_point) {
+                            tracing::info!(
+                                local_drops = t.local_drop_frames,
+                                transport_loss = v2_transport_loss,
+                                "M4 isolated local decode bottleneck: keeping network bitrate & FEC intact"
+                            );
+                            continue;
+                        }
                         let decision = peer.apply_telemetry(
-                            t.loss_percent,
+                            v2_transport_loss,
                             Some(effective_rtt_ms),
                             br_cap,
                             cur_br,

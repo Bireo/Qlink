@@ -462,6 +462,9 @@ export function loadSafePrefs(storageGet: (key: string) => string | null): Prefs
         ? parsed.closeAction
         : DEFAULT_PREFS.closeAction,
       autoQuality: typeof parsed.autoQuality === "boolean" ? parsed.autoQuality : DEFAULT_PREFS.autoQuality,
+      qualityIntent: ["auto", "office_text", "gaming", "power_save"].includes(parsed.qualityIntent)
+        ? parsed.qualityIntent
+        : DEFAULT_PREFS.qualityIntent,
       autoUpdate:
         storageGet("qlink_autoupdate_default_v2") === "1"
           ? typeof parsed.autoUpdate === "boolean"

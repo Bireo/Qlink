@@ -120,6 +120,9 @@ struct Args {
     /// Disable automatic congestion quality mode on connect (honor fixed bitrate ceiling)
     #[arg(long, default_value_t = false)]
     no_auto_quality: bool,
+    /// v2.0 Quality Intent Mode (`auto`, `office_text`, `gaming`, `power_save`)
+    #[arg(long, default_value = "auto")]
+    quality_intent: String,
     /// Read JSON control notifications (e.g. control-request nudges) from parent process via stdin
     #[arg(long, default_value_t = false)]
     ipc_stdin: bool,
@@ -1255,6 +1258,29 @@ async fn main() -> Result<()> {
                 arg: quality_arg,
             }))
             .await;
+        // M4: Send strongly-typed v2.0 `QualityIntent` alongside preset sync
+        let intent_mode = match std::env::var("QLINK_QUALITY_INTENT").ok().as_deref() {
+            Some("office_text") => qlink_proto::control::QualityIntentMode::OfficeText,
+            Some("gaming") => qlink_proto::control::QualityIntentMode::Gaming,
+            Some("power_save") => qlink_proto::control::QualityIntentMode::PowerSave,
+            _ => match quality_idx {
+                1 => qlink_proto::control::QualityIntentMode::PowerSave,
+                2 => qlink_proto::control::QualityIntentMode::OfficeText,
+                3 | 4 => qlink_proto::control::QualityIntentMode::Gaming,
+                _ => qlink_proto::control::QualityIntentMode::Auto,
+            },
+        };
+        let _ = sess
+            .send_control(ControlPayload::QualityIntent(
+                qlink_proto::control::QualityIntent {
+                    mode: intent_mode as i32,
+                    manual_bitrate_kbps: if auto_i == 1 { 0 } else { br },
+                    max_fps: target_fps,
+                    manual_scale_pct: scale_pct.clamp(50, 100),
+                    allow_444: true_color_444,
+                },
+            ))
+            .await;
         if privacy_active {
             let _ = sess
                 .send_control(ControlPayload::HostCommand(qlink_proto::control::HostCommand {
@@ -1625,6 +1651,23 @@ async fn main() -> Result<()> {
                             enabled: true,
                             arg,
                         })).await;
+                        let intent_mode = match quality_idx {
+                            1 => qlink_proto::control::QualityIntentMode::PowerSave,
+                            2 => qlink_proto::control::QualityIntentMode::OfficeText,
+                            3 | 4 => qlink_proto::control::QualityIntentMode::Gaming,
+                            _ => qlink_proto::control::QualityIntentMode::Auto,
+                        };
+                        let _ = session
+                            .send_control(ControlPayload::QualityIntent(
+                                qlink_proto::control::QualityIntent {
+                                    mode: intent_mode as i32,
+                                    manual_bitrate_kbps: if auto_i == 1 { 0 } else { bitrate },
+                                    max_fps: target_fps_sel,
+                                    manual_scale_pct: scale_pct_sel,
+                                    allow_444: true_color_444,
+                                },
+                            ))
+                            .await;
                     }
                     ViewerShortcutAction::SetFps30
                     | ViewerShortcutAction::SetFps60

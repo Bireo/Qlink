@@ -1,0 +1,371 @@
+//! Converged Streaming Quality Control (`NetSQC` + `EncodeSQC`, M4).
+//!
+//! Collapses legacy competing bitrate/FEC/FPS writers into a single coherent control plane:
+//! - **3-Domain Loss Isolation**: separates `transport_loss_pct` (window delta), `fec_unrec_frames`,
+//!   and `local_drop_frames` (Viewer decode/render bottleneck).
+//! - **Local Bottleneck Routing**: `local_drop_frames > 0 && transport_loss_pct < 0.5%` steps down
+//!   operating point (resolution/FPS) WITHOUT inflating FEC or falsely halving network bitrate!
+//! - **Single-Frame Deadzone**: `transport_loss < 1% && fec_unrec_frames <= 1 && rtt_delta < 20ms`
+//!   triggers ZERO backoff.
+//! - **LAN Policy Exemption**: requires 2 consecutive `>= 2%` loss windows or 3 consecutive `+25ms`
+//!   RTT spikes; uses gentle `-18%` backoff instead of halving; skips ramp-up when actual bitrate
+//!   `< 55%` of cap (static/office screens).
+//! - **Total Wire Budget Invariant**: `video_kbps * (1 + fec_ratio) <= total_budget_kbps`.
+
+use crate::metrics::{emit_decision_trace, ControllerSource, DecisionContext, DecisionParam};
+use crate::tuning::TuningProfile;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqcRouteKind {
+    LanDirect,
+    DirectP2p,
+    RelayBackup,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TelemetrySampleV2 {
+    pub transport_loss_pct: f32,
+    pub fec_unrec_frames: u32,
+    pub local_drop_frames: u32,
+    pub rtt_ms: f64,
+    pub actual_bitrate_kbps: u32,
+    pub bitrate_ceiling_kbps: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SqcDecision {
+    pub total_budget_kbps: u32,
+    pub video_bitrate_kbps: u32,
+    pub fec_ratio: f32,
+    pub step_down_operating_point: bool,
+    pub reason: &'static str,
+}
+
+/// Sole authoritative owner of network bitrate budget + FEC overhead allocation (`NetSQC`).
+pub struct NetSqc {
+    route: SqcRouteKind,
+    tuning: TuningProfile,
+    total_budget_kbps: u32,
+    fec_ratio: f32,
+    baseline_rtt_ms: f64,
+    lan_loss_streak: u32,
+    lan_rtt_streak: u32,
+    clean_windows: u32,
+    last_backoff_at: Option<Instant>,
+    last_ramp_at: Option<Instant>,
+}
+
+impl NetSqc {
+    pub fn new(route: SqcRouteKind, initial_kbps: u32, tuning: TuningProfile) -> Self {
+        Self {
+            route,
+            tuning,
+            total_budget_kbps: initial_kbps.max(1_000),
+            fec_ratio: if route == SqcRouteKind::LanDirect { 0.0 } else { 0.08 },
+            baseline_rtt_ms: 0.0,
+            lan_loss_streak: 0,
+            lan_rtt_streak: 0,
+            clean_windows: 0,
+            last_backoff_at: None,
+            last_ramp_at: None,
+        }
+    }
+
+    pub fn set_route(&mut self, route: SqcRouteKind) {
+        self.route = route;
+        self.lan_loss_streak = 0;
+        self.lan_rtt_streak = 0;
+        self.baseline_rtt_ms = 0.0;
+        if route == SqcRouteKind::LanDirect {
+            self.fec_ratio = 0.0;
+        }
+    }
+
+    pub fn sync_manual_bitrate(&mut self, kbps: u32) {
+        self.total_budget_kbps = kbps.clamp(1_000, 50_000);
+    }
+
+    /// Computes video bitrate after reserving FEC parity overhead so wire rate NEVER exceeds budget.
+    #[inline]
+    pub fn video_bitrate_for_budget(total_budget_kbps: u32, fec_ratio: f32) -> u32 {
+        let denom = 1.0 + fec_ratio.clamp(0.0, 0.50);
+        ((total_budget_kbps as f32) / denom).round().max(800.0) as u32
+    }
+
+    /// Unified send-side pressure signal (replaces direct `video_tx_task` mutations of `target_bitrate`!).
+    /// Runs through `NetSqc` with `ControllerSource::Governor` so there is strictly ONE bitrate writer.
+    pub fn on_send_pressure(&mut self, rtt_ms: f64, backlog_streak: u32, now: Instant) -> SqcDecision {
+        let prev = self.total_budget_kbps;
+        let cooled = self
+            .last_backoff_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(800));
+        let mut reason = "send_pressure_hold";
+        if self.route != SqcRouteKind::LanDirect && cooled && (rtt_ms >= 300.0 || backlog_streak >= 3) {
+            self.total_budget_kbps = ((self.total_budget_kbps as f32) * 0.78).round().max(1_000.0) as u32;
+            self.last_backoff_at = Some(now);
+            self.clean_windows = 0;
+            reason = "sqc_send_pressure_backoff";
+            emit_decision_trace(
+                ControllerSource::Governor,
+                DecisionParam::BitrateKbps,
+                f64::from(prev),
+                f64::from(self.total_budget_kbps),
+                reason,
+                DecisionContext {
+                    rtt_ms,
+                    ..Default::default()
+                },
+            );
+        }
+        SqcDecision {
+            total_budget_kbps: self.total_budget_kbps,
+            video_bitrate_kbps: Self::video_bitrate_for_budget(self.total_budget_kbps, self.fec_ratio),
+            fec_ratio: self.fec_ratio,
+            step_down_operating_point: false,
+            reason,
+        }
+    }
+
+    /// Evaluates one v2.0 3-domain telemetry window and returns the authoritative bitrate + FEC +
+    /// operating-point decision.
+    pub fn on_telemetry(&mut self, s: TelemetrySampleV2, now: Instant) -> SqcDecision {
+        let ceiling = s.bitrate_ceiling_kbps.max(1_000);
+        if s.rtt_ms > 0.0 && s.rtt_ms.is_finite() {
+            if self.baseline_rtt_ms <= 0.0 {
+                self.baseline_rtt_ms = s.rtt_ms;
+            } else if s.rtt_ms < self.baseline_rtt_ms {
+                self.baseline_rtt_ms = self.baseline_rtt_ms * 0.8 + s.rtt_ms * 0.2;
+            } else {
+                self.baseline_rtt_ms = self.baseline_rtt_ms * 0.98 + s.rtt_ms * 0.02;
+            }
+        }
+        let rtt_delta = (s.rtt_ms - self.baseline_rtt_ms).max(0.0);
+
+        // 1. Local Viewer decode/render bottleneck isolation:
+        //    `local_drop_frames > 0` while transport loss is clean (< 0.5%) -> step down
+        //    operating point (resolution/FPS) ONLY; NEVER inflate FEC or halve network bitrate!
+        if s.local_drop_frames > 0 && s.transport_loss_pct < 0.5 && s.fec_unrec_frames == 0 {
+            return SqcDecision {
+                total_budget_kbps: self.total_budget_kbps.min(ceiling),
+                video_bitrate_kbps: Self::video_bitrate_for_budget(
+                    self.total_budget_kbps.min(ceiling),
+                    self.fec_ratio,
+                ),
+                fec_ratio: self.fec_ratio,
+                step_down_operating_point: true,
+                reason: "local_decode_bottleneck_step_down",
+            };
+        }
+
+        // 2. Single-frame deadzone: tiny isolated hiccup causes ZERO backoff!
+        if s.transport_loss_pct < self.tuning.single_frame_deadzone_loss_pct
+            && s.fec_unrec_frames <= 1
+            && rtt_delta < self.tuning.single_frame_deadzone_rtt_delta_ms
+        {
+            self.lan_loss_streak = 0;
+            self.lan_rtt_streak = 0;
+            self.clean_windows = self.clean_windows.saturating_add(1);
+            return self.maybe_ramp_up(s, ceiling, now);
+        }
+
+        // 3. LAN policy exemption: require sustained confirmation + gentle backoff (never blindly halve!)
+        if self.route == SqcRouteKind::LanDirect {
+            if s.transport_loss_pct >= self.tuning.lan_loss_threshold_pct {
+                self.lan_loss_streak += 1;
+            } else {
+                self.lan_loss_streak = 0;
+            }
+            if rtt_delta >= self.tuning.lan_rtt_spike_delta_ms {
+                self.lan_rtt_streak += 1;
+            } else {
+                self.lan_rtt_streak = 0;
+            }
+            let confirmed = self.lan_loss_streak >= self.tuning.lan_loss_confirm_windows
+                || self.lan_rtt_streak >= self.tuning.lan_rtt_spike_confirm_windows;
+            if !confirmed {
+                return SqcDecision {
+                    total_budget_kbps: self.total_budget_kbps.min(ceiling),
+                    video_bitrate_kbps: Self::video_bitrate_for_budget(
+                        self.total_budget_kbps.min(ceiling),
+                        self.fec_ratio,
+                    ),
+                    fec_ratio: self.fec_ratio,
+                    step_down_operating_point: false,
+                    reason: "lan_exemption_unconfirmed_hold",
+                };
+            }
+            let prev = self.total_budget_kbps;
+            self.total_budget_kbps = ((self.total_budget_kbps as f32)
+                * self.tuning.lan_gentle_backoff_factor)
+                .round()
+                .clamp(2_000.0, ceiling as f32) as u32;
+            self.fec_ratio = (s.transport_loss_pct / 100.0 * 1.4).clamp(0.0, 0.15);
+            self.lan_loss_streak = 0;
+            self.lan_rtt_streak = 0;
+            self.clean_windows = 0;
+            self.last_backoff_at = Some(now);
+            emit_decision_trace(
+                ControllerSource::Governor,
+                DecisionParam::BitrateKbps,
+                f64::from(prev),
+                f64::from(self.total_budget_kbps),
+                "lan_confirmed_gentle_backoff",
+                DecisionContext {
+                    rtt_ms: s.rtt_ms,
+                    loss_percent: s.transport_loss_pct,
+                    ..Default::default()
+                },
+            );
+            return SqcDecision {
+                total_budget_kbps: self.total_budget_kbps,
+                video_bitrate_kbps: Self::video_bitrate_for_budget(self.total_budget_kbps, self.fec_ratio),
+                fec_ratio: self.fec_ratio,
+                step_down_operating_point: false,
+                reason: "lan_confirmed_gentle_backoff",
+            };
+        }
+
+        // 4. WAN / P2P / Relay congestion response (bounded wire budget = video + FEC)
+        let prev = self.total_budget_kbps;
+        let factor = if s.transport_loss_pct >= 8.0 || s.fec_unrec_frames >= 4 {
+            0.65
+        } else {
+            self.tuning.wan_loss_backoff_factor
+        };
+        self.total_budget_kbps = ((self.total_budget_kbps as f32) * factor)
+            .round()
+            .clamp(1_000.0, ceiling as f32) as u32;
+        self.fec_ratio = ((s.transport_loss_pct / 100.0) * 1.8).clamp(0.08, 0.35);
+        self.clean_windows = 0;
+        self.last_backoff_at = Some(now);
+        emit_decision_trace(
+            ControllerSource::Governor,
+            DecisionParam::BitrateKbps,
+            f64::from(prev),
+            f64::from(self.total_budget_kbps),
+            "wan_sqc_backoff",
+            DecisionContext {
+                rtt_ms: s.rtt_ms,
+                loss_percent: s.transport_loss_pct,
+                ..Default::default()
+            },
+        );
+        SqcDecision {
+            total_budget_kbps: self.total_budget_kbps,
+            video_bitrate_kbps: Self::video_bitrate_for_budget(self.total_budget_kbps, self.fec_ratio),
+            fec_ratio: self.fec_ratio,
+            step_down_operating_point: false,
+            reason: "wan_sqc_backoff",
+        }
+    }
+
+    fn maybe_ramp_up(&mut self, s: TelemetrySampleV2, ceiling: u32, now: Instant) -> SqcDecision {
+        // Decay FEC smoothly toward route floor during clean windows
+        let fec_floor = if self.route == SqcRouteKind::LanDirect {
+            0.0
+        } else {
+            0.08
+        };
+        self.fec_ratio = (self.fec_ratio * 0.85).max(fec_floor);
+        if self.fec_ratio < 0.01 && self.route == SqcRouteKind::LanDirect {
+            self.fec_ratio = 0.0;
+        }
+
+        let ramp_cooled = self
+            .last_ramp_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1));
+        let util = if s.actual_bitrate_kbps == 0 {
+            1.0
+        } else {
+            s.actual_bitrate_kbps as f32 / self.total_budget_kbps.max(1) as f32
+        };
+
+        // Do NOT blindly inflate bitrate cap on static screens where actual_bitrate < 55% of cap!
+        if self.clean_windows >= 2
+            && ramp_cooled
+            && self.total_budget_kbps < ceiling
+            && util >= self.tuning.ramp_up_utilization_floor
+        {
+            let prev = self.total_budget_kbps;
+            let step = ((self.total_budget_kbps as f32) * 0.12).max(500.0) as u32;
+            self.total_budget_kbps = (self.total_budget_kbps + step).min(ceiling);
+            self.last_ramp_at = Some(now);
+            emit_decision_trace(
+                ControllerSource::Governor,
+                DecisionParam::BitrateKbps,
+                f64::from(prev),
+                f64::from(self.total_budget_kbps),
+                "sqc_clean_ramp_up",
+                DecisionContext {
+                    rtt_ms: s.rtt_ms,
+                    loss_percent: s.transport_loss_pct,
+                    ..Default::default()
+                },
+            );
+        }
+
+        SqcDecision {
+            total_budget_kbps: self.total_budget_kbps.min(ceiling),
+            video_bitrate_kbps: Self::video_bitrate_for_budget(
+                self.total_budget_kbps.min(ceiling),
+                self.fec_ratio,
+            ),
+            fec_ratio: self.fec_ratio,
+            step_down_operating_point: false,
+            reason: "sqc_clean_hold_or_ramp",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lan_local_decode_drop_never_halves_bitrate_or_inflates_fec() {
+        let t0 = Instant::now();
+        let mut sqc = NetSqc::new(SqcRouteKind::LanDirect, 12_000, TuningProfile::default());
+        for i in 0..10u64 {
+            let d = sqc.on_telemetry(
+                TelemetrySampleV2 {
+                    transport_loss_pct: 0.0,
+                    fec_unrec_frames: 0,
+                    local_drop_frames: 3,
+                    rtt_ms: 2.0,
+                    actual_bitrate_kbps: 10_000,
+                    bitrate_ceiling_kbps: 25_000,
+                },
+                t0 + Duration::from_secs(i),
+            );
+            assert_eq!(d.total_budget_kbps, 12_000, "LAN network budget must stay untouched");
+            assert_eq!(d.fec_ratio, 0.0, "FEC must stay 0 on local decode drop");
+            assert!(d.step_down_operating_point, "must route to OperatingPoint step-down");
+        }
+    }
+
+    #[test]
+    fn wire_budget_invariant_holds_under_high_wan_fec() {
+        let t0 = Instant::now();
+        let mut sqc = NetSqc::new(SqcRouteKind::DirectP2p, 10_000, TuningProfile::default());
+        let d = sqc.on_telemetry(
+            TelemetrySampleV2 {
+                transport_loss_pct: 10.0,
+                fec_unrec_frames: 4,
+                local_drop_frames: 0,
+                rtt_ms: 95.0,
+                actual_bitrate_kbps: 9_000,
+                bitrate_ceiling_kbps: 15_000,
+            },
+            t0,
+        );
+        let wire_est = (d.video_bitrate_kbps as f32) * (1.0 + d.fec_ratio);
+        assert!(
+            wire_est <= (d.total_budget_kbps as f32) + 2.0,
+            "video ({}) + fec ({:.2}) = {wire_est:.0} must not exceed total budget {}",
+            d.video_bitrate_kbps,
+            d.fec_ratio,
+            d.total_budget_kbps
+        );
+    }
+}

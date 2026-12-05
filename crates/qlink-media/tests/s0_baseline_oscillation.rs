@@ -568,3 +568,208 @@ fn s0_logging_toggle_distribution_equivalence() {
         per_frame_overhead_ms
     );
 }
+
+// ============================================================================
+// M4 Mandatory Weak-Net & SQC Convergence CI Regression Gates (5 Gates)
+// ============================================================================
+
+#[test]
+fn m4_gate1_lan_zero_loss_with_local_drop_zero_halving_and_zero_fec() {
+    use qlink_media::sqc::{NetSqc, SqcRouteKind, TelemetrySampleV2};
+    use qlink_media::tuning::TuningProfile;
+    let t0 = Instant::now();
+    let mut sqc = NetSqc::new(SqcRouteKind::LanDirect, 12_000, TuningProfile::default());
+    for i in 0..30u64 {
+        let d = sqc.on_telemetry(
+            TelemetrySampleV2 {
+                transport_loss_pct: 0.0,
+                fec_unrec_frames: 0,
+                local_drop_frames: 4,
+                rtt_ms: 1.8,
+                actual_bitrate_kbps: 10_500,
+                bitrate_ceiling_kbps: 25_000,
+            },
+            t0 + Duration::from_secs(i),
+        );
+        assert_eq!(d.total_budget_kbps, 12_000, "LAN local drop must NEVER halve bitrate");
+        assert_eq!(d.fec_ratio, 0.0, "LAN local drop must NEVER inflate FEC");
+        assert!(d.step_down_operating_point);
+    }
+}
+
+#[test]
+fn m4_gate2_4k_at_4mbps_bpp_downscales_cleanly_without_oscillation() {
+    use qlink_media::operating_point::{ContentClass, OperatingPointSelector};
+    use qlink_proto::control::{QualityIntentMode, VideoCodec};
+    let t0 = Instant::now();
+    let mut sel = OperatingPointSelector::new();
+    let op = sel.select(
+        3840,
+        2160,
+        3840,
+        2160,
+        0,
+        0,
+        4_000,
+        60,
+        VideoCodec::H265,
+        QualityIntentMode::Auto,
+        ContentClass::Motion,
+        true,
+        t0,
+    );
+    assert!(op.width <= 1920, "4K@4Mbps must downscale to <=1080p for crisp bpp, got {}x{}", op.width, op.height);
+    // Oscillating bitrate around boundary within 2s must NOT ping-pong
+    let op2 = sel.select(
+        3840,
+        2160,
+        3840,
+        2160,
+        0,
+        0,
+        5_500,
+        60,
+        VideoCodec::H265,
+        QualityIntentMode::Auto,
+        ContentClass::Motion,
+        true,
+        t0 + Duration::from_secs(2),
+    );
+    assert_eq!((op2.width, op2.height), (op.width, op.height));
+}
+
+#[test]
+fn m4_gate3_weak_net_profiles_no_idr_storm_and_wire_budget_bounded() {
+    use qlink_media::idr::{IdrArbiter, IdrReason, IdrRouteClass};
+    use qlink_media::sqc::{NetSqc, SqcRouteKind, TelemetrySampleV2};
+    use qlink_media::tuning::TuningProfile;
+    let profiles = [
+        ("30ms_1pct", SqcRouteKind::DirectP2p, IdrRouteClass::DirectP2p, 30.0, 1.0, 1u32),
+        ("80ms_3pct", SqcRouteKind::DirectP2p, IdrRouteClass::DirectP2p, 80.0, 3.0, 2u32),
+        ("150ms_10pct_burst", SqcRouteKind::RelayBackup, IdrRouteClass::RelayBackup, 150.0, 10.0, 5u32),
+    ];
+    let t0 = Instant::now();
+    for (name, sqc_r, idr_r, rtt, loss, unrec) in profiles {
+        let mut sqc = NetSqc::new(sqc_r, 8_000, TuningProfile::default());
+        let mut idr = IdrArbiter::new(idr_r, TuningProfile::default());
+        for sec in 0..10u64 {
+            let now = t0 + Duration::from_secs(sec);
+            let d = sqc.on_telemetry(
+                TelemetrySampleV2 {
+                    transport_loss_pct: loss,
+                    fec_unrec_frames: unrec,
+                    local_drop_frames: 0,
+                    rtt_ms: rtt,
+                    actual_bitrate_kbps: 5_000,
+                    bitrate_ceiling_kbps: 15_000,
+                },
+                now,
+            );
+            let wire = (d.video_bitrate_kbps as f32) * (1.0 + d.fec_ratio);
+            assert!(
+                wire <= (d.total_budget_kbps as f32) + 2.0,
+                "{name}: video+fec wire budget violated"
+            );
+            // Burst 5 duplicate IDR triggers within 100ms -> at most 1 granted per cooldown!
+            for ms in [0u64, 20, 40, 60, 80] {
+                idr.request(IdrReason::ViewerRequest, now + Duration::from_millis(ms));
+            }
+        }
+        let (granted, suppressed) = idr.stats();
+        assert!(granted <= 10 && suppressed >= 35, "{name}: IDR storm not suppressed ({granted} granted, {suppressed} suppressed)");
+    }
+}
+
+#[test]
+fn m4_gate4_sqc_converged_zero_multi_writer_conflicts() {
+    use qlink_media::sqc::{NetSqc, SqcRouteKind, TelemetrySampleV2};
+    use qlink_media::tuning::TuningProfile;
+
+    let mut rec = DecisionRecorder::with_conflict_window(true, Duration::from_secs(1));
+    let t0 = Instant::now();
+    let mut sqc = NetSqc::new(SqcRouteKind::DirectP2p, 10_000, TuningProfile::default());
+    let mut prev_br = 10_000u32;
+    for i in 0..20u64 {
+        let now = t0 + Duration::from_millis(i * 500);
+        let d1 = sqc.on_telemetry(
+            TelemetrySampleV2 {
+                transport_loss_pct: if i % 4 == 0 { 4.5 } else { 0.2 },
+                fec_unrec_frames: if i % 4 == 0 { 2 } else { 0 },
+                local_drop_frames: 0,
+                rtt_ms: if i % 3 == 0 { 310.0 } else { 45.0 },
+                actual_bitrate_kbps: 6_000,
+                bitrate_ceiling_kbps: 15_000,
+            },
+            now,
+        );
+        if d1.video_bitrate_kbps != prev_br {
+            rec.record_at(
+                i * 500_000,
+                ControllerSource::Governor,
+                DecisionParam::BitrateKbps,
+                f64::from(prev_br),
+                f64::from(d1.video_bitrate_kbps),
+                d1.reason,
+                DecisionContext::default(),
+            );
+            prev_br = d1.video_bitrate_kbps;
+        }
+        let d2 = sqc.on_send_pressure(320.0, 3, now + Duration::from_millis(50));
+        if d2.video_bitrate_kbps != prev_br {
+            rec.record_at(
+                i * 500_000 + 50_000,
+                ControllerSource::Governor,
+                DecisionParam::BitrateKbps,
+                f64::from(prev_br),
+                f64::from(d2.video_bitrate_kbps),
+                d2.reason,
+                DecisionContext::default(),
+            );
+            prev_br = d2.video_bitrate_kbps;
+        }
+    }
+
+    assert!(
+        rec.conflicts().is_empty(),
+        "M4 converged NetSqc must produce ZERO multi-writer bitrate conflicts, got {}",
+        rec.conflicts().len()
+    );
+}
+
+#[test]
+fn m4_gate5_lan_large_idr_gt36_shards_uses_light_pacer() {
+    use bytes::Bytes;
+    use qlink_media::pacer::{EnqueueOutcome, MicroPacer, LAN_DIRECT_BURST_SHARDS};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let sent = Arc::new(AtomicUsize::new(0));
+    let sent_c = sent.clone();
+    let pacer = MicroPacer::new(Arc::new(move |_b: Bytes| {
+        sent_c.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    // <= 36 shards on LAN -> DirectSent (zero sleep)
+    let small: Vec<Bytes> = (0..LAN_DIRECT_BURST_SHARDS)
+        .map(|_| Bytes::from_static(&[0u8; 100]))
+        .collect();
+    assert_eq!(
+        pacer.enqueue_frame_routed_checked(1, false, small, 12_000, 1.0, true, false),
+        EnqueueOutcome::DirectSent
+    );
+
+    // > 36 shards (e.g. 64-shard 4K LAN IDR) -> MUST enter light pacer (`Queued`), NOT direct bypass!
+    let large_idr: Vec<Bytes> = (0..64).map(|_| Bytes::from_static(&[0u8; 100])).collect();
+    let t0 = Instant::now();
+    assert_eq!(
+        pacer.enqueue_frame_routed_checked(2, true, large_idr, 12_000, 1.0, true, false),
+        EnqueueOutcome::Queued
+    );
+    // Wait up to 100ms for all 36 + 64 = 100 shards to flush
+    while sent.load(Ordering::Relaxed) < 100 && t0.elapsed() < Duration::from_millis(100) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(sent.load(Ordering::Relaxed), 100);
+    let spread = MicroPacer::compute_lan_light_spread_window(64);
+    assert!(spread >= Duration::from_micros(1500) && spread <= Duration::from_millis(4));
+}

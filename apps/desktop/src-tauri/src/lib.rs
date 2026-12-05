@@ -233,6 +233,7 @@ struct ViewerLaunchOptions {
     fps: Option<u32>,
     bitrate_kbps: Option<u32>,
     auto_quality: Option<bool>,
+    quality_intent: Option<String>,
 }
 
 /// Process-lifetime Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so daemon sidecars
@@ -2157,6 +2158,16 @@ fn launch_viewer(
     }
     if opts.auto_quality == Some(false) {
         cmd.arg("--no-auto-quality");
+    }
+    if let Some(ref intent) = opts.quality_intent {
+        let norm = match intent.trim() {
+            "office_text" => "office_text",
+            "gaming" => "gaming",
+            "power_save" => "power_save",
+            _ => "auto",
+        };
+        cmd.arg("--quality-intent").arg(norm);
+        cmd.env("QLINK_QUALITY_INTENT", norm);
     }
     if let Some(forwards) = opts.forwards {
         for spec in forwards {
