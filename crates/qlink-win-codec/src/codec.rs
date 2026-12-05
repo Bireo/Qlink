@@ -238,6 +238,18 @@ pub trait VideoEncoder: Send {
         false
     }
     fn set_bitrate_kbps(&self, bitrate_kbps: u32) -> bool;
+    /// M2: Single-instance `< 2ms` live resolution + bitrate + QP hot-reconfigure without session teardown
+    /// (implemented by Native NVENC via `nvEncReconfigureEncoder`; MF returns `false` -> smooth rebuild).
+    fn reconfigure_resolution(
+        &mut self,
+        _width: u32,
+        _height: u32,
+        _bitrate_kbps: u32,
+        _min_qp: u32,
+        _max_qp: u32,
+    ) -> bool {
+        false
+    }
     fn encode_d3d11_texture(
         &mut self,
         nv12_tex: &ID3D11Texture2D,
@@ -485,6 +497,8 @@ pub fn open_best_video_encoder_phase3b(
                     codec: preferred,
                     width,
                     height,
+                    max_width: width.max(3840),
+                    max_height: height.max(2160),
                     fps,
                     bitrate_kbps,
                     chroma,

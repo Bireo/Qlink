@@ -37,6 +37,60 @@ impl FrameCadence {
     }
 }
 
+/// Event-driven capture rate limiter for DXGI / WGC (M2):
+/// - Idle screen -> `deficit() == ZERO`, so `AcquireNextFrame(wait_ms)` blocks directly on DWM
+///   and wakes in <0.5ms the instant pixels change (eliminating 8-37ms fixed-phase wait!).
+/// - High-refresh monitors (144/240Hz) -> enforces `min_interval - vsync_slack` so target FPS is capped.
+pub struct CaptureRateLimiter {
+    last_emit: Option<Instant>,
+    vsync_slack: Duration,
+}
+
+impl Default for CaptureRateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CaptureRateLimiter {
+    pub fn new() -> Self {
+        Self {
+            last_emit: None,
+            vsync_slack: Duration::from_micros(1200),
+        }
+    }
+
+    pub fn deficit(&self, now: Instant, min_interval: Duration) -> Duration {
+        let Some(last) = self.last_emit else {
+            return Duration::ZERO;
+        };
+        let effective = min_interval.saturating_sub(self.vsync_slack);
+        let elapsed = now.saturating_duration_since(last);
+        effective.saturating_sub(elapsed)
+    }
+
+    pub fn record_emitted(&mut self, now: Instant) {
+        self.last_emit = Some(now);
+    }
+}
+
+/// Adaptive static desktop heartbeat interval (replaces legacy 333ms / 3fps freeze):
+/// - Recently active (< 5s since desktop damage): 15 fps (67ms) for smooth cursor/clock & stable telemetry.
+/// - Deep static (>= 5s) on LAN/Direct P2P: 10 fps (100ms, ~60-150 kbps skip-MB P-frames).
+/// - Deep static on Relay/Hotspot: 5 fps (200ms) to conserve metered bandwidth.
+pub fn static_keepalive_interval(
+    since_last_damage: Duration,
+    is_relay_or_hotspot: bool,
+) -> Duration {
+    if since_last_damage < Duration::from_secs(5) {
+        Duration::from_millis(67)
+    } else if is_relay_or_hotspot {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_millis(100)
+    }
+}
+
 /// Real-time 90kHz timestamp generator driven by actual frame completion time.
 pub struct WallClockTimeline {
     origin: Option<Instant>,

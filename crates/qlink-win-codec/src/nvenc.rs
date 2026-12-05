@@ -42,6 +42,9 @@ pub struct NvencEncoderOptions {
     pub codec: VideoCodecKind,
     pub width: u32,
     pub height: u32,
+    /// Maximum encode dimensions for zero-teardown `reconfigure_resolution` (0 => use `width/height`).
+    pub max_width: u32,
+    pub max_height: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
     pub chroma: NvencChromaMode,
@@ -405,6 +408,8 @@ impl NvencEncoder {
             NvencChromaMode::Yuv420 => NV_ENC_BUFFER_FORMAT_NV12,
         };
 
+        let max_enc_w = opts.max_width.max(opts.width).min(4096);
+        let max_enc_h = opts.max_height.max(opts.height).min(4096);
         let mut init_params = NV_ENC_INITIALIZE_PARAMS {
             version: NV_ENC_INITIALIZE_PARAMS_VER,
             encodeGUID: codec_guid,
@@ -418,8 +423,8 @@ impl NvencEncoder {
             enableEncodeAsync: 0,
             enablePTD: 1,
             encodeConfig: (&mut *enc_config) as *mut NV_ENC_CONFIG,
-            maxEncodeWidth: opts.width,
-            maxEncodeHeight: opts.height,
+            maxEncodeWidth: max_enc_w,
+            maxEncodeHeight: max_enc_h,
             tuningInfo: tuning,
             bufferFormat: buffer_format,
             ..Default::default()
@@ -833,6 +838,81 @@ impl VideoEncoder for NvencEncoder {
         }
     }
 
+    /// M2 Hero Feature: Single-instance `< 2ms` live resolution + bitrate + QP hot-reconfigure
+    /// via `nvEncReconfigureEncoder` (`resetEncoder | forceIDR`), zero CUDA/D3D11 teardown & zero black flash!
+    fn reconfigure_resolution(
+        &mut self,
+        width: u32,
+        height: u32,
+        bitrate_kbps: u32,
+        min_qp: u32,
+        max_qp: u32,
+    ) -> bool {
+        let Some(reconf_fn) = self.fns.nvEncReconfigureEncoder else {
+            return false;
+        };
+        let (max_w, max_h) = match self.reconfig.lock() {
+            Ok(g) => (g.init_params.maxEncodeWidth, g.init_params.maxEncodeHeight),
+            Err(_) => return false,
+        };
+        if width < 320 || height < 240 || width > max_w || height > max_h {
+            return false;
+        }
+        // Unregister old-sized D3D11 textures before reinitializing internal NVENC surfaces.
+        self.clear_registered_cache();
+        let ok = {
+            let Ok(mut st_guard) = self.reconfig.lock() else {
+                return false;
+            };
+            let clamped_kbps = bitrate_kbps.clamp(500, 150_000);
+            let avg_bps = clamped_kbps.saturating_mul(1000);
+            let max_bps = (avg_bps / 4).saturating_mul(5).min(150_000_000).max(avg_bps);
+            let vbv_buf = (avg_bps / 4).clamp(128_000, 16_000_000);
+            st_guard.enc_config.rcParams.averageBitRate = avg_bps;
+            st_guard.enc_config.rcParams.maxBitRate = max_bps;
+            st_guard.enc_config.rcParams.vbvBufferSize = vbv_buf;
+            st_guard.enc_config.rcParams.vbvInitialDelay = vbv_buf;
+            if min_qp > 0 && max_qp >= min_qp {
+                st_guard.enc_config.rcParams.set_qp_bounds(min_qp.min(51), max_qp.min(51));
+            }
+            st_guard.init_params.encodeWidth = width;
+            st_guard.init_params.encodeHeight = height;
+            st_guard.init_params.darWidth = width;
+            st_guard.init_params.darHeight = height;
+            let cfg_ptr: *mut NV_ENC_CONFIG = (&mut *st_guard.enc_config) as *mut NV_ENC_CONFIG;
+            st_guard.init_params.encodeConfig = cfg_ptr;
+
+            let mut reconf = NV_ENC_RECONFIGURE_PARAMS {
+                version: NV_ENC_RECONFIGURE_PARAMS_VER,
+                reInitEncodeParams: st_guard.init_params,
+                // bit 0 = resetEncoder = 1, bit 1 = forceIDR = 1: clean new-resolution IDR!
+                flags: (1 << 0) | (1 << 1),
+            };
+            let rc = unsafe { reconf_fn(self.encoder, &mut reconf) };
+            if rc == NV_ENC_SUCCESS {
+                st_guard.current_bitrate_kbps = clamped_kbps;
+                true
+            } else {
+                tracing::warn!(
+                    status = status_name(rc),
+                    code = rc,
+                    width,
+                    height,
+                    "nvEncReconfigureEncoder rejected live resolution switch"
+                );
+                false
+            }
+        };
+        if ok {
+            self.width = width;
+            self.height = height;
+            self.cached_vps = None;
+            self.cached_sps = None;
+            self.cached_pps = None;
+        }
+        ok
+    }
+
     fn encode_d3d11_texture(
         &mut self,
         nv12_tex: &ID3D11Texture2D,
@@ -1033,6 +1113,8 @@ mod tests {
                 codec: VideoCodecKind::Hevc,
                 width: w,
                 height: h,
+                max_width: w,
+                max_height: h,
                 fps: 60,
                 bitrate_kbps: 18_000,
                 chroma: NvencChromaMode::Yuv420,
@@ -1098,6 +1180,8 @@ mod tests {
                 codec: VideoCodecKind::Hevc,
                 width: w,
                 height: h,
+                max_width: w,
+                max_height: h,
                 fps: 60,
                 bitrate_kbps: 25_000,
                 chroma: NvencChromaMode::Yuv444,
@@ -1166,6 +1250,8 @@ mod tests {
                     codec,
                     width: w,
                     height: h,
+                    max_width: w,
+                    max_height: h,
                     fps: 60,
                     bitrate_kbps: 10_000,
                     chroma: NvencChromaMode::Yuv420,

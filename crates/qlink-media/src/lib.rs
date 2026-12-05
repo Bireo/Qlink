@@ -9,6 +9,7 @@ pub mod diagnostics;
 pub mod fec;
 pub mod governor;
 pub mod metrics;
+pub mod operating_point;
 pub mod pacer;
 pub mod pipeline;
 pub mod telemetry;

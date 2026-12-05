@@ -216,6 +216,145 @@ impl HostSessionHub {
             .map(|rec| (rec.session_id.clone(), rec.perms.caps()))
     }
 
+    /// v2.0 Native Multi-Viewer Join (1 Controller + up to 3 Viewers = 4 concurrent sessions).
+    /// - Same `viewer_device_id` (same `tools_only` kind) cleanly replaces its own stale session.
+    /// - First non-tools session acquires `SessionRole::Controller`; subsequent distinct devices
+    ///   join as read-only `SessionRole::Viewer` (up to `MAX_V2_CONCURRENT_VIEWERS = 4`).
+    /// - Tools-only sessions are exempt from viewer cap and always join as `SessionRole::Viewer`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_join_v2_session(
+        &self,
+        session_id: String,
+        viewer_device_id: String,
+        sender_name: String,
+        same_account: bool,
+        requested_role: SessionRole,
+        perms: Arc<SessionToolPermissions>,
+        on_demote: Arc<dyn Fn() + Send + Sync>,
+        stop_flag: Arc<std::sync::atomic::AtomicBool>,
+        close_handle: Option<qlink_core::host::HostPeerCloseHandle>,
+        tools_only: bool,
+    ) -> Result<(ControlRoleUpdate, watch::Receiver<ControlRoleUpdate>), HostSessionSummary> {
+        const MAX_V2_CONCURRENT_VIEWERS: usize = 4;
+        let mut stale_to_close: Vec<(
+            Arc<std::sync::atomic::AtomicBool>,
+            Option<qlink_core::host::HostPeerCloseHandle>,
+            Arc<dyn Fn() + Send + Sync>,
+        )> = Vec::new();
+        let outcome = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+
+            // Preempt any stale session from the exact same `viewer_device_id` & kind first
+            let stale_sids: Vec<String> = g
+                .sessions
+                .iter()
+                .filter(|(sid, rec)| {
+                    rec.viewer_device_id == viewer_device_id
+                        && *sid != &session_id
+                        && rec.tools_only == tools_only
+                })
+                .map(|(sid, _)| sid.clone())
+                .collect();
+            let preserved_connected_at = stale_sids
+                .iter()
+                .filter_map(|sid| g.sessions.get(sid).map(|r| r.connected_at_ms))
+                .min();
+            for old_sid in stale_sids {
+                if let Some(old) = g.sessions.remove(&old_sid) {
+                    if g.controller_session_id.as_deref() == Some(old_sid.as_str()) {
+                        g.controller_session_id = None;
+                    }
+                    old.perms.set_controller(false);
+                    stale_to_close.push((old.stop_flag, old.close_handle, old.on_demote));
+                }
+            }
+
+            if !tools_only {
+                let active_non_tools = g.sessions.values().filter(|r| !r.tools_only).count();
+                if active_non_tools >= MAX_V2_CONCURRENT_VIEWERS {
+                    let busy = g
+                        .controller_session_id
+                        .as_ref()
+                        .and_then(|cid| g.sessions.get(cid))
+                        .or_else(|| g.sessions.values().find(|r| !r.tools_only))
+                        .map(|other| HostSessionSummary {
+                            session_id: other.session_id.clone(),
+                            viewer_device_id: other.viewer_device_id.clone(),
+                            sender_name: other.sender_name.clone(),
+                            same_account: other.same_account,
+                            connected_at_ms: other.connected_at_ms,
+                        })
+                        .unwrap_or(HostSessionSummary {
+                            session_id: String::new(),
+                            viewer_device_id: String::new(),
+                            sender_name: "已达并发上限".into(),
+                            same_account: false,
+                            connected_at_ms: now_unix_ms(),
+                        });
+                    return Err(busy);
+                }
+            }
+
+            let assign_role = if tools_only || requested_role == SessionRole::Viewer {
+                SessionRole::Viewer
+            } else if g.controller_session_id.is_none() {
+                g.lease_epoch = g.lease_epoch.saturating_add(1);
+                g.controller_session_id = Some(session_id.clone());
+                SessionRole::Controller
+            } else {
+                SessionRole::Viewer
+            };
+            perms.set_controller(assign_role == SessionRole::Controller);
+
+            let placeholder = ControlRoleUpdate {
+                role: assign_role as i32,
+                controller_device_id: String::new(),
+                controller_name: String::new(),
+                viewer_count: 0,
+                lease_epoch: g.lease_epoch,
+                reason: "joined".into(),
+                granted_caps_mask: perms.caps(),
+                grant_epoch: perms.epoch(),
+            };
+            let (role_tx, role_rx) = watch::channel(placeholder);
+
+            g.sessions.insert(
+                session_id.clone(),
+                SessionRecord {
+                    session_id: session_id.clone(),
+                    viewer_device_id,
+                    sender_name,
+                    same_account,
+                    connected_at_ms: preserved_connected_at.unwrap_or_else(now_unix_ms),
+                    role: assign_role,
+                    tools_only,
+                    perms,
+                    role_tx,
+                    on_demote,
+                    stop_flag,
+                    close_handle,
+                },
+            );
+
+            Self::broadcast_locked(&g, "session_joined");
+            let mine = g
+                .sessions
+                .get(&session_id)
+                .map(|s| s.role_tx.borrow().clone())
+                .unwrap();
+            (mine, role_rx)
+        };
+
+        for (old_stop, old_close, old_demote) in stale_to_close {
+            old_demote();
+            old_stop.store(true, Ordering::Release);
+            if let Some(h) = old_close {
+                h.close(b"replaced by newer session");
+            }
+        }
+        Ok(outcome)
+    }
+
     /// Strict 1-to-1 exclusive join (zero multi-viewer / hijack backdoor):
     /// - Same `viewer_device_id` reconnecting cleanly replaces its own stale session.
     /// - ANY different `viewer_device_id` while another session is active is immediately rejected!
@@ -841,6 +980,51 @@ mod tests {
         assert!(!perms_a.is_controller(), "Demoted Device A tool permissions must revoke immediately");
         assert!(demoted_a.load(Ordering::Acquire), "Demoted Device A must fire ReleaseAllInput hook!");
         assert_eq!(rx_a.borrow_and_update().role, SessionRole::Viewer as i32);
+    }
+
+    #[test]
+    fn v2_multi_viewer_admits_one_controller_and_three_viewers_rejects_fifth() {
+        let hub = HostSessionHub::new();
+        for i in 0..4usize {
+            let perms = SessionToolPermissions::new(false);
+            let (upd, _rx) = hub
+                .try_join_v2_session(
+                    format!("s-{i}"),
+                    format!("DEV-{i}"),
+                    format!("Device-{i}"),
+                    true,
+                    SessionRole::Unspecified,
+                    perms.clone(),
+                    Arc::new(|| {}),
+                    Arc::new(AtomicBool::new(false)),
+                    None,
+                    false,
+                )
+                .expect("up to 4 sessions must be admitted");
+            if i == 0 {
+                assert_eq!(upd.role, SessionRole::Controller as i32);
+                assert!(perms.is_controller());
+            } else {
+                assert_eq!(upd.role, SessionRole::Viewer as i32);
+                assert!(!perms.is_controller());
+            }
+        }
+        // 5th distinct device must be rejected cleanly
+        let err = hub
+            .try_join_v2_session(
+                "s-5".into(),
+                "DEV-5".into(),
+                "Device-5".into(),
+                true,
+                SessionRole::Viewer,
+                SessionToolPermissions::new(false),
+                Arc::new(|| {}),
+                Arc::new(AtomicBool::new(false)),
+                None,
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(err.viewer_device_id, "DEV-0");
     }
 
     #[test]

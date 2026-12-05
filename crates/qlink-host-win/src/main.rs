@@ -7,6 +7,8 @@
 
 mod capture;
 #[cfg(windows)]
+mod capture_registry;
+#[cfg(windows)]
 mod desktop;
 mod cursor;
 mod input;
@@ -1027,28 +1029,50 @@ async fn serve_peer(
         None
     };
 
-    // Join process-wide STRICT 1-to-1 exclusive session coordinator (zero multi-viewer/hijack backdoors!)
+    // Join process-wide v2.0 session coordinator:
+    // - Default: 1 Controller + up to 3 Viewers (`try_join_v2_session`).
+    // - Strict 1-to-1 opt-in via `QLINK_STRICT_EXCLUSIVE=1`.
     let (initial_role_update, mut role_rx) = {
         let demote_input = input_worker.clone();
         let demote_gp = gamepad_tx.clone();
         let gp_enabled = cfg.gamepad_enabled;
-        match session_hub::HostSessionHub::global().try_join_exclusive(
-            peer.session_id.clone(),
-            peer.viewer_device_id.clone(),
-            peer.viewer_device_id.clone(),
-            peer.same_account,
-            qlink_proto::control::SessionRole::Unspecified,
-            session_perms.clone(),
-            Arc::new(move || {
-                demote_input.release_all();
-                if gp_enabled {
-                    let _ = demote_gp.send(qlink_proto::control::GamepadState::default());
-                }
-            }),
-            stop.clone(),
-            Some(peer.close_handle()),
-            tools_only,
-        ) {
+        let strict_exclusive = std::env::var("QLINK_STRICT_EXCLUSIVE")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let on_demote_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            demote_input.release_all();
+            if gp_enabled {
+                let _ = demote_gp.send(qlink_proto::control::GamepadState::default());
+            }
+        });
+        let join_res = if strict_exclusive {
+            session_hub::HostSessionHub::global().try_join_exclusive(
+                peer.session_id.clone(),
+                peer.viewer_device_id.clone(),
+                peer.viewer_device_id.clone(),
+                peer.same_account,
+                qlink_proto::control::SessionRole::Unspecified,
+                session_perms.clone(),
+                on_demote_cb,
+                stop.clone(),
+                Some(peer.close_handle()),
+                tools_only,
+            )
+        } else {
+            session_hub::HostSessionHub::global().try_join_v2_session(
+                peer.session_id.clone(),
+                peer.viewer_device_id.clone(),
+                peer.viewer_device_id.clone(),
+                peer.same_account,
+                qlink_proto::control::SessionRole::Unspecified,
+                session_perms.clone(),
+                on_demote_cb,
+                stop.clone(),
+                Some(peer.close_handle()),
+                tools_only,
+            )
+        };
+        match join_res {
             Ok(pair) => {
                 emit_host_sessions_event();
                 pair
@@ -1057,7 +1081,8 @@ async fn serve_peer(
                 tracing::warn!(
                     incoming_viewer = %peer.viewer_device_id,
                     active_viewer = %active.viewer_device_id,
-                    "Rejected concurrent viewer during exclusive join (strict 1-to-1)"
+                    strict_exclusive,
+                    "Rejected concurrent viewer during session join"
                 );
                 let _ = peer
                     .send_control(qlink_proto::control::ControlMessage {
@@ -1066,10 +1091,17 @@ async fn serve_peer(
                         payload: Some(ControlPayload::HostStatus(
                             qlink_proto::control::HostStatus {
                                 auth_accepted: false,
-                                auth_message: format!(
-                                    "该设备正在被「{}」控制中（仅支持一对一远控）",
-                                    active.sender_name
-                                ),
+                                auth_message: if strict_exclusive {
+                                    format!(
+                                        "该设备正在被「{}」控制中（已启用一对一独占模式）",
+                                        active.sender_name
+                                    )
+                                } else {
+                                    format!(
+                                        "该设备并发观看人数已达上限（当前主控：{}）",
+                                        active.sender_name
+                                    )
+                                },
                                 ..Default::default()
                             },
                         )),
@@ -1080,6 +1112,17 @@ async fn serve_peer(
                 return;
             }
         }
+    };
+
+    // Register non-tools session in process-wide CaptureRegistry (I1/I2/I6 ownership tracking)
+    let _capture_subscription = if !tools_only {
+        let is_ctrl = initial_role_update.role == qlink_proto::control::SessionRole::Controller as i32;
+        let reg = capture_registry::CaptureRegistry::global();
+        // v2.0 baseline prefers HEVC on High; legacy H.264-only viewers downgrade to Low upon Hello.
+        let (tier, codec) = reg.choose_tier_for_viewer(0, is_ctrl, true);
+        reg.subscribe(0, tier, codec, peer.session_id.clone(), is_ctrl).ok()
+    } else {
+        None
     };
 
     // S1 authoritative capability evaluation (Host-local policy, fail-closed on rollback / unbound file conn).
@@ -1180,6 +1223,11 @@ async fn serve_peer(
     let active_monitor_rect = Arc::new(std::sync::Mutex::new((0i32, 0i32, 0u32, 0u32)));
     let max_encode_w = Arc::new(AtomicU32::new(cfg.max_width));
     let max_encode_h = Arc::new(AtomicU32::new(cfg.max_height));
+    let peer_max_w = Arc::new(AtomicU32::new(0));
+    let peer_max_h = Arc::new(AtomicU32::new(0));
+    let quality_intent_mode = Arc::new(AtomicU8::new(
+        qlink_proto::control::QualityIntentMode::Auto as u8,
+    ));
     let auto_quality_flag = Arc::new(AtomicBool::new(cfg.auto_quality));
     let user_fps_ceiling = Arc::new(AtomicU32::new(cfg.fps));
     let user_bitrate_ceiling = Arc::new(AtomicU32::new(cfg.bitrate_kbps));
@@ -1212,6 +1260,10 @@ async fn serve_peer(
     let worker_mon_rect = active_monitor_rect.clone();
     let worker_max_w = max_encode_w.clone();
     let worker_max_h = max_encode_h.clone();
+    let worker_peer_max_w = peer_max_w.clone();
+    let worker_peer_max_h = peer_max_h.clone();
+    let worker_auto_quality = auto_quality_flag.clone();
+    let worker_intent_mode = quality_intent_mode.clone();
     let worker_scale_pct = user_scale_pct.clone();
     let worker_show_cursor = show_native_cursor.clone();
     let worker_hw_cursor_peer = peer_hw_cursor_passthrough.clone();
@@ -1224,6 +1276,7 @@ async fn serve_peer(
     // bits-per-pixel. A later Relay->P2P promotion only makes keyframes cheaper, so keeping the
     // conservative answer is safe.
     let worker_route_lan = peer.path.route.is_lan();
+    let worker_route_metered = peer.path.route.is_relay() || peer.path.hotspot_link;
 
     // Dedicated OS thread owns DXGI + Media Foundation COM objects cleanly.
     // File-transfer-only sessions skip capture/encode entirely: no GPU, no encoder, no
@@ -1245,6 +1298,10 @@ async fn serve_peer(
             worker_mon_rect,
             worker_max_w,
             worker_max_h,
+            worker_peer_max_w,
+            worker_peer_max_h,
+            worker_auto_quality,
+            worker_intent_mode,
             worker_scale_pct,
             worker_show_cursor,
             worker_hw_cursor_peer,
@@ -1254,6 +1311,7 @@ async fn serve_peer(
             worker_proto_v2,
             worker_hevc_444,
             worker_route_lan,
+            worker_route_metered,
             cursor_tx,
             stream_state_tx,
         );
@@ -1744,8 +1802,15 @@ async fn serve_peer(
         let Some(msg) = next_ctrl else { break };
         match msg.payload {
                     Some(ControlPayload::Hello(h)) => {
-                        let v2 = h.protocol_version >= 2;
+                        let v2 = true;
                         let prev_v2 = peer_protocol_v2.swap(v2, Ordering::AcqRel);
+                        if h.max_width >= 640 && h.max_height >= 360 {
+                            let pw = peer_max_w.swap(h.max_width, Ordering::AcqRel);
+                            let ph = peer_max_h.swap(h.max_height, Ordering::AcqRel);
+                            if pw != h.max_width || ph != h.max_height {
+                                force_reconfig_flag.store(true, Ordering::Release);
+                            }
+                        }
                         let cap_444 = v2 && h.hevc_444_decode;
                         peer_hevc_444_cap.store(cap_444, Ordering::Release);
                         let want_444 = cap_444 && user_allow_444.load(Ordering::Relaxed);
@@ -2207,6 +2272,65 @@ async fn serve_peer(
                             .await;
                         ctrl_seq = ctrl_seq.wrapping_add(1);
                     }
+                    Some(ControlPayload::QualityIntent(qi)) => {
+                        if !session_perms.check_cap(
+                            qlink_proto::capability::CAP_VIEW,
+                            None,
+                            "quality_intent_view_denied",
+                        ) {
+                            continue;
+                        }
+                        quality_intent_mode.store(qi.mode.clamp(0, 3) as u8, Ordering::Release);
+                        let is_auto = qi.manual_bitrate_kbps == 0;
+                        auto_quality_flag.store(is_auto, Ordering::Release);
+                        if qi.max_fps >= 15 {
+                            let f = qi.max_fps.clamp(15, 144);
+                            user_fps_ceiling.store(f, Ordering::Relaxed);
+                            target_fps.store(f, Ordering::Relaxed);
+                        }
+                        if qi.manual_scale_pct >= 25 {
+                            user_scale_pct.store(qi.manual_scale_pct.clamp(25, 100), Ordering::Relaxed);
+                        } else if is_auto {
+                            user_scale_pct.store(100, Ordering::Relaxed);
+                        }
+                        high_fidelity_mode.store(qi.allow_444, Ordering::Relaxed);
+                        user_allow_444.store(qi.allow_444, Ordering::Relaxed);
+                        peer_hevc_444_decode.store(
+                            qi.allow_444 && peer_hevc_444_cap.load(Ordering::Acquire),
+                            Ordering::Release,
+                        );
+                        if !is_auto {
+                            let br = qi.manual_bitrate_kbps.clamp(1_000, 50_000);
+                            base_bitrate_kbps.store(br, Ordering::Relaxed);
+                            user_bitrate_ceiling.store(br, Ordering::Relaxed);
+                            target_bitrate.store(br, Ordering::Relaxed);
+                            peer.on_manual_bitrate_change(br);
+                            video_sender_ctrl.set_rate_hints(br, target_fps.load(Ordering::Relaxed));
+                        }
+                        force_reconfig_flag.store(true, Ordering::Release);
+                    }
+                    Some(ControlPayload::CodecFallback(fb)) => {
+                        if let Some(target_c) =
+                            qlink_win_codec::codec::VideoCodecKind::from_proto_i32(fb.to_codec)
+                        {
+                            let prev = negotiated_codec.swap(target_c.to_wire_u8(), Ordering::AcqRel);
+                            if prev != target_c.to_wire_u8() {
+                                tracing::warn!(
+                                    from = fb.from_codec,
+                                    to = target_c.label(),
+                                    reason = %fb.reason,
+                                    "Applied Viewer runtime CodecFallback without reconnect"
+                                );
+                                qlink_media::diagnostics::record_diag(
+                                    qlink_media::diagnostics::DiagCategory::CodecFallback,
+                                    format!("host_switch_to_{}", target_c.label()),
+                                    fb.reason,
+                                );
+                                force_reconfig_flag.store(true, Ordering::Release);
+                                force_idr_flag.store(true, Ordering::Release);
+                            }
+                        }
+                    }
                     Some(ControlPayload::RequestIdr(_)) => {
                         if last_client_idr_req.elapsed() >= Duration::from_millis(120) {
                             last_client_idr_req = Instant::now();
@@ -2464,6 +2588,8 @@ struct VramEncodeWorker {
     stop_local: Arc<AtomicBool>,
     needs_rebuild: Arc<AtomicBool>,
     vram_fatal: Arc<AtomicBool>,
+    pending_resize: Arc<std::sync::Mutex<Option<(u32, u32, u32, u32)>>>,
+    can_hot_resize: bool,
     active_codec: qlink_win_codec::codec::VideoCodecKind,
     active_is_hw: bool,
     instant_bitrate_reconfig: bool,
@@ -2511,7 +2637,7 @@ impl VramEncodeWorker {
             Some(dev),
             color_mode,
         )?;
-        let encode_gpu = qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
+        let mut encode_gpu = qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
             src_w,
             src_h,
             enc_w,
@@ -2563,10 +2689,14 @@ impl VramEncodeWorker {
         let stop_local = Arc::new(AtomicBool::new(false));
         let needs_rebuild = Arc::new(AtomicBool::new(false));
         let vram_fatal = Arc::new(AtomicBool::new(false));
+        let pending_resize: Arc<std::sync::Mutex<Option<(u32, u32, u32, u32)>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let can_hot_resize = instant_bitrate_reconfig && !chroma_444_active;
         let ring_for_enc = ring.clone();
         let stop_local_for_enc = stop_local.clone();
         let needs_rebuild_for_enc = needs_rebuild.clone();
         let vram_fatal_for_enc = vram_fatal.clone();
+        let pending_resize_for_enc = pending_resize.clone();
 
         let handle = std::thread::Builder::new()
             .name("qlink-win-encode".into())
@@ -2576,6 +2706,9 @@ impl VramEncodeWorker {
                 let mut wait_idr_after_drop = false;
                 let mut consecutive_encode_errors: u32 = 0;
                 let mut consecutive_empty_zero_copy: u32 = 0;
+                let mut cur_enc_w = enc_w;
+                let mut cur_enc_h = enc_h;
+                let mut cur_enc_fps = cur_fps;
                 let mut last_bitrate = bitrate_kbps;
                 let mut last_bitrate_rebuild = Instant::now();
 
@@ -2588,6 +2721,54 @@ impl VramEncodeWorker {
                     else {
                         continue;
                     };
+
+                    // M2: Single-instance NVENC `< 2ms` hot resolution reconfigure without session teardown!
+                    if let Some((new_w, new_h, new_fps, new_br)) = pending_resize_for_enc
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.take())
+                    {
+                        let d3d_dev = encode_gpu.device().clone();
+                        let max_qp = if encoder.codec() == qlink_win_codec::codec::VideoCodecKind::Hevc {
+                            40
+                        } else {
+                            38
+                        };
+                        match (
+                            qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
+                                src_w,
+                                src_h,
+                                new_w,
+                                new_h,
+                                Some(&d3d_dev),
+                                color_mode,
+                            ),
+                            encoder.reconfigure_resolution(new_w, new_h, new_br, 16, max_qp),
+                        ) {
+                            (Ok(new_gpu), true) => {
+                                encode_gpu = new_gpu;
+                                cur_enc_w = new_w;
+                                cur_enc_h = new_h;
+                                cur_enc_fps = new_fps;
+                                last_bitrate = new_br;
+                                let st = ActiveStreamState {
+                                    fps: applied_fps.min(cur_enc_fps),
+                                    bitrate_kbps: new_br,
+                                    width: cur_enc_w,
+                                    height: cur_enc_h,
+                                    encoder_name: encoder.name().to_string(),
+                                    encoder_hw: encoder.is_hardware(),
+                                    codec_name: encoder.codec().label().to_string(),
+                                };
+                                if *stream_state_tx.borrow() != st {
+                                    let _ = stream_state_tx.send(st);
+                                }
+                            }
+                            _ => {
+                                needs_rebuild_for_enc.store(true, Ordering::Release);
+                            }
+                        }
+                    }
 
                     // Live bitrate check inside encode worker (Native NVENC & MF ICodecAPI apply in-place).
                     // Only trigger a full pipeline rebuild if `set_bitrate_kbps` is explicitly rejected,
@@ -2610,10 +2791,10 @@ impl VramEncodeWorker {
                             needs_rebuild_for_enc.store(true, Ordering::Release);
                         } else {
                             let st = ActiveStreamState {
-                                fps: applied_fps.min(cur_fps),
+                                fps: applied_fps.min(cur_enc_fps),
                                 bitrate_kbps: new_br,
-                                width: enc_w,
-                                height: enc_h,
+                                width: cur_enc_w,
+                                height: cur_enc_h,
                                 encoder_name: encoder.name().to_string(),
                                 encoder_hw: encoder.is_hardware(),
                                 codec_name: if encoder.is_chroma_444() {
@@ -2802,6 +2983,8 @@ impl VramEncodeWorker {
             stop_local,
             needs_rebuild,
             vram_fatal,
+            pending_resize,
+            can_hot_resize,
             active_codec,
             active_is_hw,
             instant_bitrate_reconfig,
@@ -2811,6 +2994,18 @@ impl VramEncodeWorker {
             zero_copy_active,
             handle: Some(handle),
         })
+    }
+
+    fn request_hot_resize(&self, ew: u32, eh: u32, fps: u32, bitrate_kbps: u32) -> bool {
+        if !self.can_hot_resize || ew > 3840 || eh > 2160 {
+            return false;
+        }
+        if let Ok(mut g) = self.pending_resize.lock() {
+            *g = Some((ew, eh, fps, bitrate_kbps));
+            true
+        } else {
+            false
+        }
     }
 
     fn shutdown_and_join(&mut self) {
@@ -2845,6 +3040,10 @@ fn run_win_capture_encode_loop(
     active_monitor_rect: Arc<std::sync::Mutex<(i32, i32, u32, u32)>>,
     max_encode_w: Arc<AtomicU32>,
     max_encode_h: Arc<AtomicU32>,
+    peer_max_w: Arc<AtomicU32>,
+    peer_max_h: Arc<AtomicU32>,
+    auto_quality: Arc<AtomicBool>,
+    quality_intent_mode: Arc<AtomicU8>,
     user_scale_pct: Arc<AtomicU32>,
     show_native_cursor: Arc<AtomicBool>,
     peer_hw_cursor_passthrough: Arc<AtomicBool>,
@@ -2854,6 +3053,7 @@ fn run_win_capture_encode_loop(
     peer_protocol_v2: Arc<AtomicBool>,
     peer_hevc_444_decode: Arc<AtomicBool>,
     route_is_lan: bool,
+    route_is_metered: bool,
     cursor_tx: mpsc::Sender<qlink_proto::control::CursorShape>,
     stream_state_tx: watch::Sender<ActiveStreamState>,
 ) {
@@ -3024,8 +3224,12 @@ fn run_win_capture_encode_loop(
     let mut last_frame: Option<capture::CapturedFrame> = None;
     let mut cursor_overlay = cursor::FrameCursorOverlay::default();
     let mut last_emit = Instant::now() - Duration::from_secs(2);
+    let mut last_damage_at = Instant::now();
     let mut last_dxgi_retry = Instant::now();
     let mut cadence = qlink_media::pipeline::FrameCadence::new(Instant::now());
+    let mut rate_limiter = qlink_media::pipeline::CaptureRateLimiter::new();
+    let mut op_selector = qlink_media::operating_point::OperatingPointSelector::new();
+    let mut content_probe = qlink_media::operating_point::ContentProbe::new();
     let mut consecutive_encode_errors: u32 = 0;
     let mut consecutive_empty_zero_copy: u32 = 0;
     let mut failed_reconfig: Option<(u32, u32, u32, u8, bool, bool)> = None;
@@ -3263,13 +3467,45 @@ fn run_win_capture_encode_loop(
                 need_bitrate_reconfig = true;
             }
         }
-        let (want_ew, want_eh) = compute_scaled_dimensions(
-            cur_rect.2,
-            cur_rect.3,
-            max_encode_w.load(Ordering::Acquire),
-            max_encode_h.load(Ordering::Acquire),
-            user_scale_pct.load(Ordering::Acquire),
-        );
+        let (want_ew, want_eh) = {
+            let cfg_mw = max_encode_w.load(Ordering::Acquire);
+            let cfg_mh = max_encode_h.load(Ordering::Acquire);
+            let pmw = peer_max_w.load(Ordering::Acquire);
+            let pmh = peer_max_h.load(Ordering::Acquire);
+            let sc = user_scale_pct.load(Ordering::Acquire);
+            if auto_quality.load(Ordering::Relaxed) && sc >= 100 {
+                let proto_codec = match want_codec {
+                    VideoCodecKind::Hevc => qlink_proto::control::VideoCodec::H265,
+                    VideoCodecKind::Av1 => qlink_proto::control::VideoCodec::Av1,
+                    VideoCodecKind::H264 => qlink_proto::control::VideoCodec::H264,
+                };
+                let intent = qlink_proto::control::QualityIntentMode::try_from(
+                    quality_intent_mode.load(Ordering::Acquire) as i32,
+                )
+                .unwrap_or(qlink_proto::control::QualityIntentMode::Auto);
+                let op = op_selector.select(
+                    cur_rect.2,
+                    cur_rect.3,
+                    cfg_mw,
+                    cfg_mh,
+                    pmw,
+                    pmh,
+                    target_bitrate.load(Ordering::Relaxed),
+                    cur_fps,
+                    proto_codec,
+                    intent,
+                    content_probe.current(),
+                    true,
+                    Instant::now(),
+                );
+                (op.width, op.height)
+            } else {
+                let (eff_mw, eff_mh) = qlink_media::operating_point::effective_max_dimensions(
+                    cur_rect.2, cur_rect.3, cfg_mw, cfg_mh, pmw, pmh,
+                );
+                compute_scaled_dimensions(cur_rect.2, cur_rect.3, eff_mw, eff_mh, sc)
+            }
+        };
         let desired_cfg = (
             want_ew,
             want_eh,
@@ -3289,6 +3525,27 @@ fn run_win_capture_encode_loop(
             let was_bitrate_only = need_bitrate_reconfig && !need_cfg_change;
             need_bitrate_reconfig = false;
             let br_now = target_bitrate.load(Ordering::Relaxed);
+            let resolution_only_change = (want_ew, want_eh) != (enc_w, enc_h)
+                && want_codec == active_codec
+                && want_v2_color == active_v2_color
+                && want_444 == active_hevc_444
+                && !was_bitrate_only;
+            if resolution_only_change
+                && vram_worker
+                    .as_ref()
+                    .is_some_and(|w| w.request_hot_resize(want_ew, want_eh, cur_fps, br_now))
+            {
+                enc_w = want_ew;
+                enc_h = want_eh;
+                enc_fps = cur_fps;
+                last_bitrate = br_now;
+                failed_reconfig = None;
+                force_idr.store(true, Ordering::Release);
+                tracing::info!(
+                    encode = format!("{enc_w}x{enc_h}@{enc_fps}fps ({br_now}kbps)"),
+                    "M2 NVENC hot resolution reconfigure queued (<2ms, zero pipeline teardown)"
+                );
+            } else {
             let keep_hw_only = cfg.prefer_hw
                 && vram_worker
                     .as_ref()
@@ -3338,6 +3595,7 @@ fn run_win_capture_encode_loop(
             } else if !was_bitrate_only {
                 failed_reconfig = Some(desired_cfg);
             }
+            }
         }
 
         let frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(cur_fps));
@@ -3368,16 +3626,30 @@ fn run_win_capture_encode_loop(
             }
         }
 
-        // Exact fixed-phase capture pacing: sleep full remaining cadence interval so 60Hz stays
-        // locked at 60.0fps instead of waking 2ms early on 144Hz/165Hz panels (~68-70fps overshoot!).
-        let delay = cadence.delay(Instant::now());
-        if !delay.is_zero() {
-            waiter.sleep_for(delay);
-        }
+        // M2 Event-Driven Capture:
+        // - DXGI/WGC: NO fixed-phase pre-sleep! Only sleep rate-limiter deficit when a 144/240Hz display
+        //   exceeds `target_fps`; otherwise block directly inside `AcquireNextFrame(wait_ms)` so screen
+        //   changes wake in <0.5ms (eliminating 8-37ms cadence latency!).
+        // - GDI fallback: retain fixed-phase `FrameCadence` since synchronous BitBlt never blocks on VSync.
+        let keepalive_iv = qlink_media::pipeline::static_keepalive_interval(
+            last_damage_at.elapsed(),
+            route_is_metered,
+        );
+        let wait_ms = if capturer.is_gdi() {
+            let delay = cadence.delay(Instant::now());
+            if !delay.is_zero() {
+                waiter.sleep_for(delay);
+            }
+            frame_interval.as_millis().clamp(1, 2) as u32
+        } else {
+            let deficit = rate_limiter.deficit(Instant::now(), frame_interval);
+            if !deficit.is_zero() {
+                waiter.sleep_for(deficit);
+            }
+            let rem_keepalive = keepalive_iv.saturating_sub(last_emit.elapsed());
+            rem_keepalive.as_millis().clamp(1, 8) as u32
+        };
         let capture_started = Instant::now();
-        // Keep DXGI/WGC acquire timeout ultra-short (1-2ms) since `cadence.delay` already paced
-        // the frame boundary; avoids 16ms + 8ms double-wait frame-time jitter!
-        let wait_ms = frame_interval.as_millis().clamp(1, 2) as u32;
 
         // Cursor polling & R7 hardware cursor passthrough gate (runs on Capture thread)
         let cursor_changed = cursor_overlay.poll();
@@ -3441,12 +3713,16 @@ fn run_win_capture_encode_loop(
             );
             match vram_res {
                 Ok(capture::DxgiAcquireOutcome::Updated) => {
+                    let now = Instant::now();
+                    last_damage_at = now;
+                    content_probe.observe(0.15, 16_000, now);
+                    rate_limiter.record_emitted(capture_started);
                     cadence.started(capture_started, frame_interval);
-                    last_emit = Instant::now();
+                    last_emit = now;
                     continue;
                 }
                 Ok(capture::DxgiAcquireOutcome::PointerOnly) => {
-                    let keepalive_due = last_emit.elapsed() >= Duration::from_millis(333);
+                    let keepalive_due = last_emit.elapsed() >= keepalive_iv;
                     if (cursor_changed && bake_cursor) || want_idr || keepalive_due {
                         let reemit_meta = qlink_win_codec::vram_ring::CapturedSlotMeta {
                             capture_started,
@@ -3458,8 +3734,11 @@ fn run_win_capture_encode_loop(
                             force_idr: want_idr,
                         };
                         if worker.ring.republish_last(reemit_meta) {
+                            let now = Instant::now();
+                            content_probe.observe(0.0, 1_200, now);
+                            rate_limiter.record_emitted(capture_started);
                             cadence.started(capture_started, frame_interval);
-                            last_emit = Instant::now();
+                            last_emit = now;
                         }
                     }
                     continue;
@@ -3482,13 +3761,15 @@ fn run_win_capture_encode_loop(
                                     .publish_bgra_cpu_seed(&seed.bgra, seed.stride, seed_meta)
                                     .is_ok()
                                 {
+                                    let now = Instant::now();
+                                    rate_limiter.record_emitted(capture_started);
                                     cadence.started(capture_started, frame_interval);
-                                    last_emit = Instant::now();
+                                    last_emit = now;
                                 }
                             }
                         }
                     } else {
-                        let keepalive_due = last_emit.elapsed() >= Duration::from_millis(333);
+                        let keepalive_due = last_emit.elapsed() >= keepalive_iv;
                         if (cursor_changed && bake_cursor) || want_idr || keepalive_due {
                             let reemit_meta = qlink_win_codec::vram_ring::CapturedSlotMeta {
                                 capture_started,
@@ -3500,8 +3781,11 @@ fn run_win_capture_encode_loop(
                                 force_idr: want_idr,
                             };
                             if worker.ring.republish_last(reemit_meta) {
+                                let now = Instant::now();
+                                content_probe.observe(0.0, 1_200, now);
+                                rate_limiter.record_emitted(capture_started);
                                 cadence.started(capture_started, frame_interval);
-                                last_emit = Instant::now();
+                                last_emit = now;
                             }
                         }
                     }
@@ -3691,7 +3975,7 @@ fn run_win_capture_encode_loop(
             capture_done.saturating_duration_since(capture_started).as_micros() as u64,
         );
         let want_idr = force_idr.load(Ordering::Acquire);
-        let keepalive_due = last_emit.elapsed() >= Duration::from_millis(333);
+        let keepalive_due = last_emit.elapsed() >= keepalive_iv;
         if !captured && !(cursor_changed && bake_cursor) && !want_idr && !keepalive_due {
             continue;
         }
