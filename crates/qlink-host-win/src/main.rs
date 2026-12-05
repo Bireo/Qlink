@@ -108,6 +108,20 @@ struct Args {
     /// Enable JSON-line stdin/stdout IPC for Desktop Host UI (live incoming sessions + force disconnect)
     #[arg(long, default_value_t = false)]
     ipc_stdin: bool,
+    /// S1 Host-local capability preset ceiling (`full` | `support` | `view_only` | `file_only`).
+    /// Strictly local-only: Hub MUST NOT override or relax. Defaults to `full` so existing
+    /// Controllers preserve current behavior while still bounded by local subsystem switches.
+    #[arg(long, env = "QLINK_LOCAL_PRESET", default_value = "full")]
+    local_preset: String,
+    /// S1 Host-local rollback toggle to disable capability matrix (fail-closed if a restricted preset is active).
+    #[arg(long, env = "QLINK_DISABLE_CAPABILITY_MATRIX", default_value_t = false)]
+    disable_capability_matrix: bool,
+    /// S1 Host-local explicit confirmation allowing PRIVACY screen during `support` preset.
+    #[arg(long, env = "QLINK_SUPPORT_PRIVACY_CONFIRMED", default_value_t = false)]
+    support_privacy_confirmed: bool,
+    /// S1 Host-local opt-in allowing unbound standalone `qlink-file/1` sessions (default: rejected).
+    #[arg(long, env = "QLINK_ALLOW_STANDALONE_FILE_ONLY", default_value_t = false)]
+    allow_standalone_file_only: bool,
 }
 
 fn emit_host_sessions_event() {
@@ -430,6 +444,10 @@ struct StreamConfig {
     mic_enabled: bool,
     auto_quality: bool,
     require_assist_code: bool,
+    local_preset: qlink_proto::control::CapabilityPreset,
+    capability_matrix_enabled: bool,
+    support_privacy_confirmed: bool,
+    allow_standalone_file_only: bool,
 }
 
 enum MuteCmd {
@@ -500,6 +518,19 @@ async fn main() -> Result<()> {
         let _ = run_host_agent(identity, cfg, peer_tx).await;
     });
 
+    let parsed_preset = match args.local_preset.trim().to_ascii_lowercase().as_str() {
+        "view_only" | "viewonly" | "view-only" => qlink_proto::control::CapabilityPreset::ViewOnly,
+        "file_only" | "fileonly" | "file-only" => qlink_proto::control::CapabilityPreset::FileOnly,
+        "support" | "assist" => qlink_proto::control::CapabilityPreset::Support,
+        _ => qlink_proto::control::CapabilityPreset::Full,
+    };
+    let cap_matrix_env_off = std::env::var("QLINK_CAPABILITY_MATRIX")
+        .ok()
+        .map(|v| {
+            let v = v.trim();
+            v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
+        })
+        .unwrap_or(false);
     let stream_cfg = StreamConfig {
         fps: args.fps.clamp(5, 144),
         bitrate_kbps: args.bitrate_kbps.clamp(500, 50_000),
@@ -514,6 +545,10 @@ async fn main() -> Result<()> {
         mic_enabled: !args.no_mic,
         auto_quality: !args.no_auto_quality,
         require_assist_code: args.require_assist_code,
+        local_preset: parsed_preset,
+        capability_matrix_enabled: !args.disable_capability_matrix && !cap_matrix_env_off,
+        support_privacy_confirmed: args.support_privacy_confirmed,
+        allow_standalone_file_only: args.allow_standalone_file_only,
     };
 
     if args.ipc_stdin {
@@ -648,6 +683,44 @@ struct EncodedUnit {
     cap_delta_10us: u16,
     enc_delta_10us: u16,
     extra_flags: u8,
+}
+
+/// S1: Builds strictly Host-local capability policy from CLI/env switches (Hub MUST NOT relax).
+fn load_local_capability_policy(
+    cfg: &StreamConfig,
+    tool_ctx: &qlink_tools::ToolHostContext,
+) -> qlink_proto::capability::HostLocalCapabilityPolicy {
+    use qlink_proto::capability::*;
+
+    let mut mask = CAP_ALL_KNOWN;
+    if !tool_ctx.allow_remote_shell {
+        mask &= !CAP_TERMINAL;
+    }
+    if !tool_ctx.allow_port_forward {
+        mask &= !CAP_PORT_FORWARD;
+    }
+    if !tool_ctx.allow_file_transfer {
+        mask &= !(CAP_FILE_DOWNLOAD | CAP_FILE_UPLOAD);
+    }
+    if !cfg.clipboard_enabled {
+        mask &= !CAP_CLIPBOARD;
+    }
+    if !cfg.gamepad_enabled {
+        mask &= !CAP_GAMEPAD;
+    }
+    if !cfg.mic_enabled {
+        mask &= !CAP_MIC;
+    }
+
+    HostLocalCapabilityPolicy {
+        capability_matrix_enabled: cfg.capability_matrix_enabled,
+        local_preset: cfg.local_preset,
+        local_subsystem_mask: mask,
+        support_privacy_confirmed: cfg.support_privacy_confirmed,
+        allow_standalone_file_only: cfg.allow_standalone_file_only,
+        host_supports_final_frame_ack: false,
+        host_bulk_caps: qlink_proto::control::BulkCapabilities::default(),
+    }
 }
 
 async fn serve_peer(
@@ -936,12 +1009,23 @@ async fn serve_peer(
     let input_worker = InputWorkerHandle::spawn();
     let stop = Arc::new(AtomicBool::new(false));
     let session_perms = qlink_tools::SessionToolPermissions::new(false);
+    session_perms.set_device_id(&peer.viewer_device_id);
+    session_perms.attach_external_mask(peer.capability_mask());
     if tools_only && peer.same_account {
-        // Same-account file-transfer sessions may upload/download files but never inject input,
-        // open a terminal, port-forward, or hold the controller lease. Guest (assist-code)
-        // tools sessions stay download-only, exactly like a guest Viewer.
         session_perms.set_file_tools(true);
     }
+
+    // S1: Evaluate strictly Host-local capability policy before admitting the session.
+    // - Fail-closed rollback (v3.1 #1): rejects if capability_matrix is disabled locally while
+    //   a restricted preset (Support / ViewOnly / FileOnly) is active.
+    // - Unbound qlink-file/1 default reject (v3.1 #2): file connections that cannot bind to an
+    //   authorized active primary session are rejected unless standalone FileOnly is explicitly enabled.
+    let local_policy = load_local_capability_policy(&cfg, &tool_ctx);
+    let bound_primary = if tools_only {
+        session_hub::HostSessionHub::global().active_primary_session_for(&peer.viewer_device_id)
+    } else {
+        None
+    };
 
     // Join process-wide STRICT 1-to-1 exclusive session coordinator (zero multi-viewer/hijack backdoors!)
     let (initial_role_update, mut role_rx) = {
@@ -998,6 +1082,47 @@ async fn serve_peer(
         }
     };
 
+    // S1 authoritative capability evaluation (Host-local policy, fail-closed on rollback / unbound file conn).
+    let initial_assigned_role = qlink_proto::control::SessionRole::try_from(initial_role_update.role)
+        .unwrap_or(qlink_proto::control::SessionRole::Viewer);
+    let initial_grant = match local_policy.evaluate_session_grant(
+        initial_assigned_role,
+        tools_only,
+        bound_primary.is_some(),
+        bound_primary.as_ref().map(|(_, caps)| *caps),
+        None,
+    ) {
+        Ok(g) => g,
+        Err(reject) => {
+            tracing::warn!(
+                viewer = %peer.viewer_device_id,
+                tools_only,
+                reason = reject.message(),
+                "S1 Host-local capability policy rejected session (fail-closed)"
+            );
+            let _ = peer
+                .send_control(qlink_proto::control::ControlMessage {
+                    seq: ctrl_seq,
+                    ts_ms: 0,
+                    payload: Some(ControlPayload::HostStatus(
+                        qlink_proto::control::HostStatus {
+                            auth_accepted: false,
+                            auth_message: reject.message().to_string(),
+                            ..Default::default()
+                        },
+                    )),
+                })
+                .await;
+            session_hub::HostSessionHub::global().leave_session(&peer.session_id);
+            input_worker.shutdown();
+            peer.close();
+            return;
+        }
+    };
+    let _ = session_perms.update_capabilities(
+        initial_grant.granted_caps_mask,
+        initial_assigned_role == qlink_proto::control::SessionRole::Controller,
+    );
     // Phase 3 + INP-16 + VIEW-03: Accept auxiliary QUIC Bi-Streams with protocol-layer role enforcement.
     // Viewers are strictly restricted to Download-Only file transfer (`ListDir`/`Stat`/`Download` under
     // `--file-root`) and blocked from file Upload, ConPTY Terminal, and Port Forwarding!
@@ -1217,6 +1342,7 @@ async fn serve_peer(
     let video_proto_v2 = peer_protocol_v2.clone();
     let video_target_bitrate = target_bitrate.clone();
     let video_target_fps = target_fps.clone();
+    let video_perms = session_perms.clone();
     let video_tx_task = tokio::spawn(async move {
         // Tools-only (file-transfer) sessions carry no media: exit immediately so the
         // connection is left entirely to the file stream.
@@ -1234,6 +1360,9 @@ async fn serve_peer(
         while let Some(ready) = video_q_rx.recv().await {
             if video_stop.load(Ordering::Acquire) {
                 break;
+            }
+            if !video_perms.has_cap(qlink_proto::capability::CAP_VIEW) {
+                continue;
             }
             let age = ready.completed_at.elapsed();
             if !ready.keyframe && age > Duration::from_millis(90) {
@@ -1403,10 +1532,14 @@ async fn serve_peer(
     // uses high-priority (+8) ordered STREAM_AUDIO_V2 when negotiated, falling back to datagrams for legacy Viewers.
     let audio_sender = peer.audio_sender();
     let audio_stop_tx = stop.clone();
+    let audio_perms = session_perms.clone();
     let audio_tx_task = tokio::spawn(async move {
         while let Some((akind, aseq, ats, apayload)) = audio_rx.recv().await {
             if audio_stop_tx.load(Ordering::Acquire) {
                 break;
+            }
+            if !audio_perms.has_cap(qlink_proto::capability::CAP_SYSTEM_AUDIO) {
+                continue;
             }
             let _ = audio_sender.send_audio_packet(akind, aseq, ats, &apayload);
         }
@@ -1456,6 +1589,15 @@ async fn serve_peer(
             active_controller_id: role_snap.controller_device_id,
             viewer_count: role_snap.viewer_count,
             privacy_wallpaper: privacy.wallpaper_id(),
+            capabilities: Some(qlink_proto::control::NegotiatedCapabilities {
+                protocol_ver: qlink_proto::capability::UNIFIED_CAP_PROTOCOL_VER,
+                supports_final_frame_ack: false,
+                bulk: Some(local_policy.host_bulk_caps),
+                requested_preset: local_policy.local_preset as i32,
+                granted_caps_mask: session_perms.caps(),
+                grant_epoch: session_perms.epoch(),
+                hw_low_latency_decode: false,
+            }),
         }
     };
 
@@ -1585,8 +1727,8 @@ async fn serve_peer(
                     continue;
                 }
                 Some(clip) = clip_out_rx.recv(), if cfg.clipboard_enabled => {
-                    // Confirmed Product Rule: Viewers NEVER receive Host clipboard (no read, no write)!
-                    if session_perms.is_controller() {
+                    // S1: Outbound Host clipboard requires `CAP_CLIPBOARD`.
+                    if session_perms.has_cap(qlink_proto::capability::CAP_CLIPBOARD) {
                         let msg = qlink_proto::control::ControlMessage {
                             seq: ctrl_seq,
                             ts_ms: 0,
@@ -1628,6 +1770,42 @@ async fn serve_peer(
                                 })
                                 .await;
                             ctrl_seq = ctrl_seq.wrapping_add(1);
+                        }
+                        // S1: Re-evaluate Host-local capability policy against client's Hello capabilities
+                        // (client can only narrow, never widen; run revocation cleanup hooks if narrowed).
+                        let live_role = qlink_proto::control::SessionRole::try_from(
+                            session_hub::HostSessionHub::global()
+                                .snapshot_for(&peer.session_id)
+                                .role,
+                        )
+                        .unwrap_or(qlink_proto::control::SessionRole::Viewer);
+                        if let Ok(hello_grant) = local_policy.evaluate_session_grant(
+                            live_role,
+                            tools_only,
+                            bound_primary.is_some(),
+                            bound_primary.as_ref().map(|(_, caps)| *caps),
+                            h.capabilities.as_ref(),
+                        ) {
+                            let (_ep, revoked) = session_perms.update_capabilities(
+                                hello_grant.granted_caps_mask,
+                                live_role == qlink_proto::control::SessionRole::Controller,
+                            );
+                            if (revoked & qlink_proto::capability::CAP_CONTROL) != 0 {
+                                input_worker.release_all();
+                            }
+                            if (revoked & qlink_proto::capability::CAP_GAMEPAD) != 0
+                                && cfg.gamepad_enabled
+                            {
+                                let _ = gamepad_tx
+                                    .send(qlink_proto::control::GamepadState::default());
+                            }
+                            if (revoked & qlink_proto::capability::CAP_PRIVACY) != 0
+                                && privacy.is_active()
+                            {
+                                privacy.set_enabled(false);
+                                privacy_mode_val.store(0, Ordering::Relaxed);
+                                let _ = system_ops::wake_monitor();
+                            }
                         }
                         #[cfg(windows)]
                         let picked_codec = {
@@ -1679,20 +1857,29 @@ async fn serve_peer(
                         ctrl_seq = ctrl_seq.wrapping_add(1);
                     }
                     Some(ControlPayload::Input(ev)) => {
-                        if !session_perms.is_controller() {
-                            session_perms.record_rejected();
-                            tracing::warn!(
-                                viewer = %peer.viewer_device_id,
-                                rejected_ops = session_perms.rejected_count(),
-                                "Blocked Viewer control-stream Input injection at Host protocol layer (INP-16)"
-                            );
-                            continue;
-                        }
                         if let Some(qlink_proto::control::InputKind::Gamepad(ref g)) = ev.event {
+                            if !session_perms.is_controller()
+                                || !session_perms.check_cap(
+                                    qlink_proto::capability::CAP_GAMEPAD,
+                                    None,
+                                    "gamepad_input_denied",
+                                )
+                            {
+                                continue;
+                            }
                             if cfg.gamepad_enabled {
                                 let _ = gamepad_tx.send(g.clone());
                             }
                         } else {
+                            if !session_perms.is_controller()
+                                || !session_perms.check_cap(
+                                    qlink_proto::capability::CAP_CONTROL,
+                                    None,
+                                    "control_input_denied",
+                                )
+                            {
+                                continue;
+                            }
                             if let Ok(rect) = active_monitor_rect.lock() {
                                 if rect.2 > 0 && rect.3 > 0 {
                                     input_worker.set_monitor(*rect);
@@ -1703,18 +1890,34 @@ async fn serve_peer(
                     }
                     Some(ControlPayload::HostCommand(cmd)) => {
                         use qlink_proto::control::HostActionKind;
-                        if !session_perms.is_controller() {
-                            session_perms.record_rejected();
-                            tracing::warn!(
-                                viewer = %peer.viewer_device_id,
-                                action = cmd.action,
-                                arg = %cmd.arg,
-                                rejected_ops = session_perms.rejected_count(),
-                                "Blocked Viewer HostCommand at Host protocol layer (INP-16)"
-                            );
+                        let action_kind =
+                            HostActionKind::try_from(cmd.action).unwrap_or(HostActionKind::Unspecified);
+                        let cap_ok = match qlink_proto::capability::required_cap_for_host_action(action_kind) {
+                            Some(req_cap) => {
+                                session_perms.is_controller()
+                                    && session_perms.check_cap(
+                                        req_cap,
+                                        None,
+                                        "host_command_capability_denied",
+                                    )
+                            }
+                            None => {
+                                // Unspecified only permits quality/bitrate viewer hints when CAP_VIEW is held;
+                                // all unmapped action IDs are default-denied.
+                                cmd.action == HostActionKind::Unspecified as i32
+                                    && (cmd.arg.starts_with("quality:")
+                                        || cmd.arg.trim().parse::<u32>().is_ok())
+                                    && session_perms.check_cap(
+                                        qlink_proto::capability::CAP_VIEW,
+                                        None,
+                                        "quality_command_view_denied",
+                                    )
+                            }
+                        };
+                        if !cap_ok {
                             continue;
                         }
-                        match HostActionKind::try_from(cmd.action).unwrap_or(HostActionKind::Unspecified) {
+                        match action_kind {
                             HostActionKind::LockWorkstation => {
                                 let _ = qlink_advanced::lock_screen::lock_workstation();
                             }
@@ -2132,13 +2335,11 @@ async fn serve_peer(
                         }
                     }
                     Some(ControlPayload::Clipboard(clip)) if cfg.clipboard_enabled => {
-                        if !session_perms.is_controller() {
-                            session_perms.record_rejected();
-                            tracing::warn!(
-                                viewer = %peer.viewer_device_id,
-                                rejected_ops = session_perms.rejected_count(),
-                                "Blocked Viewer Clipboard write at Host protocol layer (INP-16)"
-                            );
+                        if !session_perms.check_cap(
+                            qlink_proto::capability::CAP_CLIPBOARD,
+                            None,
+                            "clipboard_write_capability_denied",
+                        ) {
                             continue;
                         }
                         let _ = clip_in_tx.send(clip);

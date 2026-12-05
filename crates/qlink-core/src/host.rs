@@ -90,6 +90,9 @@ pub struct HostPeer {
     pacer: Arc<MicroPacer>,
     /// Phase 2.3: Negotiated DF-PMTU shard payload size (`1410B` on verified LAN, `1100B`/`1140B` fallback).
     max_shard_payload: Arc<AtomicUsize>,
+    /// S1 live 16-bit capability mask mirrored from `SessionToolPermissions` for datagram gating
+    /// (`0x24 NACK` -> `CAP_VIEW`, `0x23..0x27` -> `CAP_CONTROL`, `0x22` -> `CAP_MIC`).
+    capability_mask: Arc<AtomicU32>,
     /// Phase 2.2: Persistent HMAC probe responder so Viewer's background Relay -> P2P promotion converges live.
     _probe_responder: Option<tokio::task::AbortHandle>,
 }
@@ -431,6 +434,11 @@ impl HostPeer {
 
     pub fn is_lan(&self) -> bool {
         self.path.route == RouteKind::LanDirect
+    }
+
+    /// Returns the shared live 16-bit capability mask enforced by this peer's datagram receiver.
+    pub fn capability_mask(&self) -> Arc<AtomicU32> {
+        self.capability_mask.clone()
     }
 
     /// Resets Governor stale path memory after a Relay <-> P2P path promotion/failback.
@@ -1294,20 +1302,29 @@ async fn accept_peer_session(
     // - `MEDIA_INPUT_WHEEL     (0x26)`: 0-RTT unreliable raw i16 sub-detent wheel (trackpad gestures)
     // - `MEDIA_INPUT_DISCRETE  (0x27)`: 0-RTT companion discrete key/button ordered by `discrete_seq`
     // - `MEDIA_MIC_ADPCM       (0x22)`: remote microphone audio
+    let capability_mask = Arc::new(AtomicU32::new(qlink_proto::capability::CAP_ALL_KNOWN));
     let dg_conn = conn.clone();
     let dg_input_tx = fast_input_tx.clone();
     let dg_discrete_seq = discrete_seq.clone();
     let dg_pacer = pacer.clone();
+    let dg_cap_mask = capability_mask.clone();
     tokio::spawn(async move {
         let mut last_mouse_seq: Option<u32> = None;
         let mut last_rel_seq: Option<u32> = None;
         let mut last_wheel_seq: Option<u32> = None;
         while let Ok(dgram) = dg_conn.read_datagram().await {
+            let live_caps = dg_cap_mask.load(AtomicOrdering::Acquire);
             if let Some(nack) = NackShardsDatagram::decode(dgram.clone()) {
-                let _ = dg_pacer.handle_nack(nack);
+                // v3.1 #11: `0x24` video shard NACK gated by `CAP_VIEW`.
+                if qlink_proto::capability::caps_allow(live_caps, qlink_proto::capability::CAP_VIEW) {
+                    let _ = dg_pacer.handle_nack(nack);
+                }
                 continue;
             }
             if let Some(m) = FastMouseDatagram::decode(dgram.clone()) {
+                if !qlink_proto::capability::caps_allow(live_caps, qlink_proto::capability::CAP_CONTROL) {
+                    continue;
+                }
                 let is_newer = match last_mouse_seq {
                     None => true,
                     Some(prev) => m.seq != prev && m.seq.wrapping_sub(prev) < 0x8000_0000,
@@ -1320,6 +1337,9 @@ async fn accept_peer_session(
                 continue;
             }
             if let Some(rel) = FastMouseRelDatagram::decode(dgram.clone()) {
+                if !qlink_proto::capability::caps_allow(live_caps, qlink_proto::capability::CAP_CONTROL) {
+                    continue;
+                }
                 let is_newer = match last_rel_seq {
                     None => true,
                     Some(prev) => rel.seq != prev && rel.seq.wrapping_sub(prev) < 0x8000_0000,
@@ -1336,6 +1356,9 @@ async fn accept_peer_session(
                 continue;
             }
             if let Some(wh) = FastWheelDatagram::decode(dgram.clone()) {
+                if !qlink_proto::capability::caps_allow(live_caps, qlink_proto::capability::CAP_CONTROL) {
+                    continue;
+                }
                 let is_newer = match last_wheel_seq {
                     None => true,
                     Some(prev) => wh.seq != prev && wh.seq.wrapping_sub(prev) < 0x8000_0000,
@@ -1352,6 +1375,9 @@ async fn accept_peer_session(
                 continue;
             }
             if let Some(disc) = FastDiscreteInputDatagram::decode(dgram.clone()) {
+                if !qlink_proto::capability::caps_allow(live_caps, qlink_proto::capability::CAP_CONTROL) {
+                    continue;
+                }
                 // Red-Team Backpressure Invariant (R8): NEVER advance `DiscreteInputSequencer` unless
                 // `dg_input_tx` has guaranteed headroom for a full reorder-window flush (>= 65 slots)!
                 // Under extreme consumer backpressure, skipping the unreliable 0x27 datagram lets the
@@ -1368,7 +1394,9 @@ async fn accept_peer_session(
                 continue;
             }
             if let Some((ahdr, apayload)) = qlink_proto::media::AudioPacketHeader::decode(dgram) {
-                if ahdr.kind == qlink_proto::media::MEDIA_MIC_ADPCM {
+                if ahdr.kind == qlink_proto::media::MEDIA_MIC_ADPCM
+                    && qlink_proto::capability::caps_allow(live_caps, qlink_proto::capability::CAP_MIC)
+                {
                     let _ = mic_tx.try_send(crate::viewer::AudioDatagram {
                         kind: ahdr.kind,
                         seq: ahdr.seq,
@@ -1489,6 +1517,7 @@ async fn accept_peer_session(
         session_started: Instant::now(),
         pacer,
         max_shard_payload,
+        capability_mask,
         _probe_responder: probe_responder_handle,
     };
     let _ = peer_tx.send(peer).await;
@@ -1696,20 +1725,29 @@ async fn accept_direct_lan_connection(
         .unwrap_or(MAX_SHARD_PAYLOAD);
     let max_shard_payload = Arc::new(AtomicUsize::new(initial_payload));
 
+    let capability_mask = Arc::new(AtomicU32::new(qlink_proto::capability::CAP_ALL_KNOWN));
     let dg_conn = conn.clone();
     let dg_input_tx = fast_input_tx.clone();
     let dg_discrete_seq = discrete_seq.clone();
     let dg_pacer = pacer.clone();
+    let dg_cap_mask = capability_mask.clone();
     tokio::spawn(async move {
         let mut last_mouse_seq: Option<u32> = None;
         let mut last_rel_seq: Option<u32> = None;
         let mut last_wheel_seq: Option<u32> = None;
         while let Ok(dgram) = dg_conn.read_datagram().await {
+            let live_caps = dg_cap_mask.load(AtomicOrdering::Acquire);
             if let Some(nack) = NackShardsDatagram::decode(dgram.clone()) {
-                let _ = dg_pacer.handle_nack(nack);
+                // v3.1 #11: `0x24` video shard NACK gated by `CAP_VIEW`.
+                if qlink_proto::capability::caps_allow(live_caps, qlink_proto::capability::CAP_VIEW) {
+                    let _ = dg_pacer.handle_nack(nack);
+                }
                 continue;
             }
             if let Some(m) = FastMouseDatagram::decode(dgram.clone()) {
+                if !qlink_proto::capability::caps_allow(live_caps, qlink_proto::capability::CAP_CONTROL) {
+                    continue;
+                }
                 let is_newer = match last_mouse_seq {
                     None => true,
                     Some(prev) => m.seq != prev && m.seq.wrapping_sub(prev) < 0x8000_0000,
@@ -1721,6 +1759,9 @@ async fn accept_direct_lan_connection(
                 continue;
             }
             if let Some(rel) = FastMouseRelDatagram::decode(dgram.clone()) {
+                if !qlink_proto::capability::caps_allow(live_caps, qlink_proto::capability::CAP_CONTROL) {
+                    continue;
+                }
                 let is_newer = match last_rel_seq {
                     None => true,
                     Some(prev) => rel.seq != prev && rel.seq.wrapping_sub(prev) < 0x8000_0000,
@@ -1737,6 +1778,9 @@ async fn accept_direct_lan_connection(
                 continue;
             }
             if let Some(wh) = FastWheelDatagram::decode(dgram.clone()) {
+                if !qlink_proto::capability::caps_allow(live_caps, qlink_proto::capability::CAP_CONTROL) {
+                    continue;
+                }
                 let is_newer = match last_wheel_seq {
                     None => true,
                     Some(prev) => wh.seq != prev && wh.seq.wrapping_sub(prev) < 0x8000_0000,
@@ -1753,6 +1797,9 @@ async fn accept_direct_lan_connection(
                 continue;
             }
             if let Some(disc) = FastDiscreteInputDatagram::decode(dgram.clone()) {
+                if !qlink_proto::capability::caps_allow(live_caps, qlink_proto::capability::CAP_CONTROL) {
+                    continue;
+                }
                 if dg_input_tx.capacity() >= 65 {
                     let ready = {
                         let mut guard = dg_discrete_seq.lock().unwrap_or_else(|e| e.into_inner());
@@ -1765,7 +1812,9 @@ async fn accept_direct_lan_connection(
                 continue;
             }
             if let Some((ahdr, apayload)) = qlink_proto::media::AudioPacketHeader::decode(dgram) {
-                if ahdr.kind == qlink_proto::media::MEDIA_MIC_ADPCM {
+                if ahdr.kind == qlink_proto::media::MEDIA_MIC_ADPCM
+                    && qlink_proto::capability::caps_allow(live_caps, qlink_proto::capability::CAP_MIC)
+                {
                     let _ = mic_tx.try_send(crate::viewer::AudioDatagram {
                         kind: ahdr.kind,
                         seq: ahdr.seq,
@@ -1851,6 +1900,7 @@ async fn accept_direct_lan_connection(
         session_started: Instant::now(),
         pacer,
         max_shard_payload,
+        capability_mask,
         _probe_responder: None,
     };
     let _ = peer_tx.send(peer).await;

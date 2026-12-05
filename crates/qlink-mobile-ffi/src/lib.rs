@@ -667,6 +667,16 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             requested_role: qlink_proto::control::SessionRole::Controller as i32,
                             sender_name: "mobile-viewer".into(),
                             supports_opus_audio: true,
+                            capabilities: Some(qlink_proto::control::NegotiatedCapabilities {
+                                protocol_ver: qlink_proto::capability::UNIFIED_CAP_PROTOCOL_VER,
+                                supports_final_frame_ack: false,
+                                bulk: Some(qlink_proto::control::BulkCapabilities::default()),
+                                requested_preset: qlink_proto::control::CapabilityPreset::Full
+                                    as i32,
+                                granted_caps_mask: 0,
+                                grant_epoch: 0,
+                                hw_low_latency_decode: true,
+                            }),
                         }))
                         .await;
                 });

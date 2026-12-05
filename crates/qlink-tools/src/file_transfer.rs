@@ -390,6 +390,19 @@ pub async fn handle_host_stream_with_perms(
     let req: FileRequest = read_json_frame(&mut recv).await?;
     match req {
         FileRequest::ListDir { path } => {
+            if let Some(p) = perms {
+                if !p.check_cap(
+                    qlink_proto::capability::CAP_FILE_DOWNLOAD,
+                    None,
+                    "file_list_capability_denied",
+                ) {
+                    return write_error_response(
+                        &mut send,
+                        "permission denied: FILE_DOWNLOAD capability required",
+                    )
+                    .await;
+                }
+            }
             if file_root.is_none() && path.trim().eq_ignore_ascii_case("DRIVES") {
                 write_json_frame(
                     &mut send,
@@ -437,6 +450,19 @@ pub async fn handle_host_stream_with_perms(
             path,
             hash_prefix_bytes,
         } => {
+            if let Some(p) = perms {
+                if !p.check_cap(
+                    qlink_proto::capability::CAP_FILE_DOWNLOAD,
+                    None,
+                    "file_stat_capability_denied",
+                ) {
+                    return write_error_response(
+                        &mut send,
+                        "permission denied: FILE_DOWNLOAD capability required",
+                    )
+                    .await;
+                }
+            }
             let target = match resolve_host_path(&path, file_root) {
                 Ok(p) => p,
                 Err(e) => return write_error_response(&mut send, &e.to_string()).await,
@@ -482,6 +508,19 @@ pub async fn handle_host_stream_with_perms(
             offset,
             max_bytes,
         } => {
+            if let Some(p) = perms {
+                if !p.check_cap(
+                    qlink_proto::capability::CAP_FILE_DOWNLOAD,
+                    None,
+                    "file_download_capability_denied",
+                ) {
+                    return write_error_response(
+                        &mut send,
+                        "permission denied: FILE_DOWNLOAD capability required",
+                    )
+                    .await;
+                }
+            }
             let target = match resolve_host_path(&remote_path, file_root) {
                 Ok(p) => p,
                 Err(e) => return write_error_response(&mut send, &e.to_string()).await,
@@ -521,6 +560,19 @@ pub async fn handle_host_stream_with_perms(
             let mut remaining = data_bytes;
             let mut buf = vec![0u8; CHUNK_SIZE];
             while remaining > 0 {
+                if let Some(p) = perms {
+                    if !p.check_cap(
+                        qlink_proto::capability::CAP_FILE_DOWNLOAD,
+                        None,
+                        "file_download_revoked_mid_stream",
+                    ) {
+                        return write_error_response(
+                            &mut send,
+                            "download aborted: FILE_DOWNLOAD capability revoked",
+                        )
+                        .await;
+                    }
+                }
                 let want = (remaining as usize).min(buf.len());
                 let n = file.read(&mut buf[..want]).await?;
                 if n == 0 {
@@ -546,15 +598,14 @@ pub async fn handle_host_stream_with_perms(
             truncate_if_zero,
         } => {
             if let Some(p) = perms {
-                if !p.can_upload() {
-                    p.record_rejected();
-                    tracing::warn!(
-                        path = %remote_path,
-                        "Protocol-layer role gate rejected Viewer file upload/overwrite (INP-16/VIEW-03)"
-                    );
+                if !p.check_cap(
+                    qlink_proto::capability::CAP_FILE_UPLOAD,
+                    None,
+                    "file_upload_capability_denied",
+                ) {
                     return write_error_response(
                         &mut send,
-                        "permission denied: viewer role is download-only (upload/overwrite forbidden)",
+                        "permission denied: FILE_UPLOAD capability required",
                     )
                     .await;
                 }
@@ -587,15 +638,18 @@ pub async fn handle_host_stream_with_perms(
             let mut buf = vec![0u8; CHUNK_SIZE];
             while remaining > 0 {
                 if let Some(p) = perms {
-                    if !p.can_upload() {
-                        p.record_rejected();
-                        tracing::info!(
-                            path = %remote_path,
-                            "Session demoted to Viewer mid-upload; aborting upload immediately (VIEW-06)"
-                        );
+                    if !p.check_cap(
+                        qlink_proto::capability::CAP_FILE_UPLOAD,
+                        None,
+                        "file_upload_revoked_mid_stream",
+                    ) {
+                        drop(file);
+                        if offset == 0 && truncate_if_zero {
+                            let _ = fs::remove_file(&target).await;
+                        }
                         return write_error_response(
                             &mut send,
-                            "upload aborted: session demoted to viewer role",
+                            "upload aborted: FILE_UPLOAD capability revoked",
                         )
                         .await;
                     }

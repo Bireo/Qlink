@@ -147,6 +147,12 @@ impl TerminalRegistry {
             let _ = sess.cmd_tx.send(PtyCommand::Kill);
         }
     }
+
+    /// Actively terminates a terminal session AND its entire child process tree (Windows Job Object).
+    /// Used when `CAP_TERMINAL` is actively revoked (`v3.1 #8`), whereas normal disconnect keeps the session alive.
+    pub fn kill_session_tree(&self, session_id: &str) {
+        self.kill_session(session_id);
+    }
 }
 
 async fn write_frame(send: &mut quinn::SendStream, op: u8, payload: &[u8]) -> Result<()> {
@@ -187,9 +193,21 @@ pub(crate) async fn write_error_frame(send: &mut quinn::SendStream, msg: &str) -
 
 /// Host-side handler for one `STREAM_TERMINAL` (`0x02`) Bi-Stream.
 pub async fn handle_host_stream(
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    registry: Arc<TerminalRegistry>,
+) -> Result<()> {
+    handle_host_stream_tracked(send, recv, registry, None).await
+}
+
+/// Host-side handler that additionally records the attached `session_id` into `attached_sid` so
+/// active `CAP_TERMINAL` revocation can kill the session's process tree immediately (`v3.1 #8`),
+/// while ordinary network disconnects return normally and keep the terminal alive.
+pub async fn handle_host_stream_tracked(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     registry: Arc<TerminalRegistry>,
+    attached_sid: Option<Arc<Mutex<Option<String>>>>,
 ) -> Result<()> {
     let Some((op, payload)) = read_frame(&mut recv).await? else {
         return Ok(());
@@ -209,6 +227,11 @@ pub async fn handle_host_stream(
             return Err(e);
         }
     };
+    if let Some(ref slot) = attached_sid {
+        if let Ok(mut g) = slot.lock() {
+            *g = Some(req.session_id.clone());
+        }
+    }
 
     // Subscribe BEFORE snapshotting scrollback so zero bytes are lost between replay and live stream.
     let mut live_rx = session.output_tx.subscribe();
@@ -408,6 +431,11 @@ fn spawn_windows_conpty(cols: u16, rows: u16, shell: Option<&str>) -> Result<Ter
     use windows::Win32::System::Console::{
         ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON,
     };
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
     use windows::Win32::System::Pipes::CreatePipe;
     use windows::Win32::System::Threading::{
         CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
@@ -527,6 +555,28 @@ fn spawn_windows_conpty(cols: u16, rows: u16, shell: Option<&str>) -> Result<Ter
         let pid = pi.dwProcessId;
         let _ = CloseHandle(pi.hThread);
 
+        // Assign the shell process to a per-terminal Windows Job Object with KILL_ON_JOB_CLOSE so
+        // active CAP_TERMINAL revocation (`PtyCommand::Kill`) terminates the ENTIRE child process tree!
+        let job_handle = CreateJobObjectW(None, None).ok().and_then(|h_job| {
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set_ok = SetInformationJobObject(
+                h_job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION) as *const c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .is_ok();
+            let assign_ok = set_ok && AssignProcessToJobObject(h_job, pi.hProcess).is_ok();
+            if assign_ok {
+                Some(h_job)
+            } else {
+                let _ = CloseHandle(h_job);
+                None
+            }
+        });
+        let job_raw = job_handle.map(|h| h.0 as usize).unwrap_or(0);
+
         let alive = Arc::new(AtomicBool::new(true));
         let exit_code = Arc::new(Mutex::new(None));
         let scrollback = Arc::new(Mutex::new(ScrollbackRing::new(SCROLLBACK_CAPACITY)));
@@ -611,10 +661,18 @@ fn spawn_windows_conpty(cols: u16, rows: u16, shell: Option<&str>) -> Result<Ter
                             );
                         }
                         PtyCommand::Kill => {
+                            if job_raw != 0 {
+                                let h_job = HANDLE(job_raw as *mut c_void);
+                                let _ = TerminateJobObject(h_job, 1);
+                            }
                             let _ = TerminateProcess(h_proc, 1);
                             break;
                         }
                     }
+                }
+                if job_raw != 0 {
+                    let h_job = HANDLE(job_raw as *mut c_void);
+                    let _ = CloseHandle(h_job);
                 }
                 let _ = CloseHandle(h_write);
                 ClosePseudoConsole(h_con);

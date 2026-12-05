@@ -830,6 +830,21 @@ async fn main() -> Result<()> {
             },
             sender_name: sender_display_name,
             supports_opus_audio: true,
+            capabilities: Some(qlink_proto::control::NegotiatedCapabilities {
+                protocol_ver: qlink_proto::capability::UNIFIED_CAP_PROTOCOL_VER,
+                supports_final_frame_ack: false,
+                bulk: Some(qlink_proto::control::BulkCapabilities::default()),
+                requested_preset: if args.file_ipc {
+                    qlink_proto::control::CapabilityPreset::FileOnly as i32
+                } else if live_view_only {
+                    qlink_proto::control::CapabilityPreset::ViewOnly as i32
+                } else {
+                    qlink_proto::control::CapabilityPreset::Full as i32
+                },
+                granted_caps_mask: 0,
+                grant_epoch: 0,
+                hw_low_latency_decode: true,
+            }),
         }))
         .await;
     println!("============================================================");

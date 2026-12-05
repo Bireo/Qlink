@@ -57,6 +57,9 @@ pub struct Hello {
     /// Viewer supports 48kHz stereo Opus (`0x20`) + XOR-FEC (`0x28`) desktop audio (~96 kbps vs 387 kbps ADPCM).
     #[prost(bool, tag = "15")]
     pub supports_opus_audio: bool,
+    /// S1 unified capability negotiation (codec flags, bulk capabilities, final_frame_ack, requested preset).
+    #[prost(message, optional, tag = "16")]
+    pub capabilities: Option<NegotiatedCapabilities>,
 }
 
 /// Reserved. Every field of a capture reconfiguration currently travels as an
@@ -379,6 +382,9 @@ pub struct HostStatus {
     /// Active privacy screen wallpaper preset ID (e.g. `"tech_grid"`, `"solid_black"`).
     #[prost(string, tag = "25")]
     pub privacy_wallpaper: String,
+    /// S1 authoritative Host capability negotiation response (granted_caps_mask, grant_epoch, bulk, final_frame_ack).
+    #[prost(message, optional, tag = "26")]
+    pub capabilities: Option<NegotiatedCapabilities>,
 }
 
 /// Authoritative per-session role enforced at the Host protocol layer (`INP-15`, `INP-16`, `VIEW-01..12`).
@@ -424,6 +430,12 @@ pub struct ControlRoleUpdate {
     pub lease_epoch: u64,
     #[prost(string, tag = "6")]
     pub reason: String,
+    /// S1 authoritative 16-bit granted capability mask after this role update.
+    #[prost(uint32, tag = "7")]
+    pub granted_caps_mask: u32,
+    /// S1 monotonic capability grant epoch.
+    #[prost(uint64, tag = "8")]
+    pub grant_epoch: u64,
 }
 
 /// Operation kind for Host physical-screen annotation overlays (`VIEW-01`, `VIEW-02`, `VIEW-08..12`).
@@ -524,6 +536,80 @@ pub struct SwitchPath {
     pub overlap_ms: u32,
 }
 
+/// S1 coarse UI capability presets mapped to exact 16-bit capability bitmasks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, prost::Enumeration)]
+#[repr(i32)]
+pub enum CapabilityPreset {
+    Unspecified = 0,
+    ViewOnly = 1,
+    FileOnly = 2,
+    Support = 3,
+    Full = 4,
+}
+
+/// Bulk transport & tool-routing capabilities advertised during S1 unified negotiation.
+#[derive(Clone, Copy, PartialEq, Eq, Message)]
+pub struct BulkCapabilities {
+    #[prost(bool, tag = "1")]
+    pub bulk_alpn_v2: bool,
+    #[prost(bool, tag = "2")]
+    pub file_resume_v1: bool,
+    #[prost(bool, tag = "3")]
+    pub port_forward_routing: bool,
+    #[prost(bool, tag = "4")]
+    pub bulk_follow_migration: bool,
+}
+
+/// S1 unified versioned capability negotiation payload embedded in `Hello` and `HostStatus`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct NegotiatedCapabilities {
+    /// 0 = legacy, 3 = S1 unified capability negotiation.
+    #[prost(uint32, tag = "1")]
+    pub protocol_ver: u32,
+    /// Both sides must set true to allow deep static VFR with final-frame ACK (`v3.1 #5`).
+    #[prost(bool, tag = "2")]
+    pub supports_final_frame_ack: bool,
+    /// Bulk channel capabilities (`qlink-file/2`, resume, routing, migration follow).
+    #[prost(message, optional, tag = "3")]
+    pub bulk: Option<BulkCapabilities>,
+    /// Client requested preset (Host may only narrow, never widen beyond local policy).
+    #[prost(enumeration = "CapabilityPreset", tag = "4")]
+    pub requested_preset: i32,
+    /// Host authoritative 16-bit granted capability bitmask (`CAP_*` bits 0..=15).
+    #[prost(uint32, tag = "5")]
+    pub granted_caps_mask: u32,
+    /// Host monotonic capability grant epoch (increments on every permission change).
+    #[prost(uint64, tag = "6")]
+    pub grant_epoch: u64,
+    /// Client declares hardware low-latency decode support.
+    #[prost(bool, tag = "7")]
+    pub hw_low_latency_decode: bool,
+}
+
+/// Runtime codec downgrade notification (e.g. HEVC -> H.264 on decoder error or first-IDR timeout).
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct CodecFallback {
+    #[prost(enumeration = "VideoCodec", tag = "1")]
+    pub from_codec: i32,
+    #[prost(enumeration = "VideoCodec", tag = "2")]
+    pub to_codec: i32,
+    #[prost(string, tag = "3")]
+    pub reason: String,
+}
+
+/// Host-authoritative mid-session capability grant update / incremental revocation notification.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct CapabilityGrantUpdate {
+    #[prost(uint32, tag = "1")]
+    pub granted_caps_mask: u32,
+    #[prost(uint64, tag = "2")]
+    pub grant_epoch: u64,
+    #[prost(enumeration = "CapabilityPreset", tag = "3")]
+    pub active_preset: i32,
+    #[prost(string, tag = "4")]
+    pub reason: String,
+}
+
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum ControlPayload {
     #[prost(message, tag = "10")]
@@ -562,6 +648,10 @@ pub enum ControlPayload {
     Popup(MessagePopup),
     #[prost(message, tag = "27")]
     PopupAck(MessagePopupAck),
+    #[prost(message, tag = "28")]
+    CodecFallback(CodecFallback),
+    #[prost(message, tag = "29")]
+    CapabilityGrantUpdate(CapabilityGrantUpdate),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -570,7 +660,7 @@ pub struct ControlMessage {
     pub seq: u64,
     #[prost(uint64, tag = "2")]
     pub ts_ms: u64,
-    #[prost(oneof = "ControlPayload", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27")]
+    #[prost(oneof = "ControlPayload", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29")]
     pub payload: Option<ControlPayload>,
 }
 

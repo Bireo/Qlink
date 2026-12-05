@@ -4,6 +4,7 @@
 //! across Windows, Android NDK, and iOS targets, while remaining 100% wire-compatible
 //! with `proto/signaling.proto` and `proto/control.proto`.
 
+pub mod capability;
 pub mod control;
 pub mod media;
 pub mod quality;

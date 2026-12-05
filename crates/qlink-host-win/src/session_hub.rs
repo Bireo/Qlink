@@ -147,6 +147,8 @@ impl HostSessionHub {
                 viewer_count: 0,
                 lease_epoch: g.lease_epoch,
                 reason: "joined".into(),
+                granted_caps_mask: perms.caps(),
+                grant_epoch: perms.epoch(),
             };
             let (role_tx, role_rx) = watch::channel(placeholder);
 
@@ -202,6 +204,16 @@ impl HostSessionHub {
                 same_account: rec.same_account,
                 connected_at_ms: rec.connected_at_ms,
             })
+    }
+
+    /// Returns `(session_id, granted_caps_mask)` of an active non-tools primary session owned by
+    /// `viewer_device_id`, if any. Used to bind `qlink-file/1` / bulk connections (`v3.1 #2`).
+    pub fn active_primary_session_for(&self, viewer_device_id: &str) -> Option<(String, u32)> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.sessions
+            .values()
+            .find(|rec| !rec.tools_only && rec.viewer_device_id == viewer_device_id)
+            .map(|rec| (rec.session_id.clone(), rec.perms.caps()))
     }
 
     /// Strict 1-to-1 exclusive join (zero multi-viewer / hijack backdoor):
@@ -291,6 +303,8 @@ impl HostSessionHub {
                 viewer_count: 0,
                 lease_epoch: g.lease_epoch,
                 reason: "joined".into(),
+                granted_caps_mask: perms.caps(),
+                grant_epoch: perms.epoch(),
             };
             let (role_tx, role_rx) = watch::channel(placeholder);
 
@@ -595,6 +609,8 @@ impl HostSessionHub {
             viewer_count: 0,
             lease_epoch: g.lease_epoch,
             reason: "disconnected".into(),
+            granted_caps_mask: 0,
+            grant_epoch: 0,
         }
     }
 
@@ -623,6 +639,8 @@ impl HostSessionHub {
                 viewer_count,
                 lease_epoch: g.lease_epoch,
                 reason: reason.to_string(),
+                granted_caps_mask: rec.perms.caps(),
+                grant_epoch: rec.perms.epoch(),
             };
             let _ = rec.role_tx.send(upd);
         }
