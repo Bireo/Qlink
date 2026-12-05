@@ -787,6 +787,7 @@ async fn run_host_once(
                 os_name: cfg.os_name.clone(),
                 timestamp_unix: ts,
                 signature: sig.to_vec(),
+                protocol_version: qlink_proto::control::QLINK_PROTOCOL_VERSION_V2,
             },
         )))
         .await?;

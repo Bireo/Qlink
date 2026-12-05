@@ -1125,6 +1125,7 @@ async fn main() -> Result<()> {
     let mut last_loss_pct = 0.0_f64;
     let mut current_res = (0u32, 0u32);
     let mut host_encoder_name = String::new();
+    let mut active_codec_label = "H.264".to_string();
     let mut host_encoder_hw = false;
     let mut last_report = Instant::now();
     let mut hud_tick = tokio::time::interval(Duration::from_millis(500));
@@ -2032,6 +2033,9 @@ async fn main() -> Result<()> {
                             host_encoder_name = st.encoder_name.clone();
                             host_encoder_hw = st.encoder_hw;
                         }
+                        if !st.codec_name.is_empty() {
+                            active_codec_label = st.codec_name.clone();
+                        }
                         if st.active_width > 0 && st.active_height > 0 {
                             current_res = (st.active_width, st.active_height);
                         }
@@ -2073,17 +2077,24 @@ async fn main() -> Result<()> {
                 }
                 let fid = frame.frame_id;
                 let keyframe = frame.keyframe;
+                active_codec_label = match frame.codec {
+                    2 => "HEVC".to_string(),
+                    3 => "AV1".to_string(),
+                    _ => "H.264".to_string(),
+                };
                 if matches!(
                     dec_in_tx.push(frame, keyframe),
                     qlink_media::pipeline::PushOutcome::Dropped
-                ) && last_idr_sent.elapsed() >= Duration::from_millis(600)
-                {
-                    last_idr_sent = Instant::now();
-                    let _ = session
-                        .send_control(ControlPayload::RequestIdr(RequestIdr {
-                            last_received_frame_id: fid,
-                        }))
-                        .await;
+                ) {
+                    session.record_local_drop();
+                    if last_idr_sent.elapsed() >= Duration::from_millis(600) {
+                        last_idr_sent = Instant::now();
+                        let _ = session
+                            .send_control(ControlPayload::RequestIdr(RequestIdr {
+                                last_received_frame_id: fid,
+                            }))
+                            .await;
+                    }
                 }
             }
             _ = hud_tick.tick() => {
@@ -2099,12 +2110,10 @@ async fn main() -> Result<()> {
                     let rtt = session.conn.rtt().as_secs_f64() * 1000.0;
                     let dec_ms = dec_ms_tenths.load(std::sync::atomic::Ordering::Relaxed) as f64 / 10.0;
                     let frame_delay = (rtt * 0.5) + dec_ms;
-                    let total_expected = frames + dropped_frames;
-                    let loss_pct = if total_expected > 0 {
-                        (dropped_frames as f64 * 100.0) / total_expected as f64
-                    } else {
-                        0.0
-                    };
+                    // v2.0 unified HUD loss metric: true window-delta transport packet loss (matching Mobile/UU),
+                    // strictly isolated from local frame drops!
+                    let nm = session.net_metrics();
+                    let loss_pct = f64::from(nm.transport_loss_percent);
                     last_fps = fps;
                     last_mbps = mbps;
                     last_rtt = rtt;
@@ -2115,8 +2124,8 @@ async fn main() -> Result<()> {
                     let relay_tag = if is_relay_only { " [⚠纯中转]" } else { "" };
                     let hud = if show_net_hud {
                         format!(
-                            "Qlink — {} [{}]{}{}{} | {}x{} | {:.1} FPS | {:.2} Mbps | RTT {:.1}ms | FEC {} | H.264",
-                            target, route_label, relay_tag, mode_tag, mute_tag, current_res.0, current_res.1, fps, mbps, rtt, fec_frames
+                            "Qlink — {} [{}]{}{}{} | {}x{} | {:.1} FPS | {:.2} Mbps | RTT {:.1}ms | 丢包 {:.1}% | 丢帧 {} | FEC {} | {}",
+                            target, route_label, relay_tag, mode_tag, mute_tag, current_res.0, current_res.1, fps, mbps, rtt, loss_pct, dropped_frames, fec_frames, active_codec_label
                         )
                     } else {
                         format!("Qlink — {}{}{}", target, mode_tag, mute_tag)

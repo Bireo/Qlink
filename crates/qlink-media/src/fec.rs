@@ -83,9 +83,17 @@ pub fn plan_shards_with_mtu(
     (data_shards, parity_shards, shard_len)
 }
 
-/// Encodes one compressed video frame into QUIC Datagram payloads (K data + M parity) using v1 `0x10` headers.
+/// Encodes one compressed video frame into QUIC Datagram payloads (K data + M parity) using v2 `0x11` headers.
 pub fn encode_frame(frame: &[u8], meta: FrameMeta, parity_ratio: f32) -> Result<Vec<Bytes>, String> {
-    encode_frame_v2(frame, meta, FrameTelemetryV2::default(), parity_ratio)
+    encode_frame_v2(
+        frame,
+        meta,
+        FrameTelemetryV2 {
+            protocol_v2: true,
+            ..Default::default()
+        },
+        parity_ratio,
+    )
 }
 
 /// Encodes one compressed video frame with optional v2 `0x11` telemetry & capability flags.

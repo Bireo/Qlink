@@ -1,5 +1,11 @@
 use prost::Message;
 
+/// Qlink v2.0 clean-break protocol version and minimum supported peer/client version.
+pub const QLINK_PROTOCOL_VERSION_V2: u32 = 2;
+pub const MIN_SUPPORTED_PROTOCOL_VERSION: u32 = 2;
+/// Separated 3-domain telemetry schema (transport_loss / fec_unrecoverable / local_drop).
+pub const TELEMETRY_SCHEMA_V2: u32 = 2;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, prost::Enumeration)]
 #[repr(i32)]
 pub enum VideoCodec {
@@ -254,6 +260,30 @@ pub struct TelemetryFeedback {
     pub present_p50_ms: f32,
     #[prost(float, tag = "18")]
     pub present_p99_ms: f32,
+    /// v2.0 separated 3-domain telemetry: window-delta QUIC transport packet loss (%).
+    #[prost(float, tag = "19")]
+    pub transport_loss_percent: f32,
+    /// v2.0 window FEC-unrecoverable frame ratio (%).
+    #[prost(float, tag = "20")]
+    pub fec_unrecoverable_percent: f32,
+    /// v2.0 exact window FEC-unrecoverable frame count (for single-frame deadzone).
+    #[prost(uint32, tag = "21")]
+    pub fec_unrecoverable_frames: u32,
+    /// v2.0 local decoder/render queue drop count (strictly isolated from network congestion).
+    #[prost(uint32, tag = "22")]
+    pub local_drop_frames: u32,
+    /// v2.0 viewer presentation FPS (including static heartbeat).
+    #[prost(uint32, tag = "23")]
+    pub present_fps: u32,
+    /// v2.0 window transport sent/observed packet count (sample confidence).
+    #[prost(uint32, tag = "24")]
+    pub transport_sent_packets: u32,
+    /// v2.0 client thermal state (0=nominal, 1=fair, 2=serious, 3=critical).
+    #[prost(uint32, tag = "25")]
+    pub thermal_level: u32,
+    /// v2.0 telemetry schema version (`TELEMETRY_SCHEMA_V2 = 2`).
+    #[prost(uint32, tag = "26")]
+    pub telemetry_schema_ver: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -597,6 +627,48 @@ pub struct CodecFallback {
     pub reason: String,
 }
 
+/// v2.0 strongly-typed user quality intent (replaces legacy `quality:` string parsing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, prost::Enumeration)]
+#[repr(i32)]
+pub enum QualityIntentMode {
+    Auto = 0,
+    OfficeText = 1,
+    Gaming = 2,
+    PowerSave = 3,
+}
+
+/// v2.0 strongly-typed quality intent sent from Viewer to Host EncodeSQC.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct QualityIntent {
+    #[prost(enumeration = "QualityIntentMode", tag = "1")]
+    pub mode: i32,
+    /// 0 = keep current / auto ceiling.
+    #[prost(uint32, tag = "2")]
+    pub max_fps: u32,
+    /// 0 = auto (SQC-driven); >0 = explicit manual bitrate cap in kbps.
+    #[prost(uint32, tag = "3")]
+    pub manual_bitrate_kbps: u32,
+    /// Opt-in true-color HEVC 4:4:4 when both endpoints support hardware 4:4:4.
+    #[prost(bool, tag = "4")]
+    pub allow_444: bool,
+    /// 0 = auto bpp scaling; 25..=100 = explicit manual scale percentage.
+    #[prost(uint32, tag = "5")]
+    pub manual_scale_pct: u32,
+}
+
+/// v2.0 Ed25519-authenticated binding sent as first message on `qlink-bulk/2` QUIC connection.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct BindBulk {
+    #[prost(string, tag = "1")]
+    pub session_id: String,
+    #[prost(uint64, tag = "2")]
+    pub ts_ms: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub nonce: Vec<u8>,
+    #[prost(bytes = "vec", tag = "4")]
+    pub ed25519_sig: Vec<u8>,
+}
+
 /// Host-authoritative mid-session capability grant update / incremental revocation notification.
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct CapabilityGrantUpdate {
@@ -652,6 +724,10 @@ pub enum ControlPayload {
     CodecFallback(CodecFallback),
     #[prost(message, tag = "29")]
     CapabilityGrantUpdate(CapabilityGrantUpdate),
+    #[prost(message, tag = "30")]
+    QualityIntent(QualityIntent),
+    #[prost(message, tag = "31")]
+    BindBulk(BindBulk),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -660,7 +736,7 @@ pub struct ControlMessage {
     pub seq: u64,
     #[prost(uint64, tag = "2")]
     pub ts_ms: u64,
-    #[prost(oneof = "ControlPayload", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29")]
+    #[prost(oneof = "ControlPayload", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31")]
     pub payload: Option<ControlPayload>,
 }
 

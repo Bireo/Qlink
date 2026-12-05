@@ -65,6 +65,17 @@ pub struct AudioDatagram {
     pub payload: bytes::Bytes,
 }
 
+/// Unified 3-domain viewer network/drop snapshot shared by Desktop HUD & Mobile FFI.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ViewerNetMetrics {
+    pub transport_loss_percent: f32,
+    pub fec_unrecoverable_percent: f32,
+    pub fec_unrecoverable_frames: u32,
+    pub local_drop_frames: u32,
+    pub transport_sent_packets: u32,
+    pub present_fps: u32,
+}
+
 pub struct ViewerSession {
     pub session_id: String,
     pub path: WonPath,
@@ -82,6 +93,8 @@ pub struct ViewerSession {
     video_rx: qlink_media::pipeline::FrameQueueRx<ReconstructedFrame>,
     audio_rx: mpsc::Receiver<AudioDatagram>,
     latency: Arc<Mutex<SegmentedLatencyTracker>>,
+    net_metrics: Arc<Mutex<ViewerNetMetrics>>,
+    external_local_drops: Arc<AtomicU32>,
     seq: AtomicU64,
     mouse_seq: AtomicU32,
     input_seq: AtomicU32,
@@ -265,6 +278,7 @@ impl ViewerSession {
                     force_relay: opts.force_relay,
                     same_account: false,
                     relay_assist: relay_assist && !opts.force_relay,
+                    protocol_version: qlink_proto::control::QLINK_PROTOCOL_VERSION_V2,
                 },
             )))
             .await?;
@@ -724,6 +738,10 @@ impl ViewerSession {
         // check or roaming event can silence a healthy link for 400-800 ms, and flipping to
         // Relay on that costs 100-300 ms of latency for the whole re-probe window.
         let dg_route_is_lan = won.route == RouteKind::LanDirect;
+        let net_metrics = Arc::new(Mutex::new(ViewerNetMetrics::default()));
+        let dg_net_metrics = net_metrics.clone();
+        let external_local_drops = Arc::new(AtomicU32::new(0));
+        let dg_ext_local_drops = external_local_drops.clone();
         tokio::spawn(async move {
             // File-transfer workers install no media pipeline: no FEC reassembly, no IDR
             // requests, no blackhole watchdog. The QUIC connection solely carries tool streams.
@@ -743,11 +761,14 @@ impl ViewerSession {
             let mut got_first_keyframe = false;
             let mut rx_pkts: u32 = 0;
             let mut fec_rec: u32 = 0;
-            // Track ONLY true network/FEC frame loss for Governor telemetry!
-            // Local decoder/UI queue drops must NEVER masquerade as network congestion on LAN.
+            // Strictly separated 3-domain telemetry counters (never mix local drops into network loss):
             let mut net_dropped_frames: u32 = 0;
+            let mut local_dropped_frames: u32 = 0;
             let mut frames_in_window: u32 = 0;
             let mut last_frame_id: u32 = 0;
+            let init_path = dg_conn.stats().path;
+            let mut prev_lost_pkts: u64 = init_path.lost_packets;
+            let mut prev_sent_pkts: u64 = init_path.sent_packets;
 
             // RTT-aware IDR recovery cooldown: ultra-fast (80ms) on LAN, storm-safe (110..300ms) on WAN/Relay.
             let idr_cooldown = |conn: &quinn::Connection| -> Duration {
@@ -833,6 +854,7 @@ impl ViewerSession {
                                 qlink_media::pipeline::PushOutcome::Queued { .. } => {}
                                 qlink_media::pipeline::PushOutcome::Dropped => {
                                     got_first_keyframe = false;
+                                    local_dropped_frames = local_dropped_frames.saturating_add(1);
                                     if last_idr_req.elapsed() >= idr_cooldown(&dg_conn) {
                                         last_idr_req = Instant::now();
                                         let _ = fb_tx.try_send(ControlMessage {
@@ -898,6 +920,7 @@ impl ViewerSession {
                                 qlink_media::pipeline::PushOutcome::Queued { .. } => {}
                                 qlink_media::pipeline::PushOutcome::Dropped => {
                                     got_first_keyframe = false;
+                                    local_dropped_frames = local_dropped_frames.saturating_add(1);
                                 }
                             }
                         }
@@ -918,9 +941,16 @@ impl ViewerSession {
                         }
                         if last_fb.elapsed() >= Duration::from_millis(200) {
                             let rtt_ms = dg_conn.rtt().as_secs_f32() * 1000.0;
-                            // Compute true network-level frame loss with low-FPS static-desktop damping so
-                            // a single transient drop on a 3fps idle desktop never triggers a false
-                            // 33% congestion collapse to 2 Mbps!
+                            let qpath = dg_conn.stats().path;
+                            let delta_lost = qpath.lost_packets.saturating_sub(prev_lost_pkts);
+                            let delta_sent = qpath.sent_packets.saturating_sub(prev_sent_pkts);
+                            prev_lost_pkts = qpath.lost_packets;
+                            prev_sent_pkts = qpath.sent_packets;
+                            let transport_loss_percent = if delta_sent >= 10 {
+                                ((delta_lost as f32 / delta_sent as f32) * 100.0).clamp(0.0, 100.0)
+                            } else {
+                                0.0
+                            };
                             let total_frames = frames_in_window.saturating_add(net_dropped_frames);
                             let loss_percent = if net_dropped_frames == 0 || total_frames == 0 {
                                 0.0
@@ -932,6 +962,24 @@ impl ViewerSession {
                                 };
                                 (net_dropped_frames as f32 / denom as f32 * 100.0).clamp(0.0, 100.0)
                             };
+                            let fec_unrecoverable_percent = if net_dropped_frames == 0 || total_frames == 0 {
+                                0.0
+                            } else {
+                                (net_dropped_frames as f32 / total_frames.max(6) as f32 * 100.0).clamp(0.0, 100.0)
+                            };
+                            let total_local_drops = local_dropped_frames
+                                .saturating_add(dg_ext_local_drops.swap(0, Ordering::Relaxed));
+                            let present_fps = frames_in_window.saturating_mul(5);
+                            if let Ok(mut nm) = dg_net_metrics.lock() {
+                                *nm = ViewerNetMetrics {
+                                    transport_loss_percent,
+                                    fec_unrecoverable_percent,
+                                    fec_unrecoverable_frames: net_dropped_frames,
+                                    local_drop_frames: total_local_drops,
+                                    transport_sent_packets: delta_sent.min(u64::from(u32::MAX)) as u32,
+                                    present_fps,
+                                };
+                            }
                             let snap = dg_latency
                                 .lock()
                                 .map(|lt| lt.snapshot())
@@ -947,7 +995,7 @@ impl ViewerSession {
                                     loss_percent,
                                     rtt_ms,
                                     jitter_ms: snap.present_jitter_p99_ms,
-                                    rendered_fps: frames_in_window * 5,
+                                    rendered_fps: present_fps,
                                     cap_p50_ms: snap.cap_p50_ms,
                                     cap_p99_ms: snap.cap_p99_ms,
                                     enc_p50_ms: snap.enc_p50_ms,
@@ -958,11 +1006,20 @@ impl ViewerSession {
                                     dec_p99_ms: snap.dec_p99_ms,
                                     present_p50_ms: snap.present_p50_ms,
                                     present_p99_ms: snap.present_p99_ms,
+                                    transport_loss_percent,
+                                    fec_unrecoverable_percent,
+                                    fec_unrecoverable_frames: net_dropped_frames,
+                                    local_drop_frames: total_local_drops,
+                                    present_fps,
+                                    transport_sent_packets: delta_sent.min(u64::from(u32::MAX)) as u32,
+                                    thermal_level: 0,
+                                    telemetry_schema_ver: qlink_proto::control::TELEMETRY_SCHEMA_V2,
                                 })),
                             });
                             rx_pkts = 0;
                             fec_rec = 0;
                             net_dropped_frames = 0;
+                            local_dropped_frames = 0;
                             frames_in_window = 0;
                             last_fb = Instant::now();
                         }
@@ -1061,12 +1118,24 @@ impl ViewerSession {
             video_rx,
             audio_rx,
             latency,
+            net_metrics,
+            external_local_drops,
             seq: AtomicU64::new(1),
             mouse_seq: AtomicU32::new(1),
             input_seq: AtomicU32::new(1),
             rel_seq: AtomicU32::new(1),
             wheel_seq: AtomicU32::new(1),
         })
+    }
+
+    /// Unified 3-domain network/drop snapshot (window-delta transport loss, FEC unrecoverable, local drops).
+    pub fn net_metrics(&self) -> ViewerNetMetrics {
+        self.net_metrics.lock().map(|g| *g).unwrap_or_default()
+    }
+
+    /// Reports a local decoder/render queue drop without polluting network congestion loss.
+    pub fn record_local_drop(&self) {
+        self.external_local_drops.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Shared 10us-resolution segmented latency tracker (also fed by Viewer decoder & presenter).
@@ -1337,6 +1406,8 @@ impl ViewerSession {
             video_rx,
             audio_rx,
             latency,
+            net_metrics: Arc::new(Mutex::new(ViewerNetMetrics::default())),
+            external_local_drops: Arc::new(AtomicU32::new(0)),
             seq: AtomicU64::new(1),
             mouse_seq: AtomicU32::new(1),
             input_seq: AtomicU32::new(1),

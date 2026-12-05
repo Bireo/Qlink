@@ -91,6 +91,9 @@ pub struct RegisterHost {
     pub timestamp_unix: u64,
     #[prost(bytes = "vec", tag = "6")]
     pub signature: Vec<u8>,
+    /// v2.0 signaling protocol version (`QLINK_PROTOCOL_VERSION_V2 = 2`); < 2 is rejected by v2 Hub.
+    #[prost(uint32, tag = "7")]
+    pub protocol_version: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -130,6 +133,9 @@ pub struct ConnectRequest {
     /// and pre-warm Relay; only falls back to pure Relay data if P2P completely fails).
     #[prost(bool, tag = "10")]
     pub relay_assist: bool,
+    /// v2.0 signaling protocol version (`QLINK_PROTOCOL_VERSION_V2 = 2`); < 2 is rejected by v2 Hub.
+    #[prost(uint32, tag = "11")]
+    pub protocol_version: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]

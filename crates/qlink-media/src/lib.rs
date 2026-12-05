@@ -5,6 +5,7 @@
 
 pub mod audio;
 pub mod audio_jitter;
+pub mod diagnostics;
 pub mod fec;
 pub mod governor;
 pub mod metrics;

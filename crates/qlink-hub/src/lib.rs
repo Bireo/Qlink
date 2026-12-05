@@ -2081,6 +2081,19 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
             }
             SignalBody::Pong(_) => {}
             SignalBody::RegisterHost(reg) => {
+                if reg.protocol_version < qlink_proto::control::MIN_SUPPORTED_PROTOCOL_VERSION {
+                    let _ = tx
+                        .send(WsOutFrame::Signal(SignalEnvelope::wrap(
+                            SignalBody::RegisterAck(RegisterAck {
+                                ok: false,
+                                error: "UPGRADE_REQUIRED: Qlink v2.0 protocol required".into(),
+                                heartbeat_interval_sec: 15,
+                                stun_addr: String::new(),
+                            }),
+                        )))
+                        .await;
+                    continue;
+                }
                 let derived = derive_device_id(&reg.public_key);
                 let sign_msg = format!("REGISTER:{}:{}", reg.device_id, reg.timestamp_unix);
                 let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
@@ -2133,6 +2146,17 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                     .await;
             }
             SignalBody::ConnectRequest(mut req) => {
+                if req.protocol_version < qlink_proto::control::MIN_SUPPORTED_PROTOCOL_VERSION {
+                    let _ = tx.try_send(WsOutFrame::Signal(SignalEnvelope::wrap(
+                        SignalBody::ConnectResponse(ConnectResponse {
+                            session_id: req.session_id,
+                            accepted: false,
+                            error: "UPGRADE_REQUIRED: Qlink v2.0 protocol required".into(),
+                            ..Default::default()
+                        }),
+                    )));
+                    continue;
+                }
                 // QUIC subsequently proves possession of this exact viewer key.
                 if req.viewer_public_key.len() != 32
                     || derive_device_id(&req.viewer_public_key) != req.viewer_device_id

@@ -296,7 +296,7 @@ async fn red_team_v2_phase1_ultra_stress_0x11_telemetry_bistream2_ordered_input_
     let input_v2_acceptor = host_peer.spawn_input_v2_acceptor();
     let mut host_fast_input_rx = host_peer.take_fast_input_rx();
 
-    // 1. Verify v1 (0x10) backward compatibility for mobile/v1 viewers (R4)
+    // 1. Verify unified v2 (0x11) framing is always emitted on default send_video_frame
     let v1_payload = vec![0x55u8; 4096];
     host_peer
         .send_video_frame(
@@ -310,13 +310,13 @@ async fn red_team_v2_phase1_ultra_stress_0x11_telemetry_bistream2_ordered_input_
                 new_frame: true,
             },
         )
-        .expect("send v1 frame");
+        .expect("send default v2 frame");
     let got_v1 = tokio::time::timeout(Duration::from_secs(3), viewer.recv_video_frame())
         .await
-        .expect("recv v1 timeout")
-        .expect("v1 frame");
+        .expect("recv frame timeout")
+        .expect("v2 frame");
     assert_eq!(got_v1.frame_id, 1);
-    assert!(!got_v1.protocol_v2, "v1 0x10 frame must report protocol_v2=false");
+    assert!(got_v1.protocol_v2, "v2.0 default send_video_frame must emit 0x11 protocol_v2=true");
     assert_eq!(got_v1.data.as_ref(), v1_payload.as_slice());
 
     // 2. Blast 120 v2 (0x11) frames carrying 10us telemetry (>65.5ms cap_delta test R5) + extended flags!

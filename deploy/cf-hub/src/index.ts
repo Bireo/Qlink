@@ -2364,6 +2364,12 @@ export class QlinkHubDO extends DurableObject<Env> {
           const osName = getStringField(f, 4);
           const tsUnix = getVarintField(f, 5);
           const sig = getBytesField(f, 6);
+          const protoVer = Number(getVarintField(f, 7));
+
+          if (protoVer < 2) {
+            ws.send(encodeRegisterAck(false, "UPGRADE_REQUIRED: Qlink v2.0 protocol required", 15, ""));
+            return;
+          }
 
           // 1. Cryptographically verify deviceId derives from pubKey (prevents DeviceID spoofing / host kick)
           if (pubKey.length !== 32 || deriveDeviceIdFromPubkey(pubKey) !== deviceId) {
@@ -2420,6 +2426,12 @@ export class QlinkHubDO extends DurableObject<Env> {
           const targetId = this.resolveTargetDeviceId(rawTargetId);
           const viewerId = getStringField(f, 3);
           const viewerPubKey = getBytesField(f, 4);
+          const protoVer = Number(getVarintField(f, 11));
+
+          if (protoVer < 2) {
+            ws.send(encodeConnectReject(sessionId, "UPGRADE_REQUIRED: Qlink v2.0 protocol required"));
+            return;
+          }
 
           // Cryptographically verify viewer_device_id matches viewer_public_key (prevents same_account spoofing!)
           if (viewerPubKey.length !== 32 || deriveDeviceIdFromPubkey(viewerPubKey) !== viewerId) {

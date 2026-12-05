@@ -827,6 +827,13 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let mut fec_rec = 0u32;
             let mut last_capture_mode = "DXGI".to_string();
             let mut last_codec_name = "H264".to_string();
+            let mut last_active_w = 0u32;
+            let mut last_active_h = 0u32;
+            let mut last_active_br = 0u32;
+            let mut last_encoder_name = String::new();
+            let init_qpath = session.conn.stats().path;
+            let mut prev_lost_pkts = init_qpath.lost_packets;
+            let mut prev_sent_pkts = init_qpath.sent_packets;
             let mut auth_rejected = false;
             let mut audio_rx_dec = qlink_media::audio_jitter::OrderedAudioReceiver::new();
 
@@ -871,6 +878,16 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 }
                                 if !st.codec_name.is_empty() {
                                     last_codec_name = st.codec_name.clone();
+                                }
+                                if st.active_width > 0 && st.active_height > 0 {
+                                    last_active_w = st.active_width;
+                                    last_active_h = st.active_height;
+                                }
+                                if st.active_bitrate_kbps > 0 {
+                                    last_active_br = st.active_bitrate_kbps;
+                                }
+                                if !st.encoder_name.is_empty() {
+                                    last_encoder_name = st.encoder_name.clone();
                                 }
                                 let displays_val: serde_json::Value = serde_json::from_str(&st.displays_json)
                                     .unwrap_or_else(|_| serde_json::json!([]));
@@ -1029,9 +1046,22 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             let rtt_ms = session.conn.rtt().as_secs_f32() * 1000.0;
                             let fps = frames as f32 / secs;
                             let kbps = (bytes as f32 * 8.0) / (secs * 1000.0);
-                            let qstats = session.conn.stats();
-                            let sent_pkts = qstats.path.sent_packets.max(1);
-                            let loss_pct = ((qstats.path.lost_packets as f32 / sent_pkts as f32) * 100.0).clamp(0.0, 100.0);
+                            let qpath = session.conn.stats().path;
+                            let delta_lost = qpath.lost_packets.saturating_sub(prev_lost_pkts);
+                            let delta_sent = qpath.sent_packets.saturating_sub(prev_sent_pkts);
+                            prev_lost_pkts = qpath.lost_packets;
+                            prev_sent_pkts = qpath.sent_packets;
+                            let loss_pct = if delta_sent >= 10 {
+                                ((delta_lost as f32 / delta_sent as f32) * 100.0).clamp(0.0, 100.0)
+                            } else {
+                                0.0
+                            };
+                            let nm = session.net_metrics();
+                            let bpp = if last_active_w > 0 && last_active_h > 0 && fps > 0.5 {
+                                (kbps * 1000.0) / (last_active_w as f32 * last_active_h as f32 * fps)
+                            } else {
+                                0.0
+                            };
                             let frame_delay_ms = rtt_ms + if fps > 1.0 { (1000.0 / fps).min(40.0) * 0.35 } else { 8.0 };
                             with_live_cb(&task_cb, |cb| {
                                 if let Some(f) = cb.on_telemetry {
@@ -1054,6 +1084,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 "fps": fps,
                                 "kbps": kbps,
                                 "loss_pct": loss_pct,
+                                "transport_loss_pct": loss_pct,
+                                "fec_unrec_pct": nm.fec_unrecoverable_percent,
+                                "local_drop_frames": nm.local_drop_frames,
                                 "fec_recovered": fec_rec,
                                 "bytes_rx_total": total_rx_bytes,
                                 "connected_secs": connected_at.elapsed().as_secs(),
@@ -1069,6 +1102,11 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 "client_ip": client_ip_str,
                                 "codec": last_codec_name,
                                 "capture_mode": last_capture_mode,
+                                "active_width": last_active_w,
+                                "active_height": last_active_h,
+                                "active_bitrate_kbps": last_active_br,
+                                "encoder_name": last_encoder_name,
+                                "bpp": bpp,
                             }));
                             frames = 0;
                             bytes = 0;

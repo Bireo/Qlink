@@ -1148,8 +1148,8 @@ async fn serve_peer(
     let mut fast_mouse_rx = peer.take_fast_mouse_rx();
     let mut fast_input_rx = peer.take_fast_input_rx();
     let force_idr_flag = Arc::new(AtomicBool::new(true));
-    // v2.2 capability negotiation flags (updated upon receiving Viewer `Hello`):
-    let peer_protocol_v2 = Arc::new(AtomicBool::new(false));
+    // v2.0 capability negotiation flags (v2 `0x11` framing is mandatory on v2.0):
+    let peer_protocol_v2 = Arc::new(AtomicBool::new(true));
     let peer_supports_opus = Arc::new(AtomicBool::new(false));
     let peer_hw_cursor_passthrough = Arc::new(AtomicBool::new(false));
     let hw_cursor_omitted_active = Arc::new(AtomicBool::new(false));

@@ -93,22 +93,9 @@ pub struct VideoShardHeader {
 }
 
 impl VideoShardHeader {
-    /// Encodes legacy 22-byte `0x10` wire header (strictly compatible with v1 / mobile viewers).
+    /// Encodes v2.0 28-byte `0x11` wire header (v1 `0x10` removed in v2.0 clean break).
     pub fn encode(&self, payload: &[u8]) -> Bytes {
-        let mut buf = BytesMut::with_capacity(VIDEO_SHARD_HEADER_LEN + payload.len());
-        buf.put_u8(MEDIA_VIDEO_SHARD);
-        buf.put_u8(self.codec);
-        // Strip v2-only flag bits on legacy 0x10 wire format so older clients see clean bits 0..1.
-        buf.put_u8(self.flags & (FLAG_KEYFRAME | FLAG_NEW_FRAME));
-        buf.put_u8(self.display_index);
-        buf.put_u32(self.frame_id);
-        buf.put_u32(self.rtp_ts_90k);
-        buf.put_u16(self.shard_index);
-        buf.put_u16(self.data_shards);
-        buf.put_u16(self.parity_shards);
-        buf.put_u32(self.frame_byte_len);
-        buf.put_slice(payload);
-        buf.freeze()
+        self.encode_v2(payload)
     }
 
     /// Encodes 28-byte `0x11` v2 wire header with 10us segmented telemetry and full flag byte.
@@ -131,35 +118,15 @@ impl VideoShardHeader {
         buf.freeze()
     }
 
-    /// Encodes using `0x11` when `self.protocol_v2` is true, else `0x10`.
+    /// Encodes using unified v2 `0x11` wire framing.
     pub fn encode_auto(&self, payload: &[u8]) -> Bytes {
-        if self.protocol_v2 {
-            self.encode_v2(payload)
-        } else {
-            self.encode(payload)
-        }
+        self.encode_v2(payload)
     }
 
     pub fn decode(mut data: Bytes) -> Option<(Self, Bytes)> {
-        if data.is_empty() {
+        if data.len() < VIDEO_SHARD_V2_HEADER_LEN || data[0] != MEDIA_VIDEO_SHARD_V2 {
             return None;
         }
-        let kind = data[0];
-        let is_v2 = match kind {
-            MEDIA_VIDEO_SHARD => {
-                if data.len() < VIDEO_SHARD_HEADER_LEN {
-                    return None;
-                }
-                false
-            }
-            MEDIA_VIDEO_SHARD_V2 => {
-                if data.len() < VIDEO_SHARD_V2_HEADER_LEN {
-                    return None;
-                }
-                true
-            }
-            _ => return None,
-        };
         let _kind = data.get_u8();
         let codec = data.get_u8();
         let flags = data.get_u8();
@@ -170,11 +137,9 @@ impl VideoShardHeader {
         let data_shards = data.get_u16();
         let parity_shards = data.get_u16();
         let frame_byte_len = data.get_u32();
-        let (cap_delta_10us, enc_delta_10us, send_ts_ms_low) = if is_v2 {
-            (data.get_u16(), data.get_u16(), data.get_u16())
-        } else {
-            (0, 0, 0)
-        };
+        let cap_delta_10us = data.get_u16();
+        let enc_delta_10us = data.get_u16();
+        let send_ts_ms_low = data.get_u16();
         Some((
             Self {
                 codec,
@@ -186,7 +151,7 @@ impl VideoShardHeader {
                 data_shards,
                 parity_shards,
                 frame_byte_len,
-                protocol_v2: is_v2,
+                protocol_v2: true,
                 cap_delta_10us,
                 enc_delta_10us,
                 send_ts_ms_low,
@@ -575,9 +540,15 @@ mod tests {
     }
 
     #[test]
-    fn video_shard_v1_and_v2_header_compat_and_10us_range() {
-        // v1 (0x10) must stay exactly 22B and strip v2-only flag bits
-        let h_v1 = VideoShardHeader {
+    fn video_shard_v2_only_header_and_10us_range() {
+        // Legacy v1 (0x10) wire packets must be rejected cleanly in v2.0.
+        let legacy_v1 = Bytes::from(vec![MEDIA_VIDEO_SHARD; VIDEO_SHARD_HEADER_LEN + 4]);
+        assert!(VideoShardHeader::decode(legacy_v1).is_none());
+
+        // v2 (0x11) must be exactly 28B and cover >65.5ms without u16 us overflow (R5!)
+        let cap_120ms = us_to_10us(120_340); // 120.34ms -> 12034
+        let enc_250ms = us_to_10us(250_000); // 250.00ms -> 25000
+        let h_v2 = VideoShardHeader {
             codec: 1,
             flags: FLAG_KEYFRAME | FLAG_NEW_FRAME | FLAG_CURSOR_OMITTED | FLAG_BT709_FULL,
             display_index: 0,
@@ -587,29 +558,10 @@ mod tests {
             data_shards: 5,
             parity_shards: 2,
             frame_byte_len: 5000,
-            protocol_v2: false,
-            cap_delta_10us: 123,
-            enc_delta_10us: 456,
-            send_ts_ms_low: 789,
-        };
-        let wire_v1 = h_v1.encode(b"abcd");
-        assert_eq!(wire_v1.len(), VIDEO_SHARD_HEADER_LEN + 4);
-        assert_eq!(wire_v1[0], MEDIA_VIDEO_SHARD);
-        let (dec_v1, pl_v1) = VideoShardHeader::decode(wire_v1).unwrap();
-        assert!(!dec_v1.protocol_v2);
-        assert_eq!(dec_v1.flags, FLAG_KEYFRAME | FLAG_NEW_FRAME);
-        assert_eq!(dec_v1.cap_delta_10us, 0);
-        assert_eq!(&pl_v1[..], b"abcd");
-
-        // v2 (0x11) must be exactly 28B and cover >65.5ms without u16 us overflow (R5!)
-        let cap_120ms = us_to_10us(120_340); // 120.34ms -> 12034
-        let enc_250ms = us_to_10us(250_000); // 250.00ms -> 25000
-        let h_v2 = VideoShardHeader {
             protocol_v2: true,
             cap_delta_10us: cap_120ms,
             enc_delta_10us: enc_250ms,
             send_ts_ms_low: 65531,
-            ..h_v1
         };
         let wire_v2 = h_v2.encode_v2(b"wxyz");
         assert_eq!(wire_v2.len(), VIDEO_SHARD_V2_HEADER_LEN + 4);

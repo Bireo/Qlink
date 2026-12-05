@@ -338,3 +338,70 @@ async fn security_e2e_untrusted_proxy_cannot_spoof_ip() {
     .await;
     assert_eq!(r2.status, 429, "untrusted X-Forwarded-For must not bypass rate limit");
 }
+
+#[tokio::test]
+async fn security_e2e_hub_rejects_legacy_v1_signaling_protocol() {
+    use qlink_net::signaling::{connect_signaling, SignalClientEvent};
+    use qlink_proto::signaling::{ConnectRequest, RegisterHost, SignalBody, SignalEnvelope};
+
+    let (bound, _hub) = start_hub_with_security(hub_args(), None, SecurityConfig::default())
+        .await
+        .unwrap();
+    let ws_url = format!("ws://{}/ws", bound.ws_addr);
+    let (sig_tx, mut sig_rx) = connect_signaling(&ws_url).await.unwrap();
+
+    // 1. Legacy RegisterHost (protocol_version = 1) MUST be rejected with UPGRADE_REQUIRED
+    let id = DeviceIdentity::generate();
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let sig = id.sign(format!("REGISTER:{}:{ts}", id.device_id).as_bytes());
+    sig_tx
+        .send(SignalEnvelope::wrap(SignalBody::RegisterHost(RegisterHost {
+            device_id: id.device_id.clone(),
+            public_key: id.public_key_bytes().to_vec(),
+            hostname: "old-host".into(),
+            os_name: "windows".into(),
+            timestamp_unix: ts,
+            signature: sig.to_vec(),
+            protocol_version: 1,
+        })))
+        .await
+        .unwrap();
+    match sig_rx.recv().await.unwrap() {
+        SignalClientEvent::Message(env) => match env.body {
+            Some(SignalBody::RegisterAck(a)) => {
+                assert!(!a.ok);
+                assert!(a.error.contains("UPGRADE_REQUIRED"), "got: {}", a.error);
+            }
+            other => panic!("expected RegisterAck, got {other:?}"),
+        },
+        _ => panic!("expected SignalClientEvent::Message"),
+    }
+
+    // 2. Legacy ConnectRequest (protocol_version = 0) MUST be rejected with UPGRADE_REQUIRED
+    sig_tx
+        .send(SignalEnvelope::wrap(SignalBody::ConnectRequest(ConnectRequest {
+            session_id: "sess-old".into(),
+            target_device_id: id.device_id.clone(),
+            viewer_device_id: id.device_id.clone(),
+            viewer_public_key: id.public_key_bytes().to_vec(),
+            assist_code_hash: String::new(),
+            candidates: vec![],
+            probe_key: vec![0u8; 32],
+            force_relay: false,
+            same_account: false,
+            relay_assist: false,
+            protocol_version: 0,
+        })))
+        .await
+        .unwrap();
+    match sig_rx.recv().await.unwrap() {
+        SignalClientEvent::Message(env) => match env.body {
+            Some(SignalBody::ConnectResponse(r)) => {
+                assert!(!r.accepted);
+                assert!(r.error.contains("UPGRADE_REQUIRED"), "got: {}", r.error);
+            }
+            other => panic!("expected ConnectResponse, got {other:?}"),
+        },
+        _ => panic!("expected SignalClientEvent::Message"),
+    }
+}
