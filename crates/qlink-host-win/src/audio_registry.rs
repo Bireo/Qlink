@@ -5,7 +5,6 @@
 //! - Encodes each 20ms frame into `Opus` (+ XOR FEC) and/or `ADPCM` ONLY when at least one subscriber
 //!   of that codec is active, then fans out `Arc<[u8]>` zero-copy across bounded per-subscriber channels.
 //! - Slow subscribers drop locally without stalling the audio capture thread or other viewers.
-#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -38,7 +37,6 @@ struct AudioSubscriber {
 pub struct AudioSubscription {
     pub session_id: String,
     pub rx: mpsc::Receiver<SharedAudioPacket>,
-    pub dropped: Arc<AtomicU64>,
     registry: Arc<AudioRegistry>,
 }
 
@@ -94,7 +92,6 @@ impl AudioRegistry {
         AudioSubscription {
             session_id,
             rx,
-            dropped,
             registry: self.clone(),
         }
     }
@@ -126,6 +123,7 @@ impl AudioRegistry {
         (want_opus, want_adpcm)
     }
 
+    #[cfg(test)]
     pub fn subscriber_count(&self) -> usize {
         self.subscribers
             .lock()

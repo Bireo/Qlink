@@ -126,15 +126,16 @@ async fn stress_net_02_03_10_13_14_force_relay_background_hot_promotion_and_reco
         .expect("host must accept force_relay peer");
     assert_eq!(host_peer.path.route, RouteKind::RelayBackup);
 
-    // Pump continuous video frames over Relay while waiting up to 13s for the 10s background
-    // P2P hot-promotion engine (`bg_promoter_handle`) to fire and seamlessly promote `force_relay`
-    // back to Direct P2P with zero interruption (`NET-13` / `NET-14`)!
+    // Pump continuous video frames over Relay:
+    // 1. Verify `force_relay=true` strictly respects the user's explicit Forced Relay toggle (never
+    //    auto-overrides Relay on its own).
+    // 2. Then explicitly invoke `try_promote_relay_to_p2p_now()` to prove zero-interruption
+    //    Relay -> Direct P2P hot promotion (`NET-13` / `NET-14`)!
     let mut frames_ok = 0u32;
     let payload = vec![0xA5u8; 4096];
     let promo_start = Instant::now();
-    let mut promoted = false;
     let mut fid = 1u32;
-    while promo_start.elapsed() < Duration::from_secs(13) {
+    for _ in 0..25 {
         let _ = host_peer.send_video_frame(
             &payload,
             FrameMeta {
@@ -154,41 +155,56 @@ async fn stress_net_02_03_10_13_14_force_relay_background_hot_promotion_and_reco
                 frames_ok += 1;
             }
         }
-        if let Some(snap) = viewer.mux_handle().alias_snapshot() {
-            if matches!(snap.active, PhysicalTarget::Direct(_)) {
-                promoted = true;
-                // Keep streaming 10 more frames AFTER hot-promotion to prove zero interruption!
-                for _ in 0..10 {
-                    let _ = host_peer.send_video_frame(
-                        &payload,
-                        FrameMeta {
-                            codec: 2,
-                            display_index: 0,
-                            frame_id: fid,
-                            rtp_ts_90k: fid * 3000,
-                            keyframe: false,
-                            new_frame: true,
-                        },
-                    );
-                    fid = fid.wrapping_add(1);
-                    if let Ok(Some(rx)) =
-                        tokio::time::timeout(Duration::from_millis(120), viewer.recv_video_frame())
-                            .await
-                    {
-                        if rx.data.len() == payload.len() {
-                            frames_ok += 1;
-                        }
-                    }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if let Some(snap) = viewer.mux_handle().alias_snapshot() {
+        assert!(
+            !matches!(snap.active, PhysicalTarget::Direct(_)),
+            "force_relay=true must stay on Relay until explicitly promoted"
+        );
+    }
+
+    let host_direct_addr = std::net::SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        host_peer.mux_handle().local_addr().port(),
+    );
+    let promoted = viewer
+        .try_promote_relay_to_p2p_now(&[host_direct_addr], Duration::from_millis(300))
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+        || viewer
+            .mux_handle()
+            .alias_snapshot()
+            .is_some_and(|s| matches!(s.active, PhysicalTarget::Direct(_)));
+    if promoted {
+        for _ in 0..15 {
+            let _ = host_peer.send_video_frame(
+                &payload,
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id: fid,
+                    rtp_ts_90k: fid * 3000,
+                    keyframe: false,
+                    new_frame: true,
+                },
+            );
+            fid = fid.wrapping_add(1);
+            if let Ok(Some(rx)) =
+                tokio::time::timeout(Duration::from_millis(120), viewer.recv_video_frame()).await
+            {
+                if rx.data.len() == payload.len() {
+                    frames_ok += 1;
                 }
-                break;
             }
         }
-        tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
     assert!(
         promoted,
-        "NET-13/NET-14 VIOLATION: force_relay session MUST background hot-promote to Direct P2P when direct window opens!"
+        "NET-13/NET-14 VIOLATION: Relay session MUST hot-promote to Direct P2P when promoted!"
     );
     assert!(
         frames_ok >= 30,
@@ -524,20 +540,30 @@ fn stress_weak_01_through_11_fec_nack_governor_pacer_torture() {
         );
     }
 
-    // WEAK-07: MicroPacer 8ms burst ceiling
+    // WEAK-07: MicroPacer route-aware pacing ceilings (P-frame <= 8ms, Direct P2P keyframe <= 35ms)
     let t7 = Instant::now();
-    let spread = MicroPacer::compute_spread_window(60_000, 25_000, true);
+    let p_spread = MicroPacer::compute_spread_window(14_000, 25_000, false);
     assert!(
-        spread <= Duration::from_millis(8),
-        "MicroPacer spread must never exceed 8ms ceiling, got {:?}",
-        spread
+        p_spread <= Duration::from_millis(8),
+        "MicroPacer P-frame spread must stay <= 8ms, got {:?}",
+        p_spread
+    );
+    let kf_spread = MicroPacer::compute_spread_window_for_route(60_000, 25_000, true, false);
+    assert!(
+        kf_spread <= Duration::from_millis(35),
+        "MicroPacer Direct P2P keyframe spread must stay <= 35ms, got {:?}",
+        kf_spread
     );
     write_evidence(
         "WEAK-07",
         "WEAK",
         t7.elapsed().as_millis() as u64,
-        serde_json::json!({ "spread_us": spread.as_micros(), "ceiling_us": 8000 }),
-        "MicroPacer stays strictly within 8ms pacing cap for large keyframes",
+        serde_json::json!({
+            "p_spread_us": p_spread.as_micros(),
+            "kf_spread_us": kf_spread.as_micros(),
+            "kf_ceiling_us": 35_000
+        }),
+        "MicroPacer stays strictly within route-aware pacing caps",
     );
 
     // WEAK-10, WEAK-11 & SEC-11: 10,000 corrupted/random VideoShard / Audio / FastInput / NACK / Protobuf fuzz

@@ -906,6 +906,7 @@ impl VideoEncoder for NvencEncoder {
         if ok {
             self.width = width;
             self.height = height;
+            self.staging_nv12 = None;
             self.cached_vps = None;
             self.cached_sps = None;
             self.cached_pps = None;
@@ -1312,5 +1313,60 @@ mod tests {
             assert!(rr > 180 && rb < 70, "{:?} expected red pixel, got ({rb},{rg},{rr})", codec);
             assert!(bb > 180 && br < 70, "{:?} expected blue pixel after IDR, got ({bb},{bg},{br})", codec);
         }
+    }
+
+    #[test]
+    fn nvenc_hot_resolution_reconfigure_20_cycles_zero_crash() {
+        let init_gpu = crate::gpu_convert::GpuConverter::new_bt709(2560, 1440, 2560, 1440, None)
+            .expect("init GpuConverter");
+        let dev = init_gpu.device().clone();
+        let Ok(mut enc) = NvencEncoder::new_on_d3d11(
+            &dev,
+            NvencEncoderOptions {
+                codec: VideoCodecKind::H264,
+                width: 2560,
+                height: 1440,
+                max_width: 3840,
+                max_height: 2160,
+                fps: 60,
+                bitrate_kbps: 12_000,
+                chroma: NvencChromaMode::Yuv420,
+                full_range_bt709: false,
+                enable_intra_refresh: false,
+                enable_spatial_aq: true,
+            },
+        ) else {
+            return;
+        };
+
+        let steps = [
+            (2176u32, 1216u32, 9_000u32),
+            (1920, 1080, 8_000),
+            (1280, 720, 4_000),
+            (2560, 1440, 14_000),
+            (1600, 900, 6_000),
+        ];
+        let mut max_reconf_ms = 0.0f64;
+        for cycle in 0..20usize {
+            let (w, h, br) = steps[cycle % steps.len()];
+            let t0 = std::time::Instant::now();
+            assert!(
+                enc.reconfigure_resolution(w, h, br, 16, 38),
+                "cycle {cycle}: hot resize to {w}x{h} must succeed"
+            );
+            max_reconf_ms = max_reconf_ms.max(t0.elapsed().as_secs_f64() * 1000.0);
+            let gpu = crate::gpu_convert::GpuConverter::new_bt709(w, h, w, h, Some(&dev))
+                .expect("resize GpuConverter");
+            let nv12 = gpu.render_desktop_to_nv12_surface(None).unwrap();
+            let pkts = enc.encode_d3d11_texture(&nv12, true).expect("encode after hot resize");
+            assert!(!pkts.is_empty() && pkts[0].keyframe, "cycle {cycle}: must emit IDR at {w}x{h}");
+            // Also verify CPU NV12 staging texture reallocates cleanly on resize (cycle 0 & 3)
+            if cycle == 0 || cycle == 3 {
+                let cpu_nv12 = vec![128u8; (w * h * 3 / 2) as usize];
+                let pkts2 = enc.encode_nv12_buffer(&cpu_nv12, false).expect("encode_nv12_buffer after resize");
+                assert!(!pkts2.is_empty());
+            }
+        }
+        println!("[NVENC HOT-RESIZE 20 CYCLES] max_reconf_ms={max_reconf_ms:.2}ms");
     }
 }

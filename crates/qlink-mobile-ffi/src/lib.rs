@@ -280,17 +280,25 @@ pub struct QlinkClient {
     video_caps: Arc<Mutex<MobileVideoCaps>>,
     thermal_level: Arc<std::sync::atomic::AtomicU32>,
     file_cache: Arc<tokio::sync::Mutex<Option<CachedFileSession>>>,
-    event_cb: Arc<Mutex<Option<EventCallbackSlot>>>,
+    event_cb: Arc<std::sync::RwLock<Option<EventCallbackSlot>>>,
     active_pty: Mutex<Option<ActivePtySession>>,
     port_forwards: Mutex<HashMap<u16, qlink_tools::port_forward::PortForwardHandle>>,
 }
 
-fn emit_event_json(slot: &Arc<Mutex<Option<EventCallbackSlot>>>, value: &serde_json::Value) {
-    let cb_opt = slot.lock().ok().and_then(|g| *g);
+fn emit_event_json(
+    slot: &Arc<std::sync::RwLock<Option<EventCallbackSlot>>>,
+    value: &serde_json::Value,
+) {
+    // Hold the read guard ACROSS the foreign C callback so `qlink_client_set_event_callback(null)`
+    // and `qlink_client_destroy` (which take `.write()`) deterministically drain all in-flight
+    // event callbacks before caller frees `user_data` (eliminating cross-thread UAF / 0xc0000374).
+    let Ok(guard) = slot.read() else {
+        return;
+    };
     if let Some(EventCallbackSlot {
         user_data,
         cb: Some(f),
-    }) = cb_opt
+    }) = *guard
     {
         if let Ok(c_json) = CString::new(value.to_string()) {
             unsafe {
@@ -424,7 +432,7 @@ pub unsafe extern "C" fn qlink_client_create(identity_path_utf8: *const c_char) 
         video_caps: Arc::new(Mutex::new(MobileVideoCaps::default())),
         thermal_level: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         file_cache: Arc::new(tokio::sync::Mutex::new(None)),
-        event_cb: Arc::new(Mutex::new(None)),
+        event_cb: Arc::new(std::sync::RwLock::new(None)),
         active_pty: Mutex::new(None),
         port_forwards: Mutex::new(HashMap::new()),
     }))
@@ -509,7 +517,7 @@ pub unsafe extern "C" fn qlink_client_set_event_callback(
         return;
     }
     let client = &*client;
-    if let Ok(mut guard) = client.event_cb.lock() {
+    if let Ok(mut guard) = client.event_cb.write() {
         *guard = cb.map(|f| EventCallbackSlot {
             user_data: user_data as usize,
             cb: Some(f),
@@ -2289,7 +2297,7 @@ pub unsafe extern "C" fn qlink_client_destroy(client: *mut QlinkClient) {
     }
     {
         let c = &*client;
-        if let Ok(mut g) = c.event_cb.lock() {
+        if let Ok(mut g) = c.event_cb.write() {
             *g = None;
         }
         if let Ok(mut pf) = c.port_forwards.lock() {
@@ -2324,5 +2332,47 @@ mod tests {
             ]
         );
         assert!(caps.accepts_wire_codec(qlink_proto::control::VideoCodec::H265 as u8));
+    }
+
+    #[test]
+    fn event_cb_rwlock_drains_inflight_callback_before_clearing() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct State {
+            entered: AtomicBool,
+            finished: AtomicBool,
+        }
+        unsafe extern "C" fn slow_cb(ud: *mut c_void, _json: *const c_char) {
+            let st = &*(ud as *const State);
+            st.entered.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(60));
+            st.finished.store(true, Ordering::Release);
+        }
+
+        let st = Box::new(State {
+            entered: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+        });
+        let ud = &*st as *const State as usize;
+        let slot = Arc::new(std::sync::RwLock::new(Some(EventCallbackSlot {
+            user_data: ud,
+            cb: Some(slow_cb),
+        })));
+        let slot_bg = slot.clone();
+        let handle = std::thread::spawn(move || {
+            emit_event_json(&slot_bg, &serde_json::json!({"type": "probe"}));
+        });
+        while !st.entered.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        {
+            let mut g = slot.write().unwrap();
+            *g = None;
+        }
+        assert!(
+            st.finished.load(Ordering::Acquire),
+            "event_cb write lock must drain in-flight callback before returning to caller"
+        );
+        handle.join().unwrap();
     }
 }

@@ -5,18 +5,21 @@
 //! - I2: At most 2 active video renditions (`High` + `Low`), single-viewer keeps `direct_consumer` zero-copy.
 //! - I3: Slow subscribers (e.g. 1 Mbps viewer) drop on their own bounded channel and NEVER block encoding or Controller.
 //! - I6: Lock hierarchy `CaptureRegistry -> Rendition -> Subscription`; last subscriber leaving triggers clean teardown.
-#![allow(dead_code)]
 
 use qlink_proto::control::{CursorShape, QualityIntentMode, VideoCodec};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::Instant;
 use tokio::sync::{broadcast, mpsc, watch};
 
 pub const MAX_ACTIVE_RENDITIONS: usize = 2;
 pub const MAX_CONCURRENT_VIEWERS: usize = 4;
+#[cfg(test)]
 pub const CAPTURE_GRACE_PERIOD: Duration = Duration::from_secs(10);
+#[cfg(test)]
 pub const RENDITION_GRACE_PERIOD: Duration = Duration::from_secs(5);
 const SUBSCRIBER_QUEUE_CAP: usize = 4;
 
@@ -126,11 +129,11 @@ pub enum RenditionTier {
 /// Zero-copy read-only encoded frame fanned out via `Arc` to all subscribers of a rendition.
 #[derive(Clone, Debug)]
 pub struct SharedEncodedFrame {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub frame_id: u32,
     pub codec: u8,
     pub keyframe: bool,
     pub data: Arc<[u8]>,
-    pub wire_bytes: usize,
     pub encoded_at: Instant,
     pub capture_started: Instant,
     pub cap_delta_10us: u16,
@@ -140,9 +143,6 @@ pub struct SharedEncodedFrame {
 
 #[derive(Clone)]
 pub struct SubscriberSender {
-    pub session_id: String,
-    pub is_controller: bool,
-    pub tier: RenditionTier,
     pub tx: mpsc::Sender<Arc<SharedEncodedFrame>>,
     pub dropped_frames: Arc<AtomicU64>,
     pub needs_idr: Arc<AtomicBool>,
@@ -153,6 +153,7 @@ pub struct SubscriptionHandle {
     pub display_index: u32,
     pub tier: RenditionTier,
     pub rx: mpsc::Receiver<Arc<SharedEncodedFrame>>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub dropped_frames: Arc<AtomicU64>,
     registry: Arc<CaptureRegistry>,
 }
@@ -165,7 +166,6 @@ impl Drop for SubscriptionHandle {
 }
 
 struct RenditionState {
-    tier: RenditionTier,
     codec: VideoCodec,
     direct_consumer: bool,
     subscribers: HashMap<String, SubscriberSender>,
@@ -174,11 +174,11 @@ struct RenditionState {
 }
 
 struct DisplayCaptureEntry {
-    display_index: u32,
     renditions: HashMap<RenditionTier, RenditionState>,
     last_empty_at: Option<Instant>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegistrySnapshot {
     pub active_displays: usize,
@@ -214,6 +214,7 @@ impl CaptureRegistry {
     /// - Controller always gets `High`.
     /// - Legacy H.264-only viewers joining an active HEVC/AV1 `High` session route to `Low` (H.264)
     ///   so they NEVER drag down the `High` rendition's codec or sharpness!
+    #[cfg(test)]
     pub fn choose_tier_for_viewer(
         &self,
         display_index: u32,
@@ -243,13 +244,14 @@ impl CaptureRegistry {
     }
 
     /// Subscribes a viewer to `(display_index, tier)` enforcing `MAX_CONCURRENT_VIEWERS` & `MAX_ACTIVE_RENDITIONS`.
+    #[cfg(test)]
     pub fn subscribe(
         self: &Arc<Self>,
         display_index: u32,
         tier: RenditionTier,
         codec: VideoCodec,
         session_id: String,
-        is_controller: bool,
+        _is_controller: bool,
     ) -> Result<SubscriptionHandle, String> {
         let mut g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
         let total_subs: usize = g
@@ -265,7 +267,6 @@ impl CaptureRegistry {
         let entry = g
             .entry(display_index)
             .or_insert_with(|| DisplayCaptureEntry {
-                display_index,
                 renditions: HashMap::new(),
                 last_empty_at: None,
             });
@@ -282,7 +283,6 @@ impl CaptureRegistry {
             entry.renditions.insert(
                 tier,
                 RenditionState {
-                    tier,
                     codec,
                     direct_consumer,
                     subscribers: HashMap::new(),
@@ -299,9 +299,6 @@ impl CaptureRegistry {
         rend.subscribers.insert(
             session_id.clone(),
             SubscriberSender {
-                session_id: session_id.clone(),
-                is_controller,
-                tier,
                 tx,
                 dropped_frames: dropped_frames.clone(),
                 needs_idr: Arc::new(AtomicBool::new(true)),
@@ -327,7 +324,7 @@ impl CaptureRegistry {
         tier: RenditionTier,
         codec: VideoCodec,
         session_id: String,
-        is_controller: bool,
+        _is_controller: bool,
         make_ctrl: F,
     ) -> Result<(SubscriptionHandle, Arc<VideoProducerControl>, bool), String>
     where
@@ -347,7 +344,6 @@ impl CaptureRegistry {
         let entry = g
             .entry(display_index)
             .or_insert_with(|| DisplayCaptureEntry {
-                display_index,
                 renditions: HashMap::new(),
                 last_empty_at: None,
             });
@@ -363,7 +359,6 @@ impl CaptureRegistry {
             entry.renditions.insert(
                 tier,
                 RenditionState {
-                    tier,
                     codec,
                     direct_consumer,
                     subscribers: HashMap::new(),
@@ -380,9 +375,6 @@ impl CaptureRegistry {
         rend.subscribers.insert(
             session_id.clone(),
             SubscriberSender {
-                session_id: session_id.clone(),
-                is_controller,
-                tier,
                 tx,
                 dropped_frames: dropped_frames.clone(),
                 needs_idr: Arc::new(AtomicBool::new(true)),
@@ -554,6 +546,7 @@ impl CaptureRegistry {
     }
 
     /// Reaps empty renditions past `RENDITION_GRACE_PERIOD` and idle display captures past `CAPTURE_GRACE_PERIOD`.
+    #[cfg(test)]
     pub fn reap_expired(&self, now: Instant) -> (usize, usize) {
         let mut g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
         let mut reaped_rend = 0usize;
@@ -577,6 +570,7 @@ impl CaptureRegistry {
         (reaped_disp, reaped_rend)
     }
 
+    #[cfg(test)]
     pub fn snapshot(&self) -> RegistrySnapshot {
         let g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
         let active_displays = g.len();
@@ -627,7 +621,6 @@ mod tests {
                 codec: VideoCodec::H265 as u8,
                 keyframe: fid == 1,
                 data: Arc::from(b"nalu".as_slice()),
-                wire_bytes: 4,
                 encoded_at: Instant::now(),
                 capture_started: Instant::now(),
                 cap_delta_10us: 10,

@@ -27,8 +27,11 @@ const KEYFRAME_EXPIRE: Duration = Duration::from_millis(320);
 /// Small reorder grace window so Wi-Fi/5G UDP reordering between consecutive P-frames
 /// never triggers false frame drops or spurious IDR storms, while bounding tail-loss stalls.
 const REORDER_GRACE: Duration = Duration::from_millis(12);
-/// Maximum number of completed newer P-frames held while an older keyframe or P-frame finishes.
+/// Maximum number of completed newer P-frames held behind a stalled P-frame before fast-fail.
 const MAX_DEFERRED_P_FRAMES: usize = 6;
+/// Maximum number of completed newer P-frames preserved behind an in-flight recovering keyframe
+/// (covers a full 150-200ms WAN/5G NACK RTT at 60fps without evicting `KF + 1` and breaking the GOP).
+const MAX_DEFERRED_BEHIND_KEYFRAME: usize = 20;
 /// Strict R9 RTT threshold above which P-frame NACK is suppressed (only IDR keyframe NACK allowed).
 pub const PFRAME_NACK_MAX_RTT_MS: f64 = 40.0;
 
@@ -274,7 +277,7 @@ impl FecDecoder {
     pub fn set_rtt_ms(&mut self, rtt_ms: f64) {
         if rtt_ms.is_finite() && rtt_ms >= 0.0 {
             self.rtt_ms = rtt_ms;
-            let ms = (rtt_ms * 0.28).clamp(REORDER_GRACE.as_millis() as f64, 50.0) as u64;
+            let ms = (rtt_ms * 0.35).clamp(REORDER_GRACE.as_millis() as f64, 65.0) as u64;
             self.reorder_grace = Duration::from_millis(ms);
         }
     }
@@ -428,14 +431,11 @@ impl FecDecoder {
         }
     }
 
-    fn push_deferred(&mut self, frame: ReconstructedFrame, now: Instant) {
-        self.deferred_p_frames.insert(frame.frame_id, (frame, now));
-        while self.deferred_p_frames.len() > MAX_DEFERRED_P_FRAMES {
-            if let Some((&oldest_id, _)) = self.deferred_p_frames.iter().next() {
-                self.deferred_p_frames.remove(&oldest_id);
-            } else {
-                break;
-            }
+    fn push_deferred(&mut self, frame: ReconstructedFrame, now: Instant, max_cap: usize) {
+        // Never evict the oldest deferred P-frame (`KF + 1`): evicting the head creates a guaranteed
+        // dependency-chain gap that makes all newer deferred P-frames undecodable!
+        if self.deferred_p_frames.len() < max_cap || self.deferred_p_frames.contains_key(&frame.frame_id) {
+            self.deferred_p_frames.insert(frame.frame_id, (frame, now));
         }
     }
 
@@ -458,10 +458,18 @@ impl FecDecoder {
                 return out;
             }
         }
-        // While the H.264 reference chain is broken, never assemble or emit dependent P-frames!
+        // While the H.264 reference chain is broken, drop stale P-frames EXCEPT those newer than an
+        // already-assembling recovery keyframe (they depend on the incoming KF; dropping KF+1..KF+3
+        // while a wire-paced KF finishes would immediately re-break the chain into an IDR storm!).
         if self.broken_chain && !hdr.is_keyframe() {
-            out.need_idr = true;
-            return out;
+            let has_older_recovery_kf = self
+                .pending
+                .iter()
+                .any(|(&id, a)| id < hdr.frame_id && a.meta.is_keyframe());
+            if !has_older_recovery_kf {
+                out.need_idr = true;
+                return out;
+            }
         }
         // Ignore duplicate shards for an already-reassembled deferred P-frame.
         if self.deferred_p_frames.contains_key(&hdr.frame_id) {
@@ -541,7 +549,7 @@ impl FecDecoder {
                     .iter()
                     .any(|(&id, a)| id < frame.frame_id && a.meta.is_keyframe());
                 if older_pending_kf {
-                    self.push_deferred(frame, now);
+                    self.push_deferred(frame, now, MAX_DEFERRED_BEHIND_KEYFRAME);
                     return out;
                 }
 
@@ -572,7 +580,7 @@ impl FecDecoder {
                 // defer briefly within REORDER_GRACE before declaring chain broken.
                 let still_older = self.pending.keys().any(|&id| id < frame.frame_id);
                 if still_older || !self.is_contiguous_next(frame.frame_id) {
-                    self.push_deferred(frame, now);
+                    self.push_deferred(frame, now, MAX_DEFERRED_P_FRAMES);
                 } else {
                     self.last_completed_frame = Some(frame.frame_id);
                     out.completed.push(frame);
@@ -619,12 +627,30 @@ impl FecDecoder {
             .collect();
 
         if !expired.is_empty() {
-            for (id, _) in expired {
+            let mut max_expired_id = 0u32;
+            for &(id, _) in &expired {
                 self.pending.remove(&id);
                 out.dropped_frames += 1;
+                max_expired_id = max_expired_id.max(id);
             }
-            // Any expired frame (keyframe OR reference P-frame) breaks the H.264 dependency chain!
-            self.break_chain(&mut out);
+            // If a newer recovery keyframe is already assembling in `pending`, expiring pre-keyframe
+            // P-frames is harmless — do NOT wipe post-keyframe deferred P-frames or trigger a new IDR!
+            let newer_kf_in_flight = self
+                .pending
+                .iter()
+                .any(|(&id, a)| id > max_expired_id && a.meta.is_keyframe());
+            if !newer_kf_in_flight {
+                self.break_chain(&mut out);
+            }
+            // Still check surviving pending keyframes for tail-loss NACK so a new IDR is rescued immediately.
+            let rtt_ms = self.rtt_ms;
+            for assembly in self.pending.values_mut() {
+                if assembly.meta.is_keyframe() {
+                    if let Some(nack) = Self::maybe_build_nack(assembly, now, rtt_ms, grace, true) {
+                        out.nack_requests.push(nack);
+                    }
+                }
+            }
             return out;
         }
 

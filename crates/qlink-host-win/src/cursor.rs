@@ -238,6 +238,7 @@ pub struct FrameCursorOverlay {
     cached_hot_x: i32,
     cached_hot_y: i32,
     cached_bgra: Vec<u8>,
+    cached_bgra_arc: Option<std::sync::Arc<[u8]>>,
     last_x: i32,
     last_y: i32,
     last_visible: bool,
@@ -260,22 +261,19 @@ pub struct SavedCursorPatch {
 
 #[cfg(windows)]
 impl FrameCursorOverlay {
-    /// Returns the live cursor bitmap & monitor-local top-left draw coordinates for VRAM compositing.
+    /// Returns the live cursor bitmap (`Arc<[u8]>` zero-copy) & monitor-local coordinates for VRAM compositing.
     pub fn current_cursor_for_monitor(
         &self,
         origin_left: i32,
         origin_top: i32,
-    ) -> Option<(i32, i32, u32, u32, &[u8])> {
-        if !self.cur_visible
-            || self.cached_bgra.is_empty()
-            || self.cached_w == 0
-            || self.cached_h == 0
-        {
+    ) -> Option<(i32, i32, u32, u32, std::sync::Arc<[u8]>)> {
+        if !self.cur_visible || self.cached_w == 0 || self.cached_h == 0 {
             return None;
         }
+        let arc = self.cached_bgra_arc.as_ref()?;
         let draw_x = (self.cur_x - origin_left) - self.cached_hot_x;
         let draw_y = (self.cur_y - origin_top) - self.cached_hot_y;
-        Some((draw_x, draw_y, self.cached_w, self.cached_h, &self.cached_bgra))
+        Some((draw_x, draw_y, self.cached_w, self.cached_h, std::sync::Arc::clone(arc)))
     }
 
     /// Saves the tiny background rectangle under the cursor, alpha-blends the live cursor in-place,
@@ -384,6 +382,7 @@ impl FrameCursorOverlay {
                         self.cached_h = h;
                         self.cached_hot_x = ii.xHotspot as i32;
                         self.cached_hot_y = ii.yHotspot as i32;
+                        self.cached_bgra_arc = Some(std::sync::Arc::from(bgra.as_slice()));
                         self.cached_bgra = bgra;
                         self.pending_shape = Some(qlink_proto::control::CursorShape {
                             shape_id: kind,

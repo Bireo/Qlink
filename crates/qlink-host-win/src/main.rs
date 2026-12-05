@@ -2200,8 +2200,10 @@ async fn serve_peer(
                             }
                             HostActionKind::SwitchDisplay => {
                                 if let Ok(idx) = cmd.arg.trim().parse::<u32>() {
-                                    target_display.store(idx, Ordering::Relaxed);
-                                    reload_capture_flag.store(true, Ordering::Release);
+                                    let prev = target_display.swap(idx, Ordering::AcqRel);
+                                    if prev != idx {
+                                        reload_capture_flag.store(true, Ordering::Release);
+                                    }
                                     force_idr_flag.store(true, Ordering::Release);
                                     if let Ok(mut g) = cached_displays_json.lock() {
                                         *g = serde_json::to_string(&system_ops::enumerate_displays())
@@ -3116,7 +3118,7 @@ impl VramEncodeWorker {
                             slot.meta
                                 .cursor_patch
                                 .as_ref()
-                                .map(|(x, y, w, h, buf)| (*x, *y, *w, *h, buf.as_slice()))
+                                .map(|(x, y, w, h, buf)| (*x, *y, *w, *h, buf.as_ref()))
                         } else {
                             None
                         };
@@ -3179,14 +3181,12 @@ impl VramEncodeWorker {
                                     }
                                     wait_idr_after_drop = false;
                                 }
-                                let wire_bytes = pkt.data.len();
                                 let fid = frame_seq.fetch_add(1, Ordering::Relaxed);
                                 let shared = Arc::new(capture_registry::SharedEncodedFrame {
                                     frame_id: fid,
                                     codec: wire_codec,
                                     keyframe,
                                     data: Arc::from(pkt.data),
-                                    wire_bytes,
                                     encoded_at: completed_at,
                                     capture_started,
                                     cap_delta_10us,
@@ -3967,7 +3967,16 @@ fn run_win_capture_encode_loop(
                 waiter.sleep_for(deficit);
             }
             let rem_keepalive = keepalive_iv.saturating_sub(last_emit.elapsed());
-            rem_keepalive.as_millis().clamp(1, 8) as u32
+            // Halve idle capture-thread wakeups on static desktop (>=500ms untouched) while
+            // DXGI/WGC AcquireNextFrame still wakes in <0.5ms the instant any pixel changes.
+            let max_wait = if last_damage_at.elapsed() >= Duration::from_millis(500)
+                && !force_idr.load(Ordering::Acquire)
+            {
+                16
+            } else {
+                8
+            };
+            rem_keepalive.as_millis().clamp(1, max_wait) as u32
         };
         let capture_started = Instant::now();
 
@@ -4003,9 +4012,7 @@ fn run_win_capture_encode_loop(
             (&mut capturer, &vram_worker)
         {
             let cursor_patch = if bake_cursor {
-                cursor_overlay
-                    .current_cursor_for_monitor(cur_rect.0, cur_rect.1)
-                    .map(|(x, y, w, h, buf)| (x, y, w, h, buf.to_vec()))
+                cursor_overlay.current_cursor_for_monitor(cur_rect.0, cur_rect.1)
             } else {
                 None
             };
@@ -4320,7 +4327,10 @@ fn run_win_capture_encode_loop(
             } else {
                 None
             };
-            match gpu.render_desktop_to_nv12_surface(cursor_opt) {
+            let cursor_ref = cursor_opt
+                .as_ref()
+                .map(|(x, y, w, h, buf)| (*x, *y, *w, *h, buf.as_ref()));
+            match gpu.render_desktop_to_nv12_surface(cursor_ref) {
                 Ok(nv12_tex) => {
                     if encoder.is_zero_copy() {
                         match encoder.encode_d3d11_texture(&nv12_tex, do_idr) {
@@ -4392,14 +4402,12 @@ fn run_win_capture_encode_loop(
                         }
                         wait_idr_after_drop = false;
                     }
-                    let wire_bytes = pkt.data.len();
                     let fid = frame_seq.fetch_add(1, Ordering::Relaxed);
                     let shared = Arc::new(capture_registry::SharedEncodedFrame {
                         frame_id: fid,
                         codec: wire_codec,
                         keyframe,
                         data: Arc::from(pkt.data),
-                        wire_bytes,
                         encoded_at: completed_at,
                         capture_started,
                         cap_delta_10us,

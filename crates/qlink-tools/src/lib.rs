@@ -387,15 +387,6 @@ impl ToolHostContext {
         self.session_perms = Some(perms);
         self
     }
-
-    #[allow(dead_code)]
-    #[inline]
-    fn is_controller_allowed(&self) -> bool {
-        self.session_perms
-            .as_ref()
-            .map(|p| p.is_controller())
-            .unwrap_or(true)
-    }
 }
 
 /// Accepts and dispatches all auxiliary QUIC Bi-Streams opened by a connected Viewer.

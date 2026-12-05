@@ -38,7 +38,7 @@ pub struct CapturedSlotMeta {
     pub extra_flags: u8,
     pub hdr_tonemapped: bool,
     pub cursor_baked_needed: bool,
-    pub cursor_patch: Option<(i32, i32, u32, u32, Vec<u8>)>,
+    pub cursor_patch: Option<(i32, i32, u32, u32, Arc<[u8]>)>,
     pub force_idr: bool,
 }
 
