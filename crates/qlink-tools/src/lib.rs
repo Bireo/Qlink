@@ -351,6 +351,9 @@ pub struct ToolHostContext {
     pub allow_file_transfer: bool,
     /// Optional dynamic per-session role gate (`None` = legacy full-controller permissions).
     pub session_perms: Option<Arc<SessionToolPermissions>>,
+    /// When `true` (v2.0 strict dual-congestion-domain mode on interactive `qlink/2`),
+    /// reject bulk streams (`0x01`/`0x02`/`0x03`) so they MUST run on `qlink-bulk/2`.
+    pub reject_bulk_on_interactive: bool,
 }
 
 impl Default for ToolHostContext {
@@ -362,6 +365,7 @@ impl Default for ToolHostContext {
             allow_remote_shell: true,
             allow_file_transfer: true,
             session_perms: None,
+            reject_bulk_on_interactive: false,
         }
     }
 }
@@ -443,6 +447,10 @@ pub fn spawn_host_tool_dispatcher_with_media(
                 let res: Result<()> = match kind[0] {
                     STREAM_PORT_FORWARD => {
                         let _ = send.set_priority(-5);
+                        if ctx.reject_bulk_on_interactive {
+                            let _ = port_forward::write_connect_err(&mut send, "bulk streams require qlink-bulk/2 connection").await;
+                            return;
+                        }
                         if !ctx.allow_port_forward {
                             let _ = port_forward::write_connect_err(&mut send, "port forwarding disabled on host").await;
                             return;
@@ -466,6 +474,10 @@ pub fn spawn_host_tool_dispatcher_with_media(
                     }
                     STREAM_TERMINAL => {
                         let _ = send.set_priority(-2);
+                        if ctx.reject_bulk_on_interactive {
+                            let _ = terminal::write_error_frame(&mut send, "bulk streams require qlink-bulk/2 connection").await;
+                            return;
+                        }
                         if !ctx.allow_remote_shell {
                             let _ = terminal::write_error_frame(&mut send, "remote terminal disabled on host").await;
                             return;
@@ -506,6 +518,10 @@ pub fn spawn_host_tool_dispatcher_with_media(
                     STREAM_FILE_TRANSFER => {
                         // R8: Bulk file transfer runs at lowest QUIC stream priority (-10).
                         let _ = send.set_priority(-10);
+                        if ctx.reject_bulk_on_interactive {
+                            let _ = file_transfer::write_error_response(&mut send, "bulk streams require qlink-bulk/2 connection").await;
+                            return;
+                        }
                         if !ctx.allow_file_transfer {
                             let _ = file_transfer::write_error_response(&mut send, "file transfer disabled on host").await;
                             return;

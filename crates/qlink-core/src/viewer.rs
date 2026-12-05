@@ -410,14 +410,8 @@ impl ViewerSession {
         };
 
         let client_cfg = if tools_only {
-            identity.quic_client_config_with_mtu_and_alpn(
-                Some(host_pubkey),
-                1200,
-                &[
-                    qlink_net::identity::ALPN_QLINK_FILE,
-                    qlink_net::identity::ALPN_QLINK,
-                ],
-            )?
+            // M3: Isolated Cubic bulk congestion domain (`qlink-bulk/2`, fallback `qlink-file/1`)
+            identity.quic_bulk_client_config_with_mtu(Some(host_pubkey), 1200)?
         } else {
             identity.quic_client_config(host_pubkey)?
         };

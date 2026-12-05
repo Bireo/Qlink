@@ -7,6 +7,7 @@
 
 mod capture;
 #[cfg(windows)]
+mod audio_registry;
 mod capture_registry;
 #[cfg(windows)]
 mod desktop;
@@ -506,6 +507,7 @@ async fn main() -> Result<()> {
         allow_remote_shell: !args.no_remote_shell,
         allow_file_transfer: !args.no_file_transfer,
         session_perms: None,
+        reject_bulk_on_interactive: false,
     });
 
     let (peer_tx, mut peer_rx) = mpsc::channel::<HostPeer>(8);
@@ -766,12 +768,12 @@ async fn serve_peer(
         return;
     }
 
-    // Security (Strict 1-to-1): reject any second device before auth/capture if another controller is active!
-    // File-transfer tools sessions (negotiated `qlink-file/1` ALPN) are exempt: they are read-only
-    // viewers with no input/clipboard/terminal access, so they may coexist with a controller.
-    // Only SAME-ACCOUNT tools sessions get the exemption — a guest using an assist code keeps
-    // the original strict 1-to-1 rule.
-    if !(tools_only && peer.same_account) {
+    // Security (Strict 1-to-1 opt-in via `QLINK_STRICT_EXCLUSIVE=1`):
+    // By default v2.0 admits 1 Controller + up to 3 Viewers (`try_join_v2_session`).
+    let strict_exclusive_pre = std::env::var("QLINK_STRICT_EXCLUSIVE")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if strict_exclusive_pre && !(tools_only && peer.same_account) {
         if let Some(active) =
             session_hub::HostSessionHub::global().active_other_viewer(&peer.viewer_device_id)
         {
@@ -1175,6 +1177,10 @@ async fn serve_peer(
             owned.allow_file_transfer = true;
         }
         owned.session_perms = Some(session_perms.clone());
+        owned.reject_bulk_on_interactive = !tools_only
+            && std::env::var("QLINK_STRICT_BULK_ALPN")
+                .ok()
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         Arc::new(owned)
     };
     let tool_dispatcher = qlink_tools::spawn_host_tool_dispatcher_with_media(
@@ -2271,6 +2277,50 @@ async fn serve_peer(
                             })
                             .await;
                         ctrl_seq = ctrl_seq.wrapping_add(1);
+                    }
+                    Some(ControlPayload::BindBulk(bb)) => {
+                        if !tools_only {
+                            tracing::warn!(
+                                viewer = %peer.viewer_device_id,
+                                "Ignored BindBulk on non-bulk interactive connection"
+                            );
+                            continue;
+                        }
+                        if let Some((active_sid, active_caps)) =
+                            session_hub::HostSessionHub::global()
+                                .active_primary_session_for(&peer.viewer_device_id)
+                        {
+                            let valid_sid = bb.session_id == active_sid;
+                            let sig_ok = qlink_net::identity::extract_peer_ed25519_pubkey(&peer.conn)
+                                .is_some_and(|pk| {
+                                    qlink_net::identity::verify_bind_bulk_signature(
+                                        &pk,
+                                        &bb.session_id,
+                                        &bb.nonce,
+                                        &bb.ed25519_sig,
+                                    )
+                                });
+                            if valid_sid && sig_ok {
+                                let bulk_caps = active_caps
+                                    & (qlink_proto::capability::CAP_FILE_DOWNLOAD
+                                        | qlink_proto::capability::CAP_FILE_UPLOAD
+                                        | qlink_proto::capability::CAP_TERMINAL
+                                        | qlink_proto::capability::CAP_PORT_FORWARD);
+                                session_perms.update_capabilities(bulk_caps, false);
+                                tracing::info!(
+                                    viewer = %peer.viewer_device_id,
+                                    primary_sid = %active_sid,
+                                    bulk_caps = format_args!("0x{:04x}", bulk_caps),
+                                    "M3 qlink-bulk/2 bound to primary session capability epoch"
+                                );
+                            } else {
+                                tracing::warn!(
+                                    viewer = %peer.viewer_device_id,
+                                    claimed_sid = %bb.session_id,
+                                    "Rejected invalid BindBulk session binding"
+                                );
+                            }
+                        }
                     }
                     Some(ControlPayload::QualityIntent(qi)) => {
                         if !session_perms.check_cap(

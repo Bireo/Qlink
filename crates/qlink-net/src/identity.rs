@@ -19,14 +19,16 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub const ALPN_QLINK: &[u8] = b"qlink/1";
+/// v2.0 primary interactive QUIC congestion domain (video/audio/input/control, BBR).
+pub const ALPN_QLINK_V2: &[u8] = b"qlink/2";
+/// v2.0 isolated bulk QUIC congestion domain (file transfer, terminal, port-forward, Cubic).
+pub const ALPN_QLINK_BULK_V2: &[u8] = b"qlink-bulk/2";
 
 /// Dedicated ALPN for file-transfer-only ("tools") sessions. Negotiated during the TLS
 /// handshake — i.e. BEFORE the Host reads `Hello` — so the Host can:
 ///   1. join the session as a read-only Viewer WITHOUT preempting an active controller,
 ///   2. skip screen capture / audio capture entirely,
 ///   3. still allow uploads through the `file_tools` permission bit.
-/// Older Hosts only advertise `ALPN_QLINK`, so a tools client (which offers both) simply
-/// falls back to a normal session — fully backward compatible.
 pub const ALPN_QLINK_FILE: &[u8] = b"qlink-file/1";
 
 /// Returns the ALPN protocol negotiated for a QUIC connection, if any.
@@ -38,9 +40,17 @@ pub fn negotiated_alpn(conn: &quinn::Connection) -> Option<Vec<u8>> {
     })
 }
 
-/// True when the peer negotiated the file-transfer-only tools ALPN.
+/// True when the peer negotiated the v2.0 isolated bulk ALPN (`qlink-bulk/2`).
+pub fn is_bulk_v2_connection(conn: &quinn::Connection) -> bool {
+    negotiated_alpn(conn).as_deref() == Some(ALPN_QLINK_BULK_V2)
+}
+
+/// True when the peer negotiated a bulk/file-tools ALPN (`qlink-bulk/2` or legacy `qlink-file/1`).
 pub fn is_file_tools_connection(conn: &quinn::Connection) -> bool {
-    negotiated_alpn(conn).as_deref() == Some(ALPN_QLINK_FILE)
+    matches!(
+        negotiated_alpn(conn).as_deref(),
+        Some(ALPN_QLINK_BULK_V2) | Some(ALPN_QLINK_FILE)
+    )
 }
 
 #[derive(Clone)]
@@ -156,10 +166,14 @@ impl DeviceIdentity {
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_client_cert_verifier(verifier)
             .with_single_cert(vec![cert], key)?;
-        // Server preference order: a client offering ONLY `qlink/1` (every existing viewer)
-        // still negotiates `qlink/1`; a file-IPC client offering both negotiates the
-        // dedicated tools ALPN, which lets the Host skip capture and coexist with a controller.
-        tls.alpn_protocols = vec![ALPN_QLINK_FILE.to_vec(), ALPN_QLINK.to_vec()];
+        // Server preference order: v2.0 isolated bulk (`qlink-bulk/2`) and interactive (`qlink/2`)
+        // take priority, while keeping v1 ALPNs for legacy test compatibility.
+        tls.alpn_protocols = vec![
+            ALPN_QLINK_BULK_V2.to_vec(),
+            ALPN_QLINK_V2.to_vec(),
+            ALPN_QLINK_FILE.to_vec(),
+            ALPN_QLINK.to_vec(),
+        ];
 
         let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
         let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
@@ -179,7 +193,38 @@ impl DeviceIdentity {
         expected_host_pubkey: Option<[u8; 32]>,
         initial_mtu: u16,
     ) -> Result<quinn::ClientConfig> {
-        self.quic_client_config_with_mtu_and_alpn(expected_host_pubkey, initial_mtu, &[ALPN_QLINK])
+        self.quic_client_config_with_mtu_and_alpn(
+            expected_host_pubkey,
+            initial_mtu,
+            &[ALPN_QLINK_V2, ALPN_QLINK],
+        )
+    }
+
+    /// Builds a QUIC `ClientConfig` for the v2.0 isolated bulk congestion domain (`qlink-bulk/2`).
+    /// Uses Cubic congestion control so bulk file/terminal/port-forward traffic yields cleanly
+    /// to BBR interactive video/input on `qlink/2` without head-of-line or cwnd pollution.
+    pub fn quic_bulk_client_config_with_mtu(
+        &self,
+        expected_host_pubkey: Option<[u8; 32]>,
+        initial_mtu: u16,
+    ) -> Result<quinn::ClientConfig> {
+        let (cert, key) = self.build_tls_cert_and_key()?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = Arc::new(PinnedEd25519Verifier {
+            expected_pubkey: expected_host_pubkey,
+            provider: provider.clone(),
+        });
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_auth_cert(vec![cert], key)?;
+        tls.alpn_protocols = vec![ALPN_QLINK_BULK_V2.to_vec(), ALPN_QLINK_FILE.to_vec()];
+
+        let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
+        let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
+        client_cfg.transport_config(Arc::new(bulk_transport_with_mtu(initial_mtu)?));
+        Ok(client_cfg)
     }
 
     /// Builds a QUIC `ClientConfig` with an explicit ALPN preference list.
@@ -252,6 +297,21 @@ fn low_latency_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportCo
     Ok(transport)
 }
 
+/// Separate Cubic congestion-domain transport for `qlink-bulk/2` (files, terminal, port-forward).
+/// Cubic backs off politely on any queue loss so interactive BBR video/input stays jitter-free.
+fn bulk_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportConfig> {
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into()?));
+    transport.keep_alive_interval(Some(std::time::Duration::from_millis(5000)));
+    transport.initial_rtt(std::time::Duration::from_millis(60));
+    let mtu = initial_mtu.clamp(1200, 1472);
+    transport.initial_mtu(mtu);
+    transport.min_mtu(1200);
+    transport.mtu_discovery_config(None);
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::CubicConfig::default()));
+    Ok(transport)
+}
+
 /// Derives permanent human-friendly DeviceID (`QL-XXXX-XXXX-XXXX-XXXX`) from Ed25519 pubkey.
 pub fn derive_device_id(pubkey: &[u8]) -> String {
     let hash = blake3::hash(pubkey);
@@ -276,6 +336,30 @@ pub fn verify_ed25519(pubkey: &[u8], message: &[u8], signature: &[u8]) -> bool {
         return false;
     };
     vk.verify(message, &Signature::from_bytes(&sig_arr)).is_ok()
+}
+
+/// Canonical message signed by Viewer's Ed25519 key to bind a `qlink-bulk/2` connection
+/// to an authorized active primary interactive session (`M3`).
+pub fn canonical_bind_bulk_message(primary_session_id: &str, nonce: &[u8]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(24 + primary_session_id.len() + nonce.len());
+    msg.extend_from_slice(b"QLINK-BIND-BULK-V2\n");
+    msg.extend_from_slice(primary_session_id.as_bytes());
+    msg.push(b'\n');
+    msg.extend_from_slice(nonce);
+    msg
+}
+
+pub fn verify_bind_bulk_signature(
+    viewer_pubkey: &[u8],
+    primary_session_id: &str,
+    nonce: &[u8],
+    signature: &[u8],
+) -> bool {
+    if primary_session_id.is_empty() || nonce.len() < 16 {
+        return false;
+    }
+    let msg = canonical_bind_bulk_message(primary_session_id, nonce);
+    verify_ed25519(viewer_pubkey, &msg, signature)
 }
 
 /// Canonical signing payload for offline-root-signed v2.0 update manifests.
@@ -550,13 +634,59 @@ mod tests {
 
             assert_eq!(
                 negotiated_alpn(&normal_conn).as_deref(),
-                Some(ALPN_QLINK),
-                "regular viewer must keep qlink/1"
+                Some(ALPN_QLINK_V2),
+                "regular v2 viewer must negotiate qlink/2"
             );
             assert!(
                 !is_file_tools_connection(&normal_server_side),
                 "normal sessions must not be treated as file-tools"
             );
+            assert!(!is_bulk_v2_connection(&normal_server_side));
+
+            // Bulk v2 connection negotiates `qlink-bulk/2` with isolated Cubic congestion domain
+            let bulk_cfg = viewer
+                .quic_bulk_client_config_with_mtu(Some(host.public_key_bytes()), 1200)
+                .unwrap();
+            let (bulk_res, bulk_server_res) = tokio::join!(
+                async {
+                    client
+                        .connect_with(bulk_cfg, server_addr, "qlink.local")
+                        .unwrap()
+                        .await
+                        .map_err(|e| e.to_string())
+                },
+                async {
+                    match server.accept().await {
+                        Some(incoming) => incoming.await.map_err(|e| e.to_string()),
+                        None => Err("server endpoint closed".to_string()),
+                    }
+                }
+            );
+            let bulk_conn = bulk_res.expect("bulk v2 client handshake failed");
+            let bulk_server_side = bulk_server_res.expect("bulk v2 server handshake failed");
+            assert_eq!(
+                negotiated_alpn(&bulk_conn).as_deref(),
+                Some(ALPN_QLINK_BULK_V2)
+            );
+            assert!(is_bulk_v2_connection(&bulk_server_side));
+            assert!(is_file_tools_connection(&bulk_server_side));
+
+            // Verify Ed25519 BindBulk signature
+            let nonce = [0x42u8; 16];
+            let bind_msg = canonical_bind_bulk_message("sess-123", &nonce);
+            let bind_sig = viewer.sign(&bind_msg);
+            assert!(verify_bind_bulk_signature(
+                &viewer.public_key_bytes(),
+                "sess-123",
+                &nonce,
+                &bind_sig
+            ));
+            assert!(!verify_bind_bulk_signature(
+                &viewer.public_key_bytes(),
+                "sess-999",
+                &nonce,
+                &bind_sig
+            ));
 
             server.close(0u32.into(), b"done");
             client.close(0u32.into(), b"done");
