@@ -428,6 +428,9 @@ export default function App() {
     first: dropCandidates[0]?.device_id || "",
   };
   useEffect(() => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+      return;
+    }
     let unlisten: (() => void) | undefined;
     let disposed = false;
     void getCurrentWebview()
@@ -785,14 +788,18 @@ export default function App() {
         if (!disposed) setIncomingHostSessions(list);
       })
       .catch(() => {});
-    void listen<IncomingHostSession[]>("host-incoming-sessions", (ev) => {
-      if (!disposed && Array.isArray(ev.payload)) {
-        setIncomingHostSessions(ev.payload);
-      }
-    }).then((fn) => {
-      if (disposed) fn();
-      else unlisten = fn;
-    });
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      void listen<IncomingHostSession[]>("host-incoming-sessions", (ev) => {
+        if (!disposed && Array.isArray(ev.payload)) {
+          setIncomingHostSessions(ev.payload);
+        }
+      })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+    }
     const iv = setInterval(() => {
       void native
         .getIncomingHostSessions()
@@ -1396,14 +1403,15 @@ export default function App() {
     setPartnerId(raw);
   };
 
-  const appWindow = getCurrentWindow();
+  const appWindow =
+    typeof window !== "undefined" && "__TAURI_INTERNALS__" in window ? getCurrentWindow() : null;
 
   const handleCloseWindow = () => {
     void native.setCloseAction(prefs.closeAction).catch(() => {});
     if (prefs.closeAction === "minimize") {
-      void appWindow.minimize();
+      void appWindow?.minimize();
     } else {
-      void appWindow.close();
+      void appWindow?.close();
     }
   };
 
@@ -1425,7 +1433,7 @@ export default function App() {
       <button
         className="tb-icon-btn win-ctrl"
         title="最小化"
-        onClick={() => void appWindow.minimize()}
+        onClick={() => void appWindow?.minimize()}
       >
         <Minus size={14} />
       </button>
