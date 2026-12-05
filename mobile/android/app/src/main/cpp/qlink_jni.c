@@ -216,6 +216,31 @@ JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendText(JNIEnv *e
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeRequestIdr(JNIEnv *e, jobject t, jlong h) {
     (void)e; (void)t; if (h) qlink_client_request_idr((QlinkClient *)(uintptr_t)h);
 }
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSetVideoCaps(
+    JNIEnv *e, jobject t, jlong h, jint codecMask, jint maxW, jint maxH, jint maxFps
+) {
+    (void)e; (void)t;
+    if (h) qlink_client_set_video_caps((QlinkClient *)(uintptr_t)h, (uint32_t)codecMask, (uint32_t)maxW, (uint32_t)maxH, (uint32_t)maxFps);
+}
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSetQualityIntent(
+    JNIEnv *e, jobject t, jlong h, jint mode, jint manualBitrateKbps, jint maxFps, jint manualScalePct, jboolean allow444
+) {
+    (void)e; (void)t;
+    if (h) qlink_client_set_quality_intent((QlinkClient *)(uintptr_t)h, (int32_t)mode, (uint32_t)manualBitrateKbps, (uint32_t)maxFps, (uint32_t)manualScalePct, allow444 == JNI_TRUE);
+}
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeReportThermalState(JNIEnv *e, jobject t, jlong h, jint level) {
+    (void)e; (void)t;
+    if (h) qlink_client_report_thermal_state((QlinkClient *)(uintptr_t)h, (uint32_t)level);
+}
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeRequestCodecFallback(
+    JNIEnv *env, jobject t, jlong h, jint fromCodec, jint toCodec, jstring jReason
+) {
+    (void)t;
+    if (!h) return;
+    const char *reason = jReason ? (*env)->GetStringUTFChars(env, jReason, NULL) : NULL;
+    qlink_client_request_codec_fallback((QlinkClient *)(uintptr_t)h, (uint8_t)fromCodec, (uint8_t)toCodec, reason);
+    if (reason) (*env)->ReleaseStringUTFChars(env, jReason, reason);
+}
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendHostCommand(JNIEnv *env, jobject t, jlong h, jint action, jboolean enabled, jstring jArg) {
     (void)t;
     if (!h) return;

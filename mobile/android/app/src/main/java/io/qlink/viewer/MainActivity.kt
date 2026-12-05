@@ -255,6 +255,14 @@ class MainActivity : ComponentActivity() {
 
         val idFile = File(filesDir, "qlink-android-identity.json")
         nativeClient = QlinkNative(idFile.absolutePath)
+        val probedCaps = CodecCapabilityProbe.probe(this)
+        nativeClient.setVideoCaps(
+            probedCaps.codecMask,
+            probedCaps.maxWidth,
+            probedCaps.maxHeight,
+            probedCaps.maxFps,
+        )
+        nativeClient.reportThermalState(CodecCapabilityProbe.readThermalLevel(this))
 
         setContent {
             val softTypography = Typography(
@@ -783,7 +791,7 @@ private fun QlinkAndroidRoot(
 
                 override fun onVideoFrame(codec: Int, keyframe: Boolean, frameId: Int, rtpTs90k: Int, data: ByteArray) {
                     remoteController.lastVideoFrameAtMs = System.currentTimeMillis()
-                    surfaceDecoderRef.get()?.decodeFrame(data, keyframe, rtpTs90k)
+                    surfaceDecoderRef.get()?.decodeFrame(data, keyframe, rtpTs90k, codec)
                 }
 
                 override fun onAudioPcm(sampleRate: Int, channels: Int, pcm: ShortArray) {

@@ -122,7 +122,7 @@ fn compute_backlog_limit(
         // responsive without queueing 200ms+ of stale delta frames inside Quinn's buffer.
         let dynamic_20ms = ((kbps as usize).saturating_mul(20) / 8).clamp(32 * 1024, 192 * 1024);
         match route {
-            RouteKind::RelayBackup => dynamic_20ms.min(80 * 1024),
+            RouteKind::RelayBackup => dynamic_20ms.clamp(64 * 1024, 96 * 1024),
             _ if hotspot_link => dynamic_20ms.min(112 * 1024),
             _ => dynamic_20ms,
         }
@@ -325,15 +325,16 @@ impl HostVideoSender {
         // - LAN direct up to 36 shards (~45 KiB); larger 2K/4K LAN IDRs use 1.5-4.0ms light pacer
         //   dispersion to eliminate Wi-Fi / consumer-switch microburst tail drops!
         // - Verified low-RTT (<25ms) wired/nearby P2P small P-frames (<= 16 shards).
-        let low_rtt_direct = (self.route == RouteKind::LanDirect
-            && count <= qlink_media::pacer::LAN_DIRECT_BURST_SHARDS)
-            || (!is_relay
-                && !self.hotspot_link
-                && !startup_pacing
-                && !meta.keyframe
-                && count <= 16
-                && rtt_ms > 0.0
-                && rtt_ms < 25.0);
+        let low_rtt_direct = self.pacer.is_queue_empty()
+            && ((self.route == RouteKind::LanDirect
+                && count <= qlink_media::pacer::LAN_DIRECT_BURST_SHARDS)
+                || (!is_relay
+                    && !self.hotspot_link
+                    && !startup_pacing
+                    && !meta.keyframe
+                    && count <= 16
+                    && rtt_ms > 0.0
+                    && rtt_ms < 25.0));
         let raw_wire_kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
         let wire_kbps = if startup_pacing {
             let progress = (elapsed_ms as f32 / 800.0).clamp(0.0, 1.0);

@@ -2,6 +2,7 @@ import AVFoundation
 import CoreMedia
 import SwiftUI
 import UIKit
+import VideoToolbox
 
 /// Zero-copy Apple VideoToolbox / AVSampleBufferDisplayLayer H.264 Annex-B renderer.
 /// Supports native 120Hz ProMotion displays, CMTimebase monotonic sync, strict IDR gating,
@@ -9,11 +10,13 @@ import UIKit
 final class H264DisplayLayerController {
     let displayLayer = AVSampleBufferDisplayLayer()
     private var formatDesc: CMVideoFormatDescription?
+    private var activeCodec: UInt8 = 1 // 1 = H.264, 2 = HEVC
+    private var vps: Data?
     private var sps: Data?
     private var pps: Data?
     private let queue = DispatchQueue(label: "io.qlink.ios.h264", qos: .userInteractive)
     private let stateLock = NSLock()
-    private var pendingUnits: [(Data, Bool, UInt32, UInt64)] = []
+    private var pendingUnits: [(Data, Bool, UInt32, UInt64, UInt8)] = []
     private var pumpScheduled = false
     private var admissionNeedsKeyframe = true
     private var recoveryRequested = false
@@ -22,6 +25,8 @@ final class H264DisplayLayerController {
     private var generation: UInt64 = 0
     private var waitingForKeyframe: Bool = true
     private var hasNotifiedFirstFrame: Bool = false
+    private var firstHevcIdrAt: Date?
+    private var hevcFallbackSent: Bool = false
     private var lastIdrRecovery = Date.distantPast
     private var _videoAspect: CGFloat = 16.0 / 9.0
     private var foregroundObserver: NSObjectProtocol?
@@ -40,6 +45,7 @@ final class H264DisplayLayerController {
     var onNeedIdr: (() -> Void)?
     var onFirstFrameDisplayed: (() -> Void)?
     var onVideoAspectChanged: ((CGFloat) -> Void)?
+    var onRequestCodecFallback: ((UInt8, UInt8, String) -> Void)?
 
     init() {
         displayLayer.videoGravity = .resizeAspect
@@ -144,7 +150,7 @@ final class H264DisplayLayerController {
         }
     }
 
-    private func containsIdr(_ data: Data) -> Bool {
+    private func containsIdr(_ data: Data, codec: UInt8) -> Bool {
         data.withUnsafeBytes { raw -> Bool in
             let bytes = raw.bindMemory(to: UInt8.self)
             var i = 0
@@ -155,7 +161,14 @@ final class H264DisplayLayerController {
                     else if i + 4 < bytes.count && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
                         header = i + 4
                     }
-                    if header >= 0 && bytes[header] & 0x1f == 5 { return true }
+                    if header >= 0 {
+                        if codec == 2 {
+                            let nalType = (bytes[header] >> 1) & 0x3F
+                            if nalType >= 16 && nalType <= 21 { return true }
+                        } else if bytes[header] & 0x1f == 5 {
+                            return true
+                        }
+                    }
                 }
                 i += 1
             }
@@ -163,11 +176,11 @@ final class H264DisplayLayerController {
         }
     }
 
-    /// Parses H.264 Annex-B NALUs -> extracts SPS/PPS -> converts slices to 4-byte AVCC -> enqueues to displayLayer.
+    /// Parses H.264/HEVC Annex-B NALUs -> extracts VPS/SPS/PPS -> converts slices to 4-byte AVCC/HVCC -> enqueues to displayLayer.
     /// Bounded queue prevents multi-second frame backlog and main-thread / Jetsam stalls.
-    func enqueueAnnexB(_ annexB: Data, keyframe: Bool, rtpTs90k: UInt32) {
+    func enqueueAnnexB(_ annexB: Data, keyframe: Bool, rtpTs90k: UInt32, codec: UInt8 = 1) {
         guard !annexB.isEmpty else { return }
-        let independent = containsIdr(annexB)
+        let independent = containsIdr(annexB, codec: codec)
         stateLock.lock()
         if independent {
             generation &+= 1
@@ -182,7 +195,7 @@ final class H264DisplayLayerController {
             recoveryRequested = true
         }
         if !admissionNeedsKeyframe {
-            pendingUnits.append((annexB, independent, rtpTs90k, generation))
+            pendingUnits.append((annexB, independent, rtpTs90k, generation, codec))
         }
         let schedule = !pumpScheduled
         pumpScheduled = true
@@ -207,11 +220,15 @@ final class H264DisplayLayerController {
             stateLock.unlock()
             // Apply resets in the same consumer before admitting any new-session unit.
             if reset {
+                activeCodec = 1
+                vps = nil
                 sps = nil
                 pps = nil
                 formatDesc = nil
                 waitingForKeyframe = true
                 hasNotifiedFirstFrame = false
+                firstHevcIdrAt = nil
+                hevcFallbackSent = false
                 lastIdrRecovery = .distantPast
                 displayLayer.flushAndRemoveImage()
             } else if interrupted {
@@ -222,8 +239,8 @@ final class H264DisplayLayerController {
                 waitingForKeyframe = true
                 requestIdrThrottled(force: false)
             }
-            guard let (data, keyframe, timestamp, gen) = unit else { return }
-            processAnnexB(data, keyframeHint: keyframe, rtpTs90k: timestamp, expectedGen: gen)
+            guard let (data, keyframe, timestamp, gen, codec) = unit else { return }
+            processAnnexB(data, keyframeHint: keyframe, rtpTs90k: timestamp, expectedGen: gen, codec: codec)
         }
     }
 
@@ -235,7 +252,7 @@ final class H264DisplayLayerController {
         }
     }
 
-    private func processAnnexB(_ data: Data, keyframeHint: Bool, rtpTs90k: UInt32, expectedGen: UInt64) {
+    private func processAnnexB(_ data: Data, keyframeHint: Bool, rtpTs90k: UInt32, expectedGen: UInt64, codec: UInt8) {
         stateLock.lock()
         let curGen = generation
         stateLock.unlock()
@@ -244,12 +261,38 @@ final class H264DisplayLayerController {
             return
         }
 
+        let isHevc = (codec == 2)
+        if codec != activeCodec {
+            activeCodec = codec
+            vps = nil
+            sps = nil
+            pps = nil
+            formatDesc = nil
+            waitingForKeyframe = true
+            firstHevcIdrAt = nil
+            displayLayer.flush()
+        }
+
+        // 1.2s HEVC startup watchdog: if VideoToolbox fails or stalls on HEVC, request Host fallback to H.264
+        if isHevc && !hevcFallbackSent {
+            let failedNow = (displayLayer.status == .failed)
+            let timedOut = (!hasNotifiedFirstFrame && firstHevcIdrAt != nil && Date().timeIntervalSince(firstHevcIdrAt!) >= 1.2)
+            if failedNow || timedOut {
+                hevcFallbackSent = true
+                displayLayer.flush()
+                waitingForKeyframe = true
+                let reason = failedNow ? "ios_vt_hevc_layer_failed" : "ios_vt_hevc_watchdog_1200ms"
+                onRequestCodecFallback?(2, 1, reason)
+                return
+            }
+        }
+
         var avcc = Data()
         avcc.reserveCapacity(data.count + 16)
         var paramChanged = false
         var hasIdrSlice = false
 
-        // Zero-copy Annex-B start-code scanner (eliminates full-frame [UInt8] + subdata heap copies)
+        // Zero-copy Annex-B start-code scanner (supports both H.264 AVCC and HEVC HVCC)
         data.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
             let count = rawBuf.count
@@ -278,30 +321,57 @@ final class H264DisplayLayerController {
                 let naluLen = e - s
                 if naluLen <= 0 { continue }
 
-                let nalType = base[s] & 0x1F
-                if nalType == 7 { // SPS
-                    let naluData = Data(bytes: base + s, count: naluLen)
-                    if sps != naluData {
-                        sps = naluData
-                        paramChanged = true
+                if isHevc {
+                    let nalType = (base[s] >> 1) & 0x3F
+                    if nalType == 32 { // VPS
+                        let naluData = Data(bytes: base + s, count: naluLen)
+                        if vps != naluData { vps = naluData; paramChanged = true }
+                    } else if nalType == 33 { // SPS
+                        let naluData = Data(bytes: base + s, count: naluLen)
+                        if sps != naluData { sps = naluData; paramChanged = true }
+                    } else if nalType == 34 { // PPS
+                        let naluData = Data(bytes: base + s, count: naluLen)
+                        if pps != naluData { pps = naluData; paramChanged = true }
+                    } else if nalType <= 21 { // VCL Slice (0..21; 16..21 = IRAP)
+                        if nalType >= 16 && nalType <= 21 { hasIdrSlice = true }
+                        var beLen = UInt32(naluLen).bigEndian
+                        withUnsafeBytes(of: &beLen) { avcc.append(contentsOf: $0) }
+                        avcc.append(base + s, count: naluLen)
                     }
-                } else if nalType == 8 { // PPS
-                    let naluData = Data(bytes: base + s, count: naluLen)
-                    if pps != naluData {
-                        pps = naluData
-                        paramChanged = true
+                } else {
+                    let nalType = base[s] & 0x1F
+                    if nalType == 7 { // SPS
+                        let naluData = Data(bytes: base + s, count: naluLen)
+                        if sps != naluData {
+                            sps = naluData
+                            paramChanged = true
+                        }
+                    } else if nalType == 8 { // PPS
+                        let naluData = Data(bytes: base + s, count: naluLen)
+                        if pps != naluData {
+                            pps = naluData
+                            paramChanged = true
+                        }
+                    } else if nalType == 5 || nalType == 1 { // IDR / non-IDR Slice
+                        if nalType == 5 { hasIdrSlice = true }
+                        var beLen = UInt32(naluLen).bigEndian
+                        withUnsafeBytes(of: &beLen) { avcc.append(contentsOf: $0) }
+                        avcc.append(base + s, count: naluLen)
                     }
-                } else if nalType == 5 || nalType == 1 { // IDR / non-IDR Slice
-                    if nalType == 5 { hasIdrSlice = true }
-                    var beLen = UInt32(naluLen).bigEndian
-                    withUnsafeBytes(of: &beLen) { avcc.append(contentsOf: $0) }
-                    avcc.append(base + s, count: naluLen)
                 }
             }
         }
 
-        if paramChanged, let sps, let pps {
-            if let desc = createFormatDescription(sps: sps, pps: pps) {
+        if paramChanged {
+            let newDesc: CMVideoFormatDescription?
+            if isHevc, let vps, let sps, let pps {
+                newDesc = createHevcFormatDescription(vps: vps, sps: sps, pps: pps)
+            } else if !isHevc, let sps, let pps {
+                newDesc = createFormatDescription(sps: sps, pps: pps)
+            } else {
+                newDesc = nil
+            }
+            if let desc = newDesc {
                 formatDesc = desc
                 let dims = CMVideoFormatDescriptionGetDimensions(desc)
                 if dims.width > 0 && dims.height > 0 {
@@ -418,6 +488,9 @@ final class H264DisplayLayerController {
         displayLayer.enqueue(sampleBuf)
         if isIdr {
             waitingForKeyframe = false
+            if isHevc && firstHevcIdrAt == nil {
+                firstHevcIdrAt = Date()
+            }
         }
         if !hasNotifiedFirstFrame {
             hasNotifiedFirstFrame = true
@@ -445,6 +518,35 @@ final class H264DisplayLayerController {
                     nalUnitHeaderLength: 4,
                     formatDescriptionOut: &desc
                 )
+            }
+        }
+        return desc
+    }
+
+    private func createHevcFormatDescription(vps: Data, sps: Data, pps: Data) -> CMVideoFormatDescription? {
+        var desc: CMVideoFormatDescription?
+        vps.withUnsafeBytes { vpsPtr in
+            sps.withUnsafeBytes { spsPtr in
+                pps.withUnsafeBytes { ppsPtr in
+                    guard let vpsBase = vpsPtr.baseAddress,
+                          let spsBase = spsPtr.baseAddress,
+                          let ppsBase = ppsPtr.baseAddress else { return }
+                    let ptrs = [
+                        vpsBase.assumingMemoryBound(to: UInt8.self),
+                        spsBase.assumingMemoryBound(to: UInt8.self),
+                        ppsBase.assumingMemoryBound(to: UInt8.self),
+                    ]
+                    let sizes = [vps.count, sps.count, pps.count]
+                    CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                        allocator: kCFAllocatorDefault,
+                        parameterSetCount: 3,
+                        parameterSetPointers: ptrs,
+                        parameterSetSizes: sizes,
+                        nalUnitHeaderLength: 4,
+                        extensions: nil,
+                        formatDescriptionOut: &desc
+                    )
+                }
             }
         }
         return desc

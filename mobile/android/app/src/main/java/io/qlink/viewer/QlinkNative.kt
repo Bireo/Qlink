@@ -116,6 +116,18 @@ class QlinkNative(identityPath: String?) {
     fun sendClipboard(text: String) { if (isReady()) nativeSendClipboard(handle, text) }
     fun sendMicPcm(pcm: ShortArray) { if (isReady()) nativeSendMicPcm(handle, pcm) }
     fun requestIdr() { if (isReady()) nativeRequestIdr(handle) }
+    fun setVideoCaps(codecMask: Int, maxWidth: Int, maxHeight: Int, maxFps: Int) {
+        if (isReady()) nativeSetVideoCaps(handle, codecMask, maxWidth, maxHeight, maxFps)
+    }
+    fun setQualityIntent(mode: Int, manualBitrateKbps: Int = 0, maxFps: Int = 60, manualScalePct: Int = 100, allow444: Boolean = false) {
+        if (isReady()) nativeSetQualityIntent(handle, mode, manualBitrateKbps, maxFps, manualScalePct, allow444)
+    }
+    fun reportThermalState(level: Int) {
+        if (isReady()) nativeReportThermalState(handle, level)
+    }
+    fun requestCodecFallback(fromCodec: Int, toCodec: Int, reason: String) {
+        if (isReady()) nativeRequestCodecFallback(handle, fromCodec, toCodec, reason)
+    }
     fun sendHostCommand(action: Int, enabled: Boolean, arg: String = "") {
         if (isReady()) nativeSendHostCommand(handle, action, enabled, arg)
     }
@@ -247,6 +259,10 @@ class QlinkNative(identityPath: String?) {
     private external fun nativeSendClipboard(handle: Long, text: String)
     private external fun nativeSendMicPcm(handle: Long, pcm: ShortArray)
     private external fun nativeRequestIdr(handle: Long)
+    private external fun nativeSetVideoCaps(handle: Long, codecMask: Int, maxWidth: Int, maxHeight: Int, maxFps: Int)
+    private external fun nativeSetQualityIntent(handle: Long, mode: Int, manualBitrateKbps: Int, maxFps: Int, manualScalePct: Int, allow444: Boolean)
+    private external fun nativeReportThermalState(handle: Long, level: Int)
+    private external fun nativeRequestCodecFallback(handle: Long, fromCodec: Int, toCodec: Int, reason: String)
     private external fun nativeSendHostCommand(handle: Long, action: Int, enabled: Boolean, arg: String)
     private external fun nativeSendAnnotationStroke(handle: Long, strokeId: Long, colorArgb: Int, thickness: Float, pointsXy: FloatArray)
     private external fun nativeClearAnnotations(handle: Long)

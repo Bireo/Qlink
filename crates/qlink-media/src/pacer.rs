@@ -519,6 +519,14 @@ impl MicroPacer {
         lock.lock().unwrap_or_else(|e| e.into_inner()).stats
     }
 
+    /// Returns `true` when no paced video or NACK shards are currently queued in `MicroPacer`.
+    /// Prevents small LAN direct frames (`<= 36` shards) from overtaking an in-flight paced LAN IDR.
+    pub fn is_queue_empty(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.paced_queue.is_empty() && st.high_prio_nack.is_empty()
+    }
+
     pub fn cached_frames(&self) -> usize {
         let (lock, _) = &*self.shared;
         lock.lock()

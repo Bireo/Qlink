@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import QlinkCore
 import UIKit
+import VideoToolbox
 
 struct RemoteDirEntry: Codable, Identifiable, Equatable {
     let name: String
@@ -165,6 +166,24 @@ final class QlinkBridge: ObservableObject {
                 self.statusText = "本机就绪"
             }
             registerEventCallback(h)
+            // M5: Probe real VideoToolbox HEVC hardware decode + physical screen bounds + thermal state
+            let hwHevc = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
+            let codecMask: UInt32 = hwHevc ? (UInt32(QLINK_CODEC_MASK_H264) | UInt32(QLINK_CODEC_MASK_HEVC)) : UInt32(QLINK_CODEC_MASK_H264)
+            let bounds = UIScreen.main.nativeBounds
+            let longEdge = min(3840, max(1280, UInt32(max(bounds.width, bounds.height))))
+            let shortEdge = min(2160, max(720, UInt32(min(bounds.width, bounds.height))))
+            let maxFps = UInt32(max(60, min(120, UIScreen.main.maximumFramesPerSecond)))
+            qlink_client_set_video_caps(h, codecMask, longEdge, shortEdge, maxFps)
+            reportCurrentThermalState()
+            NotificationCenter.default.addObserver(
+                forName: ProcessInfo.thermalStateDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.reportCurrentThermalState()
+                }
+            }
         }
     }
 
@@ -545,6 +564,28 @@ final class QlinkBridge: ObservableObject {
         }
     }
     func requestIdr() { if let h = handle { qlink_client_request_idr(h) } }
+
+    func setQualityIntent(mode: Int32, manualBitrateKbps: UInt32 = 0, maxFps: UInt32 = 60, manualScalePct: UInt32 = 100, allow444: Bool = false) {
+        guard let h = handle else { return }
+        qlink_client_set_quality_intent(h, mode, manualBitrateKbps, maxFps, manualScalePct, allow444)
+    }
+
+    func requestCodecFallback(fromCodec: UInt8, toCodec: UInt8, reason: String) {
+        guard let h = handle else { return }
+        reason.withCString { qlink_client_request_codec_fallback(h, fromCodec, toCodec, $0) }
+    }
+
+    func reportCurrentThermalState() {
+        guard let h = handle else { return }
+        let level: UInt32 = switch ProcessInfo.processInfo.thermalState {
+        case .nominal: 0
+        case .fair: 1
+        case .serious: 2
+        case .critical: 3
+        @unknown default: 0
+        }
+        qlink_client_report_thermal_state(h, level)
+    }
 
     func sendHostCommand(action: Int32, enabled: Bool, arg: String = "") {
         guard let h = handle else { return }

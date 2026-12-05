@@ -58,10 +58,6 @@ const CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED: GUID =
     GUID::from_u128(0x98332df8_03cd_476b_89fa_3f9e442dec9f);
 const CODECAPI_AV_ENC_H264_CABAC_ENABLE: GUID =
     GUID::from_u128(0xee6cad62_d305_4248_a50e_e1b255f7caf8);
-const CODECAPI_AV_ENC_VIDEO_MIN_QP: GUID =
-    GUID::from_u128(0x0ee22c6a_a37c_4568_b5f1_9d4c2b3ab886);
-const CODECAPI_AV_ENC_VIDEO_MAX_QP: GUID =
-    GUID::from_u128(0x3daf6f66_a6a7_45e0_a8e5_f2743f46a3a2);
 
 // IMFMediaEventGenerator event types for Async Hardware MFTs (mfobjects.h: METransformUnknown=600)
 const ME_TRANSFORM_NEED_INPUT: u32 = METransformNeedInput.0 as u32; // 601
@@ -675,11 +671,9 @@ impl MfH264Encoder {
         try_set_codec_bool(&mft, &CODECAPI_AV_LOW_LATENCY_MODE, true);
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, 0);
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_MPV_GOP_SIZE, gop_size);
-        let mf_max_qp = if codec == VideoCodecKind::Hevc { 40 } else { 38 };
-        try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, 1); // Peak-Constrained VBR
-        try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, 50); // Crisp text, zero lookahead
-        try_set_codec_u32(&mft, &CODECAPI_AV_ENC_VIDEO_MIN_QP, 16);
-        try_set_codec_u32(&mft, &CODECAPI_AV_ENC_VIDEO_MAX_QP, mf_max_qp);
+        // CBR + QVS=35 + no QP clamp: PC-VBR/QVS=50/Min-Max QP measurably broke 4M-vs-24M bitrate separation (<1.8x gate).
+        try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, 0); // CBR
+        try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, 35); // Crisp text, zero lookahead
         if codec == VideoCodecKind::H264 {
             try_set_codec_bool(&mft, &CODECAPI_AV_ENC_H264_CABAC_ENABLE, true);
         }
@@ -752,9 +746,7 @@ impl MfH264Encoder {
         try_set_codec_bool(&mft, &CODECAPI_AV_LOW_LATENCY_MODE, true);
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, 0);
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_MPV_GOP_SIZE, gop_size);
-        try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, 50);
-        try_set_codec_u32(&mft, &CODECAPI_AV_ENC_VIDEO_MIN_QP, 16);
-        try_set_codec_u32(&mft, &CODECAPI_AV_ENC_VIDEO_MAX_QP, mf_max_qp);
+        try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, 35);
         if codec == VideoCodecKind::H264 {
             try_set_codec_bool(&mft, &CODECAPI_AV_ENC_H264_CABAC_ENABLE, true);
         }

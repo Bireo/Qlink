@@ -489,11 +489,14 @@ struct RemoteDesktopView: View {
     private func wireMediaPipelines() {
         let vc = bridge.videoController
         let ae = bridge.audioEngine
-        bridge.onVideoFrame = { _, keyframe, ts90k, data in
-            vc.enqueueAnnexB(data, keyframe: keyframe, rtpTs90k: ts90k)
+        bridge.onVideoFrame = { codec, keyframe, ts90k, data in
+            vc.enqueueAnnexB(data, keyframe: keyframe, rtpTs90k: ts90k, codec: codec)
         }
         vc.onNeedIdr = { [weak bridge] in
             Task { @MainActor in bridge?.requestIdr() }
+        }
+        vc.onRequestCodecFallback = { [weak bridge] fromCodec, toCodec, reason in
+            Task { @MainActor in bridge?.requestCodecFallback(fromCodec: fromCodec, toCodec: toCodec, reason: reason) }
         }
         vc.onFirstFrameDisplayed = { [weak bridge] in
             Task { @MainActor in bridge?.markFirstVideoFrame() }

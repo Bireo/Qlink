@@ -225,6 +225,40 @@ int32_t qlink_client_port_forward_start(
 );
 int32_t qlink_client_port_forward_stop(QlinkClient *client, uint16_t local_port);
 
+/* v2.0 Video Codec bitmask flags for `qlink_client_set_video_caps` */
+#define QLINK_CODEC_MASK_H264    (1u << 0)
+#define QLINK_CODEC_MASK_HEVC    (1u << 1)
+
+/* Configures hardware-probed mobile video decode capabilities & physical screen bounds before connect. */
+void qlink_client_set_video_caps(
+    QlinkClient *client,
+    uint32_t codec_mask,
+    uint32_t max_width,
+    uint32_t max_height,
+    uint32_t max_fps
+);
+
+/* Sends v2.0 strongly-typed Quality Intent (`0=Auto, 1=OfficeText, 2=Gaming, 3=PowerSave`). */
+void qlink_client_set_quality_intent(
+    QlinkClient *client,
+    int32_t mode,
+    uint32_t manual_bitrate_kbps,
+    uint32_t max_fps,
+    uint32_t manual_scale_pct,
+    bool allow_444
+);
+
+/* Reports OS thermal severity (`0=Nominal, 1=Fair, 2=Serious, 3=Critical`) for adaptive power/FPS control. */
+void qlink_client_report_thermal_state(QlinkClient *client, uint32_t thermal_level);
+
+/* Requests Host to downgrade active video codec (e.g. HEVC=2 -> H264=1) when hardware decode stalls. */
+void qlink_client_request_codec_fallback(
+    QlinkClient *client,
+    uint8_t from_codec,
+    uint8_t to_codec,
+    const char *reason_utf8
+);
+
 /* Disconnects the active session (keeps `QlinkClient` reusable). */
 void qlink_client_disconnect(QlinkClient *client);
 

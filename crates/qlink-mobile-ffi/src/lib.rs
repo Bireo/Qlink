@@ -68,6 +68,8 @@ unsafe impl Sync for QlinkCallbacks {}
 enum OutboundCmd {
     Input(InputEvent),
     HostCommand(qlink_proto::control::HostCommand),
+    QualityIntent(qlink_proto::control::QualityIntent),
+    CodecFallback(qlink_proto::control::CodecFallback),
     Annotation(AnnotationEvent),
     AuthResponse(qlink_proto::control::AuthResponse),
     Clipboard(String),
@@ -224,12 +226,57 @@ struct CachedFileSession {
     session: ViewerSession,
 }
 
+pub const QLINK_CODEC_MASK_H264: u32 = 1 << 0;
+pub const QLINK_CODEC_MASK_HEVC: u32 = 1 << 1;
+
+#[derive(Clone, Copy, Debug)]
+struct MobileVideoCaps {
+    codec_mask: u32,
+    max_width: u32,
+    max_height: u32,
+    max_fps: u32,
+}
+
+impl Default for MobileVideoCaps {
+    fn default() -> Self {
+        Self {
+            codec_mask: QLINK_CODEC_MASK_H264,
+            max_width: 2560,
+            max_height: 1440,
+            max_fps: 120,
+        }
+    }
+}
+
+impl MobileVideoCaps {
+    fn advertised_codecs(self) -> Vec<i32> {
+        let mut out = Vec::with_capacity(2);
+        if (self.codec_mask & QLINK_CODEC_MASK_HEVC) != 0 {
+            out.push(qlink_proto::control::VideoCodec::H265 as i32);
+        }
+        out.push(qlink_proto::control::VideoCodec::H264 as i32);
+        out
+    }
+
+    fn accepts_wire_codec(self, codec: u8) -> bool {
+        if codec == qlink_proto::control::VideoCodec::H264 as u8 {
+            true
+        } else if codec == qlink_proto::control::VideoCodec::H265 as u8 {
+            (self.codec_mask & QLINK_CODEC_MASK_HEVC) != 0
+        } else {
+            false
+        }
+    }
+}
+
 pub struct QlinkClient {
     rt: tokio::runtime::Runtime,
     identity: DeviceIdentity,
     active: Mutex<Option<ActiveSession>>,
     assist_code: Arc<Mutex<Option<String>>>,
     allow_pure_relay: Arc<std::sync::atomic::AtomicBool>,
+    video_caps: Arc<Mutex<MobileVideoCaps>>,
+    thermal_level: Arc<std::sync::atomic::AtomicU32>,
     file_cache: Arc<tokio::sync::Mutex<Option<CachedFileSession>>>,
     event_cb: Arc<Mutex<Option<EventCallbackSlot>>>,
     active_pty: Mutex<Option<ActivePtySession>>,
@@ -372,6 +419,8 @@ pub unsafe extern "C" fn qlink_client_create(identity_path_utf8: *const c_char) 
         active: Mutex::new(None),
         assist_code: Arc::new(Mutex::new(None)),
         allow_pure_relay: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        video_caps: Arc::new(Mutex::new(MobileVideoCaps::default())),
+        thermal_level: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         file_cache: Arc::new(tokio::sync::Mutex::new(None)),
         event_cb: Arc::new(Mutex::new(None)),
         active_pty: Mutex::new(None),
@@ -548,6 +597,8 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
     let task_conn = live_conn.clone();
     let task_event_cb = client.event_cb.clone();
     let task_assist_code = client.assist_code.clone();
+    let task_video_caps = client.video_caps.clone();
+    let task_thermal = client.thermal_level.clone();
     let allow_pure_relay = client
         .allow_pure_relay
         .load(std::sync::atomic::Ordering::Acquire);
@@ -638,27 +689,28 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let mut ctrl_rx = session.take_control_rx();
             let session = Arc::new(session);
 
-            // Advertise ONLY codecs supported by the native Android (`MediaCodec` AVC) and
-            // iOS (`CMVideoFormatDescriptionCreateFromH264ParameterSets`) decoders!
-            // Advertising HEVC before native mobile HEVC decoders exist causes Host to stream
-            // H.265 NALUs that Android/iOS H.264 decoders drop 100%, freezing video at high FPS.
-            // Keep `supports_hw_cursor_passthrough: false` so Host bakes cursor into video for mobile.
+            // M5: Advertise hardware-probed mobile codecs ([H265, H264] when HW HEVC is verified,
+            // else [H264]) and physical display bounds so Host never overshoots mobile screen pixels.
             {
                 let hello_session = session.clone();
+                let caps_snap = task_video_caps
+                    .lock()
+                    .map(|g| *g)
+                    .unwrap_or_default();
                 rt_handle.spawn(async move {
                     let _ = hello_session
                         .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
-                            client_version: "2.2.1-mobile".into(),
+                            client_version: "2.0.0-mobile".into(),
                             platform: if cfg!(target_os = "ios") {
                                 "ios".into()
                             } else {
                                 "android".into()
                             },
-                            codecs: vec![qlink_proto::control::VideoCodec::H264 as i32],
+                            codecs: caps_snap.advertised_codecs(),
                             supports_444: false,
-                            max_fps: 120,
-                            max_width: 2560,
-                            max_height: 1440,
+                            max_fps: caps_snap.max_fps.clamp(30, 144),
+                            max_width: caps_snap.max_width.clamp(640, 4096),
+                            max_height: caps_snap.max_height.clamp(480, 4096),
                             protocol_version: 2,
                             supports_hw_cursor_passthrough: false,
                             supports_nv12_srv_shader: false,
@@ -738,6 +790,12 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 }
                                 Some(OutboundCmd::HostCommand(hc)) => {
                                     let _ = tx_session.send_control(ControlPayload::HostCommand(hc)).await;
+                                }
+                                Some(OutboundCmd::QualityIntent(qi)) => {
+                                    let _ = tx_session.send_control(ControlPayload::QualityIntent(qi)).await;
+                                }
+                                Some(OutboundCmd::CodecFallback(cf)) => {
+                                    let _ = tx_session.send_control(ControlPayload::CodecFallback(cf)).await;
                                 }
                                 Some(OutboundCmd::Annotation(ann)) => {
                                     let _ = tx_session.send_control(ControlPayload::Annotation(ann)).await;
@@ -957,10 +1015,10 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 Err(_) => break,
                             }
                         }
+                        let caps_now = task_video_caps.lock().map(|g| *g).unwrap_or_default();
                         for frame in batch {
-                            if frame.codec != qlink_proto::control::VideoCodec::H264 as u8 {
-                                // Mobile native decoders currently accept H.264 only; ignore any transient
-                                // non-H.264 frame so mobile decoders never choke or freeze on H.265 NALUs.
+                            if !caps_now.accepts_wire_codec(frame.codec) {
+                                // Only pass codecs advertised by this mobile device (H.264, and HEVC when HW probed).
                                 let _ = task_cmd_tx.try_send(OutboundCmd::RequestIdr);
                                 continue;
                             }
@@ -1107,6 +1165,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 "active_bitrate_kbps": last_active_br,
                                 "encoder_name": last_encoder_name,
                                 "bpp": bpp,
+                                "thermal_level": task_thermal.load(std::sync::atomic::Ordering::Relaxed),
                             }));
                             frames = 0;
                             bytes = 0;
@@ -1261,6 +1320,114 @@ pub unsafe extern "C" fn qlink_client_request_idr(client: *mut QlinkClient) {
     }
     let client = &*client;
     try_send_cmd(client, OutboundCmd::RequestIdr);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_set_video_caps(
+    client: *mut QlinkClient,
+    codec_mask: u32,
+    max_width: u32,
+    max_height: u32,
+    max_fps: u32,
+) {
+    if client.is_null() {
+        return;
+    }
+    let client = &*client;
+    if let Ok(mut g) = client.video_caps.lock() {
+        g.codec_mask = codec_mask | QLINK_CODEC_MASK_H264;
+        if max_width >= 320 {
+            g.max_width = max_width.clamp(320, 4096);
+        }
+        if max_height >= 240 {
+            g.max_height = max_height.clamp(240, 4096);
+        }
+        if max_fps >= 15 {
+            g.max_fps = max_fps.clamp(15, 144);
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_set_quality_intent(
+    client: *mut QlinkClient,
+    mode: i32,
+    manual_bitrate_kbps: u32,
+    max_fps: u32,
+    manual_scale_pct: u32,
+    allow_444: bool,
+) {
+    if client.is_null() {
+        return;
+    }
+    let client = &*client;
+    try_send_cmd(
+        client,
+        OutboundCmd::QualityIntent(qlink_proto::control::QualityIntent {
+            mode: mode.clamp(0, 3),
+            manual_bitrate_kbps,
+            max_fps,
+            manual_scale_pct,
+            allow_444,
+        }),
+    );
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_report_thermal_state(
+    client: *mut QlinkClient,
+    thermal_level: u32,
+) {
+    if client.is_null() {
+        return;
+    }
+    let client = &*client;
+    let clamped = thermal_level.min(3);
+    client
+        .thermal_level
+        .store(clamped, std::sync::atomic::Ordering::Release);
+    // Under Serious (2) or Critical (3) thermal pressure, automatically hint PowerSave mode!
+    if clamped >= 2 {
+        let cap_fps = if clamped >= 3 { 30 } else { 60 };
+        try_send_cmd(
+            client,
+            OutboundCmd::QualityIntent(qlink_proto::control::QualityIntent {
+                mode: qlink_proto::control::QualityIntentMode::PowerSave as i32,
+                manual_bitrate_kbps: 0,
+                max_fps: cap_fps,
+                manual_scale_pct: 100,
+                allow_444: false,
+            }),
+        );
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_request_codec_fallback(
+    client: *mut QlinkClient,
+    from_codec: u8,
+    to_codec: u8,
+    reason_utf8: *const c_char,
+) {
+    if client.is_null() {
+        return;
+    }
+    let client = &*client;
+    // Remove failed HEVC bit locally so reconnects don't re-enter broken HEVC path
+    if from_codec == qlink_proto::control::VideoCodec::H265 as u8 {
+        if let Ok(mut g) = client.video_caps.lock() {
+            g.codec_mask &= !QLINK_CODEC_MASK_HEVC;
+        }
+    }
+    let reason = read_c_str(reason_utf8).unwrap_or_else(|| "mobile_decoder_fallback".into());
+    try_send_cmd(
+        client,
+        OutboundCmd::CodecFallback(qlink_proto::control::CodecFallback {
+            from_codec: i32::from(from_codec),
+            to_codec: i32::from(to_codec),
+            reason,
+        }),
+    );
 }
 
 /// Sends a Phase 4 Host security/utility command from mobile (`1=Lock`, `2=PrivacyScreen`, `3=MuteHost`, `4=SendWol`).
@@ -2025,4 +2192,27 @@ pub unsafe extern "C" fn qlink_client_destroy(client: *mut QlinkClient) {
     let boxed = Box::from_raw(client);
     // Non-blocking shutdown: safe from Android/iOS UI threads and nested runtimes alike!
     boxed.rt.shutdown_background();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mobile_video_caps_advertises_and_filters_hevc_and_h264() {
+        let mut caps = MobileVideoCaps::default();
+        assert_eq!(caps.advertised_codecs(), vec![qlink_proto::control::VideoCodec::H264 as i32]);
+        assert!(caps.accepts_wire_codec(qlink_proto::control::VideoCodec::H264 as u8));
+        assert!(!caps.accepts_wire_codec(qlink_proto::control::VideoCodec::H265 as u8));
+
+        caps.codec_mask |= QLINK_CODEC_MASK_HEVC;
+        assert_eq!(
+            caps.advertised_codecs(),
+            vec![
+                qlink_proto::control::VideoCodec::H265 as i32,
+                qlink_proto::control::VideoCodec::H264 as i32,
+            ]
+        );
+        assert!(caps.accepts_wire_codec(qlink_proto::control::VideoCodec::H265 as u8));
+    }
 }

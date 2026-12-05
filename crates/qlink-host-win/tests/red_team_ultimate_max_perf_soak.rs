@@ -355,6 +355,7 @@ async fn red_team_ultimate_max_perf_7peer_endurance_handle_memory_and_viewer_bin
     //           1,000 popups + 500 forged attacks + 5x Privacy Screen cycles + Voice!)
     // =========================================================================
     let mut viewers = Vec::new();
+    let mut rejected_over_cap = 0usize;
     for idx in 0..6usize {
         let vid = DeviceIdentity::generate();
         let mut v = ViewerSession::connect(
@@ -388,7 +389,7 @@ async fn red_team_ultimate_max_perf_7peer_endurance_handle_memory_and_viewer_bin
             capabilities: None,
         }))
         .await
-        .unwrap();
+        .ok(); // Host may already have closed an over-cap (v2: max 1 Controller + 3 Viewers) session
 
         let mut assigned = 0i32;
         let dl = Instant::now() + Duration::from_secs(5);
@@ -401,13 +402,25 @@ async fn red_team_ultimate_max_perf_7peer_endurance_handle_memory_and_viewer_bin
                 }
             }
         }
-        assert_eq!(
+        // v2.0 contract: nobody can ever steal Controller; sessions beyond the 1 Controller + 3 Viewers
+        // cap are rejected (no RoleUpdate), everyone admitted stays a read-only Viewer.
+        assert_ne!(
             assigned,
-            SessionRole::Viewer as i32,
-            "All 6 concurrent viewers MUST strictly stay Viewer!"
+            SessionRole::Controller as i32,
+            "A concurrent viewer must NEVER become Controller!"
         );
-        viewers.push(v);
+        if assigned == SessionRole::Viewer as i32 {
+            viewers.push(v);
+        } else {
+            rejected_over_cap += 1;
+        }
     }
+    assert!(
+        (1..=3).contains(&viewers.len()) && viewers.len() + rejected_over_cap == 6,
+        "v2.0 cap: 1..=3 concurrent Viewers admitted alongside the Controller, got {} admitted / {} rejected",
+        viewers.len(),
+        rejected_over_cap
+    );
 
     // Blast 1,200 annotations + 600 popups + 300 forged attacks + 6-way voice simultaneously!
     let mut pcm = vec![0i16; AUDIO_FRAME_SAMPLES * 2];
@@ -496,11 +509,12 @@ async fn red_team_ultimate_max_perf_7peer_endurance_handle_memory_and_viewer_bin
         }
     }
 
-    // Verify Download-Only still succeeds cleanly DURING peak 7-peer storm, while Upload fails!
+    // S1 Capability Gate: Controller download MUST succeed cleanly DURING peak multi-viewer storm,
+    // while read-only Viewers (`PRESET_VIEW_ONLY`) are denied both upload and unauthorized download!
     let dl_out = dl_dir.join("endurance_out.bin");
-    download_file_resumable(&viewers[0].conn, "endurance.bin", &dl_out, 0, |_, _| {})
+    download_file_resumable(&ctrl.conn, "endurance.bin", &dl_out, 0, |_, _| {})
         .await
-        .expect("Viewer Download-Only must succeed under 7-peer storm");
+        .expect("Controller file download must succeed under multi-viewer storm");
     assert_eq!(
         blake3::hash(&std::fs::read(&dl_out).unwrap()).to_hex().to_string(),
         seed_hash
@@ -521,7 +535,7 @@ async fn red_team_ultimate_max_perf_7peer_endurance_handle_memory_and_viewer_bin
         .await
         .unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
-        let _ = viewers[1]
+        let _ = viewers[viewers.len() - 1]
             .send_control(ControlPayload::Popup(MessagePopup {
                 message_id: 900_000 + c,
                 sender_id: String::new(),

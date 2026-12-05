@@ -1633,6 +1633,9 @@ private fun RemoteVideoTouchStage(
                                 onVideoAspectChanged = { aspect ->
                                     activityRunMain(ctx) { latestOnDecoderAspectChanged(aspect) }
                                 },
+                                onRequestCodecFallback = { fromCodec, toCodec, reason ->
+                                    controller.nativeClient.requestCodecFallback(fromCodec, toCodec, reason)
+                                },
                             )
                             boundDecoder = dec
                             dec.start()
