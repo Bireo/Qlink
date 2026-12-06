@@ -343,6 +343,7 @@ struct RemoteDesktopView: View {
                 hubHttp: hubHttp,
                 token: authToken,
                 deviceId: bridge.localDeviceId,
+                bridge: bridge,
                 onToast: showToast
             )
 

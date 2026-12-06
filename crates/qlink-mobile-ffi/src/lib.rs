@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! Universal C-ABI FFI crate (`qlink-mobile-ffi`) exposing `qlink-core` to:
 //! - Android (Kotlin + Jetpack Compose via `libqlink_mobile_ffi.so` + JNI)
 //! - iOS (Swift + SwiftUI via `QlinkCore.xcframework` + `include/qlink_mobile.h`)
@@ -287,6 +289,10 @@ pub struct QlinkClient {
     event_cb: Arc<std::sync::RwLock<Option<EventCallbackSlot>>>,
     active_pty: Mutex<Option<ActivePtySession>>,
     port_forwards: Mutex<HashMap<u16, qlink_tools::port_forward::PortForwardHandle>>,
+    latest_snap: Arc<Mutex<Option<serde_json::Value>>>,
+    auto_test_running: Arc<std::sync::atomic::AtomicBool>,
+    auto_test_cancel: Arc<std::sync::atomic::AtomicBool>,
+    auto_test_status: Arc<Mutex<String>>,
 }
 
 fn emit_event_json(
@@ -440,6 +446,12 @@ pub unsafe extern "C" fn qlink_client_create(identity_path_utf8: *const c_char) 
         event_cb: Arc::new(std::sync::RwLock::new(None)),
         active_pty: Mutex::new(None),
         port_forwards: Mutex::new(HashMap::new()),
+        latest_snap: Arc::new(Mutex::new(None)),
+        auto_test_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        auto_test_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        auto_test_status: Arc::new(Mutex::new(
+            r#"{"running":false,"stage_idx":0,"stage_total":10,"stage_id":"","stage_name":"就绪","progress_pct":0}"#.to_string(),
+        )),
     }))
 }
 
@@ -623,6 +635,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
     let task_path_epoch = live_path_epoch.clone();
     let task_link_coord = link_coord.clone();
     let task_event_cb = client.event_cb.clone();
+    let task_latest_snap = client.latest_snap.clone();
     let task_assist_code = client.assist_code.clone();
     let task_video_caps = client.video_caps.clone();
     let task_thermal = client.thermal_level.clone();
@@ -1148,16 +1161,18 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             let fps = frames as f32 / secs;
                             let kbps = (bytes as f32 * 8.0) / (secs * 1000.0);
                             let qpath = session.conn.stats().path;
-                            let delta_lost = qpath.lost_packets.saturating_sub(prev_lost_pkts);
-                            let delta_sent = qpath.sent_packets.saturating_sub(prev_sent_pkts);
+                            let _ = qpath.lost_packets.saturating_sub(prev_lost_pkts);
+                            let _ = qpath.sent_packets.saturating_sub(prev_sent_pkts);
                             prev_lost_pkts = qpath.lost_packets;
                             prev_sent_pkts = qpath.sent_packets;
-                            let loss_pct = if delta_sent >= 10 {
-                                ((delta_lost as f32 / delta_sent as f32) * 100.0).clamp(0.0, 100.0)
-                            } else {
-                                0.0
-                            };
                             let nm = session.net_metrics();
+                            // Use TRUE Host->Viewer downlink shard loss instead of Viewer's tiny uplink ACK stream.
+                            let loss_pct = nm.transport_loss_percent;
+                            let lat = session
+                                .latency_tracker()
+                                .lock()
+                                .map(|lt| lt.snapshot())
+                                .unwrap_or_default();
                             let bpp = if last_active_w > 0 && last_active_h > 0 && fps > 0.5 {
                                 (kbps * 1000.0) / (last_active_w as f32 * last_active_h as f32 * fps)
                             } else {
@@ -1195,12 +1210,25 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 "rtt_ms": rtt_ms,
                                 "frame_delay_ms": frame_delay_ms,
                                 "fps": fps,
+                                "rendered_fps": nm.present_fps,
                                 "kbps": kbps,
                                 "loss_pct": loss_pct,
                                 "transport_loss_pct": loss_pct,
                                 "fec_unrec_pct": nm.fec_unrecoverable_percent,
+                                "fec_unrec_frames": nm.fec_unrecoverable_frames,
                                 "local_drop_frames": nm.local_drop_frames,
                                 "fec_recovered": fec_rec,
+                                "jitter_ms": lat.present_jitter_p99_ms,
+                                "cap_p50_ms": lat.cap_p50_ms,
+                                "cap_p99_ms": lat.cap_p99_ms,
+                                "enc_p50_ms": lat.enc_p50_ms,
+                                "enc_p99_ms": lat.enc_p99_ms,
+                                "net_fec_p50_ms": lat.net_fec_p50_ms,
+                                "net_fec_p99_ms": lat.net_fec_p99_ms,
+                                "dec_p50_ms": lat.dec_p50_ms,
+                                "dec_p99_ms": lat.dec_p99_ms,
+                                "present_p50_ms": lat.present_p50_ms,
+                                "present_p99_ms": lat.present_p99_ms,
                                 "bytes_rx_total": total_rx_bytes,
                                 "connected_secs": connected_at.elapsed().as_secs(),
                                 "route_code": route_code(route),
@@ -1226,8 +1254,11 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 "mtu": qpath.current_mtu,
                                 "thermal_level": task_thermal.load(std::sync::atomic::Ordering::Relaxed),
                             });
+                            if let Ok(mut ls) = task_latest_snap.lock() {
+                                *ls = Some(snap_payload.clone());
+                            }
                             qlink_media::diagnostics::dev_telemetry().emit(
-                                if loss_pct >= 3.0 || nm.local_drop_frames > 0 { "WARN" } else { "INFO" },
+                                if loss_pct >= 3.0 || nm.local_drop_frames > 0 || nm.fec_unrecoverable_frames > 0 { "WARN" } else { "INFO" },
                                 "CONNECTED",
                                 "conn_snapshot",
                                 "mobile_1hz",
@@ -1646,6 +1677,510 @@ pub unsafe extern "C" fn qlink_client_export_diagnostics(
         Ok(()) => i32::try_from(zip.len()).unwrap_or(i32::MAX),
         Err(_) => -2,
     }
+}
+
+fn autotest_pct(vals: &[f64], p: f64) -> f64 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    let mut s = vals.to_vec();
+    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let idx = ((p / 100.0) * (s.len().saturating_sub(1) as f64)).round() as usize;
+    s[idx.min(s.len() - 1)]
+}
+
+fn summarize_autotest_stage(
+    stage_id: &str,
+    stage_name: &str,
+    samples: &[serde_json::Value],
+    extra: serde_json::Value,
+) -> serde_json::Value {
+    let fvec = |k: &str| -> Vec<f64> {
+        samples
+            .iter()
+            .filter_map(|v| v.get(k).and_then(|x| x.as_f64()))
+            .collect()
+    };
+    let rtts = fvec("rtt_ms");
+    let fpss = fvec("fps");
+    let kbss = fvec("kbps");
+    let losses = fvec("transport_loss_pct");
+    let caps = fvec("cap_p50_ms");
+    let encs = fvec("enc_p50_ms");
+    let nets = fvec("net_fec_p50_ms");
+    let decs = fvec("dec_p50_ms");
+    let pres = fvec("present_p50_ms");
+    let fec_unrec_sum: u64 = samples
+        .iter()
+        .filter_map(|v| v.get("fec_unrec_frames").and_then(|x| x.as_u64()))
+        .sum();
+    let local_drop_sum: u64 = samples
+        .iter()
+        .filter_map(|v| v.get("local_drop_frames").and_then(|x| x.as_u64()))
+        .sum();
+    let mut codecs: Vec<String> = samples
+        .iter()
+        .filter_map(|v| v.get("codec").and_then(|x| x.as_str()).map(str::to_owned))
+        .filter(|s| !s.is_empty())
+        .collect();
+    codecs.sort();
+    codecs.dedup();
+    let fps_p50 = autotest_pct(&fpss, 50.0);
+    let rtt_p95 = autotest_pct(&rtts, 95.0);
+    let passed = !samples.is_empty() && fps_p50 >= 1.0 && rtt_p95 < 400.0;
+    serde_json::json!({
+        "stage_id": stage_id,
+        "stage_name": stage_name,
+        "samples": samples.len(),
+        "rtt_p50_ms": (autotest_pct(&rtts, 50.0) * 10.0).round() / 10.0,
+        "rtt_p95_ms": (rtt_p95 * 10.0).round() / 10.0,
+        "fps_p50": (fps_p50 * 10.0).round() / 10.0,
+        "kbps_p50": autotest_pct(&kbss, 50.0).round(),
+        "kbps_max": kbss.iter().copied().fold(0.0_f64, f64::max).round(),
+        "loss_p95_pct": (autotest_pct(&losses, 95.0) * 100.0).round() / 100.0,
+        "fec_unrec_sum": fec_unrec_sum,
+        "local_drop_sum": local_drop_sum,
+        "cap_p50_ms": (autotest_pct(&caps, 50.0) * 10.0).round() / 10.0,
+        "enc_p50_ms": (autotest_pct(&encs, 50.0) * 10.0).round() / 10.0,
+        "net_fec_p50_ms": (autotest_pct(&nets, 50.0) * 10.0).round() / 10.0,
+        "dec_p50_ms": (autotest_pct(&decs, 50.0) * 10.0).round() / 10.0,
+        "present_p50_ms": (autotest_pct(&pres, 50.0) * 10.0).round() / 10.0,
+        "codecs": codecs,
+        "passed": passed,
+        "extra": extra,
+    })
+}
+
+/// Starts the built-in 10-stage full-feature automated test suite over the active connected session.
+/// Automatically logs every stage boundary, 5-stage latency, quality sweep, codec switch, input burst,
+/// mute/clipboard/privacy roundtrip, and emits `autotest_progress` / `autotest_done` JSON events.
+/// Returns `0` on start, `-1` if not connected, `-2` if already running.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) -> i32 {
+    use std::sync::atomic::Ordering;
+    if client.is_null() {
+        return -1;
+    }
+    let client = &*client;
+    let (cmd_tx, motion, sid) = {
+        let guard = client.active.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(active) = guard.as_ref() else {
+            return -1;
+        };
+        let sid = active
+            .live_session_id
+            .lock()
+            .ok()
+            .and_then(|s| s.clone())
+            .unwrap_or_default();
+        if sid.is_empty() {
+            return -1;
+        }
+        (active.cmd_tx.clone(), active.motion.clone(), sid)
+    };
+    if client
+        .auto_test_running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return -2;
+    }
+    client.auto_test_cancel.store(false, Ordering::Release);
+
+    let running_flag = client.auto_test_running.clone();
+    let cancel_flag = client.auto_test_cancel.clone();
+    let status_slot = client.auto_test_status.clone();
+    let latest_snap = client.latest_snap.clone();
+    let event_cb = client.event_cb.clone();
+    let video_caps = client.video_caps.clone();
+
+    client.rt.spawn(async move {
+        const TOTAL_STAGES: u32 = 10;
+        let run_id = format!(
+            "at-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+        );
+        let suite_started = Instant::now();
+        let mut stage_reports: Vec<serde_json::Value> = Vec::with_capacity(TOTAL_STAGES as usize);
+
+        let update_status = |idx: u32, id: &str, name: &str, running: bool, summary: Option<serde_json::Value>| {
+            let pct = if !running && idx >= TOTAL_STAGES {
+                100
+            } else {
+                ((idx.saturating_sub(1) * 100) / TOTAL_STAGES).min(99)
+            };
+            let obj = serde_json::json!({
+                "type": if running { "autotest_progress" } else { "autotest_done" },
+                "run_id": run_id,
+                "running": running,
+                "stage_idx": idx,
+                "stage_total": TOTAL_STAGES,
+                "stage_id": id,
+                "stage_name": name,
+                "progress_pct": pct,
+                "summary": summary,
+            });
+            if let Ok(mut st) = status_slot.lock() {
+                *st = obj.to_string();
+            }
+            emit_event_json(&event_cb, &obj);
+        };
+
+        qlink_media::diagnostics::dev_telemetry().emit(
+            "INFO",
+            "CONNECTED",
+            "autotest.suite",
+            "suite_start",
+            "ok",
+            0,
+            &run_id,
+            &sid,
+            &serde_json::json!({ "stages": TOTAL_STAGES, "run_id": run_id }).to_string(),
+        );
+
+        async fn sample_window(
+            secs: u64,
+            wiggle: bool,
+            cancel: &std::sync::atomic::AtomicBool,
+            motion: &MotionCoalescer,
+            latest_snap: &Mutex<Option<serde_json::Value>>,
+        ) -> Vec<serde_json::Value> {
+            let mut out = Vec::with_capacity(secs as usize);
+            let steps = secs * 4; // 250ms cadence
+            for step in 0..steps {
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                if wiggle {
+                    let dx = if step % 2 == 0 { 18 } else { -18 };
+                    let dy = if step % 4 < 2 { 10 } else { -10 };
+                    motion.add_mouse_rel(dx, dy);
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if step % 4 == 3 {
+                    if let Some(v) = latest_snap.lock().ok().and_then(|g| g.clone()) {
+                        out.push(v);
+                    }
+                }
+            }
+            out
+        }
+
+        let send_quality = |arg: &str| {
+            let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
+                action: 0,
+                enabled: true,
+                arg: arg.to_string(),
+            }));
+        };
+        let send_intent = |mode: i32, br: u32, fps: u32| {
+            let _ = cmd_tx.try_send(OutboundCmd::QualityIntent(
+                qlink_proto::control::QualityIntent {
+                    mode,
+                    manual_bitrate_kbps: br,
+                    max_fps: fps,
+                    manual_scale_pct: 100,
+                    allow_444: false,
+                },
+            ));
+        };
+
+        macro_rules! run_stage {
+            ($idx:expr, $id:expr, $name:expr, $secs:expr, $wiggle:expr, $extra:expr, $setup:block) => {
+                if !cancel_flag.load(Ordering::Acquire) {
+                    update_status($idx, $id, $name, true, None);
+                    let t0 = Instant::now();
+                    qlink_media::diagnostics::dev_telemetry().emit(
+                        "INFO",
+                        "CONNECTED",
+                        "autotest.stage",
+                        "stage_start",
+                        "ok",
+                        0,
+                        &run_id,
+                        &sid,
+                        &serde_json::json!({ "idx": $idx, "stage_id": $id, "stage_name": $name, "extra": $extra }).to_string(),
+                    );
+                    $setup
+                    let samples = sample_window($secs, $wiggle, &cancel_flag, &motion, &latest_snap).await;
+                    let rep = summarize_autotest_stage($id, $name, &samples, $extra);
+                    let ok = rep.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
+                    qlink_media::diagnostics::dev_telemetry().emit(
+                        if ok { "INFO" } else { "WARN" },
+                        "CONNECTED",
+                        "autotest.stage",
+                        "stage_end",
+                        if ok { "ok" } else { "warn" },
+                        t0.elapsed().as_millis() as u64,
+                        &run_id,
+                        &sid,
+                        &rep.to_string(),
+                    );
+                    stage_reports.push(rep);
+                }
+            };
+        }
+
+        // S1: Static Auto baseline
+        run_stage!(1, "S1_auto_baseline", "自动画质静态基准", 10, false, serde_json::json!({"mode":"auto","fps":60}), {
+            send_intent(0, 0, 60);
+        });
+
+        // S2: Smooth 3 Mbps + motion
+        run_stage!(2, "S2_quality_smooth_3m", "画质阶梯·流畅 3M", 10, true, serde_json::json!({"target_kbps":3000,"fps":60}), {
+            send_quality("quality:auto=0,fps=60,bitrate=3000,chroma=420,scale=100");
+        });
+
+        // S3: HD 8 Mbps + motion
+        run_stage!(3, "S3_quality_hd_8m", "画质阶梯·高清 8M", 10, true, serde_json::json!({"target_kbps":8000,"fps":60}), {
+            send_quality("quality:auto=0,fps=60,bitrate=8000,chroma=420,scale=100");
+        });
+
+        // S4: Ultra 15 Mbps + motion
+        run_stage!(4, "S4_quality_ultra_15m", "画质阶梯·超清 15M", 10, true, serde_json::json!({"target_kbps":15000,"fps":60}), {
+            send_quality("quality:auto=0,fps=60,bitrate=15000,chroma=420,scale=100");
+        });
+
+        // S5: Max 30 Mbps + motion (anti-cliff regression check)
+        run_stage!(5, "S5_quality_max_30m", "画质阶梯·原画 30M", 10, true, serde_json::json!({"target_kbps":30000,"fps":60}), {
+            send_quality("quality:auto=0,fps=60,bitrate=30000,chroma=420,scale=100");
+        });
+
+        // S6: QualityIntent + FPS sweep (OfficeText 60 -> Gaming 120 -> PowerSave 30)
+        if !cancel_flag.load(Ordering::Acquire) {
+            update_status(6, "S6_fps_intent_sweep", "帧率与意图切换(60/120/30)", true, None);
+            let t0 = Instant::now();
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "INFO", "CONNECTED", "autotest.stage", "stage_start", "ok", 0, &run_id, &sid,
+                r#"{"idx":6,"stage_id":"S6_fps_intent_sweep","stage_name":"帧率与意图切换(60/120/30)"}"#,
+            );
+            let mut all_s6 = Vec::new();
+            send_intent(1, 0, 60);
+            all_s6.extend(sample_window(5, true, &cancel_flag, &motion, &latest_snap).await);
+            if !cancel_flag.load(Ordering::Acquire) {
+                send_intent(2, 0, 120);
+                all_s6.extend(sample_window(5, true, &cancel_flag, &motion, &latest_snap).await);
+            }
+            if !cancel_flag.load(Ordering::Acquire) {
+                send_intent(3, 0, 30);
+                all_s6.extend(sample_window(5, false, &cancel_flag, &motion, &latest_snap).await);
+            }
+            let rep = summarize_autotest_stage("S6_fps_intent_sweep", "帧率与意图切换(60/120/30)", &all_s6, serde_json::json!({"intents":[1,2,3]}));
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "INFO", "CONNECTED", "autotest.stage", "stage_end", "ok",
+                t0.elapsed().as_millis() as u64, &run_id, &sid, &rep.to_string(),
+            );
+            stage_reports.push(rep);
+        }
+
+        // S7: Codec hot-switch (H.264 <-> HEVC if supported)
+        if !cancel_flag.load(Ordering::Acquire) {
+            update_status(7, "S7_codec_hot_switch", "编解码器热切换(H264↔HEVC)", true, None);
+            let t0 = Instant::now();
+            let supports_hevc = video_caps.lock().map(|c| (c.codec_mask & QLINK_CODEC_MASK_HEVC) != 0).unwrap_or(false);
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "INFO", "CONNECTED", "autotest.stage", "stage_start", "ok", 0, &run_id, &sid,
+                &serde_json::json!({"idx":7,"stage_id":"S7_codec_hot_switch","supports_hevc":supports_hevc}).to_string(),
+            );
+            send_intent(0, 0, 60);
+            let mut all_s7 = Vec::new();
+            let _ = cmd_tx.try_send(OutboundCmd::CodecFallback(qlink_proto::control::CodecFallback {
+                from_codec: qlink_proto::control::VideoCodec::H265 as i32,
+                to_codec: qlink_proto::control::VideoCodec::H264 as i32,
+                reason: "autotest_switch_h264".into(),
+            }));
+            let _ = cmd_tx.try_send(OutboundCmd::RequestIdr);
+            all_s7.extend(sample_window(6, true, &cancel_flag, &motion, &latest_snap).await);
+            if supports_hevc && !cancel_flag.load(Ordering::Acquire) {
+                let _ = cmd_tx.try_send(OutboundCmd::CodecFallback(qlink_proto::control::CodecFallback {
+                    from_codec: qlink_proto::control::VideoCodec::H264 as i32,
+                    to_codec: qlink_proto::control::VideoCodec::H265 as i32,
+                    reason: "autotest_switch_hevc".into(),
+                }));
+                let _ = cmd_tx.try_send(OutboundCmd::RequestIdr);
+                all_s7.extend(sample_window(6, true, &cancel_flag, &motion, &latest_snap).await);
+            }
+            let rep = summarize_autotest_stage("S7_codec_hot_switch", "编解码器热切换(H264↔HEVC)", &all_s7, serde_json::json!({"supports_hevc":supports_hevc}));
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "INFO", "CONNECTED", "autotest.stage", "stage_end", "ok",
+                t0.elapsed().as_millis() as u64, &run_id, &sid, &rep.to_string(),
+            );
+            stage_reports.push(rep);
+        }
+
+        // S8: 50Hz balanced mouse/wheel input burst + IDR recovery
+        if !cancel_flag.load(Ordering::Acquire) {
+            update_status(8, "S8_input_burst", "高频输入与IDR响应压测", true, None);
+            let t0 = Instant::now();
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "INFO", "CONNECTED", "autotest.stage", "stage_start", "ok", 0, &run_id, &sid,
+                r#"{"idx":8,"stage_id":"S8_input_burst","stage_name":"高频输入与IDR响应压测"}"#,
+            );
+            let mut s8_samples = Vec::new();
+            for step in 0..200u32 {
+                if cancel_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let angle = (step as f32 / 25.0) * std::f32::consts::TAU;
+                let dx = (angle.cos() * 14.0).round() as i32;
+                let dy = (angle.sin() * 14.0).round() as i32;
+                motion.add_mouse_rel(dx, dy);
+                if step == 50 {
+                    let _ = cmd_tx.try_send(OutboundCmd::Input(InputEvent {
+                        event: Some(InputKind::MouseWheel(MouseWheel { dx: 0, dy: 120 })),
+                    }));
+                } else if step == 100 {
+                    let _ = cmd_tx.try_send(OutboundCmd::Input(InputEvent {
+                        event: Some(InputKind::MouseWheel(MouseWheel { dx: 0, dy: -120 })),
+                    }));
+                    let _ = cmd_tx.try_send(OutboundCmd::RequestIdr);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if step % 50 == 49 {
+                    if let Some(v) = latest_snap.lock().ok().and_then(|g| g.clone()) {
+                        s8_samples.push(v);
+                    }
+                }
+            }
+            let rep = summarize_autotest_stage("S8_input_burst", "高频输入与IDR响应压测", &s8_samples, serde_json::json!({"mouse_events":200,"wheel_events":2,"idr_reqs":1}));
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "INFO", "CONNECTED", "autotest.stage", "stage_end", "ok",
+                t0.elapsed().as_millis() as u64, &run_id, &sid, &rep.to_string(),
+            );
+            stage_reports.push(rep);
+        }
+
+        // S9: Mute + Clipboard + Privacy Screen safe roundtrip
+        if !cancel_flag.load(Ordering::Acquire) {
+            update_status(9, "S9_controls_roundtrip", "静音/剪贴板/隐私屏回环", true, None);
+            let t0 = Instant::now();
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "INFO", "CONNECTED", "autotest.stage", "stage_start", "ok", 0, &run_id, &sid,
+                r#"{"idx":9,"stage_id":"S9_controls_roundtrip","stage_name":"静音/剪贴板/隐私屏回环"}"#,
+            );
+            let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
+                action: 3, // SetHostMute
+                enabled: true,
+                arg: String::new(),
+            }));
+            let _ = cmd_tx.try_send(OutboundCmd::Clipboard(format!("QLINK_AUTOTEST_CLIP_{run_id}")));
+            let mut s9_samples = sample_window(2, false, &cancel_flag, &motion, &latest_snap).await;
+            let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
+                action: 3,
+                enabled: false,
+                arg: String::new(),
+            }));
+            if !cancel_flag.load(Ordering::Acquire) {
+                let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
+                    action: 2, // SetPrivacyScreen
+                    enabled: true,
+                    arg: String::new(),
+                }));
+                s9_samples.extend(sample_window(3, false, &cancel_flag, &motion, &latest_snap).await);
+            }
+            let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
+                action: 2,
+                enabled: false,
+                arg: String::new(),
+            }));
+            s9_samples.extend(sample_window(2, false, &cancel_flag, &motion, &latest_snap).await);
+            let rep = summarize_autotest_stage("S9_controls_roundtrip", "静音/剪贴板/隐私屏回环", &s9_samples, serde_json::json!({"mute":true,"clipboard":true,"privacy_screen":true}));
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "INFO", "CONNECTED", "autotest.stage", "stage_end", "ok",
+                t0.elapsed().as_millis() as u64, &run_id, &sid, &rep.to_string(),
+            );
+            stage_reports.push(rep);
+        }
+
+        // S10: Final Auto-Quality stability soak
+        run_stage!(10, "S10_stability_soak", "恢复自动画质稳定性观察", 10, true, serde_json::json!({"mode":"auto","fps":60}), {
+            send_intent(0, 0, 60);
+        });
+
+        // Guaranteed safety cleanup even if cancelled mid-run
+        let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
+            action: 2,
+            enabled: false,
+            arg: String::new(),
+        }));
+        let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
+            action: 3,
+            enabled: false,
+            arg: String::new(),
+        }));
+        send_intent(0, 0, 60);
+
+        let cancelled = cancel_flag.load(Ordering::Acquire);
+        let passed_count = stage_reports
+            .iter()
+            .filter(|r| r.get("passed").and_then(|v| v.as_bool()).unwrap_or(false))
+            .count();
+        let suite_summary = serde_json::json!({
+            "run_id": run_id,
+            "cancelled": cancelled,
+            "duration_ms": suite_started.elapsed().as_millis() as u64,
+            "stages_completed": stage_reports.len(),
+            "stages_passed": passed_count,
+            "stages": stage_reports,
+        });
+        qlink_media::diagnostics::dev_telemetry().emit(
+            if cancelled || passed_count < stage_reports.len() { "WARN" } else { "INFO" },
+            "CONNECTED",
+            "autotest.suite",
+            "suite_complete",
+            if cancelled { "cancelled" } else { "ok" },
+            suite_started.elapsed().as_millis() as u64,
+            &run_id,
+            &sid,
+            &suite_summary.to_string(),
+        );
+        running_flag.store(false, Ordering::Release);
+        update_status(
+            TOTAL_STAGES,
+            "DONE",
+            if cancelled { "已手动停止" } else { "全功能自测完成" },
+            false,
+            Some(suite_summary),
+        );
+    });
+
+    0
+}
+
+/// Cancels an in-flight automated test suite (triggers immediate safe cleanup of privacy/mute/quality).
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_stop_auto_test(client: *mut QlinkClient) {
+    if client.is_null() {
+        return;
+    }
+    (&*client)
+        .auto_test_cancel
+        .store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Writes the latest AutoTest status JSON into `out_buf`. Returns written bytes or negative error.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_auto_test_status(
+    client: *mut QlinkClient,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    if client.is_null() || out_buf.is_null() || out_cap < 2 {
+        return -1;
+    }
+    let json = (&*client)
+        .auto_test_status
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_else(|_| "{}".to_string());
+    let bytes = json.as_bytes();
+    let copy_len = bytes.len().min(out_cap - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), copy_len);
+    *out_buf.add(copy_len) = 0;
+    copy_len as i32
 }
 
 #[no_mangle]
@@ -2594,5 +3129,29 @@ mod tests {
             "event_cb write lock must drain in-flight callback before returning to caller"
         );
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn autotest_stage_summary_computes_percentiles_and_pass_verdict() {
+        let samples = vec![
+            serde_json::json!({
+                "rtt_ms": 78.0, "fps": 59.5, "kbps": 8100.0, "transport_loss_pct": 0.2,
+                "fec_unrec_frames": 0, "local_drop_frames": 0,
+                "cap_p50_ms": 1.8, "enc_p50_ms": 3.2, "net_fec_p50_ms": 40.0,
+                "dec_p50_ms": 4.1, "present_p50_ms": 6.0, "codec": "HEVC"
+            }),
+            serde_json::json!({
+                "rtt_ms": 84.0, "fps": 60.0, "kbps": 9200.0, "transport_loss_pct": 0.4,
+                "fec_unrec_frames": 1, "local_drop_frames": 0,
+                "cap_p50_ms": 2.1, "enc_p50_ms": 3.6, "net_fec_p50_ms": 43.0,
+                "dec_p50_ms": 4.5, "present_p50_ms": 6.4, "codec": "HEVC"
+            }),
+        ];
+        let rep = summarize_autotest_stage("S3_hd", "HD 8M", &samples, serde_json::json!({}));
+        assert_eq!(rep["passed"], serde_json::json!(true));
+        assert_eq!(rep["samples"], serde_json::json!(2));
+        assert_eq!(rep["fec_unrec_sum"], serde_json::json!(1));
+        assert_eq!(rep["kbps_max"], serde_json::json!(9200.0));
+        assert_eq!(rep["codecs"], serde_json::json!(["HEVC"]));
     }
 }

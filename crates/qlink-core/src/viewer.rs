@@ -1209,16 +1209,25 @@ impl ViewerSession {
                         if last_fb.elapsed() >= Duration::from_millis(200) {
                             let rtt_ms = dg_conn.rtt().as_secs_f32() * 1000.0;
                             let qpath = dg_conn.stats().path;
-                            let delta_lost = qpath.lost_packets.saturating_sub(prev_lost_pkts);
-                            let delta_sent = qpath.sent_packets.saturating_sub(prev_sent_pkts);
+                            let _ = qpath.lost_packets.saturating_sub(prev_lost_pkts);
+                            let _ = qpath.sent_packets.saturating_sub(prev_sent_pkts);
                             prev_lost_pkts = qpath.lost_packets;
                             prev_sent_pkts = qpath.sent_packets;
-                            let transport_loss_percent = if delta_sent >= 10 {
-                                ((delta_lost as f32 / delta_sent as f32) * 100.0).clamp(0.0, 100.0)
+                            let total_frames = frames_in_window.saturating_add(net_dropped_frames);
+                            // Measure TRUE Host->Viewer downlink shard loss rather than Viewer's tiny
+                            // uplink ACK stream (`dg_conn.stats().path`), which had only 10-20 packets
+                            // per 200ms and falsely triggered 8-25% loss spikes on single ACK drops.
+                            let est_lost_shards = fec_rec.saturating_add(net_dropped_frames.saturating_mul(2));
+                            let total_dl_shards = rx_pkts.saturating_add(est_lost_shards);
+                            let transport_loss_percent = if total_dl_shards >= 25 {
+                                ((est_lost_shards as f32 / total_dl_shards as f32) * 100.0)
+                                    .clamp(0.0, 100.0)
+                            } else if net_dropped_frames > 0 && total_frames > 0 {
+                                ((net_dropped_frames as f32 / total_frames.max(15) as f32) * 100.0)
+                                    .clamp(0.0, 100.0)
                             } else {
                                 0.0
                             };
-                            let total_frames = frames_in_window.saturating_add(net_dropped_frames);
                             let loss_percent = if net_dropped_frames == 0 || total_frames == 0 {
                                 0.0
                             } else {
@@ -1243,7 +1252,7 @@ impl ViewerSession {
                                     fec_unrecoverable_percent,
                                     fec_unrecoverable_frames: net_dropped_frames,
                                     local_drop_frames: total_local_drops,
-                                    transport_sent_packets: delta_sent.min(u64::from(u32::MAX)) as u32,
+                                    transport_sent_packets: total_dl_shards,
                                     present_fps,
                                 };
                             }
@@ -1278,7 +1287,7 @@ impl ViewerSession {
                                     fec_unrecoverable_frames: net_dropped_frames,
                                     local_drop_frames: total_local_drops,
                                     present_fps,
-                                    transport_sent_packets: delta_sent.min(u64::from(u32::MAX)) as u32,
+                                    transport_sent_packets: total_dl_shards,
                                     thermal_level: 0,
                                     telemetry_schema_ver: qlink_proto::control::TELEMETRY_SCHEMA_V2,
                                 })),

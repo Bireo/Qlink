@@ -47,6 +47,7 @@ fun DevMonitorOverlay(
     hubHttp: String,
     token: String,
     deviceId: String,
+    nativeClient: QlinkNative,
     onToast: (String) -> Unit,
 ) {
     if (!BuildConfig.IS_DEV_CHANNEL) return
@@ -66,9 +67,42 @@ fun DevMonitorOverlay(
     var latestSnap by remember { mutableStateOf<JSONObject?>(null) }
     var events by remember { mutableStateOf<List<DevEventRow>>(emptyList()) }
     var busyAction by remember { mutableStateOf<String?>(null) }
+    var autoTestRunning by remember { mutableStateOf(false) }
+    var autoTestStageText by remember { mutableStateOf("") }
+    var autoTestPct by remember { mutableIntStateOf(0) }
+    var autoTestLastRunId by remember { mutableStateOf("") }
 
-    LaunchedEffect(open) {
+    LaunchedEffect(open, autoTestRunning) {
         while (true) {
+            runCatching {
+                val atRaw = nativeClient.autoTestStatusJson()
+                val atObj = JSONObject(atRaw)
+                val runningNow = atObj.optBoolean("running", false)
+                val pctNow = atObj.optInt("progress_pct", 0)
+                val idxNow = atObj.optInt("stage_idx", 0)
+                val totalNow = atObj.optInt("stage_total", 10)
+                val nameNow = atObj.optString("stage_name", "")
+                val runIdNow = atObj.optString("run_id", "")
+                val wasRunning = autoTestRunning
+                autoTestRunning = runningNow
+                autoTestPct = pctNow
+                autoTestStageText = if (nameNow.isNotEmpty()) "S$idxNow/$totalNow $nameNow ($pctNow%)" else ""
+                if (wasRunning && !runningNow && runIdNow.isNotEmpty() && runIdNow != autoTestLastRunId) {
+                    autoTestLastRunId = runIdNow
+                    onToast("全功能自测完成，正在自动上传全量日志...")
+                    scope.launch {
+                        val res = DevTelemetry.uploadZipToHub(
+                            context,
+                            hubHttp,
+                            token,
+                            deviceId,
+                            latestSnap?.optString("session_id").orEmpty(),
+                            false,
+                        )
+                        onToast("自测完成 · ${res.getOrElse { it.message ?: "本地已落盘" }}")
+                    }
+                }
+            }
             runCatching {
                 val raw = DevTelemetry.poll(lastSeq)
                 val obj = JSONObject(raw)
@@ -101,7 +135,7 @@ fun DevMonitorOverlay(
                     events = (events + incoming).takeLast(300)
                 }
             }
-            delay(if (open) 1000L else 2500L)
+            delay(if (open || autoTestRunning) 1000L else 2500L)
         }
     }
 
@@ -142,7 +176,15 @@ fun DevMonitorOverlay(
                         .background(if (errorCount > 0) Color(0xFFEF4444) else Color(0xFF22C55E), RoundedCornerShape(50)),
                 )
                 Text("DEV", color = Color(0xFF38BDF8), fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
-                if (liveFps > 0.5) {
+                if (autoTestRunning) {
+                    Text(
+                        "自测 $autoTestPct%",
+                        color = Color(0xFF4ADE80),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                } else if (liveFps > 0.5) {
                     Text(
                         "${liveFps.roundToInt()}f ${liveRtt.roundToInt()}ms",
                         color = Color(0xFFE2E8F0),
@@ -185,11 +227,31 @@ fun DevMonitorOverlay(
                     )
                 }
 
-                // Action toolbar (manual upload only — zero automatic traffic)
+                // Action toolbar (manual upload + 1-click full AutoTest)
                 Row(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    DevActionChip(
+                        if (autoTestRunning) "停止自测 ($autoTestPct%)" else "一键全功能自测",
+                        if (autoTestRunning) Color(0xFFDC2626) else Color(0xFF16A34A),
+                        busyAction == null,
+                    ) {
+                        if (autoTestRunning) {
+                            nativeClient.stopAutoTest()
+                            onToast("正在安全停止自测并恢复默认画质...")
+                        } else {
+                            val rc = nativeClient.startAutoTest()
+                            when (rc) {
+                                0 -> {
+                                    autoTestRunning = true
+                                    onToast("已启动 10 阶段全功能自动测试（全程自动记录日志，无需手动打点）")
+                                }
+                                -1 -> onToast("请先连接一台电脑后再启动全功能自测")
+                                else -> onToast("自测已在运行中")
+                            }
+                        }
+                    }
                     DevActionChip("打点异常", Color(0xFFD97706), busyAction == null) {
                         DevTelemetry.markAnomaly("android_manual_mark")
                         markCount += 1
@@ -228,6 +290,15 @@ fun DevMonitorOverlay(
                     }
                 }
 
+                if (autoTestStageText.isNotEmpty()) {
+                    Text(
+                        text = if (autoTestRunning) "▶ 正在自测：$autoTestStageText（全程自动写全量日志，完成后自动上传）" else "✓ 上次自测：$autoTestStageText",
+                        color = if (autoTestRunning) Color(0xFF4ADE80) else Color(0xFF94A3B8),
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+
                 // Tabs
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf("实时状态", "事件流 (${events.size})", "异常摘要").forEachIndexed { idx, label ->
@@ -248,6 +319,7 @@ fun DevMonitorOverlay(
                         } else {
                             val metrics = listOf(
                                 "RTT / 端到端" to "${String.format("%.1f", snapData.optDouble("rtt_ms"))} ms / ${String.format("%.1f", snapData.optDouble("frame_delay_ms"))} ms",
+                                "五段延迟(采/编/网/解/显)" to "${String.format("%.1f", snapData.optDouble("cap_p50_ms"))}/${String.format("%.1f", snapData.optDouble("enc_p50_ms"))}/${String.format("%.1f", snapData.optDouble("net_fec_p50_ms"))}/${String.format("%.1f", snapData.optDouble("dec_p50_ms"))}/${String.format("%.1f", snapData.optDouble("present_p50_ms"))} ms",
                                 "FPS / 码率" to "${String.format("%.1f", snapData.optDouble("fps"))} fps / ${String.format("%.0f", snapData.optDouble("kbps"))} kbps",
                                 "丢包 / FEC不可恢复" to "${String.format("%.2f", snapData.optDouble("loss_pct"))}% / ${String.format("%.2f", snapData.optDouble("fec_unrec_pct"))}%",
                                 "本地丢帧 / FEC恢复" to "${snapData.optLong("local_drop_frames")} / ${snapData.optLong("fec_recovered")}",

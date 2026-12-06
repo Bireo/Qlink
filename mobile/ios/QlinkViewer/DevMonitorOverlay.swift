@@ -15,6 +15,7 @@ struct DevMonitorOverlay: View {
     let hubHttp: String
     let token: String
     let deviceId: String
+    let bridge: QlinkBridge
     let onToast: (String) -> Void
 
     @State private var open = false
@@ -31,6 +32,10 @@ struct DevMonitorOverlay: View {
     @State private var snapSessionId: String = ""
     @State private var events: [IOSDevEventRow] = []
     @State private var busyAction: String? = nil
+    @State private var autoTestRunning = false
+    @State private var autoTestStageText = ""
+    @State private var autoTestPct = 0
+    @State private var autoTestLastRunId = ""
 
     var body: some View {
         if DevTelemetry.isDevChannel {
@@ -102,6 +107,25 @@ struct DevMonitorOverlay: View {
     }
 
     private func pollOnce() {
+        let atRaw = bridge.autoTestStatusJson()
+        if let atData = atRaw.data(using: .utf8),
+           let atObj = try? JSONSerialization.jsonObject(with: atData) as? [String: Any] {
+            let runningNow = (atObj["running"] as? Bool) ?? false
+            let pctNow = (atObj["progress_pct"] as? NSNumber)?.intValue ?? 0
+            let idxNow = (atObj["stage_idx"] as? NSNumber)?.intValue ?? 0
+            let totalNow = (atObj["stage_total"] as? NSNumber)?.intValue ?? 10
+            let nameNow = (atObj["stage_name"] as? String) ?? ""
+            let runIdNow = (atObj["run_id"] as? String) ?? ""
+            let wasRunning = autoTestRunning
+            autoTestRunning = runningNow
+            autoTestPct = pctNow
+            autoTestStageText = nameNow.isEmpty ? "" : "S\(idxNow)/\(totalNow) \(nameNow) (\(pctNow)%)"
+            if wasRunning && !runningNow && !runIdNow.isEmpty && runIdNow != autoTestLastRunId {
+                autoTestLastRunId = runIdNow
+                onToast("全功能自测完成，正在自动上传全量日志...")
+                runUpload(sliceOnly: false, key: "auto_full")
+            }
+        }
         let raw = DevTelemetry.poll(sinceSeq: lastSeq)
         guard let data = raw.data(using: .utf8),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
@@ -151,9 +175,25 @@ struct DevMonitorOverlay: View {
                     .foregroundStyle(Color.gray)
             }
 
-            // Manual-only actions (zero background upload traffic)
+            // Manual-only actions + 1-click full AutoTest
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
+                    devBtn(autoTestRunning ? "停止自测(\(autoTestPct)%)" : "一键全功能自测", tint: autoTestRunning ? .red : .green) {
+                        if autoTestRunning {
+                            bridge.stopAutoTest()
+                            onToast("正在安全停止自测并恢复默认画质...")
+                        } else {
+                            let rc = bridge.startAutoTest()
+                            if rc == 0 {
+                                autoTestRunning = true
+                                onToast("已启动 10 阶段全功能自动测试（无需手动打点）")
+                            } else if rc == -1 {
+                                onToast("请先连接一台电脑后再启动自测")
+                            } else {
+                                onToast("自测已在运行中")
+                            }
+                        }
+                    }
                     devBtn("打点异常", tint: .orange) {
                         DevTelemetry.markAnomaly("ios_manual_mark")
                         markCount += 1
@@ -181,6 +221,12 @@ struct DevMonitorOverlay: View {
                         markCount = 0
                     }
                 }
+            }
+
+            if !autoTestStageText.isEmpty {
+                Text(autoTestRunning ? "▶ 正在自测：\(autoTestStageText)（全量日志自动落盘）" : "✓ 上次自测：\(autoTestStageText)")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(autoTestRunning ? Color.green : Color.gray)
             }
 
             Picker("视图", selection: $tab) {
@@ -233,6 +279,7 @@ struct DevMonitorOverlay: View {
         if let d = snapDict {
             let rows: [(String, String)] = [
                 ("RTT / 端到端", String(format: "%.1f ms / %.1f ms", (d["rtt_ms"] as? NSNumber)?.doubleValue ?? 0, (d["frame_delay_ms"] as? NSNumber)?.doubleValue ?? 0)),
+                ("五段延迟(采/编/网/解/显)", String(format: "%.1f/%.1f/%.1f/%.1f/%.1f ms", (d["cap_p50_ms"] as? NSNumber)?.doubleValue ?? 0, (d["enc_p50_ms"] as? NSNumber)?.doubleValue ?? 0, (d["net_fec_p50_ms"] as? NSNumber)?.doubleValue ?? 0, (d["dec_p50_ms"] as? NSNumber)?.doubleValue ?? 0, (d["present_p50_ms"] as? NSNumber)?.doubleValue ?? 0)),
                 ("FPS / 码率", String(format: "%.1f fps / %.0f kbps", (d["fps"] as? NSNumber)?.doubleValue ?? 0, (d["kbps"] as? NSNumber)?.doubleValue ?? 0)),
                 ("丢包 / FEC不可恢复", String(format: "%.2f%% / %.2f%%", (d["loss_pct"] as? NSNumber)?.doubleValue ?? 0, (d["fec_unrec_pct"] as? NSNumber)?.doubleValue ?? 0)),
                 ("本地丢帧 / FEC恢复", "\((d["local_drop_frames"] as? NSNumber)?.intValue ?? 0) / \((d["fec_recovered"] as? NSNumber)?.intValue ?? 0)"),

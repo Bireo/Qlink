@@ -36,7 +36,54 @@ export const DevMonitorDrawer: React.FC<DevMonitorDrawerProps> = ({
   const [viewerSnap, setViewerSnap] = useState<DevTelemetryItem | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [expandedSeq, setExpandedSeq] = useState<number | null>(null);
+  const [stressPatternOn, setStressPatternOn] = useState(false);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const seqRef = useRef(0);
+
+  useEffect(() => {
+    if (!stressPatternOn) return;
+    let raf = 0;
+    let frame = 0;
+    const draw = () => {
+      const c = canvasRef.current;
+      if (c) {
+        const ctx = c.getContext("2d");
+        if (ctx) {
+          const w = c.width;
+          const h = c.height;
+          frame += 1;
+          // Moving color bars + high-frequency text sharpness + ms clock for NVENC stress & BPP verification
+          const colors = ["#ef4444", "#f59e0b", "#22c55e", "#06b6d4", "#3b82f6", "#a855f7", "#ec4899"];
+          const offset = (frame * 7) % w;
+          const barW = Math.ceil(w / colors.length);
+          for (let i = 0; i < colors.length * 2; i++) {
+            ctx.fillStyle = colors[i % colors.length];
+            ctx.fillRect(((i * barW + offset) % (w + barW)) - barW, 0, barW, h * 0.45);
+          }
+          ctx.fillStyle = "#0b1120";
+          ctx.fillRect(0, h * 0.45, w, h * 0.55);
+          ctx.fillStyle = "#f8fafc";
+          ctx.font = "bold 22px Consolas, monospace";
+          ctx.fillText(`QLINK AUTOTEST MOTION PATTERN · F#${frame} · T=${Date.now() % 100000}ms`, 16, h * 0.56);
+          ctx.font = "12px Consolas, monospace";
+          ctx.fillStyle = "#94a3b8";
+          ctx.fillText("锐利文字清晰度验收 12px: The quick brown fox jumps over 0123456789 清晰无发虚无色散", 16, h * 0.67);
+          ctx.font = "10px Consolas, monospace";
+          ctx.fillStyle = "#38bdf8";
+          ctx.fillText("10px 细字基准: abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ !@#$%^&*() 0.035bpp", 16, h * 0.77);
+          // Moving latency sweep ball
+          const bx = 24 + ((frame * 11) % (w - 48));
+          ctx.fillStyle = "#22c55e";
+          ctx.beginPath();
+          ctx.arc(bx, h * 0.89, 12, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      raf = requestAnimationFrame(draw);
+    };
+    raf = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(raf);
+  }, [stressPatternOn]);
 
   useEffect(() => {
     installGlobalDevAudit();
@@ -215,14 +262,14 @@ export const DevMonitorDrawer: React.FC<DevMonitorDrawerProps> = ({
           </span>
         </div>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 6, fontSize: 11 }}>
-          <div>RTT: <b>{num("rtt_ms")} ms</b></div>
-          <div>FPS: <b>{num("fps")}</b></div>
-          <div>丢包: <b>{num("transport_loss_pct", 2)}%</b></div>
-          <div>码率: <b>{d.mbps !== undefined ? `${num("mbps", 2)} Mbps` : `${num("bitrate_video_kbps", 0)} kbps`}</b></div>
-          <div>编码/解码: <b>{String(d.codec || "-")}</b></div>
-          <div>本地掉帧: <b>{String(d.local_drop_frames ?? "-")}</b></div>
-          <div>QUIC CWND: <b>{d.cwnd_bytes ? `${Math.round(Number(d.cwnd_bytes) / 1024)} KB` : "-"}</b></div>
-          <div>拥塞/MTU: <b>{String(d.congestion_events ?? "-")} / {String(d.mtu ?? "-")}</b></div>
+          <div>RTT(Host/View): <b>{num("host_rtt_ms")}/{num("rtt_ms")} ms</b></div>
+          <div>FPS(编/渲): <b>{num("fps", 0)}/{num("rendered_fps", 0)}</b></div>
+          <div>真丢包(下/原): <b>{num("host_dl_loss_pct", 2)}%/{num("raw_dl_loss_pct", 2)}%</b></div>
+          <div>码率(目/实): <b>{d.mbps !== undefined ? `${num("mbps", 2)}M` : `${num("bitrate_target_kbps", 0)}/${num("bitrate_video_kbps", 0)}k`}</b></div>
+          <div>五段p50(采/编): <b>{num("cap_p50_ms")}/{num("enc_p50_ms")} ms</b></div>
+          <div>网+FEC/解/显: <b>{num("net_fec_p50_ms")}/{num("dec_p50_ms")}/{num("present_p50_ms")} ms</b></div>
+          <div>本地掉帧/FEC败: <b>{String(d.local_drop_frames ?? "-")} / {String(d.fec_unrec_frames ?? "-")}</b></div>
+          <div>Pacer队列/编码: <b>{d.pacer_queued_bytes !== undefined ? `${Math.round(Number(d.pacer_queued_bytes) / 1024)}KB` : "-"} · {String(d.codec || "-")}</b></div>
         </div>
       </div>
     );
@@ -353,10 +400,39 @@ export const DevMonitorDrawer: React.FC<DevMonitorDrawerProps> = ({
           <div style={{ flex: 1, overflowY: "auto", fontSize: 12 }}>
             {tab === "dashboard" && (
               <>
-                {renderMetricGrid("被控端 Host 实时快照（1Hz）", hostSnap)}
+                {renderMetricGrid("被控端 Host 实时快照（5Hz 全量五段延迟）", hostSnap)}
                 {renderMetricGrid("控制端 Viewer 实时快照（1Hz）", viewerSnap)}
+                <div style={{ display: "flex", alignItems: "center", gap: 8, margin: "8px 0" }}>
+                  <button
+                    type="button"
+                    onClick={() => setStressPatternOn((v) => !v)}
+                    style={{
+                      padding: "5px 12px",
+                      borderRadius: 8,
+                      border: "1px solid rgba(34,197,94,0.6)",
+                      background: stressPatternOn ? "#16a34a" : "rgba(22,163,74,0.2)",
+                      color: "#f8fafc",
+                      cursor: "pointer",
+                      fontSize: 12,
+                      fontWeight: 600,
+                    }}
+                  >
+                    {stressPatternOn ? "停止动态画质压测画面" : "开启被控端动态压测画面（配合手机一键自测）"}
+                  </button>
+                  <span style={{ fontSize: 11, color: "#94a3b8" }}>
+                    开启后屏幕将持续渲染高动态彩条 + 10px/12px 锐利文字 + 毫秒时钟，方便手机端「一键全功能自测」压出真实满码率与清晰度。
+                  </span>
+                </div>
+                {stressPatternOn && (
+                  <canvas
+                    ref={canvasRef}
+                    width={760}
+                    height={220}
+                    style={{ width: "100%", height: 220, borderRadius: 10, border: "1px solid rgba(56,189,248,0.45)", marginBottom: 8 }}
+                  />
+                )}
                 <div style={{ fontSize: 11, color: "#94a3b8", marginTop: 6 }}>
-                  提示：即使未连接，你在界面上的所有按钮点击、HTTP API 请求、Tauri IPC 调用与错误都会实时写入滚动 JSONL 日志（5×10MB），不会占用任何上传流量，仅在你点击下方「上传」时压缩传输。
+                  提示：Dev 日志已升级为 8×25MB 全量落盘 + 16384 环形缓冲，所有阶段起止、五段延迟、码率/帧率/编码器切换均自动记录，无需手动打点。
                 </div>
               </>
             )}

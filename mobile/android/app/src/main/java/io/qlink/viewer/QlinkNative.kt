@@ -283,6 +283,20 @@ class QlinkNative(identityPath: String?) {
         return runCatching { nativePortForwardStop(handle, localPort) == 0 }.getOrDefault(false)
     }
 
+    fun startAutoTest(): Int {
+        if (!isReady()) return -1
+        return runCatching { nativeStartAutoTest(handle) }.getOrDefault(-1)
+    }
+
+    fun stopAutoTest() {
+        if (isReady()) runCatching { nativeStopAutoTest(handle) }
+    }
+
+    fun autoTestStatusJson(): String {
+        if (!isReady()) return "{}"
+        return runCatching { nativeAutoTestStatus(handle) }.getOrDefault("{}")
+    }
+
     fun disconnect() {
         if (isReady() && cbCtx != 0L) {
             DevTelemetry.log("INFO", "ffi.session", "disconnect", "ok", phase = "DISCONNECTING")
@@ -333,4 +347,7 @@ class QlinkNative(identityPath: String?) {
     private external fun nativePortForwardStop(handle: Long, localPort: Int): Int
     private external fun nativeDisconnect(handle: Long, ctx: Long)
     private external fun nativeDestroy(handle: Long)
+    private external fun nativeStartAutoTest(handle: Long): Int
+    private external fun nativeStopAutoTest(handle: Long)
+    private external fun nativeAutoTestStatus(handle: Long): String
 }

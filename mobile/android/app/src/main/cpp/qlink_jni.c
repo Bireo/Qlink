@@ -597,3 +597,32 @@ JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeExportDiagnostics(
     (*env)->ReleaseStringUTFChars(env, jOutPath, outPath);
     return (jint)rc;
 }
+
+JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeStartAutoTest(
+    JNIEnv *env, jobject t, jlong h
+) {
+    (void)env; (void)t;
+    if (!h) return -1;
+    return (jint)qlink_client_start_auto_test((QlinkClient *)(uintptr_t)h);
+}
+
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeStopAutoTest(
+    JNIEnv *env, jobject t, jlong h
+) {
+    (void)env; (void)t;
+    if (h) qlink_client_stop_auto_test((QlinkClient *)(uintptr_t)h);
+}
+
+JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeAutoTestStatus(
+    JNIEnv *env, jobject t, jlong h
+) {
+    (void)t;
+    if (!h) return (*env)->NewStringUTF(env, "{}");
+    size_t cap = 64 * 1024;
+    char *buf = (char *)calloc(1, cap);
+    if (!buf) return (*env)->NewStringUTF(env, "{}");
+    int32_t n = qlink_client_auto_test_status((QlinkClient *)(uintptr_t)h, buf, cap);
+    jstring res = (*env)->NewStringUTF(env, n > 0 ? buf : "{}");
+    free(buf);
+    return res;
+}

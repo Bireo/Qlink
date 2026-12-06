@@ -286,6 +286,15 @@ int32_t qlink_client_export_diagnostics(
     bool slice_only
 );
 
+/* Built-in 10-stage Dev AutoTest Suite (zero manual bookmarking; full telemetry recorded). */
+int32_t qlink_client_start_auto_test(QlinkClient *client);
+void qlink_client_stop_auto_test(QlinkClient *client);
+int32_t qlink_client_auto_test_status(
+    QlinkClient *client,
+    char *out_buf,
+    size_t out_cap
+);
+
 /* Requests Host to downgrade active video codec (e.g. HEVC=2 -> H264=1) when hardware decode stalls. */
 void qlink_client_request_codec_fallback(
     QlinkClient *client,

@@ -510,9 +510,9 @@ fn redact_json_secrets(raw: &str, mode: RedactMode) -> String {
     s
 }
 
-const MAX_ROTATING_FILE_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB per file
-const MAX_ROTATING_FILES: usize = 5; // 50 MiB total cap
-const LIVE_RING_CAP: usize = 4096;
+const MAX_ROTATING_FILE_BYTES: u64 = 25 * 1024 * 1024; // 25 MiB per file
+const MAX_ROTATING_FILES: usize = 8; // 200 MiB total cap (full auto-test retention)
+const LIVE_RING_CAP: usize = 16384;
 
 struct DiskSink {
     dir: PathBuf,

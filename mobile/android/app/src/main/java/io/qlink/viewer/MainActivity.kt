@@ -1351,6 +1351,7 @@ private fun QlinkAndroidRoot(
             hubHttp = hubHttp,
             token = authToken,
             deviceId = nativeClient.deviceId(),
+            nativeClient = nativeClient,
             onToast = ::showToast,
         )
 

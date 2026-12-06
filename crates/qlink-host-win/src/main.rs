@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! Qlink Windows Host Binary (`qlink-host-win`).
 //!
 //! Full Phase 1.3b Pipeline (100% Pure Rust):
@@ -699,7 +701,12 @@ fn global_overlay() -> &'static Arc<physical_overlay::PhysicalOverlayManager> {
 }
 
 fn default_host_flight_diag_path() -> std::path::PathBuf {
-    directories::ProjectDirs::from("io", "qlink", "Qlink")
+    let dev_channel = cfg!(feature = "dev-telemetry")
+        || std::env::var("QLINK_CHANNEL")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case("dev"));
+    let app_name = if dev_channel { "QlinkDev" } else { "Qlink" };
+    directories::ProjectDirs::from("io", "qlink", app_name)
         .map(|p| p.data_local_dir().join("diag").join("host-flight.json"))
         .unwrap_or_else(|| std::env::temp_dir().join("qlink-host-flight.json"))
 }
@@ -1554,6 +1561,16 @@ async fn serve_peer(
     }
     let mut last_client_idr_req = Instant::now() - Duration::from_secs(2);
     let mut last_fps_step = Instant::now();
+    let mut last_local_step_down = Instant::now() - Duration::from_secs(5);
+    let init_host_qpath = peer.conn.stats().path;
+    let mut host_dl_prev_sent = init_host_qpath.sent_packets;
+    let mut host_dl_prev_lost = init_host_qpath.lost_packets;
+    let mut host_dl_win_sent: u64 = 0;
+    let mut host_dl_win_lost: u64 = 0;
+    let mut host_dl_win_start = Instant::now();
+    let mut host_dl_loss_pct: f32 = 0.0;
+    let mut host_dl_loss_valid = false;
+    let mut host_dl_base_rtt_ms: f64 = 0.0;
 
     // Dedicated async video datagram sender decoupled from control/input loop:
     // receives directly from the capture/encode worker via keyframe-priority FrameQueueRx!
@@ -1650,12 +1667,15 @@ async fn serve_peer(
             {
                 last_local_backoff = Instant::now();
                 if let Ok(mut sqc) = net_sqc_tx.lock() {
-                    let dec = sqc.on_send_pressure(video_sender.rtt_ms(), 0, Instant::now());
                     let cur_br = video_target_bitrate.load(Ordering::Relaxed);
-                    if dec.video_bitrate_kbps < cur_br {
-                        video_target_bitrate.store(dec.video_bitrate_kbps, Ordering::Relaxed);
+                    // Guard against stale NetSqc budget: never drop >25% in a single RTT spike.
+                    let dec = sqc.on_send_pressure(video_sender.rtt_ms(), 0, Instant::now());
+                    let bounded = dec.video_bitrate_kbps.max((cur_br * 3 / 4).max(1_000));
+                    if bounded < cur_br {
+                        sqc.sync_manual_bitrate(bounded);
+                        video_target_bitrate.store(bounded, Ordering::Relaxed);
                         video_sender.set_rate_hints(
-                            dec.video_bitrate_kbps,
+                            bounded,
                             video_target_fps.load(Ordering::Relaxed),
                         );
                     }
@@ -1705,12 +1725,14 @@ async fn serve_peer(
                         let streak = backlog_drop_streak;
                         backlog_drop_streak = 0;
                         if let Ok(mut sqc) = net_sqc_tx.lock() {
-                            let dec = sqc.on_send_pressure(video_sender.rtt_ms(), streak, Instant::now());
                             let cur_br = video_target_bitrate.load(Ordering::Relaxed);
-                            if dec.video_bitrate_kbps < cur_br {
-                                video_target_bitrate.store(dec.video_bitrate_kbps, Ordering::Relaxed);
+                            let dec = sqc.on_send_pressure(video_sender.rtt_ms(), streak, Instant::now());
+                            let bounded = dec.video_bitrate_kbps.max((cur_br * 3 / 4).max(1_000));
+                            if bounded < cur_br {
+                                sqc.sync_manual_bitrate(bounded);
+                                video_target_bitrate.store(bounded, Ordering::Relaxed);
                                 video_sender.set_rate_hints(
-                                    dec.video_bitrate_kbps,
+                                    bounded,
                                     video_target_fps.load(Ordering::Relaxed),
                                 );
                             }
@@ -1818,6 +1840,24 @@ async fn serve_peer(
     };
 
     // Push initial HostStatus & authoritative RoleUpdate immediately on connect
+    qlink_media::diagnostics::dev_telemetry().emit(
+        "INFO",
+        "CONNECTED",
+        "session.lifecycle",
+        "peer_connected",
+        "ok",
+        0,
+        "",
+        &peer.session_id,
+        &serde_json::json!({
+            "viewer": peer.viewer_device_id,
+            "route": peer.path.route.label(),
+            "remote_addr": peer.conn.remote_address().to_string(),
+            "tools_only": tools_only,
+            "rtt_ms": peer.rtt_ms(),
+        })
+        .to_string(),
+    );
     {
         let st_now = stream_state_rx.borrow().clone();
         let _ = peer
@@ -2273,9 +2313,31 @@ async fn serve_peer(
                                 if !cmd.enabled {
                                     let _ = system_ops::wake_monitor();
                                 }
+                                qlink_media::diagnostics::dev_telemetry().emit(
+                                    "INFO",
+                                    "CONNECTED",
+                                    "feature.control",
+                                    "privacy_screen",
+                                    "ok",
+                                    0,
+                                    "",
+                                    &peer.session_id,
+                                    &serde_json::json!({ "enabled": cmd.enabled, "wallpaper": wp_arg }).to_string(),
+                                );
                             }
                             HostActionKind::SetHostMute => {
                                 let _ = mute_tx.send(MuteCmd::SetMute(cmd.enabled));
+                                qlink_media::diagnostics::dev_telemetry().emit(
+                                    "INFO",
+                                    "CONNECTED",
+                                    "feature.control",
+                                    "host_mute",
+                                    "ok",
+                                    0,
+                                    "",
+                                    &peer.session_id,
+                                    &serde_json::json!({ "muted": cmd.enabled }).to_string(),
+                                );
                             }
                             HostActionKind::SendWol => {
                                 let (mac, bcast) = match cmd.arg.split_once('@') {
@@ -2487,11 +2549,21 @@ async fn serve_peer(
                                             target_bitrate.store(next_target, Ordering::Relaxed);
                                             if !is_startup_sync {
                                                 peer.on_manual_bitrate_change(next_target);
+                                                if let Ok(mut sqc) = net_sqc.lock() {
+                                                    sqc.sync_manual_bitrate(next_target);
+                                                }
                                             }
                                         } else if peer.path.route.is_lan() {
                                             target_bitrate.fetch_max(route_safe_effective, Ordering::Relaxed);
+                                            if let Ok(mut sqc) = net_sqc.lock() {
+                                                sqc.sync_manual_bitrate(target_bitrate.load(Ordering::Relaxed));
+                                            }
                                         } else if !is_startup_sync && !prev_auto {
-                                            peer.on_manual_bitrate_change(target_bitrate.load(Ordering::Relaxed));
+                                            let br_sync = target_bitrate.load(Ordering::Relaxed);
+                                            peer.on_manual_bitrate_change(br_sync);
+                                            if let Ok(mut sqc) = net_sqc.lock() {
+                                                sqc.sync_manual_bitrate(br_sync);
+                                            }
                                         }
                                     }
                                     let br_now = target_bitrate.load(Ordering::Relaxed);
@@ -2521,6 +2593,26 @@ async fn serve_peer(
                                         }
                                     }
                                     video_sender_ctrl.set_rate_hints(br_now, fps_now);
+                                    qlink_media::diagnostics::dev_telemetry().emit(
+                                        "INFO",
+                                        "CONNECTED",
+                                        "media.quality",
+                                        "quality_command",
+                                        "ok",
+                                        0,
+                                        "",
+                                        &peer.session_id,
+                                        &serde_json::json!({
+                                            "arg": cmd.arg,
+                                            "auto": is_auto,
+                                            "fps": fps_now,
+                                            "bitrate_kbps": br_now,
+                                            "scale_pct": scale_pct,
+                                            "chroma_444": requested_444,
+                                            "reconfig": stream_params_changed || bitrate_changed,
+                                        })
+                                        .to_string(),
+                                    );
                                     tracing::info!(
                                         auto = is_auto,
                                         fps = fps_now,
@@ -2541,8 +2633,24 @@ async fn serve_peer(
                                     base_bitrate_kbps.store(clamped, Ordering::Relaxed);
                                     user_bitrate_ceiling.store(clamped, Ordering::Relaxed);
                                     target_bitrate.store(clamped, Ordering::Relaxed);
+                                    peer.on_manual_bitrate_change(clamped);
+                                    if let Ok(mut sqc) = net_sqc.lock() {
+                                        sqc.sync_manual_bitrate(clamped);
+                                    }
+                                    video_sender_ctrl.set_rate_hints(clamped, target_fps.load(Ordering::Relaxed));
                                     force_reconfig_flag.store(true, Ordering::Release);
                                     force_idr_flag.store(true, Ordering::Release);
+                                    qlink_media::diagnostics::dev_telemetry().emit(
+                                        "INFO",
+                                        "CONNECTED",
+                                        "media.quality",
+                                        "manual_bitrate",
+                                        "ok",
+                                        0,
+                                        "",
+                                        &peer.session_id,
+                                        &serde_json::json!({ "bitrate_kbps": clamped }).to_string(),
+                                    );
                                 }
                             }
                         }
@@ -2649,8 +2757,48 @@ async fn serve_peer(
                             user_bitrate_ceiling.store(br, Ordering::Relaxed);
                             target_bitrate.store(br, Ordering::Relaxed);
                             peer.on_manual_bitrate_change(br);
+                            if let Ok(mut sqc) = net_sqc.lock() {
+                                sqc.sync_manual_bitrate(br);
+                            }
                             video_sender_ctrl.set_rate_hints(br, target_fps.load(Ordering::Relaxed));
+                        } else {
+                            let route_init = if peer.path.route.is_lan() {
+                                tuning_profile.lan_startup_bitrate_kbps(
+                                    max_encode_w.load(Ordering::Acquire).min(3840),
+                                    max_encode_h.load(Ordering::Acquire).min(2160),
+                                )
+                            } else if peer.path.route.is_relay() {
+                                4_000
+                            } else {
+                                10_000
+                            };
+                            user_bitrate_ceiling.store(50_000, Ordering::Relaxed);
+                            target_bitrate.store(route_init, Ordering::Relaxed);
+                            peer.on_manual_bitrate_change(route_init);
+                            if let Ok(mut sqc) = net_sqc.lock() {
+                                sqc.sync_manual_bitrate(route_init);
+                            }
+                            video_sender_ctrl.set_rate_hints(route_init, target_fps.load(Ordering::Relaxed));
                         }
+                        qlink_media::diagnostics::dev_telemetry().emit(
+                            "INFO",
+                            "CONNECTED",
+                            "media.quality",
+                            "quality_intent",
+                            "ok",
+                            0,
+                            "",
+                            &peer.session_id,
+                            &serde_json::json!({
+                                "mode": qi.mode,
+                                "auto": is_auto,
+                                "manual_bitrate_kbps": qi.manual_bitrate_kbps,
+                                "max_fps": qi.max_fps,
+                                "manual_scale_pct": qi.manual_scale_pct,
+                                "allow_444": qi.allow_444,
+                            })
+                            .to_string(),
+                        );
                         force_reconfig_flag.store(true, Ordering::Release);
                     }
                     Some(ControlPayload::CodecFallback(fb)) => {
@@ -2669,6 +2817,22 @@ async fn serve_peer(
                                     to = target_c.label(),
                                     reason = %fb.reason,
                                     "Applied Viewer runtime CodecFallback without reconnect"
+                                );
+                                qlink_media::diagnostics::dev_telemetry().emit(
+                                    "WARN",
+                                    "CONNECTED",
+                                    "media.codec",
+                                    "codec_switch",
+                                    "ok",
+                                    0,
+                                    "",
+                                    &peer.session_id,
+                                    &serde_json::json!({
+                                        "from_codec": fb.from_codec,
+                                        "to_codec": target_c.label(),
+                                        "reason": fb.reason,
+                                    })
+                                    .to_string(),
                                 );
                                 qlink_media::diagnostics::record_diag(
                                     qlink_media::diagnostics::DiagCategory::CodecFallback,
@@ -2727,10 +2891,56 @@ async fn serve_peer(
                         // M4: Feed v2.0 3-domain telemetry into converged `NetSqc` first so local
                         // decode drops (`local_drop_frames > 0` with clean transport) NEVER halve
                         // LAN network bitrate or inflate FEC!
-                        let v2_transport_loss = if t.telemetry_schema_ver >= 2 {
+                        let qpath = peer.conn.stats().path;
+                        let dl_d_sent = qpath.sent_packets.saturating_sub(host_dl_prev_sent);
+                        let dl_d_lost = qpath.lost_packets.saturating_sub(host_dl_prev_lost);
+                        host_dl_prev_sent = qpath.sent_packets;
+                        host_dl_prev_lost = qpath.lost_packets;
+                        host_dl_win_sent = host_dl_win_sent.saturating_add(dl_d_sent);
+                        host_dl_win_lost = host_dl_win_lost.saturating_add(dl_d_lost);
+                        if host_dl_win_start.elapsed() >= Duration::from_secs(1) {
+                            if host_dl_win_sent >= 50 {
+                                host_dl_loss_pct = ((host_dl_win_lost as f32
+                                    / host_dl_win_sent as f32)
+                                    * 100.0)
+                                    .clamp(0.0, 100.0);
+                                host_dl_loss_valid = true;
+                            } else if host_dl_win_sent >= 10 && host_dl_win_lost == 0 {
+                                host_dl_loss_pct = 0.0;
+                                host_dl_loss_valid = true;
+                            }
+                            host_dl_win_sent = 0;
+                            host_dl_win_lost = 0;
+                            host_dl_win_start = Instant::now();
+                        }
+                        if host_rtt_ms > 0.0 && host_rtt_ms.is_finite() {
+                            if host_dl_base_rtt_ms <= 0.0 || host_rtt_ms < host_dl_base_rtt_ms {
+                                host_dl_base_rtt_ms = host_rtt_ms;
+                            } else {
+                                host_dl_base_rtt_ms = host_dl_base_rtt_ms * 0.995 + host_rtt_ms * 0.005;
+                            }
+                        }
+                        let viewer_dl_loss = if t.telemetry_schema_ver >= 2 {
                             t.transport_loss_percent
                         } else {
                             t.loss_percent
+                        };
+                        let raw_dl_loss = if host_dl_loss_valid {
+                            host_dl_loss_pct.max(t.fec_unrecoverable_percent)
+                        } else {
+                            viewer_dl_loss.max(t.fec_unrecoverable_percent)
+                        };
+                        // If FEC recovered 100% of shards (fec_unrec==0), RTT is flat (<+25ms over base),
+                        // and downlink loss is minor (<5%), keep effective congestion loss under Governor's
+                        // backoff threshold so cellular 1-packet jitter never traps bitrate at 1 Mbps!
+                        let rtt_queue_ms = (host_rtt_ms - host_dl_base_rtt_ms).max(0.0);
+                        let v2_transport_loss = if t.fec_unrecoverable_frames == 0
+                            && raw_dl_loss < 5.0
+                            && rtt_queue_ms < 25.0
+                        {
+                            raw_dl_loss.min(0.8)
+                        } else {
+                            raw_dl_loss
                         };
                         let sqc_dec = net_sqc.lock().ok().map(|mut sqc| {
                             sqc.on_telemetry(
@@ -2751,7 +2961,6 @@ async fn serve_peer(
                             continue;
                         }
                         if let Some(dec) = sqc_dec {
-                            let qpath = peer.conn.stats().path;
                             let st_snap = stream_state_rx.borrow().clone();
                             let last_enc_bytes = capture_registry::CaptureRegistry::global().last_encoded_bytes();
                             let host_snap = serde_json::json!({
@@ -2760,19 +2969,44 @@ async fn serve_peer(
                                 "remote_addr": peer.conn.remote_address().to_string(),
                                 "rtt_ms": effective_rtt_ms,
                                 "host_rtt_ms": host_rtt_ms,
+                                "viewer_rtt_ms": t.rtt_ms,
                                 "transport_loss_pct": v2_transport_loss,
+                                "raw_dl_loss_pct": raw_dl_loss,
+                                "host_dl_loss_pct": host_dl_loss_pct,
+                                "viewer_dl_loss_pct": viewer_dl_loss,
+                                "host_dl_sent_pkts": dl_d_sent,
+                                "host_dl_lost_pkts": dl_d_lost,
+                                "viewer_rx_pkts": t.received_packets,
+                                "viewer_fec_rec": t.fec_recovered_packets,
                                 "fec_unrec_frames": t.fec_unrecoverable_frames,
                                 "local_drop_frames": t.local_drop_frames,
+                                "rendered_fps": t.rendered_fps,
+                                "jitter_ms": t.jitter_ms,
+                                "cap_p50_ms": t.cap_p50_ms,
+                                "cap_p99_ms": t.cap_p99_ms,
+                                "enc_p50_ms": t.enc_p50_ms,
+                                "enc_p99_ms": t.enc_p99_ms,
+                                "net_fec_p50_ms": t.net_fec_p50_ms,
+                                "net_fec_p99_ms": t.net_fec_p99_ms,
+                                "dec_p50_ms": t.dec_p50_ms,
+                                "dec_p99_ms": t.dec_p99_ms,
+                                "present_p50_ms": t.present_p50_ms,
+                                "present_p99_ms": t.present_p99_ms,
                                 "bitrate_target_kbps": cur_br,
+                                "user_bitrate_ceiling": user_ceil,
+                                "auto_quality": is_auto_q,
+                                "quality_intent": quality_intent_mode.load(Ordering::Relaxed),
                                 "bitrate_video_kbps": dec.video_bitrate_kbps,
                                 "total_budget_kbps": dec.total_budget_kbps,
                                 "fec_ratio": dec.fec_ratio,
                                 "fps": st_snap.fps,
+                                "target_fps": cur_fps,
                                 "width": st_snap.width,
                                 "height": st_snap.height,
                                 "codec": st_snap.codec_name,
                                 "encoder": st_snap.encoder_name,
                                 "last_encoded_bytes": last_enc_bytes,
+                                "pacer_queued_bytes": video_sender_ctrl.queued_bytes(),
                                 "sqc_reason": dec.reason,
                                 "step_down": dec.step_down_operating_point,
                                 "cwnd_bytes": qpath.cwnd,
@@ -2780,7 +3014,7 @@ async fn serve_peer(
                                 "mtu": qpath.current_mtu,
                             });
                             qlink_media::diagnostics::dev_telemetry().emit(
-                                if dec.step_down_operating_point || v2_transport_loss >= 2.0 || t.local_drop_frames > 0 {
+                                if dec.step_down_operating_point || raw_dl_loss >= 3.0 || t.local_drop_frames > 0 || t.fec_unrecoverable_frames > 0 {
                                     "WARN"
                                 } else {
                                     "INFO"
@@ -2821,9 +3055,26 @@ async fn serve_peer(
                                 f if f > 30 => 30,
                                 f => f,
                             };
-                            if reduced_fps < cur_fps {
+                            if reduced_fps < cur_fps && last_local_step_down.elapsed() >= Duration::from_millis(1500) {
+                                last_local_step_down = Instant::now();
                                 target_fps.store(reduced_fps, Ordering::Relaxed);
                                 video_sender_ctrl.set_rate_hints(cur_br, reduced_fps);
+                                qlink_media::diagnostics::dev_telemetry().emit(
+                                    "WARN",
+                                    "CONNECTED",
+                                    "media.sqc",
+                                    "fps_step_down",
+                                    "ok",
+                                    0,
+                                    "",
+                                    &peer.session_id,
+                                    &serde_json::json!({
+                                        "from_fps": cur_fps,
+                                        "to_fps": reduced_fps,
+                                        "local_drop_frames": t.local_drop_frames,
+                                    })
+                                    .to_string(),
+                                );
                             }
                             tracing::info!(
                                 local_drops = t.local_drop_frames,
@@ -2851,12 +3102,15 @@ async fn serve_peer(
                             let clamped = kbps.clamp(1_000, br_cap.max(1_000));
                             let allow_manual_adapt = !is_auto_q
                                 && ((clamped < cur_br
-                                    && (t.loss_percent >= 5.0
+                                    && (v2_transport_loss >= 5.0
                                         || effective_rtt_ms >= 180.0
                                         || peer.path.route.is_relay()))
                                     || (clamped > cur_br && cur_br < br_cap));
                             if is_auto_q || allow_manual_adapt {
                                 target_bitrate.store(clamped, Ordering::Relaxed);
+                                if let Ok(mut sqc) = net_sqc.lock() {
+                                    sqc.sync_manual_bitrate(clamped);
+                                }
                                 video_sender_ctrl.set_rate_hints(clamped, cur_fps);
                                 qlink_media::metrics::emit_decision_trace(
                                     qlink_media::metrics::ControllerSource::Governor,
@@ -2937,6 +3191,17 @@ async fn serve_peer(
                         ) {
                             continue;
                         }
+                        qlink_media::diagnostics::dev_telemetry().emit(
+                            "INFO",
+                            "CONNECTED",
+                            "feature.clipboard",
+                            "clipboard_rx",
+                            "ok",
+                            0,
+                            "",
+                            &peer.session_id,
+                            &serde_json::json!({ "bytes": clip.text.len() }).to_string(),
+                        );
                         let _ = clip_in_tx.send(clip);
                     }
                     Some(ControlPayload::RoleRequest(req)) => {
@@ -4279,6 +4544,10 @@ fn run_win_capture_encode_loop(
             }
         }
 
+        if cur_fps != enc_fps {
+            enc_fps = cur_fps;
+            stream_state_tx.send_modify(|st| st.fps = cur_fps);
+        }
         let frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(cur_fps));
         if vram_worker.is_none() {
             let new_br = target_bitrate.load(Ordering::Relaxed);

@@ -584,6 +584,24 @@ final class QlinkBridge: ObservableObject {
         reason.withCString { qlink_client_request_codec_fallback(h, fromCodec, toCodec, $0) }
     }
 
+    func startAutoTest() -> Int32 {
+        guard let h = handle else { return -1 }
+        return qlink_client_start_auto_test(h)
+    }
+
+    func stopAutoTest() {
+        guard let h = handle else { return }
+        qlink_client_stop_auto_test(h)
+    }
+
+    func autoTestStatusJson() -> String {
+        guard let h = handle else { return "{}" }
+        var buf = [CChar](repeating: 0, count: 64 * 1024)
+        let n = qlink_client_auto_test_status(h, &buf, buf.count)
+        guard n > 0 else { return "{}" }
+        return String(cString: buf)
+    }
+
     func reportCurrentThermalState() {
         guard let h = handle else { return }
         let level: UInt32 = switch ProcessInfo.processInfo.thermalState {
