@@ -6,6 +6,7 @@
 //!   -> Windows Media Foundation Low-Latency H.264 Decoder -> Native Win32 Interactive GUI Window
 //!   + Real-time Mouse / Wheel / Keyboard Remote Control & Live HUD Title Bar.
 
+mod autotest;
 mod hw_cursor;
 #[cfg(windows)]
 mod presenter;
@@ -144,6 +145,9 @@ struct Args {
     /// 4.5s hole-punch + handshake per operation.
     #[arg(long, default_value_t = false)]
     file_ipc: bool,
+    /// Run the 10-stage v3.0 PC-to-PC extreme-stress AutoTest suite automatically once connected
+    #[arg(long, default_value_t = false)]
+    autotest: bool,
 }
 
 #[cfg(windows)]
@@ -402,37 +406,49 @@ async fn main() -> Result<()> {
     let mut true_color_444 = false;
     let mut scale_pct_sel: u32 = 100;
 
-    // Optional parent IPC stdin reader (receives compact nudge capsule prompts from Qlink Desktop).
+    let (autotest_trig_tx, mut autotest_trig_rx) = tokio::sync::mpsc::channel::<bool>(8);
+    // Optional parent IPC stdin reader (receives compact nudge capsule prompts & PC autotest triggers).
     // IMPORTANT: MUST use a plain OS thread (NOT `tokio::io::stdin()` / `spawn_blocking`!), because
     // `tokio::io::stdin()` blocks inside Win32 `ReadFile` forever and prevents `#[tokio::main]` from
     // exiting while the parent keeps `child.stdin` open, creating a zombie viewer & stuck "被控中"!
     #[cfg(windows)]
     if args.ipc_stdin {
-        if let Some(gui_ipc) = gui.clone() {
-            let _ = std::thread::Builder::new()
-                .name("qlink-ipc-stdin".into())
-                .spawn(move || {
-                    use std::io::BufRead;
-                    let stdin = std::io::stdin();
-                    let mut reader = std::io::BufReader::new(stdin.lock());
-                    let mut line = String::new();
-                    while reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() {
-                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                                if val.get("type").and_then(|v| v.as_str()) == Some("nudge") {
-                                    let from = val
-                                        .get("from_name")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("另一台设备");
-                                    gui_ipc.show_nudge_pill(format!("{from} 想控制此设备"));
+        let gui_ipc = gui.clone();
+        let at_tx_ipc = autotest_trig_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("qlink-ipc-stdin".into())
+            .spawn(move || {
+                use std::io::BufRead;
+                let stdin = std::io::stdin();
+                let mut reader = std::io::BufReader::new(stdin.lock());
+                let mut line = String::new();
+                while reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                            match val.get("type").and_then(|v| v.as_str()) {
+                                Some("nudge") => {
+                                    if let Some(ref g) = gui_ipc {
+                                        let from = val
+                                            .get("from_name")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("另一台设备");
+                                        g.show_nudge_pill(format!("{from} 想控制此设备"));
+                                    }
                                 }
+                                Some("start_autotest") => {
+                                    let _ = at_tx_ipc.try_send(true);
+                                }
+                                Some("cancel_autotest") => {
+                                    let _ = at_tx_ipc.try_send(false);
+                                }
+                                _ => {}
                             }
                         }
-                        line.clear();
                     }
-                });
-        }
+                    line.clear();
+                }
+            });
     }
 
     // Phase 4: Local Windows XInput controller polling (125Hz) & rumble feedback
@@ -1517,6 +1533,27 @@ async fn main() -> Result<()> {
     let tail_sleep = tokio::time::sleep(Duration::from_secs(86400));
     tokio::pin!(tail_sleep);
 
+    let (autotest_cmd_tx, mut autotest_cmd_rx) =
+        tokio::sync::mpsc::channel::<autotest::AutoTestCmd>(256);
+    let latest_viewer_snap = std::sync::Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+    let pc_link_coord = std::sync::Arc::new(std::sync::Mutex::new(
+        qlink_media::link_coordinator::LinkCoordinator::new(
+            if session.path.route.is_lan() {
+                qlink_media::link_coordinator::RouteBudgetKind::LanDirect
+            } else if session.path.route.is_relay() {
+                qlink_media::link_coordinator::RouteBudgetKind::RelayBackup
+            } else {
+                qlink_media::link_coordinator::RouteBudgetKind::DirectP2p
+            },
+            if session.path.route.is_lan() { 100_000 } else { 30_000 },
+        ),
+    ));
+    let autotest_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut autotest_handle: Option<tokio::task::JoinHandle<()>> = None;
+    if args.autotest {
+        let _ = autotest_trig_tx.try_send(true);
+    }
+
     // Push initial connected route & `is_relay_only` warning to HUD immediately (0ms, before first 500ms tick!)
     push_ui(
         &gui,
@@ -1554,6 +1591,68 @@ async fn main() -> Result<()> {
                 tracing::info!("Viewer window closed by user");
                 user_closed_window = true;
                 break;
+            }
+            Some(want_start) = autotest_trig_rx.recv() => {
+                if want_start {
+                    if let Some(h) = autotest_handle.take() {
+                        autotest_cancel.store(true, std::sync::atomic::Ordering::Release);
+                        h.abort();
+                    }
+                    autotest_cancel.store(false, std::sync::atomic::Ordering::Release);
+                    let gui_at = gui.clone();
+                    let ctx = autotest::PcAutoTestContext {
+                        identity: identity.clone(),
+                        hub_ws_url: args.hub_url.clone(),
+                        stun_addr: args.stun,
+                        target_device_id: target.clone(),
+                        force_relay: args.force_relay,
+                        allow_pure_relay: !args.disallow_pure_relay,
+                        assist_code: args.assist_code.clone(),
+                        session_id: session.session_id.clone(),
+                        live_conn: session.conn.clone(),
+                        cmd_tx: autotest_cmd_tx.clone(),
+                        latest_snap: latest_viewer_snap.clone(),
+                        link_coord: pc_link_coord.clone(),
+                        cancel: autotest_cancel.clone(),
+                        on_status: std::sync::Arc::new(move |msg: String| {
+                            tracing::info!(autotest = %msg, "PC AutoTest status");
+                            #[cfg(windows)]
+                            if let Some(ref w) = gui_at {
+                                w.show_nudge_pill(msg);
+                            }
+                        }),
+                    };
+                    autotest_handle = Some(tokio::spawn(autotest::run_pc_autotest(ctx)));
+                } else {
+                    autotest_cancel.store(true, std::sync::atomic::Ordering::Release);
+                    if let Some(h) = autotest_handle.take() {
+                        h.abort();
+                    }
+                    #[cfg(windows)]
+                    if let Some(ref w) = gui {
+                        w.show_nudge_pill("已停止 PC 端全功能自测");
+                    }
+                }
+            }
+            Some(at_cmd) = autotest_cmd_rx.recv() => {
+                match at_cmd {
+                    autotest::AutoTestCmd::Control(payload) => {
+                        let _ = session.send_control(payload).await;
+                    }
+                    autotest::AutoTestCmd::Input(ev) => {
+                        if !live_view_only {
+                            if let Some(qlink_proto::control::InputKind::MouseRel(ref m)) = ev.event {
+                                if host_supports_fast_input_v2 {
+                                    let _ = session.send_mouse_rel_fast(m.dx, m.dy);
+                                } else {
+                                    let _ = session.send_input(ev).await;
+                                }
+                            } else {
+                                let _ = session.send_input(ev).await;
+                            }
+                        }
+                    }
+                }
             }
             Some(clip) = local_clip_rx.recv(), if clipboard_enabled && !live_view_only => {
                 let _ = session.send_control(ControlPayload::Clipboard(clip)).await;
@@ -2375,6 +2474,22 @@ async fn main() -> Result<()> {
                         "mtu": qpath.current_mtu,
                         "uptime_s": session_started.elapsed().as_secs(),
                     });
+                    if let Ok(mut snap_g) = latest_viewer_snap.lock() {
+                        *snap_g = Some(viewer_snap.clone());
+                    }
+                    if let Ok(mut coord) = pc_link_coord.lock() {
+                        let kbps_u32 = (mbps * 1000.0).max(0.0).round() as u32;
+                        let est_bw = if session.path.route.is_lan() {
+                            kbps_u32.saturating_mul(3).max(120_000)
+                        } else if session.path.route.is_relay() {
+                            kbps_u32.saturating_add(3_000).max(8_000)
+                        } else if rtt < 45.0 {
+                            kbps_u32.saturating_mul(3).max(60_000)
+                        } else {
+                            kbps_u32.saturating_mul(2).max(24_000)
+                        };
+                        coord.update_delta_rtt(est_bw, kbps_u32, rtt, Instant::now());
+                    }
                     qlink_media::diagnostics::dev_telemetry().emit(
                         if loss_pct >= 2.0 || nm.local_drop_frames > 0 { "WARN" } else { "INFO" },
                         "CONNECTED",
@@ -2448,11 +2563,30 @@ async fn main() -> Result<()> {
         }
     }
 
+    autotest_cancel.store(true, std::sync::atomic::Ordering::Release);
+    if let Some(h) = autotest_handle.take() {
+        h.abort();
+    }
     drop(active_forwards);
+    let close_reason_str = session
+        .conn
+        .close_reason()
+        .map(|r| r.to_string())
+        .unwrap_or_default();
+    let host_kicked = close_reason_str.contains("disconnected by host")
+        || close_reason_str.contains("kicked");
     session.close();
     #[cfg(windows)]
     if let Some(ref w) = gui {
         w.unlock_mouse_if_locked();
+        if host_kicked {
+            w.show_nudge_pill("被控端已主动断开远控");
+        }
+    }
+
+    if host_kicked {
+        tracing::info!("Session terminated by Host disconnect; exiting without auto-reconnect");
+        break 'session_loop;
     }
 
     if switch_relay_requested && !user_closed_window {

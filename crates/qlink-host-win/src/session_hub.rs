@@ -18,7 +18,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
 fn now_unix_ms() -> u64 {
@@ -59,6 +59,9 @@ struct HubInner {
     lease_epoch: u64,
     controller_session_id: Option<String>,
     sessions: HashMap<String, SessionRecord>,
+    /// Short kick-cooldown per `viewer_device_id` when Host explicitly clicked "断开远控/断开所有远控"
+    /// so any in-flight or legacy viewer auto-reconnect attempt is rejected cleanly instead of looping!
+    kicked_until: HashMap<String, Instant>,
 }
 
 /// Process-wide coordinator for 1-Controller + N-Viewers on a single Host (`INP-15`, `VIEW-06/07`, `COMBO-03`).
@@ -80,9 +83,20 @@ impl HostSessionHub {
                 lease_epoch: 1,
                 controller_session_id: None,
                 sessions: HashMap::new(),
+                kicked_until: HashMap::new(),
             }),
             rejected_forgeries: AtomicU64::new(0),
         }
+    }
+
+    /// Returns true if Host explicitly disconnected this viewer within the last 6 seconds.
+    pub fn is_viewer_kicked(&self, viewer_device_id: &str) -> bool {
+        let now = Instant::now();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.kicked_until.retain(|_, until| *until > now);
+        g.kicked_until
+            .get(viewer_device_id)
+            .is_some_and(|until| *until > now)
     }
 
     pub fn global() -> &'static Arc<Self> {
@@ -514,10 +528,13 @@ impl HostSessionHub {
         )> = Vec::new();
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let kick_deadline = Instant::now() + Duration::from_secs(6);
             let keys: Vec<String> = g.sessions.keys().cloned().collect();
             for sid in keys {
                 if let Some(old) = g.sessions.remove(&sid) {
                     old.perms.set_controller(false);
+                    g.kicked_until
+                        .insert(old.viewer_device_id.clone(), kick_deadline);
                     to_close.push((old.stop_flag, old.close_handle, old.on_demote));
                 }
             }
@@ -546,6 +563,9 @@ impl HostSessionHub {
         )> = Vec::new();
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let kick_deadline = Instant::now() + Duration::from_secs(6);
+            g.kicked_until
+                .insert(viewer_device_id.to_string(), kick_deadline);
             let sids: Vec<String> = g
                 .sessions
                 .iter()

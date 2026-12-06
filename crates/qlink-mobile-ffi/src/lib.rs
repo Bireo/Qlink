@@ -1258,15 +1258,13 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 let est_bw = if route.is_lan() {
                                     kbps_u32.saturating_mul(3).max(120_000)
                                 } else if route.is_relay() {
-                                    kbps_u32.saturating_add(4_000).max(12_000)
+                                    kbps_u32.saturating_add(3_000).max(8_000)
                                 } else if rtt_ms < 45.0 {
-                                    kbps_u32.saturating_mul(3).max(80_000)
-                                } else if rtt_ms < 110.0 {
-                                    kbps_u32.saturating_mul(2).max(45_000)
+                                    kbps_u32.saturating_mul(3).max(60_000)
                                 } else {
                                     kbps_u32.saturating_mul(2).max(24_000)
                                 };
-                                coord.update(est_bw, kbps_u32, f64::from(rtt_ms), Instant::now());
+                                coord.update_delta_rtt(est_bw, kbps_u32, f64::from(rtt_ms), Instant::now());
                             }
                             let snap_payload = serde_json::json!({
                                 "type": "telemetry_ex",
@@ -1357,8 +1355,24 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             if let Ok(mut g) = task_latency.lock() {
                 *g = None;
             }
+            let close_reason_str = session
+                .conn
+                .close_reason()
+                .map(|r| r.to_string())
+                .unwrap_or_default();
+            let host_kicked = close_reason_str.contains("disconnected by host")
+                || close_reason_str.contains("kicked");
             session.close();
 
+            if host_kicked {
+                emit_state(
+                    &task_cb,
+                    QLINK_STATE_DISCONNECTED,
+                    last_route_label,
+                    "被控端已主动断开远控",
+                );
+                return;
+            }
             if user_disconnected.load(std::sync::atomic::Ordering::Acquire)
                 || auth_rejected
                 || reconnect_attempts >= 5
@@ -2440,7 +2454,10 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                         let pacer: qlink_tools::BulkPaceFn = Arc::new(move |bytes: usize| {
                             let now = Instant::now();
                             coord_c.lock().map(|mut c| {
-                                if is_bulk_alpn && !c.snapshot(now).bulk_paused {
+                                let lan_ok = c.route()
+                                    == qlink_media::link_coordinator::RouteBudgetKind::LanDirect
+                                    && !c.snapshot(now).bulk_paused;
+                                if is_bulk_alpn && (lan_ok || !c.is_interactive_active(now)) {
                                     Duration::ZERO
                                 } else {
                                     c.bulk_pace_delay(bytes, now)
@@ -2551,7 +2568,10 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                     let pacer: qlink_tools::BulkPaceFn = Arc::new(move |bytes: usize| {
                         let now = Instant::now();
                         coord_c.lock().map(|mut c| {
-                            if is_bulk_alpn && !c.snapshot(now).bulk_paused {
+                            let lan_ok = c.route()
+                                == qlink_media::link_coordinator::RouteBudgetKind::LanDirect
+                                && !c.snapshot(now).bulk_paused;
+                            if is_bulk_alpn && (lan_ok || !c.is_interactive_active(now)) {
                                 Duration::ZERO
                             } else {
                                 c.bulk_pace_delay(bytes, now)
@@ -2692,8 +2712,10 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                             while Instant::now() < dl && !(flood_done && ime_ok) {
                                 if !ime_sent && (flood_done || Instant::now() >= flood_wait_dl) {
                                     ime_sent = true;
-                                    // Send "echo QLINK_IME_XX" + 2 Backspaces + "OK\r\n" after flood settles
-                                    let ime_cmd = b"echo QLINK_IME_XX\x08\x08OK\r\n";
+                                    // Allow cmd.exe prompt to settle after 120-line flood, then use VT100 DEL (\x7f)
+                                    // which Windows ConPTY translates to Backspace rubout reliably.
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                    let ime_cmd = b"echo QLINK_IME_XX\x7f\x7fOK\r\n";
                                     w2 = term.write_input(ime_cmd).await.is_ok();
                                 }
                                 let rem = dl.saturating_duration_since(Instant::now()).min(Duration::from_millis(500));
@@ -2783,7 +2805,10 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                     let pacer: qlink_tools::BulkPaceFn = Arc::new(move |bytes: usize| {
                         let now = Instant::now();
                         coord_c.lock().map(|mut c| {
-                            if is_bulk_alpn && !c.snapshot(now).bulk_paused { Duration::ZERO } else { c.bulk_pace_delay(bytes, now) }
+                            let lan_ok = c.route()
+                                == qlink_media::link_coordinator::RouteBudgetKind::LanDirect
+                                && !c.snapshot(now).bulk_paused;
+                            if is_bulk_alpn && (lan_ok || !c.is_interactive_active(now)) { Duration::ZERO } else { c.bulk_pace_delay(bytes, now) }
                         }).unwrap_or(Duration::ZERO)
                     });
                     let bt0 = Instant::now();
@@ -3552,7 +3577,10 @@ pub unsafe extern "C" fn qlink_client_file_upload(
                 coord
                     .lock()
                     .map(|mut c| {
-                        if is_bulk_alpn && !c.snapshot(now).bulk_paused {
+                        let lan_ok = c.route()
+                            == qlink_media::link_coordinator::RouteBudgetKind::LanDirect
+                            && !c.snapshot(now).bulk_paused;
+                        if is_bulk_alpn && (lan_ok || !c.is_interactive_active(now)) {
                             Duration::ZERO
                         } else {
                             c.bulk_pace_delay(bytes, now)

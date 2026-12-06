@@ -655,7 +655,8 @@ pub async fn handle_host_stream_with_perms_paced(
 
             let mut hasher = blake3::Hasher::new();
             let mut remaining = data_bytes;
-            let mut buf = vec![0u8; CHUNK_SIZE];
+            let slice_size = if bulk_pacer.is_some() { 32 * 1024 } else { CHUNK_SIZE };
+            let mut buf = vec![0u8; slice_size];
             while remaining > 0 {
                 if let Some(p) = perms {
                     if !p.check_cap(
@@ -1097,7 +1098,8 @@ where
     let mut hasher = blake3::Hasher::new();
     let mut remaining = data_bytes;
     let mut sent = 0u64;
-    let mut buf = vec![0u8; CHUNK_SIZE];
+    let slice_size = if bulk_pacer.is_some() { 32 * 1024 } else { CHUNK_SIZE };
+    let mut buf = vec![0u8; slice_size];
     while remaining > 0 {
         let want = (remaining as usize).min(buf.len());
         let n = file.read(&mut buf[..want]).await?;

@@ -406,7 +406,7 @@ export const DevMonitorDrawer: React.FC<DevMonitorDrawerProps> = ({
               <>
                 {renderMetricGrid("被控端 Host 实时快照（5Hz 全量五段延迟）", hostSnap)}
                 {renderMetricGrid("本机作为控制端快照（PC控其他PC时显示）", viewerSnap)}
-                <div style={{ display: "flex", alignItems: "center", gap: 8, margin: "8px 0" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, margin: "8px 0", flexWrap: "wrap" }}>
                   <button
                     type="button"
                     onClick={() => setStressPatternOn((v) => !v)}
@@ -421,10 +421,59 @@ export const DevMonitorDrawer: React.FC<DevMonitorDrawerProps> = ({
                       fontWeight: 600,
                     }}
                   >
-                    {stressPatternOn ? "停止动态画质压测画面" : "开启被控端动态压测画面（配合手机一键自测）"}
+                    {stressPatternOn ? "停止动态画质压测画面" : "开启被控端动态压测画面"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const n = await invoke<number>("start_viewer_autotest", { targetDeviceId: null });
+                        if (n > 0) {
+                          onToast("已启动 PC 控 PC 10 阶段极限全功能自测（进度见控制端窗口顶部胶囊与全量流）");
+                        } else {
+                          onToast("当前无正在进行的 PC 控 PC 连接，请先远程连接一台电脑再点击自测");
+                        }
+                      } catch (e: unknown) {
+                        onToast(`启动 PC 自测失败: ${String(e)}`);
+                      }
+                    }}
+                    style={{
+                      padding: "5px 12px",
+                      borderRadius: 8,
+                      border: "1px solid rgba(56,189,248,0.65)",
+                      background: "rgba(2,132,199,0.28)",
+                      color: "#e0f2fe",
+                      cursor: "pointer",
+                      fontSize: 12,
+                      fontWeight: 600,
+                    }}
+                  >
+                    一键全功能自测（PC控PC 10阶段极限压测）
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const n = await invoke<number>("cancel_viewer_autotest", { targetDeviceId: null });
+                        onToast(n > 0 ? "已发送停止 PC 自测指令" : "当前无运行中的 PC 自测");
+                      } catch (e: unknown) {
+                        onToast(`停止失败: ${String(e)}`);
+                      }
+                    }}
+                    style={{
+                      padding: "5px 10px",
+                      borderRadius: 8,
+                      border: "1px solid rgba(248,113,113,0.45)",
+                      background: "rgba(239,68,68,0.16)",
+                      color: "#fecaca",
+                      cursor: "pointer",
+                      fontSize: 12,
+                    }}
+                  >
+                    停止PC自测
                   </button>
                   <span style={{ fontSize: 11, color: "#94a3b8" }}>
-                    开启后屏幕将持续渲染高动态彩条 + 10px/12px 锐利文字 + 毫秒时钟，方便手机端「一键全功能自测」压出真实满码率与清晰度。
+                    被控端开启压测画面后，手机端或 PC 控制端均可直接发起 10 阶段满载极限自测（35M 原画 / 20次狂切 / 120Hz 键鼠 / 64MiB 双向 / ConPTY / 20s 混沌）。
                   </span>
                 </div>
                 {stressPatternOn && (

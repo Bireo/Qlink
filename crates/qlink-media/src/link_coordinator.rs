@@ -57,14 +57,18 @@ pub struct LinkCoordinatorSnapshot {
 }
 
 /// Sole owner of dynamic bandwidth sharing between `qlink/2` (interactive) and `qlink-bulk/2` (bulk).
+/// Uses LEDBAT-style delta-RTT (`rtt - base_rtt`) scavenger control so concurrent bulk transfers
+/// ALWAYS leave >=30% link headroom for interactive video & input on weak Wi-Fi / 5G uplinks.
 pub struct LinkCoordinator {
     route: RouteBudgetKind,
     bw_est_kbps: u32,
     interactive_demand_kbps: u32,
     interactive_p95_ms: f64,
+    base_rtt_ms: f64,
     bulk_quota_kbps: u32,
     pause_until: Option<Instant>,
     next_bulk_send_at: Option<Instant>,
+    last_interactive_at: Option<Instant>,
 }
 
 impl LinkCoordinator {
@@ -78,15 +82,104 @@ impl LinkCoordinator {
             bw_est_kbps: initial_bw_kbps,
             interactive_demand_kbps: 0,
             interactive_p95_ms: 0.0,
+            base_rtt_ms: 0.0,
             bulk_quota_kbps: initial_bulk,
             pause_until: None,
             next_bulk_send_at: None,
+            last_interactive_at: None,
         }
     }
 
     pub fn set_route(&mut self, route: RouteBudgetKind) {
         self.route = route;
         self.bulk_quota_kbps = self.bulk_quota_kbps.min(route.bulk_ceiling_kbps());
+    }
+
+    pub fn route(&self) -> RouteBudgetKind {
+        self.route
+    }
+
+    /// True if an interactive video/input session reported telemetry within the last 3 seconds.
+    /// Standalone tool transfers (no active video) bypass scavenger throttling automatically.
+    pub fn is_interactive_active(&self, now: Instant) -> bool {
+        self.last_interactive_at
+            .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_secs(3))
+    }
+
+    /// LEDBAT-style delta-RTT update for live interactive sessions (handles 80ms 5G cleanly
+    /// without false-pausing on baseline cellular propagation RTT, while aggressively throttling
+    /// or hard-pausing bulk whenever router/5G queuing delay `rtt - base_rtt` builds up!).
+    pub fn update_delta_rtt(
+        &mut self,
+        bw_est_kbps: u32,
+        interactive_demand_kbps: u32,
+        interactive_rtt_ms: f64,
+        now: Instant,
+    ) -> u32 {
+        self.bw_est_kbps = bw_est_kbps;
+        self.interactive_demand_kbps = interactive_demand_kbps;
+        self.interactive_p95_ms = interactive_rtt_ms;
+        self.last_interactive_at = Some(now);
+
+        if interactive_rtt_ms.is_finite() && interactive_rtt_ms > 0.0 {
+            if self.base_rtt_ms <= 0.0 || interactive_rtt_ms < self.base_rtt_ms {
+                self.base_rtt_ms = interactive_rtt_ms;
+            } else {
+                // Very slow upward drift (0.2%) prevents standing bulk queues from poisoning base_rtt.
+                self.base_rtt_ms = self.base_rtt_ms * 0.998 + interactive_rtt_ms * 0.002;
+            }
+        }
+        let rtt_queue_ms = if self.base_rtt_ms > 0.0 && interactive_rtt_ms.is_finite() {
+            (interactive_rtt_ms - self.base_rtt_ms).max(0.0)
+        } else {
+            0.0
+        };
+
+        let (hard_pause_q_ms, throttle_q_ms, clean_q_ms, pause_dur) = match self.route {
+            RouteBudgetKind::LanDirect => (15.0, 8.0, 4.0, INTERACTIVE_SPIKE_PAUSE),
+            RouteBudgetKind::DirectP2p => (75.0, 30.0, 22.0, Duration::from_millis(400)),
+            RouteBudgetKind::RelayBackup => (75.0, 30.0, 20.0, Duration::from_millis(400)),
+        };
+
+        let lan_abs_spike =
+            self.route == RouteBudgetKind::LanDirect && interactive_rtt_ms > self.route.interactive_p95_budget_ms();
+        if rtt_queue_ms >= hard_pause_q_ms || lan_abs_spike {
+            self.pause_until = Some(now + pause_dur);
+            // Cut remembered quota aggressively so resuming after pause never re-bursts the queue.
+            self.bulk_quota_kbps = ((self.bulk_quota_kbps as f32) * 0.45)
+                .round()
+                .clamp(1_000.0, self.route.bulk_ceiling_kbps() as f32) as u32;
+            return 0;
+        }
+
+        if let Some(until) = self.pause_until {
+            if now < until {
+                return 0;
+            }
+            self.pause_until = None;
+        }
+
+        // Permanent 30% headroom reserve for interactive video bursts & FEC spikes.
+        let spare = bw_est_kbps.saturating_sub(interactive_demand_kbps) as f32;
+        let max_spare_quota = (spare * 0.70)
+            .round()
+            .clamp(1_000.0, self.route.bulk_ceiling_kbps() as f32) as u32;
+
+        if rtt_queue_ms >= throttle_q_ms {
+            // Early bufferbloat detected: LEDBAT scavenger multiplicative decrease.
+            let next = ((self.bulk_quota_kbps.max(2_000) as f32) * 0.55)
+                .round()
+                .clamp(1_000.0, max_spare_quota as f32) as u32;
+            self.bulk_quota_kbps = next;
+        } else if rtt_queue_ms <= clean_q_ms {
+            // Queue is clean: smooth AIMD ramp up without overshooting spare headroom.
+            let cur = self.bulk_quota_kbps.max(1_000);
+            let grown = (((cur as f32) * 1.20).round() as u32).max(cur.saturating_add(600));
+            self.bulk_quota_kbps = grown.min(max_spare_quota);
+        } else {
+            self.bulk_quota_kbps = self.bulk_quota_kbps.min(max_spare_quota).max(1_000);
+        }
+        self.bulk_quota_kbps
     }
 
     /// Updates bandwidth estimate, interactive demand, and interactive p95 latency.
@@ -101,6 +194,7 @@ impl LinkCoordinator {
         self.bw_est_kbps = bw_est_kbps;
         self.interactive_demand_kbps = interactive_demand_kbps;
         self.interactive_p95_ms = interactive_p95_ms;
+        self.last_interactive_at = Some(now);
 
         if interactive_p95_ms > self.route.interactive_p95_budget_ms() {
             self.pause_until = Some(now + INTERACTIVE_SPIKE_PAUSE);
@@ -206,5 +300,22 @@ mod tests {
         coord.set_route(RouteBudgetKind::RelayBackup);
         let q_relay = coord.update(50_000, 4_000, 40.0, t0 + Duration::from_millis(400));
         assert_eq!(q_relay, RELAY_BULK_HARD_CAP_KBPS);
+    }
+
+    #[test]
+    fn delta_rtt_scavenger_handles_5g_baseline_and_throttles_queue_buildup() {
+        let mut lc = LinkCoordinator::new(RouteBudgetKind::DirectP2p, 30_000);
+        let t0 = Instant::now();
+        // Clean 82ms 5G baseline must NOT falsely pause bulk.
+        let q1 = lc.update_delta_rtt(30_000, 10_000, 82.0, t0);
+        assert!(q1 >= 10_000, "clean 5G baseline should allow bulk, got {q1}");
+        assert!(!lc.snapshot(t0).bulk_paused);
+        // +40ms queue inflation (122ms) triggers LEDBAT scavenger cut.
+        let q2 = lc.update_delta_rtt(30_000, 10_000, 122.0, t0 + Duration::from_millis(200));
+        assert!(q2 < q1, "early queue buildup must throttle bulk: {q2} vs {q1}");
+        // +90ms queue explosion (172ms) hard-pauses bulk for 400ms.
+        let q3 = lc.update_delta_rtt(30_000, 10_000, 172.0, t0 + Duration::from_millis(400));
+        assert_eq!(q3, 0);
+        assert!(lc.snapshot(t0 + Duration::from_millis(600)).bulk_paused);
     }
 }

@@ -311,12 +311,14 @@ impl NvencEncoder {
         let supports_ir = query_cap(NV_ENC_CAPS_SUPPORT_INTRA_REFRESH) != 0;
         let intra_refresh_active = opts.enable_intra_refresh && supports_ir;
 
-        // 3. Adaptive FPS-aware ULL preset:
-        // - >60 FPS (90/120/144 FPS Gaming): P2+ULL keeps 2K encode ~3.5ms/frame so 144Hz never
-        //   overflows its 6.94ms frame budget or causes WGC capture backpressure.
+        // 3. Adaptive FPS-aware ULL preset (with >=30% headroom for weaker laptop GPUs / Optimus):
+        // - >=90 FPS (120/144 FPS Gaming): P1+ULL maximizes encode margin even under cross-adapter readback.
+        // - 61..89 FPS: P2+ULL keeps 2K encode ~3.5ms/frame.
         // - <=60 FPS (Office / Auto / HD / UHD / Original): P3+ULL + Spatial AQ=6 delivers crisp
         //   fine UI text at ~5ms/frame (avoiding P4's 8.2ms 2K latency).
-        let preset_guid = if opts.fps > 60 {
+        let preset_guid = if opts.fps >= 90 {
+            NV_ENC_PRESET_P1_GUID
+        } else if opts.fps > 60 {
             NV_ENC_PRESET_P2_GUID
         } else {
             NV_ENC_PRESET_P3_GUID
@@ -360,9 +362,9 @@ impl NvencEncoder {
         let fps = opts.fps.clamp(5, 240);
         let avg_bps = opts.bitrate_kbps.clamp(500, 150_000).saturating_mul(1000);
         let max_bps = (avg_bps / 4).saturating_mul(5).min(150_000_000).max(avg_bps);
-        // ~0.25s (~15 frames @ 60fps) VBV buffer eliminates 2-frame CBR overflow & quality breathing
-        // while keeping end-to-end encode latency <2ms!
-        let vbv_buf = (avg_bps / 4).clamp(128_000, 16_000_000);
+        // Tight ~3-frame VBV cap (<=4Mbit = 500 KiB) prevents sparse DXGI idle-gap dumps from
+        // blasting 150-500 KiB single-frame microbursts into Wi-Fi/5G AP buffers!
+        let vbv_buf = ((avg_bps / fps.max(30)).saturating_mul(3)).clamp(128_000, 4_000_000);
 
         enc_config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
         enc_config.rcParams.averageBitRate = avg_bps;
@@ -919,7 +921,11 @@ impl VideoEncoder for NvencEncoder {
             let clamped_kbps = bitrate_kbps.clamp(500, 150_000);
             let avg_bps = clamped_kbps.saturating_mul(1000);
             let max_bps = (avg_bps / 4).saturating_mul(5).min(150_000_000).max(avg_bps);
-            let vbv_buf = (avg_bps / 4).clamp(128_000, 16_000_000);
+            let vbv_buf = if st_guard.current_tight_vbv {
+                ((avg_bps / st_guard.current_fps.max(30)).saturating_mul(2)).clamp(128_000, 3_200_000)
+            } else {
+                ((avg_bps / st_guard.current_fps.max(30)).saturating_mul(3)).clamp(128_000, 4_000_000)
+            };
             st_guard.enc_config.rcParams.averageBitRate = avg_bps;
             st_guard.enc_config.rcParams.maxBitRate = max_bps;
             st_guard.enc_config.rcParams.vbvBufferSize = vbv_buf;

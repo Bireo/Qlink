@@ -882,6 +882,30 @@ async fn serve_peer(
         return;
     }
 
+    if !tools_only
+        && session_hub::HostSessionHub::global().is_viewer_kicked(&peer.viewer_device_id)
+    {
+        tracing::info!(
+            viewer = %peer.viewer_device_id,
+            "Rejected reconnect during 6s host-initiated disconnect cooldown"
+        );
+        let _ = peer
+            .send_control(qlink_proto::control::ControlMessage {
+                seq: ctrl_seq,
+                ts_ms: 0,
+                payload: Some(ControlPayload::HostStatus(
+                    qlink_proto::control::HostStatus {
+                        auth_accepted: false,
+                        auth_message: "被控端已主动断开远控".into(),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await;
+        peer.conn.close(0u32.into(), b"disconnected by host");
+        return;
+    }
+
     // Security (Strict 1-to-1 opt-in via `QLINK_STRICT_EXCLUSIVE=1`):
     // By default v2.0 admits 1 Controller + up to 3 Viewers (`try_join_v2_session`).
     let strict_exclusive_pre = std::env::var("QLINK_STRICT_EXCLUSIVE")
@@ -1361,7 +1385,13 @@ async fn serve_peer(
             bulk_pacer_coord
                 .lock()
                 .map(|mut c| {
-                    if is_isolated_bulk && !c.snapshot(now).bulk_paused {
+                    // Only bypass bulk pacing on clean LAN or when no interactive video session is
+                    // currently active for this viewer. On WAN/5G/Relay with active video, ALWAYS
+                    // apply LEDBAT delta-RTT scavenger pacing so bulk never inflates video RTT!
+                    let lan_unpaused = c.route()
+                        == qlink_media::link_coordinator::RouteBudgetKind::LanDirect
+                        && !c.snapshot(now).bulk_paused;
+                    if is_isolated_bulk && (lan_unpaused || !c.is_interactive_active(now)) {
                         Duration::ZERO
                     } else {
                         c.bulk_pace_delay(chunk_bytes, now)
@@ -1654,6 +1684,8 @@ async fn serve_peer(
         let mut last_backlog_idr = Instant::now() - Duration::from_secs(5);
         let mut backlog_drop_streak = 0u32;
         let mut last_local_backoff = Instant::now() - Duration::from_secs(5);
+        let mut tx_base_rtt_ms: f64 = 0.0;
+        let mut high_q_since: Option<Instant> = None;
         loop {
             let ready = tokio::select! {
                 biased;
@@ -1714,26 +1746,76 @@ async fn serve_peer(
                 }
                 continue;
             }
-            // M4: Route send-side severe RTT pressure through unified `NetSqc` (Controller only on shared High)
-            if video_perms.is_controller()
-                && !video_sender.is_lan()
-                && video_sender.rtt_ms() >= 300.0
-                && last_local_backoff.elapsed() >= Duration::from_millis(1200)
-            {
-                last_local_backoff = Instant::now();
-                if let Ok(mut sqc) = net_sqc_tx.lock() {
-                    let cur_br = video_target_bitrate.load(Ordering::Relaxed);
-                    // Guard against stale NetSqc budget: never drop >25% in a single RTT spike.
-                    let dec = sqc.on_send_pressure(video_sender.rtt_ms(), 0, Instant::now());
-                    let bounded = dec.video_bitrate_kbps.max((cur_br * 3 / 4).max(1_000));
-                    if bounded < cur_br {
-                        sqc.sync_manual_bitrate(bounded);
-                        video_target_bitrate.store(bounded, Ordering::Relaxed);
-                        video_sender.set_rate_hints(
-                            bounded,
-                            video_target_fps.load(Ordering::Relaxed),
-                        );
+            // Real-time per-frame delay-gradient bandwidth guard & queue-drain gate (non-LAN):
+            // QUIC datagrams are not cwnd-gated like streams, so pushing 12-35 Mbps into a weak
+            // Wi-Fi/5G uplink builds 1000ms+ AP/ONT FIFO queues before 200ms telemetry reacts.
+            // Measure `rtt_q = host_rtt - base_rtt` on every frame and shed P-frames + step down
+            // immediately whenever real queuing delay builds up (manual mode still recovers back
+            // toward user_ceil once the queue drains!).
+            let tx_rtt_ms = video_sender.rtt_ms();
+            if tx_rtt_ms.is_finite() && tx_rtt_ms > 0.0 {
+                if tx_base_rtt_ms <= 0.0 || tx_rtt_ms < tx_base_rtt_ms {
+                    tx_base_rtt_ms = tx_rtt_ms;
+                } else {
+                    tx_base_rtt_ms = tx_base_rtt_ms * 0.998 + tx_rtt_ms * 0.002;
+                }
+            }
+            let tx_rtt_q = if tx_base_rtt_ms > 0.0 && tx_rtt_ms.is_finite() {
+                (tx_rtt_ms - tx_base_rtt_ms).max(0.0)
+            } else {
+                0.0
+            };
+            if !video_sender.is_lan() {
+                if tx_rtt_q >= 95.0 {
+                    high_q_since.get_or_insert_with(Instant::now);
+                } else if tx_rtt_q < 55.0 {
+                    high_q_since = None;
+                }
+                let severe_queue = tx_rtt_q >= 200.0;
+                let sustained_queue = high_q_since
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(350));
+                if video_perms.is_controller() && (severe_queue || sustained_queue) {
+                    let min_cd = if severe_queue {
+                        Duration::from_millis(450)
+                    } else {
+                        Duration::from_millis(750)
+                    };
+                    if last_local_backoff.elapsed() >= min_cd {
+                        last_local_backoff = Instant::now();
+                        if let Ok(mut sqc) = net_sqc_tx.lock() {
+                            let cur_br = video_target_bitrate.load(Ordering::Relaxed);
+                            let dec = sqc.on_send_pressure(tx_rtt_ms, 0, Instant::now());
+                            let scale_num = if severe_queue { 55u32 } else { 75u32 };
+                            let floor_kbps = if severe_queue { 1_200u32 } else { 1_500u32 };
+                            let target_cut = ((cur_br as u64 * scale_num as u64) / 100) as u32;
+                            let bounded = dec
+                                .video_bitrate_kbps
+                                .min(target_cut)
+                                .max(floor_kbps);
+                            if bounded < cur_br {
+                                sqc.sync_manual_bitrate(bounded);
+                                video_target_bitrate.store(bounded, Ordering::Relaxed);
+                                video_sender.set_rate_hints(
+                                    bounded,
+                                    video_target_fps.load(Ordering::Relaxed),
+                                );
+                            }
+                        }
                     }
+                }
+                // Queue-drain P-frame gate: when network FIFO already holds >=200ms of packets,
+                // stop feeding fresh delta frames into the bloated queue so it drains in <250ms
+                // instead of freezing for 1.8-3.4 seconds and dumping a 144fps burst!
+                if severe_queue && !ready.keyframe {
+                    if !dropping {
+                        dropping_since = Some(Instant::now());
+                    }
+                    dropping = true;
+                    if last_backlog_idr.elapsed() >= Duration::from_millis(650) {
+                        last_backlog_idr = Instant::now();
+                        video_idr.store(true, Ordering::Release);
+                    }
+                    continue;
                 }
             }
             let meta = FrameMeta {
@@ -2535,9 +2617,9 @@ async fn serve_peer(
                                                     max_encode_h.load(Ordering::Acquire).min(2160),
                                                 )
                                             } else if peer.path.route.is_relay() {
-                                                4_000
+                                                3_500
                                             } else {
-                                                10_000
+                                                6_000
                                             };
                                             if let Ok(mut sqc) = net_sqc.lock() {
                                                 sqc.sync_manual_bitrate(route_init);
@@ -2837,9 +2919,9 @@ async fn serve_peer(
                                     max_encode_h.load(Ordering::Acquire).min(2160),
                                 )
                             } else if peer.path.route.is_relay() {
-                                4_000
+                                3_500
                             } else {
-                                10_000
+                                6_000
                             };
                             user_bitrate_ceiling.store(50_000, Ordering::Relaxed);
                             target_bitrate.store(route_init, Ordering::Relaxed);
@@ -2945,22 +3027,29 @@ async fn serve_peer(
                         let cur_br = target_bitrate.load(Ordering::Relaxed);
                         let host_rtt_ms = peer.conn.rtt().as_secs_f64() * 1000.0;
                         let effective_rtt_ms = f64::from(t.rtt_ms).max(host_rtt_ms);
-                        // M3: Feed live interactive demand & latency into shared LinkCoordinator so
-                        // any concurrent `qlink-bulk/2` file transfer yields immediately on spikes,
-                        // without artificially capping clean Direct P2P links to 1.6 MB/s!
+                        // M3: Feed live interactive demand & delta-RTT into shared LinkCoordinator so
+                        // any concurrent `qlink-bulk/2` file transfer yields via LEDBAT scavenger
+                        // pacing immediately when queue delay builds up, keeping >=30% link headroom!
                         if let Ok(mut coord) = viewer_link_coord.lock() {
-                            let est_bw = if peer.path.route.is_lan() {
-                                cur_br.saturating_mul(3).max(120_000)
-                            } else if peer.path.route.is_relay() {
-                                cur_br.saturating_add(4_000).max(12_000)
-                            } else if effective_rtt_ms < 45.0 {
-                                cur_br.saturating_mul(3).max(80_000)
-                            } else if effective_rtt_ms < 110.0 {
-                                cur_br.saturating_mul(2).max(45_000)
+                            let interactive_use = actual_enc_kbps.max(cur_br);
+                            let rtt_q_est = if host_dl_base_rtt_ms > 0.0 {
+                                (effective_rtt_ms - host_dl_base_rtt_ms).max(0.0)
                             } else {
-                                cur_br.saturating_mul(2).max(24_000)
+                                0.0
                             };
-                            coord.update(est_bw, cur_br, effective_rtt_ms, Instant::now());
+                            let est_bw = if peer.path.route.is_lan() {
+                                interactive_use.saturating_mul(3).max(120_000)
+                            } else if peer.path.route.is_relay() {
+                                interactive_use.saturating_add(3_000).max(8_000)
+                            } else if rtt_q_est >= 40.0 {
+                                // Queue already building: do NOT invent fake spare bandwidth!
+                                interactive_use.saturating_add(2_000)
+                            } else if effective_rtt_ms < 45.0 {
+                                interactive_use.saturating_mul(3).max(60_000)
+                            } else {
+                                interactive_use.saturating_mul(2).max(24_000)
+                            };
+                            coord.update_delta_rtt(est_bw, interactive_use, effective_rtt_ms, Instant::now());
                         }
                         // Measure true encoded wire output bitrate over a 1s window (`actual_enc_kbps`)
                         let now_telem = Instant::now();
@@ -3605,6 +3694,9 @@ impl VramEncodeWorker {
                 let mut last_tight_vbv = tight_vbv_live.load(Ordering::Relaxed);
                 let mut last_enc_fps = cur_fps;
                 let mut last_bitrate_rebuild = Instant::now();
+                let mut enc_ewma_ms: f64 = 0.0;
+                let mut enc_overload_since: Option<Instant> = None;
+                let mut last_enc_guard_step = Instant::now() - Duration::from_secs(10);
 
                 while !stop_global.load(Ordering::Relaxed)
                     && !stop_local_for_enc.load(Ordering::Relaxed)
@@ -3806,11 +3898,65 @@ impl VramEncodeWorker {
                     match encode_res {
                         Ok(packets) => {
                             let completed_at = Instant::now();
-                            let enc_delta_10us = qlink_proto::media::us_to_10us(
-                                completed_at
-                                    .saturating_duration_since(encode_started)
-                                    .as_micros() as u64,
-                            );
+                            let enc_us = completed_at
+                                .saturating_duration_since(encode_started)
+                                .as_micros() as u64;
+                            let enc_delta_10us = qlink_proto::media::us_to_10us(enc_us);
+                            // Host-side encode performance-redundancy safety valve (>=30% headroom):
+                            // On hybrid-GPU Optimus laptops or weak GPUs, 120/144fps can exceed the
+                            // frame budget (e.g., 16.5ms vs 8.33ms), starving capture & triggering
+                            // roller-coaster FPS. Step target_fps down smoothly when ewma > 85% budget.
+                            let enc_ms = enc_us as f64 / 1000.0;
+                            enc_ewma_ms = if enc_ewma_ms <= 0.0 {
+                                enc_ms
+                            } else {
+                                enc_ewma_ms * 0.80 + enc_ms * 0.20
+                            };
+                            let frame_budget_ms = 1000.0 / (cur_enc_fps.max(15) as f64);
+                            if enc_ewma_ms > frame_budget_ms * 0.85 {
+                                enc_overload_since.get_or_insert(completed_at);
+                                if enc_overload_since.is_some_and(|t| {
+                                    completed_at.saturating_duration_since(t) >= Duration::from_millis(1500)
+                                }) && completed_at.saturating_duration_since(last_enc_guard_step)
+                                    >= Duration::from_secs(3)
+                                {
+                                    // Target >=30% compute headroom: 1000 / (enc_ewma_ms * 1.35)
+                                    let raw_safe = (1000.0 / (enc_ewma_ms * 1.35)).floor() as u32;
+                                    let safe_fps = match raw_safe {
+                                        f if f >= 120 => 120,
+                                        f if f >= 90 => 90,
+                                        f if f >= 60 => 60,
+                                        f if f >= 45 => 45,
+                                        f if f >= 30 => 30,
+                                        _ => 24,
+                                    };
+                                    if safe_fps < cur_enc_fps {
+                                        last_enc_guard_step = completed_at;
+                                        enc_overload_since = None;
+                                        target_fps_live.store(safe_fps, Ordering::Relaxed);
+                                        qlink_media::diagnostics::dev_telemetry().emit(
+                                            "WARN",
+                                            "CONNECTED",
+                                            "media.encoder",
+                                            "headroom_fps_guard",
+                                            "ok",
+                                            0,
+                                            "",
+                                            "",
+                                            &serde_json::json!({
+                                                "enc_ewma_ms": (enc_ewma_ms * 10.0).round() / 10.0,
+                                                "budget_ms": (frame_budget_ms * 10.0).round() / 10.0,
+                                                "from_fps": cur_enc_fps,
+                                                "to_fps": safe_fps,
+                                                "zero_copy": encoder.is_zero_copy(),
+                                            })
+                                            .to_string(),
+                                        );
+                                    }
+                                }
+                            } else if enc_ewma_ms < frame_budget_ms * 0.65 {
+                                enc_overload_since = None;
+                            }
                             let produced = !packets.is_empty();
                             let wire_codec = encoder.codec().to_wire_u8();
                             for pkt in packets {
@@ -4622,7 +4768,7 @@ fn run_win_capture_encode_loop(
             )
             .unwrap_or(qlink_proto::control::QualityIntentMode::Auto);
             tight_vbv.store(
-                intent == qlink_proto::control::QualityIntentMode::Gaming,
+                !route_is_lan || intent == qlink_proto::control::QualityIntentMode::Gaming,
                 Ordering::Relaxed,
             );
             if auto_quality.load(Ordering::Relaxed) && sc >= 100 {

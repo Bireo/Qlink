@@ -2353,6 +2353,21 @@ fn disconnect_incoming_control(
     if let Some(ref mut stdin) = child.stdin {
         writeln!(stdin, "{cmd_json}").map_err(|e| format!("发送断开远控指令失败: {e}"))?;
         let _ = stdin.flush();
+        // Optimistically clear local incoming_sessions snapshot so the Desktop UI reflects the
+        // disconnect immediately without racing `qlink-host-win` stdout propagation.
+        let remaining: Vec<IncomingHostSession> = {
+            let mut list = lock_unpoisoned(&state.incoming_sessions);
+            match viewer_device_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(vid) => list.retain(|s| s.viewer_device_id != vid),
+                None => list.clear(),
+            }
+            list.clone()
+        };
+        let _ = app.emit("host-incoming-sessions", remaining);
         return Ok(true);
     }
     Ok(false)
@@ -2572,6 +2587,62 @@ fn notify_viewer_nudge(
         }
     }
     Ok(false)
+}
+
+#[tauri::command]
+fn start_viewer_autotest(
+    state: State<'_, AppState>,
+    target_device_id: Option<String>,
+) -> Result<usize, String> {
+    use std::io::Write;
+    let mut procs = lock_unpoisoned(&state.viewer_procs);
+    procs.retain(|_, ch| matches!(ch.try_wait(), Ok(None)));
+    let want = target_device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut sent = 0usize;
+    let line = serde_json::json!({ "type": "start_autotest" }).to_string();
+    for (tid, child) in procs.iter_mut() {
+        if want.is_some_and(|w| w != tid) {
+            continue;
+        }
+        if let Some(ref mut stdin) = child.stdin {
+            if writeln!(stdin, "{line}").is_ok() {
+                let _ = stdin.flush();
+                sent += 1;
+            }
+        }
+    }
+    Ok(sent)
+}
+
+#[tauri::command]
+fn cancel_viewer_autotest(
+    state: State<'_, AppState>,
+    target_device_id: Option<String>,
+) -> Result<usize, String> {
+    use std::io::Write;
+    let mut procs = lock_unpoisoned(&state.viewer_procs);
+    procs.retain(|_, ch| matches!(ch.try_wait(), Ok(None)));
+    let want = target_device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut sent = 0usize;
+    let line = serde_json::json!({ "type": "cancel_autotest" }).to_string();
+    for (tid, child) in procs.iter_mut() {
+        if want.is_some_and(|w| w != tid) {
+            continue;
+        }
+        if let Some(ref mut stdin) = child.stdin {
+            if writeln!(stdin, "{line}").is_ok() {
+                let _ = stdin.flush();
+                sent += 1;
+            }
+        }
+    }
+    Ok(sent)
 }
 
 #[tauri::command]
@@ -4247,6 +4318,8 @@ pub fn run() {
             launch_viewer,
             get_active_viewer_targets,
             notify_viewer_nudge,
+            start_viewer_autotest,
+            cancel_viewer_autotest,
             launch_remote_shell,
             remote_list_dir,
             remote_download_file,
