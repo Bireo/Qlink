@@ -604,18 +604,32 @@ struct IOSRemoteWorkspaceShell: View {
         }
     }
 
+    private static func currentWindowSafeInsets() -> UIEdgeInsets {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let win = scenes.flatMap { $0.windows }.first(where: { $0.isKeyWindow }) ?? scenes.first?.windows.first
+        return win?.safeAreaInsets ?? .zero
+    }
+
     var body: some View {
         let showControlBars = !store.viewOnly && !store.toolbarCollapsed && !store.showKeyboard && !store.showKeymapEditor
         let bottomReserve: CGFloat = (!store.isLandscape && showControlBars) ? 44 : 0
         let rightReserve: CGFloat = (store.isLandscape && showControlBars) ? 48 : 0
+        let winSafe = Self.currentWindowSafeInsets()
+        // Real Dynamic Island / Notch anti-occlusion: when enabled, inset the remote video stage
+        // cleanly away from hardware cutouts (left/right in landscape, top in portrait).
+        let notchLead: CGFloat = (store.adaptiveNotchAvoidance && store.isLandscape) ? winSafe.left : 0
+        let notchTrail: CGFloat = (store.adaptiveNotchAvoidance && store.isLandscape) ? winSafe.right : 0
+        let notchTop: CGFloat = (store.adaptiveNotchAvoidance && !store.isLandscape) ? winSafe.top : 0
 
         ZStack {
             Color.black.ignoresSafeArea()
 
             ZStack {
                 videoAndOverlaysStage
+                    .padding(.leading, notchLead)
+                    .padding(.trailing, max(rightReserve, notchTrail))
+                    .padding(.top, notchTop)
                     .padding(.bottom, bottomReserve)
-                    .padding(.trailing, rightReserve)
                     // Isolate video GeometryReader / AVSampleBufferDisplayLayer from keyboard & Chinese IME
                     // candidate-bar height animations (eliminates `ios_vt_hevc_layer_failed` crashes & typing freezes!).
                     .ignoresSafeArea(.keyboard, edges: .bottom)
@@ -874,8 +888,8 @@ struct IOSRemoteWorkspaceShell: View {
                             }
                             bumpUiActivity()
                         }
-                        .padding(.horizontal, store.isLandscape ? 16 : 6)
-                        .padding(.bottom, store.isLandscape ? 4 : 6)
+                        .padding(.horizontal, store.isLandscape ? 10 : 6)
+                        .padding(.bottom, 2)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }

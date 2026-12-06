@@ -920,10 +920,36 @@ struct IOSRemoteTerminalSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            RemoteDrawerHeaderView(title: bridge.ptyConnected ? "远程终端 (已连接)" : "远程终端 (连接中...)", onBack: {
-                bridge.closePty()
-                onDismiss()
-            })
+            RemoteDrawerHeaderView(
+                title: bridge.ptyConnected ? "远程终端 (已连接)" : (bridge.ptyError != nil ? "远程终端 (连接失败)" : "远程终端 (连接中...)"),
+                onBack: {
+                    bridge.closePty()
+                    onDismiss()
+                }
+            )
+
+            if let err = bridge.ptyError {
+                HStack(spacing: 8) {
+                    Text(err)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Color(red: 1.0, green: 0.48, blue: 0.46))
+                        .lineLimit(2)
+                    Spacer()
+                    Button("重试连接") {
+                        Task {
+                            _ = await bridge.openPty(hubUrl: hubWsUrl, targetId: targetId, sessionId: "ios-main", cols: 90, rows: 28, forceRelay: forceRelay)
+                        }
+                    }
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(RemotePalette.primaryBlue, in: Capsule())
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(red: 0.22, green: 0.08, blue: 0.09))
+            }
 
             ScrollViewReader { proxy in
                 ScrollView {

@@ -35,6 +35,7 @@ struct IOSTriModalKeyboardPanel: View {
 
     @State private var activeTab = 0 // 0=输入法 1=快捷键 2=电脑键盘
     @State private var imeShouldFocus = true
+    @State private var dockCollapsed = false
     @State private var editingShortcuts = false
     @State private var showAddShortcut = false
     @State private var shortcuts = iosDefaultShortcuts
@@ -78,105 +79,147 @@ struct IOSTriModalKeyboardPanel: View {
         }
     }
 
+    /// Silent variant used by system-keyboard IME callbacks (Backspace/Enter) so we NEVER
+    /// fire a second Qlink haptic on top of the system keyboard's own key-press vibration!
+    private func tapKeySilent(_ vk: UInt32) {
+        guard ensureControllable() else { return }
+        bridge.sendKey(vk: vk, pressed: true)
+        bridge.sendKey(vk: vk, pressed: false)
+        if !lockModifiers && (ctrlHeld || shiftHeld || altHeld || winHeld) {
+            releaseSticky()
+        }
+    }
+
     var body: some View {
         Group {
             if activeTab == 0 {
-                // Item 3 & Landscape IME:
-                // Hide bulky keyboard tabs/grid completely — show only an ultra-slim floating IME pill bar!
-                // In landscape, center a sleek 480pt maxWidth floating capsule so it never spans edge-to-edge or clips under Dynamic Island.
-                let pillH: CGFloat = isLandscape ? 32 : 34
-                HStack(spacing: isLandscape ? 5 : 6) {
+                // Zero-Obstruction IME Dock:
+                // Keep the Sentinel UITextView invisible (1x1) so the ENTIRE viewing viewport above the
+                // system keyboard stays 100% unobstructed; dock only a slim, translucent, collapsible
+                // mini action capsule tucked neatly to the right edge!
+                let pillH: CGFloat = 28
+                ZStack(alignment: .trailing) {
                     IOSLiveImeProxyView(
-                        placeholder: isLandscape ? "直通打字 · 系统退格/回车即发" : "直通打字 · 支持系统键盘删除与回车...",
+                        placeholder: "",
                         shouldFocus: imeShouldFocus,
-                        fontSize: isLandscape ? 12.5 : 13,
+                        fontSize: 12,
                         onCommitText: { text in
                             guard ensureControllable(), !text.isEmpty else { return }
                             bridge.sendText(text)
                         },
                         onBackspace: {
-                            tapKey(0x08)
+                            tapKeySilent(0x08)
                         },
                         onEnter: {
-                            tapKey(0x0D)
+                            tapKeySilent(0x0D)
+                        },
+                        onSystemDismiss: {
+                            // User tapped the system keyboard's own dismiss button (`v`): sync state
+                            // immediately so SwiftUI never forces the keyboard back open!
+                            if activeTab == 0 && imeShouldFocus {
+                                imeShouldFocus = false
+                                releaseSticky()
+                                onClose()
+                            }
                         }
                     )
-                    .padding(.horizontal, 11)
-                    .frame(height: pillH)
-                    .background(RemotePalette.cardSurface, in: Capsule())
+                    .frame(width: 1, height: 1)
+                    .opacity(0.01)
+                    .allowsHitTesting(false)
 
-                    Button { tapKey(0x0D) } label: {
-                        Text("回车")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, isLandscape ? 10 : 11)
-                            .frame(height: pillH)
-                            .background(RemotePalette.primaryBlue, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        guard ensureControllable() else { return }
-                        if let clip = UIPasteboard.general.string, !clip.isEmpty {
-                            bridge.sendText(clip)
-                            store.showTransientToast("已粘贴剪贴板")
+                    HStack(spacing: 4) {
+                        if dockCollapsed {
+                            Button {
+                                withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                                    dockCollapsed = false
+                                }
+                            } label: {
+                                Image(systemName: "chevron.left")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(.white.opacity(0.9))
+                                    .frame(width: pillH, height: pillH)
+                            }
+                            .buttonStyle(.plain)
                         } else {
-                            bridge.sendMultiChord([0x11, 0x56])
+                            Button {
+                                guard ensureControllable() else { return }
+                                if let clip = UIPasteboard.general.string, !clip.isEmpty {
+                                    bridge.sendText(clip)
+                                    store.showTransientToast("已粘贴剪贴板")
+                                } else {
+                                    bridge.sendMultiChord([0x11, 0x56])
+                                }
+                            } label: {
+                                Image(systemName: "doc.on.clipboard")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.white)
+                                    .frame(width: pillH, height: pillH)
+                                    .background(Color.white.opacity(0.10), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                tapKey(0x1B)
+                            } label: {
+                                Text("Esc")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .frame(height: pillH)
+                                    .background(Color.white.opacity(0.10), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                imeShouldFocus = false
+                                withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                    activeTab = 2
+                                }
+                            } label: {
+                                Image(systemName: "keyboard")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.white)
+                                    .frame(width: pillH, height: pillH)
+                                    .background(Color.white.opacity(0.10), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                imeShouldFocus = false
+                                releaseSticky()
+                                onClose()
+                            } label: {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: pillH, height: pillH)
+                                    .background(Color.white.opacity(0.10), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                                    dockCollapsed = true
+                                }
+                            } label: {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.white.opacity(0.7))
+                                    .frame(width: 20, height: pillH)
+                            }
+                            .buttonStyle(.plain)
                         }
-                    } label: {
-                        Image(systemName: "doc.on.clipboard")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(.white)
-                            .frame(width: pillH, height: pillH)
-                            .background(RemotePalette.cardSurfaceAlt, in: Circle())
                     }
-                    .buttonStyle(.plain)
-
-                    Button { tapKey(0x08) } label: {
-                        Image(systemName: "delete.left")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.white)
-                            .frame(width: pillH, height: pillH)
-                            .background(RemotePalette.cardSurfaceAlt, in: Circle())
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        imeShouldFocus = false
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                            activeTab = 2
-                        }
-                    } label: {
-                        Image(systemName: "keyboard")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(.white)
-                            .frame(width: pillH, height: pillH)
-                            .background(RemotePalette.cardSurfaceAlt, in: Circle())
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        imeShouldFocus = false
-                        releaseSticky()
-                        onClose()
-                    } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 11.5, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 28, height: 28)
-                            .background(RemotePalette.cardSurfaceAlt, in: Circle())
-                    }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, dockCollapsed ? 2 : 5)
+                    .padding(.vertical, 3)
+                    .remoteFlatSurface(
+                        in: Capsule(),
+                        fill: RemotePalette.drawerBg.opacity(dockCollapsed ? 0.65 : 0.82)
+                    )
                 }
-                .padding(.horizontal, isLandscape ? 7 : 8)
-                .padding(.vertical, isLandscape ? 4 : 6)
-                .remoteFlatSurface(
-                    in: Capsule(),
-                    fill: RemotePalette.drawerBg.opacity(0.96)
-                )
-                .frame(maxWidth: isLandscape ? 480 : .infinity)
+                .frame(maxWidth: .infinity, alignment: .trailing)
                 .onAppear {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { imeShouldFocus = true }
+                    imeShouldFocus = true
                 }
             } else {
                 VStack(spacing: 0) {
@@ -565,9 +608,15 @@ private struct IOSLiveImeProxyView: UIViewRepresentable {
     let onCommitText: (String) -> Void
     let onBackspace: () -> Void
     let onEnter: () -> Void
+    let onSystemDismiss: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onCommitText: onCommitText, onBackspace: onBackspace, onEnter: onEnter)
+        Coordinator(
+            onCommitText: onCommitText,
+            onBackspace: onBackspace,
+            onEnter: onEnter,
+            onSystemDismiss: onSystemDismiss
+        )
     }
 
     func makeUIView(context: Context) -> SentinelImeTextView {
@@ -577,26 +626,34 @@ private struct IOSLiveImeProxyView: UIViewRepresentable {
         tv.placeholderLabel.font = .systemFont(ofSize: fontSize)
         tv.placeholderLabel.text = placeholder
         tv.onEmptyBackspace = { [weak coord = context.coordinator] in
-            coord?.onBackspace()
+            coord?.fireBackspaceDedup()
         }
         tv.resetToSentinel()
         return tv
     }
 
     func updateUIView(_ tv: SentinelImeTextView, context: Context) {
-        context.coordinator.onCommitText = onCommitText
-        context.coordinator.onBackspace = onBackspace
-        context.coordinator.onEnter = onEnter
+        let coord = context.coordinator
+        coord.onCommitText = onCommitText
+        coord.onBackspace = onBackspace
+        coord.onEnter = onEnter
+        coord.onSystemDismiss = onSystemDismiss
         tv.font = .systemFont(ofSize: fontSize)
         tv.placeholderLabel.font = .systemFont(ofSize: fontSize)
         tv.placeholderLabel.text = placeholder
-        if shouldFocus && !tv.isFirstResponder {
+        // Only auto-focus on rising edge (or first appear), NEVER fight UIKit after user
+        // taps the system keyboard's own dismiss button!
+        let risingEdge = shouldFocus && !coord.lastShouldFocus
+        coord.lastShouldFocus = shouldFocus
+        if risingEdge && !tv.isFirstResponder {
+            coord.suppressEndEditingCallback = false
             DispatchQueue.main.async {
-                if tv.window != nil && !tv.isFirstResponder {
+                if tv.window != nil && coord.lastShouldFocus && !tv.isFirstResponder {
                     tv.becomeFirstResponder()
                 }
             }
         } else if !shouldFocus && tv.isFirstResponder {
+            coord.suppressEndEditingCallback = true
             DispatchQueue.main.async {
                 tv.resignFirstResponder()
             }
@@ -607,12 +664,42 @@ private struct IOSLiveImeProxyView: UIViewRepresentable {
         var onCommitText: (String) -> Void
         var onBackspace: () -> Void
         var onEnter: () -> Void
+        var onSystemDismiss: () -> Void
+        var lastShouldFocus = false
+        var suppressEndEditingCallback = false
         private var resetting = false
+        private var lastBackspaceAt: CFAbsoluteTime = 0
 
-        init(onCommitText: @escaping (String) -> Void, onBackspace: @escaping () -> Void, onEnter: @escaping () -> Void) {
+        init(
+            onCommitText: @escaping (String) -> Void,
+            onBackspace: @escaping () -> Void,
+            onEnter: @escaping () -> Void,
+            onSystemDismiss: @escaping () -> Void
+        ) {
             self.onCommitText = onCommitText
             self.onBackspace = onBackspace
             self.onEnter = onEnter
+            self.onSystemDismiss = onSystemDismiss
+        }
+
+        func fireBackspaceDedup() {
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - lastBackspaceAt < 0.018 {
+                return
+            }
+            lastBackspaceAt = now
+            onBackspace()
+        }
+
+        func textViewDidEndEditing(_ textView: UITextView) {
+            guard !suppressEndEditingCallback, lastShouldFocus else {
+                suppressEndEditingCallback = false
+                return
+            }
+            lastShouldFocus = false
+            DispatchQueue.main.async { [weak self] in
+                self?.onSystemDismiss()
+            }
         }
 
         func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
@@ -633,10 +720,10 @@ private struct IOSLiveImeProxyView: UIViewRepresentable {
                 return false
             }
             if text.isEmpty && range.length > 0 {
-                // Deleting sentinel directly via delegate path (some third-party iOS keyboards)
+                // Deleting sentinel directly via delegate path (some third-party iOS keyboards like WeType)
                 let current = tv.text ?? ""
                 if current == SentinelImeTextView.sentinel || range.location == 0 {
-                    onBackspace()
+                    fireBackspaceDedup()
                     resetting = true
                     tv.resetToSentinel()
                     resetting = false

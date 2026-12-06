@@ -27,6 +27,8 @@ final class H264DisplayLayerController {
     private var hasNotifiedFirstFrame: Bool = false
     private var firstHevcIdrAt: Date?
     private var hevcFallbackSent: Bool = false
+    private var hevcLayerFailCount: Int = 0
+    private var hevcLayerFailWindowStart = Date.distantPast
     private var lastIdrRecovery = Date.distantPast
     private var _videoAspect: CGFloat = 16.0 / 9.0
     private var foregroundObserver: NSObjectProtocol?
@@ -261,6 +263,8 @@ final class H264DisplayLayerController {
                 hasNotifiedFirstFrame = false
                 firstHevcIdrAt = nil
                 hevcFallbackSent = false
+                hevcLayerFailCount = 0
+                hevcLayerFailWindowStart = .distantPast
                 lastIdrRecovery = .distantPast
                 displayLayer.flushAndRemoveImage()
             } else if interrupted {
@@ -306,10 +310,29 @@ final class H264DisplayLayerController {
             displayLayer.flush()
         }
 
-        // 1.2s HEVC startup watchdog: if VideoToolbox fails or stalls on HEVC, request Host fallback to H.264
+        // HEVC watchdog & self-healing:
+        // - If HEVC has ALREADY displayed frames cleanly (`hasNotifiedFirstFrame == true`), a transient
+        //   `displayLayer.status == .failed` (e.g. Control Center, brief background, or 1 corrupt slice)
+        //   MUST flush + request IDR and stay on HEVC instead of permanently downgrading to H.264!
+        //   Only fall back to H.264 after >=3 consecutive failures within 5s (or 1.2s startup timeout).
         if isHevc && !hevcFallbackSent {
             let failedNow = (displayLayer.status == .failed)
             let timedOut = (!hasNotifiedFirstFrame && firstHevcIdrAt != nil && Date().timeIntervalSince(firstHevcIdrAt!) >= 1.2)
+            if failedNow && hasNotifiedFirstFrame {
+                let now = Date()
+                if now.timeIntervalSince(hevcLayerFailWindowStart) > 5.0 {
+                    hevcLayerFailWindowStart = now
+                    hevcLayerFailCount = 1
+                } else {
+                    hevcLayerFailCount += 1
+                }
+                if hevcLayerFailCount < 3 {
+                    displayLayer.flushAndRemoveImage()
+                    waitingForKeyframe = true
+                    requestIdrThrottled(force: true)
+                    return
+                }
+            }
             if failedNow || timedOut {
                 hevcFallbackSent = true
                 displayLayer.flush()
@@ -611,7 +634,7 @@ private final class ProMotionTicker: NSObject {
     @objc func noop() {}
 }
 
-/// Interactive H.264 Remote Video Surface with native 2-finger Pinch-to-Zoom (1.0x–4.0x),
+/// Interactive H.264/HEVC Remote Video Surface with native 2-finger Pinch-to-Zoom (1.0x–5.0x),
 /// 2-finger Pan (when zoomed) or 2-finger Smooth Scroll Wheel (when unzoomed), 2-finger Tap Right-Click,
 /// and exact inverse-projected video-rect coordinate + unclamped trackpad delta mapping.
 struct H264DisplayLayerView: UIViewRepresentable {
@@ -781,7 +804,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
                 pinchStartScale = scale
             case .changed:
                 twoFingerMoved = true
-                let nextScale = max(1.0, min(4.0, pinchStartScale * gr.scale))
+                let nextScale = max(1.0, min(5.0, pinchStartScale * gr.scale))
                 scale = nextScale
                 if scale <= 1.01 {
                     scale = 1.0

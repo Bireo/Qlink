@@ -1301,8 +1301,17 @@ async fn serve_peer(
             return;
         }
     };
+    let mut granted_mask = initial_grant.granted_caps_mask;
+    if peer.same_account && tools_only {
+        // Owner's own devices opening standalone tools (`qlink-bulk/2` from Device List Terminal
+        // or Port Forward without an active desktop session) receive Terminal + PortForward caps
+        // intersected with the Host's local ceiling switches (`allow_remote_shell` / `allow_port_forward`).
+        granted_mask |= (qlink_proto::capability::CAP_TERMINAL
+            | qlink_proto::capability::CAP_PORT_FORWARD)
+            & effective_policy.host_ceiling_mask();
+    }
     let _ = session_perms.update_capabilities(
-        initial_grant.granted_caps_mask,
+        granted_mask,
         initial_assigned_role == qlink_proto::control::SessionRole::Controller,
     );
     qlink_media::diagnostics::record_diag(
@@ -1610,6 +1619,7 @@ async fn serve_peer(
     let mut fec_unrec_1s_win: std::collections::VecDeque<(Instant, u32)> =
         std::collections::VecDeque::with_capacity(8);
     let mut fec_boost_until: Option<Instant> = None;
+    let mut manual_severe_streak: u8 = 0;
     let mut enc_bytes_win_start = Instant::now();
     let mut prev_total_enc_bytes = capture_registry::CaptureRegistry::global().total_encoded_bytes();
     let mut actual_enc_kbps: u32 = 0;
@@ -2983,6 +2993,7 @@ async fn serve_peer(
                         host_dl_prev_lost = qpath.lost_packets;
                         host_dl_win_sent = host_dl_win_sent.saturating_add(dl_d_sent);
                         host_dl_win_lost = host_dl_win_lost.saturating_add(dl_d_lost);
+                        let mut dl_loss_window_fresh = false;
                         if host_dl_win_start.elapsed() >= Duration::from_secs(1) {
                             if host_dl_win_sent >= 50 {
                                 host_dl_loss_pct = ((host_dl_win_lost as f32
@@ -2990,9 +3001,11 @@ async fn serve_peer(
                                     * 100.0)
                                     .clamp(0.0, 100.0);
                                 host_dl_loss_valid = true;
+                                dl_loss_window_fresh = true;
                             } else if host_dl_win_sent >= 10 && host_dl_win_lost == 0 {
                                 host_dl_loss_pct = 0.0;
                                 host_dl_loss_valid = true;
+                                dl_loss_window_fresh = true;
                             }
                             host_dl_win_sent = 0;
                             host_dl_win_lost = 0;
@@ -3016,10 +3029,9 @@ async fn serve_peer(
                         } else {
                             viewer_dl_loss
                         };
-                        // Distinguish wireless burst tail loss (`fec_unrec_1s <= 3` while downlink shard
-                        // loss < 5% and RTT queue < 40ms) from true capacity congestion: maintain proactive
-                        // 0-RTT RS-FEC parity (`0.15` baseline on WAN/5G, `0.22` burst boost) so 2-shard
-                        // cellular microburst drops recover in 0ms without 200ms NACK/IDR gaps!
+                        // Maintain proactive 0-RTT RS-FEC parity on WAN/5G (`0.15` baseline, `0.24` burst
+                        // boost) regardless of whether `fec_unrec_1s` spikes, so 2-shard cellular drops
+                        // recover in 0ms without 200-320ms NACK/IDR gaps.
                         let wan_base_fec = if !peer.path.route.is_lan()
                             && (effective_rtt_ms >= 45.0 || base_dl_loss >= 1.2 || peer.path.hotspot_link)
                         {
@@ -3027,21 +3039,24 @@ async fn serve_peer(
                         } else {
                             0.0
                         };
-                        let raw_dl_loss = if base_dl_loss < 5.0 && rtt_queue_ms < 40.0 && fec_unrec_1s <= 3 {
-                            if fec_unrec_1s > 0 {
-                                fec_boost_until = Some(now_telem + Duration::from_secs(6));
-                                peer.set_dynamic_fec_floor(0.22);
-                            } else if fec_boost_until.is_none_or(|u| now_telem >= u) {
-                                fec_boost_until = None;
-                                peer.set_dynamic_fec_floor(wan_base_fec);
-                            }
+                        if fec_unrec_1s > 0 || base_dl_loss >= 4.0 {
+                            fec_boost_until = Some(now_telem + Duration::from_secs(6));
+                            peer.set_dynamic_fec_floor(if peer.path.route.is_lan() { 0.10 } else { 0.24 });
+                        } else if fec_boost_until.is_none_or(|u| now_telem >= u) {
+                            fec_boost_until = None;
+                            peer.set_dynamic_fec_floor(wan_base_fec);
+                        }
+                        let raw_dl_loss = if base_dl_loss < 5.0 && rtt_queue_ms < 55.0 && fec_unrec_1s <= 3 {
                             base_dl_loss
                         } else {
                             base_dl_loss.max(t.fec_unrecoverable_percent)
                         };
+                        // Prevent feeding the SAME stale 1s `host_dl_loss_pct` 5 times per second into
+                        // NetSqc/Governor: only surface loss > 0.8% on the exact tick the 1s window rolls
+                        // over (or when real unrecoverable frames / RTT queuing occur).
                         let v2_transport_loss = if fec_unrec_1s <= 3
-                            && raw_dl_loss < 5.5
-                            && rtt_queue_ms < 40.0
+                            && rtt_queue_ms < 55.0
+                            && (raw_dl_loss < 5.5 || !dl_loss_window_fresh)
                         {
                             raw_dl_loss.min(0.8)
                         } else {
@@ -3109,7 +3124,7 @@ async fn serve_peer(
                                 "actual_enc_kbps": actual_enc_kbps,
                                 "fec_unrec_1s": fec_unrec_1s,
                                 "total_budget_kbps": dec.total_budget_kbps,
-                                "fec_ratio": dec.fec_ratio,
+                                "fec_ratio": peer.current_fec_ratio(),
                                 "fps": st_snap.fps,
                                 "target_fps": cur_fps,
                                 "width": st_snap.width,
@@ -3218,12 +3233,18 @@ async fn serve_peer(
                             };
                             let min_allowed = if is_auto_q { 1_000 } else { manual_floor };
                             let clamped = kbps.clamp(min_allowed, br_cap.max(1_000));
+                            let raw_manual_severe = fec_unrec_1s >= 8
+                                || base_dl_loss >= 10.0
+                                || rtt_queue_ms >= 120.0
+                                || effective_rtt_ms >= 240.0;
+                            manual_severe_streak = if raw_manual_severe {
+                                manual_severe_streak.saturating_add(1)
+                            } else {
+                                0
+                            };
                             let allow_manual_adapt = !is_auto_q
                                 && ((clamped < cur_br
-                                    && (fec_unrec_1s >= 8
-                                        || base_dl_loss >= 10.0
-                                        || rtt_queue_ms >= 120.0
-                                        || effective_rtt_ms >= 240.0
+                                    && (manual_severe_streak >= 3
                                         || peer.path.route.is_relay()))
                                     || (clamped > cur_br && cur_br < br_cap));
                             if is_auto_q || allow_manual_adapt {
@@ -3569,7 +3590,8 @@ impl VramEncodeWorker {
         let handle = std::thread::Builder::new()
             .name("qlink-win-encode".into())
             .spawn(move || {
-                qlink_win_codec::timer::boost_media_thread_priority();
+                // Keep heavy NVENC encode at normal OS priority so it never preempts Windows
+                // `audiodg.exe` / Realtek 5.33ms APO audio deadlines on ROG laptops.
                 let mut gpu_nv12 = Vec::new();
                 let mut wait_idr_after_drop = false;
                 let mut consecutive_encode_errors: u32 = 0;
@@ -4145,7 +4167,7 @@ fn run_win_capture_encode_loop(
     let frame_seq = ctrl.frame_seq.clone();
 
     let startup_started = Instant::now();
-    qlink_win_codec::timer::boost_media_thread_priority();
+    // Keep desktop capture at normal OS priority so WGC never starves Windows `audiodg.exe`.
     let waiter = qlink_win_codec::timer::HiResWaiter::new();
 
     // Declared before capture resources so their handles are dropped before desktop restoration.
@@ -5340,7 +5362,7 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
         released: false,
     };
 
-    let loopback = match WasapiLoopback::open() {
+    let mut loopback = match WasapiLoopback::open() {
         Ok(l) => l,
         Err(e) => {
             tracing::warn!(error = %e, "Desktop audio unavailable (WASAPI Loopback)");
@@ -5356,6 +5378,8 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
     let mut ts_48k = 0u32;
     let mut silent_tail_frames = 0u32;
     let mut empty_since: Option<Instant> = None;
+    let mut disc_win_start = Instant::now();
+    let mut disc_win_count: u32 = 0;
 
     let waiter = qlink_win_codec::timer::HiResWaiter::new();
     qlink_win_codec::timer::boost_media_thread_priority();
@@ -5375,7 +5399,42 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
         empty_since = None;
 
         if loopback.drain_samples(&mut pcm_accum).is_err() {
-            break;
+            // Endpoint invalidated (e.g. audio device switch / APO reset): reopen cleanly once.
+            waiter.sleep_for(Duration::from_millis(120));
+            match WasapiLoopback::open() {
+                Ok(fresh) => {
+                    loopback = fresh;
+                    pcm_accum.clear();
+                    adpcm.reset();
+                    if let Some(ref mut enc) = opus { enc.reset(); }
+                    opus_fec.reset();
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+        let disc = loopback.take_discontinuity_count();
+        if disc > 0 {
+            if disc_win_start.elapsed() >= Duration::from_secs(3) {
+                disc_win_start = Instant::now();
+                disc_win_count = 0;
+            }
+            disc_win_count = disc_win_count.saturating_add(disc);
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "WARN", "CONNECTED", "media.audio", "wasapi_discontinuity", "warn",
+                0, "", "", &serde_json::json!({ "count": disc, "win_3s": disc_win_count }).to_string(),
+            );
+            if disc_win_count >= 4 {
+                disc_win_count = 0;
+                disc_win_start = Instant::now();
+                if let Ok(fresh) = WasapiLoopback::open() {
+                    loopback = fresh;
+                    pcm_accum.clear();
+                    adpcm.reset();
+                    if let Some(ref mut enc) = opus { enc.reset(); }
+                    opus_fec.reset();
+                }
+            }
         }
         while pcm_accum.len() >= frame_i16 {
             let chunk: Vec<i16> = pcm_accum.drain(..frame_i16).collect();

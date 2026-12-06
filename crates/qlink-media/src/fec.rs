@@ -82,7 +82,10 @@ pub fn plan_shards_with_mtu(
     let parity_shards = if ratio <= 0.001 {
         0
     } else {
-        ((data_shards as f32 * ratio).ceil() as usize).max(1)
+        // On WAN/5G links (`ratio >= 0.14`) with >=3 data shards, guarantee at least 2 parity
+        // shards so consecutive 2-packet cellular TTI micro-bursts recover in 0-RTT without 200ms gaps.
+        let min_m = if ratio >= 0.14 && data_shards >= 3 { 2 } else { 1 };
+        ((data_shards as f32 * ratio).ceil() as usize).max(min_m)
     };
     (data_shards, parity_shards, shard_len)
 }

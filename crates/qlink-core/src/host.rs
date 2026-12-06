@@ -694,6 +694,10 @@ impl HostPeer {
         }
     }
 
+    pub fn current_fec_ratio(&self) -> f32 {
+        self.fec_ratio.lock().map(|f| *f).unwrap_or(0.0)
+    }
+
     /// Updates send-side congestion controller from Viewer's TelemetryFeedback.
     /// `current_kbps` is the bitrate the encoder is using right now; in Auto mode (`is_auto == true`)
     /// the route-specific ceiling (LAN 40 / direct 24 / relay 12 Mbps) is applied, whereas explicit

@@ -1460,7 +1460,7 @@ private fun RemoteVideoTouchStage(
                                 twoFingerMovedPx += hypot(panChange.x, panChange.y)
 
                                 if (controller.pinchZoomEnabled && abs(zoomChange - 1f) > 0.012f) {
-                                    val rawZ = (curZoom * zoomChange).coerceIn(1f, 4f)
+                                    val rawZ = (curZoom * zoomChange).coerceIn(1f, 5f)
                                     val clampedZ = if (rawZ < 1.02f) 1f else rawZ
                                     val nextPan = if (clampedZ <= 1f) Offset.Zero else clampPanOffset(curPan + panChange, clampedZ)
                                     onZoomPanChanged(clampedZ, nextPan)

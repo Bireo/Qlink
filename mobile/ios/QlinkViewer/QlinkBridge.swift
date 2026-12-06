@@ -110,6 +110,7 @@ final class QlinkBridge: ObservableObject {
     @Published var gamepadDriverReady = false
     @Published var ptyOutput = ""
     @Published var ptyConnected = false
+    @Published var ptyError: String? = nil
     @Published var portForwards: [PortForwardEntry] = []
     @Published var authChallengeRequired = false
     @Published var authRejectedMessage: String? = nil
@@ -284,6 +285,7 @@ final class QlinkBridge: ObservableObject {
 
         case "pty_ready":
             ptyConnected = true
+            ptyError = nil
 
         case "pty_output":
             if let chunk = obj["data"] as? String {
@@ -296,6 +298,7 @@ final class QlinkBridge: ObservableObject {
         case "pty_error":
             ptyConnected = false
             if let err = obj["error"] as? String {
+                ptyError = err
                 ptyOutput.append("\n[错误] \(err)\n")
             }
 
@@ -647,19 +650,29 @@ final class QlinkBridge: ObservableObject {
     }
 
     func openPty(hubUrl: String, targetId: String, sessionId: String = "ios-main", cols: UInt16 = 80, rows: UInt16 = 24, forceRelay: Bool = false) async -> Bool {
-        guard let h = handle else { return false }
-        return await withCheckedContinuation { cont in
+        guard let h = handle else {
+            ptyError = "通信引擎未就绪"
+            return false
+        }
+        ptyConnected = false
+        ptyError = nil
+        ptyOutput = ""
+        let rc: Int32 = await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
-                let rc: Int32 = hubUrl.withCString { cHub in
+                let code: Int32 = hubUrl.withCString { cHub in
                     targetId.withCString { cTarget in
                         sessionId.withCString { cSid in
                             qlink_client_pty_open(h, cHub, cTarget, cSid, cols, rows, forceRelay)
                         }
                     }
                 }
-                cont.resume(returning: rc == 0)
+                cont.resume(returning: code)
             }
         }
+        if rc != 0 && ptyError == nil {
+            ptyError = "连接远程终端失败 (code=\(rc))"
+        }
+        return rc == 0
     }
 
     func writePty(_ data: String) {
@@ -676,6 +689,7 @@ final class QlinkBridge: ObservableObject {
         guard let h = handle else { return }
         qlink_client_pty_close(h)
         ptyConnected = false
+        ptyError = nil
     }
 
     func startPortForward(hubUrl: String, targetId: String, localPort: UInt16, remoteHost: String, remotePort: UInt16, forceRelay: Bool = false) async throws -> PortForwardEntry {

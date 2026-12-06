@@ -14,21 +14,25 @@ pub const AUTO_CEILING_KBPS: u32 = 12_000;
 const FPS_LADDER: [u32; 13] = [144, 120, 90, 60, 45, 30, 24, 20, 15, 12, 10, 8, 5];
 
 const DECREASE_AFTER: Duration = Duration::from_secs(3);
-const INCREASE_AFTER: Duration = Duration::from_secs(4);
-const PROBE_AFTER: Duration = Duration::from_secs(60);
-const RECOVERY_AFTER_DECREASE: Duration = Duration::from_secs(10);
+const INCREASE_AFTER: Duration = Duration::from_secs(3);
+const PROBE_AFTER: Duration = Duration::from_secs(25);
+const RECOVERY_AFTER_DECREASE: Duration = Duration::from_secs(5);
 const MIN_STEP_KBPS: u32 = 500;
 
 const CONGESTION_LOSS_PERCENT: f32 = 8.0;
-const SOFT_LOSS_PERCENT: f32 = 3.5;
-const CLEAN_LOSS_PERCENT: f32 = 1.0;
+const SOFT_LOSS_PERCENT: f32 = 4.0;
+const CLEAN_LOSS_PERCENT: f32 = 1.2;
 const CONGESTION_RTT_MS: f64 = 180.0;
-const CLEAN_RTT_MS: f64 = 90.0;
-/// Proactive bufferbloat guard: react once queuing delay exceeds +35ms over base RTT
-/// (instead of letting cross-network P2P inflate from 25ms -> 80..250ms before reacting!).
+const CLEAN_RTT_MS: f64 = 110.0;
+/// Proactive bufferbloat guard: +35ms on low-RTT wired WAN (<50ms base), widened to +55ms on
+/// high-RTT 5G/cellular links (>=50ms base) so normal cellular radio jitter never triggers a 432p spiral.
 const CONGESTION_QUEUE_MS: f64 = 35.0;
+const CELLULAR_CONGESTION_QUEUE_MS: f64 = 55.0;
 const CLEAN_QUEUE_MS: f64 = 30.0;
+const CELLULAR_CLEAN_QUEUE_MS: f64 = 45.0;
 const RTT_CONFIRMATIONS: u8 = 2;
+const CELLULAR_RTT_CONFIRMATIONS: u8 = 3;
+const SEVERE_RTT_CONFIRMATIONS: u8 = 3;
 /// Periodically refresh base RTT baseline every 45s so a path/route change never sticks to a stale floor.
 const BASE_RTT_REFRESH: Duration = Duration::from_secs(45);
 
@@ -45,6 +49,8 @@ pub struct Governor {
     fps: Option<u32>,
     applied: Option<Instant>,
     rtt_over: u8,
+    severe_rtt_over: u8,
+    clean_streak: u8,
     decreased_at: Option<Instant>,
     broken_at: Option<(u32, Instant)>,
     loss_at: Option<Instant>,
@@ -90,11 +96,13 @@ impl Governor {
         self.decreased_at = None;
         self.applied = None;
         self.rtt_over = 0;
+        self.severe_rtt_over = 0;
+        self.clean_streak = 0;
     }
 
-    /// Sets the non-LAN FEC parity floor (clamped to `0.0..=0.2`).
+    /// Sets the non-LAN FEC parity floor (clamped to `0.0..=0.30`).
     pub fn set_fec_floor(&mut self, floor: f32) {
-        self.fec_floor = floor.clamp(0.0, 0.2);
+        self.fec_floor = floor.clamp(0.0, 0.30);
     }
 
     /// Phase 2.2: Resets stale path RTT/congestion memory after a Relay <-> P2P hot path switch.
@@ -103,6 +111,8 @@ impl Governor {
         self.base_rtt_ms = None;
         self.base_rtt_updated_at = None;
         self.rtt_over = 0;
+        self.severe_rtt_over = 0;
+        self.clean_streak = 0;
         self.broken_at = None;
         self.decreased_at = None;
         self.loss_at = None;
@@ -174,20 +184,25 @@ impl Governor {
             }
         }
         let base = self.base_rtt_ms.unwrap_or(0.0);
+        let is_high_rtt_cellular = !is_lan && base >= 50.0;
+        let clean_queue = if is_high_rtt_cellular {
+            CELLULAR_CLEAN_QUEUE_MS
+        } else {
+            CLEAN_QUEUE_MS
+        };
         let clean_rtt = if base > 0.0 {
-            (base + CLEAN_QUEUE_MS).max(25.0)
+            (base + clean_queue).max(25.0)
         } else {
             CLEAN_RTT_MS
         };
-        let aim = self
-            .broken_at
-            .filter(|(_, at)| now.duration_since(*at) < PROBE_AFTER)
-            .map_or(ceiling_kbps, |(broken, _)| {
-                (broken * 9 / 10).max(FLOOR_KBPS).min(ceiling_kbps)
-            });
 
+        let queue_thresh = if is_high_rtt_cellular {
+            CELLULAR_CONGESTION_QUEUE_MS
+        } else {
+            CONGESTION_QUEUE_MS
+        };
         let rtt_knee = if base > 0.0 {
-            (base + CONGESTION_QUEUE_MS).max(55.0)
+            (base + queue_thresh).max(55.0)
         } else {
             CONGESTION_RTT_MS
         };
@@ -196,12 +211,24 @@ impl Governor {
         } else {
             0
         };
-        let severe_rtt = rtt_ms.is_some_and(|r| {
+        let raw_severe_rtt = rtt_ms.is_some_and(|r| {
             r >= 260.0 || (base > 0.0 && r >= base + 120.0)
         });
+        // Require consecutive severe RTT samples so a single 200ms 5G radio blip NEVER halves bitrate!
+        self.severe_rtt_over = if raw_severe_rtt {
+            self.severe_rtt_over.saturating_add(1)
+        } else {
+            0
+        };
+        let severe_rtt = self.severe_rtt_over >= SEVERE_RTT_CONFIRMATIONS;
         let severe_loss = loss_percent >= CONGESTION_LOSS_PERCENT || severe_rtt;
+        let rtt_req = if is_high_rtt_cellular {
+            CELLULAR_RTT_CONFIRMATIONS
+        } else {
+            RTT_CONFIRMATIONS
+        };
         let soft_congested =
-            loss_percent >= SOFT_LOSS_PERCENT || self.rtt_over >= RTT_CONFIRMATIONS;
+            loss_percent >= SOFT_LOSS_PERCENT || self.rtt_over >= rtt_req;
         let congested = severe_loss || soft_congested;
         // Congestion-collapse FEC guard: when massive loss (>=20%) or RTT queue explosion occurs,
         // piling +50% extra FEC parity onto an already saturated link worsens packet loss & latency.
@@ -223,6 +250,8 @@ impl Governor {
 
         if congested {
             self.rtt_over = 0;
+            self.severe_rtt_over = 0;
+            self.clean_streak = 0;
             self.broken_at = Some((current, now));
             if severe_loss || loss_percent >= SOFT_LOSS_PERCENT {
                 self.loss_at = Some(now);
@@ -275,12 +304,24 @@ impl Governor {
         }
 
         if clean {
+            self.clean_streak = self.clean_streak.saturating_add(1);
+            // Once the link stays genuinely clean for 6+ ticks, clear stale `broken_at` ceiling
+            // so a transient 5G dip can never trap Auto mode at 1000kbps / 432p!
+            if self.clean_streak >= 6 && self.broken_at.is_some() {
+                self.broken_at = None;
+            }
+            let effective_aim = self
+                .broken_at
+                .filter(|(_, at)| now.duration_since(*at) < PROBE_AFTER)
+                .map_or(ceiling_kbps, |(broken, _)| {
+                    (broken * 9 / 10).max(FLOOR_KBPS).min(ceiling_kbps)
+                });
             let (step, gate) = if self.fast_ramp {
                 ((current / 2).max(MIN_STEP_KBPS), INCREASE_AFTER / 2)
             } else {
                 ((current / 4).max(MIN_STEP_KBPS), INCREASE_AFTER)
             };
-            let target = (current + step).min(aim.max(current));
+            let target = (current + step).min(effective_aim.max(current));
             if let Some(cap) = self.apply(target, current, gate, now) {
                 return GovernorDecision {
                     bitrate_kbps: Some(cap),

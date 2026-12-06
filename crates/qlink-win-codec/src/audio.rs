@@ -253,6 +253,7 @@ mod wasapi {
         capture: IAudioCaptureClient,
         native_fmt: NativeLoopbackFormat,
         resampler: RefCell<ResampleState>,
+        discontinuities: std::cell::Cell<u32>,
     }
 
     impl WasapiLoopback {
@@ -264,6 +265,22 @@ mod wasapi {
                 let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
                 let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
 
+                // Align loopback buffer duration to an exact integer multiple of the endpoint's
+                // native hardware period (e.g. 8 * 10.6667ms = 85.33ms / 4096 frames on Realtek 512-frame
+                // endpoints) so Windows audiodg.exe + Spatial/Dolby APOs never drift out of phase.
+                let mut def_period: i64 = 0;
+                let mut min_period: i64 = 0;
+                let aligned_hns = if client
+                    .GetDevicePeriod(Some(&mut def_period), Some(&mut min_period))
+                    .is_ok()
+                    && def_period >= 20_000
+                {
+                    let mult = ((800_000 + def_period - 1) / def_period).clamp(6, 16);
+                    (def_period * mult).clamp(600_000, 1_600_000)
+                } else {
+                    853_333
+                };
+
                 // Primary path: capture using endpoint's native GetMixFormat() (typically 32-bit float)
                 // WITHOUT AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM! Avoids Windows 11 24H2/25H2 loopback
                 // SRC/downmix tearing & hoarse audio on Realtek/Dolby/Nahimic spatial audio endpoints.
@@ -274,7 +291,7 @@ mod wasapi {
                             .Initialize(
                                 AUDCLNT_SHAREMODE_SHARED,
                                 AUDCLNT_STREAMFLAGS_LOOPBACK,
-                                600_000,
+                                aligned_hns,
                                 0,
                                 mix_ptr,
                                 None,
@@ -296,7 +313,7 @@ mod wasapi {
                         | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                         | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
                     client
-                        .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 600_000, 0, &fmt, None)
+                        .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, aligned_hns, 0, &fmt, None)
                         .map_err(|e| anyhow!("WASAPI Loopback Initialize failed: {e}"))?;
                     NativeLoopbackFormat {
                         sample_rate: AUDIO_SAMPLE_RATE,
@@ -309,6 +326,7 @@ mod wasapi {
                 tracing::info!(
                     src_rate = native_fmt.sample_rate,
                     src_channels = native_fmt.channels,
+                    aligned_ms = aligned_hns as f64 / 10_000.0,
                     native = opened_native.is_some(),
                     "WASAPI Loopback desktop audio capture started -> 48kHz stereo"
                 );
@@ -317,8 +335,13 @@ mod wasapi {
                     capture,
                     native_fmt,
                     resampler: RefCell::new(ResampleState::default()),
+                    discontinuities: std::cell::Cell::new(0),
                 })
             }
+        }
+
+        pub fn take_discontinuity_count(&self) -> u32 {
+            self.discontinuities.replace(0)
         }
 
         pub fn drain_samples(&self, out: &mut Vec<i16>) -> Result<()> {
@@ -341,6 +364,8 @@ mod wasapi {
                     if (flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32)) != 0 {
                         rs.has_prev = false;
                         rs.frac_pos = 0.0;
+                        self.discontinuities
+                            .set(self.discontinuities.get().saturating_add(1));
                     }
                     let is_silent =
                         (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null();

@@ -141,128 +141,132 @@ fun TriModalKeyboardPanel(
     }
 
     if (activeTab == 0) {
-        // Item 3 & Landscape IME:
-        // Hide bulky keyboard tabs/grid completely — show only an ultra-slim floating IME capsule!
-        // In landscape, center a sleek 480dp maxWidth pill bar directly above the system IME (zero double nav+ime gap!).
+        // Zero-Obstruction IME Dock: invisible 1dp Sentinel EditText captures system typing/Backspace/Enter
+        // while a slim right-aligned translucent mini pill stays completely out of the viewing area.
         val isLand = controller.isLandscape
         val kbCtrl = LocalSoftwareKeyboardController.current
-        val pillH = if (isLand) 34.dp else 36.dp
+        var dockCollapsed by remember { mutableStateOf(false) }
+        val pillH = 30.dp
         Box(
             modifier = modifier
                 .fillMaxWidth()
                 .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
-                .padding(horizontal = if (isLand) 16.dp else 8.dp, vertical = if (isLand) 4.dp else 6.dp),
-            contentAlignment = Alignment.Center,
+                .padding(horizontal = if (isLand) 10.dp else 6.dp, vertical = 2.dp),
+            contentAlignment = Alignment.CenterEnd,
         ) {
+            AndroidView(
+                factory = { ctx ->
+                    SentinelImeEditText(
+                        context = ctx,
+                        hintText = "",
+                        textSizeSp = 12f,
+                        onCommitText = { text ->
+                            if (ensureControllable() && text.isNotEmpty()) {
+                                controller.nativeClient.sendText(text)
+                            }
+                        },
+                        onBackspace = { tapPcKey(0x08) },
+                        onEnter = { tapPcKey(0x0D) },
+                    ).apply {
+                        alpha = 0.01f
+                        post {
+                            requestFocus()
+                            val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                            imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+                        }
+                    }
+                },
+                modifier = Modifier.size(1.dp),
+            )
             Surface(
-                modifier = Modifier
-                    .widthIn(max = if (isLand) 480.dp else 640.dp)
-                    .fillMaxWidth(),
-                color = RemoteColors.DrawerBg.copy(alpha = 0.96f),
+                color = RemoteColors.DrawerBg.copy(alpha = if (dockCollapsed) 0.65f else 0.84f),
                 shape = CircleShape,
                 border = BorderStroke(0.7.dp, RemoteColors.Divider),
-                shadowElevation = 10.dp,
+                shadowElevation = 6.dp,
             ) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = if (isLand) 7.dp else 8.dp, vertical = if (isLand) 4.dp else 6.dp),
+                    modifier = Modifier.padding(horizontal = if (dockCollapsed) 4.dp else 6.dp, vertical = 3.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(if (isLand) 5.dp else 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    AndroidView(
-                        factory = { ctx ->
-                            SentinelImeEditText(
-                                context = ctx,
-                                hintText = if (isLand) "直通打字 · 系统退格/回车即发" else "直通打字 · 支持系统键盘删除与回车...",
-                                textSizeSp = if (isLand) 12.5f else 13f,
-                                onCommitText = { text ->
-                                    if (ensureControllable() && text.isNotEmpty()) {
-                                        controller.nativeClient.sendText(text)
-                                    }
-                                },
-                                onBackspace = { tapPcKey(0x08) },
-                                onEnter = { tapPcKey(0x0D) },
-                            ).apply {
-                                post {
-                                    requestFocus()
-                                    val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                                    imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+                    if (dockCollapsed) {
+                        Surface(
+                            onClick = { dockCollapsed = false },
+                            shape = CircleShape,
+                            color = Color.Transparent,
+                            modifier = Modifier.size(pillH),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(Icons.Rounded.Keyboard, contentDescription = "展开", tint = Color.White, modifier = Modifier.size(14.dp))
+                            }
+                        }
+                    } else {
+                        Surface(
+                            onClick = {
+                                if (!ensureControllable()) return@Surface
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                                if (clip.isNotEmpty()) {
+                                    controller.nativeClient.sendText(clip)
+                                    controller.inlineToast = "已粘贴剪贴板"
+                                } else {
+                                    controller.sendChord(0x11, 0x56)
                                 }
+                            },
+                            shape = CircleShape,
+                            color = Color.White.copy(alpha = 0.10f),
+                            modifier = Modifier.size(pillH),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(Icons.Rounded.ContentPaste, contentDescription = "粘贴", tint = Color.White, modifier = Modifier.size(14.dp))
                             }
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(pillH)
-                            .clip(CircleShape)
-                            .background(RemoteColors.CardSurface)
-                            .padding(horizontal = 11.dp),
-                    )
-                    Surface(
-                        onClick = { tapPcKey(0x0D) },
-                        shape = CircleShape,
-                        color = RemoteColors.PrimaryBlue,
-                        modifier = Modifier.height(pillH),
-                    ) {
-                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = if (isLand) 10.dp else 12.dp)) {
-                            Text("回车", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                         }
-                    }
-                    Surface(
-                        onClick = {
-                            if (!ensureControllable()) return@Surface
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                            if (clip.isNotEmpty()) {
-                                controller.nativeClient.sendText(clip)
-                                controller.inlineToast = "已粘贴剪贴板"
-                            } else {
-                                controller.sendChord(0x11, 0x56)
+                        Surface(
+                            onClick = { tapPcKey(0x1B) },
+                            shape = CircleShape,
+                            color = Color.White.copy(alpha = 0.10f),
+                            modifier = Modifier.height(pillH),
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                                Text("Esc", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                             }
-                        },
-                        shape = CircleShape,
-                        color = RemoteColors.CardSurfaceAlt,
-                        modifier = Modifier.size(pillH),
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(Icons.Rounded.ContentPaste, contentDescription = "粘贴", tint = Color.White, modifier = Modifier.size(15.dp))
                         }
-                    }
-                    Surface(
-                        onClick = { tapPcKey(0x08) },
-                        shape = CircleShape,
-                        color = RemoteColors.CardSurfaceAlt,
-                        modifier = Modifier.size(pillH),
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(Icons.Rounded.Backspace, contentDescription = "退格", tint = Color.White, modifier = Modifier.size(15.dp))
+                        Surface(
+                            onClick = {
+                                kbCtrl?.hide()
+                                activeTab = 2
+                            },
+                            shape = CircleShape,
+                            color = Color.White.copy(alpha = 0.10f),
+                            modifier = Modifier.size(pillH),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(Icons.Rounded.Keyboard, contentDescription = "电脑键盘", tint = Color.White, modifier = Modifier.size(14.dp))
+                            }
                         }
-                    }
-                    Surface(
-                        onClick = {
-                            kbCtrl?.hide()
-                            activeTab = 2
-                        },
-                        shape = CircleShape,
-                        color = RemoteColors.CardSurfaceAlt,
-                        modifier = Modifier.size(pillH),
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(Icons.Rounded.Keyboard, contentDescription = "电脑键盘", tint = Color.White, modifier = Modifier.size(15.dp))
+                        Surface(
+                            onClick = {
+                                kbCtrl?.hide()
+                                releaseStickyModifiers()
+                                onClose()
+                            },
+                            shape = CircleShape,
+                            color = Color.White.copy(alpha = 0.10f),
+                            modifier = Modifier.size(pillH),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "收起", tint = Color.White, modifier = Modifier.size(15.dp))
+                            }
                         }
-                    }
-                    Surface(
-                        onClick = {
-                            kbCtrl?.hide()
-                            releaseStickyModifiers()
-                            onClose()
-                        },
-                        shape = CircleShape,
-                        color = RemoteColors.CardSurfaceAlt,
-                        modifier = Modifier.size(30.dp),
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "收起", tint = Color.White, modifier = Modifier.size(17.dp))
+                        Surface(
+                            onClick = { dockCollapsed = true },
+                            shape = CircleShape,
+                            color = Color.Transparent,
+                            modifier = Modifier.size(22.dp, pillH),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text("›", color = Color.White.copy(alpha = 0.7f), fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
                 }

@@ -2332,7 +2332,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
         // Helper: dial dedicated `qlink-bulk/2` (with BindBulk) or fallback to active `qlink/2` conn
         let mut autotest_bulk_session: Option<ViewerSession> = None;
         let bulk_conn_res: anyhow::Result<(quinn::Connection, &'static str)> = async {
-            let default_stun: Option<std::net::SocketAddr> = "111.206.174.2:3478".parse().ok();
+            let default_stun = derive_stun_addr_from_hub(&hub_ws_url);
             match ViewerSession::connect_with_policy_ex(
                 &identity,
                 ViewerConnectOptions {
@@ -2671,34 +2671,39 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                         Ok(Ok(mut term)) => {
                             let cleanup = if let Some(ref base) = remote_cleanup_dir {
                                 let sep = if base.ends_with('\\') || base.ends_with('/') { "" } else { "\\" };
-                                format!("del /f /q \"{base}{sep}qlink_at3_*.bin\" 2>nul & ")
+                                format!("del /f /q \"{base}{sep}qlink_at3_*.bin\" \"{base}{sep}qlink_at3_*.qlink-part-*\" 2>nul & ")
                             } else {
                                 String::new()
                             };
-                            // Exercise high-rate stdout flood (200 lines) + Backspace (`\x08`) + Enter (`\r\n`) ordering inside sandboxed ConPTY!
+                            // Exercise high-rate stdout flood (120 lines) + Backspace (`\x08`) + Enter (`\r\n`) ordering inside sandboxed ConPTY!
                             let flood_cmd = format!(
                                 "{cleanup}for /L %i in (1,1,120) do @echo QLINK_FLOOD_%i_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\r\n"
                             );
                             let w1 = term.write_input(flood_cmd.as_bytes()).await.is_ok();
-                            // Let cmd finish queuing flood command before injecting interactive Backspace+Enter test
-                            tokio::time::sleep(Duration::from_millis(250)).await;
-                            // Send "echo QLINK_IME_XX" + 2 Backspaces + "OK\r\n" -> proves Backspace & Enter work in-order!
-                            let ime_cmd = b"echo QLINK_IME_XX\x08\x08OK\r\n";
-                            let w2 = term.write_input(ime_cmd).await.is_ok();
                             let resize_ok = term.resize(140, 42).await.is_ok();
                             let mut flood_done = false;
+                            let mut ime_sent = false;
+                            let mut w2 = false;
                             let mut ime_ok = false;
                             let mut total_out_bytes = 0usize;
                             let mut accum = String::new();
-                            let dl = Instant::now() + Duration::from_secs(10);
+                            let flood_wait_dl = Instant::now() + Duration::from_secs(4);
+                            let dl = Instant::now() + Duration::from_secs(12);
                             while Instant::now() < dl && !(flood_done && ime_ok) {
-                                let rem = dl.saturating_duration_since(Instant::now());
+                                if !ime_sent && (flood_done || Instant::now() >= flood_wait_dl) {
+                                    ime_sent = true;
+                                    // Send "echo QLINK_IME_XX" + 2 Backspaces + "OK\r\n" after flood settles
+                                    let ime_cmd = b"echo QLINK_IME_XX\x08\x08OK\r\n";
+                                    w2 = term.write_input(ime_cmd).await.is_ok();
+                                }
+                                let rem = dl.saturating_duration_since(Instant::now()).min(Duration::from_millis(500));
                                 match tokio::time::timeout(rem, term.recv_event()).await {
                                     Ok(Ok(Some(qlink_tools::terminal::TerminalEvent::Output(b))))
                                     | Ok(Ok(Some(qlink_tools::terminal::TerminalEvent::Scrollback(b)))) => {
                                         total_out_bytes += b.len();
                                         let s = String::from_utf8_lossy(&b);
-                                        accum.push_str(&s);
+                                        let clean = strip_ansi_csi(&s);
+                                        accum.push_str(&clean);
                                         if accum.len() > 32768 {
                                             let drain_to = accum.len() - 16384;
                                             let mut cut = drain_to;
@@ -2708,6 +2713,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                                         if accum.contains("QLINK_FLOOD_120") { flood_done = true; }
                                         if accum.contains("QLINK_IME_OK") { ime_ok = true; }
                                     }
+                                    Err(_) => continue,
                                     _ => break,
                                 }
                             }
@@ -3091,6 +3097,60 @@ unsafe fn write_c_buf(out_buf: *mut c_char, out_cap: usize, text: &str) -> i32 {
     n as i32
 }
 
+fn derive_stun_addr_from_hub(hub_ws_url: &str) -> Option<std::net::SocketAddr> {
+    let trimmed = hub_ws_url
+        .trim()
+        .trim_start_matches("wss://")
+        .trim_start_matches("ws://")
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let host_port = trimmed.split('/').next().unwrap_or("");
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if !host.is_empty() {
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            return Some(std::net::SocketAddr::new(ip, 3478));
+        }
+    }
+    "8.156.41.13:3478".parse().ok()
+}
+
+fn strip_ansi_csi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1B && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'[' {
+                i += 2;
+                while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() { i += 1; }
+                continue;
+            } else if bytes[i + 1] == b']' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != 0x07 {
+                    if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == 0x07 { i += 1; }
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 async fn resolve_file_conn(
     client: &QlinkClient,
     hub_ws_url: &str,
@@ -3157,7 +3217,7 @@ async fn resolve_file_conn(
         &client.identity,
         ViewerConnectOptions {
             hub_ws_url: hub_ws_url.to_string(),
-            stun_addr: "111.206.174.2:3478".parse().ok(),
+            stun_addr: derive_stun_addr_from_hub(hub_ws_url),
             target_device_id: target_device_id.to_string(),
             force_relay,
             p2p_grace: Duration::from_millis(4500),
@@ -3611,11 +3671,14 @@ pub unsafe extern "C" fn qlink_client_pty_open(
     let cols_c = cols.clamp(40, 240);
     let rows_c = rows.clamp(12, 80);
 
-    // Resolve QUIC connection (reusing active desktop session if connected to same target)
-    let conn_res = client
+    // Resolve QUIC connection (reusing active desktop/bulk session, with stale-cache recovery + 10s attach timeout)
+    let sid_task = sid.clone();
+    let hub_c = hub.clone();
+    let target_c = target.clone();
+    let conn_first = match client
         .rt
-        .block_on(resolve_file_conn(client, &hub, &target, force_relay));
-    let conn = match conn_res {
+        .block_on(resolve_file_conn(client, &hub, &target, force_relay))
+    {
         Ok(c) => c,
         Err(e) => {
             emit_event_json(
@@ -3629,28 +3692,51 @@ pub unsafe extern "C" fn qlink_client_pty_open(
             return -4;
         }
     };
-
-    let sid_task = sid.clone();
-    let task = client.rt.spawn(async move {
-        let mut term = match qlink_tools::terminal::RemoteTerminalClient::attach(
-            &conn, &sid_task, cols_c, rows_c, None,
+    let attach_first = client.rt.block_on(async {
+        match tokio::time::timeout(
+            Duration::from_secs(10),
+            qlink_tools::terminal::RemoteTerminalClient::attach(&conn_first, &sid_task, cols_c, rows_c, None),
         )
         .await
         {
-            Ok(t) => t,
-            Err(e) => {
-                emit_event_json(
-                    &event_cb,
-                    &serde_json::json!({
-                        "type": "pty_error",
-                        "session_id": sid_task,
-                        "error": e.to_string(),
-                    }),
-                );
-                return;
+            Ok(Ok(t)) => Ok(t),
+            first_fail => {
+                // Stale cached bulk connection or missing BindBulk capability -> invalidate & retry once
+                invalidate_file_cache_if_matches(client, &conn_first).await;
+                let fresh_conn = resolve_file_conn(client, &hub_c, &target_c, force_relay).await?;
+                match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    qlink_tools::terminal::RemoteTerminalClient::attach(&fresh_conn, &sid_task, cols_c, rows_c, None),
+                )
+                .await
+                {
+                    Ok(Ok(t)) => Ok(t),
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => Err(anyhow::anyhow!("连接远程终端超时（10s），请确认被控端已允许远程终端")),
+                }
+                .or_else(|e2| match first_fail {
+                    Ok(Err(e1)) => Err(anyhow::anyhow!("{e2} (初次: {e1})")),
+                    _ => Err(e2),
+                })
             }
-        };
+        }
+    });
+    let mut term = match attach_first {
+        Ok(t) => t,
+        Err(e) => {
+            emit_event_json(
+                &event_cb,
+                &serde_json::json!({
+                    "type": "pty_error",
+                    "session_id": sid_task,
+                    "error": e.to_string(),
+                }),
+            );
+            return -5;
+        }
+    };
 
+    let task = client.rt.spawn(async move {
         emit_event_json(
             &event_cb,
             &serde_json::json!({
@@ -3665,7 +3751,7 @@ pub unsafe extern "C" fn qlink_client_pty_open(
                     match ev {
                         Ok(Some(qlink_tools::terminal::TerminalEvent::Scrollback(bytes)))
                         | Ok(Some(qlink_tools::terminal::TerminalEvent::Output(bytes))) => {
-                            let text = String::from_utf8_lossy(&bytes).into_owned();
+                            let text = strip_ansi_csi(&String::from_utf8_lossy(&bytes));
                             emit_event_json(&event_cb, &serde_json::json!({
                                 "type": "pty_output",
                                 "session_id": sid_task,

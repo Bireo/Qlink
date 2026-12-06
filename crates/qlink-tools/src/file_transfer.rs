@@ -772,7 +772,17 @@ pub async fn handle_host_stream_with_perms_paced(
                     }
                 }
                 let want = (remaining as usize).min(buf.len());
-                let n = recv.read(&mut buf[..want]).await?.unwrap_or(0);
+                let n = match recv.read(&mut buf[..want]).await {
+                    Ok(Some(n)) => n,
+                    Ok(None) => 0,
+                    Err(e) => {
+                        drop(file);
+                        if use_staging {
+                            let _ = fs::remove_file(&write_path).await;
+                        }
+                        return Err(e.into());
+                    }
+                };
                 if n == 0 {
                     drop(file);
                     if use_staging {

@@ -311,9 +311,16 @@ impl NvencEncoder {
         let supports_ir = query_cap(NV_ENC_CAPS_SUPPORT_INTRA_REFRESH) != 0;
         let intra_refresh_active = opts.enable_intra_refresh && supports_ir;
 
-        // 3. Load ULL Preset P4 (high visual quality, still <5ms/frame on RTX) directly from the NVIDIA driver!
-        // P1 skips fine CTU partitioning & blurs thin UI text; P4 delivers crisp text at low latency.
-        let preset_guid = NV_ENC_PRESET_P4_GUID;
+        // 3. Adaptive FPS-aware ULL preset:
+        // - >60 FPS (90/120/144 FPS Gaming): P2+ULL keeps 2K encode ~3.5ms/frame so 144Hz never
+        //   overflows its 6.94ms frame budget or causes WGC capture backpressure.
+        // - <=60 FPS (Office / Auto / HD / UHD / Original): P3+ULL + Spatial AQ=6 delivers crisp
+        //   fine UI text at ~5ms/frame (avoiding P4's 8.2ms 2K latency).
+        let preset_guid = if opts.fps > 60 {
+            NV_ENC_PRESET_P2_GUID
+        } else {
+            NV_ENC_PRESET_P3_GUID
+        };
         let tuning = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
         let mut preset_cfg = NV_ENC_PRESET_CONFIG {
             version: NV_ENC_PRESET_CONFIG_VER,
