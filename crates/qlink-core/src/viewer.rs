@@ -1023,6 +1023,7 @@ impl ViewerSession {
             let mut tick = tokio::time::interval(Duration::from_millis(10));
             let mut last_fb = Instant::now();
             let mut last_idr_req = Instant::now();
+            let mut last_frame_rx_at = Instant::now();
             let mut got_first_keyframe = false;
             let mut rx_pkts: u32 = 0;
             let mut fec_rec: u32 = 0;
@@ -1093,6 +1094,7 @@ impl ViewerSession {
                             });
                         }
                         for frame in out.completed {
+                            last_frame_rx_at = Instant::now();
                             if frame.keyframe {
                                 got_first_keyframe = true;
                             }
@@ -1185,6 +1187,7 @@ impl ViewerSession {
                         }
                         net_dropped_frames = net_dropped_frames.saturating_add(out.dropped_frames);
                         for frame in out.completed {
+                            last_frame_rx_at = Instant::now();
                             if frame.keyframe {
                                 got_first_keyframe = true;
                             }
@@ -1200,11 +1203,16 @@ impl ViewerSession {
                                 }
                             }
                         }
-                        // Active first-keyframe watchdog: if no IDR arrived yet, retry promptly!
+                        // Active startup & silence watchdog: if no IDR arrived yet OR video has been
+                        // completely silent >=850ms while the QUIC link is alive, request a recovery IDR!
                         let need_startup_idr = !got_first_keyframe
                             && last_idr_req.elapsed() >= Duration::from_millis(250);
+                        let need_silence_idr = got_first_keyframe
+                            && last_frame_rx_at.elapsed() >= Duration::from_millis(850)
+                            && last_idr_req.elapsed() >= Duration::from_millis(500);
                         if (out.need_idr && last_idr_req.elapsed() >= idr_cooldown(&dg_conn))
                             || need_startup_idr
+                            || need_silence_idr
                         {
                             last_idr_req = Instant::now();
                             let _ = fb_tx.try_send(ControlMessage {

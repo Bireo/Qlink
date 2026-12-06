@@ -2729,7 +2729,31 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                     )));
                     continue;
                 }
-                let target = state.hosts.read().await.get(&req.target_device_id).cloned();
+                let target = {
+                    let hosts_guard = state.hosts.read().await;
+                    if let Some(exact) = hosts_guard.get(&req.target_device_id) {
+                        Some(exact.clone())
+                    } else {
+                        // Canonical alphanumeric fallback so un-hyphenated IDs (e.g. `QLFYBX...`)
+                        // always match hyphenated online Hosts (`QL-FYBX-...`) cleanly!
+                        let want_canon: String = req
+                            .target_device_id
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric())
+                            .map(|c| c.to_ascii_uppercase())
+                            .collect();
+                        hosts_guard
+                            .values()
+                            .find(|h| {
+                                h.device_id
+                                    .chars()
+                                    .filter(|c| c.is_ascii_alphanumeric())
+                                    .map(|c| c.to_ascii_uppercase())
+                                    .eq(want_canon.chars())
+                            })
+                            .cloned()
+                    }
+                };
                 let Some(host) = target else {
                     let _ = tx
                         .send(WsOutFrame::Signal(SignalEnvelope::wrap(

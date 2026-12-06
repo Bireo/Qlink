@@ -245,9 +245,12 @@ impl OperatingPointSelector {
         link_clean: bool,
         now: Instant,
     ) -> OperatingPoint {
-        // OfficeText at >=8 Mbps preserves 1:1 native desktop pixels (bypassing phone screen downscale clamp).
+        // OfficeText at >=8 Mbps preserves native 4K pixels; Auto at >=8 Mbps unlocks native 2K (2560x1440)
+        // so phone screen height (1179px) never triggers blurry 0.81x Host-side downscaling!
         let (eff_pmw, eff_pmh) = if intent == QualityIntentMode::OfficeText && bitrate_kbps >= 8_000 {
             (peer_max_w.max(3840), peer_max_h.max(2160))
+        } else if intent != QualityIntentMode::PowerSave && bitrate_kbps >= 8_000 {
+            (peer_max_w.max(2560), peer_max_h.max(1440))
         } else {
             (peer_max_w, peer_max_h)
         };

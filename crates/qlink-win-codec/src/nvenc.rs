@@ -311,8 +311,9 @@ impl NvencEncoder {
         let supports_ir = query_cap(NV_ENC_CAPS_SUPPORT_INTRA_REFRESH) != 0;
         let intra_refresh_active = opts.enable_intra_refresh && supports_ir;
 
-        // 3. Load ULL Preset P1 configuration directly from the NVIDIA driver!
-        let preset_guid = NV_ENC_PRESET_P1_GUID;
+        // 3. Load ULL Preset P4 (high visual quality, still <5ms/frame on RTX) directly from the NVIDIA driver!
+        // P1 skips fine CTU partitioning & blurs thin UI text; P4 delivers crisp text at low latency.
+        let preset_guid = NV_ENC_PRESET_P4_GUID;
         let tuning = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
         let mut preset_cfg = NV_ENC_PRESET_CONFIG {
             version: NV_ENC_PRESET_CONFIG_VER,
@@ -363,7 +364,7 @@ impl NvencEncoder {
         enc_config.rcParams.vbvInitialDelay = vbv_buf;
         enc_config.rcParams.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
         enc_config.rcParams.set_zero_reorder_delay(true);
-        enc_config.rcParams.set_spatial_aq(opts.enable_spatial_aq, 3);
+        enc_config.rcParams.set_spatial_aq(opts.enable_spatial_aq, 6);
         enc_config.rcParams.set_qp_bounds(10, 34);
 
         let ir_period = (fps * 2).clamp(30, 240);

@@ -1639,6 +1639,7 @@ async fn serve_peer(
         let mono_origin = Instant::now();
         let mut frame_id = 1u32;
         let mut dropping = false;
+        let mut dropping_since: Option<Instant> = None;
         let mut sent_frames = 0u64;
         let mut last_backlog_idr = Instant::now() - Duration::from_secs(5);
         let mut backlog_drop_streak = 0u32;
@@ -1649,6 +1650,9 @@ async fn serve_peer(
                 Some(new_sub) = sub_switch_rx.recv() => {
                     active_sub = new_sub;
                     dropping = true;
+                    dropping_since = Some(Instant::now());
+                    video_idr.store(true, Ordering::Release);
+                    last_backlog_idr = Instant::now();
                     continue;
                 }
                 item = active_sub.rx.recv() => {
@@ -1664,6 +1668,9 @@ async fn serve_peer(
             }
             let age = ready.encoded_at.elapsed();
             if !ready.keyframe && age > Duration::from_millis(90) {
+                if !dropping {
+                    dropping_since = Some(Instant::now());
+                }
                 dropping = true;
                 qlink_media::metrics::emit_decision_trace(
                     qlink_media::metrics::ControllerSource::BacklogGate,
@@ -1678,27 +1685,23 @@ async fn serve_peer(
                         ..Default::default()
                     },
                 );
-                if last_backlog_idr.elapsed() >= Duration::from_millis(600) {
+                if last_backlog_idr.elapsed() >= Duration::from_millis(350) {
                     last_backlog_idr = Instant::now();
                     video_idr.store(true, Ordering::Release);
-                    qlink_media::metrics::emit_decision_trace(
-                        qlink_media::metrics::ControllerSource::IdrLimiter,
-                        qlink_media::metrics::DecisionParam::IdrRequested,
-                        0.0,
-                        1.0,
-                        "stale_queue_age_idr",
-                        qlink_media::metrics::DecisionContext {
-                            rtt_ms: video_sender.rtt_ms(),
-                            queued_bytes: video_sender.queued_bytes(),
-                            backlog_limit: video_sender.backlog_limit(),
-                            ..Default::default()
-                        },
-                    );
                 }
                 continue;
             }
             // After a skipped frame, every delta frame references missing data: wait for the IDR.
+            // CRITICAL ANTI-DEADLOCK WATCHDOG: Because NVENC uses `NV_ENC_INFINITE_GOPLENGTH`,
+            // if an earlier IDR was suppressed by `IdrArbiter` cooldown or itself dropped, we MUST
+            // keep re-asserting `video_idr` every 300ms until a keyframe arrives and clears `dropping`!
             if dropping && !ready.keyframe {
+                let stuck_ms = dropping_since
+                    .map_or(0, |t| t.elapsed().as_millis() as u64);
+                if stuck_ms >= 180 && last_backlog_idr.elapsed() >= Duration::from_millis(300) {
+                    last_backlog_idr = Instant::now();
+                    video_idr.store(true, Ordering::Release);
+                }
                 continue;
             }
             // M4: Route send-side severe RTT pressure through unified `NetSqc` (Controller only on shared High)
@@ -1744,6 +1747,9 @@ async fn serve_peer(
                 .await
             {
                 Ok(0) => {
+                    if !dropping {
+                        dropping_since = Some(Instant::now());
+                    }
                     dropping = true;
                     backlog_drop_streak = backlog_drop_streak.saturating_add(1);
                     let idr_allowed = idr_arbiter_tx
@@ -1752,7 +1758,8 @@ async fn serve_peer(
                         .is_some_and(|mut a| {
                             a.request(qlink_media::idr::IdrReason::BacklogDrop, Instant::now())
                         });
-                    if idr_allowed {
+                    // Never starve recovery if `dropping` has already been active >250ms!
+                    if idr_allowed || last_backlog_idr.elapsed() >= Duration::from_millis(300) {
                         last_backlog_idr = Instant::now();
                         video_idr.store(true, Ordering::Release);
                     }
@@ -1783,6 +1790,7 @@ async fn serve_peer(
                 }
                 Ok(_) => {
                     dropping = false;
+                    dropping_since = None;
                     backlog_drop_streak = 0;
                     sent_frames += 1;
                     if sent_frames == 1 || sent_frames % 120 == 0 {
@@ -3009,19 +3017,23 @@ async fn serve_peer(
                             viewer_dl_loss
                         };
                         // Distinguish wireless burst tail loss (`fec_unrec_1s <= 3` while downlink shard
-                        // loss < 5% and RTT queue < 40ms) from true capacity congestion: boost RS-FEC
-                        // parity floor (`0.16`) for 4s instead of halving bitrate down to 1 Mbps!
+                        // loss < 5% and RTT queue < 40ms) from true capacity congestion: maintain proactive
+                        // 0-RTT RS-FEC parity (`0.15` baseline on WAN/5G, `0.22` burst boost) so 2-shard
+                        // cellular microburst drops recover in 0ms without 200ms NACK/IDR gaps!
+                        let wan_base_fec = if !peer.path.route.is_lan()
+                            && (effective_rtt_ms >= 45.0 || base_dl_loss >= 1.2 || peer.path.hotspot_link)
+                        {
+                            0.15
+                        } else {
+                            0.0
+                        };
                         let raw_dl_loss = if base_dl_loss < 5.0 && rtt_queue_ms < 40.0 && fec_unrec_1s <= 3 {
                             if fec_unrec_1s > 0 {
-                                fec_boost_until = Some(now_telem + Duration::from_secs(4));
-                                peer.set_dynamic_fec_floor(0.16);
-                            } else if fec_boost_until.is_some_and(|u| now_telem >= u) {
+                                fec_boost_until = Some(now_telem + Duration::from_secs(6));
+                                peer.set_dynamic_fec_floor(0.22);
+                            } else if fec_boost_until.is_none_or(|u| now_telem >= u) {
                                 fec_boost_until = None;
-                                peer.set_dynamic_fec_floor(if peer.path.hotspot_link && !peer.path.route.is_lan() {
-                                    0.06
-                                } else {
-                                    0.0
-                                });
+                                peer.set_dynamic_fec_floor(wan_base_fec);
                             }
                             base_dl_loss
                         } else {
@@ -4614,14 +4626,13 @@ fn run_win_capture_encode_loop(
             } else {
                 // Manual quality tiers + Scene Intent truly differentiate resolution, QP, and FPS:
                 // - Smooth (<=7M / scale 75): scaled phone-fit
-                // - HD (<18M): 16-aligned phone-fit (1:1 phone pixels)
-                // - UHD (18M..27M): unlocks native Host 2K (up to 2560x1440) + minQP=10
+                // - HD (>=8M) & UHD (>=18M): unlocks native Host 2K (up to 2560x1440) so GPU skips blurry 0.81x downscale!
                 // - Original (>=28M) or OfficeText (>=8M): unlocks native Host 4K (up to 3840x2160) + minQP=8
                 let (eff_pmw, eff_pmh) = if br_now >= 28_000
                     || (intent == qlink_proto::control::QualityIntentMode::OfficeText && br_now >= 8_000)
                 {
                     (pmw.max(3840), pmh.max(2160))
-                } else if br_now >= 18_000 {
+                } else if br_now >= 8_000 {
                     (pmw.max(2560), pmh.max(1440))
                 } else {
                     (pmw, pmh)

@@ -215,6 +215,7 @@ struct ActivePtySession {
 struct ActiveSession {
     hub_ws_url: String,
     target_device_id: String,
+    raw_target_device_id: String,
     force_relay: bool,
     cmd_tx: mpsc::Sender<OutboundCmd>,
     motion: Arc<MotionCoalescer>,
@@ -656,6 +657,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
     let task_motion = motion.clone();
     let local_device_id = client.identity.device_id.clone();
     let hub_for_active = hub_ws_url.clone();
+    let raw_target_for_active = target_device_id.clone();
     let target_for_active = canonical_device_id(&target_device_id);
     let rt_handle = client.rt.handle().clone();
 
@@ -1376,6 +1378,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
         guard.replace(ActiveSession {
             hub_ws_url: hub_for_active,
             target_device_id: target_for_active,
+            raw_target_device_id: raw_target_for_active,
             force_relay,
             cmd_tx,
             motion,
@@ -1955,7 +1958,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             active.motion.clone(),
             sid,
             active.hub_ws_url.clone(),
-            active.target_device_id.clone(),
+            active.raw_target_device_id.clone(),
             active.force_relay,
             conn_opt,
             active.link_coord.clone(),
@@ -2677,6 +2680,8 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                                 "{cleanup}for /L %i in (1,1,120) do @echo QLINK_FLOOD_%i_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\r\n"
                             );
                             let w1 = term.write_input(flood_cmd.as_bytes()).await.is_ok();
+                            // Let cmd finish queuing flood command before injecting interactive Backspace+Enter test
+                            tokio::time::sleep(Duration::from_millis(250)).await;
                             // Send "echo QLINK_IME_XX" + 2 Backspaces + "OK\r\n" -> proves Backspace & Enter work in-order!
                             let ime_cmd = b"echo QLINK_IME_XX\x08\x08OK\r\n";
                             let w2 = term.write_input(ime_cmd).await.is_ok();
@@ -2684,7 +2689,8 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                             let mut flood_done = false;
                             let mut ime_ok = false;
                             let mut total_out_bytes = 0usize;
-                            let dl = Instant::now() + Duration::from_secs(8);
+                            let mut accum = String::new();
+                            let dl = Instant::now() + Duration::from_secs(10);
                             while Instant::now() < dl && !(flood_done && ime_ok) {
                                 let rem = dl.saturating_duration_since(Instant::now());
                                 match tokio::time::timeout(rem, term.recv_event()).await {
@@ -2692,8 +2698,15 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                                     | Ok(Ok(Some(qlink_tools::terminal::TerminalEvent::Scrollback(b)))) => {
                                         total_out_bytes += b.len();
                                         let s = String::from_utf8_lossy(&b);
-                                        if s.contains("QLINK_FLOOD_120") { flood_done = true; }
-                                        if s.contains("QLINK_IME_OK") { ime_ok = true; }
+                                        accum.push_str(&s);
+                                        if accum.len() > 32768 {
+                                            let drain_to = accum.len() - 16384;
+                                            let mut cut = drain_to;
+                                            while cut < accum.len() && !accum.is_char_boundary(cut) { cut += 1; }
+                                            accum.drain(..cut);
+                                        }
+                                        if accum.contains("QLINK_FLOOD_120") { flood_done = true; }
+                                        if accum.contains("QLINK_IME_OK") { ime_ok = true; }
                                     }
                                     _ => break,
                                 }

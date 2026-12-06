@@ -153,9 +153,9 @@ fn compute_backlog_limit(
 fn compute_keyframe_backlog_limit(route: RouteKind, hotspot_link: bool, limit: usize) -> usize {
     match route {
         RouteKind::LanDirect => 1024 * 1024,
-        RouteKind::RelayBackup => limit.saturating_mul(2).clamp(96 * 1024, 256 * 1024),
-        _ if hotspot_link => limit.saturating_mul(2).clamp(112 * 1024, 288 * 1024),
-        _ => limit.saturating_mul(3).clamp(160 * 1024, 384 * 1024),
+        RouteKind::RelayBackup => limit.saturating_mul(2).clamp(160 * 1024, 320 * 1024),
+        _ if hotspot_link => limit.saturating_mul(3).clamp(256 * 1024, 512 * 1024),
+        _ => limit.saturating_mul(4).clamp(320 * 1024, 640 * 1024),
     }
 }
 
