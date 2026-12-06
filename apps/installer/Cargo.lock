@@ -2743,7 +2743,7 @@ dependencies = [
 
 [[package]]
 name = "qlink-setup-stub"
-version = "1.1.11"
+version = "2.0.0"
 dependencies = [
  "qlink-sfx-common",
  "tauri-winres",
@@ -2751,7 +2751,7 @@ dependencies = [
 
 [[package]]
 name = "qlink-setup-ui"
-version = "1.1.11"
+version = "2.0.0"
 dependencies = [
  "directories",
  "qlink-sfx-common",
@@ -2764,7 +2764,7 @@ dependencies = [
 
 [[package]]
 name = "qlink-sfx-common"
-version = "1.1.11"
+version = "2.0.0"
 dependencies = [
  "flate2",
  "hex",
@@ -2776,7 +2776,7 @@ dependencies = [
 
 [[package]]
 name = "qlink-sfx-packer"
-version = "1.1.11"
+version = "2.0.0"
 dependencies = [
  "qlink-sfx-common",
  "serde_json",

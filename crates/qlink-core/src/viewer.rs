@@ -10,13 +10,16 @@ use crate::stream_io::{read_control, write_control};
 use anyhow::{anyhow, Result};
 use qlink_media::fec::{FecDecoder, ReconstructedFrame};
 use qlink_media::telemetry::SegmentedLatencyTracker;
+use qlink_net::cf_relay::{connect_cf_ws_relay, CfRelayHandle};
 use qlink_net::connector::{
-    gather_candidates_with_report, race_free_first_with_policy, RouteKind, WonPath,
+    gather_instant_candidates, race_free_first_with_trickle, spawn_trickle_gatherer, NatType,
+    RouteKind, TrickleUpdate, WonPath,
 };
 use qlink_net::identity::DeviceIdentity;
 use qlink_net::lan_discovery::DirectLanTarget;
 use qlink_net::migration::{
-    run_p2p_promotion_probe_burst, MigrationAction, PathMigrationConfig, PathMigrationController,
+    run_p2p_promotion_probe_burst, run_p2p_promotion_probe_burst_ex, stability_guard,
+    MigrationAction, PathMigrationConfig, PathMigrationController,
 };
 use qlink_net::mux::{
     bind_mux_socket, normalize_target, unwrap_v4_mapped, DemuxPacket, MuxHandle, PhysicalTarget,
@@ -24,8 +27,8 @@ use qlink_net::mux::{
 };
 use qlink_net::signaling::{connect_signaling, SignalClientEvent};
 use qlink_proto::control::{
-    AuthResponse, ControlMessage, ControlPayload, InputEvent, InputKind, RequestIdr, SwitchPath,
-    TelemetryFeedback,
+    AuthResponse, ControlMessage, ControlPayload, InputEvent, InputKind, PunchSync, RequestIdr,
+    SwitchPath, TelemetryFeedback,
 };
 use qlink_proto::media::{
     FastDiscreteInputDatagram, FastMouseDatagram, FastMouseRelDatagram, FastWheelDatagram,
@@ -83,6 +86,7 @@ pub struct ViewerSession {
     _endpoint: quinn::Endpoint,
     _mux: MuxHandle,
     _ws_pump: Option<tokio::task::AbortHandle>,
+    _cf_relay: Arc<Mutex<Option<CfRelayHandle>>>,
     _bg_promoter: Option<tokio::task::AbortHandle>,
     probe_rx: Arc<tokio::sync::Mutex<Option<mpsc::Receiver<DemuxPacket>>>>,
     probe_key: [u8; 32],
@@ -253,6 +257,7 @@ impl ViewerSession {
         if opts.force_relay && !allow_pure_relay {
             return Err(anyhow!("中转服务维护中，暂不可用"));
         }
+        let connect_started = Instant::now();
         let (sig_tx, mut sig_rx) = connect_signaling(&opts.hub_ws_url).await?;
         let (mux_sock, mux_handle, mut channels) = bind_mux_socket(0)?;
 
@@ -279,8 +284,7 @@ impl ViewerSession {
             None => "111.206.174.2:3478".parse().ok(),
         };
 
-        let cand_report =
-            gather_candidates_with_report(&mux_handle, &mut channels.stun_rx, stun_addr).await;
+        let (instant_candidates, local_ips) = gather_instant_candidates(mux_handle.local_addr().port());
 
         let mut probe_key = [0u8; 32];
         let mut sid_bytes = [0u8; 8];
@@ -301,6 +305,7 @@ impl ViewerSession {
             mux_handle.set_ws_relay(None);
         }
 
+        // Send instant LAN/IPv6 candidates immediately (0ms STUN/UPnP stall); STUN/UPnP trickle below.
         sig_tx
             .send(SignalEnvelope::wrap(SignalBody::ConnectRequest(
                 ConnectRequest {
@@ -309,27 +314,72 @@ impl ViewerSession {
                     viewer_device_id: identity.device_id.clone(),
                     viewer_public_key: identity.public_key_bytes().to_vec(),
                     assist_code_hash: String::new(),
-                    candidates: cand_report.candidates,
+                    candidates: instant_candidates.clone(),
                     probe_key: probe_key.to_vec(),
                     force_relay: opts.force_relay,
                     same_account: false,
                     relay_assist: relay_assist && !opts.force_relay,
-                    protocol_version: qlink_proto::control::QLINK_PROTOCOL_VERSION_V2,
+                    protocol_version: qlink_proto::control::QLINK_PROTOCOL_VERSION_V3,
                 },
             )))
             .await?;
 
-        // Wait for ConnectResponse from Hub / Host (forwarding any early WS relay packets!)
+        let local_addrs_for_punch: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(
+            instant_candidates.iter().map(|c| c.addr.clone()).collect(),
+        ));
+        let local_nat_hint = Arc::new(AtomicU32::new(0));
+        let local_trickle_abort = if !(is_loopback_hub && stun_addr.is_none()) {
+            let mut local_trickle_rx = spawn_trickle_gatherer(
+                mux_handle.clone(),
+                channels.stun_rx,
+                stun_addr,
+                local_ips,
+            );
+            let sig_trickle = sig_tx.clone();
+            let sid_trickle = session_id.clone();
+            let target_trickle = opts.target_device_id.clone();
+            let nat_slot = local_nat_hint.clone();
+            let punch_addrs = local_addrs_for_punch.clone();
+            Some(
+                tokio::spawn(async move {
+                    while let Some(upd) = local_trickle_rx.recv().await {
+                        if let Some(n) = upd.nat_hint {
+                            nat_slot.store(n.to_hint(), Ordering::Relaxed);
+                        }
+                        if let Ok(mut guard) = punch_addrs.lock() {
+                            for c in &upd.candidates {
+                                if !guard.contains(&c.addr) {
+                                    guard.push(c.addr.clone());
+                                }
+                            }
+                        }
+                        let proto = upd.into_proto(sid_trickle.clone(), target_trickle.clone());
+                        let _ = sig_trickle
+                            .send(SignalEnvelope::wrap(SignalBody::CandidateTrickle(proto)))
+                            .await;
+                    }
+                })
+                .abort_handle(),
+            )
+        } else {
+            None
+        };
+
+        let (remote_trickle_tx, remote_trickle_rx) = mpsc::channel::<TrickleUpdate>(64);
+
+        // Wait for ConnectResponse from Hub / Host (buffering early Trickle & WS relay packets!)
         let resp = tokio::time::timeout(Duration::from_secs(10), async {
             while let Some(evt) = sig_rx.recv().await {
                 match evt {
-                    SignalClientEvent::Message(env) => {
-                        if let Some(SignalBody::ConnectResponse(r)) = env.body {
-                            if r.session_id == session_id {
-                                return Ok(r);
-                            }
+                    SignalClientEvent::Message(env) => match env.body {
+                        Some(SignalBody::ConnectResponse(r)) if r.session_id == session_id => {
+                            return Ok(r);
                         }
-                    }
+                        Some(SignalBody::CandidateTrickle(t)) if t.session_id == session_id => {
+                            let _ = remote_trickle_tx.try_send(TrickleUpdate::from_proto(t));
+                        }
+                        _ => {}
+                    },
                     SignalClientEvent::WsRelayDatagram { session_id: sid, data } => {
                         if sid == session_id {
                             mux_handle.inject_ws_relay_datagram(data);
@@ -358,9 +408,11 @@ impl ViewerSession {
             return Err(anyhow!("不能远程控制本机设备"));
         }
 
-        // Pump incoming WS relay datagrams in background while QUIC & race run
+        // Pump incoming WS relay datagrams and live CandidateTrickle updates in background.
         let ws_mux = mux_handle.clone();
         let ws_sid = session_id.clone();
+        let seen_remote_direct = Arc::new(Mutex::new(Vec::<SocketAddr>::new()));
+        let ws_seen_direct = seen_remote_direct.clone();
         let ws_pump = tokio::spawn(async move {
             while let Some(evt) = sig_rx.recv().await {
                 match evt {
@@ -369,23 +421,105 @@ impl ViewerSession {
                             ws_mux.inject_ws_relay_datagram(data);
                         }
                     }
+                    SignalClientEvent::Message(env) => {
+                        if let Some(SignalBody::CandidateTrickle(t)) = env.body {
+                            if t.session_id == ws_sid {
+                                let upd = TrickleUpdate::from_proto(t);
+                                if let Ok(mut guard) = ws_seen_direct.lock() {
+                                    for c in &upd.candidates {
+                                        if c.kind_enum().is_free_direct_or_p2p() {
+                                            if let Ok(sa) = c.addr.parse::<SocketAddr>() {
+                                                if !guard.contains(&sa) {
+                                                    guard.push(sa);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let _ = remote_trickle_tx.try_send(upd);
+                            }
+                        }
+                    }
                     SignalClientEvent::Disconnected => break,
-                    SignalClientEvent::Message(_) => {}
                 }
             }
         });
 
-        // Run Free-First 4-Tier hole-punching race (UPnP + PRFLX + NAT-aware Birthday Attack + Relay-Assisted P2P + automatic WS Relay fallback)!
-        let effective_grace = if relay_assist && !opts.force_relay {
+        // P1: CF-First independent WS relay pre-dial (zero Aliyun data bandwidth; 900ms fast-fail -> Aliyun UDP).
+        let signal_ws_backup = allow_pure_relay.then(|| {
+            let mut sid16 = [0u8; 16];
+            sid16.copy_from_slice(session_id.as_bytes());
+            WsRelayRoute {
+                sig_tx: sig_tx.clone(),
+                session_id_16: sid16,
+                virtual_peer: RELAY_VIRTUAL_PEER_V4,
+            }
+        });
+        let cf_relay_slot: Arc<Mutex<Option<CfRelayHandle>>> = Arc::new(Mutex::new(None));
+        let mut cf_relay_connected = false;
+        let cf_relay_url = if allow_pure_relay {
+            resp.relay_grant
+                .as_ref()
+                .map(|g| g.relay_tls_addr.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        if let Some(ref cf_url) = cf_relay_url {
+            match connect_cf_ws_relay(
+                cf_url,
+                'v',
+                Duration::from_millis(900),
+                mux_handle.ws_inbound_sender(),
+            )
+            .await
+            {
+                Ok(cf_handle) => {
+                    let mut sid16 = [0u8; 16];
+                    sid16.copy_from_slice(session_id.as_bytes());
+                    mux_handle.set_ws_relay(Some(WsRelayRoute {
+                        sig_tx: cf_handle.sender.clone(),
+                        session_id_16: sid16,
+                        virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                    }));
+                    *cf_relay_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cf_handle);
+                    cf_relay_connected = true;
+                    tracing::info!("Armed CF-First independent WS relay (Aliyun UDP kept as backup)");
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "CF WS relay pre-dial failed; Aliyun UDP relay remains ready");
+                }
+            }
+        }
+
+        // Dual-mode fast-connect vs Plan-1 conservative downgrade (StabilityGuard):
+        let safe_mode_plan1 = stability_guard().is_safe_mode(&opts.target_device_id);
+        let effective_grace = if cf_relay_connected && !opts.force_relay {
+            if safe_mode_plan1 {
+                opts.p2p_grace.min(Duration::from_millis(800))
+            } else {
+                let cur_nat = NatType::from_hint(local_nat_hint.load(Ordering::Relaxed));
+                let no_v6_sym = cur_nat.is_symmetric() && !qlink_net::nic::local_has_public_v6();
+                if no_v6_sym {
+                    opts.p2p_grace.min(Duration::from_millis(180))
+                } else {
+                    opts.p2p_grace.min(Duration::from_millis(350))
+                }
+            }
+        } else if relay_assist && !opts.force_relay {
             opts.p2p_grace.max(Duration::from_millis(4500))
         } else {
             opts.p2p_grace
         };
-        let mut won = race_free_first_with_policy(
+        let signaling_ms = connect_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        let race_started = Instant::now();
+        let mut won = race_free_first_with_trickle(
             &mux_handle,
             &mut channels.probe_rx,
             probe_key,
             &resp.candidates,
+            Some(remote_trickle_rx),
+            Some(seen_remote_direct.clone()),
             if allow_pure_relay {
                 resp.relay_grant.as_ref()
             } else {
@@ -395,16 +529,30 @@ impl ViewerSession {
             relay_assist && !opts.force_relay,
             allow_pure_relay,
             effective_grace,
-            cand_report.nat_type,
+            local_nat_hint.clone(),
         )
         .await?;
+        let race_ms = race_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        if won.route == RouteKind::LanDirect {
+            if let Some(h) = local_trickle_abort {
+                h.abort();
+            }
+        }
+        let quic_started = Instant::now();
 
-        let remote_direct_candidates: Vec<SocketAddr> = resp
+        let mut remote_direct_candidates: Vec<SocketAddr> = resp
             .candidates
             .iter()
             .filter(|c| c.kind_enum().is_free_direct_or_p2p())
             .filter_map(|c| c.addr.parse::<SocketAddr>().ok())
             .collect();
+        if let Ok(guard) = seen_remote_direct.lock() {
+            for &sa in guard.iter() {
+                if !remote_direct_candidates.contains(&sa) {
+                    remote_direct_candidates.push(sa);
+                }
+            }
+        }
 
         // Keep answering Host's late PINGs DURING QUIC handshake so Host exits its race immediately
         // (zero handshake race stalls), then reclaim `probe_rx` cleanly for Phase 2.2 Relay -> P2P promotion!
@@ -433,12 +581,23 @@ impl ViewerSession {
                 .as_ref()
                 .is_some_and(|g| !g.session_token.is_empty())
                 || mux_handle.has_ws_relay());
+        let cf_ws_active_now = won.route == RouteKind::RelayBackup
+            && cf_relay_connected
+            && mux_handle.relay_route().is_none();
         let udp_relay_has_ws_backup =
             won.route == RouteKind::RelayBackup && mux_handle.relay_route().is_some() && mux_handle.has_ws_relay();
+        let has_aliyun_udp_backup = allow_pure_relay
+            && resp
+                .relay_grant
+                .as_ref()
+                .is_some_and(|g| !g.relay_udp_addr.trim().is_empty() && !g.session_token.is_empty());
         let first_timeout = if won.route != RouteKind::RelayBackup && has_relay_backup {
             // Fast 3.2s direct handshake timeout: if Windows Firewall or asymmetric NAT drops QUIC
             // after probe PONG, try alternate direct paths then hot-fallback to Relay!
             Duration::from_millis(3200)
+        } else if cf_ws_active_now && has_aliyun_udp_backup {
+            // Fast 1.8s CF WS QUIC timeout so Aliyun UDP fallback engages immediately if CF stalls!
+            Duration::from_millis(1800)
         } else if udp_relay_has_ws_backup {
             Duration::from_millis(3200)
         } else {
@@ -511,12 +670,70 @@ impl ViewerSession {
             Err(e) => Err(e),
         };
 
+        let mut cf_fallback_to_aliyun = false;
         let conn = match first_try {
             Ok(c) => {
                 if won.route != RouteKind::RelayBackup || mux_handle.relay_route().is_some() {
                     mux_handle.set_ws_relay(None);
+                    *cf_relay_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 }
                 c
+            }
+            Err(cf_err) if cf_ws_active_now && has_aliyun_udp_backup => {
+                cf_fallback_to_aliyun = true;
+                tracing::warn!(
+                    error = %cf_err,
+                    "CF WS Relay QUIC handshake stalled; failing over to Aliyun UDP Relay"
+                );
+                *cf_relay_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                mux_handle.set_ws_relay(signal_ws_backup.clone());
+                let mut armed_udp = false;
+                if let Some(ref grant) = resp.relay_grant {
+                    if let (Some(server_addr), Ok(token)) = (
+                        qlink_net::connector::resolve_relay_addr(&grant.relay_udp_addr).await,
+                        <[u8; 16]>::try_from(grant.session_token.as_slice()),
+                    ) {
+                        mux_handle.set_relay_route(Some(RelayRoute {
+                            server_addr,
+                            session_token: token,
+                            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                        }));
+                        for _ in 0..3 {
+                            let _ = mux_handle.register_with_relay(server_addr, token).await;
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        armed_udp = true;
+                    }
+                }
+                let relay_addr = normalize_target(mux_handle.local_addr(), RELAY_VIRTUAL_PEER_V4);
+                let udp_try = async {
+                    let connecting = endpoint.connect_with(client_cfg.clone(), relay_addr, "qlink.local")?;
+                    tokio::time::timeout(Duration::from_millis(3200), connecting)
+                        .await
+                        .map_err(|_| anyhow!("Aliyun UDP relay fallback timed out"))?
+                        .map_err(|e| anyhow!("Aliyun UDP relay fallback failed: {e}"))
+                }
+                .await;
+                match udp_try {
+                    Ok(c) => {
+                        if armed_udp {
+                            mux_handle.set_ws_relay(None);
+                        }
+                        c
+                    }
+                    Err(_) if armed_udp && mux_handle.has_ws_relay() => {
+                        mux_handle.set_relay_route(None);
+                        let connecting = endpoint.connect_with(client_cfg, relay_addr, "qlink.local")?;
+                        tokio::time::timeout(Duration::from_secs(6), connecting)
+                            .await
+                            .map_err(|_| anyhow!("Aliyun Signal WS relay fallback timed out"))??
+                    }
+                    Err(e) => {
+                        ws_pump.abort();
+                        ping_responder.abort();
+                        return Err(e);
+                    }
+                }
             }
             Err(udp_err) if udp_relay_has_ws_backup => {
                 tracing::warn!(
@@ -768,6 +985,7 @@ impl ViewerSession {
         // check or roaming event can silence a healthy link for 400-800 ms, and flipping to
         // Relay on that costs 100-300 ms of latency for the whole re-probe window.
         let dg_route_is_lan = won.route == RouteKind::LanDirect;
+        let dg_target_id = opts.target_device_id.clone();
         let net_metrics = Arc::new(Mutex::new(ViewerNetMetrics::default()));
         let dg_net_metrics = net_metrics.clone();
         let external_local_drops = Arc::new(AtomicU32::new(0));
@@ -786,8 +1004,12 @@ impl ViewerSession {
             }
             let mut decoder = FecDecoder::new();
             decoder.set_rtt_ms(dg_conn.rtt().as_secs_f64() * 1000.0);
-            let mut migration_ctrl = PathMigrationController::new(PathMigrationConfig::default());
-            if dg_route_is_lan {
+            let mut migration_ctrl = PathMigrationController::new(if safe_mode_plan1 {
+                PathMigrationConfig::safe_plan1()
+            } else {
+                PathMigrationConfig::default()
+            });
+            if dg_route_is_lan && !safe_mode_plan1 {
                 migration_ctrl.set_config(PathMigrationConfig::lan());
             }
             let mono_origin = Instant::now();
@@ -918,6 +1140,13 @@ impl ViewerSession {
                         let cur_rtt_ms = dg_conn.rtt().as_secs_f64() * 1000.0;
                         match migration_ctrl.evaluate_health_with_rtt(&dg_mux, cur_rtt_ms) {
                             MigrationAction::UnilateralRelayRescue { relay, epoch } => {
+                                if stability_guard().record_instability(&dg_target_id) {
+                                    migration_ctrl.set_config(PathMigrationConfig::safe_plan1());
+                                    tracing::warn!(
+                                        target = %dg_target_id,
+                                        "Repeated path oscillation/blackhole detected: downgraded peer to Plan-1 SafeMode"
+                                    );
+                                }
                                 tracing::warn!(
                                     epoch,
                                     relay = %relay.server_addr,
@@ -926,6 +1155,7 @@ impl ViewerSession {
                                 let _ = dg_mux.register_with_relay(relay.server_addr, relay.session_token).await;
                             }
                             MigrationAction::TriggerMakeBeforeBreakReconnect { silent_ms } => {
+                                stability_guard().record_instability(&dg_target_id);
                                 qlink_media::metrics::emit_decision_trace(
                                     qlink_media::metrics::ControllerSource::Reconnect,
                                     qlink_media::metrics::DecisionParam::ReconnectTriggered,
@@ -1072,10 +1302,56 @@ impl ViewerSession {
             "Viewer connected via E2EE QUIC"
         );
 
-        // Phase 2.2: Background Relay -> P2P Promotion Engine (`10s -> 30s -> 60s` exponential HMAC
-        // probes, 3 consecutive wins -> 200ms dual-send overlap + SwitchPath, zero stream interruption!).
-        // Strictly disabled when the user explicitly enabled Forced Relay (`opts.force_relay == true`),
-        // while keeping automatic relay fallback and Relay-Assisted P2P (`relay_assist`) promotable!
+        let quic_ms = quic_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        let total_ms = connect_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        let initial_route_tag = match won.route {
+            RouteKind::LanDirect => "lan",
+            RouteKind::Ipv6Direct => "ipv6",
+            RouteKind::Ipv4P2p => "ipv4_p2p",
+            RouteKind::RelayBackup => {
+                if mux_handle.relay_route().is_some() {
+                    "aliyun_udp"
+                } else if cf_relay_connected && !cf_fallback_to_aliyun {
+                    "cf_ws"
+                } else {
+                    "aliyun_ws"
+                }
+            }
+        }
+        .to_string();
+        let mode_tag = if opts.force_relay {
+            "force_relay"
+        } else if safe_mode_plan1 {
+            "safe_plan1"
+        } else {
+            "fast"
+        }
+        .to_string();
+        let local_nat_str = format!(
+            "{:?}",
+            NatType::from_hint(local_nat_hint.load(Ordering::Relaxed))
+        );
+        qlink_net::diag::report_connect_telemetry_async(
+            &opts.hub_ws_url,
+            qlink_net::diag::ConnectTelemetryReport {
+                platform: std::env::consts::OS.to_string(),
+                local_nat: local_nat_str.clone(),
+                remote_nat: "Unknown".to_string(),
+                mode: mode_tag.clone(),
+                initial_route: initial_route_tag.clone(),
+                final_route: initial_route_tag.clone(),
+                promoted_to_p2p: false,
+                cf_fallback_to_aliyun,
+                signaling_ms,
+                race_ms,
+                quic_ms,
+                total_ms,
+                success: true,
+                fail_reason: None,
+            },
+        );
+
+        // Phase 2.2 + P1: Coordinated Background Relay -> P2P Promotion Engine.
         let bg_promoter_handle = if !opts.force_relay
             && won.route == RouteKind::RelayBackup
             && !remote_direct_candidates.is_empty()
@@ -1084,23 +1360,55 @@ impl ViewerSession {
             let prom_rx_slot = probe_rx_slot.clone();
             let prom_ctrl_tx = out_tx.clone();
             let prom_cands = remote_direct_candidates.clone();
+            let prom_local_addrs = local_addrs_for_punch.clone();
+            let prom_cf_slot = cf_relay_slot.clone();
+            let prom_hub_url = opts.hub_ws_url.clone();
+            let prom_init_route = initial_route_tag.clone();
+            let prom_mode = mode_tag.clone();
+            let prom_local_nat = local_nat_str.clone();
             Some(
                 tokio::spawn(async move {
-                    let mut ctrl = PathMigrationController::new(PathMigrationConfig::default());
+                    let mut ctrl = PathMigrationController::new(if safe_mode_plan1 {
+                        PathMigrationConfig::safe_plan1()
+                    } else {
+                        PathMigrationConfig::default()
+                    });
+                    let mut round_id: u64 = 0;
                     loop {
-                        let wait = ctrl.next_probe_interval();
+                        let wait = if round_id == 0 && !safe_mode_plan1 {
+                            Duration::from_secs(1)
+                        } else {
+                            ctrl.next_probe_interval()
+                        };
                         tokio::time::sleep(wait).await;
+                        round_id = round_id.saturating_add(1);
+                        let fresh_addrs = prom_local_addrs
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        let _ = prom_ctrl_tx
+                            .send(ControlMessage {
+                                seq: 0,
+                                ts_ms: now_ms(),
+                                payload: Some(ControlPayload::PunchSync(PunchSync {
+                                    round_id,
+                                    allow_birthday: round_id <= 2,
+                                    fresh_addrs,
+                                })),
+                            })
+                            .await;
                         let mut guard = prom_rx_slot.lock().await;
                         let Some(rx) = guard.as_mut() else {
                             break;
                         };
-                        if let Some((peer_addr, epoch)) = run_p2p_promotion_probe_burst(
+                        if let Some((peer_addr, epoch)) = run_p2p_promotion_probe_burst_ex(
                             &prom_mux,
                             rx,
                             &probe_key,
                             &prom_cands,
                             &mut ctrl,
                             Duration::from_millis(250),
+                            round_id <= 2,
                         )
                         .await
                         {
@@ -1123,10 +1431,33 @@ impl ViewerSession {
                                 .await;
                             tracing::info!(
                                 epoch,
+                                round_id,
                                 peer = %peer_addr,
                                 overlap_ms,
-                                "Background Relay -> P2P hot promotion succeeded!"
+                                "Coordinated Background Relay -> P2P hot promotion succeeded!"
                             );
+                            qlink_net::diag::report_connect_telemetry_async(
+                                &prom_hub_url,
+                                qlink_net::diag::ConnectTelemetryReport {
+                                    platform: std::env::consts::OS.to_string(),
+                                    local_nat: prom_local_nat.clone(),
+                                    remote_nat: "Unknown".to_string(),
+                                    mode: prom_mode.clone(),
+                                    initial_route: prom_init_route.clone(),
+                                    final_route: if route_kind == 0 { "lan" } else { "ipv4_p2p" }.into(),
+                                    promoted_to_p2p: true,
+                                    cf_fallback_to_aliyun,
+                                    signaling_ms,
+                                    race_ms,
+                                    quic_ms,
+                                    total_ms,
+                                    success: true,
+                                    fail_reason: None,
+                                },
+                            );
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            prom_mux.set_ws_relay(None);
+                            *prom_cf_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             break;
                         }
                     }
@@ -1144,6 +1475,7 @@ impl ViewerSession {
             _endpoint: endpoint,
             _mux: mux_handle,
             _ws_pump: ws_pump_handle,
+            _cf_relay: cf_relay_slot,
             _bg_promoter: bg_promoter_handle,
             probe_rx: probe_rx_slot,
             probe_key,
@@ -1432,6 +1764,7 @@ impl ViewerSession {
             _endpoint: endpoint,
             _mux: mux_handle,
             _ws_pump: None,
+            _cf_relay: Arc::new(Mutex::new(None)),
             _bg_promoter: None,
             probe_rx: Arc::new(tokio::sync::Mutex::new(None)),
             probe_key: [0u8; 32],

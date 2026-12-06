@@ -13,11 +13,15 @@
 //!    (e.g. dual-network teardown or dead relay), signals the session to dial a fresh replacement
 //!    QUIC connection BEFORE closing the stalled one.
 
-use crate::connector::{build_probe, verify_probe};
+use crate::connector::{
+    build_probe, build_symmetric_prediction_ports, is_sane_probe_target, verify_probe,
+};
 use crate::mux::{DemuxPacket, MuxHandle, PhysicalTarget, RelayRoute};
 use rand::RngCore;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 pub const PROBE_KIND_PING: u8 = 0x01;
@@ -71,8 +75,84 @@ impl PathMigrationConfig {
             make_before_break_after: Duration::from_millis(3_000),
         }
     }
+    /// Conservative Plan-1 safeguard profile activated by `StabilityGuard` after oscillation or
+    /// repeated blackholes: higher promotion hysteresis (5 wins) and wider rescue window to stop flapping.
+    pub fn safe_plan1() -> Self {
+        Self {
+            probe_schedule: [
+                Duration::from_secs(15),
+                Duration::from_secs(30),
+                Duration::from_secs(60),
+            ],
+            required_consecutive_wins: 5,
+            dual_send_overlap: Duration::from_millis(250),
+            blackhole_rescue_after: Duration::from_millis(1_800),
+            make_before_break_after: Duration::from_millis(3_500),
+        }
+    }
 }
 
+/// Process-wide per-peer stability guard that automatically downgrades flapping/high-jitter peers
+/// from aggressive FastMode (Plan 2) to conservative SafeMode (Plan 1) for 10 minutes.
+#[derive(Default)]
+pub struct StabilityGuard {
+    inner: Mutex<HashMap<String, PeerStabilityEntry>>,
+}
+
+#[derive(Default)]
+struct PeerStabilityEntry {
+    events: VecDeque<Instant>,
+    safe_until: Option<Instant>,
+}
+
+const STABILITY_WINDOW: Duration = Duration::from_secs(60);
+const STABILITY_SAFE_TTL: Duration = Duration::from_secs(600);
+const STABILITY_TRIGGER_COUNT: usize = 2;
+
+impl StabilityGuard {
+    pub fn record_instability(&self, peer_key: &str) -> bool {
+        self.record_instability_at(peer_key, Instant::now())
+    }
+
+    pub fn record_instability_at(&self, peer_key: &str, now: Instant) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() > 256 && !guard.contains_key(peer_key) {
+            guard.retain(|_, e| e.safe_until.is_some_and(|u| u > now));
+        }
+        let entry = guard.entry(peer_key.to_string()).or_default();
+        while entry
+            .events
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) > STABILITY_WINDOW)
+        {
+            entry.events.pop_front();
+        }
+        entry.events.push_back(now);
+        if entry.events.len() >= STABILITY_TRIGGER_COUNT {
+            entry.safe_until = Some(now + STABILITY_SAFE_TTL);
+            return true;
+        }
+        entry.safe_until.is_some_and(|u| u > now)
+    }
+
+    pub fn is_safe_mode(&self, peer_key: &str) -> bool {
+        self.is_safe_mode_at(peer_key, Instant::now())
+    }
+
+    pub fn is_safe_mode_at(&self, peer_key: &str, now: Instant) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(peer_key)
+            .and_then(|e| e.safe_until)
+            .is_some_and(|u| u > now)
+    }
+}
+
+static GLOBAL_STABILITY_GUARD: OnceLock<StabilityGuard> = OnceLock::new();
+
+pub fn stability_guard() -> &'static StabilityGuard {
+    GLOBAL_STABILITY_GUARD.get_or_init(StabilityGuard::default)
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MigrationAction {
     None,
@@ -209,9 +289,10 @@ impl PathMigrationController {
     }
 }
 
-/// Runs a single fast 3-round authenticated HMAC probe burst against `candidates` over `mux`.
-/// If a candidate replies cleanly `wins_required` consecutive times, promotes `mux` via
-/// `switch_alias_with_dual_send` and returns `Some((peer_addr, epoch))`.
+/// Runs a single fast 3-round authenticated HMAC probe burst against `candidates` (plus bounded
+/// symmetric stride predictions when `include_predictions` is true) over `mux`.
+/// shortcut: live-session PunchSync probes via main mux + stride window without swapping the live
+/// QUIC socket; upgrade to secondary-path QUIC migration if random-sym-to-random-sym live promotion is needed.
 pub async fn run_p2p_promotion_probe_burst(
     mux: &MuxHandle,
     probe_rx: &mut mpsc::Receiver<DemuxPacket>,
@@ -220,15 +301,36 @@ pub async fn run_p2p_promotion_probe_burst(
     ctrl: &mut PathMigrationController,
     per_round_timeout: Duration,
 ) -> Option<(SocketAddr, u64)> {
+    run_p2p_promotion_probe_burst_ex(mux, probe_rx, probe_key, candidates, ctrl, per_round_timeout, false).await
+}
+
+pub async fn run_p2p_promotion_probe_burst_ex(
+    mux: &MuxHandle,
+    probe_rx: &mut mpsc::Receiver<DemuxPacket>,
+    probe_key: &[u8; 32],
+    candidates: &[SocketAddr],
+    ctrl: &mut PathMigrationController,
+    per_round_timeout: Duration,
+    include_predictions: bool,
+) -> Option<(SocketAddr, u64)> {
     if candidates.is_empty() {
         return None;
+    }
+    let mut probe_targets: Vec<SocketAddr> = candidates.to_vec();
+    if include_predictions {
+        let v4_cands: Vec<SocketAddr> = candidates.iter().copied().filter(|a| a.is_ipv4()).collect();
+        for pred in build_symmetric_prediction_ports(&v4_cands, None).into_iter().take(24) {
+            if !probe_targets.contains(&pred) {
+                probe_targets.push(pred);
+            }
+        }
     }
     let rounds = ctrl.config().required_consecutive_wins;
     for _ in 0..rounds {
         let mut nonce = [0u8; 8];
         rand::thread_rng().fill_bytes(&mut nonce);
         let ping = build_probe(PROBE_KIND_PING, nonce, probe_key);
-        for &cand in candidates {
+        for &cand in &probe_targets {
             let _ = mux.send_raw(&ping, cand).await;
         }
 
@@ -269,6 +371,42 @@ pub async fn run_p2p_promotion_probe_burst(
         }
     }
     None
+}
+
+/// Host-side coordinated background punch burst triggered by Viewer's `PunchSync` over QUIC.
+/// Opens outbound NAT pinholes on Host's live mux socket in lockstep with Viewer's promotion probe.
+pub async fn run_host_punch_sync_burst(
+    mux: MuxHandle,
+    probe_key: [u8; 32],
+    raw_addrs: Vec<String>,
+    include_predictions: bool,
+) {
+    let mut targets: Vec<SocketAddr> = raw_addrs
+        .into_iter()
+        .filter_map(|s| s.parse::<SocketAddr>().ok())
+        .filter(is_sane_probe_target)
+        .take(16)
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    if include_predictions {
+        let v4_cands: Vec<SocketAddr> = targets.iter().copied().filter(|a| a.is_ipv4()).collect();
+        for pred in build_symmetric_prediction_ports(&v4_cands, None).into_iter().take(24) {
+            if !targets.contains(&pred) {
+                targets.push(pred);
+            }
+        }
+    }
+    for _ in 0..4 {
+        let mut nonce = [0u8; 8];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let ping = build_probe(PROBE_KIND_PING, nonce, &probe_key);
+        for &cand in &targets {
+            let _ = mux.send_raw(&ping, cand).await;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
 }
 
 /// Passive responder task for Host/peer side: answers incoming HMAC-authenticated `PROBE_KIND_PING`
@@ -403,5 +541,16 @@ mod tests {
         assert_eq!(ctrl.config().blackhole_rescue_after, Duration::from_millis(1_200));
         // The new cadence restarts from the first entry.
         assert_eq!(ctrl.next_probe_interval(), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn stability_guard_downgrades_to_plan1_after_two_instabilities_and_expires() {
+        let g = StabilityGuard::default();
+        let t0 = Instant::now();
+        assert!(!g.is_safe_mode_at("QL-PEER-1", t0));
+        assert!(!g.record_instability_at("QL-PEER-1", t0));
+        assert!(g.record_instability_at("QL-PEER-1", t0 + Duration::from_secs(10)));
+        assert!(g.is_safe_mode_at("QL-PEER-1", t0 + Duration::from_secs(11)));
+        assert!(!g.is_safe_mode_at("QL-PEER-1", t0 + Duration::from_secs(620)));
     }
 }

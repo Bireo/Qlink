@@ -288,3 +288,126 @@ fn build_verdict(
 
     (verdict, recs)
 }
+
+/// Anonymous connection telemetry summary reported asynchronously to `qlink-hub` (`/api/telemetry/connect`).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct ConnectTelemetryReport {
+    pub platform: String,
+    pub local_nat: String,
+    pub remote_nat: String,
+    pub mode: String,
+    pub initial_route: String,
+    pub final_route: String,
+    pub promoted_to_p2p: bool,
+    pub cf_fallback_to_aliyun: bool,
+    pub signaling_ms: u32,
+    pub race_ms: u32,
+    pub quic_ms: u32,
+    pub total_ms: u32,
+    pub success: bool,
+    pub fail_reason: Option<String>,
+}
+
+/// Maps `ws(s)://host[:port]/.../ws` -> `(is_tls, host, port, "/.../api/telemetry/connect")`.
+pub fn parse_telemetry_endpoint(hub_ws_url: &str) -> Option<(bool, String, u16, String)> {
+    let trimmed = hub_ws_url.trim();
+    let (is_tls, rest) = if let Some(r) = trimmed.strip_prefix("wss://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("ws://") {
+        (false, r)
+    } else {
+        return None;
+    };
+    let (authority, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        let end = stripped.find(']')?;
+        let h = &stripped[..end];
+        let p = stripped[end + 1..]
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(if is_tls { 443 } else { 80 });
+        (h.to_string(), p)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let p = p_str.parse::<u16>().ok()?;
+        (h.to_string(), p)
+    } else {
+        (authority.to_string(), if is_tls { 443 } else { 80 })
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let clean_path = raw_path.split('?').next().unwrap_or("");
+    let prefix = clean_path.trim_end_matches("/ws").trim_end_matches('/');
+    let path = format!("{prefix}/api/telemetry/connect");
+    Some((is_tls, host, port, path))
+}
+
+/// Fire-and-forget POST of anonymous connection telemetry (2s hard cap, errors silently ignored).
+pub fn report_connect_telemetry_async(hub_ws_url: &str, report: ConnectTelemetryReport) {
+    let Some((is_tls, host, port, path)) = parse_telemetry_endpoint(hub_ws_url) else {
+        return;
+    };
+    let Ok(body) = serde_json::to_vec(&report) else {
+        return;
+    };
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(2), async move {
+            use tokio::io::AsyncWriteExt;
+            let host_header = if (is_tls && port == 443) || (!is_tls && port == 80) {
+                host.clone()
+            } else {
+                format!("{host}:{port}")
+            };
+            let mut req = format!(
+                "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(&body);
+            let Ok(tcp) = tokio::net::TcpStream::connect((host.as_str(), port)).await else {
+                return;
+            };
+            if is_tls {
+                let _ = rustls::crypto::ring::default_provider().install_default();
+                let mut roots = rustls::RootCertStore::empty();
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                let cfg = rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+                let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg));
+                let Ok(sni) = rustls::pki_types::ServerName::try_from(host.clone()) else {
+                    return;
+                };
+                if let Ok(mut tls) = connector.connect(sni, tcp).await {
+                    let _ = tls.write_all(&req).await;
+                    let _ = tls.shutdown().await;
+                }
+            } else {
+                let mut tcp = tcp;
+                let _ = tcp.write_all(&req).await;
+                let _ = tcp.shutdown().await;
+            }
+        })
+        .await;
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_ws_signaling_urls_to_telemetry_http_endpoint() {
+        assert_eq!(
+            parse_telemetry_endpoint("wss://hub.qlinkapp.top/ws"),
+            Some((true, "hub.qlinkapp.top".into(), 443, "/api/telemetry/connect".into()))
+        );
+        assert_eq!(
+            parse_telemetry_endpoint("ws://127.0.0.1:9000/api/qlink/ws"),
+            Some((false, "127.0.0.1".into(), 9000, "/api/qlink/api/telemetry/connect".into()))
+        );
+    }
+}

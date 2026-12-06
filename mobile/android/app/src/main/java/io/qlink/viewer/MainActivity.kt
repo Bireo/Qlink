@@ -3823,7 +3823,7 @@ private fun ProfileTab(
         runCatching {
             @Suppress("DEPRECATION")
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull().orEmpty().ifBlank { "1.1.11" }
+        }.getOrNull().orEmpty().ifBlank { "2.0.0" }
     }
     val prefQualityLabel = when (prefQualityIdx) {
         1 -> "流畅"

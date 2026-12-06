@@ -6,6 +6,7 @@
 //! - 4-Tier Free-First connectivity engine (LAN -> IPv6 -> IPv4 P2P -> Relay Backup)
 //! - Proxy-bypassing WebSocket signaling client with half-open watchdog
 
+pub mod cf_relay;
 pub mod connector;
 pub mod diag;
 pub mod identity;

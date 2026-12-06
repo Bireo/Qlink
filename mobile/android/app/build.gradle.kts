@@ -12,8 +12,8 @@ android {
         applicationId = "io.qlink.viewer"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10111
-        versionName = "1.1.11"
+        versionCode = 20000
+        versionName = "2.0.0"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }

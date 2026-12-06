@@ -1,8 +1,9 @@
 use prost::Message;
 
-/// Qlink v2.0 clean-break protocol version and minimum supported peer/client version.
+/// Qlink protocol versions and minimum supported peer/client version.
 pub const QLINK_PROTOCOL_VERSION_V2: u32 = 2;
-pub const MIN_SUPPORTED_PROTOCOL_VERSION: u32 = 2;
+pub const QLINK_PROTOCOL_VERSION_V3: u32 = 3;
+pub const MIN_SUPPORTED_PROTOCOL_VERSION: u32 = 3;
 /// Separated 3-domain telemetry schema (transport_loss / fec_unrecoverable / local_drop).
 pub const TELEMETRY_SCHEMA_V2: u32 = 2;
 
@@ -682,6 +683,18 @@ pub struct CapabilityGrantUpdate {
     pub reason: String,
 }
 
+/// v3.0 coordinated background P2P punch trigger sent over an active Relay QUIC control stream.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct PunchSync {
+    #[prost(uint64, tag = "1")]
+    pub round_id: u64,
+    #[prost(bool, tag = "2")]
+    pub allow_birthday: bool,
+    /// Fresh `"ip:port"` candidates discovered after initial connect (optional).
+    #[prost(string, repeated, tag = "3")]
+    pub fresh_addrs: Vec<String>,
+}
+
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum ControlPayload {
     #[prost(message, tag = "10")]
@@ -728,6 +741,8 @@ pub enum ControlPayload {
     QualityIntent(QualityIntent),
     #[prost(message, tag = "31")]
     BindBulk(BindBulk),
+    #[prost(message, tag = "32")]
+    PunchSync(PunchSync),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -736,7 +751,7 @@ pub struct ControlMessage {
     pub seq: u64,
     #[prost(uint64, tag = "2")]
     pub ts_ms: u64,
-    #[prost(oneof = "ControlPayload", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31")]
+    #[prost(oneof = "ControlPayload", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32")]
     pub payload: Option<ControlPayload>,
 }
 

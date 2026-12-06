@@ -9,7 +9,7 @@
   - Shows current security status.
 #>
 param(
-  [ValidateSet("status", "gen-ddtk", "cf-admin", "cf-turnstile", "cf-deploy")]
+  [ValidateSet("status", "gen-ddtk", "cf-admin", "cf-turnstile", "cf-relay", "cf-deploy")]
   [string]$Action = "status"
 )
 
@@ -56,6 +56,13 @@ switch ($Action) {
     try {
       Write-Host "Setting Cloudflare Worker secret: TURNSTILE_SECRET_KEY" -ForegroundColor Yellow
       npx --yes wrangler secret put TURNSTILE_SECRET_KEY
+    } finally { Pop-Location }
+  }
+  "cf-relay" {
+    Push-Location $cfDir
+    try {
+      Write-Host "Setting Cloudflare Worker secret: QLINK_CF_RELAY_HMAC_SECRET (must match Aliyun /etc/qlink/hub.env)" -ForegroundColor Yellow
+      npx --yes wrangler secret put QLINK_CF_RELAY_HMAC_SECRET
     } finally { Pop-Location }
   }
   "cf-deploy" {

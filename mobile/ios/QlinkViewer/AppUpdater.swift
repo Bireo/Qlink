@@ -162,7 +162,7 @@ final class AppUpdateManager: ObservableObject {
     var currentVersion: String {
         let v = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return v.isEmpty ? "1.1.11" : v
+        return v.isEmpty ? "2.0.0" : v
     }
 
     func resolvedIpaURL(for manifest: UpdateManifest? = nil, hubHttp: String? = nil) -> URL? {

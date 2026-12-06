@@ -197,6 +197,74 @@ impl NatType {
     pub fn is_easy(self) -> bool {
         matches!(self, Self::OpenInternet | Self::Cone)
     }
+
+    pub fn to_hint(self) -> u32 {
+        match self {
+            Self::Unknown => 0,
+            Self::OpenInternet => 1,
+            Self::Cone => 2,
+            Self::Symmetric { stride: None } => 3,
+            Self::Symmetric { stride: Some(d) } => {
+                if (1..=64).contains(&d) {
+                    (d + 3) as u32
+                } else {
+                    3
+                }
+            }
+            Self::UdpBlocked => 255,
+        }
+    }
+
+    pub fn from_hint(v: u32) -> Self {
+        match v {
+            1 => Self::OpenInternet,
+            2 => Self::Cone,
+            3 => Self::Symmetric { stride: None },
+            4..=67 => Self::Symmetric {
+                stride: Some((v - 3) as i32),
+            },
+            255 => Self::UdpBlocked,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Incremental candidate/NAT update produced by `spawn_trickle_gatherer` or received over signaling.
+#[derive(Clone, Debug, Default)]
+pub struct TrickleUpdate {
+    pub candidates: Vec<Candidate>,
+    pub nat_hint: Option<NatType>,
+    pub end_of_candidates: bool,
+}
+
+impl TrickleUpdate {
+    pub fn from_proto(t: qlink_proto::signaling::CandidateTrickle) -> Self {
+        let mut cands = t.candidates;
+        if let Some(single) = t.candidate {
+            cands.push(single);
+        }
+        let nat_hint = (t.nat_hint != 0).then(|| NatType::from_hint(t.nat_hint));
+        Self {
+            candidates: cands,
+            nat_hint,
+            end_of_candidates: t.end_of_candidates,
+        }
+    }
+
+    pub fn into_proto(
+        self,
+        session_id: String,
+        to_device_id: String,
+    ) -> qlink_proto::signaling::CandidateTrickle {
+        qlink_proto::signaling::CandidateTrickle {
+            session_id,
+            to_device_id,
+            candidate: None,
+            candidates: self.candidates,
+            end_of_candidates: self.end_of_candidates,
+            nat_hint: self.nat_hint.map_or(0, NatType::to_hint),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -291,6 +359,82 @@ const STUN_POOL_CACHE_TTL: Duration = Duration::from_secs(600);
 
 type StunPoolCacheEntry = (Instant, Vec<String>, Vec<SocketAddr>);
 static STUN_POOL_CACHE: std::sync::Mutex<Option<StunPoolCacheEntry>> = std::sync::Mutex::new(None);
+
+#[derive(Clone, Debug)]
+struct StunNodeScore {
+    ewma_rtt_ms: f64,
+    consecutive_timeouts: u32,
+    updated_at: Instant,
+}
+
+static STUN_SCOREBOARD: std::sync::OnceLock<std::sync::Mutex<HashMap<SocketAddr, StunNodeScore>>> =
+    std::sync::OnceLock::new();
+
+fn stun_scoreboard() -> &'static std::sync::Mutex<HashMap<SocketAddr, StunNodeScore>> {
+    STUN_SCOREBOARD.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub fn record_stun_rtt(server: SocketAddr, rtt_ms: f64) {
+    if !rtt_ms.is_finite() || rtt_ms < 0.0 {
+        return;
+    }
+    let now = Instant::now();
+    let mut map = stun_scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(server)
+        .and_modify(|s| {
+            s.ewma_rtt_ms = s.ewma_rtt_ms * 0.7 + rtt_ms * 0.3;
+            s.consecutive_timeouts = 0;
+            s.updated_at = now;
+        })
+        .or_insert(StunNodeScore {
+            ewma_rtt_ms: rtt_ms,
+            consecutive_timeouts: 0,
+            updated_at: now,
+        });
+}
+
+pub fn record_stun_timeout(server: SocketAddr) {
+    let now = Instant::now();
+    let mut map = stun_scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(server)
+        .and_modify(|s| {
+            s.consecutive_timeouts = s.consecutive_timeouts.saturating_add(1).min(10);
+            s.updated_at = now;
+        })
+        .or_insert(StunNodeScore {
+            ewma_rtt_ms: 500.0,
+            consecutive_timeouts: 1,
+            updated_at: now,
+        });
+}
+
+/// Ranks STUN endpoints by `(decayed_timeouts, ewma_rtt_ms)` so the fastest healthy nodes lead round 0.
+pub fn rank_stun_servers(servers: &[SocketAddr]) -> Vec<SocketAddr> {
+    let now = Instant::now();
+    let map = stun_scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+    let mut indexed: Vec<(usize, SocketAddr, u32, f64)> = servers
+        .iter()
+        .enumerate()
+        .map(|(idx, &srv)| {
+            if let Some(s) = map.get(&srv) {
+                let decayed = if now.saturating_duration_since(s.updated_at) > Duration::from_secs(600) {
+                    0
+                } else {
+                    s.consecutive_timeouts
+                };
+                (idx, srv, decayed, s.ewma_rtt_ms)
+            } else {
+                (idx, srv, 0, 120.0)
+            }
+        })
+        .collect();
+    indexed.sort_by(|a, b| {
+        a.2.cmp(&b.2)
+            .then_with(|| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    indexed.into_iter().map(|(_, srv, _, _)| srv).collect()
+}
 
 fn cached_stun_pool(extra_hosts: &[&str], now: Instant) -> Option<Vec<SocketAddr>> {
     let guard = STUN_POOL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -452,8 +596,9 @@ pub async fn stun_discover_detailed(
         };
     }
 
-    let mut tx_ids: Vec<([u8; 12], SocketAddr, Instant)> = Vec::with_capacity(stun_servers.len());
-    for &srv in stun_servers {
+    let ranked = rank_stun_servers(stun_servers);
+    let mut tx_ids: Vec<([u8; 12], SocketAddr, Instant)> = Vec::with_capacity(ranked.len());
+    for &srv in &ranked {
         let mut tx = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut tx);
         tx_ids.push((tx, srv, Instant::now()));
@@ -493,12 +638,15 @@ pub async fn stun_discover_detailed(
             _ = retry.tick() => {
                 if rounds < 3 {
                     let now = Instant::now();
-                    for (tx, srv, sent_at) in &mut tx_ids {
+                    for (idx, (tx, srv, sent_at)) in tx_ids.iter_mut().enumerate() {
+                        if rounds == 0 && idx >= 4 {
+                            continue;
+                        }
                         if replied_v4_servers.contains(&srv.ip()) {
                             continue;
                         }
                         let req = stun::build_binding_request(*tx);
-                        if mux.send_raw(&req, *srv).await.is_ok() && rounds == 0 {
+                        if mux.send_raw(&req, *srv).await.is_ok() && (rounds == 0 || (rounds == 1 && idx >= 4)) {
                             *sent_at = now;
                         }
                     }
@@ -510,6 +658,7 @@ pub async fn stun_discover_detailed(
                 if let Some((resp_tx, mapped)) = stun::parse_binding_response(&pkt.data) {
                     if let Some((_, srv, sent_at)) = tx_ids.iter().find(|(t, _, _)| *t == resp_tx) {
                         let rtt_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
+                        record_stun_rtt(*srv, rtt_ms);
                         if !found.contains(&mapped) {
                             found.push(mapped);
                         }
@@ -535,6 +684,14 @@ pub async fn stun_discover_detailed(
         }
     }
 
+    if rounds > 0 {
+        for (idx, (_, srv, _)) in tx_ids.iter().enumerate() {
+            let was_sent = idx < 4 || rounds > 1;
+            if was_sent && !observations.iter().any(|o| o.server == *srv) {
+                record_stun_timeout(*srv);
+            }
+        }
+    }
     let nat_type = classify_nat_type(local_ips, &observations);
     StunReport {
         nat_type,
@@ -566,6 +723,183 @@ pub async fn stun_discover(
         .await
         .into_iter()
         .next()
+}
+
+/// Synchronously gathers zero-latency local candidates (LAN IPv4/IPv6, Public IPv6, opt-in overlay)
+/// so ConnectRequest / ConnectResponse can be sent immediately without waiting for STUN/UPnP.
+pub fn gather_instant_candidates(local_port: u16) -> (Vec<Candidate>, Vec<IpAddr>) {
+    let mut list = nic::gather_physical_candidates(local_port);
+    let local_ips: Vec<IpAddr> = list
+        .iter()
+        .filter_map(|c| c.addr.parse::<SocketAddr>().ok().map(|sa| sa.ip()))
+        .collect();
+    let overlay_policy = nic::OverlayNicPolicy::from_env();
+    for c in nic::gather_overlay_candidates(local_port, &overlay_policy) {
+        if !list.iter().any(|existing| existing.addr == c.addr) {
+            list.push(c);
+        }
+    }
+    list.sort_by(|a, b| b.priority.cmp(&a.priority));
+    (list, local_ips)
+}
+
+/// Runs STUN + UPnP IGD concurrently in the background and streams candidates as soon as each
+/// responds (true RFC 8838 Trickle), eliminating 650-950ms serial gathering stalls on both peers.
+pub fn spawn_trickle_gatherer(
+    mux: MuxHandle,
+    mut stun_rx: mpsc::Receiver<DemuxPacket>,
+    stun_server: Option<SocketAddr>,
+    local_ips: Vec<IpAddr>,
+) -> mpsc::Receiver<TrickleUpdate> {
+    let (tx, rx) = mpsc::channel::<TrickleUpdate>(16);
+    tokio::spawn(async move {
+        let local_port = mux.local_addr().port();
+        let is_loopback_stun = stun_server.is_some_and(|sa| sa.ip().is_loopback());
+
+        // Spawn UPnP IGD in parallel so its 650ms timeout never blocks STUN replies.
+        let upnp_tx = tx.clone();
+        let upnp_handle = tokio::spawn(async move {
+            if is_loopback_stun {
+                return;
+            }
+            if let Some(m) =
+                upnp::discover_and_map_udp(local_port, 600, Duration::from_millis(650)).await
+            {
+                let _ = upnp_tx
+                    .send(TrickleUpdate {
+                        candidates: vec![Candidate::new(
+                            CandidateKind::UpnpV4,
+                            m.external_addr.to_string(),
+                        )],
+                        nat_hint: None,
+                        end_of_candidates: false,
+                    })
+                    .await;
+            }
+        });
+
+        let servers = if is_loopback_stun {
+            stun_server.into_iter().collect::<Vec<_>>()
+        } else {
+            rank_stun_servers(&resolve_stun_pool(stun_server, DEFAULT_PUBLIC_STUN_HOSTS).await)
+        };
+
+        let mut nat_type = NatType::Unknown;
+        if !servers.is_empty() {
+            let mut tx_ids: Vec<([u8; 12], SocketAddr, Instant)> =
+                Vec::with_capacity(servers.len());
+            for &srv in &servers {
+                let mut tid = [0u8; 12];
+                rand::thread_rng().fill_bytes(&mut tid);
+                tx_ids.push((tid, srv, Instant::now()));
+            }
+            let distinct_v4 = servers
+                .iter()
+                .filter(|s| s.is_ipv4())
+                .map(|s| s.ip())
+                .collect::<HashSet<_>>()
+                .len();
+            let want_v4 = distinct_v4.min(2);
+            let mut emitted: HashSet<SocketAddr> = HashSet::new();
+            let mut observations: Vec<StunObservation> = Vec::new();
+            let mut replied_v4: HashSet<IpAddr> = HashSet::new();
+            let mut first_v4_at: Option<tokio::time::Instant> = None;
+            let mut enough_v4_at: Option<tokio::time::Instant> = None;
+            let hard_deadline = tokio::time::Instant::now() + Duration::from_millis(950);
+            let mut retry = tokio::time::interval(Duration::from_millis(220));
+            let mut rounds = 0u8;
+
+            loop {
+                let mut deadline = hard_deadline;
+                if let Some(t) = enough_v4_at {
+                    deadline = deadline.min(t + Duration::from_millis(40));
+                } else if let Some(t) = first_v4_at {
+                    deadline = deadline.min(t + Duration::from_millis(220));
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    _ = retry.tick() => {
+                        if rounds < 3 {
+                            let now = Instant::now();
+                            for (idx, (tid, srv, sent_at)) in tx_ids.iter_mut().enumerate() {
+                                if rounds == 0 && idx >= 4 {
+                                    continue;
+                                }
+                                if replied_v4.contains(&srv.ip()) {
+                                    continue;
+                                }
+                                let req = stun::build_binding_request(*tid);
+                                if mux.send_raw(&req, *srv).await.is_ok() && (rounds == 0 || (rounds == 1 && idx >= 4)) {
+                                    *sent_at = now;
+                                }
+                            }
+                            rounds += 1;
+                        }
+                    }
+                    pkt = stun_rx.recv() => {
+                        let Some(pkt) = pkt else { break };
+                        let Some((resp_tx, mapped)) = stun::parse_binding_response(&pkt.data) else {
+                            continue;
+                        };
+                        let Some((_, srv, sent_at)) = tx_ids.iter().find(|(t, _, _)| *t == resp_tx) else {
+                            continue;
+                        };
+                        let rtt_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
+                        record_stun_rtt(*srv, rtt_ms);
+                        if !observations.iter().any(|o| o.server == *srv && o.mapped == mapped) {
+                            observations.push(StunObservation { server: *srv, mapped, rtt_ms });
+                        }
+                        if emitted.insert(mapped) {
+                            let kind = match mapped {
+                                SocketAddr::V4(_) => CandidateKind::SrflxV4,
+                                SocketAddr::V6(_) => CandidateKind::PublicV6,
+                            };
+                            let _ = tx.send(TrickleUpdate {
+                                candidates: vec![Candidate::new(kind, mapped.to_string())],
+                                nat_hint: None,
+                                end_of_candidates: false,
+                            }).await;
+                        }
+                        if mapped.is_ipv4() {
+                            replied_v4.insert(srv.ip());
+                            if first_v4_at.is_none() {
+                                first_v4_at = Some(tokio::time::Instant::now());
+                            }
+                            if replied_v4.len() >= want_v4 && enough_v4_at.is_none() {
+                                enough_v4_at = Some(tokio::time::Instant::now());
+                            }
+                        }
+                    }
+                }
+            }
+            if rounds > 0 {
+                for (idx, (_, srv, _)) in tx_ids.iter().enumerate() {
+                    let was_sent = idx < 4 || rounds > 1;
+                    if was_sent && !observations.iter().any(|o| o.server == *srv) {
+                        record_stun_timeout(*srv);
+                    }
+                }
+            }
+            nat_type = classify_nat_type(&local_ips, &observations);
+            let _ = tx
+                .send(TrickleUpdate {
+                    candidates: Vec::new(),
+                    nat_hint: Some(nat_type),
+                    end_of_candidates: false,
+                })
+                .await;
+        }
+
+        let _ = upnp_handle.await;
+        let _ = tx
+            .send(TrickleUpdate {
+                candidates: Vec::new(),
+                nat_hint: Some(nat_type),
+                end_of_candidates: true,
+            })
+            .await;
+    });
+    rx
 }
 
 /// Gathers physical NIC candidates (Tier 0 LAN + Tier 1 Public IPv6), parallel UPnP IGD mapping
@@ -986,12 +1320,47 @@ pub async fn race_free_first_with_policy(
     p2p_grace: Duration,
     local_nat: NatType,
 ) -> Result<WonPath> {
+    let local_nat_atomic = Arc::new(std::sync::atomic::AtomicU32::new(local_nat.to_hint()));
+    race_free_first_with_trickle(
+        mux,
+        probe_rx,
+        probe_key,
+        remote_candidates,
+        None,
+        None,
+        relay_grant,
+        force_relay,
+        relay_assist,
+        allow_pure_relay,
+        p2p_grace,
+        local_nat_atomic,
+    )
+    .await
+}
+
+/// Runs the 4-tier Free-First race with live bidirectional Trickle candidate injection.
+/// Newly trickled candidates are probed immediately upon arrival (0ms wait for next tick),
+/// and symmetric NAT stride / birthday-attack schedules adapt dynamically as `SrflxV4` or
+/// `nat_hint` updates stream in.
+#[allow(clippy::too_many_arguments)]
+pub async fn race_free_first_with_trickle(
+    mux: &MuxHandle,
+    probe_rx: &mut mpsc::Receiver<DemuxPacket>,
+    probe_key: [u8; 32],
+    remote_candidates: &[Candidate],
+    mut trickle_rx: Option<mpsc::Receiver<TrickleUpdate>>,
+    seen_direct_out: Option<Arc<std::sync::Mutex<Vec<SocketAddr>>>>,
+    relay_grant: Option<&RelayGrant>,
+    force_relay: bool,
+    relay_assist: bool,
+    allow_pure_relay: bool,
+    p2p_grace: Duration,
+    local_nat_hint: Arc<std::sync::atomic::AtomicU32>,
+) -> Result<WonPath> {
     if force_relay && !allow_pure_relay {
         return Err(anyhow!("中转服务维护中，暂不可用"));
     }
-    // Phone-hotspot / cellular-uplink awareness (no IPv6 on most hotspots, carrier CGNAT is usually Symmetric):
-    // - local side: a physical NIC sits inside a known phone-hotspot subnet
-    // - remote side: peer advertised a LAN candidate inside a known phone-hotspot subnet
+    let read_local_nat = || NatType::from_hint(local_nat_hint.load(std::sync::atomic::Ordering::Relaxed));
     let local_hotspot = nic::local_on_phone_hotspot();
     let remote_hotspot = remote_candidates.iter().any(|c| {
         c.kind_enum() == CandidateKind::LanV4
@@ -1002,13 +1371,8 @@ pub async fn race_free_first_with_policy(
     });
     let hotspot_link = local_hotspot || remote_hotspot;
     let local_no_v6 = !nic::local_has_public_v6();
-    // Classified-Cone/OpenInternet is trusted even on hotspot; anything else on a v6-less hotspot is
-    // treated as likely carrier-grade Symmetric NAT and punched aggressively from the first ticks.
-    let aggressive_cgnat = local_hotspot && local_no_v6 && !local_nat.is_easy();
 
     if !force_relay {
-        // Relay-Assisted P2P Mode: keep P2P acceleration active; only pre-warm UDP relay when
-        // pure server relay is allowed by server policy.
         if relay_assist && allow_pure_relay {
             if let Some(grant) = relay_grant {
                 if let (Some(server_addr), Ok(token)) = (
@@ -1027,9 +1391,6 @@ pub async fn race_free_first_with_policy(
             }
         }
 
-        // Parse remote free candidates sorted by priority descending (LAN -> IPv6 -> UPnP -> STUN -> Overlay).
-        // Untrusted remote input: sanitize (drop port 0 / multicast / unspecified / broadcast) and cap count
-        // so a malicious ConnectRequest can never turn this Host into a UDP reflection/spray cannon.
         let mut targets: Vec<(CandidateKind, SocketAddr, u32)> = remote_candidates
             .iter()
             .filter(|c| c.kind_enum().is_free_direct_or_p2p())
@@ -1050,18 +1411,14 @@ pub async fn race_free_first_with_policy(
             .take(MAX_REMOTE_CANDIDATES)
             .collect();
 
-        if !targets.is_empty() {
-        // Phone Hotspot Direct Boost:
-        // Punch directly to `(physical_gateway_ip, peer_udp_port)` for <1ms hotspot direct link.
-        let peer_ports: Vec<u16> = {
-            let mut ps = Vec::new();
-            for &(_, a, _) in &targets {
-                if a.port() != 0 && !ps.contains(&a.port()) {
-                    ps.push(a.port());
-                }
+        let has_trickle = trickle_rx.is_some();
+        if !targets.is_empty() || has_trickle {
+        let mut peer_ports: Vec<u16> = Vec::new();
+        for &(_, a, _) in &targets {
+            if a.port() != 0 && !peer_ports.contains(&a.port()) {
+                peer_ports.push(a.port());
             }
-            ps
-        };
+        }
         for gw in nic::gather_physical_gateways() {
             for &port in &peer_ports {
                 let gw_sa = SocketAddr::new(IpAddr::V4(gw), port);
@@ -1076,20 +1433,44 @@ pub async fn race_free_first_with_policy(
         }
 
         targets.sort_by_key(|(_, _, prio)| std::cmp::Reverse(*prio));
+        if let Some(ref out) = seen_direct_out {
+            if let Ok(mut guard) = out.lock() {
+                for &(_, a, _) in &targets {
+                    if !guard.contains(&a) {
+                        guard.push(a);
+                    }
+                }
+            }
+        }
 
-        let sym_hint = infer_remote_sym_hint(&targets);
-        let srflx_v4_addrs: Vec<SocketAddr> = targets
-            .iter()
-            .filter(|(k, a, p)| {
-                *k == CandidateKind::SrflxV4 && a.is_ipv4() && *p != nic::OVERLAY_CANDIDATE_PRIORITY
-            })
-            .map(|(_, a, _)| *a)
-            .collect();
-        let pred_targets = build_symmetric_prediction_ports(&srflx_v4_addrs, sym_hint.stride);
+        let mut remote_nat_hint = NatType::Unknown;
+        let recompute_sym = |targets: &[(CandidateKind, SocketAddr, u32)],
+                             remote_nat: NatType| -> (RemoteSymHint, Vec<SocketAddr>) {
+            let mut sym = infer_remote_sym_hint(targets);
+            if let NatType::Symmetric { stride } = remote_nat {
+                sym.is_symmetric = true;
+                if sym.stride.is_none() {
+                    sym.stride = stride;
+                }
+            }
+            let srflx: Vec<SocketAddr> = targets
+                .iter()
+                .filter(|(k, a, p)| {
+                    *k == CandidateKind::SrflxV4
+                        && a.is_ipv4()
+                        && *p != nic::OVERLAY_CANDIDATE_PRIORITY
+                })
+                .map(|(_, a, _)| *a)
+                .collect();
+            let preds = build_symmetric_prediction_ports(&srflx, sym.stride);
+            (sym, preds)
+        };
+
+        let (mut sym_hint, mut pred_targets) = recompute_sym(&targets, remote_nat_hint);
         let mut pred_cursor: usize = 0;
 
         let mut sprayed_random_ports: HashSet<(Ipv4Addr, u16)> = HashSet::new();
-        for &sa in &srflx_v4_addrs {
+        for &(_, sa, _) in &targets {
             if let SocketAddr::V4(v4) = sa {
                 sprayed_random_ports.insert((*v4.ip(), v4.port()));
             }
@@ -1112,29 +1493,7 @@ pub async fn race_free_first_with_policy(
         let mut aux_spawned = false;
         let mut aux_last_blast = Instant::now();
         let mut early_quic = EarlyQuicBuffer::default();
-
-        // Thresholds tuned by NAT classification, phone-hotspot CGNAT likelihood, and Relay-Assisted P2P mode
-        let pred_start = if relay_assist {
-            Duration::ZERO
-        } else if aggressive_cgnat {
-            Duration::from_millis(90)
-        } else if sym_hint.is_symmetric {
-            Duration::from_millis(180)
-        } else {
-            Duration::from_millis(360)
-        };
-        let birthday_start = if relay_assist {
-            Duration::from_millis(60)
-        } else if aggressive_cgnat {
-            Duration::from_millis(220)
-        } else if local_nat.is_symmetric() || sym_hint.is_symmetric {
-            Duration::from_millis(450)
-        } else {
-            Duration::from_millis(800)
-        };
         let mut birthday_permit: Option<BirthdayPermit> = None;
-        let can_birthday = !sym_hint.public_v4_targets.is_empty()
-            && (relay_assist || p2p_grace >= Duration::from_millis(900));
 
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + p2p_grace;
@@ -1146,8 +1505,91 @@ pub async fn race_free_first_with_policy(
         let mut round: u32 = 0;
 
         loop {
+            let local_nat = read_local_nat();
+            let aggressive_cgnat = local_hotspot && local_no_v6 && !local_nat.is_easy();
+            let pred_start = if relay_assist {
+                Duration::ZERO
+            } else if aggressive_cgnat {
+                Duration::from_millis(90)
+            } else if sym_hint.is_symmetric {
+                Duration::from_millis(180)
+            } else {
+                Duration::from_millis(360)
+            };
+            let birthday_start = if relay_assist {
+                Duration::from_millis(60)
+            } else if aggressive_cgnat {
+                Duration::from_millis(220)
+            } else if local_nat.is_symmetric() || sym_hint.is_symmetric {
+                Duration::from_millis(450)
+            } else {
+                Duration::from_millis(800)
+            };
+            let can_birthday = !sym_hint.public_v4_targets.is_empty()
+                && (relay_assist || p2p_grace >= Duration::from_millis(900));
+
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => break,
+                // Live Trickle candidate/NAT injection (RFC 8838): probe immediately on arrival!
+                maybe_upd = async {
+                    match trickle_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Some(upd) = maybe_upd else {
+                        trickle_rx = None;
+                        continue;
+                    };
+                    if let Some(hint) = upd.nat_hint {
+                        if hint != NatType::Unknown {
+                            remote_nat_hint = hint;
+                        }
+                    }
+                    let mut changed = upd.nat_hint.is_some();
+                    for c in upd.candidates {
+                        if !c.kind_enum().is_free_direct_or_p2p() {
+                            continue;
+                        }
+                        let Ok(addr) = c.addr.parse::<SocketAddr>() else { continue };
+                        if !is_sane_probe_target(&addr) {
+                            continue;
+                        }
+                        let kind = c.kind_enum();
+                        let prio = if c.priority > 0 { c.priority } else { kind.default_priority() };
+                        if !targets.iter().any(|(_, a, _)| *a == addr) && targets.len() < MAX_REMOTE_CANDIDATES * 2 {
+                            targets.push((kind, addr, prio));
+                            changed = true;
+                            if let Some(ref out) = seen_direct_out {
+                                if let Ok(mut guard) = out.lock() {
+                                    if !guard.contains(&addr) {
+                                        guard.push(addr);
+                                    }
+                                }
+                            }
+                            let mut nonce = [0u8; 8];
+                            rand::thread_rng().fill_bytes(&mut nonce);
+                            let ping = build_probe(PROBE_PING, nonce, &probe_key);
+                            if mux.send_raw(&ping, addr).await.is_ok() {
+                                pending.insert(nonce, (kind, addr, Instant::now()));
+                            }
+                        }
+                    }
+                    if changed {
+                        targets.sort_by_key(|(_, _, prio)| std::cmp::Reverse(*prio));
+                        let (new_sym, new_preds) = recompute_sym(&targets, remote_nat_hint);
+                        sym_hint = new_sym;
+                        pred_targets = new_preds;
+                        for &sa in &pred_targets {
+                            if let SocketAddr::V4(v4) = sa {
+                                sprayed_random_ports.insert((*v4.ip(), v4.port()));
+                            }
+                        }
+                    }
+                    if upd.end_of_candidates {
+                        trickle_rx = None;
+                    }
+                }
                 _ = tick.tick() => {
                     let elapsed = started.elapsed();
 
@@ -1454,7 +1896,24 @@ pub async fn race_free_first_with_policy(
         return Err(anyhow!("中转服务维护中，直连建立失败，请检查网络或开启中转辅助"));
     }
 
-    // Tier 3A: Dedicated UDP Backup Relay (self-hosted qlink-hub)
+    // Tier 3A (CF-First cost optimization): when Aliyun Hub signed an independent CF WS Relay URL
+    // (`relay_tls_addr`) and the caller connected it onto `mux`, prefer CF WS Relay BEFORE Aliyun UDP!
+    let prefer_cf_ws = relay_grant.is_some_and(|g| !g.relay_tls_addr.trim().is_empty())
+        && mux.has_ws_relay();
+    if prefer_cf_ws {
+        mux.set_relay_route(None);
+        tracing::info!(
+            "Direct/P2P did not finish within window; activating CF-First E2EE WebSocket Relay (Aliyun UDP kept as backup)"
+        );
+        return Ok(WonPath {
+            route: RouteKind::RelayBackup,
+            peer_addr: RELAY_VIRTUAL_PEER_V4,
+            rtt_ms: 0.0,
+            hotspot_link,
+        });
+    }
+
+    // Tier 3B: Dedicated UDP Backup Relay (self-hosted Aliyun qlink-hub)
     // Resolve hostnames via DNS and gracefully fall through to Tier 3B WS Relay if UDP Relay
     // address is empty/unresolvable or token is invalid (never hard-fail when WS Relay is armed!).
     if let Some(grant) = relay_grant {
@@ -2025,5 +2484,77 @@ mod tests {
         let s_assist = err_assist.to_string();
         assert!(s_assist.contains("维护中"));
         assert!(!s_assist.contains("管理员"));
+    }
+
+    #[tokio::test]
+    async fn trickle_candidate_arriving_late_wins_race_immediately() {
+        use crate::mux::bind_mux_socket;
+        let (mux_sock, mux_handle, mut channels) = bind_mux_socket(0).unwrap();
+        let _endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            Arc::new(mux_sock),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let probe_key = [0x99u8; 32];
+        let responder = tokio::spawn(async move {
+            let mut buf = [0u8; 128];
+            if let Ok((n, from)) = peer.recv_from(&mut buf).await {
+                if let Some((PROBE_PING, nonce)) = verify_probe(&buf[..n], &probe_key) {
+                    let pong = build_probe(PROBE_PONG, nonce, &probe_key);
+                    let _ = peer.send_to(&pong, from).await;
+                }
+            }
+        });
+
+        let (trickle_tx, trickle_rx) = mpsc::channel::<TrickleUpdate>(4);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = trickle_tx
+                .send(TrickleUpdate {
+                    candidates: vec![Candidate::new(CandidateKind::LanV4, peer_addr.to_string())],
+                    nat_hint: Some(NatType::Cone),
+                    end_of_candidates: true,
+                })
+                .await;
+        });
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let won = race_free_first_with_trickle(
+            &mux_handle,
+            &mut channels.probe_rx,
+            probe_key,
+            &[],
+            Some(trickle_rx),
+            Some(seen.clone()),
+            None,
+            false,
+            false,
+            false,
+            Duration::from_secs(2),
+            Arc::new(std::sync::atomic::AtomicU32::new(NatType::Cone.to_hint())),
+        )
+        .await
+        .expect("late-trickled candidate should win P2P race");
+        assert_eq!(won.route, RouteKind::LanDirect);
+        assert_eq!(won.peer_addr, peer_addr);
+        assert!(seen.lock().unwrap().contains(&peer_addr));
+        let _ = responder.await;
+    }
+
+    #[test]
+    fn stun_scoreboard_ranks_fastest_healthy_servers_first() {
+        let slow: SocketAddr = "198.51.100.1:3478".parse().unwrap();
+        let fast: SocketAddr = "198.51.100.2:3478".parse().unwrap();
+        let dead: SocketAddr = "198.51.100.3:3478".parse().unwrap();
+        record_stun_rtt(slow, 180.0);
+        record_stun_rtt(fast, 18.0);
+        record_stun_timeout(dead);
+        let ranked = rank_stun_servers(&[dead, slow, fast]);
+        assert_eq!(ranked, vec![fast, slow, dead]);
     }
 }

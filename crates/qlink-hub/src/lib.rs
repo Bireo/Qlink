@@ -81,7 +81,7 @@ struct RelaySession {
     window_bytes: u64,
 }
 
-const PENDING_TTL: Duration = Duration::from_secs(30);
+const PENDING_TTL: Duration = Duration::from_secs(60);
 const MAX_PENDING_SESSIONS: usize = 1024;
 const QR_TTL_MS: u64 = 120_000;
 
@@ -91,6 +91,7 @@ struct PendingSession {
     target_device_id: String,
     grant: RelayGrant,
     created_at: Instant,
+    responded: bool,
 }
 
 impl PendingSession {
@@ -101,7 +102,20 @@ impl PendingSession {
     }
 
     fn accepts_response(&self, sender: &mpsc::Sender<WsOutFrame>) -> bool {
-        self.is_live() && self.host_tx.same_channel(sender)
+        !self.responded && self.is_live() && self.host_tx.same_channel(sender)
+    }
+
+    fn peer_for_trickle(&self, sender: &mpsc::Sender<WsOutFrame>) -> Option<mpsc::Sender<WsOutFrame>> {
+        if !self.is_live() {
+            return None;
+        }
+        if self.viewer_tx.same_channel(sender) {
+            Some(self.host_tx.clone())
+        } else if self.host_tx.same_channel(sender) {
+            Some(self.viewer_tx.clone())
+        } else {
+            None
+        }
     }
 }
 
@@ -154,6 +168,162 @@ fn now_unix_ms() -> u64 {
         .as_millis() as u64
 }
 
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = Sha256::digest(key);
+        k[..32].copy_from_slice(&hashed);
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let out = outer.finalize();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    arr
+}
+
+/// Signs a short-lived Cloudflare Worker `/ws-relay` URL with HMAC-SHA256 (`sid:exp`) so CF
+/// verifies tokens locally without touching Aliyun's account DB. Returns empty when unconfigured.
+pub fn sign_cf_relay_url(base_url: &str, secret: &str, session_id: &str, expires_unix: u64) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let sec = secret.trim();
+    if base.is_empty() || sec.is_empty() || session_id.is_empty() {
+        return String::new();
+    }
+    let payload = format!("{session_id}:{expires_unix}");
+    let sig = hex::encode(hmac_sha256(sec.as_bytes(), payload.as_bytes()));
+    let sep = if base.contains('?') { '&' } else { '?' };
+    format!("{base}{sep}sid={session_id}&exp={expires_unix}&sig={sig}")
+}
+
+const TELEMETRY_RING_CAP: usize = 2000;
+
+struct ConnectTelemetryStore {
+    events: std::sync::Mutex<std::collections::VecDeque<qlink_net::diag::ConnectTelemetryReport>>,
+    log_dir: Option<PathBuf>,
+}
+
+impl ConnectTelemetryStore {
+    fn new(data_file: Option<&PathBuf>) -> Self {
+        let log_dir = data_file.and_then(|p| p.parent().map(PathBuf::from));
+        Self {
+            events: std::sync::Mutex::new(std::collections::VecDeque::with_capacity(256)),
+            log_dir,
+        }
+    }
+
+    fn record(&self, mut ev: qlink_net::diag::ConnectTelemetryReport) {
+        ev.platform.truncate(24);
+        ev.local_nat.truncate(40);
+        ev.remote_nat.truncate(40);
+        ev.mode.truncate(24);
+        ev.initial_route.truncate(24);
+        ev.final_route.truncate(24);
+        if let Some(ref mut r) = ev.fail_reason {
+            r.truncate(96);
+        }
+        if let Some(ref dir) = self.log_dir {
+            let day = now_unix_ms() / 86_400_000;
+            let path = dir.join(format!("telemetry-day-{day}.jsonl"));
+            if let Ok(line) = serde_json::to_string(&ev) {
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                    use std::io::Write;
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+        }
+        let mut ring = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        if ring.len() >= TELEMETRY_RING_CAP {
+            ring.pop_front();
+        }
+        ring.push_back(ev);
+    }
+
+    fn summarize(&self) -> serde_json::Value {
+        let ring = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        let total = ring.len();
+        let mut ok_count = 0usize;
+        let mut p2p_final = 0usize;
+        let mut promoted = 0usize;
+        let mut cf_count = 0usize;
+        let mut aliyun_count = 0usize;
+        let mut cf_fallbacks = 0usize;
+        let mut by_route: HashMap<String, usize> = HashMap::new();
+        let mut by_nat: HashMap<String, usize> = HashMap::new();
+        let mut fails: HashMap<String, usize> = HashMap::new();
+        let mut total_ms_list: Vec<u32> = Vec::with_capacity(total);
+        for e in ring.iter() {
+            if e.success {
+                ok_count += 1;
+                total_ms_list.push(e.total_ms);
+            } else if let Some(ref r) = e.fail_reason {
+                *fails.entry(r.clone()).or_default() += 1;
+            }
+            if matches!(e.final_route.as_str(), "lan" | "ipv6" | "ipv4_p2p") {
+                p2p_final += 1;
+            }
+            if e.promoted_to_p2p {
+                promoted += 1;
+            }
+            if e.initial_route == "cf_ws" || e.final_route == "cf_ws" {
+                cf_count += 1;
+            }
+            if matches!(e.final_route.as_str(), "aliyun_udp" | "aliyun_ws") {
+                aliyun_count += 1;
+            }
+            if e.cf_fallback_to_aliyun {
+                cf_fallbacks += 1;
+            }
+            *by_route.entry(e.final_route.clone()).or_default() += 1;
+            *by_nat.entry(format!("{}->{}", e.local_nat, e.remote_nat)).or_default() += 1;
+        }
+        total_ms_list.sort_unstable();
+        let pct = |p: usize| -> u32 {
+            if total_ms_list.is_empty() {
+                return 0;
+            }
+            let idx = (total_ms_list.len().saturating_sub(1) * p) / 100;
+            total_ms_list[idx]
+        };
+        let ratio = |n: usize| -> f64 {
+            if total == 0 {
+                0.0
+            } else {
+                ((n as f64 / total as f64) * 1000.0).round() / 10.0
+            }
+        };
+        serde_json::json!({
+            "window_samples": total,
+            "success_rate_pct": ratio(ok_count),
+            "p2p_final_ratio_pct": ratio(p2p_final),
+            "promoted_to_p2p_count": promoted,
+            "cf_relay_ratio_pct": ratio(cf_count),
+            "aliyun_relay_ratio_pct": ratio(aliyun_count),
+            "cf_fallback_to_aliyun_count": cf_fallbacks,
+            "connect_ms_p50": pct(50),
+            "connect_ms_p90": pct(90),
+            "connect_ms_p95": pct(95),
+            "by_final_route": by_route,
+            "by_nat_pair": by_nat,
+            "fail_reasons": fails,
+        })
+    }
+}
+
 pub struct HubState {
     hosts: RwLock<HashMap<String, PeerSlot>>,
     pending_sessions: RwLock<HashMap<String, PendingSession>>,
@@ -169,6 +339,9 @@ pub struct HubState {
     pub security: Arc<SecurityState>,
     public_stun_addr: String,
     public_relay_udp_addr: String,
+    cf_relay_ws_url: String,
+    cf_relay_hmac_secret: String,
+    telemetry: ConnectTelemetryStore,
     relay_max_bytes_per_sec: u64,
 }
 
@@ -229,6 +402,7 @@ pub async fn start_hub_with_security(
     let blacklist_path = data_file
         .as_ref()
         .map(|p| p.with_file_name("security-blacklist.json"));
+    let telemetry = ConnectTelemetryStore::new(data_file.as_ref());
     let accounts = Arc::new(AccountStore::open(data_file)?);
     let security = Arc::new(SecurityState::new(security_cfg.clone(), blacklist_path));
 
@@ -269,6 +443,15 @@ pub async fn start_hub_with_security(
         security,
         public_stun_addr: format_host_port(&sanitized_public_host, stun_addr.port()),
         public_relay_udp_addr: format_host_port(&sanitized_public_host, relay_addr.port()),
+        cf_relay_ws_url: std::env::var("QLINK_CF_RELAY_WS_URL")
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+        cf_relay_hmac_secret: std::env::var("QLINK_CF_RELAY_HMAC_SECRET")
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+        telemetry,
         relay_max_bytes_per_sec: args.relay_max_mbps * 1_000_000 / 8,
     });
 
@@ -350,6 +533,7 @@ pub async fn start_hub_with_security(
                 "/api/admin/relay-policy",
                 get(admin_relay_policy_handler).post(admin_set_relay_policy_handler),
             )
+            .route("/api/admin/p2p-stats", get(admin_p2p_stats_handler))
             .layer(middleware::from_fn_with_state(
                 st.clone(),
                 signature_anti_replay_middleware,
@@ -358,6 +542,7 @@ pub async fn start_hub_with_security(
 
         let ws_routes = Router::new()
             .route("/ws", get(ws_handler))
+            .route("/api/telemetry/connect", post(ingest_connect_telemetry_handler))
             .layer(build_governor_layer(&cfg.ws_quota, &cfg.trusted_proxies));
 
         Router::new()
@@ -1825,7 +2010,7 @@ async fn nudge_device_handler(
     )
 }
 
-pub const LATEST_CLIENT_VERSION: &str = "1.1.11";
+pub const LATEST_CLIENT_VERSION: &str = "2.0.0";
 const DEFAULT_PUBLIC_ORIGIN: &str = "https://8.156.41.13";
 
 fn load_update_manifest() -> Option<serde_json::Value> {
@@ -2006,6 +2191,22 @@ async fn altstore_source_handler(
     (StatusCode::OK, Json(build_altstore_source_payload(&origin)))
 }
 
+async fn ingest_connect_telemetry_handler(
+    State(state): State<Arc<HubState>>,
+    Json(report): Json<qlink_net::diag::ConnectTelemetryReport>,
+) -> StatusCode {
+    state.telemetry.record(report);
+    StatusCode::NO_CONTENT
+}
+
+async fn admin_p2p_stats_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let _ = require_admin(&state, &headers)?;
+    Ok(Json(state.telemetry.summarize()))
+}
+
 async fn health_handler(State(state): State<Arc<HubState>>) -> impl IntoResponse {
     let hosts = state.hosts.read().await.len();
     let relays = state.relay_sessions.read().await.len();
@@ -2170,7 +2371,7 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                         .send(WsOutFrame::Signal(SignalEnvelope::wrap(
                             SignalBody::RegisterAck(RegisterAck {
                                 ok: false,
-                                error: "UPGRADE_REQUIRED: Qlink v2.0 protocol required".into(),
+                                error: "UPGRADE_REQUIRED: Qlink v3.0 protocol required".into(),
                                 heartbeat_interval_sec: 15,
                                 stun_addr: String::new(),
                             }),
@@ -2235,7 +2436,7 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                         SignalBody::ConnectResponse(ConnectResponse {
                             session_id: req.session_id,
                             accepted: false,
-                            error: "UPGRADE_REQUIRED: Qlink v2.0 protocol required".into(),
+                            error: "UPGRADE_REQUIRED: Qlink v3.0 protocol required".into(),
                             ..Default::default()
                         }),
                     )));
@@ -2418,9 +2619,15 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                         .unwrap_or_default()
                         .as_secs()
                         + 1800;
+                    let cf_url = sign_cf_relay_url(
+                        &state.cf_relay_ws_url,
+                        &state.cf_relay_hmac_secret,
+                        &req.session_id,
+                        expires,
+                    );
                     RelayGrant {
                         relay_udp_addr: state.public_relay_udp_addr.clone(),
-                        relay_tls_addr: String::new(),
+                        relay_tls_addr: cf_url,
                         session_token: token.to_vec(),
                         expires_at_unix: expires,
                     }
@@ -2436,6 +2643,7 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                         target_device_id: req.target_device_id.clone(),
                         grant,
                         created_at: now,
+                        responded: false,
                     },
                 );
                 if host
@@ -2452,24 +2660,33 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                 }
             }
             SignalBody::ConnectResponse(mut resp) => {
+                // Keep live PendingSession after ConnectResponse (marked `responded = true`) so
+                // bidirectional CandidateTrickle continues flowing during the P2P race.
                 let session = {
                     let mut pending = state.pending_sessions.write().await;
-                    if pending.get(&resp.session_id).is_some_and(|s| s.accepts_response(&tx)) {
-                        pending.remove(&resp.session_id)
+                    if let Some(s) = pending.get_mut(&resp.session_id) {
+                        if s.accepts_response(&tx) {
+                            s.responded = true;
+                            let info = (s.viewer_tx.clone(), s.grant.clone(), s.target_device_id.clone());
+                            if !resp.accepted {
+                                pending.remove(&resp.session_id);
+                            }
+                            Some(info)
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
                 };
-                if let Some(session) = session {
-                    let viewer_tx = session.viewer_tx;
-                    let grant = session.grant;
+                if let Some((viewer_tx, grant, target_device_id)) = session {
                     let allow_pure_relay = state.accounts.allow_pure_relay() && !grant.session_token.is_empty();
                     if resp.accepted {
                         if allow_pure_relay {
                             state.ws_relay_tunnels.write().await.insert(
                                 resp.session_id.clone(),
                                 WsRelayTunnel {
-                                    target_device_id: session.target_device_id.clone(),
+                                    target_device_id,
                                     viewer_tx: viewer_tx.clone(),
                                     host_tx: tx.clone(),
                                     last_active_ms: Arc::new(std::sync::atomic::AtomicU64::new(
@@ -2502,24 +2719,20 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                         .await;
                 }
             }
-            SignalBody::CandidateTrickle(mut trickle) => {
-                trickle.to_device_id = state.accounts.resolve_device_id(&trickle.to_device_id);
-                let allowed = state.pending_sessions.read().await.get(&trickle.session_id)
-                    .is_some_and(|s| {
-                        s.is_live()
-                            && s.viewer_tx.same_channel(&tx)
-                            && s.target_device_id == trickle.to_device_id
-                    });
-                if !allowed {
+            SignalBody::CandidateTrickle(trickle) => {
+                if trickle.candidates.len() > 32 {
                     continue;
                 }
-                if let Some(target) = state.hosts.read().await.get(&trickle.to_device_id).cloned() {
-                    let _ = target
-                        .tx
-                        .send(WsOutFrame::Signal(SignalEnvelope::wrap(
-                            SignalBody::CandidateTrickle(trickle),
-                        )))
-                        .await;
+                let peer_tx = state
+                    .pending_sessions
+                    .read()
+                    .await
+                    .get(&trickle.session_id)
+                    .and_then(|s| s.peer_for_trickle(&tx));
+                if let Some(peer_tx) = peer_tx {
+                    let _ = peer_tx.try_send(WsOutFrame::Signal(SignalEnvelope::wrap(
+                        SignalBody::CandidateTrickle(trickle),
+                    )));
                 }
             }
             _ => {}
@@ -2676,5 +2889,66 @@ mod update_tests {
         assert!(app["size"].is_u64());
         assert!(app["screenshotURLs"].is_array());
         assert!(app["versions"].as_array().is_some_and(|v| !v.is_empty()));
+    }
+
+    #[test]
+    fn sign_cf_relay_url_matches_rfc2104_hmac_and_empty_when_disabled() {
+        assert_eq!(sign_cf_relay_url("", "sec", "sid12345", 1700000000), "");
+        assert_eq!(sign_cf_relay_url("wss://r.example.com/ws-relay", "", "sid12345", 1700000000), "");
+        let url = sign_cf_relay_url("wss://r.example.com/ws-relay/", "secret-key", "0123456789abcdef", 1700000000);
+        assert!(url.starts_with("wss://r.example.com/ws-relay?sid=0123456789abcdef&exp=1700000000&sig="));
+        let sig = url.rsplit("sig=").next().unwrap();
+        assert_eq!(sig.len(), 64);
+        // RFC 2104 test vector check: HMAC-SHA256("key", "The quick brown fox jumps over the lazy dog")
+        let vec_hex = hex::encode(hmac_sha256(b"key", b"The quick brown fox jumps over the lazy dog"));
+        assert_eq!(vec_hex, "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");
+    }
+
+    #[test]
+    fn telemetry_store_aggregates_p2p_cf_aliyun_ratios_and_percentiles() {
+        let store = ConnectTelemetryStore::new(None);
+        store.record(qlink_net::diag::ConnectTelemetryReport {
+            platform: "windows".into(),
+            local_nat: "Cone".into(),
+            remote_nat: "Cone".into(),
+            mode: "fast".into(),
+            initial_route: "ipv4_p2p".into(),
+            final_route: "ipv4_p2p".into(),
+            total_ms: 210,
+            success: true,
+            ..Default::default()
+        });
+        store.record(qlink_net::diag::ConnectTelemetryReport {
+            platform: "android".into(),
+            local_nat: "Symmetric".into(),
+            remote_nat: "Cone".into(),
+            mode: "fast".into(),
+            initial_route: "cf_ws".into(),
+            final_route: "ipv4_p2p".into(),
+            promoted_to_p2p: true,
+            total_ms: 680,
+            success: true,
+            ..Default::default()
+        });
+        store.record(qlink_net::diag::ConnectTelemetryReport {
+            platform: "windows".into(),
+            local_nat: "Symmetric".into(),
+            remote_nat: "Symmetric".into(),
+            mode: "safe_plan1".into(),
+            initial_route: "aliyun_udp".into(),
+            final_route: "aliyun_udp".into(),
+            cf_fallback_to_aliyun: true,
+            total_ms: 1450,
+            success: true,
+            ..Default::default()
+        });
+        let s = store.summarize();
+        assert_eq!(s["window_samples"], 3);
+        assert_eq!(s["success_rate_pct"], 100.0);
+        assert_eq!(s["promoted_to_p2p_count"], 1);
+        assert_eq!(s["cf_fallback_to_aliyun_count"], 1);
+        assert_eq!(s["connect_ms_p50"], 680);
+        assert_eq!(s["by_final_route"]["ipv4_p2p"], 2);
+        assert_eq!(s["by_final_route"]["aliyun_udp"], 1);
     }
 }

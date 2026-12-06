@@ -162,6 +162,15 @@ pub struct CandidateTrickle {
     pub to_device_id: String,
     #[prost(message, optional, tag = "3")]
     pub candidate: Option<Candidate>,
+    /// Batch of newly discovered candidates (preferred over single `candidate`).
+    #[prost(message, repeated, tag = "4")]
+    pub candidates: Vec<Candidate>,
+    /// True once background STUN/UPnP gathering has completed on the sender side.
+    #[prost(bool, tag = "5")]
+    pub end_of_candidates: bool,
+    /// Compact NAT hint: 0=Unknown, 1=Open, 2=Cone, 3=SymRandom, 4..=67=SymStride(v-3), 255=UdpBlocked.
+    #[prost(uint32, tag = "6")]
+    pub nat_hint: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]

@@ -7,9 +7,17 @@ workers_dev = true
 name = "QLINK_HUB"
 class_name = "QlinkHubDO"
 
+[[durable_objects.bindings]]
+name = "QLINK_RELAY"
+class_name = "QlinkRelayDO"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["QlinkHubDO"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["QlinkRelayDO"]
 
 [vars]
 PUBLIC_STUN_ADDR = "stun.miwifi.com:3478"

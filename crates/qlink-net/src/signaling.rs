@@ -27,12 +27,13 @@ const WS_RELAY_MAX_QUEUED_FRAMES: usize = 32;
 #[derive(Clone)]
 pub struct SignalSender {
     tx: mpsc::Sender<Vec<u8>>,
+    out_cap: usize,
 }
 
 impl SignalSender {
-    #[cfg(test)]
     pub(crate) fn from_channel(tx: mpsc::Sender<Vec<u8>>) -> Self {
-        Self { tx }
+        let out_cap = tx.max_capacity();
+        Self { tx, out_cap }
     }
 
     pub async fn send(&self, env: SignalEnvelope) -> Result<()> {
@@ -44,7 +45,7 @@ impl SignalSender {
 
     /// Non-blocking enqueue of an E2EE QUIC datagram over the signaling WebSocket relay tunnel.
     pub fn try_send_ws_relay(&self, session_id_16: &[u8; 16], payload: &[u8]) -> bool {
-        let queued = WS_OUT_CHANNEL_CAP.saturating_sub(self.tx.capacity());
+        let queued = self.out_cap.saturating_sub(self.tx.capacity());
         if queued >= WS_RELAY_MAX_QUEUED_FRAMES {
             return false;
         }
@@ -63,7 +64,7 @@ pub enum SignalClientEvent {
 }
 
 #[derive(Debug, Clone)]
-struct ParsedProxy {
+pub(crate) struct ParsedProxy {
     scheme: String,
     host: String,
     port: u16,
@@ -129,12 +130,12 @@ fn parse_proxy_url_str(ws_url: &str, raw_proxy: &str) -> Option<ParsedProxy> {
     })
 }
 
-fn parse_proxy_env(ws_url: &str) -> Option<ParsedProxy> {
+pub(crate) fn parse_proxy_env(ws_url: &str) -> Option<ParsedProxy> {
     let raw = std::env::var("QLINK_PROXY_URL").ok()?;
     parse_proxy_url_str(ws_url, &raw)
 }
 
-fn parse_ws_host_port(ws_url: &str) -> Option<(String, u16)> {
+pub(crate) fn parse_ws_host_port(ws_url: &str) -> Option<(String, u16)> {
     let (scheme, rest) = ws_url.split_once("://")?;
     let default_port = if scheme.eq_ignore_ascii_case("wss") { 443 } else { 80 };
     let authority = rest.split('/').next()?;
@@ -152,7 +153,7 @@ fn parse_ws_host_port(ws_url: &str) -> Option<(String, u16)> {
     }
 }
 
-async fn open_proxied_tcp(proxy: &ParsedProxy, target_host: &str, target_port: u16) -> Result<tokio::net::TcpStream> {
+pub(crate) async fn open_proxied_tcp(proxy: &ParsedProxy, target_host: &str, target_port: u16) -> Result<tokio::net::TcpStream> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut tcp = tokio::net::TcpStream::connect((proxy.host.as_str(), proxy.port))
         .await
@@ -392,7 +393,13 @@ pub async fn connect_signaling(
         }
     });
 
-    Ok((SignalSender { tx: tx_out }, rx_evt))
+    Ok((
+        SignalSender {
+            tx: tx_out,
+            out_cap: WS_OUT_CHANNEL_CAP,
+        },
+        rx_evt,
+    ))
 }
 
 #[cfg(test)]

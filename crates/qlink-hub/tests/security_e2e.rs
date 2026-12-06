@@ -362,7 +362,7 @@ async fn security_e2e_hub_rejects_legacy_v1_signaling_protocol() {
             os_name: "windows".into(),
             timestamp_unix: ts,
             signature: sig.to_vec(),
-            protocol_version: 1,
+            protocol_version: 2,
         })))
         .await
         .unwrap();
@@ -377,7 +377,7 @@ async fn security_e2e_hub_rejects_legacy_v1_signaling_protocol() {
         _ => panic!("expected SignalClientEvent::Message"),
     }
 
-    // 2. Legacy ConnectRequest (protocol_version = 0) MUST be rejected with UPGRADE_REQUIRED
+    // 2. Legacy ConnectRequest (protocol_version = 2) MUST be rejected with UPGRADE_REQUIRED
     sig_tx
         .send(SignalEnvelope::wrap(SignalBody::ConnectRequest(ConnectRequest {
             session_id: "sess-old".into(),
@@ -390,7 +390,7 @@ async fn security_e2e_hub_rejects_legacy_v1_signaling_protocol() {
             force_relay: false,
             same_account: false,
             relay_assist: false,
-            protocol_version: 0,
+            protocol_version: 2,
         })))
         .await
         .unwrap();
@@ -403,5 +403,122 @@ async fn security_e2e_hub_rejects_legacy_v1_signaling_protocol() {
             other => panic!("expected ConnectResponse, got {other:?}"),
         },
         _ => panic!("expected SignalClientEvent::Message"),
+    }
+}
+
+#[tokio::test]
+async fn hub_routes_candidate_trickle_bidirectionally_after_connect_response() {
+    use qlink_net::identity::DeviceIdentity;
+    use qlink_net::signaling::{connect_signaling, SignalClientEvent};
+    use qlink_proto::control::QLINK_PROTOCOL_VERSION_V3;
+    use qlink_proto::signaling::{
+        Candidate, CandidateKind, CandidateTrickle, ConnectRequest, ConnectResponse, RegisterHost,
+        SignalBody, SignalEnvelope,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let (bound, _hub) = start_hub_with_security(hub_args(), None, SecurityConfig::default())
+        .await
+        .unwrap();
+    let ws_url = format!("ws://{}/ws", bound.ws_addr);
+    let host_id = DeviceIdentity::generate();
+    let viewer_id = DeviceIdentity::generate();
+
+    let (host_tx, mut host_rx) = connect_signaling(&ws_url).await.unwrap();
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let sig = host_id.sign(format!("REGISTER:{}:{ts}", host_id.device_id).as_bytes());
+    host_tx
+        .send(SignalEnvelope::wrap(SignalBody::RegisterHost(RegisterHost {
+            device_id: host_id.device_id.clone(),
+            public_key: host_id.public_key_bytes().to_vec(),
+            hostname: "trickle-host".into(),
+            os_name: "windows".into(),
+            timestamp_unix: ts,
+            signature: sig.to_vec(),
+            protocol_version: QLINK_PROTOCOL_VERSION_V3,
+        })))
+        .await
+        .unwrap();
+    let _ = host_rx.recv().await.unwrap();
+
+    let (viewer_tx, mut viewer_rx) = connect_signaling(&ws_url).await.unwrap();
+    let sid = "0123456789abcdef".to_string();
+    viewer_tx
+        .send(SignalEnvelope::wrap(SignalBody::ConnectRequest(ConnectRequest {
+            session_id: sid.clone(),
+            target_device_id: host_id.device_id.clone(),
+            viewer_device_id: viewer_id.device_id.clone(),
+            viewer_public_key: viewer_id.public_key_bytes().to_vec(),
+            assist_code_hash: String::new(),
+            candidates: vec![],
+            probe_key: vec![0x11; 32],
+            force_relay: false,
+            same_account: false,
+            relay_assist: false,
+            protocol_version: QLINK_PROTOCOL_VERSION_V3,
+        })))
+        .await
+        .unwrap();
+    let _ = host_rx.recv().await.unwrap();
+
+    host_tx
+        .send(SignalEnvelope::wrap(SignalBody::ConnectResponse(ConnectResponse {
+            session_id: sid.clone(),
+            accepted: true,
+            error: String::new(),
+            host_public_key: host_id.public_key_bytes().to_vec(),
+            candidates: vec![],
+            relay_grant: None,
+        })))
+        .await
+        .unwrap();
+    let _ = host_rx.recv().await.unwrap(); // grant echo
+    let _ = viewer_rx.recv().await.unwrap(); // ConnectResponse
+
+    // Host -> Viewer trickle AFTER ConnectResponse MUST be delivered
+    host_tx
+        .send(SignalEnvelope::wrap(SignalBody::CandidateTrickle(CandidateTrickle {
+            session_id: sid.clone(),
+            to_device_id: viewer_id.device_id.clone(),
+            candidate: None,
+            candidates: vec![Candidate::new(CandidateKind::SrflxV4, "1.2.3.4:50000")],
+            end_of_candidates: true,
+            nat_hint: 2,
+        })))
+        .await
+        .unwrap();
+    match viewer_rx.recv().await.unwrap() {
+        SignalClientEvent::Message(env) => match env.body {
+            Some(SignalBody::CandidateTrickle(t)) => {
+                assert_eq!(t.session_id, sid);
+                assert_eq!(t.candidates.len(), 1);
+                assert_eq!(t.candidates[0].addr, "1.2.3.4:50000");
+                assert!(t.end_of_candidates);
+            }
+            other => panic!("expected Host->Viewer CandidateTrickle, got {other:?}"),
+        },
+        _ => panic!("expected Message"),
+    }
+
+    // Viewer -> Host trickle AFTER ConnectResponse MUST also be delivered
+    viewer_tx
+        .send(SignalEnvelope::wrap(SignalBody::CandidateTrickle(CandidateTrickle {
+            session_id: sid.clone(),
+            to_device_id: host_id.device_id.clone(),
+            candidate: None,
+            candidates: vec![Candidate::new(CandidateKind::SrflxV4, "5.6.7.8:60000")],
+            end_of_candidates: false,
+            nat_hint: 2,
+        })))
+        .await
+        .unwrap();
+    match host_rx.recv().await.unwrap() {
+        SignalClientEvent::Message(env) => match env.body {
+            Some(SignalBody::CandidateTrickle(t)) => {
+                assert_eq!(t.candidates[0].addr, "5.6.7.8:60000");
+            }
+            other => panic!("expected Viewer->Host CandidateTrickle, got {other:?}"),
+        },
+        _ => panic!("expected Message"),
     }
 }

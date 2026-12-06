@@ -1090,7 +1090,7 @@ struct IOSRemoteActionDrawerHost: View {
                         kv("加密通道", t.routeName)
                         kv("被控端 IP", t.hostIp)
                         kv("控制端 IP", t.clientIp)
-                        kv("客户端版本", "iOS v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.2")")
+                        kv("客户端版本", "iOS v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.0.0")")
                         kv("客户端系统", "iOS \(UIDevice.current.systemVersion)")
                         RemoteRowDividerView().padding(.vertical, 3)
                         kv("编解码器", "硬编/硬解")

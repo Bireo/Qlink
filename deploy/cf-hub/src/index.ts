@@ -33,6 +33,8 @@ export const LATEST_CLIENT_VERSION = "1.1.3";
 
 export interface Env extends GatewayEnv {
   QLINK_HUB: DurableObjectNamespace<QlinkHubDO>;
+  QLINK_RELAY?: DurableObjectNamespace<QlinkRelayDO>;
+  QLINK_CF_RELAY_HMAC_SECRET?: string;
   PUBLIC_STUN_ADDR?: string;
   WECHAT_APP_ID?: string;
   WECHAT_APP_SECRET?: string;
@@ -253,10 +255,55 @@ function replaceTargetDeviceId(rawReqBytes: Uint8Array, resolvedDeviceId: string
   return concatBytes(...parts);
 }
 
+async function verifyCfRelayToken(
+  secret: string,
+  sid: string,
+  expStr: string,
+  sigHex: string
+): Promise<boolean> {
+  if (!secret || !/^[a-zA-Z0-9_-]{8,64}$/.test(sid) || !/^[0-9a-f]{64}$/i.test(sigHex)) {
+    return false;
+  }
+  const exp = Number(expStr);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(exp) || exp < nowSec || exp > nowSec + 3600) {
+    return false;
+  }
+  const mac = await hmacSha256(te.encode(secret), te.encode(`${sid}:${exp}`));
+  const expectedHex = Array.from(mac, (b) => b.toString(16).padStart(2, "0")).join("");
+  const given = sigHex.toLowerCase();
+  if (expectedHex.length !== given.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expectedHex.length; i++) {
+    diff |= expectedHex.charCodeAt(i) ^ given.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: corsHeaders(request, env) });
+    }
+    const url = new URL(request.url);
+    if (url.pathname === "/ws-relay" || url.pathname === "/api/qlink/ws-relay") {
+      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+        return new Response("Upgrade required", { status: 426 });
+      }
+      const sid = url.searchParams.get("sid") || "";
+      const exp = url.searchParams.get("exp") || "";
+      const sig = url.searchParams.get("sig") || "";
+      const role = url.searchParams.get("role") || "";
+      if (
+        !env.QLINK_RELAY ||
+        !env.QLINK_CF_RELAY_HMAC_SECRET ||
+        (role !== "v" && role !== "h") ||
+        !(await verifyCfRelayToken(env.QLINK_CF_RELAY_HMAC_SECRET, sid, exp, sig))
+      ) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      const stub = env.QLINK_RELAY.get(env.QLINK_RELAY.idFromName(`relay:${sid}`));
+      return stub.fetch(request);
     }
     const stub = env.QLINK_HUB.get(env.QLINK_HUB.idFromName("global-hub-v2"));
     const resp = await stub.fetch(request);
@@ -2366,8 +2413,8 @@ export class QlinkHubDO extends DurableObject<Env> {
           const sig = getBytesField(f, 6);
           const protoVer = Number(getVarintField(f, 7));
 
-          if (protoVer < 2) {
-            ws.send(encodeRegisterAck(false, "UPGRADE_REQUIRED: Qlink v2.0 protocol required", 15, ""));
+          if (protoVer < 3) {
+            ws.send(encodeRegisterAck(false, "UPGRADE_REQUIRED: Qlink v3.0 protocol required", 15, ""));
             return;
           }
 
@@ -2428,8 +2475,8 @@ export class QlinkHubDO extends DurableObject<Env> {
           const viewerPubKey = getBytesField(f, 4);
           const protoVer = Number(getVarintField(f, 11));
 
-          if (protoVer < 2) {
-            ws.send(encodeConnectReject(sessionId, "UPGRADE_REQUIRED: Qlink v2.0 protocol required"));
+          if (protoVer < 3) {
+            ws.send(encodeConnectReject(sessionId, "UPGRADE_REQUIRED: Qlink v3.0 protocol required"));
             return;
           }
 
@@ -2495,19 +2542,71 @@ export class QlinkHubDO extends DurableObject<Env> {
           break;
         }
         case 5: {
+          // Bidirectional CandidateTrickle verified by session ownership
           const senderMeta = ws.deserializeAttachment() as WsMeta | null;
-          if (!senderMeta?.deviceId) return;
+          if (!senderMeta) return;
           const f = parseFields(body.bytes);
-          const toId = this.resolveTargetDeviceId(getStringField(f, 2));
-          const target = this.getOnlineHosts().get(toId);
-          if (target) {
-            target.ws.send(wrapEnvelope(5, body.bytes));
+          const sessionId = getStringField(f, 1);
+          if (!sessionId) return;
+          if (senderMeta.kind === "host" && senderMeta.deviceId) {
+            const viewer = this.findViewerBySession(sessionId);
+            if (viewer && viewer.meta.targetDeviceId === senderMeta.deviceId) {
+              viewer.ws.send(wrapEnvelope(5, body.bytes));
+            }
+          } else if (senderMeta.kind === "viewer" && senderMeta.sessionId === sessionId && senderMeta.targetDeviceId) {
+            const target = this.getOnlineHosts().get(senderMeta.targetDeviceId);
+            if (target) {
+              target.ws.send(wrapEnvelope(5, body.bytes));
+            }
           }
           break;
         }
       }
     } catch {
       // Ignore malformed signaling frame
+    }
+  }
+
+  async webSocketClose(ws: WebSocket): Promise<void> {
+    try {
+      ws.close();
+    } catch {}
+  }
+}
+
+/**
+ * Stateless per-session sharded WebSocket binary relay for E2EE QUIC datagrams.
+ * Authenticated at the edge via Aliyun-signed HMAC-SHA256 short-lived tokens;
+ * zero SQLite storage, zero account DB coupling.
+ */
+export class QlinkRelayDO extends DurableObject<Env> {
+  async fetch(request: Request): Promise<Response> {
+    const role = new URL(request.url).searchParams.get("role");
+    if (role !== "v" && role !== "h") {
+      return new Response("Bad role", { status: 400 });
+    }
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    for (const existing of this.ctx.getWebSockets(role)) {
+      try {
+        existing.close(1000, "replaced");
+      } catch {}
+    }
+    this.ctx.acceptWebSocket(server, [role]);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(ws: WebSocket, message: ArrayBuffer | string): Promise<void> {
+    if (!(message instanceof ArrayBuffer) || message.byteLength === 0 || message.byteLength > 2048) {
+      return;
+    }
+    const tags = this.ctx.getTags(ws);
+    const peerRole = tags.includes("v") ? "h" : tags.includes("h") ? "v" : null;
+    if (!peerRole) return;
+    for (const peer of this.ctx.getWebSockets(peerRole)) {
+      try {
+        peer.send(message);
+      } catch {}
     }
   }
 

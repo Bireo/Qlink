@@ -10,8 +10,10 @@ use anyhow::{anyhow, Result};
 use qlink_media::fec::{encode_frame_v2_with_mtu, FrameMeta, FrameTelemetryV2, MAX_SHARD_PAYLOAD};
 use qlink_media::governor::{auto_ceiling_for, Governor, GovernorDecision};
 use qlink_media::pacer::{MicroPacer, PacerStats};
+use qlink_net::cf_relay::{connect_cf_ws_relay, CfRelayHandle};
 use qlink_net::connector::{
-    gather_candidates_with_report, race_free_first_with_assist, RouteKind, WonPath,
+    gather_instant_candidates, race_free_first_with_trickle, spawn_trickle_gatherer, RouteKind,
+    TrickleUpdate, WonPath,
 };
 use qlink_net::identity::{DeviceIdentity, QUIC_DGRAM_SEND_BUF_BYTES};
 use qlink_net::lan_discovery::LanBeaconAdvertiser;
@@ -38,14 +40,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, watch};
 
-struct WsRelayCleanupGuard {
+struct SessionRouteGuard {
     ws_relays: Arc<Mutex<HashMap<String, mpsc::Sender<Vec<u8>>>>>,
+    trickle_routes: Arc<Mutex<HashMap<String, mpsc::Sender<TrickleUpdate>>>>,
     session_id: String,
 }
 
-impl Drop for WsRelayCleanupGuard {
+impl Drop for SessionRouteGuard {
     fn drop(&mut self) {
         if let Ok(mut map) = self.ws_relays.lock() {
+            map.remove(&self.session_id);
+        }
+        if let Ok(mut map) = self.trickle_routes.lock() {
             map.remove(&self.session_id);
         }
     }
@@ -70,7 +76,8 @@ pub struct HostPeer {
     pub conn: quinn::Connection,
     _endpoint: quinn::Endpoint,
     _mux: MuxHandle,
-    _ws_relay_guard: Option<WsRelayCleanupGuard>,
+    _ws_relay_guard: Option<SessionRouteGuard>,
+    _cf_relay: Option<CfRelayHandle>,
     control_tx: mpsc::Sender<ControlMessage>,
     control_rx: mpsc::Receiver<ControlMessage>,
     mic_rx: mpsc::Receiver<crate::viewer::AudioDatagram>,
@@ -792,7 +799,7 @@ async fn run_host_once(
                 os_name: cfg.os_name.clone(),
                 timestamp_unix: ts,
                 signature: sig.to_vec(),
-                protocol_version: qlink_proto::control::QLINK_PROTOCOL_VERSION_V2,
+                protocol_version: qlink_proto::control::QLINK_PROTOCOL_VERSION_V3,
             },
         )))
         .await?;
@@ -800,6 +807,8 @@ async fn run_host_once(
     let mut stun_addr: Option<SocketAddr> = None;
     let mut pending_grants: HashMap<String, oneshot::Sender<Option<RelayGrant>>> = HashMap::new();
     let ws_relays: Arc<Mutex<HashMap<String, mpsc::Sender<Vec<u8>>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let trickle_routes: Arc<Mutex<HashMap<String, mpsc::Sender<TrickleUpdate>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
     while let Some(evt) = sig_rx.recv().await {
@@ -851,18 +860,43 @@ async fn run_host_once(
                         let _ = tx.send(resp.relay_grant);
                     }
                 }
+                Some(SignalBody::CandidateTrickle(t)) => {
+                    let tx_opt = trickle_routes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&t.session_id)
+                        .cloned();
+                    if let Some(tx) = tx_opt {
+                        let _ = tx.try_send(TrickleUpdate::from_proto(t));
+                    }
+                }
                 Some(SignalBody::ConnectRequest(req)) => {
                     let (grant_tx, grant_rx) = oneshot::channel();
                     pending_grants.insert(req.session_id.clone(), grant_tx);
+                    let (trickle_tx, trickle_rx) = mpsc::channel::<TrickleUpdate>(64);
+                    trickle_routes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(req.session_id.clone(), trickle_tx);
                     let id = identity.clone();
                     let sig = sig_tx.clone();
                     let out = peer_tx.clone();
                     let grace = cfg.p2p_grace;
                     let stun = stun_addr;
                     let relays_map = ws_relays.clone();
+                    let trickle_map = trickle_routes.clone();
                     tokio::spawn(async move {
                         if let Err(e) = accept_peer_session(
-                            id, req, stun, sig, grant_rx, relays_map, grace, out,
+                            id,
+                            req,
+                            stun,
+                            sig,
+                            grant_rx,
+                            trickle_rx,
+                            relays_map,
+                            trickle_map,
+                            grace,
+                            out,
                         )
                         .await
                         {
@@ -917,7 +951,9 @@ async fn accept_peer_session(
     stun_addr: Option<SocketAddr>,
     sig_tx: qlink_net::signaling::SignalSender,
     grant_rx: oneshot::Receiver<Option<RelayGrant>>,
+    remote_trickle_rx: mpsc::Receiver<TrickleUpdate>,
     ws_relays: Arc<Mutex<HashMap<String, mpsc::Sender<Vec<u8>>>>>,
+    trickle_routes: Arc<Mutex<HashMap<String, mpsc::Sender<TrickleUpdate>>>>,
     p2p_grace: Duration,
     peer_tx: mpsc::Sender<HostPeer>,
 ) -> Result<()> {
@@ -960,8 +996,12 @@ async fn accept_peer_session(
         mux_handle.enable_tun_bypass();
     }
 
-    // Register WebSocket Relay Tunnel fallback for this session_id (RAII guard prevents map leaks on ANY exit)
-    let mut ws_relay_guard: Option<WsRelayCleanupGuard> = None;
+    // Register WebSocket Relay Tunnel fallback & Trickle cleanup guard (RAII prevents map leaks on ANY exit)
+    let mut ws_relay_guard: Option<SessionRouteGuard> = Some(SessionRouteGuard {
+        ws_relays: ws_relays.clone(),
+        trickle_routes: trickle_routes.clone(),
+        session_id: req.session_id.clone(),
+    });
     if req.session_id.len() == 16 {
         let mut sid16 = [0u8; 16];
         sid16.copy_from_slice(req.session_id.as_bytes());
@@ -974,10 +1014,6 @@ async fn accept_peer_session(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(req.session_id.clone(), mux_handle.ws_inbound_sender());
-        ws_relay_guard = Some(WsRelayCleanupGuard {
-            ws_relays: ws_relays.clone(),
-            session_id: req.session_id.clone(),
-        });
     }
 
     let server_cfg = identity.quic_server_config(Some(viewer_pubkey))?;
@@ -989,11 +1025,11 @@ async fn accept_peer_session(
         runtime,
     )?;
 
-    // Gather physical NIC + UPnP IGD + parallel multi-STUN candidates & NAT type on this exact QUIC UDP port.
-    let cand_report =
-        gather_candidates_with_report(&mux_handle, &mut channels.stun_rx, stun_addr).await;
+    // Send instant physical NIC candidates (LAN + Public IPv6) immediately with 0ms STUN/UPnP wait;
+    // stream STUN + UPnP candidates asynchronously via bidirectional CandidateTrickle.
+    let (instant_candidates, local_ips) = gather_instant_candidates(mux_handle.local_addr().port());
 
-    // Reply to Viewer with our candidates & public key.
+    // Reply to Viewer with our instant candidates & public key.
     sig_tx
         .send(SignalEnvelope::wrap(SignalBody::ConnectResponse(
             ConnectResponse {
@@ -1001,16 +1037,69 @@ async fn accept_peer_session(
                 accepted: true,
                 error: String::new(),
                 host_public_key: identity.public_key_bytes().to_vec(),
-                candidates: cand_report.candidates,
+                candidates: instant_candidates,
                 relay_grant: None,
             },
         )))
         .await?;
 
+    let local_nat_hint = Arc::new(AtomicU32::new(0));
+    let mut local_trickle_rx =
+        spawn_trickle_gatherer(mux_handle.clone(), channels.stun_rx, stun_addr, local_ips);
+    let local_trickle_abort = {
+        let sig_trickle = sig_tx.clone();
+        let sid_trickle = req.session_id.clone();
+        let viewer_id_trickle = req.viewer_device_id.clone();
+        let nat_slot = local_nat_hint.clone();
+        tokio::spawn(async move {
+            while let Some(upd) = local_trickle_rx.recv().await {
+                if let Some(n) = upd.nat_hint {
+                    nat_slot.store(n.to_hint(), AtomicOrdering::Relaxed);
+                }
+                let proto = upd.into_proto(sid_trickle.clone(), viewer_id_trickle.clone());
+                let _ = sig_trickle
+                    .send(SignalEnvelope::wrap(SignalBody::CandidateTrickle(proto)))
+                    .await;
+            }
+        })
+        .abort_handle()
+    };
+
     // Both Hub implementations acknowledge the selected relay mode (Some = UDP,
     // None = WebSocket). A timeout is not an acknowledgement: guessing WS here
     // can strand the Viewer on UDP when the grant echo arrives after 40ms.
     let relay_grant = await_relay_grant(grant_rx).await?;
+
+    // P1: Pre-dial independent CF WS relay (role = 'h') whenever Aliyun Hub signed `relay_tls_addr`,
+    // so CF-First fast-connect converges immediately without touching Aliyun data bandwidth.
+    let mut cf_relay_handle: Option<CfRelayHandle> = None;
+    if let Some(ref grant) = relay_grant {
+        if !grant.relay_tls_addr.trim().is_empty() && req.session_id.len() == 16 {
+            match connect_cf_ws_relay(
+                &grant.relay_tls_addr,
+                'h',
+                Duration::from_millis(900),
+                mux_handle.ws_inbound_sender(),
+            )
+            .await
+            {
+                Ok(cf_handle) => {
+                    let mut sid16 = [0u8; 16];
+                    sid16.copy_from_slice(req.session_id.as_bytes());
+                    mux_handle.set_ws_relay(Some(WsRelayRoute {
+                        sig_tx: cf_handle.sender.clone(),
+                        session_id_16: sid16,
+                        virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                    }));
+                    cf_relay_handle = Some(cf_handle);
+                    tracing::info!(session_id = %req.session_id, "Host armed CF-First independent WS relay");
+                }
+                Err(e) => {
+                    tracing::warn!(session_id = %req.session_id, error = %e, "Host CF WS relay pre-dial failed; Aliyun UDP relay remains ready");
+                }
+            }
+        }
+    }
 
     // Pre-register UDP Relay immediately in background (zero blocking!) when a valid non-Fake-IP
     // UDP Relay exists, so if Viewer wins a stale PONG and hot-falls back to UDP Relay at 3.2s
@@ -1062,16 +1151,19 @@ async fn accept_peer_session(
             } else {
                 p2p_grace
             };
-            let race_fut = race_free_first_with_assist(
+            let race_fut = race_free_first_with_trickle(
                 &mux_handle,
                 &mut channels.probe_rx,
                 probe_key,
                 &req.candidates,
+                Some(remote_trickle_rx),
+                None,
                 relay_grant.as_ref(),
                 req.force_relay,
                 req.relay_assist && !req.force_relay,
+                true,
                 effective_grace,
-                cand_report.nat_type,
+                local_nat_hint,
             );
             tokio::pin!(race_fut);
             loop {
@@ -1113,6 +1205,7 @@ async fn accept_peer_session(
         if let Some(h) = pre_reg_handle {
             h.abort();
         }
+        local_trickle_abort.abort();
         match outcome {
             RaceOrAccept::EarlyConn(c) => {
                 let actual_remote = unwrap_v4_mapped(c.remote_address());
@@ -1433,6 +1526,25 @@ async fn accept_peer_session(
             if matches!(msg.payload, Some(ControlPayload::RequestIdr(_))) {
                 idr_flag.store(true, std::sync::atomic::Ordering::Release);
             }
+            if let Some(ControlPayload::PunchSync(ref ps)) = msg.payload {
+                let punch_mux = ctrl_mux.clone();
+                let addrs = ps.fresh_addrs.clone();
+                let allow_pred = ps.allow_birthday;
+                tracing::debug!(
+                    round_id = ps.round_id,
+                    addrs = addrs.len(),
+                    "Host executing coordinated PunchSync background burst"
+                );
+                tokio::spawn(async move {
+                    qlink_net::migration::run_host_punch_sync_burst(
+                        punch_mux,
+                        probe_key,
+                        addrs,
+                        allow_pred,
+                    )
+                    .await;
+                });
+            }
             if let Some(ControlPayload::SwitchPath(ref sw)) = msg.payload {
                 // Prefer the live NAT-mapped `known_direct` address observed from authenticated HMAC probes;
                 // fall back to `sw.peer_addr` only if no probe address was recorded yet.
@@ -1506,6 +1618,7 @@ async fn accept_peer_session(
         _endpoint: endpoint,
         _mux: mux_handle,
         _ws_relay_guard: ws_relay_guard,
+        _cf_relay: cf_relay_handle,
         control_tx: out_tx,
         control_rx: in_rx,
         mic_rx,
@@ -1889,6 +2002,7 @@ async fn accept_direct_lan_connection(
         _endpoint: endpoint,
         _mux: mux_handle,
         _ws_relay_guard: None,
+        _cf_relay: None,
         control_tx: out_tx,
         control_rx: in_rx,
         mic_rx,

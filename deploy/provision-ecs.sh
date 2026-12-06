@@ -19,6 +19,9 @@ QLINK_HUB_RELAY_BIND=0.0.0.0:3479
 QLINK_HUB_PUBLIC_HOST=8.156.41.13
 QLINK_HUB_DATA_FILE=/var/lib/qlink/accounts.json
 QLINK_RELAY_MAX_MBPS=50
+# === CF-First Stateless WS Relay Data Plane (optional, empty = Aliyun UDP only) ===
+# QLINK_CF_RELAY_WS_URL=wss://<your-cf-worker-domain>/ws-relay
+# QLINK_CF_RELAY_HMAC_SECRET=
 QLINK_TRUSTED_PROXIES=127.0.0.1,::1
 QLINK_ALLOWED_ORIGINS=tauri://localhost,http://tauri.localhost,https://tauri.localhost,https://typeflow.l.cd,https://qlinkapp.top,https://hub.qlinkapp.top,http://8.156.41.13
 QLINK_REQUIRE_SIGNATURE=false
