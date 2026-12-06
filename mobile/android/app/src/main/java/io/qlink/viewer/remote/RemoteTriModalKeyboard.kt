@@ -145,6 +145,7 @@ fun TriModalKeyboardPanel(
         // Hide bulky keyboard tabs/grid completely — show only an ultra-slim floating IME capsule!
         // In landscape, center a sleek 480dp maxWidth pill bar directly above the system IME (zero double nav+ime gap!).
         val isLand = controller.isLandscape
+        val kbCtrl = LocalSoftwareKeyboardController.current
         val pillH = if (isLand) 34.dp else 36.dp
         Box(
             modifier = modifier
