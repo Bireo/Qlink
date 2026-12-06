@@ -254,12 +254,161 @@ mod wasapi {
         native_fmt: NativeLoopbackFormat,
         resampler: RefCell<ResampleState>,
         discontinuities: std::cell::Cell<u32>,
+        process_loopback: bool,
+    }
+
+    /// Activates Windows 10 (20348+) / Windows 11 Process Loopback excluding our own process tree.
+    /// Crucially, Process Loopback taps system audio UPSTREAM of the physical speaker endpoint's
+    /// `IAudioEndpointVolume::SetMute(TRUE)` and master volume slider — so muting the remote Host's
+    /// physical speakers ("被控端静音") NEVER silences the audio stream sent to the controlling device!
+    unsafe fn try_open_process_loopback() -> Result<(IAudioClient, IAudioCaptureClient, NativeLoopbackFormat)> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use windows::core::{implement, Interface, HRESULT, PROPVARIANT};
+        use windows::Win32::System::Com::{IAgileObject, IAgileObject_Impl, BLOB};
+        use windows::Win32::System::Threading::GetCurrentProcessId;
+        use windows::Win32::System::Variant::VT_BLOB;
+
+        #[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
+        struct ProcessLoopbackHandler {
+            tx: std::sync::Mutex<Option<mpsc::Sender<Result<IAudioClient>>>>,
+        }
+
+        impl IAgileObject_Impl for ProcessLoopbackHandler_Impl {}
+
+        impl IActivateAudioInterfaceCompletionHandler_Impl for ProcessLoopbackHandler_Impl {
+            fn ActivateCompleted(
+                &self,
+                operation: Option<&IActivateAudioInterfaceAsyncOperation>,
+            ) -> windows::core::Result<()> {
+                let outcome = (|| -> Result<IAudioClient> {
+                    let op = operation.ok_or_else(|| anyhow!("missing ActivateAudioInterfaceAsyncOperation"))?;
+                    let mut activate_hr = HRESULT(0);
+                    let mut iface = None;
+                    unsafe { op.GetActivateResult(&mut activate_hr, &mut iface) }
+                        .map_err(|e| anyhow!("GetActivateResult failed: {e}"))?;
+                    if activate_hr.is_err() {
+                        return Err(anyhow!("Process loopback activation HR={:#x}", activate_hr.0));
+                    }
+                    let unk = iface.ok_or_else(|| anyhow!("Process loopback returned null interface"))?;
+                    unk.cast::<IAudioClient>()
+                        .map_err(|e| anyhow!("QI IAudioClient failed: {e}"))
+                })();
+                if let Ok(mut guard) = self.tx.lock() {
+                    if let Some(tx) = guard.take() {
+                        let _ = tx.send(outcome);
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let mut act_params = AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                    TargetProcessId: GetCurrentProcessId(),
+                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                },
+            },
+        };
+
+        // Stack-backed PROPVARIANT(VT_BLOB) with NO Drop impl so PropVariantClear never frees stack memory!
+        #[repr(C)]
+        struct PropVariantBlob {
+            vt: u16,
+            w_reserved1: u16,
+            w_reserved2: u16,
+            w_reserved3: u16,
+            blob: BLOB,
+        }
+        debug_assert!(std::mem::size_of::<PropVariantBlob>() == std::mem::size_of::<PROPVARIANT>());
+        let prop_var = PropVariantBlob {
+            vt: VT_BLOB.0,
+            w_reserved1: 0,
+            w_reserved2: 0,
+            w_reserved3: 0,
+            blob: BLOB {
+                cbSize: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                pBlobData: (&mut act_params as *mut AUDIOCLIENT_ACTIVATION_PARAMS) as *mut u8,
+            },
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let handler: IActivateAudioInterfaceCompletionHandler = ProcessLoopbackHandler {
+            tx: std::sync::Mutex::new(Some(tx)),
+        }
+        .into();
+
+        let _async_op = ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some((&prop_var as *const PropVariantBlob) as *const PROPVARIANT),
+            &handler,
+        )
+        .map_err(|e| anyhow!("ActivateAudioInterfaceAsync(ProcessLoopback) failed: {e}"))?;
+
+        let client = rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| anyhow!("ProcessLoopback activation timed out"))??;
+
+        let fmt = pcm_48k_stereo_format();
+        client
+            .Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                800_000, // 80ms shared ring buffer
+                0,
+                &fmt,
+                None,
+            )
+            .map_err(|e| anyhow!("ProcessLoopback IAudioClient::Initialize failed: {e}"))?;
+        let capture: IAudioCaptureClient = client.GetService()?;
+        client.Start()?;
+        Ok((
+            client,
+            capture,
+            NativeLoopbackFormat {
+                sample_rate: AUDIO_SAMPLE_RATE,
+                channels: AUDIO_CHANNELS as usize,
+                encoding: SampleEncoding::Int16,
+            },
+        ))
     }
 
     impl WasapiLoopback {
         pub fn open() -> Result<Self> {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+
+                // Primary path (Windows 10 20348+ / Windows 11): Process Loopback excluding our own PID.
+                // Captures all desktop audio UPSTREAM of physical speaker mute (`IAudioEndpointVolume::SetMute`)
+                // and vendor Spatial/Dolby APOs, so "Host Mute" silences remote speakers while Viewer still hears audio!
+                match try_open_process_loopback() {
+                    Ok((client, capture, native_fmt)) => {
+                        tracing::info!(
+                            src_rate = native_fmt.sample_rate,
+                            src_channels = native_fmt.channels,
+                            process_loopback = true,
+                            "WASAPI Process Loopback (pre-mute) desktop audio capture started -> 48kHz stereo"
+                        );
+                        return Ok(Self {
+                            client,
+                            capture,
+                            native_fmt,
+                            resampler: RefCell::new(ResampleState::default()),
+                            discontinuities: std::cell::Cell::new(0),
+                            process_loopback: true,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::info!(
+                            reason = %e,
+                            "Process Loopback unavailable on this OS build; falling back to endpoint WASAPI Loopback"
+                        );
+                    }
+                }
+
                 let enumerator: IMMDeviceEnumerator =
                     CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
                 let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
@@ -281,7 +430,7 @@ mod wasapi {
                     853_333
                 };
 
-                // Primary path: capture using endpoint's native GetMixFormat() (typically 32-bit float)
+                // Endpoint fallback path: capture using endpoint's native GetMixFormat() (typically 32-bit float)
                 // WITHOUT AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM! Avoids Windows 11 24H2/25H2 loopback
                 // SRC/downmix tearing & hoarse audio on Realtek/Dolby/Nahimic spatial audio endpoints.
                 let mut opened_native: Option<NativeLoopbackFormat> = None;
@@ -328,6 +477,7 @@ mod wasapi {
                     src_channels = native_fmt.channels,
                     aligned_ms = aligned_hns as f64 / 10_000.0,
                     native = opened_native.is_some(),
+                    process_loopback = false,
                     "WASAPI Loopback desktop audio capture started -> 48kHz stereo"
                 );
                 Ok(Self {
@@ -336,8 +486,14 @@ mod wasapi {
                     native_fmt,
                     resampler: RefCell::new(ResampleState::default()),
                     discontinuities: std::cell::Cell::new(0),
+                    process_loopback: false,
                 })
             }
+        }
+
+        /// Returns `true` if capturing via Windows Process Loopback (pre-mute / upstream of physical speaker mute).
+        pub fn is_process_loopback(&self) -> bool {
+            self.process_loopback
         }
 
         pub fn take_discontinuity_count(&self) -> u32 {
@@ -636,25 +792,36 @@ mod wasapi {
 
     /// Mutes the Host's default physical speaker endpoint during a remote session
     /// and guarantees automatic restoration to its exact original state on `Drop`.
+    /// Tracks dynamic default-device switches (e.g. headphones plugged in after Host start).
     pub struct LocalSpeakerMuteGuard {
         endpoint: windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume,
+        device_id: String,
         original_muted: bool,
         currently_muted: bool,
         restore_on_drop: bool,
     }
 
     impl LocalSpeakerMuteGuard {
-        pub fn acquire(initial_mute: bool) -> Result<Self> {
+        unsafe fn open_default_endpoint() -> Result<(windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume, String)> {
             use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let id_pwstr = device.GetId()?;
+            let device_id = id_pwstr.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(id_pwstr.0 as *const std::ffi::c_void));
+            let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
+            Ok((endpoint, device_id))
+        }
+
+        pub fn acquire(initial_mute: bool) -> Result<Self> {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                let enumerator: IMMDeviceEnumerator =
-                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-                let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
-                let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
+                let (endpoint, device_id) = Self::open_default_endpoint()?;
                 let original_muted = endpoint.GetMute()?.as_bool();
                 let mut guard = Self {
                     endpoint,
+                    device_id,
                     original_muted,
                     currently_muted: original_muted,
                     restore_on_drop: true,
@@ -668,6 +835,17 @@ mod wasapi {
 
         pub fn set_muted(&mut self, mute: bool) -> Result<()> {
             unsafe {
+                // Re-resolve current default speaker in case user plugged/unplugged headphones after Host launch.
+                if let Ok((cur_ep, cur_id)) = Self::open_default_endpoint() {
+                    if cur_id != self.device_id {
+                        if self.currently_muted {
+                            let _ = self.endpoint.SetMute(self.original_muted, std::ptr::null());
+                        }
+                        self.original_muted = cur_ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                        self.endpoint = cur_ep;
+                        self.device_id = cur_id;
+                    }
+                }
                 self.endpoint.SetMute(mute, std::ptr::null())?;
                 self.currently_muted = mute;
                 Ok(())
@@ -700,6 +878,16 @@ pub use wasapi::{LocalSpeakerMuteGuard, WasapiLoopback, WasapiMicCapture, Wasapi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn wasapi_loopback_opens_and_drains_cleanly() {
+        let lb = WasapiLoopback::open().expect("WasapiLoopback::open should succeed on Windows");
+        let mut pcm = Vec::new();
+        lb.drain_samples(&mut pcm).expect("drain_samples should succeed");
+        // On Windows 10 20348+ / Windows 11, Process Loopback must activate so Host Mute keeps audio alive!
+        assert!(lb.is_process_loopback(), "expected Process Loopback on Windows 11");
+    }
 
     #[test]
     fn anti_aliasing_downsampler_attenuates_ultrasonic_tone_on_192khz_to_48khz() {

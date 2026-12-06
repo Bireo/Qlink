@@ -160,6 +160,7 @@ function buildHostOpts(p: Prefs, assistCode?: string): HostLaunchOptions {
     require_assist_code: false,
     download_dir: p.downloadDir || undefined,
     proxy_url: buildSafeProxyUrl(p.proxy),
+    auto_headless_vdd: p.autoHeadlessVdd,
   };
 }
 

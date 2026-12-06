@@ -58,6 +58,7 @@ import {
   native,
   NetworkDiagReport,
   UpdateManifest,
+  VddStatusSnapshot,
 } from "../api/hub";
 import {
   AssistAuthMode,
@@ -218,6 +219,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [diagRunning, setDiagRunning] = useState(false);
   const [diagExporting, setDiagExporting] = useState(false);
   const [copiedId, setCopiedId] = useState(false);
+  const [vddStatus, setVddStatus] = useState<VddStatusSnapshot | null>(null);
+  const [vddBusy, setVddBusy] = useState(false);
+
+  const refreshVddStatus = async () => {
+    setVddBusy(true);
+    try {
+      const snap = await native.getVddStatus();
+      setVddStatus(snap);
+    } catch {
+      setVddStatus(null);
+    } finally {
+      setVddBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (tab === "security" || tab === "media") {
+      void refreshVddStatus();
+    }
+  }, [tab]);
 
   useEffect(() => {
     setTab(initialTab);
@@ -1390,6 +1411,79 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </div>
               )}
+              <div className="set-item">
+                <div className="set-item-left">
+                  <span className="set-icon">
+                    <MonitorCog size={18} />
+                  </span>
+                  <div className="set-meta">
+                    <div className="set-title">
+                      虚拟超级屏（Qlink Super Display）
+                      <span
+                        style={{
+                          marginLeft: 8,
+                          fontSize: 11,
+                          padding: "2px 7px",
+                          borderRadius: 999,
+                          background:
+                            vddStatus?.status === "active" || vddStatus?.status === "ready"
+                              ? "rgba(56,189,248,0.16)"
+                              : "rgba(148,163,184,0.16)",
+                          color:
+                            vddStatus?.status === "active" || vddStatus?.status === "ready"
+                              ? "#38bdf8"
+                              : "var(--text-sec)",
+                        }}
+                      >
+                        {vddStatus?.status === "active"
+                          ? vddStatus.solo_mode_active
+                            ? `独占熄屏中 (${vddStatus.backend})`
+                            : `运行中 (${vddStatus.backend})`
+                          : vddStatus?.status === "ready"
+                          ? `就绪 (${vddStatus.backend})`
+                          : "未检测到驱动"}
+                      </span>
+                    </div>
+                    <div className="set-sub">
+                      {vddStatus?.render_gpu_name
+                        ? `零拷贝 VRAM 对齐显卡：${vddStatus.render_gpu_name} · 无显示器自动创建虚拟屏、支持手机点对点高刷与独占熄屏防窥（Ctrl+Alt+P 随时恢复实体屏）`
+                        : "支持无头主机自动兜底、手机/平板 1:1 原生分辨率与独占熄屏硬防窥（请先安装 QlinkSuperDisplay / Parsec VDD / MTT VDD 驱动）"}
+                    </div>
+                  </div>
+                </div>
+                <div className="set-item-right" style={{ gap: 8 }}>
+                  <button
+                    className="btn-ghost"
+                    style={{ height: 28, padding: "0 10px", fontSize: 12 }}
+                    disabled={vddBusy}
+                    onClick={() => void refreshVddStatus()}
+                  >
+                    {vddBusy ? "检测中..." : "刷新状态"}
+                  </button>
+                  {vddStatus?.solo_mode_active && (
+                    <button
+                      className="btn-ghost"
+                      style={{ height: 28, padding: "0 10px", fontSize: 12, color: "#f87171" }}
+                      onClick={async () => {
+                        await native.emergencyRestoreVdd();
+                        await refreshVddStatus();
+                        onToast("已恢复本机实体显示器拓扑");
+                      }}
+                    >
+                      恢复实体屏
+                    </button>
+                  )}
+                  <span className="switch-state">{prefs.autoHeadlessVdd ? "开" : "关"}</span>
+                  <button
+                    className={`switch ${prefs.autoHeadlessVdd ? "on" : ""}`}
+                    onClick={() =>
+                      void onUpdatePrefs({ autoHeadlessVdd: !prefs.autoHeadlessVdd }, true)
+                    }
+                    aria-label="无显示器自动创建虚拟超级屏"
+                    title="开启后：无物理显示器或合盖主机自动启用虚拟超级屏"
+                  />
+                </div>
+              </div>
             </div>
 
             {/* 客户端锁定（带真实 PIN 保护，还原截图 7 底部） */}

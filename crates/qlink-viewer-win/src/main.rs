@@ -622,6 +622,7 @@ async fn main() -> Result<()> {
             let mut last_size = (0u32, 0u32);
             let mut video_pts_origin: Option<u32> = None;
             let mut last_video_pts_us: u64 = 0;
+            let mut consecutive_av_drops: u32 = 0;
             #[cfg(windows)]
             let mut recycle_bgra: Option<Vec<u8>> = None;
 
@@ -634,24 +635,45 @@ async fn main() -> Result<()> {
                     waiting_keyframe = true;
                     fed_since_output = 0;
                     last_output_at = Instant::now();
+                    scheduler.clear();
                     #[cfg(windows)]
                     if let Some(dec) = decoder.as_mut() {
                         dec.flush();
                     }
                 }
-                let mut overflowed = scheduler.push(first);
+                let mut overflowed = false;
+                let mut push_checked = |unit: ReconstructedFrame| {
+                    let is_kf = unit.keyframe;
+                    // While waiting for a recovery IDR, discard trailing P-frames BEFORE the scheduler
+                    // so high-FPS (120-165fps) P-frames can NEVER fill/overflow the queue and wipe out
+                    // the incoming recovery IDR!
+                    if waiting_keyframe && !is_kf {
+                        if last_kf_idr_req.elapsed() >= Duration::from_millis(350) {
+                            last_kf_idr_req = Instant::now();
+                            let _ = idr_req_tx.try_send(unit.frame_id);
+                        }
+                        return;
+                    }
+                    if scheduler.push_unit(unit, is_kf) {
+                        overflowed = true;
+                    }
+                };
+                push_checked(first);
                 while let Ok(more) = dec_in_rx.try_recv() {
-                    overflowed |= scheduler.push(more);
+                    push_checked(more);
                 }
-                if overflowed {
+                if overflowed && !scheduler.front_is_keyframe() {
                     waiting_keyframe = true;
                     fed_since_output = 0;
+                    scheduler.clear();
                     #[cfg(windows)]
                     if let Some(dec) = decoder.as_mut() {
                         dec.flush();
                     }
-                    last_kf_idr_req = Instant::now();
-                    let _ = idr_req_tx.try_send(0);
+                    if last_kf_idr_req.elapsed() >= Duration::from_millis(250) {
+                        last_kf_idr_req = Instant::now();
+                        let _ = idr_req_tx.try_send(0);
+                    }
                 }
 
                 #[cfg(windows)]
@@ -834,13 +856,15 @@ async fn main() -> Result<()> {
                                     }
                                 }
                                 qlink_media::av_sync::AvSyncAction::DropLateVideo
-                                    if !dec_in_rx.is_empty() =>
+                                    if !dec_in_rx.is_empty() && consecutive_av_drops < 2 =>
                                 {
+                                    consecutive_av_drops += 1;
                                     continue;
                                 }
                                 _ => {}
                             }
                         }
+                        consecutive_av_drops = 0;
                         decoded_frames_for_dec.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let sz = out.dimensions();
                         if sz != last_size {
@@ -1344,6 +1368,9 @@ async fn main() -> Result<()> {
     let mut last_report = Instant::now();
     let mut hud_tick = tokio::time::interval(Duration::from_millis(500));
 
+    let autotest_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let autotest_running_for_ui = autotest_running.clone();
+
     // Helper to sync live UI snapshot to the custom floating right sidebar immediately
     let push_ui = |gui_opt: &Option<window::ViewerWindowHandle>,
                    view_only: bool,
@@ -1422,10 +1449,65 @@ async fn main() -> Result<()> {
                 present_jitter_p99_ms: snap.present_jitter_p99_ms,
                 hw_cursor_active: w.is_hw_cursor_active(),
                 mouse_locked: w.is_mouse_locked(),
+                autotest_running: autotest_running_for_ui.load(std::sync::atomic::Ordering::Acquire),
                 disallow_pure_relay: args.disallow_pure_relay,
+                ..Default::default()
             });
         }
     };
+
+    /// Unified PC-to-PC quality/FPS/scale/chroma control dispatch.
+    /// Sends ONE coherent `QualityIntent` (without silently forcing `PowerSave` 30fps or `OfficeText` 60fps
+    /// clamps on Smooth/HD presets!) plus legacy `HostCommand` fallback for older Hosts.
+    async fn send_viewer_quality(
+        sess: &ViewerSession,
+        quality_idx: u8,
+        target_fps: u32,
+        init_bitrate: u32,
+        true_color_444: bool,
+        scale_pct: u32,
+    ) {
+        let (auto_i, br) = match quality_idx {
+            1 => (0, 5_000),
+            2 => (0, 16_000),
+            3 => (0, init_bitrate.max(32_000)),
+            4 => (0, 45_000),
+            _ => (1, init_bitrate),
+        };
+        let sc = scale_pct.clamp(50, 100);
+        let chroma = if true_color_444 { "444" } else { "420" };
+        let quality_arg = format!(
+            "quality:auto={},fps={},bitrate={},chroma={},scale={}",
+            auto_i, target_fps, br, chroma, sc
+        );
+        let _ = sess
+            .send_control(ControlPayload::HostCommand(qlink_proto::control::HostCommand {
+                action: qlink_proto::control::HostActionKind::Unspecified as i32,
+                enabled: true,
+                arg: quality_arg,
+            }))
+            .await;
+        // NEVER map Smooth/HD to PowerSave (30fps clamp) or OfficeText (60fps clamp) so explicit
+        // 90/120/144 FPS selections ALWAYS take effect immediately!
+        let intent_mode = match std::env::var("QLINK_QUALITY_INTENT").ok().as_deref() {
+            Some("office_text") => qlink_proto::control::QualityIntentMode::OfficeText,
+            Some("gaming") => qlink_proto::control::QualityIntentMode::Gaming,
+            Some("power_save") => qlink_proto::control::QualityIntentMode::PowerSave,
+            _ if quality_idx >= 3 || target_fps > 60 => qlink_proto::control::QualityIntentMode::Gaming,
+            _ => qlink_proto::control::QualityIntentMode::Auto,
+        };
+        let _ = sess
+            .send_control(ControlPayload::QualityIntent(
+                qlink_proto::control::QualityIntent {
+                    mode: intent_mode as i32,
+                    manual_bitrate_kbps: if auto_i == 1 { 0 } else { br },
+                    max_fps: target_fps,
+                    manual_scale_pct: sc,
+                    allow_444: true_color_444,
+                },
+            ))
+            .await;
+    }
 
     #[allow(clippy::too_many_arguments)]
     async fn sync_live_session_prefs(
@@ -1441,20 +1523,6 @@ async fn main() -> Result<()> {
         host_muted: bool,
         lock_on_exit: bool,
     ) {
-        let (auto_i, br) = match quality_idx {
-            1 => (0, 5_000),
-            2 => (0, 16_000),
-            3 => (0, init_bitrate.max(32_000)),
-            4 => (0, 45_000),
-            _ => (1, init_bitrate),
-        };
-        // Only request HEVC 4:4:4 when user explicitly enabled "真彩 4:4:4" (`true_color_444 == true`).
-        // Never silently hijack high-bitrate 4:2:0 presets into 4:4:4 + 1.35x bitrate inflation!
-        let chroma = if true_color_444 { "444" } else { "420" };
-        let quality_arg = format!(
-            "quality:auto={},fps={},bitrate={},chroma={},scale={}",
-            auto_i, target_fps, br, chroma, scale_pct.clamp(50, 100)
-        );
         let _ = sess
             .send_control(ControlPayload::HostCommand(qlink_proto::control::HostCommand {
                 action: qlink_proto::control::HostActionKind::SetCursorVisible as i32,
@@ -1462,36 +1530,7 @@ async fn main() -> Result<()> {
                 arg: String::new(),
             }))
             .await;
-        let _ = sess
-            .send_control(ControlPayload::HostCommand(qlink_proto::control::HostCommand {
-                action: qlink_proto::control::HostActionKind::Unspecified as i32,
-                enabled: true,
-                arg: quality_arg,
-            }))
-            .await;
-        // M4: Send strongly-typed v2.0 `QualityIntent` alongside preset sync
-        let intent_mode = match std::env::var("QLINK_QUALITY_INTENT").ok().as_deref() {
-            Some("office_text") => qlink_proto::control::QualityIntentMode::OfficeText,
-            Some("gaming") => qlink_proto::control::QualityIntentMode::Gaming,
-            Some("power_save") => qlink_proto::control::QualityIntentMode::PowerSave,
-            _ => match quality_idx {
-                1 => qlink_proto::control::QualityIntentMode::PowerSave,
-                2 => qlink_proto::control::QualityIntentMode::OfficeText,
-                3 | 4 => qlink_proto::control::QualityIntentMode::Gaming,
-                _ => qlink_proto::control::QualityIntentMode::Auto,
-            },
-        };
-        let _ = sess
-            .send_control(ControlPayload::QualityIntent(
-                qlink_proto::control::QualityIntent {
-                    mode: intent_mode as i32,
-                    manual_bitrate_kbps: if auto_i == 1 { 0 } else { br },
-                    max_fps: target_fps,
-                    manual_scale_pct: scale_pct.clamp(50, 100),
-                    allow_444: true_color_444,
-                },
-            ))
-            .await;
+        send_viewer_quality(sess, quality_idx, target_fps, init_bitrate, true_color_444, scale_pct).await;
         if privacy_active {
             let _ = sess
                 .send_control(ControlPayload::HostCommand(qlink_proto::control::HostCommand {
@@ -1599,7 +1638,9 @@ async fn main() -> Result<()> {
                         h.abort();
                     }
                     autotest_cancel.store(false, std::sync::atomic::Ordering::Release);
+                    autotest_running.store(true, std::sync::atomic::Ordering::Release);
                     let gui_at = gui.clone();
+                    let at_run_done = autotest_running.clone();
                     let ctx = autotest::PcAutoTestContext {
                         identity: identity.clone(),
                         hub_ws_url: args.hub_url.clone(),
@@ -1622,9 +1663,13 @@ async fn main() -> Result<()> {
                             }
                         }),
                     };
-                    autotest_handle = Some(tokio::spawn(autotest::run_pc_autotest(ctx)));
+                    autotest_handle = Some(tokio::spawn(async move {
+                        autotest::run_pc_autotest(ctx).await;
+                        at_run_done.store(false, std::sync::atomic::Ordering::Release);
+                    }));
                 } else {
                     autotest_cancel.store(true, std::sync::atomic::Ordering::Release);
+                    autotest_running.store(false, std::sync::atomic::Ordering::Release);
                     if let Some(h) = autotest_handle.take() {
                         h.abort();
                     }
@@ -1633,6 +1678,35 @@ async fn main() -> Result<()> {
                         w.show_nudge_pill("已停止 PC 端全功能自测");
                     }
                 }
+                push_ui(
+                    &gui,
+                    live_view_only,
+                    local_audio_muted.load(std::sync::atomic::Ordering::Relaxed),
+                    host_muted_active,
+                    lock_on_disconnect,
+                    local_mic_enabled.load(std::sync::atomic::Ordering::Relaxed),
+                    clipboard_enabled,
+                    host_privacy_active,
+                    &host_privacy_wallpaper,
+                    show_net_hud,
+                    host_display_count,
+                    host_active_display,
+                    quality_idx,
+                    target_fps_sel,
+                    true_color_444,
+                    scale_pct_sel,
+                    relay_assist_session,
+                    last_fps,
+                    last_mbps,
+                    last_rtt,
+                    last_frame_delay,
+                    last_loss_pct,
+                    current_res,
+                    fec_frames,
+                    total_bytes_rx,
+                    &host_encoder_name,
+                    host_encoder_hw,
+                );
             }
             Some(at_cmd) = autotest_cmd_rx.recv() => {
                 match at_cmd {
@@ -1837,6 +1911,54 @@ async fn main() -> Result<()> {
                             arg: next.to_string(),
                         })).await;
                     }
+                    ViewerShortcutAction::CreateVirtualDisplayExtend
+                    | ViewerShortcutAction::CreateVirtualDisplaySolo => {
+                        let is_solo = matches!(act, ViewerShortcutAction::CreateVirtualDisplaySolo);
+                        #[cfg(windows)]
+                        let (req_w, req_h) = unsafe {
+                            use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+                            let w = (GetSystemMetrics(SM_CXSCREEN).max(1280) as u32) & !1;
+                            let h = (GetSystemMetrics(SM_CYSCREEN).max(720) as u32) & !1;
+                            (w, h)
+                        };
+                        #[cfg(not(windows))]
+                        let (req_w, req_h) = (1920u32, 1080u32);
+                        let req_fps = target_fps_sel.clamp(30, 144);
+                        let payload = serde_json::json!({
+                            "width": req_w,
+                            "height": req_h,
+                            "refresh_hz": req_fps,
+                            "scale_pct": 100,
+                            "mode": if is_solo { "solo" } else { "extend" },
+                            "hdr": false,
+                            "auto_destroy_on_exit": true,
+                        })
+                        .to_string();
+                        let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
+                            action: HostActionKind::CreateVirtualDisplay as i32,
+                            enabled: true,
+                            arg: payload,
+                        })).await;
+                        #[cfg(windows)]
+                        if let Some(ref w) = gui {
+                            w.show_nudge_pill(if is_solo {
+                                format!("正在开启独占虚拟超级屏 ({req_w}×{req_h}@{req_fps}Hz)，远端实体屏将熄灭")
+                            } else {
+                                format!("正在创建扩展虚拟超级屏 ({req_w}×{req_h}@{req_fps}Hz)")
+                            });
+                        }
+                    }
+                    ViewerShortcutAction::DestroyVirtualDisplay => {
+                        let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
+                            action: HostActionKind::DestroyVirtualDisplay as i32,
+                            enabled: false,
+                            arg: "all".to_string(),
+                        })).await;
+                        #[cfg(windows)]
+                        if let Some(ref w) = gui {
+                            w.show_nudge_pill("已请求关闭虚拟超级屏并恢复远端实体显示器".to_string());
+                        }
+                    }
                     ViewerShortcutAction::TogglePrivacyScreen => {
                         host_privacy_active = !host_privacy_active;
                         let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
@@ -1926,42 +2048,28 @@ async fn main() -> Result<()> {
                     | ViewerShortcutAction::SetQualityHd
                     | ViewerShortcutAction::SetQualityOriginal
                     | ViewerShortcutAction::SetQuality4k => {
-                        let (idx, auto_i, bitrate, default_scale) = match act {
-                            ViewerShortcutAction::SetQualityAuto => (0, 1, 20000, 100),
-                            ViewerShortcutAction::SetQualitySmooth => (1, 0, 5000, 75),
-                            ViewerShortcutAction::SetQualityHd => (2, 0, 16000, 100),
-                            ViewerShortcutAction::SetQualityOriginal => (3, 0, 32000, 100),
-                            _ => (4, 0, 45000, 100),
+                        let (idx, default_scale, label) = match act {
+                            ViewerShortcutAction::SetQualityAuto => (0, 100, "自动"),
+                            ViewerShortcutAction::SetQualitySmooth => (1, 75, "流畅 5M"),
+                            ViewerShortcutAction::SetQualityHd => (2, 100, "高清 16M"),
+                            ViewerShortcutAction::SetQualityOriginal => (3, 100, "原画 32M"),
+                            _ => (4, 100, "4K 45M"),
                         };
                         quality_idx = idx;
                         scale_pct_sel = default_scale;
-                        let chroma = if true_color_444 { "444" } else { "420" };
-                        let arg = format!(
-                            "quality:auto={},fps={},bitrate={},chroma={},scale={}",
-                            auto_i, target_fps_sel, bitrate, chroma, scale_pct_sel
-                        );
-                        let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
-                            action: HostActionKind::Unspecified as i32,
-                            enabled: true,
-                            arg,
-                        })).await;
-                        let intent_mode = match quality_idx {
-                            1 => qlink_proto::control::QualityIntentMode::PowerSave,
-                            2 => qlink_proto::control::QualityIntentMode::OfficeText,
-                            3 | 4 => qlink_proto::control::QualityIntentMode::Gaming,
-                            _ => qlink_proto::control::QualityIntentMode::Auto,
-                        };
-                        let _ = session
-                            .send_control(ControlPayload::QualityIntent(
-                                qlink_proto::control::QualityIntent {
-                                    mode: intent_mode as i32,
-                                    manual_bitrate_kbps: if auto_i == 1 { 0 } else { bitrate },
-                                    max_fps: target_fps_sel,
-                                    manual_scale_pct: scale_pct_sel,
-                                    allow_444: true_color_444,
-                                },
-                            ))
-                            .await;
+                        send_viewer_quality(
+                            &session,
+                            quality_idx,
+                            target_fps_sel,
+                            init_bitrate,
+                            true_color_444,
+                            scale_pct_sel,
+                        )
+                        .await;
+                        #[cfg(windows)]
+                        if let Some(ref w) = gui {
+                            w.show_nudge_pill(format!("画质已切换: {} · {} FPS", label, target_fps_sel));
+                        }
                     }
                     ViewerShortcutAction::SetFps30
                     | ViewerShortcutAction::SetFps60
@@ -1975,11 +2083,19 @@ async fn main() -> Result<()> {
                             ViewerShortcutAction::SetFps144 => 144,
                             _ => 60,
                         };
-                        let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
-                            action: HostActionKind::Unspecified as i32,
-                            enabled: true,
-                            arg: format!("quality:fps={}", target_fps_sel),
-                        })).await;
+                        send_viewer_quality(
+                            &session,
+                            quality_idx,
+                            target_fps_sel,
+                            init_bitrate,
+                            true_color_444,
+                            scale_pct_sel,
+                        )
+                        .await;
+                        #[cfg(windows)]
+                        if let Some(ref w) = gui {
+                            w.show_nudge_pill(format!("帧率上限已切换: {} FPS", target_fps_sel));
+                        }
                     }
                     ViewerShortcutAction::ToggleTrueColor
                     | ViewerShortcutAction::SetColorStandard
@@ -1989,12 +2105,19 @@ async fn main() -> Result<()> {
                             ViewerShortcutAction::SetColorTrue444 => true,
                             _ => !true_color_444,
                         };
-                        let chroma = if true_color_444 { "444" } else { "420" };
-                        let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
-                            action: HostActionKind::Unspecified as i32,
-                            enabled: true,
-                            arg: format!("quality:chroma={}", chroma),
-                        })).await;
+                        send_viewer_quality(
+                            &session,
+                            quality_idx,
+                            target_fps_sel,
+                            init_bitrate,
+                            true_color_444,
+                            scale_pct_sel,
+                        )
+                        .await;
+                        #[cfg(windows)]
+                        if let Some(ref w) = gui {
+                            w.show_nudge_pill(if true_color_444 { "色彩模式: 真彩 (4:4:4)" } else { "色彩模式: 常规 (4:2:0)" });
+                        }
                     }
                     ViewerShortcutAction::ToggleRelayAssist => {
                         cli_force_relay_active = false;
@@ -2024,11 +2147,19 @@ async fn main() -> Result<()> {
                             ViewerShortcutAction::SetScale50 => 50,
                             _ => 100,
                         };
-                        let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
-                            action: HostActionKind::Unspecified as i32,
-                            enabled: true,
-                            arg: format!("quality:scale={}", scale_pct_sel),
-                        })).await;
+                        send_viewer_quality(
+                            &session,
+                            quality_idx,
+                            target_fps_sel,
+                            init_bitrate,
+                            true_color_444,
+                            scale_pct_sel,
+                        )
+                        .await;
+                        #[cfg(windows)]
+                        if let Some(ref w) = gui {
+                            w.show_nudge_pill(format!("编码缩放已切换: {}%", scale_pct_sel));
+                        }
                     }
                     ViewerShortcutAction::ToggleHostMute => {
                         host_muted_active = !host_muted_active;
@@ -2155,6 +2286,10 @@ async fn main() -> Result<()> {
                         if let Some(ref w) = gui {
                             w.toggle_mouse_lock();
                         }
+                    }
+                    ViewerShortcutAction::ToggleAutoTest => {
+                        let currently_running = autotest_running.load(std::sync::atomic::Ordering::Acquire);
+                        let _ = autotest_trig_tx.try_send(!currently_running);
                     }
                 }
                 push_ui(
@@ -2390,6 +2525,16 @@ async fn main() -> Result<()> {
                         if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&st.displays_json) {
                             if !arr.is_empty() {
                                 host_display_count = arr.len() as u32;
+                            }
+                        }
+                        if !st.vdd_status.is_empty() {
+                            #[cfg(windows)]
+                            if let Some(ref w) = gui {
+                                w.update_vdd_state(
+                                    st.vdd_status.clone(),
+                                    st.vdd_backend.clone(),
+                                    st.vdd_solo_active,
+                                );
                             }
                         }
                     }

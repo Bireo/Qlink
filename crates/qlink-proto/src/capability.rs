@@ -152,7 +152,10 @@ pub const fn required_cap_for_host_action(action: HostActionKind) -> Option<u32>
         | HostActionKind::SetResolution
         | HostActionKind::SetCursorVisible
         | HostActionKind::SetHostMute
-        | HostActionKind::SetRestoreMuteOnExit => Some(CAP_DISPLAY_SETTINGS),
+        | HostActionKind::SetRestoreMuteOnExit
+        | HostActionKind::CreateVirtualDisplay
+        | HostActionKind::DestroyVirtualDisplay
+        | HostActionKind::ConfigureVirtualDisplay => Some(CAP_DISPLAY_SETTINGS),
         HostActionKind::ReleaseAllInput => Some(CAP_CONTROL),
         HostActionKind::Unspecified => None,
     }

@@ -102,6 +102,7 @@ export interface Prefs {
   bitrateKbps: number;
   privacyScreen: boolean;
   privacyWallpaper: PrivacyWallpaperId;
+  autoHeadlessVdd: boolean;
   muteHost: boolean;
   clipboard: boolean;
   clipboardDirection: ClipboardDirectionId;
@@ -185,6 +186,7 @@ export const DEFAULT_PREFS: Prefs = {
   bitrateKbps: 8000,
   privacyScreen: false,
   privacyWallpaper: "tech_grid",
+  autoHeadlessVdd: true,
   muteHost: false,
   clipboard: true,
   clipboardDirection: "bidirectional",

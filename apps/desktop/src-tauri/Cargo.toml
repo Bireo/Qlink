@@ -24,6 +24,7 @@ hex = "0.4"
 qlink-advanced = { path = "../../../crates/qlink-advanced" }
 qlink-media = { path = "../../../crates/qlink-media" }
 qlink-net = { path = "../../../crates/qlink-net" }
+qlink-vdd = { path = "../../../crates/qlink-vdd" }
 rand = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

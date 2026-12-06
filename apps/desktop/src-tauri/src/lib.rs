@@ -232,6 +232,7 @@ struct HostLaunchOptions {
     require_assist_code: Option<bool>,
     download_dir: Option<String>,
     proxy_url: Option<String>,
+    auto_headless_vdd: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -2212,6 +2213,9 @@ fn start_host_daemon(
     if opts.privacy_screen {
         cmd.arg("--privacy-screen");
     }
+    if opts.auto_headless_vdd == Some(false) {
+        cmd.arg("--no-auto-headless-vdd");
+    }
     if let Some(ref wp) = opts.privacy_wallpaper {
         let trimmed = wp.trim();
         if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -4188,6 +4192,19 @@ fn commit_and_launch_update(
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[tauri::command]
+fn get_vdd_status() -> Result<qlink_vdd::VddStatusSnapshot, String> {
+    let mgr = qlink_vdd::VirtualDisplayManager::global();
+    mgr.refresh_backend();
+    Ok(mgr.status_snapshot())
+}
+
+#[tauri::command]
+fn emergency_restore_vdd() -> Result<(), String> {
+    qlink_vdd::VirtualDisplayManager::global().emergency_restore();
+    Ok(())
+}
+
 pub fn run() {
     let started_silently = std::env::args().any(|a| {
         matches!(
@@ -4312,6 +4329,8 @@ pub fn run() {
             stop_local_hub,
             start_host_daemon,
             stop_host_daemon,
+            get_vdd_status,
+            emergency_restore_vdd,
             set_local_short_id,
             get_incoming_host_sessions,
             disconnect_incoming_control,

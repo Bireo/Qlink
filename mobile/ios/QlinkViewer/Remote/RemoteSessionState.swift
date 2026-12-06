@@ -411,6 +411,37 @@ final class RemoteSessionStore: ObservableObject {
         bridge.sendHostCommand(action: QLINK_HOST_ACTION_SWITCH_DISPLAY, enabled: true, arg: "\(idx)")
     }
 
+    /// Creates a Qlink Virtual Super Display matched to this iOS device's native landscape pixels
+    /// and ProMotion refresh rate (with optional Dynamic Island/notch inset deduction).
+    func createVirtualDisplay(solo: Bool, bridge: QlinkBridge) {
+        let native = UIScreen.main.nativeBounds
+        var longSide = Int(max(native.width, native.height))
+        let shortSide = Int(min(native.width, native.height))
+        if adaptiveNotchAvoidance,
+           let win = UIApplication.shared.connectedScenes
+               .compactMap({ $0 as? UIWindowScene })
+               .flatMap({ $0.windows })
+               .first(where: { $0.isKeyWindow }) {
+            let safeInset = max(win.safeAreaInsets.left, win.safeAreaInsets.right, win.safeAreaInsets.top)
+            let pxDeduct = Int(safeInset * UIScreen.main.scale)
+            if longSide - pxDeduct >= 1280 {
+                longSide -= pxDeduct
+            }
+        }
+        let w = max(1280, min(3840, longSide)) & ~1
+        let h = max(720, min(2160, shortSide)) & ~1
+        let hz = max(60, min(120, UIScreen.main.maximumFramesPerSecond))
+        let modeStr = solo ? "solo" : "extend"
+        let payload = "{\"width\":\(w),\"height\":\(h),\"refresh_hz\":\(hz),\"scale_pct\":150,\"mode\":\"\(modeStr)\",\"hdr\":false,\"auto_destroy_on_exit\":true}"
+        bridge.sendHostCommand(action: QLINK_HOST_ACTION_CREATE_VIRTUAL_DISPLAY, enabled: true, arg: payload)
+        showTransientToast(solo ? "正在开启独占超级屏 (\(w)×\(h)@\(hz)Hz)" : "正在创建扩展超级屏 (\(w)×\(h)@\(hz)Hz)")
+    }
+
+    func destroyVirtualDisplays(bridge: QlinkBridge) {
+        bridge.sendHostCommand(action: QLINK_HOST_ACTION_DESTROY_VIRTUAL_DISPLAY, enabled: false, arg: "all")
+        showTransientToast("已关闭虚拟超级屏并恢复实体屏")
+    }
+
     func applyResolution(spec: String, width: Int, height: Int, bridge: QlinkBridge) {
         selectedResolution = spec
         if spec == "FOLLOW_HOST" {

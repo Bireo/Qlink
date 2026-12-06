@@ -265,8 +265,8 @@ impl OperatingPointSelector {
             QualityIntentMode::OfficeText => {
                 eff_fps = eff_fps.min(60);
             }
-            QualityIntentMode::Auto if content == ContentClass::Static => {
-                eff_fps = eff_fps.min(24);
+            QualityIntentMode::Auto if content == ContentClass::Static && bitrate_kbps < 15_000 => {
+                eff_fps = eff_fps.min(30);
             }
             _ => {}
         }

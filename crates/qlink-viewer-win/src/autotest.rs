@@ -29,6 +29,7 @@ pub struct PcAutoTestContext {
     pub target_device_id: String,
     pub force_relay: bool,
     pub allow_pure_relay: bool,
+    #[allow(dead_code)]
     pub assist_code: Option<String>,
     pub session_id: String,
     pub live_conn: quinn::Connection,

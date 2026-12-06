@@ -95,6 +95,14 @@ pub enum ViewerShortcutAction {
     ReleaseAllInput,
     /// Toggle RawInput mouse lock mode for Fullscreen Exclusive Games (escaped via Ctrl+Alt+Shift).
     ToggleMouseLock,
+    /// Create a Qlink Virtual Super Display in Extend mode matching local screen resolution/FPS.
+    CreateVirtualDisplayExtend,
+    /// Create a Qlink Virtual Super Display in Solo mode (Hardware Privacy — turns off remote physical screens).
+    CreateVirtualDisplaySolo,
+    /// Destroy active Qlink Virtual Super Display(s) and restore remote physical screens.
+    DestroyVirtualDisplay,
+    /// Toggle Dev PC-to-PC 10-Stage Extreme-Stress AutoTest directly from Viewer floating sidebar.
+    ToggleAutoTest,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -110,6 +118,9 @@ pub struct ViewerUiState {
     pub show_net_hud: bool,
     pub display_count: u32,
     pub active_display: u32,
+    pub vdd_status: String,
+    pub vdd_backend: String,
+    pub vdd_solo_active: bool,
     pub quality_idx: u8, // 0=自动, 1=流畅, 2=高清, 3=原画
     pub target_fps: u32, // 30, 60, 90, 120, 144
     pub true_color_444: bool,
@@ -144,6 +155,7 @@ pub struct ViewerUiState {
     pub present_jitter_p99_ms: f32,
     pub hw_cursor_active: bool,
     pub mouse_locked: bool,
+    pub autotest_running: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -214,10 +226,10 @@ pub fn token_to_vk(token: &str) -> Option<u32> {
         "end" => Some(0x23),
         "pageup" | "pgup" => Some(0x21),
         "pagedown" | "pgdn" => Some(0x22),
-        "left" | "arrowleft" => Some(0x25),
-        "up" | "arrowup" => Some(0x26),
-        "right" | "arrowright" => Some(0x27),
-        "down" | "arrowdown" => Some(0x28),
+        "left" | "arrowleft" | "←" => Some(0x25),
+        "up" | "arrowup" | "↑" => Some(0x26),
+        "right" | "arrowright" | "→" => Some(0x27),
+        "down" | "arrowdown" | "↓" => Some(0x28),
         "printscreen" | "prtsc" => Some(0x2C),
         "-" | "minus" => Some(0xBD),
         "=" | "equal" => Some(0xBB),
@@ -415,6 +427,9 @@ mod win_impl {
         ToggleMic,
         NextScreen,
         PrevScreen,
+        VddCreateExtend,
+        VddCreateSolo,
+        VddDestroyAll,
         ToggleScaleFill,
         Scale100,
         Scale85,
@@ -456,6 +471,7 @@ mod win_impl {
         LockWorkstation,
         RebootHost,
         ShutdownHost,
+        ToggleAutoTest,
     }
 
     #[derive(Clone, Copy)]
@@ -1593,9 +1609,28 @@ mod win_impl {
             }
         }
 
-        pub fn update_ui_state(&self, ui: ViewerUiState) {
+        pub fn update_ui_state(&self, mut ui: ViewerUiState) {
             if let Ok(mut g) = self.state.ui_state.lock() {
+                if ui.vdd_status.is_empty() {
+                    ui.vdd_status = g.vdd_status.clone();
+                    ui.vdd_backend = g.vdd_backend.clone();
+                    ui.vdd_solo_active = g.vdd_solo_active;
+                }
                 *g = ui;
+            }
+            let h = self.state.hwnd.load(Ordering::Acquire);
+            if h != 0 {
+                unsafe {
+                    let _ = PostMessageW(HWND(h as *mut _), WM_APP_UI_SYNC, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+
+        pub fn update_vdd_state(&self, status: String, backend: String, solo_active: bool) {
+            if let Ok(mut g) = self.state.ui_state.lock() {
+                g.vdd_status = status;
+                g.vdd_backend = backend;
+                g.vdd_solo_active = solo_active;
             }
             let h = self.state.hwnd.load(Ordering::Acquire);
             if h != 0 {
@@ -1657,19 +1692,20 @@ mod win_impl {
         let mut fn_chords = Vec::new();
         for (name, tokens) in &keymap.function_shortcuts {
             let action = match name.as_str() {
-                "toggleViewMode" => Some(ViewerShortcutAction::ToggleViewMode),
-                "toggleMute" => Some(ViewerShortcutAction::ToggleMute),
-                "prevScreen" => Some(ViewerShortcutAction::PrevScreen),
-                "nextScreen" => Some(ViewerShortcutAction::NextScreen),
-                "togglePrivacyScreen" => Some(ViewerShortcutAction::TogglePrivacyScreen),
-                "exitPrivacy" => Some(ViewerShortcutAction::ExitPrivacy),
-                "sendCad" => Some(ViewerShortcutAction::SendCad),
-                "toggleNetHud" => Some(ViewerShortcutAction::ToggleNetHud),
-                "openFiles" => Some(ViewerShortcutAction::OpenFiles),
-                "switchWindow" => Some(ViewerShortcutAction::SwitchWindow),
-                "toggleToolbar" => Some(ViewerShortcutAction::ToggleToolbar),
-                "toggleFab" => Some(ViewerShortcutAction::ToggleFab),
-                "toggleAnnotate" => Some(ViewerShortcutAction::ToggleAnnotate),
+                "toggleViewMode" | "toggle_view_mode" => Some(ViewerShortcutAction::ToggleViewMode),
+                "toggleMute" | "toggle_mute" => Some(ViewerShortcutAction::ToggleMute),
+                "prevScreen" | "prev_screen" => Some(ViewerShortcutAction::PrevScreen),
+                "nextScreen" | "next_screen" => Some(ViewerShortcutAction::NextScreen),
+                "togglePrivacyScreen" | "toggle_privacy_screen" => Some(ViewerShortcutAction::TogglePrivacyScreen),
+                "exitPrivacy" | "exit_privacy" => Some(ViewerShortcutAction::ExitPrivacy),
+                "sendCad" | "send_cad" => Some(ViewerShortcutAction::SendCad),
+                "toggleNetHud" | "toggle_net_hud" => Some(ViewerShortcutAction::ToggleNetHud),
+                "openFiles" | "open_files" => Some(ViewerShortcutAction::OpenFiles),
+                "switchWindow" | "switch_window" => Some(ViewerShortcutAction::SwitchWindow),
+                "toggleToolbar" | "toggle_toolbar" => Some(ViewerShortcutAction::ToggleToolbar),
+                "toggleFab" | "toggle_fab" => Some(ViewerShortcutAction::ToggleFab),
+                "toggleAnnotate" | "toggle_annotate" => Some(ViewerShortcutAction::ToggleAnnotate),
+                "unlockMouse" | "unlock_mouse" => Some(ViewerShortcutAction::ToggleMouseLock),
                 _ => None,
             };
             if let (Some(act), Some(ch)) = (action, parse_shortcut_chord(tokens)) {
@@ -2139,8 +2175,12 @@ mod win_impl {
             UiHitId::ToggleMic => send_sc(ViewerShortcutAction::ToggleMic),
             UiHitId::NextScreen => send_sc(ViewerShortcutAction::NextScreen),
             UiHitId::PrevScreen => send_sc(ViewerShortcutAction::PrevScreen),
+            UiHitId::VddCreateExtend => send_sc(ViewerShortcutAction::CreateVirtualDisplayExtend),
+            UiHitId::VddCreateSolo => send_sc(ViewerShortcutAction::CreateVirtualDisplaySolo),
+            UiHitId::VddDestroyAll => send_sc(ViewerShortcutAction::DestroyVirtualDisplay),
             UiHitId::ToggleClipboard => send_sc(ViewerShortcutAction::ToggleClipboard),
             UiHitId::ToggleNetHud => send_sc(ViewerShortcutAction::ToggleNetHud),
+            UiHitId::ToggleAutoTest => send_sc(ViewerShortcutAction::ToggleAutoTest),
             UiHitId::TogglePrivacy => send_sc(ViewerShortcutAction::TogglePrivacyScreen),
             UiHitId::SelectPrivacyWallpaper(idx) => {
                 if let Some(meta) = qlink_advanced::privacy_wallpapers::PRIVACY_WALLPAPERS.get(idx) {
@@ -3514,7 +3554,7 @@ mod win_impl {
                     let desired_h = match ov.page {
                         DrawerPage::Main => if ui.view_only { 386.0 * s } else { 592.0 * s },
                         DrawerPage::Quality => 394.0 * s,
-                        DrawerPage::Screen => 292.0 * s,
+                        DrawerPage::Screen => 404.0 * s,
                         DrawerPage::Peripherals => 152.0 * s,
                         DrawerPage::Security => 380.0 * s,
                         DrawerPage::PrivacyWallpaper => 560.0 * s,
@@ -3718,7 +3758,15 @@ mod win_impl {
                         }
                         nav_rows.push((UiHitId::NavMore, IconKind::Signal, "更多", more_val));
 
-                        let sys_card_reserve = if !ui.view_only { row_h + 10.0 * s } else { 0.0 };
+                        let sys_card_reserve = if !ui.view_only {
+                            if cfg!(feature = "dev-telemetry") {
+                                row_h * 2.0 + 18.0 * s
+                            } else {
+                                row_h + 10.0 * s
+                            }
+                        } else {
+                            0.0
+                        };
                         let max_rows = (((bottom_limit - sys_card_reserve) - y) / row_h).floor().max(0.0) as usize;
                         let show_cnt = nav_rows.len().min(max_rows);
                         if show_cnt > 0 {
@@ -3749,6 +3797,52 @@ mod win_impl {
                             draw_text(&rt, &brush, &fonts.body, "系统快捷操作", d2d_rect(in_l + 36.0 * s, y, in_r - 24.0 * s, y + row_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
                             draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::ChevronRight, in_r - 13.0 * s, y + row_h * 0.5, 11.0 * s, txt_sec);
                             push_hit(sys_rc, UiHitId::NavSystemActions);
+                            y += row_h + 8.0 * s;
+                        }
+                        if cfg!(feature = "dev-telemetry") && y + row_h <= bottom_limit {
+                            let at_rc = d2d_rect(in_l, y, in_r, y + row_h);
+                            let at_bg = if ui.autotest_running {
+                                if hovered_now == UiHitId::ToggleAutoTest { rgba(220, 38, 38, 0.52) } else { rgba(220, 38, 38, 0.34) }
+                            } else if hovered_now == UiHitId::ToggleAutoTest {
+                                rgba(2, 132, 199, 0.45)
+                            } else {
+                                rgba(2, 132, 199, 0.24)
+                            };
+                            fill_rrect(&rt, &brush, at_rc, 11.0 * s, at_bg);
+                            stroke_rrect(
+                                &rt,
+                                &brush,
+                                at_rc,
+                                11.0 * s,
+                                if ui.autotest_running { rgba(248, 113, 113, 0.72) } else { rgba(56, 189, 248, 0.65) },
+                                1.0 * s,
+                            );
+                            draw_vector_icon(
+                                &factory,
+                                &rt,
+                                &brush,
+                                st_ref,
+                                IconKind::Refresh,
+                                in_l + 18.0 * s,
+                                y + row_h * 0.5,
+                                15.0 * s,
+                                if ui.autotest_running { rgba(254, 202, 202, 1.0) } else { rgba(125, 211, 252, 1.0) },
+                            );
+                            let at_lbl = if ui.autotest_running {
+                                "停止 PC 端全功能自测"
+                            } else {
+                                "Dev 一键全功能自测 (10阶段)"
+                            };
+                            draw_text(
+                                &rt,
+                                &brush,
+                                &fonts.body_bold,
+                                at_lbl,
+                                d2d_rect(in_l + 36.0 * s, y, in_r - 12.0 * s, y + row_h),
+                                rgba(248, 250, 252, 1.0),
+                                DWRITE_TEXT_ALIGNMENT_LEADING,
+                            );
+                            push_hit(at_rc, UiHitId::ToggleAutoTest);
                         }
                     } else {
                         // ==================== Sub-Page Header (< 返回 + Title) ====================
@@ -3945,6 +4039,30 @@ mod win_impl {
                                 draw_text(&rt, &brush, &fonts.body, "下一显示器", next_rc, txt_pri, DWRITE_TEXT_ALIGNMENT_CENTER);
                                 push_hit(prev_rc, UiHitId::PrevScreen);
                                 push_hit(next_rc, UiHitId::NextScreen);
+                                y += 36.0 * s + 12.0 * s;
+
+                                let vdd_label = match ui.vdd_status.as_str() {
+                                    "active" if ui.vdd_solo_active => format!("虚拟超级屏 · 独占熄屏 ({})", ui.vdd_backend),
+                                    "active" => format!("虚拟超级屏 · 运行中 ({})", ui.vdd_backend),
+                                    "ready" => format!("虚拟超级屏 · 就绪 ({})", ui.vdd_backend),
+                                    "error" => "虚拟超级屏 · 异常".to_string(),
+                                    _ => "虚拟超级屏 · 未装驱动".to_string(),
+                                };
+                                draw_text(&rt, &brush, &fonts.section, &vdd_label, d2d_rect(in_l + 2.0 * s, y, in_r, y + 16.0 * s), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                y += 20.0 * s;
+                                let vdd_ext_rc = d2d_rect(in_l, y, in_l + bw, y + 36.0 * s);
+                                let vdd_solo_rc = d2d_rect(in_l + bw + 8.0 * s, y, in_r, y + 36.0 * s);
+                                fill_rrect(&rt, &brush, vdd_ext_rc, 10.0 * s, if hovered_now == UiHitId::VddCreateExtend { card_hov } else { card_bg });
+                                fill_rrect(&rt, &brush, vdd_solo_rc, 10.0 * s, if ui.vdd_solo_active { accent } else if hovered_now == UiHitId::VddCreateSolo { card_hov } else { card_bg });
+                                draw_text(&rt, &brush, &fonts.body, "+ 扩展超级屏", vdd_ext_rc, txt_pri, DWRITE_TEXT_ALIGNMENT_CENTER);
+                                draw_text(&rt, &brush, if ui.vdd_solo_active { &fonts.body_bold } else { &fonts.body }, "独占熄屏防窥", vdd_solo_rc, if ui.vdd_solo_active { rgba(255, 255, 255, 1.0) } else { txt_pri }, DWRITE_TEXT_ALIGNMENT_CENTER);
+                                push_hit(vdd_ext_rc, UiHitId::VddCreateExtend);
+                                push_hit(vdd_solo_rc, UiHitId::VddCreateSolo);
+                                y += 36.0 * s + 8.0 * s;
+                                let vdd_off_rc = d2d_rect(in_l, y, in_r, y + 34.0 * s);
+                                fill_rrect(&rt, &brush, vdd_off_rc, 10.0 * s, if hovered_now == UiHitId::VddDestroyAll { card_hov } else { card_bg });
+                                draw_text(&rt, &brush, &fonts.body, "关闭虚拟屏 / 恢复实体屏", vdd_off_rc, txt_sec, DWRITE_TEXT_ALIGNMENT_CENTER);
+                                push_hit(vdd_off_rc, UiHitId::VddDestroyAll);
                             }
                             DrawerPage::Peripherals => {
                                 let mouse_locked_now = state.mouse_locked.load(Ordering::Acquire);
@@ -4220,6 +4338,23 @@ mod win_impl {
                                 draw_text(&rt, &brush, &fonts.body, "桌面显示网络状态", d2d_rect(in_l + 36.0 * s, y + row_h, in_r - 56.0 * s, y + row_h * 2.0), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
                                 draw_toggle_switch(&rt, &brush, d2d_rect(in_r - 48.0 * s, y + row_h + 10.0 * s, in_r - 12.0 * s, y + row_h + 30.0 * s), ui.show_net_hud);
                                 push_hit(hud_r, UiHitId::ToggleNetHud);
+
+                                if cfg!(feature = "dev-telemetry") {
+                                    let at_y = y + row_h * 2.0 + 12.0 * s;
+                                    let at_r = d2d_rect(in_l, at_y, in_r, at_y + row_h);
+                                    let at_bg = if ui.autotest_running {
+                                        if hovered_now == UiHitId::ToggleAutoTest { rgba(220, 38, 38, 0.52) } else { rgba(220, 38, 38, 0.34) }
+                                    } else if hovered_now == UiHitId::ToggleAutoTest {
+                                        rgba(2, 132, 199, 0.45)
+                                    } else {
+                                        rgba(2, 132, 199, 0.24)
+                                    };
+                                    fill_rrect(&rt, &brush, at_r, 11.0 * s, at_bg);
+                                    stroke_rrect(&rt, &brush, at_r, 11.0 * s, if ui.autotest_running { rgba(248, 113, 113, 0.72) } else { rgba(56, 189, 248, 0.65) }, 1.0 * s);
+                                    draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Refresh, in_l + 18.0 * s, at_y + row_h * 0.5, 15.0 * s, if ui.autotest_running { rgba(254, 202, 202, 1.0) } else { rgba(125, 211, 252, 1.0) });
+                                    draw_text(&rt, &brush, &fonts.body_bold, if ui.autotest_running { "停止 PC 端全功能自测" } else { "Dev 一键全功能自测 (10阶段)" }, d2d_rect(in_l + 36.0 * s, at_y, in_r - 12.0 * s, at_y + row_h), rgba(248, 250, 252, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING);
+                                    push_hit(at_r, UiHitId::ToggleAutoTest);
+                                }
                             }
                             DrawerPage::SystemActions => {
                                 let acts = [

@@ -700,6 +700,62 @@ private fun ScreenSubPage(
                 }
             }
 
+            val ctx = androidx.compose.ui.platform.LocalContext.current
+            val dm = ctx.resources.displayMetrics
+            val devLong = maxOf(dm.widthPixels, dm.heightPixels)
+            val devShort = minOf(dm.widthPixels, dm.heightPixels)
+            val devHz = runCatching {
+                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    ctx.display?.refreshRate?.toInt() ?: 60
+                } else 60
+            }.getOrDefault(60)
+            val vddLabel = when {
+                controller.vddStatus == "active" && controller.vddSoloActive -> "虚拟超级屏 · 独占熄屏中"
+                controller.vddStatus == "active" -> "虚拟超级屏 · 运行中"
+                controller.vddStatus == "ready" -> "虚拟超级屏 · 驱动就绪"
+                else -> "虚拟超级屏 · 需安装驱动"
+            }
+            RemoteSectionTitle(vddLabel)
+            RemoteCardGroup {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { controller.createVirtualDisplay(devLong, devShort, devHz, solo = false) }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("开启扩展虚拟超级屏", color = Color.White, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
+                        Text("按本机分辨率 (${devLong}×${devShort}@${devHz}Hz) 1:1 扩展无黑边", color = Color(0x99FFFFFF), fontSize = 11.5.sp)
+                    }
+                }
+                RemoteRowDivider()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { controller.createVirtualDisplay(devLong, devShort, devHz, solo = true) }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("独占虚拟屏（硬件熄屏防窥）", color = if (controller.vddSoloActive) RemoteColors.PrimaryBlue else Color.White, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
+                        Text("断开远端实体显示器输出，断连/崩溃自动恢复", color = Color(0x99FFFFFF), fontSize = 11.5.sp)
+                    }
+                }
+                if (controller.vddStatus == "active" || controller.displays.any { it.isVirtual }) {
+                    RemoteRowDivider()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { controller.destroyVirtualDisplays() }
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        Text("关闭虚拟超级屏 / 恢复实体屏", color = Color(0xFFFF6B6B), fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+
             RemoteCardGroup {
                 RemoteSwitchRow(
                     title = "快速切换屏幕",

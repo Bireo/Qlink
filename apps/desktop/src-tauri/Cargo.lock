@@ -2831,6 +2831,7 @@ dependencies = [
  "qlink-advanced",
  "qlink-media",
  "qlink-net",
+ "qlink-vdd",
  "rand 0.8.8",
  "serde",
  "serde_json",
@@ -2889,6 +2890,18 @@ dependencies = [
  "bytes",
  "prost",
  "serde",
+]
+
+[[package]]
+name = "qlink-vdd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "directories",
+ "serde",
+ "serde_json",
+ "tracing",
+ "windows 0.58.0",
 ]
 
 [[package]]

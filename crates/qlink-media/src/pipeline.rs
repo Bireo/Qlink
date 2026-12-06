@@ -415,10 +415,11 @@ mod frame_queue_tests {
     }
 }
 
-/// Viewer-side bounded compressed access unit queue (capacity 8) that feeds up to 8 units
-/// or a 4ms budget per render tick and presents only the newest decoded picture.
+/// Viewer-side bounded compressed access unit queue (capacity 64) that feeds up to 32 units
+/// or a 16ms budget per render tick and presents only the newest decoded picture.
+/// Incoming keyframes automatically supersede older queued frames without triggering overflow!
 pub struct BatchDecodeScheduler<U> {
-    queue: VecDeque<U>,
+    queue: VecDeque<(U, bool)>,
     capacity: usize,
     max_batch: usize,
     budget: Duration,
@@ -427,24 +428,47 @@ pub struct BatchDecodeScheduler<U> {
 impl<U> Default for BatchDecodeScheduler<U> {
     fn default() -> Self {
         Self {
-            queue: VecDeque::with_capacity(16),
-            capacity: 16,
-            max_batch: 12,
-            budget: Duration::from_millis(8),
+            queue: VecDeque::with_capacity(64),
+            capacity: 64,
+            max_batch: 32,
+            budget: Duration::from_millis(16),
         }
     }
 }
 
 impl<U> BatchDecodeScheduler<U> {
-    /// Pushes one compressed access unit. Returns `true` if overflow occurred (caller should reset decoder & request IDR).
+    /// Pushes one compressed access unit (non-keyframe). Returns `true` if overflow occurred.
     pub fn push(&mut self, unit: U) -> bool {
+        self.push_unit(unit, false)
+    }
+
+    /// Pushes one compressed access unit with explicit keyframe metadata.
+    /// - A keyframe starts an independent GOP, so older buffered frames can be dropped cleanly
+    ///   without breaking decode references (`overflow = false`), cutting backlog latency to 0!
+    /// - Returns `true` only when non-keyframe backlog hits `capacity` and drops frames.
+    pub fn push_unit(&mut self, unit: U, is_keyframe: bool) -> bool {
+        if is_keyframe {
+            self.queue.clear();
+            self.queue.push_back((unit, true));
+            return false;
+        }
         if self.queue.len() >= self.capacity {
             self.queue.clear();
-            self.queue.push_back(unit);
+            self.queue.push_back((unit, false));
             return true;
         }
-        self.queue.push_back(unit);
+        self.queue.push_back((unit, false));
         false
+    }
+
+    /// Returns `true` if the front of the queue is a keyframe ready to decode immediately.
+    pub fn front_is_keyframe(&self) -> bool {
+        self.queue.front().is_some_and(|(_, kf)| *kf)
+    }
+
+    /// Drops all buffered units (e.g. on decoder reset).
+    pub fn clear(&mut self) {
+        self.queue.clear();
     }
 
     /// Consumes up to `max_batch` units within `budget`, returning only the newest decoded picture `P`.
@@ -452,7 +476,7 @@ impl<U> BatchDecodeScheduler<U> {
         let started = Instant::now();
         let mut newest = None;
         for _ in 0..self.max_batch {
-            let Some(unit) = self.queue.pop_front() else {
+            let Some((unit, _)) = self.queue.pop_front() else {
                 break;
             };
             if let Some(pic) = decode(unit) {
@@ -463,5 +487,33 @@ impl<U> BatchDecodeScheduler<U> {
             }
         }
         newest
+    }
+}
+
+#[cfg(test)]
+mod batch_decode_scheduler_tests {
+    use super::*;
+
+    #[test]
+    fn keyframe_supersedes_backlog_without_overflow_deadlock() {
+        let mut s = BatchDecodeScheduler::default();
+        for i in 1..=20u32 {
+            assert!(!s.push_unit(i, false));
+        }
+        // Recovery IDR arrives after 20 P-frames: supersedes stale frames with NO overflow!
+        assert!(!s.push_unit(100, true));
+        assert!(s.front_is_keyframe());
+        // Trailing 165fps P-frames after the IDR do NOT overflow or discard the IDR!
+        for i in 101..=120u32 {
+            assert!(!s.push_unit(i, false));
+        }
+        assert!(s.front_is_keyframe());
+        let mut seen = Vec::new();
+        let last = s.drain_tick(|u| {
+            seen.push(u);
+            Some(u)
+        });
+        assert_eq!(seen.first().copied(), Some(100));
+        assert_eq!(last, Some(120));
     }
 }

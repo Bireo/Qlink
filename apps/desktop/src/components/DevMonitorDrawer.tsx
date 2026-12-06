@@ -37,8 +37,14 @@ export const DevMonitorDrawer: React.FC<DevMonitorDrawerProps> = ({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [expandedSeq, setExpandedSeq] = useState<number | null>(null);
   const [stressPatternOn, setStressPatternOn] = useState(false);
+  const [drawerNotice, setDrawerNotice] = useState<{ kind: "ok" | "warn" | "err"; text: string } | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const seqRef = useRef(0);
+
+  const showNotice = (kind: "ok" | "warn" | "err", text: string) => {
+    setDrawerNotice({ kind, text });
+    onToast(text);
+  };
 
   useEffect(() => {
     if (!stressPatternOn) return;
@@ -402,6 +408,47 @@ export const DevMonitorDrawer: React.FC<DevMonitorDrawerProps> = ({
           </div>
 
           <div style={{ flex: 1, overflowY: "auto", fontSize: 12 }}>
+            {drawerNotice && (
+              <div
+                style={{
+                  marginBottom: 8,
+                  padding: "7px 10px",
+                  borderRadius: 8,
+                  fontSize: 12,
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: 8,
+                  background:
+                    drawerNotice.kind === "ok"
+                      ? "rgba(22, 163, 74, 0.22)"
+                      : drawerNotice.kind === "warn"
+                        ? "rgba(217, 119, 6, 0.24)"
+                        : "rgba(220, 38, 38, 0.24)",
+                  border:
+                    drawerNotice.kind === "ok"
+                      ? "1px solid rgba(74, 222, 128, 0.55)"
+                      : drawerNotice.kind === "warn"
+                        ? "1px solid rgba(251, 191, 36, 0.6)"
+                        : "1px solid rgba(248, 113, 113, 0.6)",
+                  color:
+                    drawerNotice.kind === "ok"
+                      ? "#bbf7d0"
+                      : drawerNotice.kind === "warn"
+                        ? "#fde68a"
+                        : "#fecaca",
+                }}
+              >
+                <span>{drawerNotice.text}</span>
+                <button
+                  type="button"
+                  onClick={() => setDrawerNotice(null)}
+                  style={{ background: "transparent", border: "none", color: "inherit", cursor: "pointer", fontSize: 12 }}
+                >
+                  ✕
+                </button>
+              </div>
+            )}
             {tab === "dashboard" && (
               <>
                 {renderMetricGrid("被控端 Host 实时快照（5Hz 全量五段延迟）", hostSnap)}
@@ -429,12 +476,15 @@ export const DevMonitorDrawer: React.FC<DevMonitorDrawerProps> = ({
                       try {
                         const n = await invoke<number>("start_viewer_autotest", { targetDeviceId: null });
                         if (n > 0) {
-                          onToast("已启动 PC 控 PC 10 阶段极限全功能自测（进度见控制端窗口顶部胶囊与全量流）");
+                          showNotice("ok", `已向 ${n} 个 PC 控 PC 窗口启动 10 阶段极限全功能自测（进度见控制端窗口顶部胶囊与全量流）`);
                         } else {
-                          onToast("当前无正在进行的 PC 控 PC 连接，请先远程连接一台电脑再点击自测");
+                          showNotice(
+                            "warn",
+                            "本机当前未作为控制端连接其他电脑（若您在被控端打开了此面板，请切回主控电脑点击，或直接在远控窗口右侧「操作 → Dev 一键全功能自测」中启动）"
+                          );
                         }
                       } catch (e: unknown) {
-                        onToast(`启动 PC 自测失败: ${String(e)}`);
+                        showNotice("err", `启动 PC 自测失败: ${String(e)}`);
                       }
                     }}
                     style={{
@@ -455,9 +505,13 @@ export const DevMonitorDrawer: React.FC<DevMonitorDrawerProps> = ({
                     onClick={async () => {
                       try {
                         const n = await invoke<number>("cancel_viewer_autotest", { targetDeviceId: null });
-                        onToast(n > 0 ? "已发送停止 PC 自测指令" : "当前无运行中的 PC 自测");
+                        if (n > 0) {
+                          showNotice("ok", `已向 ${n} 个控制端窗口发送停止 PC 自测指令`);
+                        } else {
+                          showNotice("warn", "本机当前无运行中的 PC 控 PC 自测窗口");
+                        }
                       } catch (e: unknown) {
-                        onToast(`停止失败: ${String(e)}`);
+                        showNotice("err", `停止失败: ${String(e)}`);
                       }
                     }}
                     style={{

@@ -149,6 +149,9 @@ class RemoteSessionController(
     // Screen settings
     val displays = mutableStateListOf<RemoteDisplayItem>()
     var activeDisplayIndex by mutableIntStateOf(0)
+    var vddStatus by mutableStateOf("not_installed")
+    var vddBackend by mutableStateOf("none")
+    var vddSoloActive by mutableStateOf(false)
     var selectedResolution by mutableStateOf("FOLLOW_HOST")
     var selectedScalePct by mutableIntStateOf(prefs.getInt("screen_scale_pct", 100))
     var quickSwitchScreenInTopBar by mutableStateOf(prefs.getBoolean("quick_switch_screen", false))
@@ -349,6 +352,21 @@ class RemoteSessionController(
         nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_SWITCH_DISPLAY, true, index.toString())
     }
 
+    fun createVirtualDisplay(widthPx: Int, heightPx: Int, refreshHz: Int, solo: Boolean) {
+        val w = widthPx.coerceIn(1280, 3840) and 1.inv()
+        val h = heightPx.coerceIn(720, 2160) and 1.inv()
+        val hz = refreshHz.coerceIn(60, 144)
+        val mode = if (solo) "solo" else "extend"
+        val payload = """{"width":$w,"height":$h,"refresh_hz":$hz,"scale_pct":150,"mode":"$mode","hdr":false,"auto_destroy_on_exit":true}"""
+        nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_CREATE_VIRTUAL_DISPLAY, true, payload)
+        inlineToast = if (solo) "正在开启独占超级屏 (${w}×${h}@${hz}Hz)" else "正在创建扩展超级屏 (${w}×${h}@${hz}Hz)"
+    }
+
+    fun destroyVirtualDisplays() {
+        nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_DESTROY_VIRTUAL_DISPLAY, false, "all")
+        inlineToast = "已关闭虚拟超级屏并恢复实体屏"
+    }
+
     fun cycleNextDisplay() {
         if (displays.size <= 1) {
             inlineToast = "当前主机仅有 1 个显示器"
@@ -463,6 +481,11 @@ class RemoteSessionController(
                 hostMuted = obj.optBoolean("host_muted", hostMuted)
                 gamepadDriverReady = obj.optBoolean("gamepad_driver_ready", gamepadDriverReady)
                 activeDisplayIndex = obj.optInt("active_display", activeDisplayIndex)
+                obj.optString("vdd_status", "").takeIf { it.isNotEmpty() }?.let { vddStatus = it }
+                obj.optString("vdd_backend", "").takeIf { it.isNotEmpty() }?.let { vddBackend = it }
+                if (obj.has("vdd_solo_active")) {
+                    vddSoloActive = obj.optBoolean("vdd_solo_active", vddSoloActive)
+                }
                 val arr: JSONArray? = obj.optJSONArray("displays")
                 if (arr != null && arr.length() > 0) {
                     val parsed = mutableListOf<RemoteDisplayItem>()

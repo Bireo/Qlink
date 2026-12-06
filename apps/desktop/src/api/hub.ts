@@ -192,6 +192,18 @@ export interface HostLaunchOptions {
   require_assist_code?: boolean;
   download_dir?: string;
   proxy_url?: string;
+  auto_headless_vdd?: boolean;
+}
+
+export interface VddStatusSnapshot {
+  status: "not_installed" | "ready" | "active" | "error";
+  backend: "qlink-idd" | "parsec-vdd" | "mtt-vdd" | "none";
+  active_count: number;
+  solo_mode_active: boolean;
+  render_gpu_name: string;
+  render_gpu_luid: string;
+  active_monitor_uids: string[];
+  last_error?: string | null;
 }
 
 export interface ProxyTestReport {
@@ -971,6 +983,8 @@ export const native = {
   stopLocalHub: () => auditedInvoke<void>("stop_local_hub"),
   startHostDaemon: (opts: HostLaunchOptions) => auditedInvoke<void>("start_host_daemon", { opts }),
   stopHostDaemon: () => auditedInvoke<void>("stop_host_daemon"),
+  getVddStatus: () => auditedInvoke<VddStatusSnapshot>("get_vdd_status"),
+  emergencyRestoreVdd: () => auditedInvoke<void>("emergency_restore_vdd"),
   setLocalShortId: (shortId: string) => auditedInvoke<void>("set_local_short_id", { shortId }),
   getIncomingHostSessions: () => auditedInvoke<IncomingHostSession[]>("get_incoming_host_sessions"),
   disconnectIncomingControl: (viewerDeviceId?: string) =>

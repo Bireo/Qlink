@@ -1076,6 +1076,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                     "active_height": st.active_height,
                                     "encoder_name": st.encoder_name,
                                     "encoder_hw": st.encoder_hw,
+                                    "vdd_status": st.vdd_status,
+                                    "vdd_backend": st.vdd_backend,
+                                    "vdd_solo_active": st.vdd_solo_active,
                                 }));
                             }
                             Some(ControlPayload::Clipboard(clip)) => {

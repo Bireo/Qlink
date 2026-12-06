@@ -8,6 +8,7 @@ members = [
     "crates/qlink-core",
     "crates/qlink-tools",
     "crates/qlink-advanced",
+    "crates/qlink-vdd",
     "crates/qlink-mobile-ffi",
     "crates/qlink-win-codec",
     "crates/qlink-host-win",
@@ -67,6 +68,7 @@ qlink-hub = { path = "crates/qlink-hub" }
 qlink-core = { path = "crates/qlink-core" }
 qlink-tools = { path = "crates/qlink-tools" }
 qlink-advanced = { path = "crates/qlink-advanced" }
+qlink-vdd = { path = "crates/qlink-vdd" }
 qlink-win-codec = { path = "crates/qlink-win-codec" }
 
 [profile.dev.package.mousiki]

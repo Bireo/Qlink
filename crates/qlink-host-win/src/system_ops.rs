@@ -34,6 +34,14 @@ pub struct DisplayDescriptor {
     pub is_primary: bool,
     pub is_virtual: bool,
     #[serde(default)]
+    pub monitor_uid: String,
+    #[serde(default)]
+    pub is_qlink_vdd: bool,
+    #[serde(default)]
+    pub can_destroy: bool,
+    #[serde(default)]
+    pub adapter_name: String,
+    #[serde(default)]
     pub native_width: u32,
     #[serde(default)]
     pub native_height: u32,
@@ -161,6 +169,8 @@ pub fn enumerate_displays() -> Vec<DisplayDescriptor> {
         DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_PRIMARY_DEVICE, ENUM_CURRENT_SETTINGS,
     };
 
+    let ccd_map = qlink_vdd::query_active_ccd_by_gdi_name();
+    let managed_uids = qlink_vdd::VirtualDisplayManager::global().managed_monitor_uids();
     let mut result = Vec::new();
     let mut dev_idx = 0u32;
     let mut active_idx = 0u32;
@@ -181,7 +191,16 @@ pub fn enumerate_displays() -> Vec<DisplayDescriptor> {
         let dev_name = utf16_to_string(&dd.DeviceName);
         let adapter_str = utf16_to_string(&dd.DeviceString);
         let is_primary = (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
-        let is_virtual = detect_virtual_display(&adapter_str);
+        let ccd_entry = ccd_map.get(&dev_name);
+        let monitor_uid = ccd_entry
+            .map(|c| c.monitor_uid.clone())
+            .unwrap_or_else(|| dev_name.clone());
+        let is_qlink_vdd = ccd_entry.is_some_and(|c| c.is_qlink_vdd)
+            || managed_uids.contains(&monitor_uid);
+        let can_destroy = managed_uids.contains(&monitor_uid);
+        let is_virtual = is_qlink_vdd
+            || ccd_entry.is_some_and(|c| c.is_virtual_hint)
+            || detect_virtual_display(&adapter_str);
 
         let mut dm = DEVMODEW {
             dmSize: std::mem::size_of::<DEVMODEW>() as u16,
@@ -239,6 +258,10 @@ pub fn enumerate_displays() -> Vec<DisplayDescriptor> {
             scale_pct: 100,
             is_primary,
             is_virtual,
+            monitor_uid,
+            is_qlink_vdd,
+            can_destroy,
+            adapter_name: adapter_str,
             native_width,
             native_height,
             supported_modes,
@@ -259,12 +282,27 @@ pub fn enumerate_displays() -> Vec<DisplayDescriptor> {
             scale_pct: 100,
             is_primary: true,
             is_virtual: false,
+            monitor_uid: "fallback-display-0".into(),
+            is_qlink_vdd: false,
+            can_destroy: false,
+            adapter_name: String::new(),
             native_width: 1920,
             native_height: 1080,
             supported_modes: vec!["1920x1080".into()],
         });
     }
     result
+}
+
+/// Resolves a stable `monitor_uid` (or GDI device name) to its current 0-based active display index.
+pub fn find_display_index_by_uid(uid_or_dev: &str) -> Option<u32> {
+    if uid_or_dev.is_empty() {
+        return None;
+    }
+    enumerate_displays()
+        .into_iter()
+        .find(|d| d.monitor_uid == uid_or_dev || d.device_name == uid_or_dev)
+        .map(|d| d.index)
 }
 
 #[cfg(not(windows))]
@@ -281,6 +319,10 @@ pub fn enumerate_displays() -> Vec<DisplayDescriptor> {
         scale_pct: 100,
         is_primary: true,
         is_virtual: false,
+        monitor_uid: "fallback-display-0".into(),
+        is_qlink_vdd: false,
+        can_destroy: false,
+        adapter_name: String::new(),
         native_width: 1920,
         native_height: 1080,
         supported_modes: vec!["1920x1080".into()],

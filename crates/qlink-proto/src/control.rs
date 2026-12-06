@@ -339,6 +339,12 @@ pub enum HostActionKind {
     SetCursorVisible = 14,
     /// Release every held key and mouse button immediately (Viewer focus loss / escape hotkey).
     ReleaseAllInput = 15,
+    /// Create a Qlink Virtual Super Display (`arg`: JSON or `WxH@Hz[:extend|solo]`).
+    CreateVirtualDisplay = 16,
+    /// Destroy a Qlink Virtual Super Display (`arg`: `monitor_uid` or `"all"`).
+    DestroyVirtualDisplay = 17,
+    /// Hot-reconfigure a virtual display's resolution/refresh/DPI/topology (`extend`|`solo`).
+    ConfigureVirtualDisplay = 18,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -416,6 +422,15 @@ pub struct HostStatus {
     /// S1 authoritative Host capability negotiation response (granted_caps_mask, grant_epoch, bulk, final_frame_ack).
     #[prost(message, optional, tag = "26")]
     pub capabilities: Option<NegotiatedCapabilities>,
+    /// Qlink Virtual Super Display status (`"not_installed"` | `"ready"` | `"active"` | `"error"`).
+    #[prost(string, tag = "27")]
+    pub vdd_status: String,
+    /// Active virtual display backend (`"qlink-idd"` | `"parsec-vdd"` | `"mtt-vdd"` | `"none"`).
+    #[prost(string, tag = "28")]
+    pub vdd_backend: String,
+    /// True when Solo Virtual Display (Hardware Privacy Mode) is currently active on the Host.
+    #[prost(bool, tag = "29")]
+    pub vdd_solo_active: bool,
 }
 
 /// Authoritative per-session role enforced at the Host protocol layer (`INP-15`, `INP-16`, `VIEW-01..12`).

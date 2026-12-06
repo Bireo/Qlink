@@ -656,6 +656,68 @@ struct IOSRemoteActionDrawerHost: View {
                     }
                     .remoteCard()
 
+                    RemoteSectionHeader(title: "虚拟超级屏 · \(bridge.vddStatus == "active" ? (bridge.vddSoloActive ? "独占熄屏中" : "运行中") : (bridge.vddStatus == "ready" ? "驱动就绪" : "需安装驱动"))")
+                    VStack(spacing: 0) {
+                        Button {
+                            store.createVirtualDisplay(solo: false, bridge: bridge)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "plus.rectangle.on.rectangle")
+                                    .foregroundStyle(RemotePalette.primaryBlue)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("开启扩展虚拟超级屏")
+                                        .font(.system(size: 14.5, weight: .medium))
+                                        .foregroundStyle(.white)
+                                    Text("按本机分辨率与高刷 1:1 创建无黑边扩展屏")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.white.opacity(0.62))
+                                }
+                                Spacer()
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                        }
+                        .buttonStyle(.plain)
+                        RemoteRowDividerView()
+                        Button {
+                            store.createVirtualDisplay(solo: true, bridge: bridge)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "eye.slash.fill")
+                                    .foregroundStyle(bridge.vddSoloActive ? RemotePalette.primaryBlue : .white.opacity(0.78))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("独占虚拟屏（硬件熄屏防窥）")
+                                        .font(.system(size: 14.5, weight: .medium))
+                                        .foregroundStyle(.white)
+                                    Text("断开远端实体显示器输出，断连/崩溃自动恢复")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.white.opacity(0.62))
+                                }
+                                Spacer()
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                        }
+                        .buttonStyle(.plain)
+                        if bridge.vddStatus == "active" || displays.contains(where: { $0.is_virtual }) {
+                            RemoteRowDividerView()
+                            Button {
+                                store.destroyVirtualDisplays(bridge: bridge)
+                            } label: {
+                                HStack {
+                                    Spacer()
+                                    Text("关闭虚拟超级屏 / 恢复实体屏")
+                                        .font(.system(size: 13.5, weight: .medium))
+                                        .foregroundStyle(Color.red.opacity(0.92))
+                                    Spacer()
+                                }
+                                .padding(.vertical, 11)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .remoteCard()
+
                     VStack(spacing: 0) {
                         RemoteSwitchRowView(
                             title: "快速切换屏幕",

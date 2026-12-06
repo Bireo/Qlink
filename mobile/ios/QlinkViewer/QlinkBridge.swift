@@ -107,6 +107,9 @@ final class QlinkBridge: ObservableObject {
     @Published var telemetry = RemoteTelemetry()
     @Published var localDeviceId = ""
     @Published var displays: [RemoteDisplayInfo] = []
+    @Published var vddStatus: String = "not_installed"
+    @Published var vddBackend: String = "none"
+    @Published var vddSoloActive: Bool = false
     @Published var activeDisplayIndex: UInt32 = 0
     @Published var hostPrivacyMode: UInt32 = 0
     @Published var hostMuted = false
@@ -256,6 +259,9 @@ final class QlinkBridge: ObservableObject {
                let parsed = try? JSONDecoder().decode([RemoteDisplayInfo].self, from: dispData) {
                 displays = parsed
             }
+            if let vs = obj["vdd_status"] as? String, !vs.isEmpty { vddStatus = vs }
+            if let vb = obj["vdd_backend"] as? String, !vb.isEmpty { vddBackend = vb }
+            if let solo = obj["vdd_solo_active"] as? Bool { vddSoloActive = solo }
 
         case "auth_challenge":
             authChallengeRequired = true

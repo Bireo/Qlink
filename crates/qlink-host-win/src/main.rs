@@ -133,6 +133,9 @@ struct Args {
     /// S1 Host-local opt-in allowing unbound standalone `qlink-file/1` sessions (default: rejected).
     #[arg(long, env = "QLINK_ALLOW_STANDALONE_FILE_ONLY", default_value_t = false)]
     allow_standalone_file_only: bool,
+    /// Disable automatic Qlink Virtual Super Display fallback on headless hosts (no physical display).
+    #[arg(long, env = "QLINK_NO_AUTO_HEADLESS_VDD", default_value_t = false)]
+    no_auto_headless_vdd: bool,
 }
 
 fn emit_host_sessions_event() {
@@ -521,6 +524,19 @@ async fn main() -> Result<()> {
     let assist_store = assist_code_display
         .as_deref()
         .map(|c| Arc::new(qlink_advanced::assist_auth::AssistCodeStore::from_code(c)));
+
+    if args.no_auto_headless_vdd {
+        std::env::set_var("QLINK_NO_AUTO_HEADLESS_VDD", "1");
+    }
+    // Initialize Virtual Super Display manager immediately on Host boot so any stale
+    // Solo-Virtual-Mode CCD snapshot from a prior crash/power-loss is self-healed at once.
+    let vdd_init_snap = qlink_vdd::VirtualDisplayManager::global().status_snapshot();
+    tracing::info!(
+        vdd_status = vdd_init_snap.status.as_str(),
+        vdd_backend = vdd_init_snap.backend.as_str(),
+        render_gpu = %vdd_init_snap.render_gpu_name,
+        "Qlink Virtual Super Display subsystem initialized"
+    );
 
     let device_id = identity.device_id.clone();
     println!("============================================================");
@@ -1083,6 +1099,11 @@ async fn serve_peer(
         let ov_hook = overlay_mgr.clone();
         privacy.set_on_state_change(Arc::new(move |active| {
             ov_hook.set_privacy_active(active);
+            // Unified emergency hotkey (Ctrl+Alt+Shift+P / Ctrl+Alt+P): disabling privacy
+            // also exits Solo Virtual Display (Hardware Privacy) mode immediately!
+            if !active {
+                qlink_vdd::VirtualDisplayManager::global().emergency_restore();
+            }
         }));
     }
     if cfg.privacy_screen {
@@ -1939,6 +1960,7 @@ async fn serve_peer(
                 .map(|g| g.clone())
                 .unwrap_or_else(|_| "DXGI".into());
             let role_snap = session_hub::HostSessionHub::global().snapshot_for(&peer_session_id);
+            let vdd_snap = qlink_vdd::VirtualDisplayManager::global().status_snapshot();
             qlink_proto::control::HostStatus {
                 auth_accepted: true,
                 auth_message: "ok".into(),
@@ -1978,6 +2000,9 @@ async fn serve_peer(
                 grant_epoch: session_perms.epoch(),
                 hw_low_latency_decode: false,
             }),
+            vdd_status: vdd_snap.status.as_str().into(),
+            vdd_backend: vdd_snap.backend.as_str().into(),
+            vdd_solo_active: vdd_snap.solo_mode_active,
         }
     };
 
@@ -2611,6 +2636,185 @@ async fn serve_peer(
                             HostActionKind::ReleaseAllInput => {
                                 input_worker.release_all();
                             }
+                            HostActionKind::CreateVirtualDisplay => {
+                                match qlink_vdd::CreateVirtualDisplayReq::parse_arg(&cmd.arg) {
+                                    Ok(mut req) => {
+                                        // Solo Virtual Display (Hardware Privacy) requires CAP_PRIVACY
+                                        // in addition to CAP_DISPLAY_SETTINGS.
+                                        if req.mode == qlink_vdd::VirtualDisplayMode::Solo
+                                            && !session_perms.check_cap(
+                                                qlink_proto::capability::CAP_PRIVACY,
+                                                None,
+                                                "vdd_solo_privacy_denied",
+                                            )
+                                        {
+                                            tracing::warn!(
+                                                "Solo Virtual Display downgraded to Extend (CAP_PRIVACY not granted)"
+                                            );
+                                            req.mode = qlink_vdd::VirtualDisplayMode::Extend;
+                                        }
+                                        let created = tokio::task::spawn_blocking(move || {
+                                            let outcome = qlink_vdd::VirtualDisplayManager::global()
+                                                .create_virtual_display(req)?;
+                                            let displays = system_ops::enumerate_displays();
+                                            let new_idx = displays
+                                                .iter()
+                                                .find(|d| {
+                                                    d.monitor_uid == outcome.display.monitor_uid
+                                                        || (!outcome.display.gdi_device_name.is_empty()
+                                                            && d.device_name == outcome.display.gdi_device_name)
+                                                })
+                                                .or_else(|| displays.iter().rev().find(|d| d.is_virtual))
+                                                .map(|d| d.index)
+                                                .unwrap_or(0);
+                                            // Ensure Windows applies requested exact mode on backends like Parsec VDD.
+                                            let _ = system_ops::apply_display_resolution(
+                                                new_idx,
+                                                outcome.display.width,
+                                                outcome.display.height,
+                                            );
+                                            let fresh_displays = system_ops::enumerate_displays();
+                                            let final_idx = fresh_displays
+                                                .iter()
+                                                .find(|d| d.monitor_uid == outcome.display.monitor_uid)
+                                                .map(|d| d.index)
+                                                .unwrap_or(new_idx);
+                                            Ok::<_, anyhow::Error>((final_idx, fresh_displays, outcome))
+                                        })
+                                        .await;
+                                        match created {
+                                            Ok(Ok((new_idx, fresh_displays, outcome))) => {
+                                                tracing::info!(
+                                                    uid = %outcome.display.monitor_uid,
+                                                    display_idx = new_idx,
+                                                    converge_ms = outcome.converge_ms,
+                                                    "Switched Host capture to newly created Qlink Virtual Super Display"
+                                                );
+                                                target_display.store(new_idx, Ordering::Relaxed);
+                                                reload_capture_flag.store(true, Ordering::Release);
+                                                force_idr_flag.store(true, Ordering::Release);
+                                                let fresh_json = serde_json::to_string(&fresh_displays)
+                                                    .unwrap_or_else(|_| "[]".into());
+                                                if let Ok(mut g) = cached_displays_json.lock() {
+                                                    *g = fresh_json;
+                                                }
+                                                let st_now = stream_state_rx.borrow().clone();
+                                                let _ = peer
+                                                    .send_control(qlink_proto::control::ControlMessage {
+                                                        seq: ctrl_seq,
+                                                        ts_ms: 0,
+                                                        payload: Some(ControlPayload::HostStatus(
+                                                            build_host_status(&st_now, &producer_ctrl),
+                                                        )),
+                                                    })
+                                                    .await;
+                                                ctrl_seq = ctrl_seq.wrapping_add(1);
+                                            }
+                                            Ok(Err(e)) => {
+                                                tracing::warn!(error = %e, "CreateVirtualDisplay failed");
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!(error = %e, "CreateVirtualDisplay task join failed");
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, arg = %cmd.arg, "invalid CreateVirtualDisplay arg");
+                                    }
+                                }
+                            }
+                            HostActionKind::DestroyVirtualDisplay => {
+                                let target_arg = cmd.arg.trim().to_string();
+                                let destroyed = tokio::task::spawn_blocking(move || {
+                                    let count = qlink_vdd::VirtualDisplayManager::global()
+                                        .destroy_virtual_display(&target_arg)?;
+                                    let fresh_displays = system_ops::enumerate_displays();
+                                    Ok::<_, anyhow::Error>((count, fresh_displays))
+                                })
+                                .await;
+                                if let Ok(Ok((count, fresh_displays))) = destroyed {
+                                    tracing::info!(removed = count, "Destroyed Qlink Virtual Super Display(s)");
+                                    let safe_idx = fresh_displays
+                                        .iter()
+                                        .find(|d| d.is_primary)
+                                        .or_else(|| fresh_displays.first())
+                                        .map(|d| d.index)
+                                        .unwrap_or(0);
+                                    target_display.store(safe_idx, Ordering::Relaxed);
+                                    reload_capture_flag.store(true, Ordering::Release);
+                                    force_idr_flag.store(true, Ordering::Release);
+                                    let fresh_json = serde_json::to_string(&fresh_displays)
+                                        .unwrap_or_else(|_| "[]".into());
+                                    if let Ok(mut g) = cached_displays_json.lock() {
+                                        *g = fresh_json;
+                                    }
+                                    let st_now = stream_state_rx.borrow().clone();
+                                    let _ = peer
+                                        .send_control(qlink_proto::control::ControlMessage {
+                                            seq: ctrl_seq,
+                                            ts_ms: 0,
+                                            payload: Some(ControlPayload::HostStatus(
+                                                build_host_status(&st_now, &producer_ctrl),
+                                            )),
+                                        })
+                                        .await;
+                                    ctrl_seq = ctrl_seq.wrapping_add(1);
+                                }
+                            }
+                            HostActionKind::ConfigureVirtualDisplay => {
+                                match qlink_vdd::ConfigureVirtualDisplayReq::parse_arg(&cmd.arg) {
+                                    Ok(mut req) => {
+                                        if req.mode == Some(qlink_vdd::VirtualDisplayMode::Solo)
+                                            && !session_perms.check_cap(
+                                                qlink_proto::capability::CAP_PRIVACY,
+                                                None,
+                                                "vdd_solo_privacy_denied",
+                                            )
+                                        {
+                                            req.mode = Some(qlink_vdd::VirtualDisplayMode::Extend);
+                                        }
+                                        let updated = tokio::task::spawn_blocking(move || {
+                                            let d = qlink_vdd::VirtualDisplayManager::global()
+                                                .configure_virtual_display(req)?;
+                                            if let Some(idx) = system_ops::find_display_index_by_uid(&d.monitor_uid) {
+                                                let _ = system_ops::apply_display_resolution(idx, d.width, d.height);
+                                            }
+                                            let fresh_displays = system_ops::enumerate_displays();
+                                            let final_idx = fresh_displays
+                                                .iter()
+                                                .find(|x| x.monitor_uid == d.monitor_uid)
+                                                .map(|x| x.index)
+                                                .unwrap_or(0);
+                                            Ok::<_, anyhow::Error>((final_idx, fresh_displays))
+                                        })
+                                        .await;
+                                        if let Ok(Ok((idx, fresh_displays))) = updated {
+                                            target_display.store(idx, Ordering::Relaxed);
+                                            reload_capture_flag.store(true, Ordering::Release);
+                                            force_idr_flag.store(true, Ordering::Release);
+                                            let fresh_json = serde_json::to_string(&fresh_displays)
+                                                .unwrap_or_else(|_| "[]".into());
+                                            if let Ok(mut g) = cached_displays_json.lock() {
+                                                *g = fresh_json;
+                                            }
+                                            let st_now = stream_state_rx.borrow().clone();
+                                            let _ = peer
+                                                .send_control(qlink_proto::control::ControlMessage {
+                                                    seq: ctrl_seq,
+                                                    ts_ms: 0,
+                                                    payload: Some(ControlPayload::HostStatus(
+                                                        build_host_status(&st_now, &producer_ctrl),
+                                                    )),
+                                                })
+                                                .await;
+                                            ctrl_seq = ctrl_seq.wrapping_add(1);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, arg = %cmd.arg, "invalid ConfigureVirtualDisplay arg");
+                                    }
+                                }
+                            }
                             HostActionKind::Unspecified => {
                                 // Dynamic quality/FPS/bitrate/auto/scale command from Viewer settings drawer:
                                 // e.g. arg = "quality:auto=0,fps=60,bitrate=14000,chroma=420,scale=100"
@@ -2654,6 +2858,17 @@ async fn serve_peer(
                                     if let Some(f) = delta.fps {
                                         user_fps_ceiling.store(f, Ordering::Relaxed);
                                         target_fps.store(f, Ordering::Relaxed);
+                                        // Never let a stale PowerSave (30fps) or OfficeText (60fps) intent silently
+                                        // clamp an explicit higher FPS selection back down!
+                                        let cur_mode = quality_intent_mode.load(Ordering::Acquire);
+                                        if (cur_mode == qlink_proto::control::QualityIntentMode::PowerSave as u8 && f > 30)
+                                            || (cur_mode == qlink_proto::control::QualityIntentMode::OfficeText as u8 && f > 60)
+                                        {
+                                            quality_intent_mode.store(
+                                                qlink_proto::control::QualityIntentMode::Auto as u8,
+                                                Ordering::Release,
+                                            );
+                                        }
                                     }
                                     // An explicit bitrate must NEVER pin Auto mode: in Auto the Governor
                                     // owns the bitrate, and honouring an echoed value here is what used
@@ -2916,7 +3131,9 @@ async fn serve_peer(
                         } else if is_auto {
                             user_scale_pct.store(100, Ordering::Relaxed);
                         }
-                        let auto_444 = qi.allow_444 || (!is_auto && qi.manual_bitrate_kbps >= 28_000);
+                        // Only enable HEVC 4:4:4 when explicitly requested by Viewer (`qi.allow_444 == true`).
+                        // Never silently hijack 32M/45M 4:2:0 presets into 4:4:4!
+                        let auto_444 = qi.allow_444;
                         high_fidelity_mode.store(auto_444, Ordering::Relaxed);
                         user_allow_444.store(auto_444, Ordering::Relaxed);
                         peer_hevc_444_decode.store(
@@ -3525,7 +3742,13 @@ async fn serve_peer(
         .active_sessions_snapshot()
         .is_empty()
     {
-        let _ = tokio::task::spawn_blocking(system_ops::restore_all_modified_displays).await;
+        let _ = tokio::task::spawn_blocking(|| {
+            // Strict safety order: restore Solo physical displays & unplug auto-destroy virtual
+            // displays BEFORE restoring any modified physical display resolutions.
+            qlink_vdd::VirtualDisplayManager::global().on_all_sessions_ended();
+            system_ops::restore_all_modified_displays();
+        })
+        .await;
     }
     video_tx_task.abort();
     audio_tx_task.abort();
@@ -4355,10 +4578,67 @@ fn run_win_capture_encode_loop(
     }).ok();
     let mut active_disp = target_display.load(Ordering::Relaxed);
     let mut capturer = match capture::WinCapturer::open(active_disp) {
-        Ok(c) => c,
+        Ok(c) if !c.is_gdi() => c,
+        Ok(gdi_cap) => {
+            // Auto-Headless Fallback: if we dropped to GDI because the host has 0 active physical
+            // monitors (headless server / lid-closed laptop) and a Qlink VDD backend is ready,
+            // automatically spawn a virtual super display to restore zero-copy DXGI capture!
+            let auto_headless_off = std::env::var("QLINK_NO_AUTO_HEADLESS_VDD")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let no_ccd_displays = qlink_vdd::query_ccd_displays(true).is_empty();
+            if !auto_headless_off && no_ccd_displays {
+                if let Ok(outcome) =
+                    qlink_vdd::VirtualDisplayManager::global().ensure_headless_fallback(1920, 1080, 60)
+                {
+                    let new_idx = system_ops::find_display_index_by_uid(&outcome.display.monitor_uid)
+                        .unwrap_or(0);
+                    if let Ok(dxgi_cap) = capture::WinCapturer::open(new_idx) {
+                        tracing::info!(
+                            uid = %outcome.display.monitor_uid,
+                            display = new_idx,
+                            "Headless host detected: auto-spawned Qlink Virtual Super Display for zero-copy DXGI!"
+                        );
+                        active_disp = new_idx;
+                        target_display.store(new_idx, Ordering::Relaxed);
+                        dxgi_cap
+                    } else {
+                        gdi_cap
+                    }
+                } else {
+                    gdi_cap
+                }
+            } else {
+                gdi_cap
+            }
+        }
         Err(e) => {
-            tracing::error!(error = %e, "Failed to open Windows desktop capture");
-            return;
+            // Last-resort headless rescue when even GDI open fails on a completely display-less host.
+            let auto_headless_off = std::env::var("QLINK_NO_AUTO_HEADLESS_VDD")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if !auto_headless_off {
+                if let Ok(outcome) =
+                    qlink_vdd::VirtualDisplayManager::global().ensure_headless_fallback(1920, 1080, 60)
+                {
+                    let new_idx = system_ops::find_display_index_by_uid(&outcome.display.monitor_uid)
+                        .unwrap_or(0);
+                    if let Ok(c) = capture::WinCapturer::open(new_idx) {
+                        active_disp = new_idx;
+                        target_display.store(new_idx, Ordering::Relaxed);
+                        c
+                    } else {
+                        tracing::error!(error = %e, "Failed to open Windows desktop capture even after headless VDD");
+                        return;
+                    }
+                } else {
+                    tracing::error!(error = %e, "Failed to open Windows desktop capture");
+                    return;
+                }
+            } else {
+                tracing::error!(error = %e, "Failed to open Windows desktop capture");
+                return;
+            }
         }
     };
     let capture_open_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
@@ -4851,11 +5131,6 @@ fn run_win_capture_encode_loop(
                     qlink_proto::control::QualityIntentMode::OfficeText => {
                         manual_fps = manual_fps.min(60);
                     }
-                    qlink_proto::control::QualityIntentMode::Auto
-                        if content_probe.current() == qlink_media::operating_point::ContentClass::Static =>
-                    {
-                        manual_fps = manual_fps.min(24);
-                    }
                     _ => {}
                 }
                 let (min_qp, max_qp) = qlink_media::operating_point::OperatingPointSelector::qp_bounds_for(
@@ -5094,7 +5369,7 @@ fn run_win_capture_encode_loop(
                         capture_reg.last_encoded_bytes(),
                         now,
                     );
-                    rate_limiter.record_emitted(capture_started);
+                    rate_limiter.record_emitted(now);
                     cadence.started(capture_started, frame_interval);
                     last_emit = now;
                     continue;
@@ -5114,7 +5389,7 @@ fn run_win_capture_encode_loop(
                         if worker.ring.republish_last(reemit_meta) {
                             let now = Instant::now();
                             content_probe.observe(0.0, 1_200, now);
-                            rate_limiter.record_emitted(capture_started);
+                            rate_limiter.record_emitted(now);
                             cadence.started(capture_started, frame_interval);
                             last_emit = now;
                         }
@@ -5140,7 +5415,7 @@ fn run_win_capture_encode_loop(
                                     .is_ok()
                                 {
                                     let now = Instant::now();
-                                    rate_limiter.record_emitted(capture_started);
+                                    rate_limiter.record_emitted(now);
                                     cadence.started(capture_started, frame_interval);
                                     last_emit = now;
                                 }
@@ -5161,7 +5436,7 @@ fn run_win_capture_encode_loop(
                             if worker.ring.republish_last(reemit_meta) {
                                 let now = Instant::now();
                                 content_probe.observe(0.0, 1_200, now);
-                                rate_limiter.record_emitted(capture_started);
+                                rate_limiter.record_emitted(now);
                                 cadence.started(capture_started, frame_interval);
                                 last_emit = now;
                             }
