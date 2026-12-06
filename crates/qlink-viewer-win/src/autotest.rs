@@ -506,7 +506,7 @@ pub async fn run_pc_autotest(ctx: PcAutoTestContext) {
                     let lan_ok = c.route()
                         == qlink_media::link_coordinator::RouteBudgetKind::LanDirect
                         && !c.snapshot(now).bulk_paused;
-                    if is_bulk_alpn && (lan_ok || !c.is_interactive_active(now)) {
+                    if is_bulk_alpn && lan_ok {
                         Duration::ZERO
                     } else {
                         c.bulk_pace_delay(bytes, now)

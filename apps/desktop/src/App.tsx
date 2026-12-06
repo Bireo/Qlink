@@ -76,6 +76,7 @@ import {
   QlinkLaunchSplash,
 } from "./components/AnimatedIcons";
 import { DevMonitorDrawer } from "./components/DevMonitorDrawer";
+import { getAppChannelInfo } from "./utils/devTelemetry";
 import {
   AddFavoriteModal,
   ClientLockScreen,
@@ -242,6 +243,11 @@ export default function App() {
   // Assist state
   const [showAssistCode, setShowAssistCode] = useState(false);
   const [copiedAssist, setCopiedAssist] = useState(false);
+  const [appChannel, setAppChannel] = useState<"prod" | "dev" | "lab">("prod");
+  useEffect(() => {
+    void getAppChannelInfo().then((info) => setAppChannel(info.channel));
+  }, []);
+
   const [partnerId, setPartnerId] = useState("");
   const [partnerCode, setPartnerCode] = useState("");
   const [detectedInvite, setDetectedInvite] = useState<ParsedAssistInvite | null>(null);
@@ -1748,6 +1754,39 @@ export default function App() {
                 <div className="sidebar-brand-bar inline-brand" data-tauri-drag-region>
                   <QlinkBrandSvg size={22} variant={resolvedTheme} animated={false} />
                   <span className="sidebar-brand-title">Qlink</span>
+              {appChannel === "lab" && (
+                <span
+                  style={{
+                    marginLeft: 6,
+                    fontSize: 10,
+                    fontWeight: 700,
+                    padding: "2px 6px",
+                    borderRadius: 999,
+                    background: "rgba(168,85,247,0.18)",
+                    color: "#c084fc",
+                    border: "1px solid rgba(168,85,247,0.38)",
+                    letterSpacing: "0.02em",
+                  }}
+                  title="Qlink Lab 内测实验新功能版（仅本地保留，与正式版/Dev版完全隔离）"
+                >
+                  LAB 内测
+                </span>
+              )}
+              {appChannel === "dev" && (
+                <span
+                  style={{
+                    marginLeft: 6,
+                    fontSize: 10,
+                    fontWeight: 700,
+                    padding: "2px 6px",
+                    borderRadius: 999,
+                    background: "rgba(56,189,248,0.16)",
+                    color: "#38bdf8",
+                  }}
+                >
+                  DEV
+                </span>
+              )}
                 </div>
                 <div className="stage-topbar-spacer" data-tauri-drag-region />
                 {renderTopUtilityControls()}
@@ -1868,6 +1907,39 @@ export default function App() {
                 animated={false}
               />
               <span className="sidebar-brand-title">Qlink</span>
+              {appChannel === "lab" && (
+                <span
+                  style={{
+                    marginLeft: 6,
+                    fontSize: 10,
+                    fontWeight: 700,
+                    padding: "2px 6px",
+                    borderRadius: 999,
+                    background: "rgba(168,85,247,0.18)",
+                    color: "#c084fc",
+                    border: "1px solid rgba(168,85,247,0.38)",
+                    letterSpacing: "0.02em",
+                  }}
+                  title="Qlink Lab 内测实验新功能版（仅本地保留，与正式版/Dev版完全隔离）"
+                >
+                  LAB 内测
+                </span>
+              )}
+              {appChannel === "dev" && (
+                <span
+                  style={{
+                    marginLeft: 6,
+                    fontSize: 10,
+                    fontWeight: 700,
+                    padding: "2px 6px",
+                    borderRadius: 999,
+                    background: "rgba(56,189,248,0.16)",
+                    color: "#38bdf8",
+                  }}
+                >
+                  DEV
+                </span>
+              )}
             </div>
 
             {isLocalControlled && (

@@ -159,25 +159,31 @@ impl LinkCoordinator {
             self.pause_until = None;
         }
 
-        // Permanent 30% headroom reserve for interactive video bursts & FEC spikes.
+        // Permanent >=30% headroom via LEDBAT delta-RTT scavenger:
+        // When `rtt_queue_ms <= clean_q_ms` (zero queuing delay on link), allow smooth AIMD probing
+        // up to the route ceiling (NOT starved at 1 Mbps when `bw_est == interactive_demand`!), while
+        // cutting aggressively the instant real queuing delay (`rtt_queue_ms >= 30ms`) appears.
+        let route_cap = self.route.bulk_ceiling_kbps();
         let spare = bw_est_kbps.saturating_sub(interactive_demand_kbps) as f32;
-        let max_spare_quota = (spare * 0.70)
-            .round()
-            .clamp(1_000.0, self.route.bulk_ceiling_kbps() as f32) as u32;
+        let spare_hint = (spare * 0.70).round().clamp(1_000.0, route_cap as f32) as u32;
 
         if rtt_queue_ms >= throttle_q_ms {
             // Early bufferbloat detected: LEDBAT scavenger multiplicative decrease.
             let next = ((self.bulk_quota_kbps.max(2_000) as f32) * 0.55)
                 .round()
-                .clamp(1_000.0, max_spare_quota as f32) as u32;
+                .clamp(1_000.0, route_cap as f32) as u32;
             self.bulk_quota_kbps = next;
         } else if rtt_queue_ms <= clean_q_ms {
-            // Queue is clean: smooth AIMD ramp up without overshooting spare headroom.
+            // Queue is genuinely empty: smooth AIMD ramp up so 64MiB transfers use clean 5G/WAN
+            // capacity without timing out, stopping automatically as soon as delta-RTT rises.
             let cur = self.bulk_quota_kbps.max(1_000);
-            let grown = (((cur as f32) * 1.20).round() as u32).max(cur.saturating_add(600));
-            self.bulk_quota_kbps = grown.min(max_spare_quota);
+            let grown = (((cur as f32) * 1.25).round() as u32)
+                .max(cur.saturating_add(800))
+                .max(spare_hint)
+                .min(route_cap);
+            self.bulk_quota_kbps = grown;
         } else {
-            self.bulk_quota_kbps = self.bulk_quota_kbps.min(max_spare_quota).max(1_000);
+            self.bulk_quota_kbps = self.bulk_quota_kbps.clamp(1_000, route_cap);
         }
         self.bulk_quota_kbps
     }
@@ -317,5 +323,10 @@ mod tests {
         let q3 = lc.update_delta_rtt(30_000, 10_000, 172.0, t0 + Duration::from_millis(400));
         assert_eq!(q3, 0);
         assert!(lc.snapshot(t0 + Duration::from_millis(600)).bulk_paused);
+        // Clean link probes upward via AIMD even when bw_est == interactive_demand (no 0.125 MB/s starvation).
+        let mut lc2 = LinkCoordinator::new(RouteBudgetKind::DirectP2p, 6_000);
+        let q_a = lc2.update_delta_rtt(6_000, 6_000, 80.0, t0);
+        let q_b = lc2.update_delta_rtt(6_000, 6_000, 80.0, t0 + Duration::from_millis(200));
+        assert!(q_b > q_a && q_b >= 3_000, "clean queue must probe upward, got {q_a} -> {q_b}");
     }
 }

@@ -530,13 +530,46 @@ pub fn is_process_elevated() -> bool {
     }
 }
 
-const IS_DEV_CHANNEL: bool = cfg!(feature = "dev-channel");
-const APP_FOLDER_NAME: &str = if IS_DEV_CHANNEL { "QlinkDev" } else { "Qlink" };
-const APP_DISPLAY_NAME: &str = if IS_DEV_CHANNEL { "Qlink Dev" } else { "Qlink" };
-const SHORTCUT_FILE_NAME: &str = if IS_DEV_CHANNEL { "Qlink Dev.lnk" } else { "Qlink.lnk" };
-const AUTOSTART_TASK_NAME: &str = if IS_DEV_CHANNEL { "QlinkDevAutoStart" } else { "QlinkAutoStart" };
-const AUTOSTART_REG_NAME: &str = if IS_DEV_CHANNEL { "QlinkDev" } else { "Qlink" };
-const UNINSTALL_REG_KEY: &str = if IS_DEV_CHANNEL {
+const IS_LAB_CHANNEL: bool = cfg!(feature = "lab-channel");
+const IS_DEV_CHANNEL: bool = cfg!(feature = "dev-channel") && !IS_LAB_CHANNEL;
+const APP_FOLDER_NAME: &str = if IS_LAB_CHANNEL {
+    "QlinkLab"
+} else if IS_DEV_CHANNEL {
+    "QlinkDev"
+} else {
+    "Qlink"
+};
+const APP_DISPLAY_NAME: &str = if IS_LAB_CHANNEL {
+    "Qlink Lab"
+} else if IS_DEV_CHANNEL {
+    "Qlink Dev"
+} else {
+    "Qlink"
+};
+const SHORTCUT_FILE_NAME: &str = if IS_LAB_CHANNEL {
+    "Qlink Lab.lnk"
+} else if IS_DEV_CHANNEL {
+    "Qlink Dev.lnk"
+} else {
+    "Qlink.lnk"
+};
+const AUTOSTART_TASK_NAME: &str = if IS_LAB_CHANNEL {
+    "QlinkLabAutoStart"
+} else if IS_DEV_CHANNEL {
+    "QlinkDevAutoStart"
+} else {
+    "QlinkAutoStart"
+};
+const AUTOSTART_REG_NAME: &str = if IS_LAB_CHANNEL {
+    "QlinkLab"
+} else if IS_DEV_CHANNEL {
+    "QlinkDev"
+} else {
+    "Qlink"
+};
+const UNINSTALL_REG_KEY: &str = if IS_LAB_CHANNEL {
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\QlinkLab"
+} else if IS_DEV_CHANNEL {
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\QlinkDev"
 } else {
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Qlink"
@@ -547,7 +580,13 @@ pub fn default_install_dir() -> PathBuf {
         let p = PathBuf::from(local_app).join(APP_FOLDER_NAME);
         return p;
     }
-    PathBuf::from(if IS_DEV_CHANNEL { r"C:\QlinkDev" } else { r"C:\Qlink" })
+    PathBuf::from(if IS_LAB_CHANNEL {
+        r"C:\QlinkLab"
+    } else if IS_DEV_CHANNEL {
+        r"C:\QlinkDev"
+    } else {
+        r"C:\Qlink"
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -562,7 +601,9 @@ pub fn detect_existing_install() -> Option<ExistingInstall> {
         for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
             for sub in [
                 UNINSTALL_REG_KEY,
-                if IS_DEV_CHANNEL {
+                if IS_LAB_CHANNEL {
+                    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{QlinkLab}"
+                } else if IS_DEV_CHANNEL {
                     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{QlinkDev}"
                 } else {
                     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{Qlink}"

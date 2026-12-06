@@ -463,6 +463,13 @@ export interface PendingUpdateTask {
 export async function hubLatestUpdate(hubHttp: string): Promise<UpdateManifest> {
   const base = normalizeHttpBase(hubHttp);
   const ch = await getAppChannelInfo().catch(() => null);
+  if (ch?.is_lab || ch?.channel === "lab") {
+    return {
+      version: "",
+      notes: "当前为 Qlink Lab 内测实验版（仅本地保留，已禁用云端更新覆盖）",
+      mandatory: false,
+    };
+  }
   const isDev = Boolean(ch?.is_dev || isDevChannelSync());
   const endpoint = isDev ? "/api/update/dev" : "/api/update/latest";
   try {

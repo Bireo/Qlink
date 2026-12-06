@@ -24,6 +24,7 @@ export const DevMonitorDrawer: React.FC<DevMonitorDrawerProps> = ({
   onToast,
 }) => {
   const [isDev, setIsDev] = useState(false);
+  const [channelKind, setChannelKind] = useState<"prod" | "dev" | "lab">("prod");
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<"dashboard" | "events" | "anomalies">("dashboard");
   const [filter, setFilter] = useState<FilterKind>("all");
@@ -93,7 +94,10 @@ export const DevMonitorDrawer: React.FC<DevMonitorDrawerProps> = ({
 
   useEffect(() => {
     installGlobalDevAudit();
-    void getAppChannelInfo().then((info) => setIsDev(Boolean(info.is_dev)));
+    void getAppChannelInfo().then((info) => {
+      setIsDev(Boolean(info.is_dev));
+      setChannelKind(info.channel);
+    });
   }, []);
 
   useEffect(() => {
@@ -368,7 +372,10 @@ export const DevMonitorDrawer: React.FC<DevMonitorDrawerProps> = ({
         >
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
             <div style={{ fontWeight: 700, fontSize: 14 }}>
-              Qlink Dev 实时全链路监测台 <span style={{ color: "#38bdf8", fontSize: 11 }}>Ctrl+Shift+D / 标异常 Ctrl+Shift+M</span>
+              {channelKind === "lab" ? "Qlink Lab 内测实验监测台" : "Qlink Dev 实时全链路监测台"}{" "}
+              <span style={{ color: channelKind === "lab" ? "#c084fc" : "#38bdf8", fontSize: 11 }}>
+                Ctrl+Shift+D / 标异常 Ctrl+Shift+M
+              </span>
             </div>
             <div style={{ display: "flex", gap: 6 }}>
               {(["dashboard", "events", "anomalies"] as const).map((t) => (

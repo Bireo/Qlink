@@ -13,6 +13,7 @@ apps/desktop/dist/
 apps/desktop/src-tauri/bin/
 apps/desktop/src-tauri/target/
 dist-release/
+dist-local-lab/
 .env
 .env.*
 !.env.example

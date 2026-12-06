@@ -1406,13 +1406,12 @@ async fn serve_peer(
             bulk_pacer_coord
                 .lock()
                 .map(|mut c| {
-                    // Only bypass bulk pacing on clean LAN or when no interactive video session is
-                    // currently active for this viewer. On WAN/5G/Relay with active video, ALWAYS
-                    // apply LEDBAT delta-RTT scavenger pacing so bulk never inflates video RTT!
+                    // Only bypass bulk pacing on clean LAN Direct. On WAN/5G/Relay, ALWAYS apply
+                    // LEDBAT delta-RTT scavenger pacing so 64MiB transfers never build 800ms+ bufferbloat!
                     let lan_unpaused = c.route()
                         == qlink_media::link_coordinator::RouteBudgetKind::LanDirect
                         && !c.snapshot(now).bulk_paused;
-                    if is_isolated_bulk && (lan_unpaused || !c.is_interactive_active(now)) {
+                    if is_isolated_bulk && lan_unpaused {
                         Duration::ZERO
                     } else {
                         c.bulk_pace_delay(chunk_bytes, now)
@@ -2603,23 +2602,21 @@ async fn serve_peer(
                                     let fresh_json = serde_json::to_string(&fresh_displays)
                                         .unwrap_or_else(|_| "[]".into());
                                     if let Ok(mut g) = cached_displays_json.lock() {
-                                        *g = fresh_json.clone();
+                                        *g = fresh_json;
                                     }
-                                    // Immediately push refreshed display descriptor list back to Viewer UI!
+                                    // Immediately push FULL HostStatus (never `..Default::default()`, which wipes
+                                    // `supports_fast_mouse`, `active_width/height`, `host_muted`, and glitches Viewer UI!).
+                                    let st_now = stream_state_rx.borrow().clone();
                                     let _ = peer
                                         .send_control(qlink_proto::control::ControlMessage {
                                             seq: ctrl_seq,
                                             ts_ms: 0,
                                             payload: Some(ControlPayload::HostStatus(
-                                                qlink_proto::control::HostStatus {
-                                                    auth_accepted: true,
-                                                    active_display: idx,
-                                                    displays_json: fresh_json,
-                                                    ..Default::default()
-                                                },
+                                                build_host_status(&st_now, &producer_ctrl),
                                             )),
                                         })
                                         .await;
+                                    ctrl_seq = ctrl_seq.wrapping_add(1);
                                 } else if let Some(Err(e)) = applied_res {
                                     tracing::warn!(error = %e, arg = %cmd.arg, "SetResolution failed");
                                 }
@@ -4953,12 +4950,94 @@ fn run_win_capture_encode_loop(
             }
         }
 
+        // ANTI-VIDEO-DEATH SELF-HEAL GUARD:
+        // `rebuild_pipeline` drops old encoders before creating new ones. If a transient DWM modeset
+        // (e.g. SetResolution / ChangeDisplaySettingsExW) caused NVENC/DXGI init to fail leaving BOTH
+        // `vram_worker` and `fallback_encoder` as `None`, recover unconditionally so video can NEVER
+        // freeze at 0.0 FPS permanently!
+        if vram_worker.is_none() && fallback_encoder.is_none() {
+            tracing::warn!(
+                display = active_disp,
+                "Video pipeline has no active encoder after transient modeset/error; auto-recovering!"
+            );
+            waiter.sleep_for(Duration::from_millis(120));
+            failed_reconfig = None;
+            hdr_vram_disabled = false;
+            if let Ok(fresh_cap) = capture::WinCapturer::open(want_disp) {
+                active_disp = want_disp;
+                capturer = fresh_cap;
+                update_capture_label(&capturer);
+                cur_rect = capturer.rect();
+                if let Ok(mut g) = active_monitor_rect.lock() {
+                    *g = cur_rect;
+                }
+            }
+            let br_now = target_bitrate.load(Ordering::Relaxed);
+            let pmw = peer_max_w.load(Ordering::Acquire);
+            let pmh = peer_max_h.load(Ordering::Acquire);
+            let (eff_mw, eff_mh) = qlink_media::operating_point::effective_max_dimensions(
+                cur_rect.2,
+                cur_rect.3,
+                max_encode_w.load(Ordering::Acquire),
+                max_encode_h.load(Ordering::Acquire),
+                pmw.max(2560),
+                pmh.max(1440),
+            );
+            let (rec_ew, rec_eh) = compute_scaled_dimensions(
+                cur_rect.2,
+                cur_rect.3,
+                eff_mw,
+                eff_mh,
+                user_scale_pct.load(Ordering::Acquire),
+            );
+            if rebuild_pipeline(
+                &capturer,
+                cur_rect.2,
+                cur_rect.3,
+                rec_ew,
+                rec_eh,
+                cur_fps,
+                br_now,
+                want_codec,
+                want_v2_color,
+                false,
+                true,
+                false,
+                &mut vram_worker,
+                &mut fallback_gpu,
+                &mut fallback_encoder,
+                &mut fallback_applied_fps,
+            ) {
+                enc_w = rec_ew;
+                enc_h = rec_eh;
+                enc_fps = cur_fps;
+                active_codec = want_codec;
+                active_v2_color = want_v2_color;
+                active_hevc_444 = false;
+                last_bitrate = br_now;
+                consecutive_encode_errors = 0;
+                force_idr.store(true, Ordering::Release);
+            } else {
+                waiter.sleep_for(Duration::from_millis(200));
+                continue;
+            }
+        }
+
         if want_disp != active_disp || reload_capture.swap(false, Ordering::AcqRel) {
             dxgi_retry_interval = Duration::from_secs(3);
-            if let Ok(new_cap) = capture::WinCapturer::open(want_disp) {
-                active_disp = want_disp;
-                capturer = new_cap;
-                capturer_replaced = true;
+            // Skip redundant DXGI reopen + NVENC teardown when DXGI_ERROR_ACCESS_LOST already
+            // fast-recovered onto the exact same display and fresh OS resolution!
+            let already_matched = want_disp == active_disp
+                && !capturer.is_gdi()
+                && vram_worker.is_some()
+                && capture::GdiCapturer::query_display_rect(want_disp)
+                    .is_some_and(|(rx, ry, rw, rh)| (rx, ry, rw as u32, rh as u32) == cur_rect);
+            if !already_matched {
+                if let Ok(new_cap) = capture::WinCapturer::open(want_disp) {
+                    active_disp = want_disp;
+                    capturer = new_cap;
+                    capturer_replaced = true;
+                }
             }
         } else if capturer.is_gdi() && last_dxgi_retry.elapsed() >= dxgi_retry_interval {
             last_dxgi_retry = Instant::now();
@@ -5014,14 +5093,31 @@ fn run_win_capture_encode_loop(
             need_bitrate_reconfig = false;
             hdr_vram_disabled = false;
             consecutive_empty_zero_copy = 0;
-            let (new_ew, new_eh) = compute_scaled_dimensions(
+            let br_now = target_bitrate.load(Ordering::Relaxed);
+            let pmw = peer_max_w.load(Ordering::Acquire);
+            let pmh = peer_max_h.load(Ordering::Acquire);
+            let (eff_pmw, eff_pmh) = if br_now >= 28_000 {
+                (pmw.max(3840), pmh.max(2160))
+            } else if br_now >= 8_000 {
+                (pmw.max(2560), pmh.max(1440))
+            } else {
+                (pmw, pmh)
+            };
+            let (eff_mw, eff_mh) = qlink_media::operating_point::effective_max_dimensions(
                 cur_rect.2,
                 cur_rect.3,
                 max_encode_w.load(Ordering::Acquire),
                 max_encode_h.load(Ordering::Acquire),
+                eff_pmw,
+                eff_pmh,
+            );
+            let (new_ew, new_eh) = compute_scaled_dimensions(
+                cur_rect.2,
+                cur_rect.3,
+                eff_mw,
+                eff_mh,
                 user_scale_pct.load(Ordering::Acquire),
             );
-            let br_now = target_bitrate.load(Ordering::Relaxed);
             if rebuild_pipeline(
                 &capturer,
                 cur_rect.2,
@@ -5230,6 +5326,29 @@ fn run_win_capture_encode_loop(
                     dual_thread = vram_worker.is_some(),
                     "Reconfigured Phase 3B video pipeline for live codec/quality/FPS change"
                 );
+            } else if vram_worker.is_none() && fallback_encoder.is_none() {
+                // Never leave pipeline dead after a failed HW-only reconfigure: immediately retry
+                // with software fallback allowed (and leave `failed_reconfig = None` for self-heal!).
+                failed_reconfig = None;
+                let _ = rebuild_pipeline(
+                    &capturer,
+                    cur_rect.2,
+                    cur_rect.3,
+                    want_ew,
+                    want_eh,
+                    cur_fps,
+                    br_now,
+                    want_codec,
+                    want_v2_color,
+                    false,
+                    true,
+                    hdr_vram_disabled,
+                    &mut vram_worker,
+                    &mut fallback_gpu,
+                    &mut fallback_encoder,
+                    &mut fallback_applied_fps,
+                );
+                force_idr.store(true, Ordering::Release);
             } else if !was_bitrate_only {
                 failed_reconfig = Some(desired_cfg);
             }
@@ -5483,14 +5602,31 @@ fn run_win_capture_encode_loop(
                         }
                         last_frame = None;
                         hdr_vram_disabled = false;
-                        let (new_ew, new_eh) = compute_scaled_dimensions(
+                        let br_now = target_bitrate.load(Ordering::Relaxed);
+                        let pmw = peer_max_w.load(Ordering::Acquire);
+                        let pmh = peer_max_h.load(Ordering::Acquire);
+                        let (eff_pmw, eff_pmh) = if br_now >= 28_000 {
+                            (pmw.max(3840), pmh.max(2160))
+                        } else if br_now >= 8_000 {
+                            (pmw.max(2560), pmh.max(1440))
+                        } else {
+                            (pmw, pmh)
+                        };
+                        let (eff_mw, eff_mh) = qlink_media::operating_point::effective_max_dimensions(
                             cur_rect.2,
                             cur_rect.3,
                             max_encode_w.load(Ordering::Acquire),
                             max_encode_h.load(Ordering::Acquire),
+                            eff_pmw,
+                            eff_pmh,
+                        );
+                        let (new_ew, new_eh) = compute_scaled_dimensions(
+                            cur_rect.2,
+                            cur_rect.3,
+                            eff_mw,
+                            eff_mh,
                             user_scale_pct.load(Ordering::Acquire),
                         );
-                        let br_now = target_bitrate.load(Ordering::Relaxed);
                         if rebuild_pipeline(
                             &capturer,
                             cur_rect.2,
@@ -5581,14 +5717,31 @@ fn run_win_capture_encode_loop(
                         last_frame = None;
                         failed_reconfig = None;
                         hdr_vram_disabled = false;
-                        let (new_ew, new_eh) = compute_scaled_dimensions(
+                        let br_now = target_bitrate.load(Ordering::Relaxed);
+                        let pmw = peer_max_w.load(Ordering::Acquire);
+                        let pmh = peer_max_h.load(Ordering::Acquire);
+                        let (eff_pmw, eff_pmh) = if br_now >= 28_000 {
+                            (pmw.max(3840), pmh.max(2160))
+                        } else if br_now >= 8_000 {
+                            (pmw.max(2560), pmh.max(1440))
+                        } else {
+                            (pmw, pmh)
+                        };
+                        let (eff_mw, eff_mh) = qlink_media::operating_point::effective_max_dimensions(
                             cur_rect.2,
                             cur_rect.3,
                             max_encode_w.load(Ordering::Acquire),
                             max_encode_h.load(Ordering::Acquire),
+                            eff_pmw,
+                            eff_pmh,
+                        );
+                        let (new_ew, new_eh) = compute_scaled_dimensions(
+                            cur_rect.2,
+                            cur_rect.3,
+                            eff_mw,
+                            eff_mh,
                             user_scale_pct.load(Ordering::Acquire),
                         );
-                        let br_now = target_bitrate.load(Ordering::Relaxed);
                         if rebuild_pipeline(
                             &capturer,
                             cur_rect.2,

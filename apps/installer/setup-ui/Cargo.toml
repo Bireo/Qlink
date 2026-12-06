@@ -11,6 +11,7 @@ crate-type = ["rlib"]
 [features]
 default = []
 dev-channel = []
+lab-channel = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

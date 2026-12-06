@@ -13,6 +13,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [features]
 default = []
 dev-telemetry = ["qlink-media/dev-telemetry"]
+lab-channel = ["dev-telemetry"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

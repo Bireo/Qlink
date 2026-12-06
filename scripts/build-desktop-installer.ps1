@@ -1,19 +1,31 @@
 # Builds the formal Qlink Windows Desktop Unified Installer (Tauri 2 + Custom Splash-Card SFX Setup/Updater/Uninstaller)
-# Supports dual-channel single-branch builds: -Channel prod (default) | -Channel dev (strictly isolated Qlink Dev)
+# Supports 3 isolated channels:
+#   -Channel prod (default, Qlink formal release -> dist-release/)
+#   -Channel dev  (isolated Qlink Dev -> dist-release/)
+#   -Channel lab  (LOCAL-ONLY Qlink Lab experimental beta -> dist-local-lab/, gitignored & never published)
 param(
-    [ValidateSet("prod", "dev")]
-    [string]$Channel = "prod"
+    [ValidateSet("prod", "dev", "lab")]
+    [string]$Channel = "prod",
+    [string]$LabTag = "lab.1"
 )
 
 $ErrorActionPreference = "Stop"
 $isDev = ($Channel -eq "dev")
+$isLab = ($Channel -eq "lab")
+$hasTelemetry = ($isDev -or $isLab)
 $root = Split-Path $PSScriptRoot -Parent
 . "$PSScriptRoot\dev-env.ps1"
 
-$channelLabel = if ($isDev) { "Qlink Dev (dev-telemetry)" } else { "Qlink Release (prod)" }
+$channelLabel = if ($isLab) {
+    "Qlink Lab (LOCAL-ONLY experimental beta: $LabTag)"
+} elseif ($isDev) {
+    "Qlink Dev (dev-telemetry)"
+} else {
+    "Qlink Release (prod)"
+}
 Write-Host "[1/5] Building optimized Rust core engines for $channelLabel..." -ForegroundColor Cyan
 Set-Location $root
-if ($isDev) {
+if ($hasTelemetry) {
     D:\Tool\rust-gnu\bin\cargo.exe build --release -p qlink-hub
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     D:\Tool\rust-gnu\bin\cargo.exe build --release -p qlink-host-win -p qlink-viewer-win --features dev-telemetry
@@ -38,7 +50,9 @@ Copy-Item -Force "$env:CARGO_TARGET_DIR\release\qlink-viewer-win.exe" $binDir
 Set-Location (Join-Path $root "apps\desktop")
 $env:LOCALAPPDATA = "D:\Tool\cargo-ascii\tauri-cache"
 New-Item -ItemType Directory -Force -Path $env:LOCALAPPDATA | Out-Null
-if ($isDev) {
+if ($isLab) {
+    npx tauri build --no-bundle --target x86_64-pc-windows-gnu --config src-tauri/tauri.lab.conf.json -- --features lab-channel
+} elseif ($isDev) {
     npx tauri build --no-bundle --target x86_64-pc-windows-gnu --config src-tauri/tauri.dev.conf.json -- --features dev-telemetry
 } else {
     npx tauri build --no-bundle --target x86_64-pc-windows-gnu
@@ -47,7 +61,12 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "[4/5] Building Unified Setup / Updater / Uninstaller for $channelLabel..." -ForegroundColor Cyan
 Set-Location (Join-Path $root "apps\installer")
-if ($isDev) {
+if ($isLab) {
+    D:\Tool\rust-gnu\bin\cargo.exe build --release --target x86_64-pc-windows-gnu --bin qlink-setup-stub --bin qlink-sfx-packer
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    D:\Tool\rust-gnu\bin\cargo.exe build --release --target x86_64-pc-windows-gnu -p qlink-setup-ui --features lab-channel
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} elseif ($isDev) {
     D:\Tool\rust-gnu\bin\cargo.exe build --release --target x86_64-pc-windows-gnu --bin qlink-setup-stub --bin qlink-sfx-packer
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     D:\Tool\rust-gnu\bin\cargo.exe build --release --target x86_64-pc-windows-gnu -p qlink-setup-ui --features dev-channel
@@ -58,13 +77,14 @@ if ($isDev) {
 }
 
 $releaseVer = (Get-Content (Join-Path $root "apps\desktop\src-tauri\tauri.conf.json") -Raw | ConvertFrom-Json).version
-$distDir = Join-Path $root "dist-release"
-$prefix = if ($isDev) { "Qlink-Dev" } else { "Qlink" }
+$distDir = if ($isLab) { Join-Path $root "dist-local-lab" } else { Join-Path $root "dist-release" }
+$prefix = if ($isLab) { "Qlink-Lab" } elseif ($isDev) { "Qlink-Dev" } else { "Qlink" }
+$versionTag = if ($isLab) { "${releaseVer}-${LabTag}" } else { $releaseVer }
 $portableDir = Join-Path $distDir "$prefix-Portable"
 New-Item -ItemType Directory -Force -Path $distDir, (Join-Path $portableDir "bin") | Out-Null
 
 $targetBinDir = "$env:CARGO_TARGET_DIR\x86_64-pc-windows-gnu\release"
-$setupOutPath = Join-Path $distDir "${prefix}_${releaseVer}_x64-setup.exe"
+$setupOutPath = Join-Path $distDir "${prefix}_${versionTag}_x64-setup.exe"
 Write-Host "[5/5] Packing unified Windows Installer ($setupOutPath)..." -ForegroundColor Cyan
 
 & "$targetBinDir\qlink-sfx-packer.exe" `
@@ -73,7 +93,7 @@ Write-Host "[5/5] Packing unified Windows Installer ($setupOutPath)..." -Foregro
     --webview-dll "$targetBinDir\WebView2Loader.dll" `
     --app-exe "$targetBinDir\qlink-desktop.exe" `
     --bin-dir "$binDir" `
-    --version "$releaseVer" `
+    --version "$versionTag" `
     --out "$setupOutPath"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -82,7 +102,7 @@ Copy-Item -Force "$targetBinDir\WebView2Loader.dll" (Join-Path $distDir "WebView
 Copy-Item -Force "$targetBinDir\qlink-desktop.exe" (Join-Path $portableDir "$prefix.exe") -ErrorAction SilentlyContinue
 Copy-Item -Force "$targetBinDir\WebView2Loader.dll" (Join-Path $portableDir "WebView2Loader.dll") -ErrorAction SilentlyContinue
 Copy-Item -Force "$binDir\*" (Join-Path $portableDir "bin") -ErrorAction SilentlyContinue
-if (-not $isDev) {
+if (-not $isDev -and -not $isLab) {
     Copy-Item -Force "$env:CARGO_TARGET_DIR\release\qlink-hub.exe" $distDir
 }
 

@@ -1,8 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export interface AppChannelInfo {
-  channel: "dev" | "prod";
+  channel: "dev" | "prod" | "lab";
   is_dev: boolean;
+  is_lab?: boolean;
+  local_only?: boolean;
   version: string;
   app_name: string;
   log_dir: string;
@@ -50,6 +52,10 @@ function hasTauri(): boolean {
 
 export function isDevChannelSync(): boolean {
   return Boolean(cachedChannel?.is_dev);
+}
+
+export function isLabChannelSync(): boolean {
+  return Boolean(cachedChannel?.is_lab || cachedChannel?.channel === "lab");
 }
 
 export async function getAppChannelInfo(): Promise<AppChannelInfo> {

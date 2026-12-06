@@ -1070,11 +1070,11 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                     "codec_name": last_codec_name,
                                     "displays": displays_val,
                                     "supports_fast_mouse": st.supports_fast_mouse,
-                                    "active_fps": st.active_fps,
-                                    "active_bitrate_kbps": st.active_bitrate_kbps,
-                                    "active_width": st.active_width,
-                                    "active_height": st.active_height,
-                                    "encoder_name": st.encoder_name,
+                                    "active_fps": last_active_fps,
+                                    "active_bitrate_kbps": last_active_br,
+                                    "active_width": last_active_w,
+                                    "active_height": last_active_h,
+                                    "encoder_name": last_encoder_name,
                                     "encoder_hw": st.encoder_hw,
                                     "vdd_status": st.vdd_status,
                                     "vdd_backend": st.vdd_backend,
@@ -2460,7 +2460,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                                 let lan_ok = c.route()
                                     == qlink_media::link_coordinator::RouteBudgetKind::LanDirect
                                     && !c.snapshot(now).bulk_paused;
-                                if is_bulk_alpn && (lan_ok || !c.is_interactive_active(now)) {
+                                if is_bulk_alpn && lan_ok {
                                     Duration::ZERO
                                 } else {
                                     c.bulk_pace_delay(bytes, now)
@@ -2574,7 +2574,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                             let lan_ok = c.route()
                                 == qlink_media::link_coordinator::RouteBudgetKind::LanDirect
                                 && !c.snapshot(now).bulk_paused;
-                            if is_bulk_alpn && (lan_ok || !c.is_interactive_active(now)) {
+                            if is_bulk_alpn && lan_ok {
                                 Duration::ZERO
                             } else {
                                 c.bulk_pace_delay(bytes, now)
@@ -2811,7 +2811,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                             let lan_ok = c.route()
                                 == qlink_media::link_coordinator::RouteBudgetKind::LanDirect
                                 && !c.snapshot(now).bulk_paused;
-                            if is_bulk_alpn && (lan_ok || !c.is_interactive_active(now)) { Duration::ZERO } else { c.bulk_pace_delay(bytes, now) }
+                            if is_bulk_alpn && lan_ok { Duration::ZERO } else { c.bulk_pace_delay(bytes, now) }
                         }).unwrap_or(Duration::ZERO)
                     });
                     let bt0 = Instant::now();
@@ -3583,7 +3583,7 @@ pub unsafe extern "C" fn qlink_client_file_upload(
                         let lan_ok = c.route()
                             == qlink_media::link_coordinator::RouteBudgetKind::LanDirect
                             && !c.snapshot(now).bulk_paused;
-                        if is_bulk_alpn && (lan_ok || !c.is_interactive_active(now)) {
+                        if is_bulk_alpn && lan_ok {
                             Duration::ZERO
                         } else {
                             c.bulk_pace_delay(bytes, now)

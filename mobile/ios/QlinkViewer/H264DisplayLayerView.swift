@@ -220,7 +220,7 @@ final class H264DisplayLayerController {
             generation &+= 1
             pendingUnits.removeAll(keepingCapacity: true)
             admissionNeedsKeyframe = false
-        } else if admissionNeedsKeyframe || pendingUnits.count >= 6 {
+        } else if admissionNeedsKeyframe || pendingUnits.count >= 16 {
             if !admissionNeedsKeyframe {
                 generation &+= 1
                 pendingUnits.removeAll(keepingCapacity: true)
@@ -437,6 +437,9 @@ final class H264DisplayLayerController {
                     _videoAspect = aspect
                     stateLock.unlock()
                     if changed {
+                        // Flush old-resolution frames before presenting the new aspect ratio so
+                        // AVSampleBufferDisplayLayer transitions cleanly with zero UI misalignment!
+                        displayLayer.flush()
                         DispatchQueue.main.async { [weak self] in
                             self?.onVideoAspectChanged?(aspect)
                         }

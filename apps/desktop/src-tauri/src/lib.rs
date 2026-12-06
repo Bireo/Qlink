@@ -18,24 +18,73 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
-/// Compile-time channel isolation (`prod` vs `dev` / `Qlink Dev`):
-/// same `main` codebase, 100% isolated install/data dir, mutex, autostart task, tray & updates.
-const IS_DEV_CHANNEL: bool = cfg!(feature = "dev-telemetry");
-const APP_DIR_NAME: &str = if IS_DEV_CHANNEL { "QlinkDev" } else { "Qlink" };
-const AUTOSTART_TASK_NAME: &str = if IS_DEV_CHANNEL { "QlinkDevAutoStart" } else { "QlinkAutoStart" };
-const AUTOSTART_REG_VALUE: &str = if IS_DEV_CHANNEL { "QlinkDev" } else { "Qlink" };
-const SINGLE_INSTANCE_MUTEX: &str = if IS_DEV_CHANNEL {
+/// Compile-time 3-channel isolation (`prod` vs `dev` / `Qlink Dev` vs `lab` / `Qlink Lab` local experimental beta):
+/// 100% isolated install/data dir, mutex, autostart task, tray, logs & updates.
+const IS_LAB_CHANNEL: bool = cfg!(feature = "lab-channel");
+const IS_DEV_CHANNEL: bool = cfg!(feature = "dev-telemetry") && !IS_LAB_CHANNEL;
+const ENABLE_DEV_TELEMETRY: bool = cfg!(feature = "dev-telemetry");
+const CHANNEL_STR: &str = if IS_LAB_CHANNEL {
+    "lab"
+} else if IS_DEV_CHANNEL {
+    "dev"
+} else {
+    "prod"
+};
+const APP_DIR_NAME: &str = if IS_LAB_CHANNEL {
+    "QlinkLab"
+} else if IS_DEV_CHANNEL {
+    "QlinkDev"
+} else {
+    "Qlink"
+};
+const AUTOSTART_TASK_NAME: &str = if IS_LAB_CHANNEL {
+    "QlinkLabAutoStart"
+} else if IS_DEV_CHANNEL {
+    "QlinkDevAutoStart"
+} else {
+    "QlinkAutoStart"
+};
+const AUTOSTART_REG_VALUE: &str = if IS_LAB_CHANNEL {
+    "QlinkLab"
+} else if IS_DEV_CHANNEL {
+    "QlinkDev"
+} else {
+    "Qlink"
+};
+const SINGLE_INSTANCE_MUTEX: &str = if IS_LAB_CHANNEL {
+    "Local\\QlinkDesktopLabSingleInstance\0"
+} else if IS_DEV_CHANNEL {
     "Local\\QlinkDesktopDevSingleInstance\0"
 } else {
     "Local\\QlinkDesktopV2SingleInstance\0"
 };
-const MAIN_WINDOW_TITLE: &str = if IS_DEV_CHANNEL { "Qlink Dev\0" } else { "Qlink\0" };
-const UPDATES_DIR_NAME: &str = if IS_DEV_CHANNEL { "QlinkDevUpdates" } else { "QlinkUpdates" };
+const MAIN_WINDOW_TITLE: &str = if IS_LAB_CHANNEL {
+    "Qlink Lab 内测实验版\0"
+} else if IS_DEV_CHANNEL {
+    "Qlink Dev\0"
+} else {
+    "Qlink\0"
+};
+const UPDATES_DIR_NAME: &str = if IS_LAB_CHANNEL {
+    "QlinkLabUpdates"
+} else if IS_DEV_CHANNEL {
+    "QlinkDevUpdates"
+} else {
+    "QlinkUpdates"
+};
 
 fn dev_logs_dir() -> PathBuf {
     directories::ProjectDirs::from("io", "qlink", APP_DIR_NAME)
         .map(|p| p.data_local_dir().join("logs"))
-        .unwrap_or_else(|| std::env::temp_dir().join(if IS_DEV_CHANNEL { "qlink-dev-logs" } else { "qlink-logs" }))
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(if IS_LAB_CHANNEL {
+                "qlink-lab-logs"
+            } else if IS_DEV_CHANNEL {
+                "qlink-dev-logs"
+            } else {
+                "qlink-logs"
+            })
+        })
 }
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1676,22 +1725,42 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(
         app,
         "tray_show",
-        if IS_DEV_CHANNEL { "显示 Qlink Dev" } else { "显示主界面" },
+        if IS_LAB_CHANNEL {
+            "显示 Qlink Lab"
+        } else if IS_DEV_CHANNEL {
+            "显示 Qlink Dev"
+        } else {
+            "显示主界面"
+        },
         true,
         None::<&str>,
     )?;
     let quit_item = MenuItem::with_id(
         app,
         "tray_quit",
-        if IS_DEV_CHANNEL { "退出 Qlink Dev" } else { "退出 Qlink" },
+        if IS_LAB_CHANNEL {
+            "退出 Qlink Lab"
+        } else if IS_DEV_CHANNEL {
+            "退出 Qlink Dev"
+        } else {
+            "退出 Qlink"
+        },
         true,
         None::<&str>,
     )?;
     let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
 
-    let mut builder = TrayIconBuilder::with_id(if IS_DEV_CHANNEL { "qlink-dev-tray" } else { "qlink-main-tray" })
+    let mut builder = TrayIconBuilder::with_id(if IS_LAB_CHANNEL {
+        "qlink-lab-tray"
+    } else if IS_DEV_CHANNEL {
+        "qlink-dev-tray"
+    } else {
+        "qlink-main-tray"
+    })
         .menu(&menu)
-        .tooltip(if IS_DEV_CHANNEL {
+        .tooltip(if IS_LAB_CHANNEL {
+            "Qlink Lab 内测实验版（仅本地运行中）"
+        } else if IS_DEV_CHANNEL {
             "Qlink Dev 开发者测试版（实时监测运行中）"
         } else {
             "Qlink 远程协助（后台运行中）"
@@ -2255,8 +2324,8 @@ fn start_host_daemon(
     if let Some(proxy) = proxy_url {
         cmd.env("QLINK_PROXY_URL", proxy);
     }
-    if IS_DEV_CHANNEL {
-        cmd.env("QLINK_CHANNEL", "dev");
+    if ENABLE_DEV_TELEMETRY {
+        cmd.env("QLINK_CHANNEL", CHANNEL_STR);
         cmd.env("QLINK_DEV_LOG_DIR", dev_logs_dir());
     }
 
@@ -2540,8 +2609,8 @@ fn launch_viewer(
     if let Some(proxy) = proxy_url {
         cmd.env("QLINK_PROXY_URL", proxy);
     }
-    if IS_DEV_CHANNEL {
-        cmd.env("QLINK_CHANNEL", "dev");
+    if ENABLE_DEV_TELEMETRY {
+        cmd.env("QLINK_CHANNEL", CHANNEL_STR);
         cmd.env("QLINK_DEV_LOG_DIR", dev_logs_dir());
     }
 
@@ -3351,8 +3420,10 @@ async fn run_network_diag(
 #[tauri::command]
 fn get_app_channel() -> serde_json::Value {
     serde_json::json!({
-        "channel": if IS_DEV_CHANNEL { "dev" } else { "prod" },
-        "is_dev": IS_DEV_CHANNEL,
+        "channel": CHANNEL_STR,
+        "is_dev": ENABLE_DEV_TELEMETRY,
+        "is_lab": IS_LAB_CHANNEL,
+        "local_only": IS_LAB_CHANNEL,
         "version": env!("CARGO_PKG_VERSION"),
         "app_name": APP_DIR_NAME,
         "log_dir": dev_logs_dir().to_string_lossy(),
@@ -3488,7 +3559,7 @@ async fn dev_export_zip_bundle(
     let net_report = qlink_net::diag::run_network_diagnostics(None).await.ok();
     let summary = serde_json::json!({
         "schema": "qlink-dev-diag-v2",
-        "channel": if IS_DEV_CHANNEL { "dev" } else { "prod" },
+        "channel": CHANNEL_STR,
         "slice_only": slice,
         "exported_at_unix": ts_secs,
         "client_version": env!("CARGO_PKG_VERSION"),
@@ -4243,11 +4314,11 @@ pub fn run() {
         .setup(move |app| {
             reconcile_rollback_slot_on_startup();
             ensure_autostart_uses_silent_flag();
-            if IS_DEV_CHANNEL {
+            if ENABLE_DEV_TELEMETRY {
                 let _ = qlink_media::diagnostics::dev_telemetry().configure_disk(
                     &dev_logs_dir(),
                     "desktop",
-                    "win-desktop",
+                    if IS_LAB_CHANNEL { "win-desktop-lab" } else { "win-desktop" },
                     true,
                 );
                 qlink_media::diagnostics::dev_telemetry().emit(
@@ -4259,7 +4330,7 @@ pub fn run() {
                     0,
                     "",
                     "",
-                    &serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "channel": "dev" }).to_string(),
+                    &serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "channel": CHANNEL_STR }).to_string(),
                 );
             }
             if let Err(e) = setup_system_tray(app) {

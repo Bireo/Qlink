@@ -69,6 +69,14 @@ android {
             buildConfigField("Boolean", "IS_DEV_CHANNEL", "true")
             buildConfigField("String", "QLINK_CHANNEL", "\"dev\"")
         }
+        create("lab") {
+            dimension = "channel"
+            applicationIdSuffix = ".lab"
+            versionNameSuffix = "-lab"
+            resValue("string", "app_name", "Qlink Lab")
+            buildConfigField("Boolean", "IS_DEV_CHANNEL", "true")
+            buildConfigField("String", "QLINK_CHANNEL", "\"lab\"")
+        }
     }
 
     externalNativeBuild {

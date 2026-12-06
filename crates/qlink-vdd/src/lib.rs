@@ -229,4 +229,44 @@ mod tests {
         assert!(events.iter().any(|e| e == "update:0:2560x1440@144:hdr=true"));
         assert!(events.iter().any(|e| e == "remove_all"));
     }
+
+    #[test]
+    #[ignore = "Live Windows VDD hardware smoke test (creates & destroys a real virtual display)"]
+    fn live_windows_vdd_roundtrip_smoke() {
+        let mgr = VirtualDisplayManager::new_auto();
+        let before_snap = mgr.status_snapshot();
+        println!("BEFORE SNAPSHOT: {:?}", before_snap);
+        assert_eq!(before_snap.status, VddStatusKind::Ready, "No active VDD backend detected");
+        let before_displays = query_ccd_displays(true);
+        println!("BEFORE DISPLAYS ({}): {:?}", before_displays.len(), before_displays);
+
+        let created = mgr
+            .create_virtual_display(CreateVirtualDisplayReq {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                scale_pct: 100,
+                mode: VirtualDisplayMode::Extend,
+                hdr: false,
+                auto_destroy_on_exit: true,
+            })
+            .expect("create_virtual_display failed");
+        println!("CREATED OUTCOME: {:?}", created);
+
+        let mid_displays = query_ccd_displays(true);
+        println!("MID DISPLAYS ({}): {:?}", mid_displays.len(), mid_displays);
+        assert!(
+            mid_displays.len() > before_displays.len(),
+            "Expected active display count to increase after virtual display creation"
+        );
+
+        let removed = mgr
+            .destroy_virtual_display("all")
+            .expect("destroy_virtual_display failed");
+        println!("REMOVED COUNT: {removed}");
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let after_displays = query_ccd_displays(true);
+        println!("AFTER DISPLAYS ({}): {:?}", after_displays.len(), after_displays);
+        assert_eq!(after_displays.len(), before_displays.len());
+    }
 }
