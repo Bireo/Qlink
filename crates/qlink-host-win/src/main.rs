@@ -469,6 +469,38 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    // Initialize persistent rotating JSONL telemetry sink when running in `Qlink Dev` channel or with explicit log dir.
+    let dev_channel = cfg!(feature = "dev-telemetry")
+        || std::env::var("QLINK_CHANNEL")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case("dev"));
+    if dev_channel || std::env::var_os("QLINK_DEV_LOG_DIR").is_some() {
+        let log_dir = std::env::var("QLINK_DEV_LOG_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                let app_name = if dev_channel { "QlinkDev" } else { "Qlink" };
+                directories::ProjectDirs::from("io", "qlink", app_name)
+                    .map(|p| p.data_local_dir().join("logs"))
+                    .unwrap_or_else(|| std::env::temp_dir().join("qlink-dev-logs"))
+            });
+        let _ = qlink_media::diagnostics::dev_telemetry().configure_disk(
+            &log_dir,
+            "host",
+            "win-host",
+            dev_channel,
+        );
+        qlink_media::diagnostics::dev_telemetry().emit(
+            "INFO",
+            "IDLE",
+            "host.lifecycle",
+            "host_started",
+            "ok",
+            0,
+            "",
+            "",
+            &serde_json::json!({ "hub": args.hub_url, "fps": args.fps, "bitrate_kbps": args.bitrate_kbps }).to_string(),
+        );
+    }
     set_global_privacy_wallpaper(&args.privacy_wallpaper);
     if let Some(ref spec) = args.allow_overlay_nic {
         std::env::set_var("QLINK_ALLOW_OVERLAY_NICS", spec);
@@ -2719,6 +2751,49 @@ async fn serve_peer(
                             continue;
                         }
                         if let Some(dec) = sqc_dec {
+                            let qpath = peer.conn.stats().path;
+                            let st_snap = stream_state_rx.borrow().clone();
+                            let last_enc_bytes = capture_registry::CaptureRegistry::global().last_encoded_bytes();
+                            let host_snap = serde_json::json!({
+                                "viewer": peer.viewer_device_id,
+                                "route": peer.path.route.label(),
+                                "remote_addr": peer.conn.remote_address().to_string(),
+                                "rtt_ms": effective_rtt_ms,
+                                "host_rtt_ms": host_rtt_ms,
+                                "transport_loss_pct": v2_transport_loss,
+                                "fec_unrec_frames": t.fec_unrecoverable_frames,
+                                "local_drop_frames": t.local_drop_frames,
+                                "bitrate_target_kbps": cur_br,
+                                "bitrate_video_kbps": dec.video_bitrate_kbps,
+                                "total_budget_kbps": dec.total_budget_kbps,
+                                "fec_ratio": dec.fec_ratio,
+                                "fps": st_snap.fps,
+                                "width": st_snap.width,
+                                "height": st_snap.height,
+                                "codec": st_snap.codec_name,
+                                "encoder": st_snap.encoder_name,
+                                "last_encoded_bytes": last_enc_bytes,
+                                "sqc_reason": dec.reason,
+                                "step_down": dec.step_down_operating_point,
+                                "cwnd_bytes": qpath.cwnd,
+                                "congestion_events": qpath.congestion_events,
+                                "mtu": qpath.current_mtu,
+                            });
+                            qlink_media::diagnostics::dev_telemetry().emit(
+                                if dec.step_down_operating_point || v2_transport_loss >= 2.0 || t.local_drop_frames > 0 {
+                                    "WARN"
+                                } else {
+                                    "INFO"
+                                },
+                                "CONNECTED",
+                                "conn_snapshot",
+                                "host_telemetry",
+                                "ok",
+                                0,
+                                "",
+                                &peer.session_id,
+                                &host_snap.to_string(),
+                            );
                             if dec.step_down_operating_point || v2_transport_loss >= 1.0 || t.local_drop_frames > 0 {
                                 qlink_media::diagnostics::record_diag(
                                     if dec.step_down_operating_point {

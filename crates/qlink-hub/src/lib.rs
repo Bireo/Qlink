@@ -534,10 +534,16 @@ pub async fn start_hub_with_security(
                 get(admin_relay_policy_handler).post(admin_set_relay_policy_handler),
             )
             .route("/api/admin/p2p-stats", get(admin_p2p_stats_handler))
+            .route("/api/dev/diag-list", get(dev_diag_list_handler))
             .layer(middleware::from_fn_with_state(
                 st.clone(),
                 signature_anti_replay_middleware,
             ))
+            .layer(build_governor_layer(&cfg.api_quota, &cfg.trusted_proxies));
+
+        let dev_diag_upload_route = Router::new()
+            .route("/api/dev/diag-upload", post(dev_diag_upload_handler))
+            .layer(DefaultBodyLimit::max(20 * 1024 * 1024))
             .layer(build_governor_layer(&cfg.api_quota, &cfg.trusted_proxies));
 
         let ws_routes = Router::new()
@@ -548,10 +554,12 @@ pub async fn start_hub_with_security(
         Router::new()
             .route("/health", get(health_handler))
             .route("/api/update/latest", get(latest_update_handler))
+            .route("/api/update/dev", get(dev_update_handler))
             .route("/api/update/altstore-source.json", get(altstore_source_handler))
             .merge(auth_routes)
             .merge(captcha_routes)
             .merge(api_routes)
+            .merge(dev_diag_upload_route)
             .merge(ws_routes)
     };
 
@@ -2098,6 +2106,221 @@ async fn latest_update_handler(
 ) -> impl IntoResponse {
     let origin = resolve_public_origin(&headers);
     (StatusCode::OK, Json(build_effective_update_manifest(&origin)))
+}
+
+async fn dev_update_handler(
+    State(_state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let origin = resolve_public_origin(&headers);
+    let path = std::env::var("QLINK_DEV_UPDATE_MANIFEST_FILE")
+        .unwrap_or_else(|_| "/var/lib/qlink/update-manifest-dev.json".to_string());
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            return (StatusCode::OK, Json(val));
+        }
+    }
+    let mut fallback = build_effective_update_manifest(&origin);
+    if let Some(obj) = fallback.as_object_mut() {
+        obj.insert("channel".into(), serde_json::json!("dev"));
+    }
+    (StatusCode::OK, Json(fallback))
+}
+
+fn dev_diag_storage_dir() -> PathBuf {
+    std::env::var("QLINK_DEV_DIAG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/var/lib/qlink/dev-diag"))
+}
+
+fn sanitize_diag_segment(raw: &str, max_len: usize, fallback: &str) -> String {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(max_len)
+        .collect();
+    if clean.is_empty() {
+        fallback.to_string()
+    } else {
+        clean
+    }
+}
+
+fn prune_old_dev_diags(root: &std::path::Path, retention: Duration) {
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if let Ok(meta) = ent.metadata() {
+            if meta.is_file() {
+                if let Ok(mtime) = meta.modified() {
+                    if now.duration_since(mtime).unwrap_or_default() > retention {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Authenticated developer diagnostics bundle upload (`POST /api/dev/diag-upload`, max 20 MiB,
+/// 7-day automatic retention) so mobile & desktop `Qlink Dev` builds can upload paired session logs.
+async fn dev_diag_upload_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let Some(token) = extract_bearer(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "缺少登录凭证，请先登录后上传诊断包" })),
+        );
+    };
+    let Some(user) = state.accounts.verify_token(token) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "登录凭证无效或已过期" })),
+        );
+    };
+    if body.is_empty() || body.len() > 20 * 1024 * 1024 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "诊断包为空或超过 20 MB 上限" })),
+        );
+    }
+    let platform = sanitize_diag_segment(
+        headers
+            .get("x-qlink-platform")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("unknown"),
+        24,
+        "unknown",
+    );
+    let session_id = sanitize_diag_segment(
+        headers
+            .get("x-qlink-session-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("idle"),
+        48,
+        "idle",
+    );
+    let device_id = sanitize_diag_segment(
+        headers
+            .get("x-qlink-device-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("nodev"),
+        32,
+        "nodev",
+    );
+    let slice_tag = if headers
+        .get("x-qlink-slice")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        "slice"
+    } else {
+        "full"
+    };
+    let is_zip = body.len() >= 4 && &body[0..4] == b"PK\x03\x04";
+    let ext = if is_zip { "qlink-diag.zip" } else { "json" };
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let id = format!("{ts_ms}_{platform}_{session_id}_{device_id}_{slice_tag}");
+    let dir = dev_diag_storage_dir();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("创建诊断目录失败: {e}") })),
+        );
+    }
+    prune_old_dev_diags(&dir, Duration::from_secs(7 * 24 * 3600));
+    let file_name = format!("{id}.{ext}");
+    let out_path = dir.join(&file_name);
+    if let Err(e) = std::fs::write(&out_path, &body) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("保存诊断包失败: {e}") })),
+        );
+    }
+    tracing::info!(
+        user = %user.username,
+        file = %file_name,
+        bytes = body.len(),
+        "Stored Qlink Dev diagnostic bundle"
+    );
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "id": id,
+            "file": file_name,
+            "bytes": body.len(),
+            "session_id": session_id,
+            "platform": platform,
+        })),
+    )
+}
+
+async fn dev_diag_list_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(token) = extract_bearer(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "unauthorized" })),
+        );
+    };
+    let Some(user) = state.accounts.verify_token(token) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "unauthorized" })),
+        );
+    };
+    if !user.is_admin {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "admin required" })),
+        );
+    }
+    let dir = dev_diag_storage_dir();
+    let mut items: Vec<serde_json::Value> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        let mut entries: Vec<(u64, String, u64)> = rd
+            .flatten()
+            .filter_map(|ent| {
+                let meta = ent.metadata().ok()?;
+                if !meta.is_file() {
+                    return None;
+                }
+                let mtime = meta
+                    .modified()
+                    .ok()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_secs();
+                let name = ent.file_name().to_string_lossy().to_string();
+                Some((mtime, name, meta.len()))
+            })
+            .collect();
+        entries.sort_by(|a, b| b.0.cmp(&a.0));
+        for (mtime, name, size) in entries.into_iter().take(100) {
+            items.push(serde_json::json!({
+                "file": name,
+                "size": size,
+                "modified_unix": mtime,
+            }));
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "items": items })),
+    )
 }
 
 fn build_altstore_source_payload(origin: &str) -> serde_json::Value {

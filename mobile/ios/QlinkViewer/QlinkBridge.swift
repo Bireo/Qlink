@@ -149,6 +149,7 @@ final class QlinkBridge: ObservableObject {
     }
 
     init() {
+        DevTelemetry.start()
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
         if let dir {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -328,6 +329,14 @@ final class QlinkBridge: ObservableObject {
 
     func connect(hubUrl: String, targetId: String, forceRelay: Bool, relayAssist: Bool = false, allowPureRelay: Bool = true) {
         guard let h = handle else { return }
+        DevTelemetry.log(
+            level: "INFO",
+            domain: "ffi.session",
+            action: "connect",
+            outcome: "ok",
+            phase: "CONNECTING",
+            data: ["target": targetId, "force_relay": forceRelay, "relay_assist": relayAssist]
+        )
         qlink_client_set_allow_pure_relay(h, allowPureRelay)
         isConnected = false
         hasFirstVideoFrame = false
@@ -589,6 +598,7 @@ final class QlinkBridge: ObservableObject {
 
     func sendHostCommand(action: Int32, enabled: Bool, arg: String = "") {
         guard let h = handle else { return }
+        DevTelemetry.log(level: "INFO", domain: "ffi.host_cmd", action: "cmd_\(action)", outcome: "ok", phase: "CONNECTED", data: ["enabled": enabled, "arg_len": arg.count])
         arg.withCString { qlink_client_send_host_command(h, action, enabled, $0) }
     }
 
@@ -772,6 +782,7 @@ final class QlinkBridge: ObservableObject {
     }
 
     func disconnect() {
+        DevTelemetry.log(level: "INFO", domain: "ffi.session", action: "disconnect", outcome: "ok", phase: "DISCONNECTING")
         setMicCaptureEnabled(false)
         audioEngine.resetForNewSession()
         videoController.resetForNewSession()

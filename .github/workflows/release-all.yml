@@ -13,9 +13,18 @@ on:
           - ios
           - android
           - hub-linux
+      channel:
+        description: "Build channel (prod = Release Qlink / dev = isolated Qlink Dev with full telemetry)"
+        required: false
+        default: "prod"
+        type: choice
+        options:
+          - prod
+          - dev
 
 env:
   RELEASE_VER: "2.0.0"
+  QLINK_CHANNEL: ${{ inputs.channel || 'prod' }}
 
 jobs:
   android-apk:
@@ -44,7 +53,7 @@ jobs:
           cargo install cargo-ndk --locked
       - name: Compile Rust Static Core for Android (arm64-v8a & x86_64)
         run: bash mobile/android/build-rust-android.sh
-      - name: Build Signed Installable Android APK v2.0.0
+      - name: Build Signed Installable Android APK (${{ env.QLINK_CHANNEL }})
         working-directory: mobile/android
         env:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
@@ -57,13 +66,24 @@ jobs:
             export QLINK_ANDROID_KEYSTORE_PATH="/tmp/qlink-release.jks"
             echo "Using persistent release keystore for seamless in-app APK upgrades."
           fi
-          gradle testReleaseUnitTest assembleRelease --no-daemon
+          if [ "$QLINK_CHANNEL" = "dev" ]; then
+            FLAVOR_CAP="Dev"
+            FLAVOR_LOW="dev"
+            OUT_APK="Qlink-Dev-Android-${RELEASE_VER}.apk"
+          else
+            FLAVOR_CAP="Prod"
+            FLAVOR_LOW="prod"
+            OUT_APK="Qlink-Android-${RELEASE_VER}.apk"
+          fi
+          gradle "test${FLAVOR_CAP}ReleaseUnitTest" "assemble${FLAVOR_CAP}Release" --no-daemon
           rm -f /tmp/qlink-release.jks
-          cp app/build/outputs/apk/release/app-release.apk "../../Qlink-Android-${RELEASE_VER}.apk"
+          cp "app/build/outputs/apk/${FLAVOR_LOW}/release/app-${FLAVOR_LOW}-release.apk" "../../${OUT_APK}"
+          echo "OUT_APK=${OUT_APK}" >> $GITHUB_ENV
+          echo "FLAVOR_CAP=${FLAVOR_CAP}" >> $GITHUB_ENV
       - name: Verify APK ELF Integrity (No Build Paths, Single .so, 16KB Page Alignment)
         run: |
           mkdir -p /tmp/apk_check
-          unzip -q "Qlink-Android-${RELEASE_VER}.apk" -d /tmp/apk_check
+          unzip -q "${OUT_APK}" -d /tmp/apk_check
           echo "=== Packaged native libraries ==="
           find /tmp/apk_check/lib -type f -exec ls -lh {} \;
           if find /tmp/apk_check/lib -name "libqlink_mobile_ffi.so" | grep -q .; then
@@ -86,22 +106,22 @@ jobs:
             fi
           done
           echo "=== Checking launcher icon ==="
-          unzip -l "Qlink-Android-${RELEASE_VER}.apk" | grep "ic_launcher" | head -n 10
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "Qlink-Android-${RELEASE_VER}.apk"
-          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "Qlink-Android-${RELEASE_VER}.apk"
-          sha256sum "Qlink-Android-${RELEASE_VER}.apk" > "Qlink-Android-${RELEASE_VER}.apk.sha256"
+          unzip -l "${OUT_APK}" | grep "ic_launcher" | head -n 10
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "${OUT_APK}"
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "${OUT_APK}"
+          sha256sum "${OUT_APK}" > "${OUT_APK}.sha256"
           echo "APK ELF, signature & resource verification PASSED!"
       - uses: actions/upload-artifact@v4
         with:
-          name: Qlink-Android-APK
+          name: Qlink-${{ env.QLINK_CHANNEL }}-Android-APK
           path: |
-            Qlink-Android-2.0.0.apk
-            Qlink-Android-2.0.0.apk.sha256
+            ${{ env.OUT_APK }}
+            ${{ env.OUT_APK }}.sha256
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: Android-unit-test-results
-          path: mobile/android/app/build/test-results/testReleaseUnitTest/
+          name: Android-${{ env.QLINK_CHANNEL }}-unit-test-results
+          path: mobile/android/app/build/test-results/test${{ env.FLAVOR_CAP }}ReleaseUnitTest/
 
   ios-ipa:
     if: ${{ inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'ios' }}
@@ -119,40 +139,52 @@ jobs:
         run: brew install xcodegen
       - name: Compile Rust Core for iOS (aarch64-apple-ios)
         run: |
-          cargo build --release --target aarch64-apple-ios -p qlink-mobile-ffi
+          if [ "$QLINK_CHANNEL" = "dev" ]; then
+            cargo build --release --target aarch64-apple-ios -p qlink-mobile-ffi --features dev-telemetry
+          else
+            cargo build --release --target aarch64-apple-ios -p qlink-mobile-ffi
+          fi
           mkdir -p mobile/ios/libs
           cp target/aarch64-apple-ios/release/libqlink_mobile_ffi.a mobile/ios/libs/
           cp crates/qlink-mobile-ffi/include/qlink_mobile.h mobile/ios/QlinkCore/qlink_mobile.h
-      - name: Generate Xcode Project & Build UNSIGNED iOS IPA v2.0.0
+      - name: Generate Xcode Project & Build UNSIGNED iOS IPA (${{ env.QLINK_CHANNEL }})
         working-directory: mobile/ios
         run: |
+          if [ "$QLINK_CHANNEL" = "dev" ]; then
+            IOS_SCHEME="QlinkDev"
+            OUT_IPA="Qlink-Dev-iOS-${RELEASE_VER}.ipa"
+          else
+            IOS_SCHEME="Qlink"
+            OUT_IPA="Qlink-iOS-${RELEASE_VER}.ipa"
+          fi
           xcodegen generate
-          xcodebuild -project Qlink.xcodeproj -scheme Qlink -sdk iphoneos -configuration Release \
+          xcodebuild -project Qlink.xcodeproj -scheme "${IOS_SCHEME}" -sdk iphoneos -configuration Release \
             -derivedDataPath build \
             CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
             build
           mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/Qlink.app Payload/
-          echo "=== Verifying iOS Bundle Integrity ==="
-          file Payload/Qlink.app/Qlink
-          ls -lh Payload/Qlink.app/Assets.car
-          PLIST_DUMP="$(plutil -p Payload/Qlink.app/Info.plist)"
-          echo "$PLIST_DUMP" | grep -E "CFBundleShortVersionString|CFBundleDisplayName|UIUserInterfaceStyle|NSCameraUsageDescription|NSLocalNetworkUsageDescription|NSMicrophoneUsageDescription"
+          cp -R "build/Build/Products/Release-iphoneos/${IOS_SCHEME}.app" Payload/
+          echo "=== Verifying iOS Bundle Integrity (${IOS_SCHEME}) ==="
+          file "Payload/${IOS_SCHEME}.app/${IOS_SCHEME}"
+          ls -lh "Payload/${IOS_SCHEME}.app/Assets.car"
+          PLIST_DUMP="$(plutil -p "Payload/${IOS_SCHEME}.app/Info.plist")"
+          echo "$PLIST_DUMP" | grep -E "CFBundleShortVersionString|CFBundleDisplayName|CFBundleIdentifier|UIUserInterfaceStyle|NSCameraUsageDescription|NSLocalNetworkUsageDescription|NSMicrophoneUsageDescription"
           echo "$PLIST_DUMP" | grep -q "\"CFBundleShortVersionString\" => \"${RELEASE_VER}\""
           echo "$PLIST_DUMP" | grep -q '"UIUserInterfaceStyle" => "Light"'
           echo "$PLIST_DUMP" | grep -q '"NSCameraUsageDescription"'
           echo "$PLIST_DUMP" | grep -q '"NSLocalNetworkUsageDescription"'
           echo "$PLIST_DUMP" | grep -q '"NSMicrophoneUsageDescription"'
           echo "iOS Info.plist & AppIcon verification PASSED!"
-          zip -r -9 "../../Qlink-iOS-${RELEASE_VER}.ipa" Payload
-          ls -lh "../../Qlink-iOS-${RELEASE_VER}.ipa"
-          shasum -a 256 "../../Qlink-iOS-${RELEASE_VER}.ipa" > "../../Qlink-iOS-${RELEASE_VER}.ipa.sha256"
+          zip -r -9 "../../${OUT_IPA}" Payload
+          ls -lh "../../${OUT_IPA}"
+          shasum -a 256 "../../${OUT_IPA}" > "../../${OUT_IPA}.sha256"
+          echo "OUT_IPA=${OUT_IPA}" >> $GITHUB_ENV
       - uses: actions/upload-artifact@v4
         with:
-          name: Qlink-iOS-IPA
+          name: Qlink-${{ env.QLINK_CHANNEL }}-iOS-IPA
           path: |
-            Qlink-iOS-2.0.0.ipa
-            Qlink-iOS-2.0.0.ipa.sha256
+            ${{ env.OUT_IPA }}
+            ${{ env.OUT_IPA }}.sha256
 
   hub-linux:
     if: ${{ inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'hub-linux' }}

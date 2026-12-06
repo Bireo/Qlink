@@ -8,6 +8,10 @@ license.workspace = true
 name = "qlink_mobile_ffi"
 crate-type = ["rlib", "cdylib", "staticlib"]
 
+[features]
+default = []
+dev-telemetry = ["qlink-media/dev-telemetry"]
+
 [dependencies]
 anyhow.workspace = true
 qlink-advanced.workspace = true

@@ -162,7 +162,9 @@ enum HubAccountClient {
         token: String? = nil
     ) async throws -> T {
         let base = normalizeHttp(hubHttp)
+        let startedAt = Date()
         guard let url = URL(string: base + path) else {
+            DevTelemetry.logApi(method: method, path: path, status: 0, durationMs: 0, error: "invalid_url")
             throw NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效的服务器地址"])
         }
         var req = URLRequest(url: url, timeoutInterval: 18)
@@ -181,10 +183,14 @@ enum HubAccountClient {
             do {
                 let (data, response) = try await URLSession.shared.data(for: req)
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 500
+                let dur = UInt64(max(0, Date().timeIntervalSince(startedAt) * 1000))
                 if !(200...299).contains(status) {
                     let err = try? JSONDecoder().decode(ErrorPayload.self, from: data)
-                    throw NSError(domain: "Qlink", code: status, userInfo: [NSLocalizedDescriptionKey: err?.error ?? "请求失败 (\(status))"])
+                    let msg = err?.error ?? "请求失败 (\(status))"
+                    DevTelemetry.logApi(method: method, path: path, status: status, durationMs: dur, error: msg)
+                    throw NSError(domain: "Qlink", code: status, userInfo: [NSLocalizedDescriptionKey: msg])
                 }
+                DevTelemetry.logApi(method: method, path: path, status: status, durationMs: dur, error: nil)
                 return try JSONDecoder().decode(T.self, from: data)
             } catch let e as URLError {
                 let retryable = attempt == 0 && (e.code == .timedOut || e.code == .networkConnectionLost || e.code == .cannotConnectToHost)
@@ -206,6 +212,8 @@ enum HubAccountClient {
                 break
             }
         }
+        let dur = UInt64(max(0, Date().timeIntervalSince(startedAt) * 1000))
+        DevTelemetry.logApi(method: method, path: path, status: 0, durationMs: dur, error: lastError?.localizedDescription ?? "network_error")
         throw lastError ?? NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: "网络请求失败"])
     }
 

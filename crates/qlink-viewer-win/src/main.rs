@@ -188,6 +188,26 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    let dev_channel = cfg!(feature = "dev-telemetry")
+        || std::env::var("QLINK_CHANNEL")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case("dev"));
+    if dev_channel || std::env::var_os("QLINK_DEV_LOG_DIR").is_some() {
+        let log_dir = std::env::var("QLINK_DEV_LOG_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                let app_name = if dev_channel { "QlinkDev" } else { "Qlink" };
+                directories::ProjectDirs::from("io", "qlink", app_name)
+                    .map(|p| p.data_local_dir().join("logs"))
+                    .unwrap_or_else(|| std::env::temp_dir().join("qlink-dev-logs"))
+            });
+        let _ = qlink_media::diagnostics::dev_telemetry().configure_disk(
+            &log_dir,
+            "viewer",
+            "win-viewer",
+            dev_channel,
+        );
+    }
 
     if let Some(ref spec) = args.allow_overlay_nic {
         std::env::set_var("QLINK_ALLOW_OVERLAY_NICS", spec);
@@ -2332,6 +2352,40 @@ async fn main() -> Result<()> {
                     // strictly isolated from local frame drops!
                     let nm = session.net_metrics();
                     let loss_pct = f64::from(nm.transport_loss_percent);
+                    let qpath = session.conn.stats().path;
+                    let rx_fps = frames as f64 / secs;
+                    let viewer_snap = serde_json::json!({
+                        "route": session.path.route.label(),
+                        "path_epoch": session.path_epoch(),
+                        "remote_addr": session.conn.remote_address().to_string(),
+                        "rtt_ms": rtt,
+                        "dec_ms": dec_ms,
+                        "frame_delay_ms": frame_delay,
+                        "fps": fps,
+                        "rx_fps": rx_fps,
+                        "mbps": mbps,
+                        "transport_loss_pct": loss_pct,
+                        "fec_unrec_pct": nm.fec_unrecoverable_percent,
+                        "local_drop_frames": nm.local_drop_frames,
+                        "fec_frames": fec_frames,
+                        "dropped_frames": dropped_frames,
+                        "codec": active_codec_label,
+                        "cwnd_bytes": qpath.cwnd,
+                        "congestion_events": qpath.congestion_events,
+                        "mtu": qpath.current_mtu,
+                        "uptime_s": session_started.elapsed().as_secs(),
+                    });
+                    qlink_media::diagnostics::dev_telemetry().emit(
+                        if loss_pct >= 2.0 || nm.local_drop_frames > 0 { "WARN" } else { "INFO" },
+                        "CONNECTED",
+                        "conn_snapshot",
+                        "viewer_hud",
+                        "ok",
+                        0,
+                        "",
+                        &session.session_id,
+                        &viewer_snap.to_string(),
+                    );
                     last_fps = fps;
                     last_mbps = mbps;
                     last_rtt = rtt;

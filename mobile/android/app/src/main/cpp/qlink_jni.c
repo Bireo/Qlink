@@ -241,6 +241,75 @@ JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeRequestCodecFallba
     qlink_client_request_codec_fallback((QlinkClient *)(uintptr_t)h, (uint8_t)fromCodec, (uint8_t)toCodec, reason);
     if (reason) (*env)->ReleaseStringUTFChars(env, jReason, reason);
 }
+JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeInitDevLog(
+    JNIEnv *env, jobject t, jlong h, jstring jDir, jstring jPlatform, jboolean isDev
+) {
+    (void)t;
+    const char *dir = jDir ? (*env)->GetStringUTFChars(env, jDir, NULL) : NULL;
+    const char *plat = jPlatform ? (*env)->GetStringUTFChars(env, jPlatform, NULL) : NULL;
+    jint rc = qlink_client_init_dev_log((QlinkClient *)(uintptr_t)h, dir, plat, isDev == JNI_TRUE);
+    if (dir) (*env)->ReleaseStringUTFChars(env, jDir, dir);
+    if (plat) (*env)->ReleaseStringUTFChars(env, jPlatform, plat);
+    return rc;
+}
+JNIEXPORT jlong JNICALL Java_io_qlink_viewer_QlinkNative_nativeLogEvent(
+    JNIEnv *env, jobject t, jlong h,
+    jstring jLevel, jstring jPhase, jstring jDomain, jstring jAction, jstring jOutcome,
+    jlong durationMs, jstring jTraceId, jstring jDataJson
+) {
+    (void)t;
+    const char *lvl = jLevel ? (*env)->GetStringUTFChars(env, jLevel, NULL) : NULL;
+    const char *ph = jPhase ? (*env)->GetStringUTFChars(env, jPhase, NULL) : NULL;
+    const char *dom = jDomain ? (*env)->GetStringUTFChars(env, jDomain, NULL) : NULL;
+    const char *act = jAction ? (*env)->GetStringUTFChars(env, jAction, NULL) : NULL;
+    const char *out = jOutcome ? (*env)->GetStringUTFChars(env, jOutcome, NULL) : NULL;
+    const char *tid = jTraceId ? (*env)->GetStringUTFChars(env, jTraceId, NULL) : NULL;
+    const char *dat = jDataJson ? (*env)->GetStringUTFChars(env, jDataJson, NULL) : NULL;
+    jlong seq = (jlong)qlink_client_log_event(
+        (QlinkClient *)(uintptr_t)h, lvl, ph, dom, act, out, (uint64_t)(durationMs < 0 ? 0 : durationMs), tid, dat
+    );
+    if (lvl) (*env)->ReleaseStringUTFChars(env, jLevel, lvl);
+    if (ph) (*env)->ReleaseStringUTFChars(env, jPhase, ph);
+    if (dom) (*env)->ReleaseStringUTFChars(env, jDomain, dom);
+    if (act) (*env)->ReleaseStringUTFChars(env, jAction, act);
+    if (out) (*env)->ReleaseStringUTFChars(env, jOutcome, out);
+    if (tid) (*env)->ReleaseStringUTFChars(env, jTraceId, tid);
+    if (dat) (*env)->ReleaseStringUTFChars(env, jDataJson, dat);
+    return seq;
+}
+JNIEXPORT jlong JNICALL Java_io_qlink_viewer_QlinkNative_nativeMarkAnomaly(
+    JNIEnv *env, jobject t, jlong h, jstring jNote
+) {
+    (void)t;
+    const char *note = jNote ? (*env)->GetStringUTFChars(env, jNote, NULL) : NULL;
+    jlong seq = (jlong)qlink_client_mark_anomaly((QlinkClient *)(uintptr_t)h, note);
+    if (note) (*env)->ReleaseStringUTFChars(env, jNote, note);
+    return seq;
+}
+JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativePollDiagEvents(
+    JNIEnv *env, jobject t, jlong h, jlong sinceSeq
+) {
+    (void)t;
+    char *buf = (char *)malloc(262144);
+    if (!buf) return (*env)->NewStringUTF(env, "{\"events\":[]}");
+    int32_t n = qlink_client_poll_diag_events((QlinkClient *)(uintptr_t)h, (uint64_t)(sinceSeq < 0 ? 0 : sinceSeq), buf, 262144);
+    jstring res = (*env)->NewStringUTF(env, n > 0 ? buf : "{\"events\":[]}");
+    free(buf);
+    return res;
+}
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeClearDiagEvents(JNIEnv *e, jobject t, jlong h) {
+    (void)e; (void)t;
+    qlink_client_clear_diag_events((QlinkClient *)(uintptr_t)h);
+}
+JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeExportDiagnostics(
+    JNIEnv *env, jobject t, jlong h, jstring jPath, jboolean sliceOnly
+) {
+    (void)t;
+    const char *path = jPath ? (*env)->GetStringUTFChars(env, jPath, NULL) : NULL;
+    jint rc = qlink_client_export_diagnostics((QlinkClient *)(uintptr_t)h, path, sliceOnly == JNI_TRUE);
+    if (path) (*env)->ReleaseStringUTFChars(env, jPath, path);
+    return rc;
+}
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendHostCommand(JNIEnv *env, jobject t, jlong h, jint action, jboolean enabled, jstring jArg) {
     (void)t;
     if (!h) return;
@@ -510,4 +579,90 @@ JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeDisconnect(JNIEnv 
 }
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeDestroy(JNIEnv *e, jobject t, jlong h) {
     (void)e; (void)t; if (h) qlink_client_destroy((QlinkClient *)(uintptr_t)h);
+}
+
+JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeInitDevLog(
+    JNIEnv *env, jclass cls, jlong h, jstring jDir, jstring jPlatform, jboolean isDev
+) {
+    (void)cls;
+    const char *dir = jDir ? (*env)->GetStringUTFChars(env, jDir, NULL) : "";
+    const char *plat = jPlatform ? (*env)->GetStringUTFChars(env, jPlatform, NULL) : "android";
+    int32_t rc = qlink_client_init_dev_log(
+        (QlinkClient *)(uintptr_t)h, dir, plat, isDev == JNI_TRUE
+    );
+    if (jDir) (*env)->ReleaseStringUTFChars(env, jDir, dir);
+    if (jPlatform) (*env)->ReleaseStringUTFChars(env, jPlatform, plat);
+    return (jint)rc;
+}
+
+JNIEXPORT jlong JNICALL Java_io_qlink_viewer_QlinkNative_nativeLogEvent(
+    JNIEnv *env, jclass cls, jlong h,
+    jstring jLevel, jstring jPhase, jstring jDomain, jstring jAction,
+    jstring jOutcome, jlong durationMs, jstring jTraceId, jstring jDataJson
+) {
+    (void)cls;
+    const char *level = jLevel ? (*env)->GetStringUTFChars(env, jLevel, NULL) : "INFO";
+    const char *phase = jPhase ? (*env)->GetStringUTFChars(env, jPhase, NULL) : "IDLE";
+    const char *domain = jDomain ? (*env)->GetStringUTFChars(env, jDomain, NULL) : "app";
+    const char *action = jAction ? (*env)->GetStringUTFChars(env, jAction, NULL) : "event";
+    const char *outcome = jOutcome ? (*env)->GetStringUTFChars(env, jOutcome, NULL) : "ok";
+    const char *trace = jTraceId ? (*env)->GetStringUTFChars(env, jTraceId, NULL) : "";
+    const char *data = jDataJson ? (*env)->GetStringUTFChars(env, jDataJson, NULL) : "";
+    uint64_t seq = qlink_client_log_event(
+        (QlinkClient *)(uintptr_t)h, level, phase, domain, action, outcome,
+        (uint64_t)(durationMs < 0 ? 0 : durationMs), trace, data
+    );
+    if (jLevel) (*env)->ReleaseStringUTFChars(env, jLevel, level);
+    if (jPhase) (*env)->ReleaseStringUTFChars(env, jPhase, phase);
+    if (jDomain) (*env)->ReleaseStringUTFChars(env, jDomain, domain);
+    if (jAction) (*env)->ReleaseStringUTFChars(env, jAction, action);
+    if (jOutcome) (*env)->ReleaseStringUTFChars(env, jOutcome, outcome);
+    if (jTraceId) (*env)->ReleaseStringUTFChars(env, jTraceId, trace);
+    if (jDataJson) (*env)->ReleaseStringUTFChars(env, jDataJson, data);
+    return (jlong)seq;
+}
+
+JNIEXPORT jlong JNICALL Java_io_qlink_viewer_QlinkNative_nativeMarkAnomaly(
+    JNIEnv *env, jclass cls, jlong h, jstring jNote
+) {
+    (void)cls;
+    const char *note = jNote ? (*env)->GetStringUTFChars(env, jNote, NULL) : "";
+    uint64_t seq = qlink_client_mark_anomaly((QlinkClient *)(uintptr_t)h, note);
+    if (jNote) (*env)->ReleaseStringUTFChars(env, jNote, note);
+    return (jlong)seq;
+}
+
+JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativePollDiagEvents(
+    JNIEnv *env, jclass cls, jlong h, jlong sinceSeq
+) {
+    (void)cls;
+    size_t cap = 256 * 1024;
+    char *buf = (char *)calloc(1, cap);
+    if (!buf) return (*env)->NewStringUTF(env, "{}");
+    int32_t n = qlink_client_poll_diag_events(
+        (QlinkClient *)(uintptr_t)h, (uint64_t)(sinceSeq < 0 ? 0 : sinceSeq), buf, cap
+    );
+    jstring res = (*env)->NewStringUTF(env, n > 0 ? buf : "{}");
+    free(buf);
+    return res;
+}
+
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeClearDiagEvents(
+    JNIEnv *env, jclass cls, jlong h
+) {
+    (void)env; (void)cls;
+    qlink_client_clear_diag_events((QlinkClient *)(uintptr_t)h);
+}
+
+JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeExportDiagnostics(
+    JNIEnv *env, jclass cls, jlong h, jstring jOutPath, jboolean sliceOnly
+) {
+    (void)cls;
+    if (!jOutPath) return -1;
+    const char *outPath = (*env)->GetStringUTFChars(env, jOutPath, NULL);
+    int32_t rc = qlink_client_export_diagnostics(
+        (QlinkClient *)(uintptr_t)h, outPath, sliceOnly == JNI_TRUE
+    );
+    (*env)->ReleaseStringUTFChars(env, jOutPath, outPath);
+    return (jint)rc;
 }

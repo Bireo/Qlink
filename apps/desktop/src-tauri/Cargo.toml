@@ -10,6 +10,10 @@ description = "Qlink Formal Desktop App (Tauri 2)"
 name = "qlink_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+default = []
+dev-telemetry = ["qlink-media/dev-telemetry"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

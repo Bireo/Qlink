@@ -53,6 +53,52 @@ class QlinkNative(identityPath: String?) {
         const val HOST_ACTION_SET_RESOLUTION = 12
         const val HOST_ACTION_LAUNCH_APP = 13
         const val HOST_ACTION_SET_CURSOR_VISIBLE = 14
+
+        fun initDevLog(logDir: String, platform: String = "android", isDev: Boolean = BuildConfig.IS_DEV_CHANNEL): Int =
+            if (nativeLoaded) runCatching { nativeInitDevLog(0L, logDir, platform, isDev) }.getOrDefault(-1) else -1
+
+        fun logEvent(
+            level: String,
+            phase: String,
+            domain: String,
+            action: String,
+            outcome: String,
+            durationMs: Long = 0L,
+            traceId: String = "",
+            dataJson: String = "",
+        ): Long = if (nativeLoaded) {
+            runCatching { nativeLogEvent(0L, level, phase, domain, action, outcome, durationMs, traceId, dataJson) }.getOrDefault(0L)
+        } else 0L
+
+        fun markAnomaly(note: String = ""): Long =
+            if (nativeLoaded) runCatching { nativeMarkAnomaly(0L, note) }.getOrDefault(0L) else 0L
+
+        fun pollDiagEvents(sinceSeq: Long): String =
+            if (nativeLoaded) runCatching { nativePollDiagEvents(0L, sinceSeq) }.getOrDefault("{}") else "{}"
+
+        fun clearDiagEvents() {
+            if (nativeLoaded) runCatching { nativeClearDiagEvents(0L) }
+        }
+
+        fun exportDiagnosticsZip(outPath: String, sliceOnly: Boolean): Int =
+            if (nativeLoaded) runCatching { nativeExportDiagnostics(0L, outPath, sliceOnly) }.getOrDefault(-1) else -1
+
+        @JvmStatic private external fun nativeInitDevLog(handle: Long, logDir: String, platform: String, isDev: Boolean): Int
+        @JvmStatic private external fun nativeLogEvent(
+            handle: Long,
+            level: String,
+            phase: String,
+            domain: String,
+            action: String,
+            outcome: String,
+            durationMs: Long,
+            traceId: String,
+            dataJson: String,
+        ): Long
+        @JvmStatic private external fun nativeMarkAnomaly(handle: Long, note: String): Long
+        @JvmStatic private external fun nativePollDiagEvents(handle: Long, sinceSeq: Long): String
+        @JvmStatic private external fun nativeClearDiagEvents(handle: Long)
+        @JvmStatic private external fun nativeExportDiagnostics(handle: Long, outPath: String, sliceOnly: Boolean): Int
     }
 
     private var handle: Long = if (nativeLoaded) {
@@ -92,6 +138,14 @@ class QlinkNative(identityPath: String?) {
             return
         }
         setAllowPureRelay(allowPureRelay)
+        DevTelemetry.log(
+            level = "INFO",
+            domain = "ffi.session",
+            action = "connect",
+            outcome = "ok",
+            phase = "CONNECTING",
+            data = mapOf("target" to targetId, "force_relay" to forceRelay, "relay_assist" to relayAssist),
+        )
         cbCtx = nativeConnect(handle, hubUrl, targetId, stunAddr, forceRelay, relayAssist, listener)
     }
 
@@ -129,6 +183,7 @@ class QlinkNative(identityPath: String?) {
         if (isReady()) nativeRequestCodecFallback(handle, fromCodec, toCodec, reason)
     }
     fun sendHostCommand(action: Int, enabled: Boolean, arg: String = "") {
+        DevTelemetry.log("INFO", "ffi.host_cmd", "cmd_$action", "ok", phase = "CONNECTED", data = mapOf("enabled" to enabled, "arg_len" to arg.length))
         if (isReady()) nativeSendHostCommand(handle, action, enabled, arg)
     }
     fun sendAnnotationStroke(strokeId: Long, colorArgb: Int, thickness: Float, pointsXy: FloatArray) {
@@ -230,6 +285,7 @@ class QlinkNative(identityPath: String?) {
 
     fun disconnect() {
         if (isReady() && cbCtx != 0L) {
+            DevTelemetry.log("INFO", "ffi.session", "disconnect", "ok", phase = "DISCONNECTING")
             runCatching { nativeDisconnect(handle, cbCtx) }
             cbCtx = 0L
         }

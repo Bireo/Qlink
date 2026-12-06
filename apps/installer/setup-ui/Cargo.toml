@@ -8,6 +8,10 @@ description = "Qlink Unified Installer, Updater & Uninstaller UI (Tauri 2)"
 name = "qlink_setup_ui_lib"
 crate-type = ["rlib"]
 
+[features]
+default = []
+dev-channel = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

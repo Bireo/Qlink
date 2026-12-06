@@ -50,6 +50,25 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
+    }
+
+    flavorDimensions += "channel"
+    productFlavors {
+        create("prod") {
+            dimension = "channel"
+            resValue("string", "app_name", "Qlink 远程")
+            buildConfigField("Boolean", "IS_DEV_CHANNEL", "false")
+            buildConfigField("String", "QLINK_CHANNEL", "\"prod\"")
+        }
+        create("dev") {
+            dimension = "channel"
+            applicationIdSuffix = ".dev"
+            versionNameSuffix = "-dev"
+            resValue("string", "app_name", "Qlink Dev")
+            buildConfigField("Boolean", "IS_DEV_CHANNEL", "true")
+            buildConfigField("String", "QLINK_CHANNEL", "\"dev\"")
+        }
     }
 
     externalNativeBuild {

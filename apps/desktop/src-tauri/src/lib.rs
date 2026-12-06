@@ -18,6 +18,26 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
+/// Compile-time channel isolation (`prod` vs `dev` / `Qlink Dev`):
+/// same `main` codebase, 100% isolated install/data dir, mutex, autostart task, tray & updates.
+const IS_DEV_CHANNEL: bool = cfg!(feature = "dev-telemetry");
+const APP_DIR_NAME: &str = if IS_DEV_CHANNEL { "QlinkDev" } else { "Qlink" };
+const AUTOSTART_TASK_NAME: &str = if IS_DEV_CHANNEL { "QlinkDevAutoStart" } else { "QlinkAutoStart" };
+const AUTOSTART_REG_VALUE: &str = if IS_DEV_CHANNEL { "QlinkDev" } else { "Qlink" };
+const SINGLE_INSTANCE_MUTEX: &str = if IS_DEV_CHANNEL {
+    "Local\\QlinkDesktopDevSingleInstance\0"
+} else {
+    "Local\\QlinkDesktopV2SingleInstance\0"
+};
+const MAIN_WINDOW_TITLE: &str = if IS_DEV_CHANNEL { "Qlink Dev\0" } else { "Qlink\0" };
+const UPDATES_DIR_NAME: &str = if IS_DEV_CHANNEL { "QlinkDevUpdates" } else { "QlinkUpdates" };
+
+fn dev_logs_dir() -> PathBuf {
+    directories::ProjectDirs::from("io", "qlink", APP_DIR_NAME)
+        .map(|p| p.data_local_dir().join("logs"))
+        .unwrap_or_else(|| std::env::temp_dir().join(if IS_DEV_CHANNEL { "qlink-dev-logs" } else { "qlink-logs" }))
+}
+
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -331,13 +351,13 @@ struct RemoteDirEntry {
 }
 
 fn default_identity_path() -> PathBuf {
-    directories::ProjectDirs::from("io", "qlink", "Qlink")
+    directories::ProjectDirs::from("io", "qlink", APP_DIR_NAME)
         .map(|d| d.config_dir().join("host-identity.json"))
         .unwrap_or_else(|| PathBuf::from("qlink-host-identity.json"))
 }
 
 fn default_hub_data_path() -> PathBuf {
-    directories::ProjectDirs::from("io", "qlink", "Qlink")
+    directories::ProjectDirs::from("io", "qlink", APP_DIR_NAME)
         .map(|d| d.data_local_dir().join("qlink-hub-data.json"))
         .unwrap_or_else(|| PathBuf::from("qlink-hub-data.json"))
 }
@@ -1324,7 +1344,7 @@ fn get_autostart() -> bool {
     {
         let mut task_cmd = Command::new("schtasks");
         task_cmd.creation_flags(CREATE_NO_WINDOW);
-        task_cmd.args(["/Query", "/TN", "QlinkAutoStart"]);
+        task_cmd.args(["/Query", "/TN", AUTOSTART_TASK_NAME]);
         if task_cmd.output().map(|o| o.status.success()).unwrap_or(false) {
             return true;
         }
@@ -1334,7 +1354,7 @@ fn get_autostart() -> bool {
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
             "/v",
-            "Qlink",
+            AUTOSTART_REG_VALUE,
         ]);
         return cmd.output().map(|o| o.status.success()).unwrap_or(false);
     }
@@ -1355,7 +1375,7 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
             "delete",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
             "/v",
-            "Qlink",
+            AUTOSTART_REG_VALUE,
             "/f",
         ]);
         let _ = del_reg.output();
@@ -1368,7 +1388,7 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
             task_cmd.args([
                 "/Create",
                 "/TN",
-                "QlinkAutoStart",
+                AUTOSTART_TASK_NAME,
                 "/SC",
                 "ONLOGON",
                 "/RL",
@@ -1388,7 +1408,7 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
                     "add",
                     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
                     "/v",
-                    "Qlink",
+                    AUTOSTART_REG_VALUE,
                     "/t",
                     "REG_SZ",
                     "/d",
@@ -1403,7 +1423,7 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
         } else {
             let mut del_task = Command::new("schtasks");
             del_task.creation_flags(CREATE_NO_WINDOW);
-            del_task.args(["/Delete", "/TN", "QlinkAutoStart", "/F"]);
+            del_task.args(["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"]);
             let _ = del_task.output();
         }
         Ok(())
@@ -1422,7 +1442,7 @@ fn ensure_autostart_uses_silent_flag() {
     {
         let mut q = Command::new("schtasks");
         q.creation_flags(CREATE_NO_WINDOW);
-        q.args(["/Query", "/TN", "QlinkAutoStart", "/FO", "LIST", "/V"]);
+        q.args(["/Query", "/TN", AUTOSTART_TASK_NAME, "/FO", "LIST", "/V"]);
         if let Ok(out) = q.output() {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
@@ -1438,7 +1458,7 @@ fn ensure_autostart_uses_silent_flag() {
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
             "/v",
-            "Qlink",
+            AUTOSTART_REG_VALUE,
         ]);
         if let Ok(out) = r.output() {
             if out.status.success() {
@@ -1462,7 +1482,7 @@ struct PersistedAuthSession {
 }
 
 fn auth_session_store_path() -> PathBuf {
-    directories::ProjectDirs::from("io", "qlink", "Qlink")
+    directories::ProjectDirs::from("io", "qlink", APP_DIR_NAME)
         .map(|p| p.data_local_dir().join("auth-session.dpapi"))
         .unwrap_or_else(|| std::env::temp_dir().join("qlink-auth-session.dpapi"))
 }
@@ -1652,13 +1672,29 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-    let show_item = MenuItem::with_id(app, "tray_show", "显示主界面", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "tray_quit", "退出 Qlink", true, None::<&str>)?;
+    let show_item = MenuItem::with_id(
+        app,
+        "tray_show",
+        if IS_DEV_CHANNEL { "显示 Qlink Dev" } else { "显示主界面" },
+        true,
+        None::<&str>,
+    )?;
+    let quit_item = MenuItem::with_id(
+        app,
+        "tray_quit",
+        if IS_DEV_CHANNEL { "退出 Qlink Dev" } else { "退出 Qlink" },
+        true,
+        None::<&str>,
+    )?;
     let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
 
-    let mut builder = TrayIconBuilder::with_id("qlink-main-tray")
+    let mut builder = TrayIconBuilder::with_id(if IS_DEV_CHANNEL { "qlink-dev-tray" } else { "qlink-main-tray" })
         .menu(&menu)
-        .tooltip("Qlink 远程协助（后台运行中）")
+        .tooltip(if IS_DEV_CHANNEL {
+            "Qlink Dev 开发者测试版（实时监测运行中）"
+        } else {
+            "Qlink 远程协助（后台运行中）"
+        })
         .show_menu_on_left_click(false)
         .on_menu_event(|app_handle, event| match event.id().as_ref() {
             "tray_show" => show_and_focus_main_window(app_handle),
@@ -2215,6 +2251,10 @@ fn start_host_daemon(
     if let Some(proxy) = proxy_url {
         cmd.env("QLINK_PROXY_URL", proxy);
     }
+    if IS_DEV_CHANNEL {
+        cmd.env("QLINK_CHANNEL", "dev");
+        cmd.env("QLINK_DEV_LOG_DIR", dev_logs_dir());
+    }
 
     cmd.arg("--ipc-stdin")
         .stdin(Stdio::piped())
@@ -2480,6 +2520,10 @@ fn launch_viewer(
     }
     if let Some(proxy) = proxy_url {
         cmd.env("QLINK_PROXY_URL", proxy);
+    }
+    if IS_DEV_CHANNEL {
+        cmd.env("QLINK_CHANNEL", "dev");
+        cmd.env("QLINK_DEV_LOG_DIR", dev_logs_dir());
     }
 
     cmd.arg("--ipc-stdin").stdin(Stdio::piped());
@@ -3119,14 +3163,14 @@ fn acquire_single_instance_or_focus(started_silently: bool) -> Option<*mut std::
         fn ShowWindow(hwnd: *mut std::ffi::c_void, cmd_show: i32) -> i32;
         fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
     }
-    let name: Vec<u16> = "Local\\QlinkDesktopV2SingleInstance\0"
+    let name: Vec<u16> = SINGLE_INSTANCE_MUTEX
         .encode_utf16()
         .collect();
     unsafe {
         let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
         if !handle.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
             if !started_silently {
-                let title: Vec<u16> = "Qlink\0".encode_utf16().collect();
+                let title: Vec<u16> = MAIN_WINDOW_TITLE.encode_utf16().collect();
                 let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
                 if !hwnd.is_null() {
                     ShowWindow(hwnd, SW_SHOW);
@@ -3230,13 +3274,188 @@ async fn run_network_diag(
 }
 
 #[tauri::command]
+fn get_app_channel() -> serde_json::Value {
+    serde_json::json!({
+        "channel": if IS_DEV_CHANNEL { "dev" } else { "prod" },
+        "is_dev": IS_DEV_CHANNEL,
+        "version": env!("CARGO_PKG_VERSION"),
+        "app_name": APP_DIR_NAME,
+        "log_dir": dev_logs_dir().to_string_lossy(),
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn dev_log_event(
+    level: String,
+    phase: String,
+    domain: String,
+    action: String,
+    outcome: String,
+    duration_ms: Option<u64>,
+    trace_id: Option<String>,
+    session_id: Option<String>,
+    data_json: Option<String>,
+) -> u64 {
+    qlink_media::diagnostics::dev_telemetry().emit(
+        &level,
+        &phase,
+        &domain,
+        &action,
+        &outcome,
+        duration_ms.unwrap_or(0),
+        trace_id.as_deref().unwrap_or(""),
+        session_id.as_deref().unwrap_or(""),
+        data_json.as_deref().unwrap_or(""),
+    )
+}
+
+#[tauri::command]
+fn dev_mark_anomaly(note: Option<String>, phase: Option<String>, session_id: Option<String>) -> u64 {
+    qlink_media::diagnostics::dev_telemetry().mark_anomaly(
+        note.as_deref().unwrap_or("用户标记异常"),
+        phase.as_deref().unwrap_or("IDLE"),
+        session_id.as_deref().unwrap_or(""),
+    )
+}
+
+fn read_latest_jsonl_tail(dir: &std::path::Path, prefix: &str, max_lines: usize) -> Vec<serde_json::Value> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .flatten()
+        .filter_map(|ent| {
+            let p = ent.path();
+            let name = p.file_name()?.to_str()?;
+            if name.starts_with(prefix) && name.ends_with(".jsonl") {
+                Some((ent.metadata().ok()?.modified().ok()?, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    files.sort_by_key(|(t, _)| *t);
+    let Some((_, latest)) = files.pop() else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(&latest) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..]
+        .iter()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .collect()
+}
+
+#[tauri::command]
+fn dev_poll_events(since_seq: Option<u64>, limit: Option<usize>) -> serde_json::Value {
+    let raw = qlink_media::diagnostics::dev_telemetry()
+        .poll_since_json(since_seq.unwrap_or(0), limit.unwrap_or(150));
+    let mut val: serde_json::Value =
+        serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({ "events": [] }));
+    let ldir = dev_logs_dir();
+    let host_tail = read_latest_jsonl_tail(&ldir, "host-", 12);
+    let viewer_tail = read_latest_jsonl_tail(&ldir, "viewer-", 12);
+    let latest_host_snap = host_tail
+        .iter()
+        .rev()
+        .find(|v| v.get("domain").and_then(|d| d.as_str()) == Some("conn_snapshot"))
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let latest_viewer_snap = viewer_tail
+        .iter()
+        .rev()
+        .find(|v| v.get("domain").and_then(|d| d.as_str()) == Some("conn_snapshot"))
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("latest_host_snapshot".into(), latest_host_snap);
+        obj.insert("latest_viewer_snapshot".into(), latest_viewer_snap);
+    }
+    val
+}
+
+#[tauri::command]
+fn dev_clear_events() {
+    qlink_media::diagnostics::dev_telemetry().clear_ring();
+}
+
+#[tauri::command]
+async fn dev_export_zip_bundle(
+    state: State<'_, AppState>,
+    slice_only: Option<bool>,
+    save_to_downloads: Option<bool>,
+    proxy_url: Option<String>,
+) -> Result<serde_json::Value, String> {
+    use base64::Engine as _;
+    let _ = validate_optional_proxy_url(&proxy_url)?;
+    let slice = slice_only.unwrap_or(false);
+    let ts_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let ldir = dev_logs_dir();
+    let mut extra_owned: Vec<(String, Vec<u8>)> = Vec::new();
+    for prefix in ["host-", "viewer-"] {
+        let items = read_latest_jsonl_tail(&ldir, prefix, if slice { 120 } else { 4000 });
+        if !items.is_empty() {
+            let mut buf = String::new();
+            for item in items {
+                buf.push_str(&item.to_string());
+                buf.push('\n');
+            }
+            extra_owned.push((format!("{prefix}latest.jsonl"), buf.into_bytes()));
+        }
+    }
+    let net_report = qlink_net::diag::run_network_diagnostics(None).await.ok();
+    let summary = serde_json::json!({
+        "schema": "qlink-dev-diag-v2",
+        "channel": if IS_DEV_CHANNEL { "dev" } else { "prod" },
+        "slice_only": slice,
+        "exported_at_unix": ts_secs,
+        "client_version": env!("CARGO_PKG_VERSION"),
+        "device_id": state.identity.device_id,
+        "network_diag": net_report,
+    })
+    .to_string();
+    extra_owned.push(("summary.json".to_string(), summary.into_bytes()));
+    let extra_refs: Vec<(&str, &[u8])> = extra_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    let zip_bytes = qlink_media::diagnostics::dev_telemetry().export_zip_bytes(slice, &extra_refs);
+    let mut saved_path = String::new();
+    if save_to_downloads.unwrap_or(true) {
+        let out_dir = ensure_safe_user_folder(&get_default_download_dir())?;
+        let tag = if slice { "slice" } else { "full" };
+        let out_path = out_dir.join(format!("qlink-dev-diag-{tag}-{ts_secs}.qlink-diag.zip"));
+        std::fs::write(&out_path, &zip_bytes).map_err(|e| format!("写入诊断包失败: {e}"))?;
+        saved_path = out_path.to_string_lossy().to_string();
+    }
+    let b64 = if !save_to_downloads.unwrap_or(true) {
+        Some(base64::engine::general_purpose::STANDARD.encode(&zip_bytes))
+    } else {
+        None
+    };
+    Ok(serde_json::json!({
+        "path": saved_path,
+        "bytes": zip_bytes.len(),
+        "slice_only": slice,
+        "zip_base64": b64,
+    }))
+}
+
+#[tauri::command]
 async fn export_diagnostics_bundle(
     state: State<'_, AppState>,
     proxy_url: Option<String>,
 ) -> Result<serde_json::Value, String> {
     use std::io::Write;
     let _ = validate_optional_proxy_url(&proxy_url)?;
-    let host_flight_path = directories::ProjectDirs::from("io", "qlink", "Qlink")
+    let host_flight_path = directories::ProjectDirs::from("io", "qlink", APP_DIR_NAME)
         .map(|p| p.data_local_dir().join("diag").join("host-flight.json"))
         .unwrap_or_else(|| std::env::temp_dir().join("qlink-host-flight.json"));
 
@@ -3272,7 +3491,7 @@ async fn export_diagnostics_bundle(
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
 
-    let viewer_flight_path = directories::ProjectDirs::from("io", "qlink", "Qlink")
+    let viewer_flight_path = directories::ProjectDirs::from("io", "qlink", APP_DIR_NAME)
         .map(|p| p.data_local_dir().join("diag").join("viewer-flight.json"))
         .unwrap_or_else(|| std::env::temp_dir().join("qlink-viewer-flight.json"));
     let viewer_flight: serde_json::Value = std::fs::read(&viewer_flight_path)
@@ -3349,7 +3568,7 @@ fn begin_update_download(file_name: String) -> Result<String, String> {
     {
         return Err("无效的安装包文件名".into());
     }
-    let dir = std::env::temp_dir().join("QlinkUpdates");
+    let dir = std::env::temp_dir().join(UPDATES_DIR_NAME);
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
     let target = dir.join(trimmed);
     std::fs::File::create(&target).map_err(|e| format!("创建临时安装包失败: {e}"))?;
@@ -3371,7 +3590,7 @@ fn append_update_chunk(file_name: String, chunk_base64: String) -> Result<u64, S
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(chunk_base64.trim())
         .map_err(|_| "更新数据块解码失败".to_string())?;
-    let target = std::env::temp_dir().join("QlinkUpdates").join(&file_name);
+    let target = std::env::temp_dir().join(UPDATES_DIR_NAME).join(&file_name);
     let mut f = std::fs::OpenOptions::new()
         .append(true)
         .open(&target)
@@ -3610,7 +3829,7 @@ fn rollback_to_previous_version(app: AppHandle) -> Result<String, String> {
         // restores the backed-up previous exe, clears rollback-slot.json, and relaunches it.
         let pid = std::process::id();
         let slot_path = std::env::temp_dir()
-            .join("QlinkUpdates")
+            .join(UPDATES_DIR_NAME)
             .join("rollback-slot.json");
         let ps = format!(
             "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 300; \
@@ -3642,7 +3861,7 @@ fn rollback_to_previous_version(app: AppHandle) -> Result<String, String> {
 #[tauri::command]
 fn get_rollback_slot() -> Option<serde_json::Value> {
     let path = std::env::temp_dir()
-        .join("QlinkUpdates")
+        .join(UPDATES_DIR_NAME)
         .join("rollback-slot.json");
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
@@ -3650,7 +3869,7 @@ fn get_rollback_slot() -> Option<serde_json::Value> {
 
 fn reconcile_rollback_slot_on_startup() {
     let path = std::env::temp_dir()
-        .join("QlinkUpdates")
+        .join(UPDATES_DIR_NAME)
         .join("rollback-slot.json");
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return;
@@ -3689,7 +3908,7 @@ fn commit_and_launch_update(
     {
         return Err("无效的安装包文件名".into());
     }
-    let target = std::env::temp_dir().join("QlinkUpdates").join(&file_name);
+    let target = std::env::temp_dir().join(UPDATES_DIR_NAME).join(&file_name);
     let bytes = std::fs::read(&target).map_err(|e| format!("读取安装包失败: {e}"))?;
     if bytes.len() < 100_000 {
         let _ = std::fs::remove_file(&target);
@@ -3748,7 +3967,7 @@ fn commit_and_launch_update(
     }
     // Record real A/B rollback slot + backup current binary so failed upgrades can restore cleanly.
     if let Ok(exe_path) = std::env::current_exe() {
-        let updates_dir = std::env::temp_dir().join("QlinkUpdates");
+        let updates_dir = std::env::temp_dir().join(UPDATES_DIR_NAME);
         let backup_dir = updates_dir.join("backup").join(env!("CARGO_PKG_VERSION"));
         let _ = std::fs::create_dir_all(&backup_dir);
         let backup_exe = backup_dir.join("Qlink.exe");
@@ -3936,6 +4155,25 @@ pub fn run() {
         .setup(move |app| {
             reconcile_rollback_slot_on_startup();
             ensure_autostart_uses_silent_flag();
+            if IS_DEV_CHANNEL {
+                let _ = qlink_media::diagnostics::dev_telemetry().configure_disk(
+                    &dev_logs_dir(),
+                    "desktop",
+                    "win-desktop",
+                    true,
+                );
+                qlink_media::diagnostics::dev_telemetry().emit(
+                    "INFO",
+                    "IDLE",
+                    "app.lifecycle",
+                    if started_silently { "desktop_autostart_silent" } else { "desktop_started" },
+                    "ok",
+                    0,
+                    "",
+                    "",
+                    &serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "channel": "dev" }).to_string(),
+                );
+            }
             if let Err(e) = setup_system_tray(app) {
                 eprintln!("[qlink] system tray init warning: {e}");
             }
@@ -4018,6 +4256,12 @@ pub fn run() {
             test_proxy_connectivity,
             run_network_diag,
             export_diagnostics_bundle,
+            get_app_channel,
+            dev_log_event,
+            dev_mark_anomaly,
+            dev_poll_events,
+            dev_clear_events,
+            dev_export_zip_bundle,
             sign_api_request,
             security_devtool_triggered,
             begin_update_download,

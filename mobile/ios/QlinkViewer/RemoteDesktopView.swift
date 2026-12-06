@@ -339,6 +339,13 @@ struct RemoteDesktopView: View {
                 }
             }
 
+            DevMonitorOverlay(
+                hubHttp: hubHttp,
+                token: authToken,
+                deviceId: bridge.localDeviceId,
+                onToast: showToast
+            )
+
             // Floating Toast Pill (normal flat solid pill during active remote control — no Liquid Glass)
             if let toastMsg {
                 VStack {
@@ -439,6 +446,7 @@ struct RemoteDesktopView: View {
     }
 
     private func showToast(_ msg: String) {
+        DevTelemetry.logUi("toast", detail: String(msg.prefix(120)))
         withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { toastMsg = msg }
         Task {
             try? await Task.sleep(nanoseconds: 2_600_000_000)
@@ -3785,6 +3793,33 @@ private struct IOSProfileTab: View {
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 7)
                                     .background(qBrandBlueSoft, in: Capsule())
+                                }
+
+                                Divider()
+
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("黑匣子诊断包")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(qTextPrimary)
+                                        Text("导出脱敏后的本地诊断日志压缩包，仅手动触发、零后台流量")
+                                            .font(.caption)
+                                            .foregroundStyle(qTextSecondary)
+                                    }
+                                    Spacer()
+                                    Button("导出日志") {
+                                        do {
+                                            let url = try DevTelemetry.exportZipURL(sliceOnly: false)
+                                            DevTelemetry.presentShareSheet(for: url)
+                                        } catch {
+                                            onToast(error.localizedDescription)
+                                        }
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(qBrandBlue, in: Capsule())
                                 }
                             }
                         }

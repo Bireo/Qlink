@@ -530,12 +530,24 @@ pub fn is_process_elevated() -> bool {
     }
 }
 
+const IS_DEV_CHANNEL: bool = cfg!(feature = "dev-channel");
+const APP_FOLDER_NAME: &str = if IS_DEV_CHANNEL { "QlinkDev" } else { "Qlink" };
+const APP_DISPLAY_NAME: &str = if IS_DEV_CHANNEL { "Qlink Dev" } else { "Qlink" };
+const SHORTCUT_FILE_NAME: &str = if IS_DEV_CHANNEL { "Qlink Dev.lnk" } else { "Qlink.lnk" };
+const AUTOSTART_TASK_NAME: &str = if IS_DEV_CHANNEL { "QlinkDevAutoStart" } else { "QlinkAutoStart" };
+const AUTOSTART_REG_NAME: &str = if IS_DEV_CHANNEL { "QlinkDev" } else { "Qlink" };
+const UNINSTALL_REG_KEY: &str = if IS_DEV_CHANNEL {
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\QlinkDev"
+} else {
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Qlink"
+};
+
 pub fn default_install_dir() -> PathBuf {
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        let p = PathBuf::from(local_app).join("Qlink");
+        let p = PathBuf::from(local_app).join(APP_FOLDER_NAME);
         return p;
     }
-    PathBuf::from(r"C:\Qlink")
+    PathBuf::from(if IS_DEV_CHANNEL { r"C:\QlinkDev" } else { r"C:\Qlink" })
 }
 
 #[derive(Clone, Debug)]
@@ -549,8 +561,12 @@ pub fn detect_existing_install() -> Option<ExistingInstall> {
     {
         for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
             for sub in [
-                r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Qlink",
-                r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{Qlink}",
+                UNINSTALL_REG_KEY,
+                if IS_DEV_CHANNEL {
+                    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{QlinkDev}"
+                } else {
+                    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{Qlink}"
+                },
             ] {
                 if let Some(loc) = reg_read_string(root, sub, "InstallLocation") {
                     let p = PathBuf::from(loc.trim_matches('"'));
@@ -711,29 +727,24 @@ pub fn is_system_program_dir(dir: &Path) -> bool {
 pub fn desktop_shortcut_path(all_users: bool) -> Option<PathBuf> {
     if all_users {
         if let Ok(pub_dir) = std::env::var("PUBLIC") {
-            return Some(PathBuf::from(pub_dir).join("Desktop").join("Qlink.lnk"));
+            return Some(PathBuf::from(pub_dir).join("Desktop").join(SHORTCUT_FILE_NAME));
         }
     }
     if let Ok(profile) = std::env::var("USERPROFILE") {
-        return Some(PathBuf::from(profile).join("Desktop").join("Qlink.lnk"));
+        return Some(PathBuf::from(profile).join("Desktop").join(SHORTCUT_FILE_NAME));
     }
     None
 }
 
 pub fn start_menu_shortcut_path(all_users: bool) -> Option<PathBuf> {
+    let rel = format!(r"Microsoft\Windows\Start Menu\Programs\{APP_FOLDER_NAME}\{SHORTCUT_FILE_NAME}");
     if all_users {
         if let Ok(prog_data) = std::env::var("ProgramData") {
-            return Some(
-                PathBuf::from(prog_data)
-                    .join(r"Microsoft\Windows\Start Menu\Programs\Qlink\Qlink.lnk"),
-            );
+            return Some(PathBuf::from(prog_data).join(&rel));
         }
     }
     if let Ok(appdata) = std::env::var("APPDATA") {
-        return Some(
-            PathBuf::from(appdata)
-                .join(r"Microsoft\Windows\Start Menu\Programs\Qlink\Qlink.lnk"),
-        );
+        return Some(PathBuf::from(appdata).join(&rel));
     }
     None
 }
@@ -814,7 +825,7 @@ pub fn set_autostart_registry(exe_path: &Path, enabled: bool) {
                 std::ptr::null_mut(),
             );
             if st == 0 && hkey != 0 {
-                let vn = to_wide("Qlink");
+                let vn = to_wide(AUTOSTART_REG_NAME);
                 let _ = RegDeleteValueW(hkey, vn.as_ptr());
                 RegCloseKey(hkey);
             }
@@ -826,7 +837,7 @@ pub fn set_autostart_registry(exe_path: &Path, enabled: bool) {
             task_cmd.args([
                 "/Create",
                 "/TN",
-                "QlinkAutoStart",
+                AUTOSTART_TASK_NAME,
                 "/SC",
                 "ONLOGON",
                 "/RL",
@@ -852,7 +863,7 @@ pub fn set_autostart_registry(exe_path: &Path, enabled: bool) {
                         std::ptr::null_mut(),
                     );
                     if st == 0 && hkey != 0 {
-                        reg_set_string(hkey, "Qlink", &tr);
+                        reg_set_string(hkey, AUTOSTART_REG_NAME, &tr);
                         RegCloseKey(hkey);
                     }
                 }
@@ -860,7 +871,7 @@ pub fn set_autostart_registry(exe_path: &Path, enabled: bool) {
         } else {
             let mut del_task = Command::new("schtasks");
             del_task.creation_flags(CREATE_NO_WINDOW);
-            del_task.args(["/Delete", "/TN", "QlinkAutoStart", "/F"]);
+            del_task.args(["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"]);
             let _ = del_task.output();
         }
     }
@@ -885,7 +896,7 @@ pub fn write_uninstall_registry(
         } else {
             HKEY_CURRENT_USER
         };
-        let sub = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Qlink");
+        let sub = to_wide(UNINSTALL_REG_KEY);
         let mut hkey: isize = 0;
         let st = RegCreateKeyExW(
             root,
@@ -906,7 +917,7 @@ pub fn write_uninstall_registry(
                 uninstaller_path.display(),
                 install_str
             );
-            reg_set_string(hkey, "DisplayName", "Qlink");
+            reg_set_string(hkey, "DisplayName", APP_DISPLAY_NAME);
             reg_set_string(hkey, "DisplayVersion", version);
             reg_set_string(hkey, "Publisher", "Qlink");
             reg_set_string(hkey, "DisplayIcon", &icon_str);

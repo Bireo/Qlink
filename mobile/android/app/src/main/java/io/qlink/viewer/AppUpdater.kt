@@ -130,12 +130,16 @@ object AppUpdater {
 
     suspend fun fetchLatestUpdate(hubHttp: String): UpdateManifest = withContext(Dispatchers.IO) {
         val base = HubAccountClient.normalizeHttp(hubHttp)
-        // Primary: /api/update/latest
+        val endpoint = if (BuildConfig.IS_DEV_CHANNEL) "/api/update/dev" else "/api/update/latest"
+        // Primary: /api/update/dev (dev channel) or /api/update/latest (prod channel)
         runCatching {
-            val text = httpGetText("$base/api/update/latest")
+            val text = httpGetText("$base$endpoint")
             parseManifestJson(text, base)?.let { return@withContext it }
         }
-        // Fallback: /health -> latest_client_version
+        if (BuildConfig.IS_DEV_CHANNEL) {
+            return@withContext UpdateManifest(version = "", notes = "当前无 Dev 通道新版本", mandatory = false, android = null)
+        }
+        // Fallback (prod only): /health -> latest_client_version
         val healthText = httpGetText("$base/health")
         val hObj = JSONObject(healthText)
         val ver = hObj.optString("latest_client_version", "").trim()

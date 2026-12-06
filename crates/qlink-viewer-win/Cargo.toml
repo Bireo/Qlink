@@ -8,6 +8,10 @@ license.workspace = true
 name = "qlink-viewer-win"
 path = "src/main.rs"
 
+[features]
+default = []
+dev-telemetry = ["qlink-media/dev-telemetry"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true

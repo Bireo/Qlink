@@ -4,8 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+dev-telemetry = []
+
 [dependencies]
 bytes.workspace = true
+flate2 = "1"
 mousiki.workspace = true
 qlink-proto.workspace = true
 reed-solomon-simd.workspace = true

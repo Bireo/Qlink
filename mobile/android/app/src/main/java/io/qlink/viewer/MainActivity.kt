@@ -255,6 +255,7 @@ class MainActivity : ComponentActivity() {
 
         val idFile = File(filesDir, "qlink-android-identity.json")
         nativeClient = QlinkNative(idFile.absolutePath)
+        DevTelemetry.init(this)
         val probedCaps = CodecCapabilityProbe.probe(this)
         nativeClient.setVideoCaps(
             probedCaps.codecMask,
@@ -409,6 +410,7 @@ private fun QlinkAndroidRoot(
 
     fun showToast(msg: String) {
         toastMsg = msg
+        DevTelemetry.logUi("toast", msg.take(120))
     }
 
     LaunchedEffect(toastMsg) {
@@ -1311,6 +1313,7 @@ private fun QlinkAndroidRoot(
                         FloatingPillTabBar(
                             activeTab = activeTab,
                             onSelectTab = { idx ->
+                                DevTelemetry.logUi("tab_select", "tab_$idx")
                                 if (idx != 3) profileSubPage = null
                                 activeTab = idx
                             },
@@ -1343,6 +1346,13 @@ private fun QlinkAndroidRoot(
                 )
             }
         }
+
+        DevMonitorOverlay(
+            hubHttp = hubHttp,
+            token = authToken,
+            deviceId = nativeClient.deviceId(),
+            onToast = ::showToast,
+        )
 
         // Animated Top Floating Toast Pill
         AnimatedVisibility(
@@ -4747,6 +4757,30 @@ private fun ProfileTab(
                                             checked = autoCheckUpdate,
                                             onCheckedChange = { onToggleAutoCheckUpdate() },
                                             inactiveTrackColor = Color(0xFFE2E5EC),
+                                        )
+                                    }
+                                    HorizontalDivider(color = DividerGray)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                            Text("黑匣子诊断包", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                                            Text("导出脱敏后的本地诊断日志压缩包，仅手动触发、零后台流量", fontSize = 11.5.sp, color = TextSecondary)
+                                        }
+                                        AppleCapsuleButton(
+                                            text = "导出日志",
+                                            onClick = {
+                                                scope.launch {
+                                                    val res = DevTelemetry.shareZipFile(context, sliceOnly = false)
+                                                    res.onFailure { onToast(it.message ?: "导出诊断包失败") }
+                                                }
+                                            },
+                                            containerColor = BrandBlue,
+                                            height = 36.dp,
+                                            horizontalPadding = 14.dp,
+                                            fontSizeSp = 13f,
                                         )
                                     }
                                 }

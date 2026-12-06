@@ -75,6 +75,7 @@ import {
   QlinkBrandSvg,
   QlinkLaunchSplash,
 } from "./components/AnimatedIcons";
+import { DevMonitorDrawer } from "./components/DevMonitorDrawer";
 import {
   AddFavoriteModal,
   ClientLockScreen,
@@ -3331,6 +3332,12 @@ export default function App() {
       )}
 
       {toast && <div className="toast">{toast}</div>}
+      <DevMonitorDrawer
+        hubHttp={prefs.hubHttp}
+        token={token}
+        deviceId={localInfo?.device_id || ""}
+        onToast={showToast}
+      />
     </div>
   );
 }

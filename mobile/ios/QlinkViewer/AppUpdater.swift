@@ -430,7 +430,8 @@ final class AppUpdateManager: ObservableObject {
 
     private func fetchLatestManifest(hubHttp: String) async throws -> UpdateManifest {
         let base = HubAccountClient.normalizeHttp(hubHttp)
-        if let url = URL(string: "\(base)/api/update/latest") {
+        let endpoint = DevTelemetry.isDevChannel ? "/api/update/dev" : "/api/update/latest"
+        if let url = URL(string: "\(base)\(endpoint)") {
             var req = URLRequest(url: url, timeoutInterval: 12)
             req.cachePolicy = .reloadIgnoringLocalCacheData
             req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -441,6 +442,9 @@ final class AppUpdateManager: ObservableObject {
                !decoded.version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return decoded
             }
+        }
+        if DevTelemetry.isDevChannel {
+            return UpdateManifest(version: "", notes: "当前无 Dev 通道新版本", mandatory: false, ios: nil)
         }
 
         // Fallback to /health -> latest_client_version

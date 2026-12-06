@@ -2845,6 +2845,7 @@ name = "qlink-media"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "flate2",
  "mousiki",
  "qlink-proto",
  "reed-solomon-simd",

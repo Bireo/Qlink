@@ -254,6 +254,38 @@ void qlink_client_report_thermal_state(QlinkClient *client, uint32_t thermal_lev
 /* Selects mobile Audio DSP backend (`0=SubbandAec3, 1=NativeHardwarePassthrough`). */
 void qlink_client_set_audio_dsp_mode(QlinkClient *client, uint32_t mode);
 
+/* Full-lifecycle Dev Telemetry & Blackbox Diagnostics API (prod export + dev live monitor). */
+int32_t qlink_client_init_dev_log(
+    QlinkClient *client,
+    const char *log_dir_utf8,
+    const char *platform_utf8,
+    bool is_dev
+);
+uint64_t qlink_client_log_event(
+    QlinkClient *client,
+    const char *level_utf8,
+    const char *phase_utf8,
+    const char *domain_utf8,
+    const char *action_utf8,
+    const char *outcome_utf8,
+    uint64_t duration_ms,
+    const char *trace_id_utf8,
+    const char *data_json_utf8
+);
+uint64_t qlink_client_mark_anomaly(QlinkClient *client, const char *note_utf8);
+int32_t qlink_client_poll_diag_events(
+    QlinkClient *client,
+    uint64_t since_seq,
+    char *out_buf,
+    size_t out_cap
+);
+void qlink_client_clear_diag_events(QlinkClient *client);
+int32_t qlink_client_export_diagnostics(
+    QlinkClient *client,
+    const char *out_zip_path_utf8,
+    bool slice_only
+);
+
 /* Requests Host to downgrade active video codec (e.g. HEVC=2 -> H264=1) when hardware decode stalls. */
 void qlink_client_request_codec_fallback(
     QlinkClient *client,

@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { currentTraceId, devRecord, getAppChannelInfo, isDevChannelSync } from "../utils/devTelemetry";
 
 export const DEFAULT_HUB_HTTP = "https://8.156.41.13";
 
@@ -360,6 +361,9 @@ async function apiFetch<T>(
 ): Promise<T> {
   const base = normalizeHttpBase(hubHttp);
   const method = (opts.method || "GET").toUpperCase();
+  const pathOnly = path.split("?")[0] || "/";
+  const traceId = currentTraceId();
+  const startedAt = performance.now();
   const bodyStr = typeof opts.body === "string" ? opts.body : "";
   const secHeaders = await buildRequestSecurityHeaders(method, path, bodyStr);
   const headers: Record<string, string> = {
@@ -370,11 +374,26 @@ async function apiFetch<T>(
   if (token) {
     headers["Authorization"] = `Bearer ${token}`;
   }
-  const resp = await fetch(`${base}${path}`, { ...opts, method, headers });
+  let resp: Response;
+  try {
+    resp = await fetch(`${base}${path}`, { ...opts, method, headers });
+  } catch (err) {
+    devRecord(
+      "ERROR",
+      "http.api",
+      `${method} ${pathOnly}`,
+      "err",
+      performance.now() - startedAt,
+      { error: err instanceof Error ? err.message : String(err) },
+      traceId
+    );
+    throw err;
+  }
   const data = await resp.json().catch(() => ({}));
 
   // Automatic seamless PoW captcha upgrade when backend risk engine requests challenge (HTTP 428)
   if (resp.status === 428 && !retriedCaptcha && data?.challenge_mode === "pow") {
+    devRecord("WARN", "http.api", `${method} ${pathOnly}:pow_challenge`, "ok", performance.now() - startedAt, { status: 428 }, traceId);
     const challenge: PowChallenge = data.challenge || (await hubCaptchaChallenge(hubHttp));
     const powNonce = await solvePowChallenge(challenge);
     const nextHeaders: Record<string, string> = {
@@ -389,9 +408,20 @@ async function apiFetch<T>(
     return apiFetch<T>(hubHttp, path, { ...opts, headers: nextHeaders }, token, true);
   }
 
+  const dur = performance.now() - startedAt;
   if (!resp.ok) {
+    devRecord(
+      resp.status >= 500 ? "ERROR" : "WARN",
+      "http.api",
+      `${method} ${pathOnly}`,
+      "err",
+      dur,
+      { status: resp.status, code: data?.code, error: data?.error },
+      traceId
+    );
     throw new HubHttpError(resp.status, data?.error || `请求失败 (${resp.status})`, data?.code);
   }
+  devRecord("INFO", "http.api", `${method} ${pathOnly}`, "ok", dur, { status: resp.status }, traceId);
   return data as T;
 }
 
@@ -420,8 +450,11 @@ export interface PendingUpdateTask {
 
 export async function hubLatestUpdate(hubHttp: string): Promise<UpdateManifest> {
   const base = normalizeHttpBase(hubHttp);
+  const ch = await getAppChannelInfo().catch(() => null);
+  const isDev = Boolean(ch?.is_dev || isDevChannelSync());
+  const endpoint = isDev ? "/api/update/dev" : "/api/update/latest";
   try {
-    const res = await fetch(`${base}/api/update/latest`, { method: "GET" });
+    const res = await fetch(`${base}${endpoint}`, { method: "GET" });
     if (res.ok) {
       const data = (await res.json()) as UpdateManifest;
       if (data && typeof data.version === "string" && data.version.trim()) {
@@ -429,7 +462,10 @@ export async function hubLatestUpdate(hubHttp: string): Promise<UpdateManifest> 
       }
     }
   } catch {
-    // Fallback to /health below
+    // Fallback to /health below (prod only)
+  }
+  if (isDev) {
+    return { version: "", notes: "当前无 Dev 通道新版本", mandatory: false };
   }
   const h = await hubHealth(base);
   const ver = (h.latest_client_version || "").trim();
@@ -807,6 +843,8 @@ export async function hubControlSession(
     controller_device_id: controllerDeviceId,
     controller_name: controllerName,
   });
+  const startedAt = performance.now();
+  const traceId = currentTraceId();
   const secHeaders = await buildRequestSecurityHeaders("POST", path, bodyStr);
   const res = await fetch(`${normalizeHttpBase(hubHttp)}${path}`, {
     method: "POST",
@@ -819,10 +857,15 @@ export async function hubControlSession(
   });
   const data = (await res.json().catch(() => ({}))) as ControlSessionResult;
   if (res.status === 409) {
+    devRecord("WARN", "http.api", `POST control-session:${action}`, "err", performance.now() - startedAt, { status: 409, busy: true }, traceId);
     return { ...data, ok: false, busy: true };
   }
   if (!res.ok) {
+    devRecord("ERROR", "http.api", `POST control-session:${action}`, "err", performance.now() - startedAt, { status: res.status, error: data.error }, traceId);
     throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  if (action !== "heartbeat") {
+    devRecord("INFO", "http.api", `POST control-session:${action}`, "ok", performance.now() - startedAt, { status: res.status }, traceId);
   }
   return data;
 }
@@ -862,48 +905,80 @@ export interface DiagExportResult {
   host_events: number;
 }
 
+const QUIET_POLL_IPC = new Set([
+  "get_incoming_host_sessions",
+  "get_active_viewer_targets",
+  "get_local_device_info",
+]);
+
+async function auditedInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!isDevChannelSync() || cmd.startsWith("dev_") || cmd === "get_app_channel") {
+    return invoke<T>(cmd, args);
+  }
+  const startedAt = performance.now();
+  const traceId = currentTraceId();
+  try {
+    const out = await invoke<T>(cmd, args);
+    if (!QUIET_POLL_IPC.has(cmd)) {
+      devRecord("INFO", "ipc.tauri", cmd, "ok", performance.now() - startedAt, undefined, traceId);
+    }
+    return out;
+  } catch (err) {
+    devRecord(
+      "ERROR",
+      "ipc.tauri",
+      cmd,
+      "err",
+      performance.now() - startedAt,
+      { error: err instanceof Error ? err.message : String(err).slice(0, 300) },
+      traceId
+    );
+    throw err;
+  }
+}
+
 export const native = {
-  getLocalDeviceInfo: () => invoke<LocalDeviceInfo>("get_local_device_info"),
-  getSystemProfile: () => invoke<SystemProfile>("get_system_profile"),
-  listInstalledDesktopApps: () => invoke<InstalledDesktopApp[]>("list_installed_desktop_apps"),
-  launchLocalDesktopApp: (target: string) => invoke<void>("launch_local_desktop_app", { target }),
-  refreshAssistCode: () => invoke<string>("refresh_assist_code"),
-  setAssistCode: (code: string) => invoke<string>("set_assist_code", { code }),
-  getAutostart: () => invoke<boolean>("get_autostart"),
-  setAutostart: (enabled: boolean) => invoke<void>("set_autostart", { enabled }),
+  getLocalDeviceInfo: () => auditedInvoke<LocalDeviceInfo>("get_local_device_info"),
+  getSystemProfile: () => auditedInvoke<SystemProfile>("get_system_profile"),
+  listInstalledDesktopApps: () => auditedInvoke<InstalledDesktopApp[]>("list_installed_desktop_apps"),
+  launchLocalDesktopApp: (target: string) => auditedInvoke<void>("launch_local_desktop_app", { target }),
+  refreshAssistCode: () => auditedInvoke<string>("refresh_assist_code"),
+  setAssistCode: (code: string) => auditedInvoke<string>("set_assist_code", { code }),
+  getAutostart: () => auditedInvoke<boolean>("get_autostart"),
+  setAutostart: (enabled: boolean) => auditedInvoke<void>("set_autostart", { enabled }),
   saveAuthSession: (token: string, user: AccountUser, hubHttp?: string) =>
-    invoke<void>("save_auth_session", { token, user, hubHttp: hubHttp ?? null }),
+    auditedInvoke<void>("save_auth_session", { token, user, hubHttp: hubHttp ?? null }),
   loadAuthSession: () =>
-    invoke<{ token: string; user: AccountUser; hub_http?: string; saved_at_unix?: number } | null>(
+    auditedInvoke<{ token: string; user: AccountUser; hub_http?: string; saved_at_unix?: number } | null>(
       "load_auth_session"
     ),
-  clearAuthSession: () => invoke<void>("clear_auth_session"),
-  setPreventSleep: (enabled: boolean) => invoke<boolean>("set_prevent_sleep", { enabled }),
-  setCloseAction: (action: "quit" | "minimize") => invoke<void>("set_close_action", { action }),
-  getDefaultDownloadDir: () => invoke<string>("get_default_download_dir"),
-  ensureLocalFolder: (path: string) => invoke<string>("ensure_local_folder", { path }),
-  openLocalFolder: (path: string) => invoke<void>("open_local_folder", { path }),
-  listLocalDir: (localDir: string) => invoke<LocalDirResult>("list_local_dir", { localDir }),
-  pickLocalFiles: () => invoke<string[]>("pick_local_files"),
-  getLocalMacAddresses: () => invoke<string[]>("get_local_mac_addresses"),
-  toggleWindowVisibility: () => invoke<boolean>("toggle_window_visibility"),
-  setWindowCompact: (compact: boolean) => invoke<void>("set_window_compact", { compact }),
-  getSystemDarkTheme: () => invoke<boolean>("get_system_dark_theme"),
+  clearAuthSession: () => auditedInvoke<void>("clear_auth_session"),
+  setPreventSleep: (enabled: boolean) => auditedInvoke<boolean>("set_prevent_sleep", { enabled }),
+  setCloseAction: (action: "quit" | "minimize") => auditedInvoke<void>("set_close_action", { action }),
+  getDefaultDownloadDir: () => auditedInvoke<string>("get_default_download_dir"),
+  ensureLocalFolder: (path: string) => auditedInvoke<string>("ensure_local_folder", { path }),
+  openLocalFolder: (path: string) => auditedInvoke<void>("open_local_folder", { path }),
+  listLocalDir: (localDir: string) => auditedInvoke<LocalDirResult>("list_local_dir", { localDir }),
+  pickLocalFiles: () => auditedInvoke<string[]>("pick_local_files"),
+  getLocalMacAddresses: () => auditedInvoke<string[]>("get_local_mac_addresses"),
+  toggleWindowVisibility: () => auditedInvoke<boolean>("toggle_window_visibility"),
+  setWindowCompact: (compact: boolean) => auditedInvoke<void>("set_window_compact", { compact }),
+  getSystemDarkTheme: () => auditedInvoke<boolean>("get_system_dark_theme"),
   setWindowThemeBg: (dark: boolean, followSystem = false) =>
-    invoke<boolean>("set_window_theme_bg", { dark, followSystem }),
+    auditedInvoke<boolean>("set_window_theme_bg", { dark, followSystem }),
   startLocalHub: (publicHost?: string) =>
-    invoke<string>("start_local_hub", { publicHost: publicHost ?? null }),
-  stopLocalHub: () => invoke<void>("stop_local_hub"),
-  startHostDaemon: (opts: HostLaunchOptions) => invoke<void>("start_host_daemon", { opts }),
-  stopHostDaemon: () => invoke<void>("stop_host_daemon"),
-  setLocalShortId: (shortId: string) => invoke<void>("set_local_short_id", { shortId }),
-  getIncomingHostSessions: () => invoke<IncomingHostSession[]>("get_incoming_host_sessions"),
+    auditedInvoke<string>("start_local_hub", { publicHost: publicHost ?? null }),
+  stopLocalHub: () => auditedInvoke<void>("stop_local_hub"),
+  startHostDaemon: (opts: HostLaunchOptions) => auditedInvoke<void>("start_host_daemon", { opts }),
+  stopHostDaemon: () => auditedInvoke<void>("stop_host_daemon"),
+  setLocalShortId: (shortId: string) => auditedInvoke<void>("set_local_short_id", { shortId }),
+  getIncomingHostSessions: () => auditedInvoke<IncomingHostSession[]>("get_incoming_host_sessions"),
   disconnectIncomingControl: (viewerDeviceId?: string) =>
-    invoke<boolean>("disconnect_incoming_control", { viewerDeviceId: viewerDeviceId ?? null }),
-  launchViewer: (opts: ViewerLaunchOptions) => invoke<void>("launch_viewer", { opts }),
-  getActiveViewerTargets: () => invoke<string[]>("get_active_viewer_targets"),
+    auditedInvoke<boolean>("disconnect_incoming_control", { viewerDeviceId: viewerDeviceId ?? null }),
+  launchViewer: (opts: ViewerLaunchOptions) => auditedInvoke<void>("launch_viewer", { opts }),
+  getActiveViewerTargets: () => auditedInvoke<string[]>("get_active_viewer_targets"),
   notifyViewerNudge: (targetDeviceId: string, fromName: string) =>
-    invoke<boolean>("notify_viewer_nudge", { targetDeviceId, fromName }),
+    auditedInvoke<boolean>("notify_viewer_nudge", { targetDeviceId, fromName }),
   launchRemoteShell: (
     hubWsUrl: string,
     targetDeviceId: string,
@@ -911,7 +986,7 @@ export const native = {
     assistCode?: string,
     proxyUrl?: string
   ) =>
-    invoke<void>("launch_remote_shell", {
+    auditedInvoke<void>("launch_remote_shell", {
       hubWsUrl,
       targetDeviceId,
       sessionId,
@@ -925,7 +1000,7 @@ export const native = {
     assistCode?: string,
     proxyUrl?: string
   ) =>
-    invoke<RemoteDirEntry[]>("remote_list_dir", {
+    auditedInvoke<RemoteDirEntry[]>("remote_list_dir", {
       hubWsUrl,
       targetDeviceId,
       remoteDir,
@@ -941,7 +1016,7 @@ export const native = {
     proxyUrl?: string,
     progressTag?: string
   ) =>
-    invoke<string>("remote_download_file", {
+    auditedInvoke<string>("remote_download_file", {
       hubWsUrl,
       targetDeviceId,
       remotePath,
@@ -959,7 +1034,7 @@ export const native = {
     proxyUrl?: string,
     progressTag?: string
   ) =>
-    invoke<string>("remote_upload_file", {
+    auditedInvoke<string>("remote_upload_file", {
       hubWsUrl,
       targetDeviceId,
       localPath,
@@ -974,24 +1049,24 @@ export const native = {
     assistCode?: string,
     proxyUrl?: string
   ) =>
-    invoke<void>("remote_lock_host", {
+    auditedInvoke<void>("remote_lock_host", {
       hubWsUrl,
       targetDeviceId,
       assistCode: assistCode ?? null,
       proxyUrl: proxyUrl ?? null,
     }),
   beginUpdateDownload: (fileName: string) =>
-    invoke<string>("begin_update_download", { fileName }),
+    auditedInvoke<string>("begin_update_download", { fileName }),
   appendUpdateChunk: (fileName: string, chunkBase64: string) =>
-    invoke<number>("append_update_chunk", { fileName, chunkBase64 }),
+    auditedInvoke<number>("append_update_chunk", { fileName, chunkBase64 }),
   launchStandaloneUpdater: (manifest: UpdateManifest, currentVersion: string, dark: boolean) =>
-    invoke<void>("launch_standalone_updater", {
+    auditedInvoke<void>("launch_standalone_updater", {
       manifest,
       currentVersion,
       dark,
     }),
-  getPendingUpdateTask: () => invoke<PendingUpdateTask | null>("get_pending_update_task"),
-  cancelUpdaterAndRestoreMain: () => invoke<void>("cancel_updater_and_restore_main"),
+  getPendingUpdateTask: () => auditedInvoke<PendingUpdateTask | null>("get_pending_update_task"),
+  cancelUpdaterAndRestoreMain: () => auditedInvoke<void>("cancel_updater_and_restore_main"),
   commitAndLaunchUpdate: (
     fileName: string,
     expectedSha256?: string,
@@ -1000,7 +1075,7 @@ export const native = {
     manifestMinVersion?: string,
     manifestSigHex?: string
   ) =>
-    invoke<void>("commit_and_launch_update", {
+    auditedInvoke<void>("commit_and_launch_update", {
       fileName,
       expectedSha256: expectedSha256 || null,
       dark: typeof dark === "boolean" ? dark : null,
@@ -1008,22 +1083,22 @@ export const native = {
       manifestMinVersion: manifestMinVersion || null,
       manifestSigHex: manifestSigHex || null,
     }),
-  getRollbackSlot: () => invoke<Record<string, unknown> | null>("get_rollback_slot"),
-  rollbackToPreviousVersion: () => invoke<string>("rollback_to_previous_version"),
+  getRollbackSlot: () => auditedInvoke<Record<string, unknown> | null>("get_rollback_slot"),
+  rollbackToPreviousVersion: () => auditedInvoke<string>("rollback_to_previous_version"),
   sendWol: (mac: string, hubWsUrl?: string, relayDeviceId?: string, proxyUrl?: string) =>
-    invoke<void>("send_wol", {
+    auditedInvoke<void>("send_wol", {
       mac,
       hubWsUrl: hubWsUrl ?? null,
       relayDeviceId: relayDeviceId ?? null,
       proxyUrl: proxyUrl ?? null,
     }),
   testProxyConnectivity: (proxyUrl: string, targetHttpUrl?: string) =>
-    invoke<ProxyTestReport>("test_proxy_connectivity", {
+    auditedInvoke<ProxyTestReport>("test_proxy_connectivity", {
       proxyUrl,
       targetHttpUrl: targetHttpUrl ?? null,
     }),
   runNetworkDiag: (proxyUrl?: string) =>
-    invoke<NetworkDiagReport>("run_network_diag", { proxyUrl: proxyUrl ?? null }),
+    auditedInvoke<NetworkDiagReport>("run_network_diag", { proxyUrl: proxyUrl ?? null }),
   exportDiagnosticsBundle: (proxyUrl?: string) =>
-    invoke<DiagExportResult>("export_diagnostics_bundle", { proxyUrl: proxyUrl ?? null }),
+    auditedInvoke<DiagExportResult>("export_diagnostics_bundle", { proxyUrl: proxyUrl ?? null }),
 };

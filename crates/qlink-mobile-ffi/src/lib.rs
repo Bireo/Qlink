@@ -1189,8 +1189,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 };
                                 coord.update(est_bw, kbps_u32, f64::from(rtt_ms), Instant::now());
                             }
-                            emit_event_json(&task_event_cb, &serde_json::json!({
+                            let snap_payload = serde_json::json!({
                                 "type": "telemetry_ex",
+                                "session_id": session.session_id,
                                 "rtt_ms": rtt_ms,
                                 "frame_delay_ms": frame_delay_ms,
                                 "fps": fps,
@@ -1208,6 +1209,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 } else {
                                     route.label().to_string()
                                 },
+                                "path_epoch": session.path_epoch(),
                                 "is_relay_only": route.is_relay(),
                                 "relay_assisted_p2p": effective_relay_assist && !route.is_relay(),
                                 "host_ip": host_ip_str,
@@ -1219,8 +1221,23 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 "active_bitrate_kbps": last_active_br,
                                 "encoder_name": last_encoder_name,
                                 "bpp": bpp,
+                                "cwnd_bytes": qpath.cwnd,
+                                "congestion_events": qpath.congestion_events,
+                                "mtu": qpath.current_mtu,
                                 "thermal_level": task_thermal.load(std::sync::atomic::Ordering::Relaxed),
-                            }));
+                            });
+                            qlink_media::diagnostics::dev_telemetry().emit(
+                                if loss_pct >= 3.0 || nm.local_drop_frames > 0 { "WARN" } else { "INFO" },
+                                "CONNECTED",
+                                "conn_snapshot",
+                                "mobile_1hz",
+                                "ok",
+                                0,
+                                "",
+                                &session.session_id,
+                                &snap_payload.to_string(),
+                            );
+                            emit_event_json(&task_event_cb, &snap_payload);
                             frames = 0;
                             bytes = 0;
                             fec_rec = 0;
@@ -1478,6 +1495,157 @@ pub unsafe extern "C" fn qlink_client_set_audio_dsp_mode(
     (&*client)
         .audio_dsp_mode
         .store(mode.min(1), std::sync::atomic::Ordering::Release);
+}
+
+/// Initializes persistent rotating disk JSONL logging (`5 x 10 MiB`) for `Qlink Dev` / Blackbox.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_init_dev_log(
+    _client: *mut QlinkClient,
+    log_dir_utf8: *const c_char,
+    platform_utf8: *const c_char,
+    is_dev: bool,
+) -> i32 {
+    let Some(dir) = read_c_str(log_dir_utf8).filter(|s| !s.trim().is_empty()) else {
+        return -1;
+    };
+    let platform = read_c_str(platform_utf8).unwrap_or_else(|| {
+        if cfg!(target_os = "ios") {
+            "ios".to_string()
+        } else {
+            "android".to_string()
+        }
+    });
+    match qlink_media::diagnostics::dev_telemetry().configure_disk(
+        std::path::Path::new(&dir),
+        if is_dev { "dev" } else { "prod" },
+        &platform,
+        is_dev,
+    ) {
+        Ok(()) => 0,
+        Err(_) => -2,
+    }
+}
+
+/// Records any structured mobile UI/API/FFI/network event (both idle & connected, ok & err).
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_log_event(
+    client: *mut QlinkClient,
+    level_utf8: *const c_char,
+    phase_utf8: *const c_char,
+    domain_utf8: *const c_char,
+    action_utf8: *const c_char,
+    outcome_utf8: *const c_char,
+    duration_ms: u64,
+    trace_id_utf8: *const c_char,
+    data_json_utf8: *const c_char,
+) -> u64 {
+    let level = read_c_str(level_utf8).unwrap_or_else(|| "INFO".into());
+    let phase = read_c_str(phase_utf8).unwrap_or_else(|| "IDLE".into());
+    let domain = read_c_str(domain_utf8).unwrap_or_else(|| "app".into());
+    let action = read_c_str(action_utf8).unwrap_or_default();
+    let outcome = read_c_str(outcome_utf8).unwrap_or_else(|| "ok".into());
+    let trace_id = read_c_str(trace_id_utf8).unwrap_or_default();
+    let data_json = read_c_str(data_json_utf8).unwrap_or_default();
+    let sid = if client.is_null() {
+        String::new()
+    } else {
+        (&*client)
+            .active
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .and_then(|a| a.live_session_id.lock().ok().and_then(|s| s.clone()))
+            })
+            .unwrap_or_default()
+    };
+    qlink_media::diagnostics::dev_telemetry().emit(
+        &level,
+        &phase,
+        &domain,
+        &action,
+        &outcome,
+        duration_ms,
+        &trace_id,
+        &sid,
+        &data_json,
+    )
+}
+
+/// Drops a high-priority `USER_MARK` anomaly bookmark in the live timeline for fast root-cause slicing.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_mark_anomaly(
+    client: *mut QlinkClient,
+    note_utf8: *const c_char,
+) -> u64 {
+    let note = read_c_str(note_utf8).unwrap_or_else(|| "user_marked_anomaly".into());
+    let (phase, sid) = if client.is_null() {
+        ("IDLE", String::new())
+    } else {
+        let s = (&*client)
+            .active
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .and_then(|a| a.live_session_id.lock().ok().and_then(|s| s.clone()))
+            })
+            .unwrap_or_default();
+        if s.is_empty() {
+            ("IDLE", s)
+        } else {
+            ("CONNECTED", s)
+        }
+    };
+    qlink_media::diagnostics::dev_telemetry().mark_anomaly(&note, phase, &sid)
+}
+
+/// Polls live telemetry events & counters since `since_seq` into caller UTF-8 JSON buffer.
+/// Returns bytes written (>=0), or negative error code.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_poll_diag_events(
+    _client: *mut QlinkClient,
+    since_seq: u64,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    if out_buf.is_null() || out_cap < 2 {
+        return -1;
+    }
+    let json = qlink_media::diagnostics::dev_telemetry().poll_since_json(since_seq, 200);
+    let bytes = json.as_bytes();
+    let copy_len = bytes.len().min(out_cap - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), copy_len);
+    *out_buf.add(copy_len) = 0;
+    copy_len as i32
+}
+
+/// Clears the in-memory live Dev monitor ring (persisted disk logs remain untouched).
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_clear_diag_events(_client: *mut QlinkClient) {
+    qlink_media::diagnostics::dev_telemetry().clear_ring();
+}
+
+/// Exports a Deflate-compressed `.qlink-diag.zip` to `out_zip_path_utf8` (`slice_only = true`
+/// exports `[mark - 60s, mark + 15s]` anomaly slice; `false` exports full bundle + disk JSONL).
+/// Returns written bytes (>0) on success, or negative error code.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_export_diagnostics(
+    _client: *mut QlinkClient,
+    out_zip_path_utf8: *const c_char,
+    slice_only: bool,
+) -> i32 {
+    let Some(path) = read_c_str(out_zip_path_utf8).filter(|s| !s.trim().is_empty()) else {
+        return -1;
+    };
+    let zip = qlink_media::diagnostics::dev_telemetry().export_zip_bytes(slice_only, &[]);
+    if let Some(parent) = std::path::Path::new(&path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match std::fs::write(&path, &zip) {
+        Ok(()) => i32::try_from(zip.len()).unwrap_or(i32::MAX),
+        Err(_) => -2,
+    }
 }
 
 #[no_mangle]

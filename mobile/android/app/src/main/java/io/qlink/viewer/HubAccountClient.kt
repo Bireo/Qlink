@@ -172,11 +172,13 @@ object HubAccountClient {
         token: String? = null,
     ): JSONObject = withContext(Dispatchers.IO) {
         val base = normalizeHttp(hubHttp)
+        val startedAt = System.currentTimeMillis()
         var lastError: Throwable? = null
         for (attempt in 0 until 2) {
             val conn = try {
                 URL("$base$path").openConnection() as HttpURLConnection
             } catch (_: Exception) {
+                DevTelemetry.logApi(method, path, 0, System.currentTimeMillis() - startedAt, "invalid_url")
                 throw RuntimeException("无效的服务器地址")
             }
             try {
@@ -197,8 +199,11 @@ object HubAccountClient {
                 val text = stream?.let { s -> BufferedReader(InputStreamReader(s, Charsets.UTF_8)).use { it.readText() } } ?: "{}"
                 val json = runCatching { JSONObject(text) }.getOrDefault(JSONObject())
                 if (code !in 200..299) {
-                    throw HubHttpException(code, json.optString("error", "请求失败 ($code)"))
+                    val errMsg = json.optString("error", "请求失败 ($code)")
+                    DevTelemetry.logApi(method, path, code, System.currentTimeMillis() - startedAt, errMsg)
+                    throw HubHttpException(code, errMsg)
                 }
+                DevTelemetry.logApi(method, path, code, System.currentTimeMillis() - startedAt, null)
                 return@withContext json
             } catch (e: SocketTimeoutException) {
                 if (attempt == 0) {
@@ -223,6 +228,7 @@ object HubAccountClient {
                 runCatching { conn.disconnect() }
             }
         }
+        DevTelemetry.logApi(method, path, 0, System.currentTimeMillis() - startedAt, lastError?.message ?: "network_error")
         throw (lastError ?: RuntimeException("网络请求失败"))
     }
 
