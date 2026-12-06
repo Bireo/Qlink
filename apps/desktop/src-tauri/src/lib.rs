@@ -2667,27 +2667,35 @@ fn start_viewer_autotest(
     state: State<'_, AppState>,
     target_device_id: Option<String>,
 ) -> Result<usize, String> {
-    use std::io::Write;
-    let mut procs = lock_unpoisoned(&state.viewer_procs);
-    procs.retain(|_, ch| matches!(ch.try_wait(), Ok(None)));
-    let want = target_device_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let mut sent = 0usize;
-    let line = serde_json::json!({ "type": "start_autotest" }).to_string();
-    for (tid, child) in procs.iter_mut() {
-        if want.is_some_and(|w| w != tid) {
-            continue;
-        }
-        if let Some(ref mut stdin) = child.stdin {
-            if writeln!(stdin, "{line}").is_ok() {
-                let _ = stdin.flush();
-                sent += 1;
+    #[cfg(not(feature = "dev-telemetry"))]
+    {
+        let _ = (state, target_device_id);
+        return Err("autotest is only available in Qlink Dev builds".to_string());
+    }
+    #[cfg(feature = "dev-telemetry")]
+    {
+        use std::io::Write;
+        let mut procs = lock_unpoisoned(&state.viewer_procs);
+        procs.retain(|_, ch| matches!(ch.try_wait(), Ok(None)));
+        let want = target_device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut sent = 0usize;
+        let line = serde_json::json!({ "type": "start_autotest" }).to_string();
+        for (tid, child) in procs.iter_mut() {
+            if want.is_some_and(|w| w != tid) {
+                continue;
+            }
+            if let Some(ref mut stdin) = child.stdin {
+                if writeln!(stdin, "{line}").is_ok() {
+                    let _ = stdin.flush();
+                    sent += 1;
+                }
             }
         }
+        Ok(sent)
     }
-    Ok(sent)
 }
 
 #[tauri::command]
@@ -2695,27 +2703,35 @@ fn cancel_viewer_autotest(
     state: State<'_, AppState>,
     target_device_id: Option<String>,
 ) -> Result<usize, String> {
-    use std::io::Write;
-    let mut procs = lock_unpoisoned(&state.viewer_procs);
-    procs.retain(|_, ch| matches!(ch.try_wait(), Ok(None)));
-    let want = target_device_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let mut sent = 0usize;
-    let line = serde_json::json!({ "type": "cancel_autotest" }).to_string();
-    for (tid, child) in procs.iter_mut() {
-        if want.is_some_and(|w| w != tid) {
-            continue;
-        }
-        if let Some(ref mut stdin) = child.stdin {
-            if writeln!(stdin, "{line}").is_ok() {
-                let _ = stdin.flush();
-                sent += 1;
+    #[cfg(not(feature = "dev-telemetry"))]
+    {
+        let _ = (state, target_device_id);
+        return Err("autotest is only available in Qlink Dev builds".to_string());
+    }
+    #[cfg(feature = "dev-telemetry")]
+    {
+        use std::io::Write;
+        let mut procs = lock_unpoisoned(&state.viewer_procs);
+        procs.retain(|_, ch| matches!(ch.try_wait(), Ok(None)));
+        let want = target_device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut sent = 0usize;
+        let line = serde_json::json!({ "type": "cancel_autotest" }).to_string();
+        for (tid, child) in procs.iter_mut() {
+            if want.is_some_and(|w| w != tid) {
+                continue;
+            }
+            if let Some(ref mut stdin) = child.stdin {
+                if writeln!(stdin, "{line}").is_ok() {
+                    let _ = stdin.flush();
+                    sent += 1;
+                }
             }
         }
+        Ok(sent)
     }
-    Ok(sent)
 }
 
 #[tauri::command]

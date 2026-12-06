@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { listen } from "@tauri-apps/api/event";
@@ -75,8 +75,13 @@ import {
   QlinkBrandSvg,
   QlinkLaunchSplash,
 } from "./components/AnimatedIcons";
-import { DevMonitorDrawer } from "./components/DevMonitorDrawer";
 import { getAppChannelInfo } from "./utils/devTelemetry";
+const IS_DEV_BUNDLE = import.meta.env.VITE_QLINK_DEV_CHANNEL === "true";
+const LazyDevMonitorDrawer = IS_DEV_BUNDLE
+  ? lazy(() =>
+      import("./components/DevMonitorDrawer").then((m) => ({ default: m.DevMonitorDrawer }))
+    )
+  : null;
 import {
   AddFavoriteModal,
   ClientLockScreen,
@@ -3405,12 +3410,16 @@ export default function App() {
       )}
 
       {toast && <div className="toast">{toast}</div>}
-      <DevMonitorDrawer
-        hubHttp={prefs.hubHttp}
-        token={token}
-        deviceId={localInfo?.device_id || ""}
-        onToast={showToast}
-      />
+      {LazyDevMonitorDrawer && (
+        <Suspense fallback={null}>
+          <LazyDevMonitorDrawer
+            hubHttp={prefs.hubHttp}
+            token={token}
+            deviceId={localInfo?.device_id || ""}
+            onToast={showToast}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

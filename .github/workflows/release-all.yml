@@ -23,7 +23,7 @@ on:
           - dev
 
 env:
-  RELEASE_VER: "2.0.0"
+  RELEASE_VER: "2.0.1"
   QLINK_CHANNEL: ${{ inputs.channel || 'prod' }}
 
 jobs:

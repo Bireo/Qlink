@@ -213,9 +213,12 @@ struct ActivePtySession {
 }
 
 struct ActiveSession {
+    #[allow(dead_code)]
     hub_ws_url: String,
     target_device_id: String,
+    #[allow(dead_code)]
     raw_target_device_id: String,
+    #[allow(dead_code)]
     force_relay: bool,
     cmd_tx: mpsc::Sender<OutboundCmd>,
     motion: Arc<MotionCoalescer>,
@@ -295,8 +298,11 @@ pub struct QlinkClient {
     port_forwards: Mutex<HashMap<u16, qlink_tools::port_forward::PortForwardHandle>>,
     latest_snap: Arc<Mutex<Option<serde_json::Value>>>,
     work_dir: Arc<Mutex<Option<std::path::PathBuf>>>,
+    #[allow(dead_code)]
     auto_test_running: Arc<std::sync::atomic::AtomicBool>,
+    #[allow(dead_code)]
     auto_test_cancel: Arc<std::sync::atomic::AtomicBool>,
+    #[allow(dead_code)]
     auto_test_status: Arc<Mutex<String>>,
 }
 
@@ -1776,6 +1782,7 @@ pub unsafe extern "C" fn qlink_client_export_diagnostics(
     }
 }
 
+#[cfg(feature = "dev-telemetry")]
 fn autotest_pct(vals: &[f64], p: f64) -> f64 {
     if vals.is_empty() {
         return 0.0;
@@ -1786,6 +1793,7 @@ fn autotest_pct(vals: &[f64], p: f64) -> f64 {
     s[idx.min(s.len() - 1)]
 }
 
+#[cfg(feature = "dev-telemetry")]
 fn summarize_autotest_stage(
     stage_id: &str,
     stage_name: &str,
@@ -1895,6 +1903,7 @@ fn summarize_autotest_stage(
 }
 
 /// Deterministic streaming high-entropy file writer (1 MiB RAM footprint for 64 MiB stress files).
+#[cfg(feature = "dev-telemetry")]
 fn write_streaming_probe_file(path: &std::path::Path, total_bytes: usize, seed: u8) -> std::io::Result<()> {
     use std::io::Write;
     let mut f = std::fs::File::create(path)?;
@@ -1915,6 +1924,7 @@ fn write_streaming_probe_file(path: &std::path::Path, total_bytes: usize, seed: 
 }
 
 /// Deterministic streaming bit-for-bit verifier (1 MiB RAM footprint for 64 MiB downloaded files).
+#[cfg(feature = "dev-telemetry")]
 fn verify_streaming_probe_file(path: &std::path::Path, expected_bytes: usize, seed: u8) -> bool {
     use std::io::Read;
     let Ok(mut f) = std::fs::File::open(path) else { return false };
@@ -1943,6 +1953,7 @@ fn verify_streaming_probe_file(path: &std::path::Path, expected_bytes: usize, se
 /// hot-switch, 50Hz input+IDR burst, Screen Annotations & Cursor, Host Mute & Clipboard, Real File
 /// Transfer (ListDir + 1 MiB Upload + Download + byte verify), Real ConPTY Terminal, Privacy Screen,
 /// and Auto stability soak — logging every metric & stage boundary automatically.
+#[cfg(feature = "dev-telemetry")]
 #[no_mangle]
 pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) -> i32 {
     use std::sync::atomic::Ordering;
@@ -2960,15 +2971,29 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
     0
 }
 
+#[cfg(not(feature = "dev-telemetry"))]
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_start_auto_test(_client: *mut QlinkClient) -> i32 {
+    -2
+}
+
 /// Cancels an in-flight automated test suite (triggers immediate safe cleanup of privacy/mute/quality).
 #[no_mangle]
 pub unsafe extern "C" fn qlink_client_stop_auto_test(client: *mut QlinkClient) {
-    if client.is_null() {
+    #[cfg(not(feature = "dev-telemetry"))]
+    {
+        let _ = client;
         return;
     }
-    (&*client)
-        .auto_test_cancel
-        .store(true, std::sync::atomic::Ordering::Release);
+    #[cfg(feature = "dev-telemetry")]
+    {
+        if client.is_null() {
+            return;
+        }
+        (&*client)
+            .auto_test_cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Writes the latest AutoTest status JSON into `out_buf`. Returns written bytes or negative error.
@@ -2981,6 +3006,9 @@ pub unsafe extern "C" fn qlink_client_auto_test_status(
     if client.is_null() || out_buf.is_null() || out_cap < 2 {
         return -1;
     }
+    #[cfg(not(feature = "dev-telemetry"))]
+    let json = "{}".to_string();
+    #[cfg(feature = "dev-telemetry")]
     let json = (&*client)
         .auto_test_status
         .lock()

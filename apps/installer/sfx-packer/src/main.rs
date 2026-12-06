@@ -18,7 +18,7 @@ fn run() -> Result<(), String> {
     let mut webview_dll_path: Option<PathBuf> = None;
     let mut app_exe_path: Option<PathBuf> = None;
     let mut bin_dir: Option<PathBuf> = None;
-    let mut version = String::from("2.0.0");
+    let mut version = String::from("2.0.1");
     let mut out_path: Option<PathBuf> = None;
 
     let mut i = 1;

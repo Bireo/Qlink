@@ -1776,8 +1776,9 @@ async fn serve_peer(
             if tx_rtt_ms.is_finite() && tx_rtt_ms > 0.0 {
                 if tx_base_rtt_ms <= 0.0 || tx_rtt_ms < tx_base_rtt_ms {
                     tx_base_rtt_ms = tx_rtt_ms;
-                } else {
-                    tx_base_rtt_ms = tx_base_rtt_ms * 0.998 + tx_rtt_ms * 0.002;
+                } else if tx_rtt_ms < tx_base_rtt_ms * 1.5 && tx_base_rtt_ms < 250.0 {
+                    // Never let multi-second congested queue RTTs poison `tx_base_rtt_ms`!
+                    tx_base_rtt_ms = (tx_base_rtt_ms * 0.998 + tx_rtt_ms * 0.002).min(250.0);
                 }
             }
             let tx_rtt_q = if tx_base_rtt_ms > 0.0 && tx_rtt_ms.is_finite() {
@@ -1792,6 +1793,7 @@ async fn serve_peer(
                     high_q_since = None;
                 }
                 let severe_queue = tx_rtt_q >= 200.0;
+                let extreme_queue = tx_rtt_q >= 280.0;
                 let sustained_queue = high_q_since
                     .is_some_and(|t| t.elapsed() >= Duration::from_millis(350));
                 if video_perms.is_controller() && (severe_queue || sustained_queue) {
@@ -1806,7 +1808,7 @@ async fn serve_peer(
                             let cur_br = video_target_bitrate.load(Ordering::Relaxed);
                             let dec = sqc.on_send_pressure(tx_rtt_ms, 0, Instant::now());
                             let scale_num = if severe_queue { 55u32 } else { 75u32 };
-                            let floor_kbps = if severe_queue { 1_200u32 } else { 1_500u32 };
+                            let floor_kbps = if severe_queue { 1_000u32 } else { 1_500u32 };
                             let target_cut = ((cur_br as u64 * scale_num as u64) / 100) as u32;
                             let bounded = dec
                                 .video_bitrate_kbps
@@ -1823,18 +1825,26 @@ async fn serve_peer(
                         }
                     }
                 }
-                // Queue-drain P-frame gate: when network FIFO already holds >=200ms of packets,
-                // stop feeding fresh delta frames into the bloated queue so it drains in <250ms
-                // instead of freezing for 1.8-3.4 seconds and dumping a 144fps burst!
-                if severe_queue && !ready.keyframe {
+                // TRUE Queue-Drain Gate (prevents 10,000ms+ AMD MFT / 5G IDR flood spirals!):
+                // - When `extreme_queue` (>=280ms standing queue), drop BOTH P-frames AND giant IDRs
+                //   (never request a fresh IDR every 650ms into an already-bloated queue!) so the
+                //   router/5G FIFO empties back below 140ms in <500ms.
+                // - Only allow a single heartbeat keyframe every 2.5s if stuck in extreme queue, and
+                //   emit ONE clean recovery IDR the moment `tx_rtt_q` drains below 140ms!
+                if extreme_queue {
                     if !dropping {
                         dropping_since = Some(Instant::now());
                     }
                     dropping = true;
-                    if last_backlog_idr.elapsed() >= Duration::from_millis(650) {
-                        last_backlog_idr = Instant::now();
-                        video_idr.store(true, Ordering::Release);
+                    if !(ready.keyframe && last_backlog_idr.elapsed() >= Duration::from_millis(2500)) {
+                        continue;
                     }
+                    last_backlog_idr = Instant::now();
+                } else if severe_queue && !ready.keyframe {
+                    if !dropping {
+                        dropping_since = Some(Instant::now());
+                    }
+                    dropping = true;
                     continue;
                 }
             }
@@ -3141,12 +3151,23 @@ async fn serve_peer(
                             let br = qi.manual_bitrate_kbps.clamp(1_000, 50_000);
                             base_bitrate_kbps.store(br, Ordering::Relaxed);
                             user_bitrate_ceiling.store(br, Ordering::Relaxed);
-                            target_bitrate.store(br, Ordering::Relaxed);
-                            peer.on_manual_bitrate_change(br);
+                            // On non-LAN startup (<3s), cap initial rate safely to <=4.5 Mbps (Relay <=3 Mbps)
+                            // so a saved 35M Original preset NEVER blasts 39 Mbps into a weak 5G uplink on frame 1!
+                            // Governor will ramp smoothly up to `user_bitrate_ceiling` as soon as the link proves clean.
+                            let is_startup_sync = peer.session_elapsed() < Duration::from_secs(3);
+                            let init_br = if peer.path.route.is_lan() || !is_startup_sync {
+                                if peer.path.route.is_relay() { br.min(10_000) } else { br }
+                            } else if peer.path.route.is_relay() || peer.path.hotspot_link {
+                                br.min(3_000)
+                            } else {
+                                br.min(4_500)
+                            };
+                            target_bitrate.store(init_br, Ordering::Relaxed);
+                            peer.on_manual_bitrate_change(init_br);
                             if let Ok(mut sqc) = net_sqc.lock() {
-                                sqc.sync_manual_bitrate(br);
+                                sqc.sync_manual_bitrate(init_br);
                             }
-                            video_sender_ctrl.set_rate_hints(br, target_fps.load(Ordering::Relaxed));
+                            video_sender_ctrl.set_rate_hints(init_br, target_fps.load(Ordering::Relaxed));
                         } else {
                             user_bitrate_ceiling.store(50_000, Ordering::Relaxed);
                             // Only reset bitrate & Governor when transitioning FROM manual -> auto.
@@ -3555,28 +3576,33 @@ async fn serve_peer(
                         // queue >=120ms, or pure relay), with a non-relay floor of max(2500, ceil/3)
                         // and smooth upward recovery all the way back to `user_ceil`!
                         if let Some(kbps) = decision.bitrate_kbps {
-                            let manual_floor = if peer.path.route.is_relay() {
+                            let raw_manual_severe = fec_unrec_1s >= 8
+                                || base_dl_loss >= 10.0
+                                || rtt_queue_ms >= 120.0
+                                || effective_rtt_ms >= 240.0;
+                            // Under real congestion (`raw_manual_severe`) or Relay, NEVER enforce a 3 Mbps floor
+                            // that yanks a 1.2 Mbps congested link back up to 3 Mbps every second!
+                            let manual_floor = if peer.path.route.is_relay() || raw_manual_severe {
                                 1_000
                             } else {
                                 (br_cap / 3).clamp(1_000, 3_000)
                             };
                             let min_allowed = if is_auto_q { 1_000 } else { manual_floor };
                             let clamped = kbps.clamp(min_allowed, br_cap.max(1_000));
-                            let raw_manual_severe = fec_unrec_1s >= 8
-                                || base_dl_loss >= 10.0
-                                || rtt_queue_ms >= 120.0
-                                || effective_rtt_ms >= 240.0;
                             manual_severe_streak = if raw_manual_severe {
                                 manual_severe_streak.saturating_add(1)
                             } else {
                                 0
                             };
+                            // NEVER ramp bitrate UP while link is still queued/congested!
+                            let link_clean_for_ramp =
+                                rtt_queue_ms < 60.0 && effective_rtt_ms < 220.0 && base_dl_loss < 3.0;
                             let allow_manual_adapt = !is_auto_q
                                 && ((clamped < cur_br
-                                    && (manual_severe_streak >= 3
+                                    && (manual_severe_streak >= 2
                                         || peer.path.route.is_relay()))
-                                    || (clamped > cur_br && cur_br < br_cap));
-                            if is_auto_q || allow_manual_adapt {
+                                    || (clamped > cur_br && cur_br < br_cap && link_clean_for_ramp));
+                            if (is_auto_q && (clamped <= cur_br || link_clean_for_ramp)) || allow_manual_adapt {
                                 target_bitrate.store(clamped, Ordering::Relaxed);
                                 if let Ok(mut sqc) = net_sqc.lock() {
                                     sqc.sync_manual_bitrate(clamped);
@@ -4045,11 +4071,12 @@ impl VramEncodeWorker {
                         last_enc_fps = cur_enc_fps;
                         last_tight_vbv = new_tight_vbv;
                         // Native NVENC applies rate/QP/FPS in <1ms (`instant == true`).
-                        // Media Foundation MFTs return S_OK while silently ignoring bitrate changes,
-                        // so rebuild cleanly only when bitrate moves >= 15% (debounced 1.5s).
+                        // Media Foundation MFTs (e.g. AMDh265Encoder) return S_OK while ignoring live bitrate
+                        // changes; rebuild cleanly with a 3.0s debounce and >=30% threshold so MFT rebuilds
+                        // never create a 1.5-second giant-IDR flood storm on weak 5G uplinks!
                         let need_mf_rebuild = br_changed
-                            && (!accepted || (!instant && delta_ratio >= 0.15))
-                            && last_bitrate_rebuild.elapsed() >= Duration::from_millis(1500);
+                            && (!accepted || (!instant && delta_ratio >= 0.30))
+                            && last_bitrate_rebuild.elapsed() >= Duration::from_millis(3000);
                         if need_mf_rebuild {
                             last_bitrate_rebuild = Instant::now();
                             needs_rebuild_for_enc.store(true, Ordering::Release);

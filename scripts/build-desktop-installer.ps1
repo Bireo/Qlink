@@ -36,6 +36,7 @@ if ($hasTelemetry) {
 }
 
 Write-Host "[2/5] Building Apple-Notes React/TypeScript frontend..." -ForegroundColor Cyan
+$env:VITE_QLINK_DEV_CHANNEL = if ($hasTelemetry) { "true" } else { "false" }
 Set-Location (Join-Path $root "apps\desktop")
 npm run build
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

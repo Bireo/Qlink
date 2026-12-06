@@ -6,6 +6,7 @@
 //!   -> Windows Media Foundation Low-Latency H.264 Decoder -> Native Win32 Interactive GUI Window
 //!   + Real-time Mouse / Wheel / Keyboard Remote Control & Live HUD Title Bar.
 
+#[cfg(feature = "dev-telemetry")]
 mod autotest;
 mod hw_cursor;
 #[cfg(windows)]
@@ -145,7 +146,8 @@ struct Args {
     /// 4.5s hole-punch + handshake per operation.
     #[arg(long, default_value_t = false)]
     file_ipc: bool,
-    /// Run the 10-stage v3.0 PC-to-PC extreme-stress AutoTest suite automatically once connected
+    /// Run the 10-stage v3.0 PC-to-PC extreme-stress AutoTest suite automatically once connected (Dev only)
+    #[cfg(feature = "dev-telemetry")]
     #[arg(long, default_value_t = false)]
     autotest: bool,
 }
@@ -406,14 +408,20 @@ async fn main() -> Result<()> {
     let mut true_color_444 = false;
     let mut scale_pct_sel: u32 = 100;
 
-    let (autotest_trig_tx, mut autotest_trig_rx) = tokio::sync::mpsc::channel::<bool>(8);
-    // Optional parent IPC stdin reader (receives compact nudge capsule prompts & PC autotest triggers).
+    #[cfg(feature = "dev-telemetry")]
+    let (autotest_trig_tx, autotest_trig_rx_inner) = tokio::sync::mpsc::channel::<bool>(8);
+    #[cfg(feature = "dev-telemetry")]
+    let mut autotest_trig_rx_opt = Some(autotest_trig_rx_inner);
+    #[cfg(not(feature = "dev-telemetry"))]
+    let mut autotest_trig_rx_opt: Option<tokio::sync::mpsc::Receiver<bool>> = None;
+    // Optional parent IPC stdin reader (receives compact nudge capsule prompts & Dev PC autotest triggers).
     // IMPORTANT: MUST use a plain OS thread (NOT `tokio::io::stdin()` / `spawn_blocking`!), because
     // `tokio::io::stdin()` blocks inside Win32 `ReadFile` forever and prevents `#[tokio::main]` from
     // exiting while the parent keeps `child.stdin` open, creating a zombie viewer & stuck "被控中"!
     #[cfg(windows)]
     if args.ipc_stdin {
         let gui_ipc = gui.clone();
+        #[cfg(feature = "dev-telemetry")]
         let at_tx_ipc = autotest_trig_tx.clone();
         let _ = std::thread::Builder::new()
             .name("qlink-ipc-stdin".into())
@@ -436,9 +444,11 @@ async fn main() -> Result<()> {
                                         g.show_nudge_pill(format!("{from} 想控制此设备"));
                                     }
                                 }
+                                #[cfg(feature = "dev-telemetry")]
                                 Some("start_autotest") => {
                                     let _ = at_tx_ipc.try_send(true);
                                 }
+                                #[cfg(feature = "dev-telemetry")]
                                 Some("cancel_autotest") => {
                                     let _ = at_tx_ipc.try_send(false);
                                 }
@@ -1572,9 +1582,23 @@ async fn main() -> Result<()> {
     let tail_sleep = tokio::time::sleep(Duration::from_secs(86400));
     tokio::pin!(tail_sleep);
 
-    let (autotest_cmd_tx, mut autotest_cmd_rx) =
+    #[cfg(feature = "dev-telemetry")]
+    let (autotest_cmd_tx, autotest_cmd_rx_inner) =
         tokio::sync::mpsc::channel::<autotest::AutoTestCmd>(256);
+    #[cfg(feature = "dev-telemetry")]
+    let mut autotest_cmd_rx_opt = Some(autotest_cmd_rx_inner);
+    #[cfg(not(feature = "dev-telemetry"))]
+    let mut autotest_cmd_rx_opt: Option<tokio::sync::mpsc::Receiver<()>> = None;
+
+    async fn recv_dev_opt<T>(opt: &mut Option<tokio::sync::mpsc::Receiver<T>>) -> Option<T> {
+        match opt {
+            Some(rx) => rx.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+    #[cfg(feature = "dev-telemetry")]
     let latest_viewer_snap = std::sync::Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+    #[cfg(feature = "dev-telemetry")]
     let pc_link_coord = std::sync::Arc::new(std::sync::Mutex::new(
         qlink_media::link_coordinator::LinkCoordinator::new(
             if session.path.route.is_lan() {
@@ -1587,8 +1611,11 @@ async fn main() -> Result<()> {
             if session.path.route.is_lan() { 100_000 } else { 30_000 },
         ),
     ));
+    #[cfg(feature = "dev-telemetry")]
     let autotest_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(feature = "dev-telemetry")]
     let mut autotest_handle: Option<tokio::task::JoinHandle<()>> = None;
+    #[cfg(feature = "dev-telemetry")]
     if args.autotest {
         let _ = autotest_trig_tx.try_send(true);
     }
@@ -1631,7 +1658,11 @@ async fn main() -> Result<()> {
                 user_closed_window = true;
                 break;
             }
-            Some(want_start) = autotest_trig_rx.recv() => {
+            Some(want_start) = recv_dev_opt(&mut autotest_trig_rx_opt) => {
+                #[cfg(not(feature = "dev-telemetry"))]
+                let _ = want_start;
+                #[cfg(feature = "dev-telemetry")]
+                {
                 if want_start {
                     if let Some(h) = autotest_handle.take() {
                         autotest_cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -1707,8 +1738,12 @@ async fn main() -> Result<()> {
                     &host_encoder_name,
                     host_encoder_hw,
                 );
+                }
             }
-            Some(at_cmd) = autotest_cmd_rx.recv() => {
+            Some(at_cmd) = recv_dev_opt(&mut autotest_cmd_rx_opt) => {
+                #[cfg(not(feature = "dev-telemetry"))]
+                let _ = at_cmd;
+                #[cfg(feature = "dev-telemetry")]
                 match at_cmd {
                     autotest::AutoTestCmd::Control(payload) => {
                         let _ = session.send_control(payload).await;
@@ -2288,8 +2323,11 @@ async fn main() -> Result<()> {
                         }
                     }
                     ViewerShortcutAction::ToggleAutoTest => {
-                        let currently_running = autotest_running.load(std::sync::atomic::Ordering::Acquire);
-                        let _ = autotest_trig_tx.try_send(!currently_running);
+                        #[cfg(feature = "dev-telemetry")]
+                        {
+                            let currently_running = autotest_running.load(std::sync::atomic::Ordering::Acquire);
+                            let _ = autotest_trig_tx.try_send(!currently_running);
+                        }
                     }
                 }
                 push_ui(
@@ -2619,9 +2657,11 @@ async fn main() -> Result<()> {
                         "mtu": qpath.current_mtu,
                         "uptime_s": session_started.elapsed().as_secs(),
                     });
+                    #[cfg(feature = "dev-telemetry")]
                     if let Ok(mut snap_g) = latest_viewer_snap.lock() {
                         *snap_g = Some(viewer_snap.clone());
                     }
+                    #[cfg(feature = "dev-telemetry")]
                     if let Ok(mut coord) = pc_link_coord.lock() {
                         let kbps_u32 = (mbps * 1000.0).max(0.0).round() as u32;
                         let est_bw = if session.path.route.is_lan() {
@@ -2708,9 +2748,12 @@ async fn main() -> Result<()> {
         }
     }
 
-    autotest_cancel.store(true, std::sync::atomic::Ordering::Release);
-    if let Some(h) = autotest_handle.take() {
-        h.abort();
+    #[cfg(feature = "dev-telemetry")]
+    {
+        autotest_cancel.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(h) = autotest_handle.take() {
+            h.abort();
+        }
     }
     drop(active_forwards);
     let close_reason_str = session
