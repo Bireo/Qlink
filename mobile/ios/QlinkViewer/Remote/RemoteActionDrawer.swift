@@ -685,29 +685,42 @@ struct IOSRemoteActionDrawerHost: View {
         let native = UIScreen.main.nativeBounds
         let lw = max(Int(native.width), Int(native.height))
         let lh = min(Int(native.width), Int(native.height))
+        let activeDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex }) ?? bridge.displays.first
+        let hostNativeW = Int(activeDisp?.native_width ?? activeDisp?.width ?? 1920)
+        let hostNativeH = Int(activeDisp?.native_height ?? activeDisp?.height ?? 1080)
+        let curSpec = activeDisp.map { "\($0.width)x\($0.height)" } ?? store.selectedResolution
+        let hostModes: [(String, String, Int, Int)] = {
+            if let modes = activeDisp?.supported_modes, !modes.isEmpty {
+                return modes.compactMap { m in
+                    let parts = m.split(separator: "x")
+                    guard parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]) else { return nil }
+                    return (m, "\(w) × \(h)", w, h)
+                }
+            }
+            return [
+                ("2560x1600", "2560 × 1600", 2560, 1600),
+                ("2560x1440", "2560 × 1440", 2560, 1440),
+                ("1920x1200", "1920 × 1200", 1920, 1200),
+                ("1920x1080", "1920 × 1080", 1920, 1080),
+                ("1680x1050", "1680 × 1050", 1680, 1050),
+                ("1600x900", "1600 × 900", 1600, 900),
+                ("1280x720", "1280 × 720", 1280, 720),
+            ]
+        }()
         let items: [(String, String, Int, Int)] = [
-            ("FOLLOW_DEVICE", "跟随当前显示屏 (\(lw) × \(lh))", lw, lh),
-            ("FOLLOW_HOST", "跟随被控端 (1920 × 1080)", 1920, 1080),
-            ("3840x2160", "3840 × 2160", 3840, 2160),
-            ("2560x1440", "2560 × 1440", 2560, 1440),
-            ("1920x1200", "1920 × 1200", 1920, 1200),
-            ("1920x1080", "1920 × 1080", 1920, 1080),
-            ("1680x1050", "1680 × 1050", 1680, 1050),
-            ("1600x900", "1600 × 900", 1600, 900),
-            ("1536x864", "1536 × 864", 1536, 864),
-            ("1440x900", "1440 × 900", 1440, 900),
-            ("1366x768", "1366 × 768", 1366, 768),
-            ("1360x768", "1360 × 768", 1360, 768),
-        ]
+            ("FOLLOW_HOST", "恢复被控端原生 (\(hostNativeW) × \(hostNativeH))", hostNativeW, hostNativeH),
+            ("FOLLOW_DEVICE", "适配手机屏幕比例 (\(lw) × \(lh))", lw, lh),
+        ] + hostModes
         return VStack(spacing: 0) {
             RemoteDrawerHeaderView(title: "分辨率", onBack: pop)
             ScrollView {
                 VStack(spacing: 0) {
                     ForEach(Array(items.enumerated()), id: \.offset) { idx, it in
-                        let sel = store.selectedResolution == it.0
+                        let sel = (it.0 == "FOLLOW_HOST" && curSpec == "\(hostNativeW)x\(hostNativeH)" && store.selectedResolution == "FOLLOW_HOST")
+                            || (it.0 != "FOLLOW_HOST" && (curSpec == it.0 || store.selectedResolution == it.0))
                         Button {
                             store.applyResolution(spec: it.0, width: it.2, height: it.3, bridge: bridge)
-                            store.showTransientToast("已请求切换分辨率至 \(it.2)×\(it.3)")
+                            store.showTransientToast(it.0 == "FOLLOW_HOST" ? "已恢复原生分辨率 \(it.2)×\(it.3)" : "已切换分辨率至 \(it.2)×\(it.3)")
                             pop()
                         } label: {
                             HStack {

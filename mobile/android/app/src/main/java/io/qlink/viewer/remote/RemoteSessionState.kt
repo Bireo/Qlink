@@ -57,6 +57,9 @@ data class RemoteDisplayItem(
     val scalePct: Int,
     val isPrimary: Boolean,
     val isVirtual: Boolean,
+    val nativeWidth: Int = 0,
+    val nativeHeight: Int = 0,
+    val supportedModes: List<String> = emptyList(),
 )
 
 data class ExtendedTelemetry(
@@ -465,17 +468,30 @@ class RemoteSessionController(
                     val parsed = mutableListOf<RemoteDisplayItem>()
                     for (i in 0 until arr.length()) {
                         val d = arr.optJSONObject(i) ?: continue
+                        val modesArr = d.optJSONArray("supported_modes")
+                        val modesList = mutableListOf<String>()
+                        if (modesArr != null) {
+                            for (mi in 0 until modesArr.length()) {
+                                val ms = modesArr.optString(mi, "")
+                                if (ms.isNotEmpty()) modesList.add(ms)
+                            }
+                        }
+                        val w = d.optInt("width", 1920)
+                        val h = d.optInt("height", 1080)
                         parsed.add(
                             RemoteDisplayItem(
                                 index = d.optInt("index", i),
                                 deviceName = d.optString("device_name", "DISPLAY${i + 1}"),
                                 friendlyName = d.optString("friendly_name", "显示器 ${i + 1}"),
-                                width = d.optInt("width", 1920),
-                                height = d.optInt("height", 1080),
+                                width = w,
+                                height = h,
                                 refreshHz = d.optInt("refresh_hz", 60),
                                 scalePct = d.optInt("scale_pct", 100),
                                 isPrimary = d.optBoolean("is_primary", i == 0),
                                 isVirtual = d.optBoolean("is_virtual", false),
+                                nativeWidth = d.optInt("native_width", w).takeIf { it > 0 } ?: w,
+                                nativeHeight = d.optInt("native_height", h).takeIf { it > 0 } ?: h,
+                                supportedModes = modesList,
                             )
                         )
                     }

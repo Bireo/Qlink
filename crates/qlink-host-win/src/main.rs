@@ -2533,7 +2533,9 @@ async fn serve_peer(
                                 }
                             }
                             HostActionKind::SetResolution => {
-                                let trimmed = cmd.arg.trim();
+                                // Run synchronous Windows `ChangeDisplaySettingsExW` on a blocking thread
+                                // so the QUIC control/input/telemetry event loop NEVER stalls 400-1200ms!
+                                let trimmed = cmd.arg.trim().to_string();
                                 let restore_req = if trimmed.eq_ignore_ascii_case("restore") || trimmed.eq_ignore_ascii_case("follow") {
                                     Some(target_display.load(Ordering::Relaxed))
                                 } else if let Some((idx_s, rest)) = trimmed.split_once(':') {
@@ -2545,37 +2547,56 @@ async fn serve_peer(
                                 } else {
                                     None
                                 };
-                                if let Some(idx) = restore_req {
-                                    if let Err(e) = system_ops::restore_display_resolution(idx) {
-                                        tracing::warn!(error = %e, arg = %cmd.arg, "restore_display_resolution failed");
-                                    } else {
-                                        target_display.store(idx, Ordering::Relaxed);
-                                        reload_capture_flag.store(true, Ordering::Release);
-                                        force_idr_flag.store(true, Ordering::Release);
-                                        if let Ok(mut g) = cached_displays_json.lock() {
-                                            *g = serde_json::to_string(&system_ops::enumerate_displays())
-                                                .unwrap_or_else(|_| "[]".into());
-                                        }
-                                    }
+                                let applied_res = if let Some(idx) = restore_req {
+                                    tokio::task::spawn_blocking(move || {
+                                        system_ops::restore_display_resolution(idx)
+                                            .map(|(w, h)| (idx, w, h, system_ops::enumerate_displays()))
+                                    })
+                                    .await
+                                    .ok()
                                 } else {
-                                    match system_ops::parse_resolution_arg(trimmed) {
+                                    match system_ops::parse_resolution_arg(&trimmed) {
                                         Ok((idx, w, h)) => {
-                                            if let Err(e) = system_ops::apply_display_resolution(idx, w, h) {
-                                                tracing::warn!(error = %e, arg = %cmd.arg, "apply_display_resolution failed");
-                                            } else {
-                                                target_display.store(idx, Ordering::Relaxed);
-                                                reload_capture_flag.store(true, Ordering::Release);
-                                                force_idr_flag.store(true, Ordering::Release);
-                                                if let Ok(mut g) = cached_displays_json.lock() {
-                                                    *g = serde_json::to_string(&system_ops::enumerate_displays())
-                                                        .unwrap_or_else(|_| "[]".into());
-                                                }
-                                            }
+                                            tokio::task::spawn_blocking(move || {
+                                                system_ops::apply_display_resolution(idx, w, h)
+                                                    .map(|(aw, ah)| (idx, aw, ah, system_ops::enumerate_displays()))
+                                            })
+                                            .await
+                                            .ok()
                                         }
                                         Err(e) => {
                                             tracing::warn!(error = %e, arg = %cmd.arg, "invalid SetResolution arg");
+                                            None
                                         }
                                     }
+                                };
+                                if let Some(Ok((idx, aw, ah, fresh_displays))) = applied_res {
+                                    tracing::info!(display = idx, width = aw, height = ah, "Applied display resolution cleanly");
+                                    target_display.store(idx, Ordering::Relaxed);
+                                    reload_capture_flag.store(true, Ordering::Release);
+                                    force_idr_flag.store(true, Ordering::Release);
+                                    let fresh_json = serde_json::to_string(&fresh_displays)
+                                        .unwrap_or_else(|_| "[]".into());
+                                    if let Ok(mut g) = cached_displays_json.lock() {
+                                        *g = fresh_json.clone();
+                                    }
+                                    // Immediately push refreshed display descriptor list back to Viewer UI!
+                                    let _ = peer
+                                        .send_control(qlink_proto::control::ControlMessage {
+                                            seq: ctrl_seq,
+                                            ts_ms: 0,
+                                            payload: Some(ControlPayload::HostStatus(
+                                                qlink_proto::control::HostStatus {
+                                                    auth_accepted: true,
+                                                    active_display: idx,
+                                                    displays_json: fresh_json,
+                                                    ..Default::default()
+                                                },
+                                            )),
+                                        })
+                                        .await;
+                                } else if let Some(Err(e)) = applied_res {
+                                    tracing::warn!(error = %e, arg = %cmd.arg, "SetResolution failed");
                                 }
                             }
                             HostActionKind::LaunchApp => {
@@ -2877,7 +2898,7 @@ async fn serve_peer(
                         let qi_mode = qi.mode.clamp(0, 3) as u8;
                         quality_intent_mode.store(qi_mode, Ordering::Release);
                         let is_auto = qi.manual_bitrate_kbps == 0;
-                        auto_quality_flag.store(is_auto, Ordering::Release);
+                        let prev_auto = auto_quality_flag.swap(is_auto, Ordering::Release);
                         if qi.max_fps >= 15 {
                             let mut f = qi.max_fps.clamp(15, 144);
                             if qi_mode == qlink_proto::control::QualityIntentMode::PowerSave as u8 {
@@ -2913,23 +2934,28 @@ async fn serve_peer(
                             }
                             video_sender_ctrl.set_rate_hints(br, target_fps.load(Ordering::Relaxed));
                         } else {
-                            let route_init = if peer.path.route.is_lan() {
-                                tuning_profile.lan_startup_bitrate_kbps(
-                                    max_encode_w.load(Ordering::Acquire).min(3840),
-                                    max_encode_h.load(Ordering::Acquire).min(2160),
-                                )
-                            } else if peer.path.route.is_relay() {
-                                3_500
-                            } else {
-                                6_000
-                            };
                             user_bitrate_ceiling.store(50_000, Ordering::Relaxed);
-                            target_bitrate.store(route_init, Ordering::Relaxed);
-                            peer.on_manual_bitrate_change(route_init);
-                            if let Ok(mut sqc) = net_sqc.lock() {
-                                sqc.sync_manual_bitrate(route_init);
+                            // Only reset bitrate & Governor when transitioning FROM manual -> auto.
+                            // If already in Auto mode (e.g. user only changed encode scale 100%->75%),
+                            // keep the converged bitrate smoothly with zero stutter!
+                            if !prev_auto {
+                                let route_init = if peer.path.route.is_lan() {
+                                    tuning_profile.lan_startup_bitrate_kbps(
+                                        max_encode_w.load(Ordering::Acquire).min(3840),
+                                        max_encode_h.load(Ordering::Acquire).min(2160),
+                                    )
+                                } else if peer.path.route.is_relay() {
+                                    3_500
+                                } else {
+                                    6_000
+                                };
+                                target_bitrate.store(route_init, Ordering::Relaxed);
+                                peer.on_manual_bitrate_change(route_init);
+                                if let Ok(mut sqc) = net_sqc.lock() {
+                                    sqc.sync_manual_bitrate(route_init);
+                                }
+                                video_sender_ctrl.set_rate_hints(route_init, target_fps.load(Ordering::Relaxed));
                             }
-                            video_sender_ctrl.set_rate_hints(route_init, target_fps.load(Ordering::Relaxed));
                         }
                         qlink_media::diagnostics::dev_telemetry().emit(
                             "INFO",
@@ -3495,6 +3521,12 @@ async fn serve_peer(
     }
     session_hub::HostSessionHub::global().leave_session(&peer.session_id);
     emit_host_sessions_event();
+    if session_hub::HostSessionHub::global()
+        .active_sessions_snapshot()
+        .is_empty()
+    {
+        let _ = tokio::task::spawn_blocking(system_ops::restore_all_modified_displays).await;
+    }
     video_tx_task.abort();
     audio_tx_task.abort();
     tool_dispatcher.abort();

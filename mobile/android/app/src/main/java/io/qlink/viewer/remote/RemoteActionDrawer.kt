@@ -736,34 +736,49 @@ private fun ScreenResolutionSubPage(controller: RemoteSessionController, onBack:
     val landW = maxOf(phoneW, phoneH)
     val landH = minOf(phoneW, phoneH)
 
+    val activeDisp = controller.displays.firstOrNull { it.index == controller.activeDisplayIndex } ?: controller.displays.firstOrNull()
+    val hostNativeW = activeDisp?.nativeWidth?.takeIf { it > 0 } ?: activeDisp?.width ?: 1920
+    val hostNativeH = activeDisp?.nativeHeight?.takeIf { it > 0 } ?: activeDisp?.height ?: 1080
+    val curSpec = activeDisp?.let { "${it.width}x${it.height}" } ?: controller.selectedResolution
+    val hostModes = if (activeDisp != null && activeDisp.supportedModes.isNotEmpty()) {
+        activeDisp.supportedModes.mapNotNull { m ->
+            val p = m.split("x")
+            if (p.size == 2) {
+                val w = p[0].toIntOrNull()
+                val h = p[1].toIntOrNull()
+                if (w != null && h != null) Triple(m, "$w × $h", w to h) else null
+            } else null
+        }
+    } else {
+        listOf(
+            Triple("2560x1600", "2560 × 1600", 2560 to 1600),
+            Triple("2560x1440", "2560 × 1440", 2560 to 1440),
+            Triple("1920x1200", "1920 × 1200", 1920 to 1200),
+            Triple("1920x1080", "1920 × 1080", 1920 to 1080),
+            Triple("1680x1050", "1680 × 1050", 1680 to 1050),
+            Triple("1600x900", "1600 × 900", 1600 to 900),
+            Triple("1280x720", "1280 × 720", 1280 to 720),
+        )
+    }
     val options = listOf(
-        Triple("FOLLOW_DEVICE", "跟随当前显示屏 ($landW × $landH)", landW to landH),
-        Triple("FOLLOW_HOST", "跟随被控端 (1920 × 1080)", 1920 to 1080),
-        Triple("3840x2160", "3840 × 2160", 3840 to 2160),
-        Triple("2560x1440", "2560 × 1440", 2560 to 1440),
-        Triple("1920x1200", "1920 × 1200", 1920 to 1200),
-        Triple("1920x1080", "1920 × 1080", 1920 to 1080),
-        Triple("1680x1050", "1680 × 1050", 1680 to 1050),
-        Triple("1600x900", "1600 × 900", 1600 to 900),
-        Triple("1536x864", "1536 × 864", 1536 to 864),
-        Triple("1440x900", "1440 × 900", 1440 to 900),
-        Triple("1366x768", "1366 × 768", 1366 to 768),
-        Triple("1360x768", "1360 × 768", 1360 to 768),
-    )
+        Triple("FOLLOW_HOST", "恢复被控端原生 ($hostNativeW × $hostNativeH)", hostNativeW to hostNativeH),
+        Triple("FOLLOW_DEVICE", "适配手机屏幕比例 ($landW × $landH)", landW to landH),
+    ) + hostModes
 
     Column(modifier = Modifier.fillMaxSize()) {
         RemoteDrawerHeader("分辨率", onBack)
         Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp)) {
             RemoteCardGroup {
                 options.forEachIndexed { idx, (key, label, wh) ->
-                    val sel = controller.selectedResolution == key
+                    val sel = (key == "FOLLOW_HOST" && curSpec == "${hostNativeW}x${hostNativeH}" && controller.selectedResolution == "FOLLOW_HOST") ||
+                        (key != "FOLLOW_HOST" && (curSpec == key || controller.selectedResolution == key))
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(if (sel) RemoteColors.PrimaryBlue else Color.Transparent)
                             .clickable {
                                 controller.applyResolution(key, wh.first, wh.second)
-                                controller.inlineToast = "已请求切换分辨率至 ${wh.first}×${wh.second}"
+                                controller.inlineToast = if (key == "FOLLOW_HOST") "已恢复原生分辨率 ${wh.first}×${wh.second}" else "已切换分辨率至 ${wh.first}×${wh.second}"
                                 onBack()
                             }
                             .padding(horizontal = 14.dp, vertical = 13.dp),

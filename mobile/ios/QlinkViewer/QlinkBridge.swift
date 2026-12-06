@@ -27,6 +27,9 @@ struct RemoteDisplayInfo: Codable, Identifiable, Equatable {
     let scale_pct: UInt32
     let is_primary: Bool
     let is_virtual: Bool
+    var native_width: UInt32? = nil
+    var native_height: UInt32? = nil
+    var supported_modes: [String]? = nil
     var id: UInt32 { index }
 }
 

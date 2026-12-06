@@ -6,6 +6,17 @@
 
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+/// Process-lifetime memory of each display's original `(width, height, refresh_hz)` captured
+/// BEFORE Qlink ever changes its mode. Because we use dynamic `CDS_TYPE(0)` (never overwriting
+/// Windows Registry via `CDS_UPDATEREGISTRY`), restoring ALWAYS returns cleanly to native mode!
+static ORIGINAL_DISPLAY_MODES: OnceLock<Mutex<HashMap<String, (u32, u32, u32)>>> = OnceLock::new();
+
+fn original_modes_map() -> &'static Mutex<HashMap<String, (u32, u32, u32)>> {
+    ORIGINAL_DISPLAY_MODES.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DisplayDescriptor {
@@ -22,6 +33,12 @@ pub struct DisplayDescriptor {
     pub scale_pct: u32,
     pub is_primary: bool,
     pub is_virtual: bool,
+    #[serde(default)]
+    pub native_width: u32,
+    #[serde(default)]
+    pub native_height: u32,
+    #[serde(default)]
+    pub supported_modes: Vec<String>,
 }
 
 /// Returns true if the adapter/monitor string matches common Windows virtual display drivers
@@ -89,6 +106,54 @@ pub fn validate_launch_target(target: &str) -> Result<String> {
 }
 
 #[cfg(windows)]
+fn enumerate_supported_modes_raw(dev_wide: &[u16]) -> Vec<(u32, u32, u32)> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_DISPLAY_SETTINGS_MODE};
+
+    // Map (width, height) -> highest supported refresh_hz for 32-bit landscape modes >= 800x600.
+    let mut best: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut mode_num = 0u32;
+    loop {
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let ok = unsafe {
+            EnumDisplaySettingsW(
+                PCWSTR(dev_wide.as_ptr()),
+                ENUM_DISPLAY_SETTINGS_MODE(mode_num),
+                &mut dm,
+            )
+            .as_bool()
+        };
+        if !ok {
+            break;
+        }
+        mode_num = mode_num.saturating_add(1);
+        if mode_num > 4096 {
+            break;
+        }
+        if dm.dmBitsPerPel < 24 || dm.dmPelsWidth < 800 || dm.dmPelsHeight < 600 {
+            continue;
+        }
+        let hz = dm.dmDisplayFrequency.max(30);
+        best.entry((dm.dmPelsWidth, dm.dmPelsHeight))
+            .and_modify(|h| {
+                if hz > *h {
+                    *h = hz;
+                }
+            })
+            .or_insert(hz);
+    }
+    let mut list: Vec<(u32, u32, u32)> = best
+        .into_iter()
+        .map(|((w, h), hz)| (w, h, hz))
+        .collect();
+    list.sort_by(|a, b| (b.0 as u64 * b.1 as u64).cmp(&(a.0 as u64 * a.1 as u64)).then(b.0.cmp(&a.0)));
+    list
+}
+
+#[cfg(windows)]
 pub fn enumerate_displays() -> Vec<DisplayDescriptor> {
     use windows::core::PCWSTR;
     use windows::Win32::Graphics::Gdi::{
@@ -148,6 +213,20 @@ pub fn enumerate_displays() -> Vec<DisplayDescriptor> {
             format!("显示器 {}", active_idx + 1)
         };
 
+        let raw_modes = enumerate_supported_modes_raw(&dev_wide);
+        let supported_modes: Vec<String> = raw_modes
+            .iter()
+            .filter(|(w, h, _)| *w >= *h)
+            .take(14)
+            .map(|(w, h, _)| format!("{w}x{h}"))
+            .collect();
+        let (native_width, native_height) = original_modes_map()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&dev_name).map(|(w, h, _)| (*w, *h)))
+            .or_else(|| raw_modes.first().map(|(w, h, _)| (*w, *h)))
+            .unwrap_or((width, height));
+
         result.push(DisplayDescriptor {
             index: active_idx,
             device_name: dev_name,
@@ -160,6 +239,9 @@ pub fn enumerate_displays() -> Vec<DisplayDescriptor> {
             scale_pct: 100,
             is_primary,
             is_virtual,
+            native_width,
+            native_height,
+            supported_modes,
         });
         active_idx += 1;
     }
@@ -177,6 +259,9 @@ pub fn enumerate_displays() -> Vec<DisplayDescriptor> {
             scale_pct: 100,
             is_primary: true,
             is_virtual: false,
+            native_width: 1920,
+            native_height: 1080,
+            supported_modes: vec!["1920x1080".into()],
         });
     }
     result
@@ -196,30 +281,21 @@ pub fn enumerate_displays() -> Vec<DisplayDescriptor> {
         scale_pct: 100,
         is_primary: true,
         is_virtual: false,
+        native_width: 1920,
+        native_height: 1080,
+        supported_modes: vec!["1920x1080".into()],
     }]
 }
 
 #[cfg(windows)]
-pub fn apply_display_resolution(display_index: u32, width: u32, height: u32) -> Result<()> {
+fn apply_exact_mode(dev_wide: &[u16], target_w: u32, target_h: u32, target_hz: Option<u32>) -> Result<(u32, u32)> {
     use windows::core::PCWSTR;
     use windows::Win32::Graphics::Gdi::{
-        ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_UPDATEREGISTRY, DEVMODEW,
-        DISP_CHANGE_SUCCESSFUL, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
+        ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_TYPE, DEVMODEW,
+        DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
+        ENUM_CURRENT_SETTINGS,
     };
 
-    validate_wh(width, height)?;
-    let displays = enumerate_displays();
-    let target = displays
-        .iter()
-        .find(|d| d.index == display_index)
-        .or_else(|| displays.first())
-        .ok_or_else(|| anyhow!("no active display found"))?;
-
-    let dev_wide: Vec<u16> = target
-        .device_name
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
     let mut dm = DEVMODEW {
         dmSize: std::mem::size_of::<DEVMODEW>() as u16,
         ..Default::default()
@@ -228,35 +304,98 @@ pub fn apply_display_resolution(display_index: u32, width: u32, height: u32) -> 
         EnumDisplaySettingsW(PCWSTR(dev_wide.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm).as_bool()
     };
     if !ok {
-        bail!("EnumDisplaySettingsW failed for {}", target.device_name);
+        bail!("EnumDisplaySettingsW failed");
     }
-    dm.dmPelsWidth = width;
-    dm.dmPelsHeight = height;
+    if dm.dmPelsWidth == target_w
+        && dm.dmPelsHeight == target_h
+        && target_hz.is_none_or(|hz| dm.dmDisplayFrequency == hz)
+    {
+        return Ok((target_w, target_h));
+    }
+    dm.dmPelsWidth = target_w;
+    dm.dmPelsHeight = target_h;
     dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
-
+    if let Some(hz) = target_hz {
+        dm.dmDisplayFrequency = hz;
+        dm.dmFields |= DM_DISPLAYFREQUENCY;
+    }
+    // CRITICAL: Use dynamic `CDS_TYPE(0)` (NEVER `CDS_UPDATEREGISTRY`!), so we never overwrite
+    // the user's Windows Registry resolution and `restore_display_resolution` ALWAYS works!
     let rc = unsafe {
         ChangeDisplaySettingsExW(
             PCWSTR(dev_wide.as_ptr()),
             Some(&dm),
             None,
-            CDS_UPDATEREGISTRY,
+            CDS_TYPE(0),
             None,
         )
     };
     if rc != DISP_CHANGE_SUCCESSFUL {
-        bail!("ChangeDisplaySettingsExW returned status {}", rc.0);
+        bail!("ChangeDisplaySettingsExW({target_w}x{target_h}) returned status {}", rc.0);
     }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-pub fn apply_display_resolution(_display_index: u32, width: u32, height: u32) -> Result<()> {
-    validate_wh(width, height)?;
-    Ok(())
+    Ok((target_w, target_h))
 }
 
 #[cfg(windows)]
-pub fn restore_display_resolution(display_index: u32) -> Result<()> {
+pub fn apply_display_resolution(display_index: u32, width: u32, height: u32) -> Result<(u32, u32)> {
+    validate_wh(width, height)?;
+    let displays = enumerate_displays();
+    let target = displays
+        .iter()
+        .find(|d| d.index == display_index)
+        .or_else(|| displays.first())
+        .ok_or_else(|| anyhow!("no active display found"))?;
+
+    // Save the monitor's original native mode on the very first change so restore NEVER fails.
+    if let Ok(mut orig) = original_modes_map().lock() {
+        orig.entry(target.device_name.clone())
+            .or_insert((target.width, target.height, target.refresh_hz));
+    }
+
+    let dev_wide: Vec<u16> = target
+        .device_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let modes = enumerate_supported_modes_raw(&dev_wide);
+
+    // 1. Exact driver-supported mode with its highest valid refresh rate.
+    if let Some(&(mw, mh, mhz)) = modes.iter().find(|&&(w, h, _)| w == width && h == height) {
+        return apply_exact_mode(&dev_wide, mw, mh, Some(mhz))
+            .or_else(|_| apply_exact_mode(&dev_wide, mw, mh, None));
+    }
+
+    // 2. Non-standard / phone aspect-ratio request (e.g. 2556x1179): try exact first (virtual VDD
+    //    drivers sometimes accept custom modes), otherwise smoothly snap to the closest driver mode!
+    if let Ok(applied) = apply_exact_mode(&dev_wide, width, height, None) {
+        return Ok(applied);
+    }
+    if let Some(&(bw, bh, bhz)) = modes.iter().min_by(|a, b| {
+        let req_ar = width as f64 / height.max(1) as f64;
+        let req_area = (width as f64) * (height as f64);
+        let score = |m: &(u32, u32, u32)| -> f64 {
+            let ar = m.0 as f64 / m.1.max(1) as f64;
+            let area = (m.0 as f64) * (m.1 as f64);
+            ((ar - req_ar).abs() * 2.5) + ((area - req_area).abs() / req_area.max(1.0))
+        };
+        score(a)
+            .partial_cmp(&score(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    }) {
+        return apply_exact_mode(&dev_wide, bw, bh, Some(bhz))
+            .or_else(|_| apply_exact_mode(&dev_wide, bw, bh, None));
+    }
+    bail!("no compatible display mode found for {width}x{height}")
+}
+
+#[cfg(not(windows))]
+pub fn apply_display_resolution(_display_index: u32, width: u32, height: u32) -> Result<(u32, u32)> {
+    validate_wh(width, height)?;
+    Ok((width, height))
+}
+
+#[cfg(windows)]
+pub fn restore_display_resolution(display_index: u32) -> Result<(u32, u32)> {
     use windows::core::PCWSTR;
     use windows::Win32::Graphics::Gdi::{
         ChangeDisplaySettingsExW, CDS_TYPE, DISP_CHANGE_SUCCESSFUL,
@@ -272,6 +411,17 @@ pub fn restore_display_resolution(display_index: u32) -> Result<()> {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
+    let saved = original_modes_map()
+        .lock()
+        .ok()
+        .and_then(|mut m| m.remove(&target.device_name));
+    if let Some((ow, oh, ohz)) = saved {
+        if let Ok(res) = apply_exact_mode(&dev_wide, ow, oh, Some(ohz))
+            .or_else(|_| apply_exact_mode(&dev_wide, ow, oh, None))
+        {
+            return Ok(res);
+        }
+    }
     let rc = unsafe {
         ChangeDisplaySettingsExW(
             PCWSTR(dev_wide.as_ptr()),
@@ -284,12 +434,41 @@ pub fn restore_display_resolution(display_index: u32) -> Result<()> {
     if rc != DISP_CHANGE_SUCCESSFUL {
         bail!("restore_display_resolution returned status {}", rc.0);
     }
-    Ok(())
+    let refreshed = enumerate_displays();
+    let cur = refreshed
+        .iter()
+        .find(|d| d.device_name == target.device_name)
+        .unwrap_or(target);
+    Ok((cur.width, cur.height))
 }
 
 #[cfg(not(windows))]
-pub fn restore_display_resolution(_display_index: u32) -> Result<()> {
-    Ok(())
+pub fn restore_display_resolution(_display_index: u32) -> Result<(u32, u32)> {
+    Ok((1920, 1080))
+}
+
+/// Restores all displays temporarily resized during remote sessions (0ms no-op if untouched).
+pub fn restore_all_modified_displays() {
+    let modified: Vec<(String, u32, u32, u32)> = original_modes_map()
+        .lock()
+        .ok()
+        .map(|mut m| {
+            m.drain()
+                .map(|(k, (w, h, hz))| (k, w, h, hz))
+                .collect()
+        })
+        .unwrap_or_default();
+    if modified.is_empty() {
+        return;
+    }
+    #[cfg(windows)]
+    for (dev_name, ow, oh, ohz) in modified {
+        let dev_wide: Vec<u16> = dev_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let _ = apply_exact_mode(&dev_wide, ow, oh, Some(ohz))
+            .or_else(|_| apply_exact_mode(&dev_wide, ow, oh, None));
+    }
+    #[cfg(not(windows))]
+    let _ = modified;
 }
 
 #[cfg(windows)]
