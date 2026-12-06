@@ -113,7 +113,7 @@ struct DevMonitorOverlay: View {
             let runningNow = (atObj["running"] as? Bool) ?? false
             let pctNow = (atObj["progress_pct"] as? NSNumber)?.intValue ?? 0
             let idxNow = (atObj["stage_idx"] as? NSNumber)?.intValue ?? 0
-            let totalNow = (atObj["stage_total"] as? NSNumber)?.intValue ?? 10
+            let totalNow = (atObj["stage_total"] as? NSNumber)?.intValue ?? 14
             let nameNow = (atObj["stage_name"] as? String) ?? ""
             let runIdNow = (atObj["run_id"] as? String) ?? ""
             let wasRunning = autoTestRunning
@@ -186,7 +186,7 @@ struct DevMonitorOverlay: View {
                             let rc = bridge.startAutoTest()
                             if rc == 0 {
                                 autoTestRunning = true
-                                onToast("已启动 10 阶段全功能自动测试（无需手动打点）")
+                                onToast("已启动 14 阶段全功能自动测试（画质/延迟/文件传输/终端/批注/隐私屏）")
                             } else if rc == -1 {
                                 onToast("请先连接一台电脑后再启动自测")
                             } else {

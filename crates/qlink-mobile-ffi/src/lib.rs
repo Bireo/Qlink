@@ -213,7 +213,9 @@ struct ActivePtySession {
 }
 
 struct ActiveSession {
+    hub_ws_url: String,
     target_device_id: String,
+    force_relay: bool,
     cmd_tx: mpsc::Sender<OutboundCmd>,
     motion: Arc<MotionCoalescer>,
     pending_challenge: Arc<Mutex<Option<qlink_proto::control::AuthChallenge>>>,
@@ -290,6 +292,7 @@ pub struct QlinkClient {
     active_pty: Mutex<Option<ActivePtySession>>,
     port_forwards: Mutex<HashMap<u16, qlink_tools::port_forward::PortForwardHandle>>,
     latest_snap: Arc<Mutex<Option<serde_json::Value>>>,
+    work_dir: Arc<Mutex<Option<std::path::PathBuf>>>,
     auto_test_running: Arc<std::sync::atomic::AtomicBool>,
     auto_test_cancel: Arc<std::sync::atomic::AtomicBool>,
     auto_test_status: Arc<Mutex<String>>,
@@ -447,10 +450,11 @@ pub unsafe extern "C" fn qlink_client_create(identity_path_utf8: *const c_char) 
         active_pty: Mutex::new(None),
         port_forwards: Mutex::new(HashMap::new()),
         latest_snap: Arc::new(Mutex::new(None)),
+        work_dir: Arc::new(Mutex::new(None)),
         auto_test_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         auto_test_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         auto_test_status: Arc::new(Mutex::new(
-            r#"{"running":false,"stage_idx":0,"stage_total":10,"stage_id":"","stage_name":"就绪","progress_pct":0}"#.to_string(),
+            r#"{"running":false,"stage_idx":0,"stage_total":14,"stage_id":"","stage_name":"就绪","progress_pct":0}"#.to_string(),
         )),
     }))
 }
@@ -646,6 +650,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
     let task_cmd_tx = cmd_tx.clone();
     let task_motion = motion.clone();
     let local_device_id = client.identity.device_id.clone();
+    let hub_for_active = hub_ws_url.clone();
     let target_for_active = canonical_device_id(&target_device_id);
     let rt_handle = client.rt.handle().clone();
 
@@ -1305,7 +1310,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
     let replaced = {
         let mut guard = client.active.lock().unwrap_or_else(|e| e.into_inner());
         guard.replace(ActiveSession {
+            hub_ws_url: hub_for_active,
             target_device_id: target_for_active,
+            force_relay,
             cmd_tx,
             motion,
             pending_challenge,
@@ -1531,7 +1538,7 @@ pub unsafe extern "C" fn qlink_client_set_audio_dsp_mode(
 /// Initializes persistent rotating disk JSONL logging (`5 x 10 MiB`) for `Qlink Dev` / Blackbox.
 #[no_mangle]
 pub unsafe extern "C" fn qlink_client_init_dev_log(
-    _client: *mut QlinkClient,
+    client: *mut QlinkClient,
     log_dir_utf8: *const c_char,
     platform_utf8: *const c_char,
     is_dev: bool,
@@ -1539,6 +1546,11 @@ pub unsafe extern "C" fn qlink_client_init_dev_log(
     let Some(dir) = read_c_str(log_dir_utf8).filter(|s| !s.trim().is_empty()) else {
         return -1;
     };
+    if !client.is_null() {
+        if let Ok(mut wd) = (&*client).work_dir.lock() {
+            *wd = Some(std::path::PathBuf::from(&dir));
+        }
+    }
     let platform = read_c_str(platform_utf8).unwrap_or_else(|| {
         if cfg!(target_os = "ios") {
             "ios".to_string()
@@ -1751,10 +1763,11 @@ fn summarize_autotest_stage(
     })
 }
 
-/// Starts the built-in 10-stage full-feature automated test suite over the active connected session.
-/// Automatically logs every stage boundary, 5-stage latency, quality sweep, codec switch, input burst,
-/// mute/clipboard/privacy roundtrip, and emits `autotest_progress` / `autotest_done` JSON events.
-/// Returns `0` on start, `-1` if not connected, `-2` if already running.
+/// Starts the built-in 14-stage full-feature automated test suite over the active connected session.
+/// Automatically tests: Auto baseline, 3M/8M/15M/30M quality ladder, FPS/Intent sweep, H.264<->HEVC
+/// hot-switch, 50Hz input+IDR burst, Screen Annotations & Cursor, Host Mute & Clipboard, Real File
+/// Transfer (ListDir + 1 MiB Upload + Download + byte verify), Real ConPTY Terminal, Privacy Screen,
+/// and Auto stability soak — logging every metric & stage boundary automatically.
 #[no_mangle]
 pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) -> i32 {
     use std::sync::atomic::Ordering;
@@ -1762,7 +1775,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
         return -1;
     }
     let client = &*client;
-    let (cmd_tx, motion, sid) = {
+    let (cmd_tx, motion, sid, hub_ws_url, target_id, force_relay, live_conn_opt, link_coord) = {
         let guard = client.active.lock().unwrap_or_else(|e| e.into_inner());
         let Some(active) = guard.as_ref() else {
             return -1;
@@ -1776,7 +1789,22 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
         if sid.is_empty() {
             return -1;
         }
-        (active.cmd_tx.clone(), active.motion.clone(), sid)
+        let conn_opt = active
+            .live_conn
+            .lock()
+            .ok()
+            .and_then(|c| c.clone())
+            .filter(|c| c.close_reason().is_none());
+        (
+            active.cmd_tx.clone(),
+            active.motion.clone(),
+            sid,
+            active.hub_ws_url.clone(),
+            active.target_device_id.clone(),
+            active.force_relay,
+            conn_opt,
+            active.link_coord.clone(),
+        )
     };
     if client
         .auto_test_running
@@ -1793,9 +1821,18 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
     let latest_snap = client.latest_snap.clone();
     let event_cb = client.event_cb.clone();
     let video_caps = client.video_caps.clone();
+    let identity = client.identity.clone();
+    let allow_pure_relay = client.allow_pure_relay.load(Ordering::Acquire);
+    let preset_code = client.assist_code.lock().ok().and_then(|g| g.clone());
+    let work_dir = client
+        .work_dir
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(std::env::temp_dir);
 
     client.rt.spawn(async move {
-        const TOTAL_STAGES: u32 = 10;
+        const TOTAL_STAGES: u32 = 14;
         let run_id = format!(
             "at-{}",
             std::time::SystemTime::now()
@@ -1925,27 +1962,27 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
         }
 
         // S1: Static Auto baseline
-        run_stage!(1, "S1_auto_baseline", "自动画质静态基准", 10, false, serde_json::json!({"mode":"auto","fps":60}), {
+        run_stage!(1, "S1_auto_baseline", "自动画质静态基准", 8, false, serde_json::json!({"mode":"auto","fps":60}), {
             send_intent(0, 0, 60);
         });
 
         // S2: Smooth 3 Mbps + motion
-        run_stage!(2, "S2_quality_smooth_3m", "画质阶梯·流畅 3M", 10, true, serde_json::json!({"target_kbps":3000,"fps":60}), {
+        run_stage!(2, "S2_quality_smooth_3m", "画质阶梯·流畅 3M", 8, true, serde_json::json!({"target_kbps":3000,"fps":60}), {
             send_quality("quality:auto=0,fps=60,bitrate=3000,chroma=420,scale=100");
         });
 
         // S3: HD 8 Mbps + motion
-        run_stage!(3, "S3_quality_hd_8m", "画质阶梯·高清 8M", 10, true, serde_json::json!({"target_kbps":8000,"fps":60}), {
+        run_stage!(3, "S3_quality_hd_8m", "画质阶梯·高清 8M", 8, true, serde_json::json!({"target_kbps":8000,"fps":60}), {
             send_quality("quality:auto=0,fps=60,bitrate=8000,chroma=420,scale=100");
         });
 
         // S4: Ultra 15 Mbps + motion
-        run_stage!(4, "S4_quality_ultra_15m", "画质阶梯·超清 15M", 10, true, serde_json::json!({"target_kbps":15000,"fps":60}), {
+        run_stage!(4, "S4_quality_ultra_15m", "画质阶梯·超清 15M", 8, true, serde_json::json!({"target_kbps":15000,"fps":60}), {
             send_quality("quality:auto=0,fps=60,bitrate=15000,chroma=420,scale=100");
         });
 
         // S5: Max 30 Mbps + motion (anti-cliff regression check)
-        run_stage!(5, "S5_quality_max_30m", "画质阶梯·原画 30M", 10, true, serde_json::json!({"target_kbps":30000,"fps":60}), {
+        run_stage!(5, "S5_quality_max_30m", "画质阶梯·原画 30M", 8, true, serde_json::json!({"target_kbps":30000,"fps":60}), {
             send_quality("quality:auto=0,fps=60,bitrate=30000,chroma=420,scale=100");
         });
 
@@ -1959,14 +1996,14 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             );
             let mut all_s6 = Vec::new();
             send_intent(1, 0, 60);
-            all_s6.extend(sample_window(5, true, &cancel_flag, &motion, &latest_snap).await);
+            all_s6.extend(sample_window(4, true, &cancel_flag, &motion, &latest_snap).await);
             if !cancel_flag.load(Ordering::Acquire) {
                 send_intent(2, 0, 120);
-                all_s6.extend(sample_window(5, true, &cancel_flag, &motion, &latest_snap).await);
+                all_s6.extend(sample_window(4, true, &cancel_flag, &motion, &latest_snap).await);
             }
             if !cancel_flag.load(Ordering::Acquire) {
                 send_intent(3, 0, 30);
-                all_s6.extend(sample_window(5, false, &cancel_flag, &motion, &latest_snap).await);
+                all_s6.extend(sample_window(4, false, &cancel_flag, &motion, &latest_snap).await);
             }
             let rep = summarize_autotest_stage("S6_fps_intent_sweep", "帧率与意图切换(60/120/30)", &all_s6, serde_json::json!({"intents":[1,2,3]}));
             qlink_media::diagnostics::dev_telemetry().emit(
@@ -2053,41 +2090,53 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             stage_reports.push(rep);
         }
 
-        // S9: Mute + Clipboard + Privacy Screen safe roundtrip
+        // S9: Screen Annotation + Native Cursor toggle
         if !cancel_flag.load(Ordering::Acquire) {
-            update_status(9, "S9_controls_roundtrip", "静音/剪贴板/隐私屏回环", true, None);
+            update_status(9, "S9_annotation_cursor", "屏幕批注与光标显隐回环", true, None);
             let t0 = Instant::now();
             qlink_media::diagnostics::dev_telemetry().emit(
                 "INFO", "CONNECTED", "autotest.stage", "stage_start", "ok", 0, &run_id, &sid,
-                r#"{"idx":9,"stage_id":"S9_controls_roundtrip","stage_name":"静音/剪贴板/隐私屏回环"}"#,
+                r#"{"idx":9,"stage_id":"S9_annotation_cursor","stage_name":"屏幕批注与光标显隐回环"}"#,
             );
+            let _ = cmd_tx.try_send(OutboundCmd::Annotation(AnnotationEvent {
+                op: AnnotationOp::Stroke as i32,
+                sender_id: String::new(),
+                sender_name: String::new(),
+                display_index: 0,
+                stroke_id: 9001,
+                color_argb: 0xFFFF_3B5C,
+                thickness: 4.0,
+                ttl_ms: 4000,
+                points: vec![
+                    AnnotationPoint { x: 0.35, y: 0.35 },
+                    AnnotationPoint { x: 0.65, y: 0.35 },
+                    AnnotationPoint { x: 0.65, y: 0.65 },
+                ],
+            }));
             let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
-                action: 3, // SetHostMute
+                action: 14, // SetCursorVisible
+                enabled: false,
+                arg: String::new(),
+            }));
+            let mut s9 = sample_window(2, false, &cancel_flag, &motion, &latest_snap).await;
+            let _ = cmd_tx.try_send(OutboundCmd::Annotation(AnnotationEvent {
+                op: AnnotationOp::ClearSender as i32,
+                sender_id: String::new(),
+                sender_name: String::new(),
+                display_index: 0,
+                stroke_id: 0,
+                color_argb: 0,
+                thickness: 0.0,
+                ttl_ms: 0,
+                points: Vec::new(),
+            }));
+            let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
+                action: 14,
                 enabled: true,
                 arg: String::new(),
             }));
-            let _ = cmd_tx.try_send(OutboundCmd::Clipboard(format!("QLINK_AUTOTEST_CLIP_{run_id}")));
-            let mut s9_samples = sample_window(2, false, &cancel_flag, &motion, &latest_snap).await;
-            let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
-                action: 3,
-                enabled: false,
-                arg: String::new(),
-            }));
-            if !cancel_flag.load(Ordering::Acquire) {
-                let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
-                    action: 2, // SetPrivacyScreen
-                    enabled: true,
-                    arg: String::new(),
-                }));
-                s9_samples.extend(sample_window(3, false, &cancel_flag, &motion, &latest_snap).await);
-            }
-            let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
-                action: 2,
-                enabled: false,
-                arg: String::new(),
-            }));
-            s9_samples.extend(sample_window(2, false, &cancel_flag, &motion, &latest_snap).await);
-            let rep = summarize_autotest_stage("S9_controls_roundtrip", "静音/剪贴板/隐私屏回环", &s9_samples, serde_json::json!({"mute":true,"clipboard":true,"privacy_screen":true}));
+            s9.extend(sample_window(2, false, &cancel_flag, &motion, &latest_snap).await);
+            let rep = summarize_autotest_stage("S9_annotation_cursor", "屏幕批注与光标显隐回环", &s9, serde_json::json!({"annotation":true,"cursor_toggle":true}));
             qlink_media::diagnostics::dev_telemetry().emit(
                 "INFO", "CONNECTED", "autotest.stage", "stage_end", "ok",
                 t0.elapsed().as_millis() as u64, &run_id, &sid, &rep.to_string(),
@@ -2095,8 +2144,377 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             stage_reports.push(rep);
         }
 
-        // S10: Final Auto-Quality stability soak
-        run_stage!(10, "S10_stability_soak", "恢复自动画质稳定性观察", 10, true, serde_json::json!({"mode":"auto","fps":60}), {
+        // S10: Host Mute + Clipboard roundtrip
+        if !cancel_flag.load(Ordering::Acquire) {
+            update_status(10, "S10_mute_clipboard", "远端静音与剪贴板同步", true, None);
+            let t0 = Instant::now();
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "INFO", "CONNECTED", "autotest.stage", "stage_start", "ok", 0, &run_id, &sid,
+                r#"{"idx":10,"stage_id":"S10_mute_clipboard","stage_name":"远端静音与剪贴板同步"}"#,
+            );
+            let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
+                action: 3, // SetHostMute
+                enabled: true,
+                arg: String::new(),
+            }));
+            let _ = cmd_tx.try_send(OutboundCmd::Clipboard(format!("QLINK_AUTOTEST_CLIP_{run_id}")));
+            let mut s10 = sample_window(3, false, &cancel_flag, &motion, &latest_snap).await;
+            let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
+                action: 3,
+                enabled: false,
+                arg: String::new(),
+            }));
+            s10.extend(sample_window(2, false, &cancel_flag, &motion, &latest_snap).await);
+            let rep = summarize_autotest_stage("S10_mute_clipboard", "远端静音与剪贴板同步", &s10, serde_json::json!({"mute":true,"clipboard":true}));
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "INFO", "CONNECTED", "autotest.stage", "stage_end", "ok",
+                t0.elapsed().as_millis() as u64, &run_id, &sid, &rep.to_string(),
+            );
+            stage_reports.push(rep);
+        }
+
+        // Helper: dial dedicated `qlink-bulk/2` (with BindBulk) or fallback to active `qlink/2` conn
+        let mut autotest_bulk_session: Option<ViewerSession> = None;
+        let bulk_conn_res: anyhow::Result<(quinn::Connection, &'static str)> = async {
+            match ViewerSession::connect_with_policy_ex(
+                &identity,
+                ViewerConnectOptions {
+                    hub_ws_url: hub_ws_url.clone(),
+                    stun_addr: None,
+                    target_device_id: target_id.clone(),
+                    force_relay,
+                    p2p_grace: Duration::from_millis(3500),
+                },
+                false,
+                allow_pure_relay,
+                true,
+            )
+            .await
+            {
+                Ok(mut s) => {
+                    if let Ok(Some(first)) = tokio::time::timeout(Duration::from_millis(3000), s.recv_control()).await {
+                        if let Some(ControlPayload::AuthChallenge(ch)) = first.payload {
+                            if let Some(code) = preset_code.as_deref().filter(|c| !c.trim().is_empty()) {
+                                let resp = qlink_advanced::assist_auth::answer_challenge(&ch, code);
+                                let _ = s.send_control(ControlPayload::AuthResponse(resp)).await;
+                                let _ = tokio::time::timeout(Duration::from_secs(5), s.recv_control()).await;
+                            }
+                        }
+                        if s.send_bind_bulk(&identity, &sid).await.is_ok() {
+                            let dl = Instant::now() + Duration::from_secs(2);
+                            while Instant::now() < dl {
+                                let rem = dl.saturating_duration_since(Instant::now());
+                                match tokio::time::timeout(rem, s.recv_control()).await {
+                                    Ok(Some(m)) if matches!(m.payload, Some(ControlPayload::HostStatus(_))) => break,
+                                    Ok(Some(_)) => continue,
+                                    _ => break,
+                                }
+                            }
+                        }
+                        let c = s.conn.clone();
+                        autotest_bulk_session = Some(s);
+                        Ok((c, "qlink-bulk/2"))
+                    } else if let Some(live) = live_conn_opt.clone() {
+                        s.conn.close(0u32.into(), b"autotest bulk fallback");
+                        Ok((live, "qlink/2-fallback"))
+                    } else {
+                        anyhow::bail!("qlink-bulk/2 handshake timeout")
+                    }
+                }
+                Err(e) => {
+                    if let Some(live) = live_conn_opt.clone() {
+                        Ok((live, "qlink/2-fallback"))
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
+        }
+        .await;
+
+        let mut uploaded_remote_path: Option<String> = None;
+
+        // S11: Real File Transfer E2E (ListDir DRIVES/DESKTOP + 1 MiB Upload + Download + Byte Verify)
+        if !cancel_flag.load(Ordering::Acquire) {
+            update_status(11, "S11_file_transfer_e2e", "文件传输全链路(列目录/上传/下载/校验)", true, None);
+            let t0 = Instant::now();
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "INFO", "CONNECTED", "autotest.stage", "stage_start", "ok", 0, &run_id, &sid,
+                r#"{"idx":11,"stage_id":"S11_file_transfer_e2e","stage_name":"文件传输全链路(列目录/上传/下载/校验)"}"#,
+            );
+            let s11_res: serde_json::Value = match &bulk_conn_res {
+                Ok((conn, mode)) => {
+                    let drives = tokio::time::timeout(
+                        Duration::from_secs(12),
+                        qlink_tools::file_transfer::list_remote_dir_with_path(conn, "DRIVES"),
+                    )
+                    .await;
+                    let downloads = tokio::time::timeout(
+                        Duration::from_secs(12),
+                        qlink_tools::file_transfer::list_remote_dir_with_path(conn, "DOWNLOADS"),
+                    )
+                    .await;
+                    let (drives_ok, drives_cnt, drives_err) = match drives {
+                        Ok(Ok((_, entries))) => (true, entries.len(), String::new()),
+                        Ok(Err(e)) => (false, 0, e.to_string()),
+                        Err(_) => (false, 0, "timeout".to_string()),
+                    };
+                    let (dl_dir_ok, remote_base, dl_dir_err) = match downloads {
+                        Ok(Ok((resolved, _))) => (true, resolved, String::new()),
+                        Ok(Err(e)) => (false, String::new(), e.to_string()),
+                        Err(_) => (false, String::new(), "timeout".to_string()),
+                    };
+
+                    let mut upload_ok = false;
+                    let mut download_ok = false;
+                    let mut hash_match = false;
+                    let mut up_mbps = 0.0_f64;
+                    let mut dn_mbps = 0.0_f64;
+                    let mut xfer_err = String::new();
+
+                    if dl_dir_ok {
+                        let _ = std::fs::create_dir_all(&work_dir);
+                        let local_up = work_dir.join("qlink_autotest_up.bin");
+                        let local_dn = work_dir.join("qlink_autotest_dn.bin");
+                        const PROBE_SIZE: usize = 1024 * 1024; // 1 MiB
+                        let mut payload = vec![0u8; PROBE_SIZE];
+                        for (i, b) in payload.iter_mut().enumerate() {
+                            *b = ((i.wrapping_mul(31) ^ (i >> 8)) & 0xFF) as u8;
+                        }
+                        if let Err(e) = std::fs::write(&local_up, &payload) {
+                            xfer_err = format!("local write failed: {e}");
+                        } else {
+                            let sep = if remote_base.ends_with('\\') || remote_base.ends_with('/') { "" } else { "\\" };
+                            let rpath = format!("{remote_base}{sep}qlink_autotest_probe.bin");
+                            let coord_c = link_coord.clone();
+                            let pacer: qlink_tools::BulkPaceFn = Arc::new(move |bytes: usize| {
+                                coord_c
+                                    .lock()
+                                    .map(|mut c| c.bulk_pace_delay(bytes, Instant::now()))
+                                    .unwrap_or(Duration::ZERO)
+                            });
+                            let up_t0 = Instant::now();
+                            match tokio::time::timeout(
+                                Duration::from_secs(30),
+                                qlink_tools::file_transfer::upload_file_resumable_paced(
+                                    conn,
+                                    &local_up,
+                                    &rpath,
+                                    Some(&pacer),
+                                    |_, _| {},
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(Ok(rep)) => {
+                                    upload_ok = rep.total_size as usize == PROBE_SIZE;
+                                    let secs = up_t0.elapsed().as_secs_f64().max(0.001);
+                                    up_mbps = (rep.total_size as f64 / (1024.0 * 1024.0)) / secs;
+                                    uploaded_remote_path = Some(rpath.clone());
+                                }
+                                Ok(Err(e)) => xfer_err = format!("upload err: {e}"),
+                                Err(_) => xfer_err = "upload timeout".into(),
+                            }
+
+                            if upload_ok {
+                                let _ = std::fs::remove_file(&local_dn);
+                                let dn_t0 = Instant::now();
+                                match tokio::time::timeout(
+                                    Duration::from_secs(30),
+                                    qlink_tools::file_transfer::download_file_resumable(
+                                        conn,
+                                        &rpath,
+                                        &local_dn,
+                                        0,
+                                        |_, _| {},
+                                    ),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(rep)) => {
+                                        download_ok = rep.total_size as usize == PROBE_SIZE;
+                                        let secs = dn_t0.elapsed().as_secs_f64().max(0.001);
+                                        dn_mbps = (rep.total_size as f64 / (1024.0 * 1024.0)) / secs;
+                                        if let Ok(got) = std::fs::read(&local_dn) {
+                                            hash_match = got == payload;
+                                        }
+                                    }
+                                    Ok(Err(e)) => xfer_err = format!("download err: {e}"),
+                                    Err(_) => xfer_err = "download timeout".into(),
+                                }
+                            }
+                            let _ = std::fs::remove_file(&local_up);
+                            let _ = std::fs::remove_file(&local_dn);
+                        }
+                    }
+                    let passed = drives_ok && dl_dir_ok && upload_ok && download_ok && hash_match;
+                    serde_json::json!({
+                        "stage_id": "S11_file_transfer_e2e",
+                        "stage_name": "文件传输全链路(列目录/上传/下载/校验)",
+                        "bulk_mode": mode,
+                        "drives_ok": drives_ok,
+                        "drives_count": drives_cnt,
+                        "drives_err": drives_err,
+                        "downloads_dir_ok": dl_dir_ok,
+                        "downloads_dir_err": dl_dir_err,
+                        "upload_ok": upload_ok,
+                        "upload_mb_per_s": (up_mbps * 100.0).round() / 100.0,
+                        "download_ok": download_ok,
+                        "download_mb_per_s": (dn_mbps * 100.0).round() / 100.0,
+                        "byte_exact_match": hash_match,
+                        "error": xfer_err,
+                        "passed": passed,
+                    })
+                }
+                Err(e) => serde_json::json!({
+                    "stage_id": "S11_file_transfer_e2e",
+                    "stage_name": "文件传输全链路(列目录/上传/下载/校验)",
+                    "error": format!("bulk_conn_failed: {e}"),
+                    "passed": false,
+                }),
+            };
+            let ok = s11_res.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
+            qlink_media::diagnostics::dev_telemetry().emit(
+                if ok { "INFO" } else { "ERROR" },
+                "CONNECTED",
+                "autotest.stage",
+                "stage_end",
+                if ok { "ok" } else { "err" },
+                t0.elapsed().as_millis() as u64,
+                &run_id,
+                &sid,
+                &s11_res.to_string(),
+            );
+            stage_reports.push(s11_res);
+        }
+
+        // S12: Real Remote Terminal (ConPTY attach, echo verify, resize, cleanup remote probe file)
+        if !cancel_flag.load(Ordering::Acquire) {
+            update_status(12, "S12_remote_terminal_pty", "远程终端ConPTY指令与清理回环", true, None);
+            let t0 = Instant::now();
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "INFO", "CONNECTED", "autotest.stage", "stage_start", "ok", 0, &run_id, &sid,
+                r#"{"idx":12,"stage_id":"S12_remote_terminal_pty","stage_name":"远程终端ConPTY指令与清理回环"}"#,
+            );
+            let s12_res: serde_json::Value = match &bulk_conn_res {
+                Ok((conn, mode)) => {
+                    let pty_sid = format!("at-pty-{}", &run_id[run_id.len().saturating_sub(6)..]);
+                    match tokio::time::timeout(
+                        Duration::from_secs(8),
+                        qlink_tools::terminal::RemoteTerminalClient::attach(conn, &pty_sid, 100, 30, None),
+                    )
+                    .await
+                    {
+                        Ok(Ok(mut term)) => {
+                            let del_cmd = if let Some(ref rp) = uploaded_remote_path {
+                                format!("del /f /q \"{rp}\" 2>nul & echo QLINK_PTY_OK\r\n")
+                            } else {
+                                "echo QLINK_PTY_OK\r\n".to_string()
+                            };
+                            let write_ok = term.write_input(del_cmd.as_bytes()).await.is_ok();
+                            let resize_ok = term.resize(120, 36).await.is_ok();
+                            let mut matched = false;
+                            let mut collected = String::new();
+                            let dl = Instant::now() + Duration::from_secs(6);
+                            while Instant::now() < dl && !matched {
+                                let rem = dl.saturating_duration_since(Instant::now());
+                                match tokio::time::timeout(rem, term.recv_event()).await {
+                                    Ok(Ok(Some(qlink_tools::terminal::TerminalEvent::Output(b))))
+                                    | Ok(Ok(Some(qlink_tools::terminal::TerminalEvent::Scrollback(b)))) => {
+                                        collected.push_str(&String::from_utf8_lossy(&b));
+                                        if collected.contains("QLINK_PTY_OK") {
+                                            matched = true;
+                                        }
+                                    }
+                                    Ok(Ok(Some(qlink_tools::terminal::TerminalEvent::Error(e)))) => {
+                                        collected.push_str(&format!(" ERR:{e}"));
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            let _ = term.detach().await;
+                            serde_json::json!({
+                                "stage_id": "S12_remote_terminal_pty",
+                                "stage_name": "远程终端ConPTY指令与清理回环",
+                                "bulk_mode": mode,
+                                "write_ok": write_ok,
+                                "resize_ok": resize_ok,
+                                "echo_matched": matched,
+                                "output_len": collected.len(),
+                                "passed": write_ok && resize_ok && matched,
+                            })
+                        }
+                        Ok(Err(e)) => serde_json::json!({
+                            "stage_id": "S12_remote_terminal_pty",
+                            "stage_name": "远程终端ConPTY指令与清理回环",
+                            "error": e.to_string(),
+                            "passed": false,
+                        }),
+                        Err(_) => serde_json::json!({
+                            "stage_id": "S12_remote_terminal_pty",
+                            "stage_name": "远程终端ConPTY指令与清理回环",
+                            "error": "pty attach timeout",
+                            "passed": false,
+                        }),
+                    }
+                }
+                Err(e) => serde_json::json!({
+                    "stage_id": "S12_remote_terminal_pty",
+                    "stage_name": "远程终端ConPTY指令与清理回环",
+                    "error": format!("bulk_conn_failed: {e}"),
+                    "passed": false,
+                }),
+            };
+            let ok = s12_res.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
+            qlink_media::diagnostics::dev_telemetry().emit(
+                if ok { "INFO" } else { "ERROR" },
+                "CONNECTED",
+                "autotest.stage",
+                "stage_end",
+                if ok { "ok" } else { "err" },
+                t0.elapsed().as_millis() as u64,
+                &run_id,
+                &sid,
+                &s12_res.to_string(),
+            );
+            stage_reports.push(s12_res);
+        }
+
+        if let Some(bs) = autotest_bulk_session.take() {
+            bs.close();
+        }
+
+        // S13: Privacy Screen safe roundtrip
+        if !cancel_flag.load(Ordering::Acquire) {
+            update_status(13, "S13_privacy_screen", "隐私屏安全开关回环", true, None);
+            let t0 = Instant::now();
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "INFO", "CONNECTED", "autotest.stage", "stage_start", "ok", 0, &run_id, &sid,
+                r#"{"idx":13,"stage_id":"S13_privacy_screen","stage_name":"隐私屏安全开关回环"}"#,
+            );
+            let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
+                action: 2, // SetPrivacyScreen
+                enabled: true,
+                arg: String::new(),
+            }));
+            let mut s13 = sample_window(3, false, &cancel_flag, &motion, &latest_snap).await;
+            let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
+                action: 2,
+                enabled: false,
+                arg: String::new(),
+            }));
+            s13.extend(sample_window(2, false, &cancel_flag, &motion, &latest_snap).await);
+            let rep = summarize_autotest_stage("S13_privacy_screen", "隐私屏安全开关回环", &s13, serde_json::json!({"privacy_screen":true}));
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "INFO", "CONNECTED", "autotest.stage", "stage_end", "ok",
+                t0.elapsed().as_millis() as u64, &run_id, &sid, &rep.to_string(),
+            );
+            stage_reports.push(rep);
+        }
+
+        // S14: Final Auto-Quality stability soak
+        run_stage!(14, "S14_stability_soak", "恢复自动画质稳定性观察", 10, true, serde_json::json!({"mode":"auto","fps":60}), {
             send_intent(0, 0, 60);
         });
 
@@ -2109,6 +2527,11 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
         let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
             action: 3,
             enabled: false,
+            arg: String::new(),
+        }));
+        let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
+            action: 14,
+            enabled: true,
             arg: String::new(),
         }));
         send_intent(0, 0, 60);
@@ -2141,7 +2564,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
         update_status(
             TOTAL_STAGES,
             "DONE",
-            if cancelled { "已手动停止" } else { "全功能自测完成" },
+            if cancelled { "已手动停止" } else { "14项全功能自测完成" },
             false,
             Some(suite_summary),
         );
@@ -2526,6 +2949,7 @@ pub unsafe extern "C" fn qlink_client_file_list(
     };
     let path = read_c_str(remote_path).unwrap_or_default();
 
+    let t0 = Instant::now();
     let res = client.rt.block_on(async {
         let conn = resolve_file_conn(client, &hub, &target, force_relay).await?;
         let listed = tokio::time::timeout(
@@ -2556,9 +2980,22 @@ pub unsafe extern "C" fn qlink_client_file_list(
     });
 
     match res {
-        Ok(json) => write_c_buf(out_buf, out_cap, &json),
+        Ok(json) => {
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "INFO", "CONNECTED", "feature.file", "file_list", "ok",
+                t0.elapsed().as_millis() as u64, "", "",
+                &serde_json::json!({ "path": path, "bytes": json.len() }).to_string(),
+            );
+            write_c_buf(out_buf, out_cap, &json)
+        }
         Err(e) => {
-            write_c_buf(out_buf, out_cap, &e.to_string());
+            let msg = e.to_string();
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "ERROR", "CONNECTED", "feature.file", "file_list", "err",
+                t0.elapsed().as_millis() as u64, "", "",
+                &serde_json::json!({ "path": path, "error": msg }).to_string(),
+            );
+            write_c_buf(out_buf, out_cap, &msg);
             -4
         }
     }
@@ -2598,6 +3035,7 @@ pub unsafe extern "C" fn qlink_client_file_download(
         return -1;
     };
 
+    let t0 = Instant::now();
     let res = client.rt.block_on(async {
         let conn = resolve_file_conn(client, &hub, &target, force_relay).await?;
         let report = match qlink_tools::file_transfer::download_file_resumable(
@@ -2621,9 +3059,22 @@ pub unsafe extern "C" fn qlink_client_file_download(
     });
 
     match res {
-        Ok(total) => total as i64,
+        Ok(total) => {
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "INFO", "CONNECTED", "feature.file", "file_download", "ok",
+                t0.elapsed().as_millis() as u64, "", "",
+                &serde_json::json!({ "bytes": total }).to_string(),
+            );
+            total as i64
+        }
         Err(e) => {
-            write_c_buf(err_buf, err_cap, &e.to_string());
+            let msg = e.to_string();
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "ERROR", "CONNECTED", "feature.file", "file_download", "err",
+                t0.elapsed().as_millis() as u64, "", "",
+                &serde_json::json!({ "error": msg }).to_string(),
+            );
+            write_c_buf(err_buf, err_cap, &msg);
             -1
         }
     }
@@ -2680,6 +3131,7 @@ pub unsafe extern "C" fn qlink_client_file_upload(
                     .unwrap_or(Duration::ZERO)
             }) as qlink_tools::BulkPaceFn)
         });
+    let t0 = Instant::now();
     let res = client.rt.block_on(async {
         let conn = resolve_file_conn(client, &hub, &target, force_relay).await?;
         let report = match qlink_tools::file_transfer::upload_file_resumable_paced(
@@ -2703,9 +3155,22 @@ pub unsafe extern "C" fn qlink_client_file_upload(
     });
 
     match res {
-        Ok(total) => total as i64,
+        Ok(total) => {
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "INFO", "CONNECTED", "feature.file", "file_upload", "ok",
+                t0.elapsed().as_millis() as u64, "", "",
+                &serde_json::json!({ "bytes": total }).to_string(),
+            );
+            total as i64
+        }
         Err(e) => {
-            write_c_buf(err_buf, err_cap, &e.to_string());
+            let msg = e.to_string();
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "ERROR", "CONNECTED", "feature.file", "file_upload", "err",
+                t0.elapsed().as_millis() as u64, "", "",
+                &serde_json::json!({ "error": msg }).to_string(),
+            );
+            write_c_buf(err_buf, err_cap, &msg);
             -1
         }
     }

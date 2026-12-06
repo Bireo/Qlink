@@ -27,7 +27,7 @@ const CLEAN_RTT_MS: f64 = 90.0;
 /// Proactive bufferbloat guard: react once queuing delay exceeds +35ms over base RTT
 /// (instead of letting cross-network P2P inflate from 25ms -> 80..250ms before reacting!).
 const CONGESTION_QUEUE_MS: f64 = 35.0;
-const CLEAN_QUEUE_MS: f64 = 18.0;
+const CLEAN_QUEUE_MS: f64 = 30.0;
 const RTT_CONFIRMATIONS: u8 = 2;
 /// Periodically refresh base RTT baseline every 45s so a path/route change never sticks to a stale floor.
 const BASE_RTT_REFRESH: Duration = Duration::from_secs(45);

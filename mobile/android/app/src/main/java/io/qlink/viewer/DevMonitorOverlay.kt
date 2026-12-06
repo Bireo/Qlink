@@ -80,7 +80,7 @@ fun DevMonitorOverlay(
                 val runningNow = atObj.optBoolean("running", false)
                 val pctNow = atObj.optInt("progress_pct", 0)
                 val idxNow = atObj.optInt("stage_idx", 0)
-                val totalNow = atObj.optInt("stage_total", 10)
+                val totalNow = atObj.optInt("stage_total", 14)
                 val nameNow = atObj.optString("stage_name", "")
                 val runIdNow = atObj.optString("run_id", "")
                 val wasRunning = autoTestRunning
@@ -245,7 +245,7 @@ fun DevMonitorOverlay(
                             when (rc) {
                                 0 -> {
                                     autoTestRunning = true
-                                    onToast("已启动 10 阶段全功能自动测试（全程自动记录日志，无需手动打点）")
+                                    onToast("已启动 14 阶段全功能自动测试（画质/延迟/文件传输/终端/批注/隐私屏，全程全量日志）")
                                 }
                                 -1 -> onToast("请先连接一台电脑后再启动全功能自测")
                                 else -> onToast("自测已在运行中")

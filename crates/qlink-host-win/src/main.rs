@@ -1235,9 +1235,16 @@ async fn serve_peer(
     };
 
     // S1 authoritative capability evaluation (Host-local policy, fail-closed on rollback / unbound file conn).
+    // Same-account owner devices authenticated by Hub + pinned Ed25519 may open standalone file/tool
+    // sessions directly (e.g. mobile "文件" tab or desktop file transfer without remote desktop open);
+    // third-party non-same-account unbound file connections remain fail-closed rejected.
+    let mut effective_policy = local_policy.clone();
+    if peer.same_account && tools_only {
+        effective_policy.allow_standalone_file_only = true;
+    }
     let initial_assigned_role = qlink_proto::control::SessionRole::try_from(initial_role_update.role)
         .unwrap_or(qlink_proto::control::SessionRole::Viewer);
-    let initial_grant = match local_policy.evaluate_session_grant(
+    let initial_grant = match effective_policy.evaluate_session_grant(
         initial_assigned_role,
         tools_only,
         bound_primary.is_some(),
@@ -1246,6 +1253,24 @@ async fn serve_peer(
     ) {
         Ok(g) => g,
         Err(reject) => {
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "ERROR",
+                "CONNECTING",
+                "security.policy",
+                "s1_policy_reject",
+                "err",
+                0,
+                "",
+                &peer.session_id,
+                &serde_json::json!({
+                    "viewer": peer.viewer_device_id,
+                    "tools_only": tools_only,
+                    "same_account": peer.same_account,
+                    "bound_primary": bound_primary.is_some(),
+                    "reason": reject.message(),
+                })
+                .to_string(),
+            );
             qlink_media::diagnostics::record_diag(
                 qlink_media::diagnostics::DiagCategory::Capability,
                 "s1_policy_reject",
@@ -1312,12 +1337,15 @@ async fn serve_peer(
             owned.allow_file_transfer = true;
         }
         owned.session_perms = Some(session_perms.clone());
-        // v2.0 (§4.3): Strictly reject bulk tool streams (`0x01/0x02/0x03`) on `qlink/2` interactive
-        // connections by default so bulk traffic is isolated to `qlink-bulk/2`.
+        // v2.0 (§4.3): Prefer isolated `qlink-bulk/2`, while allowing graceful fallback onto the
+        // active `qlink/2` session for same-account owners when carrier 5G/CGNAT blocks a second
+        // parallel P2P socket (still protected by lowest -10 stream priority + LinkCoordinator pacer).
+        // Strict rejection can still be enforced via `QLINK_STRICT_REJECT_BULK_ON_INTERACTIVE=1`.
         owned.reject_bulk_on_interactive = !tools_only
-            && !std::env::var("QLINK_ALLOW_LEGACY_BULK_ON_INTERACTIVE")
-                .ok()
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            && (!peer.same_account
+                || std::env::var("QLINK_STRICT_REJECT_BULK_ON_INTERACTIVE")
+                    .ok()
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")));
         owned.bulk_pacer = Some(Arc::new(move |chunk_bytes: usize| {
             bulk_pacer_coord
                 .lock()
@@ -2930,13 +2958,14 @@ async fn serve_peer(
                         } else {
                             viewer_dl_loss.max(t.fec_unrecoverable_percent)
                         };
-                        // If FEC recovered 100% of shards (fec_unrec==0), RTT is flat (<+25ms over base),
-                        // and downlink loss is minor (<5%), keep effective congestion loss under Governor's
-                        // backoff threshold so cellular 1-packet jitter never traps bitrate at 1 Mbps!
+                        // If FEC recovered 100% of shards (fec_unrec==0), RTT is flat (<+40ms over base
+                        // to tolerate normal 5G cellular jitter), and downlink loss is minor (<6%), keep
+                        // effective congestion loss under Governor's backoff threshold so wireless shimmer
+                        // never traps bitrate at 1 Mbps!
                         let rtt_queue_ms = (host_rtt_ms - host_dl_base_rtt_ms).max(0.0);
                         let v2_transport_loss = if t.fec_unrecoverable_frames == 0
-                            && raw_dl_loss < 5.0
-                            && rtt_queue_ms < 25.0
+                            && raw_dl_loss < 6.0
+                            && rtt_queue_ms < 40.0
                         {
                             raw_dl_loss.min(0.8)
                         } else {
@@ -3102,8 +3131,9 @@ async fn serve_peer(
                             let clamped = kbps.clamp(1_000, br_cap.max(1_000));
                             let allow_manual_adapt = !is_auto_q
                                 && ((clamped < cur_br
-                                    && (v2_transport_loss >= 5.0
-                                        || effective_rtt_ms >= 180.0
+                                    && (t.fec_unrecoverable_frames >= 2
+                                        || raw_dl_loss >= 10.0
+                                        || effective_rtt_ms >= 220.0
                                         || peer.path.route.is_relay()))
                                     || (clamped > cur_br && cur_br < br_cap));
                             if is_auto_q || allow_manual_adapt {

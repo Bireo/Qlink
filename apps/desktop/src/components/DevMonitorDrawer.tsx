@@ -258,7 +258,11 @@ export const DevMonitorDrawer: React.FC<DevMonitorDrawerProps> = ({
         <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
           <span>{title}</span>
           <span style={{ color: snap ? "#34d399" : "#94a3b8" }}>
-            {snap ? `${String(d.route || "连接中")} · SID:${(snap.session_id || "").slice(0, 8)}` : "未连接 / 无实时流"}
+            {snap
+              ? `${String(d.route || "连接中")} · SID:${(snap.session_id || "").slice(0, 8)}`
+              : hostSnap && title.includes("控制端")
+                ? "本机当前为被控端（手机端控制指标请看手机 DEV 浮窗）"
+                : "未连接 / 无实时流"}
           </span>
         </div>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 6, fontSize: 11 }}>
@@ -401,7 +405,7 @@ export const DevMonitorDrawer: React.FC<DevMonitorDrawerProps> = ({
             {tab === "dashboard" && (
               <>
                 {renderMetricGrid("被控端 Host 实时快照（5Hz 全量五段延迟）", hostSnap)}
-                {renderMetricGrid("控制端 Viewer 实时快照（1Hz）", viewerSnap)}
+                {renderMetricGrid("本机作为控制端快照（PC控其他PC时显示）", viewerSnap)}
                 <div style={{ display: "flex", alignItems: "center", gap: 8, margin: "8px 0" }}>
                   <button
                     type="button"
