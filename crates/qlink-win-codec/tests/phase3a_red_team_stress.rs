@@ -260,6 +260,7 @@ fn run_codec_e2e_stress(codec: VideoCodecKind, w: u32, h: u32, frames: u32) -> (
                     cap_delta_10us: 8,
                     enc_delta_10us: 350,
                     send_ts_ms_low: (i * 16) as u16,
+                    session_clock_us: (i as u32) * 16_000,
                 },
                 0.0,
             )

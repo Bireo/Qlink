@@ -54,6 +54,7 @@ pub struct FrameTelemetryV2 {
     pub cap_delta_10us: u16,
     pub enc_delta_10us: u16,
     pub send_ts_ms_low: u16,
+    pub session_clock_us: u32,
 }
 
 /// Computes `(data_shards, parity_shards, shard_len)` for a frame using default `MAX_SHARD_PAYLOAD`.
@@ -184,6 +185,7 @@ pub fn encode_frame_v2_with_mtu(
             cap_delta_10us: v2.cap_delta_10us,
             enc_delta_10us: v2.enc_delta_10us,
             send_ts_ms_low: v2.send_ts_ms_low,
+            session_clock_us: v2.session_clock_us,
         };
         out.push(header.encode_auto(shard));
     }
@@ -205,6 +207,7 @@ pub struct ReconstructedFrame {
     pub cap_delta_10us: u16,
     pub enc_delta_10us: u16,
     pub send_ts_ms_low: u16,
+    pub session_clock_us: u32,
     /// Span from first shard arrival to frame completion (FEC reassembly + pacing time).
     pub fec_span_ms: f32,
 }
@@ -719,6 +722,7 @@ impl FecDecoder {
                     cap_delta_10us: assembly.meta.cap_delta_10us,
                     enc_delta_10us: assembly.meta.enc_delta_10us,
                     send_ts_ms_low: assembly.meta.send_ts_ms_low,
+                    session_clock_us: assembly.meta.session_clock_us,
                     fec_span_ms,
                 },
                 0,
@@ -756,6 +760,7 @@ impl FecDecoder {
                 cap_delta_10us: assembly.meta.cap_delta_10us,
                 enc_delta_10us: assembly.meta.enc_delta_10us,
                 send_ts_ms_low: assembly.meta.send_ts_ms_low,
+                session_clock_us: assembly.meta.session_clock_us,
                 fec_span_ms,
             },
             missing_data,

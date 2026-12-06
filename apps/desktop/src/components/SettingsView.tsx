@@ -2573,6 +2573,65 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               </div>
 
+              {prefs.clipboard && (
+                <>
+                  <div className="set-item">
+                    <div className="set-item-left">
+                      <span className="set-icon">
+                        <ClipboardCheck size={18} />
+                      </span>
+                      <div className="set-meta">
+                        <div className="set-title">剪贴板同步方向</div>
+                        <div className="set-sub">按需隔离双向、仅发送或仅接收文本同步</div>
+                      </div>
+                    </div>
+                    <div className="set-item-right">
+                      <div className="chip-group">
+                        {(
+                          [
+                            { id: "bidirectional", label: "双向" },
+                            { id: "send_only", label: "仅发送" },
+                            { id: "receive_only", label: "仅接收" },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            className={`chip-btn ${prefs.clipboardDirection === opt.id ? "active" : ""}`}
+                            onClick={() => void onUpdatePrefs({ clipboardDirection: opt.id }, true)}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="set-item">
+                    <div className="set-item-left">
+                      <span className="set-icon">
+                        <ShieldCheck size={18} />
+                      </span>
+                      <div className="set-meta">
+                        <div className="set-title">拦截敏感凭据剪贴板</div>
+                        <div className="set-sub">自动拦截私钥、JWT、API Key 等高风险文本跨设备同步</div>
+                      </div>
+                    </div>
+                    <div className="set-item-right">
+                      <span className="switch-state">{prefs.clipboardBlockSensitive ? "开" : "关"}</span>
+                      <button
+                        className={`switch ${prefs.clipboardBlockSensitive ? "on" : ""}`}
+                        onClick={() =>
+                          void onUpdatePrefs(
+                            { clipboardBlockSensitive: !prefs.clipboardBlockSensitive },
+                            true
+                          )
+                        }
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
+
               <div className="set-item">
                 <div className="set-item-left">
                   <span className="set-icon">

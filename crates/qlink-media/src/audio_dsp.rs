@@ -183,6 +183,195 @@ impl AudioDspBackend for Aec3NlmsBackend {
     }
 }
 
+/// 3-Band Subband Partitioned-Block AEC3-style Echo Canceller + Residual Echo Suppressor + NS + AGC (M3).
+/// Splits 48 kHz audio into Low/Mid/High bands with independent normalized adaptive filters and
+/// per-band ERLE residual suppression, staying strictly `< 2ms` per 10ms frame in pure Rust.
+pub struct SubbandAec3Backend {
+    lp1_ref: f32,
+    lp2_ref: f32,
+    lp1_mic: f32,
+    lp2_mic: f32,
+    bands: [BandFilter; 3],
+    ns_enabled: bool,
+    agc_enabled: bool,
+    agc_gain: f32,
+}
+
+struct BandFilter {
+    taps: usize,
+    weights: Vec<f32>,
+    ref_ring: Vec<f32>,
+    pos: usize,
+    ref_ema: f32,
+    err_ema: f32,
+    mic_ema: f32,
+}
+
+impl BandFilter {
+    fn new(taps: usize) -> Self {
+        Self {
+            taps,
+            weights: vec![0.0; taps],
+            ref_ring: vec![0.0; REF_RING_LEN],
+            pos: 0,
+            ref_ema: 0.0,
+            err_ema: 0.0,
+            mic_ema: 0.0,
+        }
+    }
+
+    #[inline]
+    fn push_ref(&mut self, x: f32) {
+        self.pos = (self.pos + 1) & REF_RING_MASK;
+        self.ref_ring[self.pos] = x;
+        self.ref_ema = self.ref_ema * 0.992 + x * x * 0.008;
+    }
+
+    #[inline]
+    fn cancel_at(&mut self, cur_pos: usize, mic: f32) -> f32 {
+        let mut echo = 0.0f32;
+        let mut norm = 1e-4f32;
+        let taps = self.taps;
+        let mut u_idx = cur_pos;
+        for k in 0..taps {
+            let x = self.ref_ring[u_idx];
+            echo += self.weights[k] * x;
+            norm += x * x;
+            u_idx = u_idx.wrapping_sub(1) & REF_RING_MASK;
+        }
+        let err = mic - echo;
+        self.mic_ema = self.mic_ema * 0.992 + mic * mic * 0.008;
+        self.err_ema = self.err_ema * 0.992 + err * err * 0.008;
+
+        // Geigel-style double-talk guard: only adapt when far-end energy dominates or tracks near-end.
+        let double_talk = self.mic_ema > self.ref_ema * 2.5 + 0.002;
+        if !double_talk && self.ref_ema > 1e-6 {
+            let step = 0.55 / norm;
+            let mut u_idx = cur_pos;
+            for k in 0..taps {
+                self.weights[k] = (self.weights[k] + step * err * self.ref_ring[u_idx]).clamp(-4.0, 4.0);
+                u_idx = u_idx.wrapping_sub(1) & REF_RING_MASK;
+            }
+        }
+        // Residual echo suppressor when far-end is active and near-end isn't speaking.
+        let res_gain = if !double_talk && self.ref_ema > 1e-4 {
+            let erle = (self.mic_ema / (self.err_ema + 1e-7)).clamp(1.0, 16.0);
+            if erle > 1.8 {
+                (1.0 / erle.sqrt()).clamp(0.18, 1.0)
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+        err * res_gain
+    }
+
+    fn reset(&mut self) {
+        self.weights.fill(0.0);
+        self.ref_ring.fill(0.0);
+        self.pos = 0;
+        self.ref_ema = 0.0;
+        self.err_ema = 0.0;
+        self.mic_ema = 0.0;
+    }
+}
+
+impl SubbandAec3Backend {
+    pub fn new(ns_enabled: bool, agc_enabled: bool) -> Self {
+        Self {
+            lp1_ref: 0.0,
+            lp2_ref: 0.0,
+            lp1_mic: 0.0,
+            lp2_mic: 0.0,
+            bands: [
+                BandFilter::new(32), // Low band (0-1.5kHz)
+                BandFilter::new(32), // Mid band (1.5-6kHz)
+                BandFilter::new(16), // High band (6-24kHz)
+            ],
+            ns_enabled,
+            agc_enabled,
+            agc_gain: 1.0,
+        }
+    }
+
+    #[inline]
+    fn split3(x: f32, lp1: &mut f32, lp2: &mut f32) -> (f32, f32, f32) {
+        // Two 1-pole crossover filters at ~1.5kHz and ~6kHz for 48kHz PCM.
+        *lp1 += 0.18 * (x - *lp1);
+        *lp2 += 0.55 * (x - *lp2);
+        let low = *lp1;
+        let mid = *lp2 - *lp1;
+        let high = x - *lp2;
+        (low, mid, high)
+    }
+}
+
+impl AudioDspBackend for SubbandAec3Backend {
+    fn name(&self) -> &'static str {
+        "Subband-AEC3-48k"
+    }
+
+    fn feed_render_ref(&mut self, render_mono_48k: &[i16]) {
+        for &s in render_mono_48k {
+            let x = s as f32 / 32768.0;
+            let (lo, mid, hi) = Self::split3(x, &mut self.lp1_ref, &mut self.lp2_ref);
+            self.bands[0].push_ref(lo);
+            self.bands[1].push_ref(mid);
+            self.bands[2].push_ref(hi);
+        }
+    }
+
+    fn process_capture_mic(&mut self, mic_mono_48k: &mut [i16]) {
+        if mic_mono_48k.is_empty() {
+            return;
+        }
+        let n = mic_mono_48k.len();
+        let mut cur_pos = self.bands[0].pos;
+        if n <= (REF_RING_LEN - 32) {
+            cur_pos = cur_pos.wrapping_sub(n) & REF_RING_MASK;
+        }
+        let mut energy_sum = 0.0f32;
+        for sample in mic_mono_48k.iter_mut() {
+            cur_pos = (cur_pos + 1) & REF_RING_MASK;
+            let m = *sample as f32 / 32768.0;
+            let (lo, mid, hi) = Self::split3(m, &mut self.lp1_mic, &mut self.lp2_mic);
+            let out = self.bands[0].cancel_at(cur_pos, lo)
+                + self.bands[1].cancel_at(cur_pos, mid)
+                + self.bands[2].cancel_at(cur_pos, hi);
+            energy_sum += out * out;
+            *sample = (out * 32768.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        }
+        let rms = (energy_sum / mic_mono_48k.len().max(1) as f32).sqrt();
+        let ns_gain = if self.ns_enabled && rms < 0.0045 { 0.18 } else { 1.0 };
+        let total_gain = if self.agc_enabled && rms > 0.008 {
+            let desired = (0.14 / rms).clamp(0.5, 2.2);
+            self.agc_gain = self.agc_gain * 0.92 + desired * 0.08;
+            ns_gain * self.agc_gain
+        } else {
+            ns_gain
+        };
+        if (total_gain - 1.0).abs() > 0.01 {
+            for s in mic_mono_48k.iter_mut() {
+                *s = (*s as f32 * total_gain)
+                    .round()
+                    .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.lp1_ref = 0.0;
+        self.lp2_ref = 0.0;
+        self.lp1_mic = 0.0;
+        self.lp2_mic = 0.0;
+        for b in &mut self.bands {
+            b.reset();
+        }
+        self.agc_gain = 1.0;
+    }
+}
+
 enum DspCommand {
     RenderRef(Vec<i16>),
     ProcessMic(Vec<i16>),
@@ -360,5 +549,48 @@ mod tests {
             .recv_clean_mic_timeout(Duration::from_millis(500))
             .expect("isolated DSP thread must return processed frame");
         assert_eq!(clean.len(), DSP_FRAME_SAMPLES_48K);
+    }
+
+    #[test]
+    fn subband_aec3_cancels_synthetic_echo_within_budget() {
+        let mut aec = SubbandAec3Backend::new(false, false);
+        let delay = 6usize;
+        let total_frames = 80usize;
+        let mut ref_hist = vec![0i16; delay + total_frames * DSP_FRAME_SAMPLES_48K];
+        let mut state = 0xCAFE_BABEu32;
+        for s in &mut ref_hist[delay..] {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *s = (((state >> 16) as i16) / 3).clamp(-9000, 9000);
+        }
+        let t0 = Instant::now();
+        let mut init_pwr = 0.0f64;
+        let mut final_pwr = 0.0f64;
+        for f in 0..total_frames {
+            let off = delay + f * DSP_FRAME_SAMPLES_48K;
+            let far = &ref_hist[off..off + DSP_FRAME_SAMPLES_48K];
+            let mut mic = vec![0i16; DSP_FRAME_SAMPLES_48K];
+            for i in 0..DSP_FRAME_SAMPLES_48K {
+                mic[i] = (f32::from(ref_hist[off + i - delay]) * 0.65) as i16;
+            }
+            aec.feed_render_ref(far);
+            aec.process_capture_mic(&mut mic);
+            let pwr: f64 = mic.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>()
+                / DSP_FRAME_SAMPLES_48K as f64;
+            if f < 4 {
+                init_pwr += pwr / 4.0;
+            }
+            if f >= total_frames - 10 {
+                final_pwr += pwr / 10.0;
+            }
+        }
+        let erle_db = 10.0 * (init_pwr / final_pwr.max(1.0)).log10();
+        assert!(erle_db >= 10.0, "SubbandAec3 ERLE too low: {erle_db:.1} dB");
+        let per_frame = t0.elapsed() / total_frames as u32;
+        let budget = if cfg!(debug_assertions) {
+            Duration::from_millis(12)
+        } else {
+            Duration::from_millis(2)
+        };
+        assert!(per_frame < budget, "SubbandAec3 frame budget exceeded: {per_frame:?}");
     }
 }

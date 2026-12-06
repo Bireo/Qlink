@@ -486,6 +486,29 @@ impl VramInputRing {
         self.ready_cv.notify_all();
     }
 
+    /// Secondary Rendition (`Low`) zero-capture-thread consumer (Invariant I1/I2):
+    /// Copies the most recently published VRAM slot into `dst_tex` via one GPU `CopyResource`
+    /// (`< 0.3ms`) without disturbing `High`'s exclusive `direct_consumer` lease or spawning a
+    /// second DXGI capture thread!
+    pub fn snapshot_latest_to_texture(
+        &self,
+        dst_tex: &ID3D11Texture2D,
+    ) -> Option<(u64, CapturedSlotMeta)> {
+        let inner = self.inner.lock().unwrap();
+        if inner.shutdown {
+            return None;
+        }
+        let idx = inner.latest_slot.or(inner.last_valid_slot)?;
+        let src_tex = inner.slots[idx].tex.clone();
+        let meta = inner.slots[idx].meta.clone()?;
+        let seq = inner.stats.frames_produced;
+        drop(inner);
+        unsafe {
+            self.context.CopyResource(dst_tex, &src_tex);
+        }
+        Some((seq, meta))
+    }
+
     pub fn stats(&self) -> VramRingStats {
         self.inner.lock().unwrap().stats
     }

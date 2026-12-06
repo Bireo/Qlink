@@ -224,6 +224,7 @@ fn phase3b_rt1_native_nvenc_ull_hevc_2k_e2e_fec_dxva_and_sub_1ms_live_bitrate_st
                     cap_delta_10us: 10,
                     enc_delta_10us: 300,
                     send_ts_ms_low: (i * 16) as u16,
+                    session_clock_us: (i as u32) * 16_000,
                 },
                 0.0,
             )

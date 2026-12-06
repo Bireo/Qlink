@@ -26,6 +26,7 @@
         "fullscreen": false,
         "decorations": false,
         "shadow": false,
+        "visible": false,
         "backgroundColor": "#fafbfd"
       }
     ],

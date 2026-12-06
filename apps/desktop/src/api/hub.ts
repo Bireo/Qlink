@@ -159,6 +159,8 @@ export interface ViewerLaunchOptions {
   privacy_wallpaper?: string;
   mute_host?: boolean;
   no_clipboard?: boolean;
+  clipboard_dir?: string;
+  clipboard_block_sensitive?: boolean;
   view_only?: boolean;
   forwards?: string[];
   keymap_json?: string;
@@ -180,6 +182,8 @@ export interface HostLaunchOptions {
   privacy_wallpaper?: string;
   mute_host: boolean;
   clipboard: boolean;
+  clipboard_dir?: string;
+  clipboard_block_sensitive?: boolean;
   gamepad: boolean;
   software_encoder: boolean;
   file_transfer?: boolean;
@@ -399,6 +403,8 @@ export interface UpdatePlatformAsset {
 
 export interface UpdateManifest {
   version: string;
+  min_version?: string;
+  ed25519_sig?: string;
   notes?: string;
   mandatory?: boolean;
   windows?: UpdatePlatformAsset;
@@ -715,6 +721,13 @@ export async function hubMe(
   return apiFetch(hubHttp, "/api/auth/me", { method: "GET" }, token);
 }
 
+export async function hubRefreshToken(
+  hubHttp: string,
+  token: string
+): Promise<{ token: string; user: AccountUser }> {
+  return apiFetch(hubHttp, "/api/auth/refresh", { method: "POST" }, token);
+}
+
 export async function hubBindDevice(
   hubHttp: string,
   token: string,
@@ -858,6 +871,13 @@ export const native = {
   setAssistCode: (code: string) => invoke<string>("set_assist_code", { code }),
   getAutostart: () => invoke<boolean>("get_autostart"),
   setAutostart: (enabled: boolean) => invoke<void>("set_autostart", { enabled }),
+  saveAuthSession: (token: string, user: AccountUser, hubHttp?: string) =>
+    invoke<void>("save_auth_session", { token, user, hubHttp: hubHttp ?? null }),
+  loadAuthSession: () =>
+    invoke<{ token: string; user: AccountUser; hub_http?: string; saved_at_unix?: number } | null>(
+      "load_auth_session"
+    ),
+  clearAuthSession: () => invoke<void>("clear_auth_session"),
   setPreventSleep: (enabled: boolean) => invoke<boolean>("set_prevent_sleep", { enabled }),
   setCloseAction: (action: "quit" | "minimize") => invoke<void>("set_close_action", { action }),
   getDefaultDownloadDir: () => invoke<string>("get_default_download_dir"),
@@ -972,12 +992,24 @@ export const native = {
     }),
   getPendingUpdateTask: () => invoke<PendingUpdateTask | null>("get_pending_update_task"),
   cancelUpdaterAndRestoreMain: () => invoke<void>("cancel_updater_and_restore_main"),
-  commitAndLaunchUpdate: (fileName: string, expectedSha256?: string, dark?: boolean) =>
+  commitAndLaunchUpdate: (
+    fileName: string,
+    expectedSha256?: string,
+    dark?: boolean,
+    manifestVersion?: string,
+    manifestMinVersion?: string,
+    manifestSigHex?: string
+  ) =>
     invoke<void>("commit_and_launch_update", {
       fileName,
       expectedSha256: expectedSha256 || null,
       dark: typeof dark === "boolean" ? dark : null,
+      manifestVersion: manifestVersion || null,
+      manifestMinVersion: manifestMinVersion || null,
+      manifestSigHex: manifestSigHex || null,
     }),
+  getRollbackSlot: () => invoke<Record<string, unknown> | null>("get_rollback_slot"),
+  rollbackToPreviousVersion: () => invoke<string>("rollback_to_previous_version"),
   sendWol: (mac: string, hubWsUrl?: string, relayDeviceId?: string, proxyUrl?: string) =>
     invoke<void>("send_wol", {
       mac,

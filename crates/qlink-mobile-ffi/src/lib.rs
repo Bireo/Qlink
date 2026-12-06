@@ -218,6 +218,7 @@ struct ActiveSession {
     live_cb: Arc<Mutex<Option<QlinkCallbacks>>>,
     live_conn: Arc<Mutex<Option<quinn::Connection>>>,
     live_session_id: Arc<Mutex<Option<String>>>,
+    live_path_epoch: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicU64>>>>,
     link_coord: Arc<Mutex<qlink_media::link_coordinator::LinkCoordinator>>,
     task: tokio::task::JoinHandle<()>,
     tx_task: Option<tokio::task::JoinHandle<()>>,
@@ -225,6 +226,7 @@ struct ActiveSession {
 
 struct CachedFileSession {
     target_device_id: String,
+    bound_path_epoch: u64,
     session: ViewerSession,
 }
 
@@ -279,6 +281,8 @@ pub struct QlinkClient {
     allow_pure_relay: Arc<std::sync::atomic::AtomicBool>,
     video_caps: Arc<Mutex<MobileVideoCaps>>,
     thermal_level: Arc<std::sync::atomic::AtomicU32>,
+    /// 0 = SubbandAec3 software DSP, 1 = Native platform hardware DSP passthrough (iOS VoiceProcessingIO / Android AcousticEchoCanceler).
+    audio_dsp_mode: Arc<std::sync::atomic::AtomicU32>,
     file_cache: Arc<tokio::sync::Mutex<Option<CachedFileSession>>>,
     event_cb: Arc<std::sync::RwLock<Option<EventCallbackSlot>>>,
     active_pty: Mutex<Option<ActivePtySession>>,
@@ -431,6 +435,7 @@ pub unsafe extern "C" fn qlink_client_create(identity_path_utf8: *const c_char) 
         allow_pure_relay: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         video_caps: Arc::new(Mutex::new(MobileVideoCaps::default())),
         thermal_level: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        audio_dsp_mode: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         file_cache: Arc::new(tokio::sync::Mutex::new(None)),
         event_cb: Arc::new(std::sync::RwLock::new(None)),
         active_pty: Mutex::new(None),
@@ -604,6 +609,8 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
     let live_cb = Arc::new(Mutex::new(Some(callbacks)));
     let live_conn: Arc<Mutex<Option<quinn::Connection>>> = Arc::new(Mutex::new(None));
     let live_session_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let live_path_epoch: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicU64>>>> =
+        Arc::new(Mutex::new(None));
     let link_coord = Arc::new(Mutex::new(
         qlink_media::link_coordinator::LinkCoordinator::new(
             qlink_media::link_coordinator::RouteBudgetKind::DirectP2p,
@@ -613,6 +620,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
     let task_cb = live_cb.clone();
     let task_conn = live_conn.clone();
     let task_session_id = live_session_id.clone();
+    let task_path_epoch = live_path_epoch.clone();
     let task_link_coord = link_coord.clone();
     let task_event_cb = client.event_cb.clone();
     let task_assist_code = client.assist_code.clone();
@@ -690,6 +698,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             }
             if let Ok(mut g) = task_session_id.lock() {
                 *g = Some(session.session_id.clone());
+            }
+            if let Ok(mut g) = task_path_epoch.lock() {
+                *g = Some(session.path_epoch_handle());
             }
             let route = session.path.route;
             if let Ok(mut coord) = task_link_coord.lock() {
@@ -1253,6 +1264,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             live_cb,
             live_conn,
             live_session_id,
+            live_path_epoch,
             link_coord,
             task,
             tx_task: None,
@@ -1434,8 +1446,12 @@ pub unsafe extern "C" fn qlink_client_report_thermal_state(
     client
         .thermal_level
         .store(clamped, std::sync::atomic::Ordering::Release);
-    // Under Serious (2) or Critical (3) thermal pressure, automatically hint PowerSave mode!
+    // Under Serious (2) or Critical (3) thermal pressure, automatically hint PowerSave mode
+    // AND fall back audio DSP to native platform hardware AEC to save mobile CPU power!
     if clamped >= 2 {
+        client
+            .audio_dsp_mode
+            .store(1, std::sync::atomic::Ordering::Release);
         let cap_fps = if clamped >= 3 { 30 } else { 60 };
         try_send_cmd(
             client,
@@ -1448,6 +1464,20 @@ pub unsafe extern "C" fn qlink_client_report_thermal_state(
             }),
         );
     }
+}
+
+/// Selects mobile Audio DSP backend mode (`0 = SubbandAec3`, `1 = NativeHardwarePassthrough`).
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_set_audio_dsp_mode(
+    client: *mut QlinkClient,
+    mode: u32,
+) {
+    if client.is_null() {
+        return;
+    }
+    (&*client)
+        .audio_dsp_mode
+        .store(mode.min(1), std::sync::atomic::Ordering::Release);
 }
 
 #[no_mangle]
@@ -1589,8 +1619,8 @@ async fn resolve_file_conn(
     force_relay: bool,
 ) -> anyhow::Result<quinn::Connection> {
     let norm_target = canonical_device_id(target_device_id);
-    // Extract active primary session metadata (for Ed25519-signed `BindBulk` + fallback).
-    let (active_primary_sid, fallback_live_conn) = client
+    // Extract active primary session metadata (for Ed25519-signed `BindBulk`, path-migration sync & fallback).
+    let (active_primary_sid, active_path_epoch, fallback_live_conn) = client
         .active
         .lock()
         .ok()
@@ -1600,21 +1630,42 @@ async fn resolve_file_conn(
                 return None;
             }
             let sid = active.live_session_id.lock().ok().and_then(|g| g.clone());
+            let epoch = active
+                .live_path_epoch
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|a| a.load(std::sync::atomic::Ordering::Acquire)))
+                .unwrap_or(0);
             let conn = active
                 .live_conn
                 .lock()
                 .ok()
                 .and_then(|g| g.clone())
                 .filter(|c| c.close_reason().is_none());
-            Some((sid, conn))
+            Some((sid, epoch, conn))
         })
-        .unwrap_or((None, None));
+        .unwrap_or((None, 0, None));
 
     // 1. Reuse cached dedicated `qlink-bulk/2` (Cubic) file-transfer QUIC session if still alive
+    //    AND interactive path has NOT migrated (e.g. Relay -> P2P hot promotion rebuilds bulk on P2P!).
     let mut cache = client.file_cache.lock().await;
     if let Some(cached) = cache.as_ref() {
-        if cached.target_device_id == norm_target && cached.session.conn.close_reason().is_none() {
+        if cached.target_device_id == norm_target
+            && cached.session.conn.close_reason().is_none()
+            && cached.bound_path_epoch == active_path_epoch
+        {
             return Ok(cached.session.conn.clone());
+        } else if cached.target_device_id == norm_target
+            && cached.bound_path_epoch != active_path_epoch
+        {
+            tracing::info!(
+                old_epoch = cached.bound_path_epoch,
+                new_epoch = active_path_epoch,
+                "Interactive path migrated; smoothly rebuilding qlink-bulk/2 over promoted path"
+            );
+            if let Some(old) = cache.take() {
+                old.session.conn.close(0u32.into(), b"bulk path migration");
+            }
         }
     }
 
@@ -1718,6 +1769,7 @@ async fn resolve_file_conn(
     let conn = session.conn.clone();
     *cache = Some(CachedFileSession {
         target_device_id: norm_target,
+        bound_path_epoch: active_path_epoch,
         session,
     });
     Ok(conn)

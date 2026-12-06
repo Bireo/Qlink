@@ -28,8 +28,8 @@ import {
   concatBytes,
 } from "./proto";
 
-export const HUB_VERSION = "1.1.3";
-export const LATEST_CLIENT_VERSION = "1.1.3";
+export const HUB_VERSION = "2.0.0";
+export const LATEST_CLIENT_VERSION = "2.0.0";
 
 export interface Env extends GatewayEnv {
   QLINK_HUB: DurableObjectNamespace<QlinkHubDO>;

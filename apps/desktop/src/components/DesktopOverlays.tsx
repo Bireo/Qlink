@@ -1666,7 +1666,14 @@ export const StandaloneUpdaterApp: React.FC<{
       setStage("installing");
       setProgress(91);
       setStatusLine(`正在准备安装 Qlink v${manifest.version}...`);
-      await native.commitAndLaunchUpdate(fileName, asset.sha256, isDark);
+      await native.commitAndLaunchUpdate(
+        fileName,
+        asset.sha256,
+        isDark,
+        manifest.version,
+        manifest.min_version,
+        manifest.ed25519_sig
+      );
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e || "自动更新失败");
       setStage("error");

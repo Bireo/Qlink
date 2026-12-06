@@ -318,6 +318,132 @@ impl NetSqc {
     }
 }
 
+/// Sole control-variable owners per Blueprint Invariant I4 ("one variable, one writer").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ControlOwner {
+    EncodeSqc,
+    NetSqc,
+    LinkCoordinator,
+    IdrArbiter,
+    SessionRegistry,
+}
+
+/// Control variables tracked by [`DecisionRecorder`] for S0 conflict detection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ControlVariable {
+    BitrateKbps,
+    Resolution,
+    Fps,
+    QpBounds,
+    FecRatio,
+    BulkQuota,
+    IdrTrigger,
+    CapabilityEpoch,
+}
+
+/// S0 runtime conflict detector enforcing Blueprint Invariant I4: if two different owners write the
+/// same [`ControlVariable`] inside `conflict_window`, `conflicts()` increments immediately.
+#[derive(Debug)]
+pub struct DecisionRecorder {
+    conflict_window: Duration,
+    last_writes: std::collections::HashMap<ControlVariable, (ControlOwner, Instant)>,
+    conflict_count: u64,
+}
+
+impl Default for DecisionRecorder {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(2))
+    }
+}
+
+impl DecisionRecorder {
+    pub fn new(conflict_window: Duration) -> Self {
+        Self {
+            conflict_window,
+            last_writes: std::collections::HashMap::new(),
+            conflict_count: 0,
+        }
+    }
+
+    pub fn record(&mut self, owner: ControlOwner, var: ControlVariable, now: Instant) -> bool {
+        let mut conflicted = false;
+        if let Some((prev_owner, prev_at)) = self.last_writes.get(&var).copied() {
+            if prev_owner != owner && now.saturating_duration_since(prev_at) < self.conflict_window {
+                self.conflict_count = self.conflict_count.saturating_add(1);
+                conflicted = true;
+            }
+        }
+        self.last_writes.insert(var, (owner, now));
+        conflicted
+    }
+
+    pub fn conflicts(&self) -> u64 {
+        self.conflict_count
+    }
+}
+
+/// M4 Sole Encode-Plane Controller (`EncodeSqc`) owning `(width, height, fps, qp_min, qp_max)` for
+/// one Rendition based on primary `NetSqc` available bandwidth + `ContentProbe` + `QualityIntent`.
+#[derive(Debug)]
+pub struct EncodeSqc {
+    selector: crate::operating_point::OperatingPointSelector,
+    pub recorder: DecisionRecorder,
+}
+
+impl Default for EncodeSqc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EncodeSqc {
+    pub fn new() -> Self {
+        Self {
+            selector: crate::operating_point::OperatingPointSelector::new(),
+            recorder: DecisionRecorder::default(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_operating_point(
+        &mut self,
+        src_w: u32,
+        src_h: u32,
+        cfg_max_w: u32,
+        cfg_max_h: u32,
+        peer_max_w: u32,
+        peer_max_h: u32,
+        bitrate_kbps: u32,
+        target_fps: u32,
+        codec: qlink_proto::control::VideoCodec,
+        intent: qlink_proto::control::QualityIntentMode,
+        content: crate::operating_point::ContentClass,
+        auto_enabled: bool,
+        now: Instant,
+    ) -> crate::operating_point::OperatingPoint {
+        let op = self.selector.select(
+            src_w,
+            src_h,
+            cfg_max_w,
+            cfg_max_h,
+            peer_max_w,
+            peer_max_h,
+            bitrate_kbps,
+            target_fps,
+            codec,
+            intent,
+            content,
+            auto_enabled,
+            now,
+        );
+        self.recorder
+            .record(ControlOwner::EncodeSqc, ControlVariable::Resolution, now);
+        self.recorder
+            .record(ControlOwner::EncodeSqc, ControlVariable::QpBounds, now);
+        op
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,5 +493,25 @@ mod tests {
             d.fec_ratio,
             d.total_budget_kbps
         );
+    }
+
+    #[test]
+    fn decision_recorder_detects_multi_writer_conflict_and_allows_single_owner() {
+        let t0 = Instant::now();
+        let mut rec = DecisionRecorder::new(Duration::from_secs(2));
+        assert!(!rec.record(ControlOwner::EncodeSqc, ControlVariable::Resolution, t0));
+        assert!(!rec.record(
+            ControlOwner::EncodeSqc,
+            ControlVariable::Resolution,
+            t0 + Duration::from_millis(100),
+        ));
+        assert_eq!(rec.conflicts(), 0);
+        // Competing writer within conflict window must trip S0 conflict counter
+        assert!(rec.record(
+            ControlOwner::NetSqc,
+            ControlVariable::Resolution,
+            t0 + Duration::from_millis(200),
+        ));
+        assert_eq!(rec.conflicts(), 1);
     }
 }

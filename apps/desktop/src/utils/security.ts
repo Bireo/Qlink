@@ -465,6 +465,15 @@ export function loadSafePrefs(storageGet: (key: string) => string | null): Prefs
       qualityIntent: ["auto", "office_text", "gaming", "power_save"].includes(parsed.qualityIntent)
         ? parsed.qualityIntent
         : DEFAULT_PREFS.qualityIntent,
+      clipboardDirection: ["bidirectional", "send_only", "receive_only", "disabled"].includes(
+        parsed.clipboardDirection
+      )
+        ? parsed.clipboardDirection
+        : DEFAULT_PREFS.clipboardDirection,
+      clipboardBlockSensitive:
+        typeof parsed.clipboardBlockSensitive === "boolean"
+          ? parsed.clipboardBlockSensitive
+          : DEFAULT_PREFS.clipboardBlockSensitive,
       autoUpdate:
         storageGet("qlink_autoupdate_default_v2") === "1"
           ? typeof parsed.autoUpdate === "boolean"

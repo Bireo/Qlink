@@ -52,12 +52,13 @@ pub const FLAG_CURSOR_OMITTED: u8 = 0x20;
 /// `[18..22] frame_byte_len (u32 BE)`
 pub const VIDEO_SHARD_HEADER_LEN: usize = 22;
 
-/// Fixed 28-byte v2 header carried by `0x11` Video FEC shard datagrams:
+/// Fixed 32-byte v2 header carried by `0x11` Video FEC shard datagrams:
 /// `[0..22]` identical layout with `kind = 0x11` and extended `flags` (bits 2..5)
 /// `[22..24] cap_delta_10us (u16 BE)` — capture latency in 10us steps (`0..655.35ms`, zero 65.5ms overflow)
 /// `[24..26] enc_delta_10us (u16 BE)` — convert+encode latency in 10us steps (`0..655.35ms`)
 /// `[26..28] send_ts_ms_low (u16 BE)` — host monotonic send clock mod 65536ms (for skew-safe jitter filter)
-pub const VIDEO_SHARD_V2_HEADER_LEN: usize = 28;
+/// `[28..32] session_clock_us (u32 BE)` — host monotonic `SessionClock` microsecond timestamp for A/V lock
+pub const VIDEO_SHARD_V2_HEADER_LEN: usize = 32;
 
 /// Converts microseconds to saturating 10us steps (`0..=65535`, covering `0..655.35ms`).
 #[inline]
@@ -90,15 +91,17 @@ pub struct VideoShardHeader {
     pub enc_delta_10us: u16,
     /// Host monotonic send timestamp mod 65536ms.
     pub send_ts_ms_low: u16,
+    /// Host monotonic `SessionClock` microsecond timestamp (mod 2^32 us ≈ 71.5 min) for A/V sync.
+    pub session_clock_us: u32,
 }
 
 impl VideoShardHeader {
-    /// Encodes v2.0 28-byte `0x11` wire header (v1 `0x10` removed in v2.0 clean break).
+    /// Encodes v2.0 32-byte `0x11` wire header (v1 `0x10` removed in v2.0 clean break).
     pub fn encode(&self, payload: &[u8]) -> Bytes {
         self.encode_v2(payload)
     }
 
-    /// Encodes 28-byte `0x11` v2 wire header with 10us segmented telemetry and full flag byte.
+    /// Encodes 32-byte `0x11` v2 wire header with 10us segmented telemetry, full flag byte, and `session_clock_us`.
     pub fn encode_v2(&self, payload: &[u8]) -> Bytes {
         let mut buf = BytesMut::with_capacity(VIDEO_SHARD_V2_HEADER_LEN + payload.len());
         buf.put_u8(MEDIA_VIDEO_SHARD_V2);
@@ -114,6 +117,7 @@ impl VideoShardHeader {
         buf.put_u16(self.cap_delta_10us);
         buf.put_u16(self.enc_delta_10us);
         buf.put_u16(self.send_ts_ms_low);
+        buf.put_u32(self.session_clock_us);
         buf.put_slice(payload);
         buf.freeze()
     }
@@ -140,6 +144,7 @@ impl VideoShardHeader {
         let cap_delta_10us = data.get_u16();
         let enc_delta_10us = data.get_u16();
         let send_ts_ms_low = data.get_u16();
+        let session_clock_us = data.get_u32();
         Some((
             Self {
                 codec,
@@ -155,6 +160,7 @@ impl VideoShardHeader {
                 cap_delta_10us,
                 enc_delta_10us,
                 send_ts_ms_low,
+                session_clock_us,
             },
             data,
         ))
@@ -562,6 +568,7 @@ mod tests {
             cap_delta_10us: cap_120ms,
             enc_delta_10us: enc_250ms,
             send_ts_ms_low: 65531,
+            session_clock_us: 1_234_567,
         };
         let wire_v2 = h_v2.encode_v2(b"wxyz");
         assert_eq!(wire_v2.len(), VIDEO_SHARD_V2_HEADER_LEN + 4);
@@ -573,6 +580,7 @@ mod tests {
         assert_eq!(dec_v2.cap_delta_10us, 12034);
         assert_eq!(dec_v2.enc_delta_10us, 25000);
         assert_eq!(dec_v2.send_ts_ms_low, 65531);
+        assert_eq!(dec_v2.session_clock_us, 1_234_567);
         assert!((steps_10us_to_ms(dec_v2.cap_delta_10us) - 120.34).abs() < 0.02);
         assert_eq!(&pl_v2[..], b"wxyz");
 

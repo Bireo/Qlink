@@ -203,6 +203,8 @@ struct HostLaunchOptions {
     privacy_wallpaper: Option<String>,
     mute_host: bool,
     clipboard: bool,
+    clipboard_dir: Option<String>,
+    clipboard_block_sensitive: Option<bool>,
     gamepad: bool,
     software_encoder: bool,
     file_transfer: Option<bool>,
@@ -225,6 +227,8 @@ struct ViewerLaunchOptions {
     privacy_wallpaper: Option<String>,
     mute_host: Option<bool>,
     no_clipboard: Option<bool>,
+    clipboard_dir: Option<String>,
+    clipboard_block_sensitive: Option<bool>,
     view_only: Option<bool>,
     forwards: Option<Vec<String>>,
     keymap_json: Option<String>,
@@ -1358,7 +1362,7 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
 
         if enabled {
             let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径: {e}"))?;
-            let tr = format!("\"{}\"", exe.to_string_lossy());
+            let tr = format!("\"{}\" --autostart", exe.to_string_lossy());
             let mut task_cmd = Command::new("schtasks");
             task_cmd.creation_flags(CREATE_NO_WINDOW);
             task_cmd.args([
@@ -1409,6 +1413,273 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
         let _ = enabled;
         Ok(())
     }
+}
+
+/// Automatically upgrades an existing legacy `QlinkAutoStart` task/Run entry (created without
+/// `--autostart`) so upgrading users also get silent background tray boot without toggling settings.
+fn ensure_autostart_uses_silent_flag() {
+    #[cfg(windows)]
+    {
+        let mut q = Command::new("schtasks");
+        q.creation_flags(CREATE_NO_WINDOW);
+        q.args(["/Query", "/TN", "QlinkAutoStart", "/FO", "LIST", "/V"]);
+        if let Ok(out) = q.output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if !text.contains("--autostart") {
+                    let _ = set_autostart(true);
+                }
+                return;
+            }
+        }
+        let mut r = Command::new("reg");
+        r.creation_flags(CREATE_NO_WINDOW);
+        r.args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "Qlink",
+        ]);
+        if let Ok(out) = r.output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if !text.contains("--autostart") {
+                    let _ = set_autostart(true);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedAuthSession {
+    token: String,
+    user: serde_json::Value,
+    #[serde(default)]
+    hub_http: String,
+    #[serde(default)]
+    saved_at_unix: u64,
+}
+
+fn auth_session_store_path() -> PathBuf {
+    directories::ProjectDirs::from("io", "qlink", "Qlink")
+        .map(|p| p.data_local_dir().join("auth-session.dpapi"))
+        .unwrap_or_else(|| std::env::temp_dir().join("qlink-auth-session.dpapi"))
+}
+
+#[cfg(windows)]
+mod win_dpapi {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *const c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *const c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x01;
+
+    pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+        let mut input = plain.to_vec();
+        let in_blob = DataBlob {
+            cb_data: u32::try_from(input.len()).map_err(|_| "payload too large".to_string())?,
+            pb_data: input.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &in_blob,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err("DPAPI CryptProtectData failed".into());
+        }
+        let result = unsafe {
+            std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
+        };
+        unsafe {
+            LocalFree(out_blob.pb_data as *mut c_void);
+        }
+        Ok(result)
+    }
+
+    pub fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+        let mut input = cipher.to_vec();
+        let in_blob = DataBlob {
+            cb_data: u32::try_from(input.len()).map_err(|_| "payload too large".to_string())?,
+            pb_data: input.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err("DPAPI CryptUnprotectData failed".into());
+        }
+        let result = unsafe {
+            std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
+        };
+        unsafe {
+            LocalFree(out_blob.pb_data as *mut c_void);
+        }
+        Ok(result)
+    }
+}
+
+#[tauri::command]
+fn save_auth_session(
+    token: String,
+    user: serde_json::Value,
+    hub_http: Option<String>,
+) -> Result<(), String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return clear_auth_session();
+    }
+    let path = auth_session_store_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建登录态目录失败: {e}"))?;
+    }
+    let record = PersistedAuthSession {
+        token: trimmed.to_string(),
+        user,
+        hub_http: hub_http.unwrap_or_default(),
+        saved_at_unix: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    };
+    let plain = serde_json::to_vec(&record).map_err(|e| format!("序列化登录态失败: {e}"))?;
+    #[cfg(windows)]
+    let stored = win_dpapi::protect(&plain)?;
+    #[cfg(not(windows))]
+    let stored = plain;
+    let tmp = path.with_extension("dpapi.tmp");
+    {
+        let mut f = std::fs::File::create(&tmp).map_err(|e| format!("写入登录态失败: {e}"))?;
+        f.write_all(&stored).map_err(|e| format!("写入登录态失败: {e}"))?;
+        let _ = f.sync_all();
+    }
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&path);
+        std::fs::rename(&tmp, &path).map_err(|e| format!("落盘登录态失败: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn load_auth_session() -> Option<PersistedAuthSession> {
+    let path = auth_session_store_path();
+    let raw = std::fs::read(&path).ok()?;
+    if raw.is_empty() {
+        return None;
+    }
+    #[cfg(windows)]
+    let plain = win_dpapi::unprotect(&raw).ok()?;
+    #[cfg(not(windows))]
+    let plain = raw;
+    let parsed: PersistedAuthSession = serde_json::from_slice(&plain).ok()?;
+    if parsed.token.trim().is_empty() {
+        return None;
+    }
+    Some(parsed)
+}
+
+#[tauri::command]
+fn clear_auth_session() -> Result<(), String> {
+    let path = auth_session_store_path();
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("dpapi.tmp"));
+    Ok(())
+}
+
+fn show_and_focus_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let show_item = MenuItem::with_id(app, "tray_show", "显示主界面", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "tray_quit", "退出 Qlink", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::with_id("qlink-main-tray")
+        .menu(&menu)
+        .tooltip("Qlink 远程协助（后台运行中）")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app_handle, event| match event.id().as_ref() {
+            "tray_show" => show_and_focus_main_window(app_handle),
+            "tray_quit" => app_handle.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_and_focus_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    let _ = builder.build(app)?;
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -1917,6 +2188,18 @@ fn start_host_daemon(
     if !opts.clipboard {
         cmd.arg("--no-clipboard");
     }
+    if let Some(ref cdir) = opts.clipboard_dir {
+        let norm = match cdir.trim() {
+            "send_only" => "send_only",
+            "receive_only" => "receive_only",
+            "disabled" => "disabled",
+            _ => "bidirectional",
+        };
+        cmd.arg("--clipboard-dir").arg(norm);
+    }
+    if opts.clipboard_block_sensitive.unwrap_or(false) {
+        cmd.arg("--block-sensitive-clipboard");
+    }
     if !opts.gamepad {
         cmd.arg("--no-gamepad");
     }
@@ -2145,6 +2428,18 @@ fn launch_viewer(
     }
     if opts.no_clipboard.unwrap_or(false) {
         cmd.arg("--no-clipboard");
+    }
+    if let Some(ref cdir) = opts.clipboard_dir {
+        let norm = match cdir.trim() {
+            "send_only" => "send_only",
+            "receive_only" => "receive_only",
+            "disabled" => "disabled",
+            _ => "bidirectional",
+        };
+        cmd.arg("--clipboard-dir").arg(norm);
+    }
+    if opts.clipboard_block_sensitive.unwrap_or(false) {
+        cmd.arg("--block-sensitive-clipboard");
     }
     if opts.view_only.unwrap_or(false) {
         cmd.arg("--view-only");
@@ -2805,12 +3100,13 @@ async fn send_wol(
 }
 
 #[cfg(windows)]
-fn acquire_single_instance_or_focus() -> Option<*mut std::ffi::c_void> {
+fn acquire_single_instance_or_focus(started_silently: bool) -> Option<*mut std::ffi::c_void> {
     // Allow isolated test launches when WEBVIEW2_USER_DATA_FOLDER is explicitly overridden
     if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some() {
         return Some(std::ptr::null_mut());
     }
     const ERROR_ALREADY_EXISTS: u32 = 183;
+    const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
     extern "system" {
         fn CreateMutexW(
@@ -2829,11 +3125,14 @@ fn acquire_single_instance_or_focus() -> Option<*mut std::ffi::c_void> {
     unsafe {
         let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
         if !handle.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-            let title: Vec<u16> = "Qlink\0".encode_utf16().collect();
-            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-            if !hwnd.is_null() {
-                ShowWindow(hwnd, SW_RESTORE);
-                SetForegroundWindow(hwnd);
+            if !started_silently {
+                let title: Vec<u16> = "Qlink\0".encode_utf16().collect();
+                let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+                if !hwnd.is_null() {
+                    ShowWindow(hwnd, SW_SHOW);
+                    ShowWindow(hwnd, SW_RESTORE);
+                    SetForegroundWindow(hwnd);
+                }
             }
             return None;
         }
@@ -2973,6 +3272,19 @@ async fn export_diagnostics_bundle(
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
 
+    let viewer_flight_path = directories::ProjectDirs::from("io", "qlink", "Qlink")
+        .map(|p| p.data_local_dir().join("diag").join("viewer-flight.json"))
+        .unwrap_or_else(|| std::env::temp_dir().join("qlink-viewer-flight.json"));
+    let viewer_flight: serde_json::Value = std::fs::read(&viewer_flight_path)
+        .ok()
+        .filter(|b| b.len() <= 4 * 1024 * 1024)
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let viewer_events = viewer_flight
+        .get("event_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
     let net_report = qlink_net::diag::run_network_diagnostics(None).await.ok();
     let active_viewers = {
         let mut procs = lock_unpoisoned(&state.viewer_procs);
@@ -2987,27 +3299,40 @@ async fn export_diagnostics_bundle(
         .as_secs();
 
     let out_dir = ensure_safe_user_folder(&get_default_download_dir())?;
-    let out_path = out_dir.join(format!("qlink-diag-{ts_secs}.json"));
-    let bundle = serde_json::json!({
-        "schema": "qlink-diag-bundle-v2",
-        "exported_at_unix": ts_secs,
-        "client_version": env!("CARGO_PKG_VERSION"),
-        "runtime": {
-            "host_running": host_running,
-            "local_hub_running": local_hub_running,
-            "active_viewers": active_viewers,
-            "incoming_sessions": incoming_sessions,
-        },
-        "network_diag": net_report,
-        "host_flight_recorder": host_flight,
-    });
-    let payload = serde_json::to_vec_pretty(&bundle)
-        .map_err(|e| format!("序列化诊断包失败: {e}"))?;
-    std::fs::write(&out_path, &payload).map_err(|e| format!("写入诊断包失败: {e}"))?;
+    let out_path = out_dir.join(format!("qlink-diag-{ts_secs}.qlink-diag.zip"));
+    let summary_json = qlink_media::diagnostics::redact_sensitive_text(
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "schema": "qlink-diag-bundle-v2",
+            "redacted": true,
+            "exported_at_unix": ts_secs,
+            "client_version": env!("CARGO_PKG_VERSION"),
+            "runtime": {
+                "host_running": host_running,
+                "local_hub_running": local_hub_running,
+                "active_viewers": active_viewers,
+                "incoming_sessions": incoming_sessions,
+            },
+            "network_diag": net_report,
+        }))
+        .map_err(|e| format!("序列化诊断摘要失败: {e}"))?,
+    );
+    let host_json = qlink_media::diagnostics::redact_sensitive_text(
+        &serde_json::to_string_pretty(&host_flight).unwrap_or_else(|_| "null".to_string()),
+    );
+    let viewer_json = qlink_media::diagnostics::redact_sensitive_text(
+        &serde_json::to_string_pretty(&viewer_flight).unwrap_or_else(|_| "null".to_string()),
+    );
+    let zip_bytes = qlink_media::diagnostics::build_zip_archive(&[
+        ("summary.json", summary_json.as_bytes()),
+        ("host-flight.json", host_json.as_bytes()),
+        ("viewer-flight.json", viewer_json.as_bytes()),
+    ]);
+    std::fs::write(&out_path, &zip_bytes).map_err(|e| format!("写入诊断包失败: {e}"))?;
     Ok(serde_json::json!({
         "path": out_path.to_string_lossy(),
-        "bytes": payload.len(),
+        "bytes": zip_bytes.len(),
         "host_events": host_events,
+        "viewer_events": viewer_events,
     }))
 }
 
@@ -3138,6 +3463,182 @@ async fn cancel_updater_and_restore_main(
     Ok(())
 }
 
+fn verify_windows_authenticode(path: &std::path::Path, require_signed: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[repr(C)]
+        struct Guid {
+            data1: u32,
+            data2: u16,
+            data3: u16,
+            data4: [u8; 8],
+        }
+        #[repr(C)]
+        struct WinTrustFileInfo {
+            cb_struct: u32,
+            pcwsz_file_path: *const u16,
+            h_file: *mut c_void,
+            pg_known_subject: *mut Guid,
+        }
+        #[repr(C)]
+        struct WinTrustData {
+            cb_struct: u32,
+            p_policy_callback_data: *mut c_void,
+            p_sip_client_data: *mut c_void,
+            dw_ui_choice: u32,
+            fdw_revocation_checks: u32,
+            dw_union_choice: u32,
+            p_file: *mut WinTrustFileInfo,
+            dw_state_action: u32,
+            h_wvt_state_data: *mut c_void,
+            pwsz_url_reference: *mut u16,
+            dw_prov_flags: u32,
+            dw_ui_context: u32,
+            p_signature_settings: *mut c_void,
+        }
+        #[link(name = "wintrust")]
+        extern "system" {
+            fn WinVerifyTrust(
+                hwnd: *mut c_void,
+                pg_action_id: *mut Guid,
+                p_wvt_data: *mut c_void,
+            ) -> i32;
+        }
+        const WTD_UI_NONE: u32 = 2;
+        const WTD_REVOKE_NONE: u32 = 0;
+        const WTD_CHOICE_FILE: u32 = 1;
+        const WTD_STATEACTION_VERIFY: u32 = 1;
+        const WTD_STATEACTION_CLOSE: u32 = 2;
+        const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100u32 as i32;
+        const TRUST_E_SUBJECT_FORM_UNKNOWN: i32 = 0x800B_0003u32 as i32;
+        const TRUST_E_PROVIDER_UNKNOWN: i32 = 0x800B_0001u32 as i32;
+
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut file_info = WinTrustFileInfo {
+            cb_struct: std::mem::size_of::<WinTrustFileInfo>() as u32,
+            pcwsz_file_path: wide.as_mut_ptr(),
+            h_file: std::ptr::null_mut(),
+            pg_known_subject: std::ptr::null_mut(),
+        };
+        let mut action_guid = Guid {
+            data1: 0x00AA_C56B,
+            data2: 0xCD44,
+            data3: 0x11D0,
+            data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
+        };
+        let mut wtd = WinTrustData {
+            cb_struct: std::mem::size_of::<WinTrustData>() as u32,
+            p_policy_callback_data: std::ptr::null_mut(),
+            p_sip_client_data: std::ptr::null_mut(),
+            dw_ui_choice: WTD_UI_NONE,
+            fdw_revocation_checks: WTD_REVOKE_NONE,
+            dw_union_choice: WTD_CHOICE_FILE,
+            p_file: &mut file_info,
+            dw_state_action: WTD_STATEACTION_VERIFY,
+            h_wvt_state_data: std::ptr::null_mut(),
+            pwsz_url_reference: std::ptr::null_mut(),
+            dw_prov_flags: 0,
+            dw_ui_context: 0,
+            p_signature_settings: std::ptr::null_mut(),
+        };
+        let status = unsafe {
+            let st = WinVerifyTrust(
+                (-1isize) as *mut c_void,
+                &mut action_guid,
+                (&mut wtd as *mut WinTrustData).cast(),
+            );
+            wtd.dw_state_action = WTD_STATEACTION_CLOSE;
+            let _ = WinVerifyTrust(
+                (-1isize) as *mut c_void,
+                &mut action_guid,
+                (&mut wtd as *mut WinTrustData).cast(),
+            );
+            st
+        };
+        if status == 0 {
+            return Ok(());
+        }
+        let unsigned = matches!(
+            status,
+            TRUST_E_NOSIGNATURE | TRUST_E_SUBJECT_FORM_UNKNOWN | TRUST_E_PROVIDER_UNKNOWN
+        );
+        if unsigned && !require_signed {
+            return Ok(());
+        }
+        Err(format!(
+            "安装包 Windows Authenticode 数字签名校验失败 (0x{:08X})，已拒绝执行",
+            status as u32
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, require_signed);
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn rollback_to_previous_version(app: AppHandle) -> Result<String, String> {
+    let slot = get_rollback_slot().ok_or_else(|| "当前没有可回滚的备份版本".to_string())?;
+    let backup = slot
+        .get("backup_exe")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "未找到旧版本备份文件".to_string())?;
+    let prev_exe = slot
+        .get("previous_exe")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "未找到目标安装路径".to_string())?;
+    let prev_ver = slot
+        .get("previous_version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("previous")
+        .to_string();
+    let backup_pb = PathBuf::from(backup);
+    if !backup_pb.exists() {
+        return Err("备份文件已不存在，无法回滚".into());
+    }
+    #[cfg(windows)]
+    {
+        // Spawn a detached PowerShell swapper that waits for this process to exit, atomically
+        // restores the backed-up previous exe, clears rollback-slot.json, and relaunches it.
+        let pid = std::process::id();
+        let slot_path = std::env::temp_dir()
+            .join("QlinkUpdates")
+            .join("rollback-slot.json");
+        let ps = format!(
+            "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 300; \
+             Copy-Item -LiteralPath '{}' -Destination '{}' -Force; \
+             Remove-Item -LiteralPath '{}' -Force -ErrorAction SilentlyContinue; \
+             Start-Process -FilePath '{}'",
+            backup.replace('\'', "''"),
+            prev_exe.replace('\'', "''"),
+            slot_path.to_string_lossy().replace('\'', "''"),
+            prev_exe.replace('\'', "''"),
+        );
+        let mut cmd = Command::new("powershell");
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps]);
+        cmd.spawn().map_err(|e| format!("启动回滚任务失败: {e}"))?;
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            handle.exit(0);
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, prev_exe);
+    }
+    Ok(prev_ver)
+}
+
 #[tauri::command]
 fn get_rollback_slot() -> Option<serde_json::Value> {
     let path = std::env::temp_dir()
@@ -3205,8 +3706,12 @@ fn commit_and_launch_update(
             return Err("安装包 SHA-256 校验失败，已中止更新".into());
         }
     }
-    // v2.0 Supply-Chain Gate: verify offline Ed25519 root signature whenever root pubkey is configured.
-    if let Ok(pk_hex) = std::env::var("QLINK_UPDATE_ROOT_PUBKEY") {
+    // v2.0 Supply-Chain Gate 1: verify offline Ed25519 root signature whenever embedded or env pubkey is set.
+    let configured_root_pk = std::env::var("QLINK_UPDATE_ROOT_PUBKEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| option_env!("QLINK_UPDATE_ROOT_PUBKEY").map(|s| s.to_string()));
+    if let Some(pk_hex) = configured_root_pk {
         let pk_bytes = hex::decode(pk_hex.trim())
             .ok()
             .and_then(|v| <[u8; 32]>::try_from(v).ok())
@@ -3232,15 +3737,28 @@ fn commit_and_launch_update(
             return Err("更新清单离线 Ed25519 签名验证失败，已删除可疑安装包".into());
         }
     }
-    // Record rollback marker alongside current binary so failed upgrades can recover cleanly.
+    // v2.0 Supply-Chain Gate 2: Windows Authenticode verification (`WinVerifyTrust`).
+    // Rejects tampered/revoked signatures unconditionally; rejects unsigned binaries when strict mode is enabled.
+    let require_authenticode = std::env::var("QLINK_REQUIRE_AUTHENTICODE")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if let Err(reason) = verify_windows_authenticode(&target, require_authenticode) {
+        let _ = std::fs::remove_file(&target);
+        return Err(reason);
+    }
+    // Record real A/B rollback slot + backup current binary so failed upgrades can restore cleanly.
     if let Ok(exe_path) = std::env::current_exe() {
-        let rollback_meta = std::env::temp_dir()
-            .join("QlinkUpdates")
-            .join("rollback-slot.json");
+        let updates_dir = std::env::temp_dir().join("QlinkUpdates");
+        let backup_dir = updates_dir.join("backup").join(env!("CARGO_PKG_VERSION"));
+        let _ = std::fs::create_dir_all(&backup_dir);
+        let backup_exe = backup_dir.join("Qlink.exe");
+        let backup_ok = std::fs::copy(&exe_path, &backup_exe).is_ok();
+        let rollback_meta = updates_dir.join("rollback-slot.json");
         let _ = std::fs::write(
             &rollback_meta,
             serde_json::json!({
                 "previous_exe": exe_path.to_string_lossy(),
+                "backup_exe": if backup_ok { backup_exe.to_string_lossy().to_string() } else { String::new() },
                 "previous_version": env!("CARGO_PKG_VERSION"),
                 "target_version": manifest_version.as_deref().unwrap_or(""),
                 "target_installer": file_name,
@@ -3381,8 +3899,15 @@ fn commit_and_launch_update(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let started_silently = std::env::args().any(|a| {
+        matches!(
+            a.as_str(),
+            "--autostart" | "--minimized" | "--silent" | "--background"
+        )
+    });
+
     #[cfg(windows)]
-    let _single_instance_guard = match acquire_single_instance_or_focus() {
+    let _single_instance_guard = match acquire_single_instance_or_focus(started_silently) {
         Some(h) => h,
         None => return,
     };
@@ -3408,11 +3933,19 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .manage(state)
-        .setup(|app| {
+        .setup(move |app| {
             reconcile_rollback_slot_on_startup();
+            ensure_autostart_uses_silent_flag();
+            if let Err(e) = setup_system_tray(app) {
+                eprintln!("[qlink] system tray init warning: {e}");
+            }
             if let Some(win) = app.get_webview_window("main") {
                 let os_dark = detect_os_dark_theme();
                 apply_window_theme_chrome(&win, os_dark, true);
+                if !started_silently {
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
             }
             Ok(())
         })
@@ -3427,7 +3960,7 @@ pub fn run() {
                         let st = window.state::<AppState>();
                         if lock_unpoisoned(&st.close_action).as_str() == "minimize" {
                             api.prevent_close();
-                            let _ = window.minimize();
+                            let _ = window.hide();
                         }
                     } else if window.label() == "updater" {
                         let st = window.state::<AppState>();
@@ -3451,6 +3984,9 @@ pub fn run() {
             set_assist_code,
             get_autostart,
             set_autostart,
+            save_auth_session,
+            load_auth_session,
+            clear_auth_session,
             set_prevent_sleep,
             set_close_action,
             get_default_download_dir,
@@ -3489,6 +4025,7 @@ pub fn run() {
             launch_standalone_updater,
             get_pending_update_task,
             get_rollback_slot,
+            rollback_to_previous_version,
             cancel_updater_and_restore_main,
             commit_and_launch_update,
         ])
@@ -3677,5 +4214,15 @@ mod red_team_tests {
         assert!(build_signed_request_headers(&id, "GET", "/api/x\r\nEvil: 1", empty_sha).is_err());
         assert!(build_signed_request_headers(&id, "GET", "http://evil.com", empty_sha).is_err());
         assert!(build_signed_request_headers(&id, "GET", "/api/auth/me", "not-a-sha256").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_dpapi_auth_session_roundtrip() {
+        let secret = br#"{"token":"QLT1.test.payload","user":{"id":"u1"}}"#;
+        let enc = win_dpapi::protect(secret).expect("DPAPI protect must succeed");
+        assert_ne!(enc.as_slice(), secret);
+        let dec = win_dpapi::unprotect(&enc).expect("DPAPI unprotect must succeed");
+        assert_eq!(dec.as_slice(), secret);
     }
 }

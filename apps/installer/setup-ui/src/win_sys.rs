@@ -820,7 +820,7 @@ pub fn set_autostart_registry(exe_path: &Path, enabled: bool) {
             }
         }
         if enabled {
-            let tr = format!("\"{}\"", exe_path.display());
+            let tr = format!("\"{}\" --autostart", exe_path.display());
             let mut task_cmd = Command::new("schtasks");
             task_cmd.creation_flags(CREATE_NO_WINDOW);
             task_cmd.args([

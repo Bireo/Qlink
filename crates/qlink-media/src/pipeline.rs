@@ -280,6 +280,15 @@ impl<T> FrameQueueRx<T> {
         rx
     }
 
+    pub fn is_empty(&self) -> bool {
+        let st = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.queue.is_empty()
+    }
+
     pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
         let mut st = self
             .shared

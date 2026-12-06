@@ -401,6 +401,7 @@ fn stress_weak_01_through_11_fec_nack_governor_pacer_torture() {
                     cap_delta_10us: 120,
                     enc_delta_10us: 250,
                     send_ts_ms_low: (fid * 16) as u16,
+                    session_clock_us: fid * 16_000,
                 },
                 parity_ratio,
             )

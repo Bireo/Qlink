@@ -251,6 +251,9 @@ void qlink_client_set_quality_intent(
 /* Reports OS thermal severity (`0=Nominal, 1=Fair, 2=Serious, 3=Critical`) for adaptive power/FPS control. */
 void qlink_client_report_thermal_state(QlinkClient *client, uint32_t thermal_level);
 
+/* Selects mobile Audio DSP backend (`0=SubbandAec3, 1=NativeHardwarePassthrough`). */
+void qlink_client_set_audio_dsp_mode(QlinkClient *client, uint32_t mode);
+
 /* Requests Host to downgrade active video codec (e.g. HEVC=2 -> H264=1) when hardware decode stalls. */
 void qlink_client_request_codec_fallback(
     QlinkClient *client,

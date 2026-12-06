@@ -90,6 +90,7 @@ export interface ActivityNotice {
 }
 
 export type QualityIntentId = "auto" | "office_text" | "gaming" | "power_save";
+export type ClipboardDirectionId = "bidirectional" | "send_only" | "receive_only" | "disabled";
 
 export interface Prefs {
   hubHttp: string;
@@ -103,6 +104,8 @@ export interface Prefs {
   privacyWallpaper: PrivacyWallpaperId;
   muteHost: boolean;
   clipboard: boolean;
+  clipboardDirection: ClipboardDirectionId;
+  clipboardBlockSensitive: boolean;
   gamepad: boolean;
   mic: boolean;
   softwareEncoder: boolean;
@@ -184,6 +187,8 @@ export const DEFAULT_PREFS: Prefs = {
   privacyWallpaper: "tech_grid",
   muteHost: false,
   clipboard: true,
+  clipboardDirection: "bidirectional",
+  clipboardBlockSensitive: true,
   gamepad: true,
   mic: false,
   softwareEncoder: false,

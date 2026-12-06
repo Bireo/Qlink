@@ -88,6 +88,7 @@ pub struct ViewerSession {
     _ws_pump: Option<tokio::task::AbortHandle>,
     _cf_relay: Arc<Mutex<Option<CfRelayHandle>>>,
     _bg_promoter: Option<tokio::task::AbortHandle>,
+    path_epoch: Arc<AtomicU64>,
     probe_rx: Arc<tokio::sync::Mutex<Option<mpsc::Receiver<DemuxPacket>>>>,
     probe_key: [u8; 32],
     control_tx: mpsc::Sender<ControlMessage>,
@@ -1352,6 +1353,8 @@ impl ViewerSession {
         );
 
         // Phase 2.2 + P1: Coordinated Background Relay -> P2P Promotion Engine.
+        let path_epoch = Arc::new(AtomicU64::new(0));
+        let path_epoch_prom = path_epoch.clone();
         let bg_promoter_handle = if !opts.force_relay
             && won.route == RouteKind::RelayBackup
             && !remote_direct_candidates.is_empty()
@@ -1429,6 +1432,7 @@ impl ViewerSession {
                                     })),
                                 })
                                 .await;
+                            path_epoch_prom.fetch_add(1, Ordering::AcqRel);
                             tracing::info!(
                                 epoch,
                                 round_id,
@@ -1477,6 +1481,7 @@ impl ViewerSession {
             _ws_pump: ws_pump_handle,
             _cf_relay: cf_relay_slot,
             _bg_promoter: bg_promoter_handle,
+            path_epoch,
             probe_rx: probe_rx_slot,
             probe_key,
             control_tx: out_tx,
@@ -1513,6 +1518,16 @@ impl ViewerSession {
 
     pub fn mux_handle(&self) -> MuxHandle {
         self._mux.clone()
+    }
+
+    /// Monotonic counter incremented every time this interactive session migrates/promotes paths
+    /// (e.g. Relay -> P2P), allowing paired `qlink-bulk/2` connections to follow seamlessly.
+    pub fn path_epoch(&self) -> u64 {
+        self.path_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn path_epoch_handle(&self) -> Arc<AtomicU64> {
+        self.path_epoch.clone()
     }
 
     /// Coordinates a seamless Relay -> P2P hot path promotion with `overlap_ms` dual-send overlap.
@@ -1569,6 +1584,7 @@ impl ViewerSession {
             };
             self.send_switch_path(epoch, route_kind, viewer_direct_addr, overlap_ms)
                 .await?;
+            self.path_epoch.fetch_add(1, Ordering::AcqRel);
             return Ok(Some((peer_addr, epoch)));
         }
         Ok(None)
@@ -1766,6 +1782,7 @@ impl ViewerSession {
             _ws_pump: None,
             _cf_relay: Arc::new(Mutex::new(None)),
             _bg_promoter: None,
+            path_epoch: Arc::new(AtomicU64::new(0)),
             probe_rx: Arc::new(tokio::sync::Mutex::new(None)),
             probe_key: [0u8; 32],
             control_tx: out_tx,

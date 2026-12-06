@@ -51,6 +51,7 @@ import {
   hubLatestUpdate,
   hubListMyDevices,
   hubMe,
+  hubRefreshToken,
   hubNudgeDevice,
   hubUnbindDevice,
   hubUpdateDevice,
@@ -146,7 +147,9 @@ function buildHostOpts(p: Prefs, assistCode?: string): HostLaunchOptions {
     privacy_screen: p.privacyScreen,
     privacy_wallpaper: p.privacyWallpaper,
     mute_host: p.muteHost,
-    clipboard: p.clipboard,
+    clipboard: p.clipboard && p.clipboardDirection !== "disabled",
+    clipboard_dir: p.clipboard ? p.clipboardDirection : "disabled",
+    clipboard_block_sensitive: p.clipboardBlockSensitive,
     gamepad: p.gamepad,
     software_encoder: p.softwareEncoder,
     file_transfer: p.allowAssistFileTransfer,
@@ -176,7 +179,20 @@ export default function App() {
       : false
   );
   const [token, setToken] = useState<string>(() => localStorage.getItem("qlink_token_v3") || "");
-  const [user, setUser] = useState<AccountUser | null>(null);
+  const [user, setUser] = useState<AccountUser | null>(() => {
+    try {
+      const savedTok = localStorage.getItem("qlink_token_v3") || "";
+      const rawUser = localStorage.getItem("qlink_user_v3");
+      if (!savedTok || !rawUser) return null;
+      const parsed = JSON.parse(rawUser) as AccountUser;
+      return parsed && typeof parsed.id === "string" && typeof parsed.username === "string"
+        ? parsed
+        : null;
+    } catch {
+      return null;
+    }
+  });
+  const [authHydrated, setAuthHydrated] = useState(false);
   const [authChecked, setAuthChecked] = useState(false);
   const [bootSplashVisible, setBootSplashVisible] = useState(true);
   const [bootFading, setBootFading] = useState(false);
@@ -624,9 +640,60 @@ export default function App() {
     };
   }, [prefs.autoUpdate, bootSplashVisible]);
 
-  // Verify saved session token on startup
+  // Hydrate persisted DPAPI auth session on startup (survives reboot/WebView2 cache resets)
   useEffect(() => {
     let cancelled = false;
+    async function hydrate() {
+      try {
+        const saved = await native.loadAuthSession().catch(() => null);
+        if (cancelled) return;
+        if (saved && saved.token && saved.user) {
+          const curTok = localStorage.getItem("qlink_token_v3") || "";
+          if (!curTok) {
+            localStorage.setItem("qlink_token_v3", saved.token);
+            localStorage.setItem("qlink_user_v3", JSON.stringify(saved.user));
+            setToken(saved.token);
+            setUser(saved.user);
+          } else if (!user) {
+            localStorage.setItem("qlink_user_v3", JSON.stringify(saved.user));
+            setUser(saved.user);
+          }
+        }
+      } finally {
+        if (!cancelled) setAuthHydrated(true);
+      }
+    }
+    void hydrate();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Verify saved session token on startup + silently rotate token so reboot/long uptime never logs out
+  useEffect(() => {
+    if (!authHydrated) return;
+    let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let refreshTimer: ReturnType<typeof setInterval> | null = null;
+    let backoffMs = 3000;
+
+    async function trySilentRefresh(activeToken: string) {
+      try {
+        const refreshed = await hubRefreshToken(prefs.hubHttp, activeToken);
+        if (cancelled || !refreshed?.token || !refreshed?.user) return;
+        localStorage.setItem("qlink_token_v3", refreshed.token);
+        localStorage.setItem("qlink_user_v3", JSON.stringify(refreshed.user));
+        void native.saveAuthSession(refreshed.token, refreshed.user, prefs.hubHttp).catch(() => {});
+        setUser(refreshed.user);
+        if (refreshed.token !== activeToken) {
+          setToken(refreshed.token);
+        }
+      } catch {
+        // Transient network issue during rotation; keep existing valid token.
+      }
+    }
+
     async function verify() {
       if (!token) {
         if (!cancelled) {
@@ -637,31 +704,46 @@ export default function App() {
       }
       try {
         const res = await hubMe(prefs.hubHttp, token);
-        if (!cancelled) {
-          setUser(res.user);
-        }
+        if (cancelled) return;
+        backoffMs = 3000;
+        localStorage.setItem("qlink_user_v3", JSON.stringify(res.user));
+        void native.saveAuthSession(token, res.user, prefs.hubHttp).catch(() => {});
+        setUser(res.user);
+        setAuthChecked(true);
+        void trySilentRefresh(token);
       } catch (err: unknown) {
+        if (cancelled) return;
         const status = (err as { status?: number })?.status;
         if (status === 401 || status === 403) {
           localStorage.removeItem("qlink_token_v3");
-          if (!cancelled) {
-            setToken("");
-            setUser(null);
-          }
-        } else if (!cancelled) {
-          setTimeout(() => {
+          localStorage.removeItem("qlink_user_v3");
+          void native.clearAuthSession().catch(() => {});
+          setToken("");
+          setUser(null);
+          setAuthChecked(true);
+        } else {
+          // Network/DNS not yet ready after Windows boot: preserve cached logged-in session and retry!
+          setAuthChecked(true);
+          const delay = backoffMs;
+          backoffMs = Math.min(15000, Math.round(backoffMs * 1.6));
+          retryTimer = setTimeout(() => {
             if (!cancelled) void verify();
-          }, 3000);
+          }, delay);
         }
-      } finally {
-        if (!cancelled) setAuthChecked(true);
       }
     }
     void verify();
+    if (token) {
+      refreshTimer = setInterval(() => {
+        if (!cancelled) void trySilentRefresh(token);
+      }, 6 * 3600 * 1000);
+    }
     return () => {
       cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      if (refreshTimer) clearInterval(refreshTimer);
     };
-  }, [prefs.hubHttp, token]);
+  }, [authHydrated, prefs.hubHttp, token]);
 
   // Scan installed Windows desktop apps once on startup (Req 5)
   useEffect(() => {
@@ -1154,6 +1236,8 @@ export default function App() {
   const handleAuthSuccess = useCallback(
     (newToken: string, newUser: AccountUser) => {
       localStorage.setItem("qlink_token_v3", newToken);
+      localStorage.setItem("qlink_user_v3", JSON.stringify(newUser));
+      void native.saveAuthSession(newToken, newUser, prefsRef.current.hubHttp).catch(() => {});
       setToken(newToken);
       setUser(newUser);
       showToast(`欢迎回来，${newUser.display_name}`);
@@ -1167,6 +1251,8 @@ export default function App() {
       await native.stopHostDaemon();
     } catch {}
     localStorage.removeItem("qlink_token_v3");
+    localStorage.removeItem("qlink_user_v3");
+    void native.clearAuthSession().catch(() => {});
     setToken("");
     setUser(null);
     setDevices([]);
@@ -1280,7 +1366,15 @@ export default function App() {
         privacy_screen: opts?.privacy ?? prefs.privacyScreen,
         privacy_wallpaper: prefs.privacyWallpaper,
         mute_host: opts?.mute ?? prefs.muteHost,
-        no_clipboard: opts?.viewOnly ? true : !prefs.clipboard,
+        no_clipboard: opts?.viewOnly
+          ? true
+          : !prefs.clipboard || prefs.clipboardDirection === "disabled",
+        clipboard_dir: opts?.viewOnly
+          ? "disabled"
+          : prefs.clipboard
+            ? prefs.clipboardDirection
+            : "disabled",
+        clipboard_block_sensitive: prefs.clipboardBlockSensitive,
         view_only: opts?.viewOnly ?? false,
         forwards: mergedForwards,
         keymap_json: serializeSafeKeymapJson(prefs),
@@ -3010,6 +3104,13 @@ export default function App() {
                   onLockNow={() => setIsClientLocked(true)}
                   onUserUpdated={(updatedUser, nextToken) => {
                     setUser(updatedUser);
+                    localStorage.setItem("qlink_user_v3", JSON.stringify(updatedUser));
+                    const effToken = nextToken || token;
+                    if (effToken) {
+                      void native
+                        .saveAuthSession(effToken, updatedUser, prefsRef.current.hubHttp)
+                        .catch(() => {});
+                    }
                     if (nextToken) {
                       localStorage.setItem("qlink_token_v3", nextToken);
                       setToken(nextToken);

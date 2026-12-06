@@ -1132,6 +1132,263 @@ where
     }
 }
 
+/// Plans `concurrency` (clamped 1..=4) contiguous `(offset, len)` byte ranges covering `total_size`.
+pub fn plan_parallel_ranges(total_size: u64, concurrency: usize) -> Vec<(u64, u64)> {
+    let lanes = concurrency.clamp(1, 4) as u64;
+    if total_size == 0 {
+        return Vec::new();
+    }
+    let chunk = total_size.div_ceil(lanes);
+    let mut out = Vec::with_capacity(lanes as usize);
+    let mut off = 0u64;
+    while off < total_size {
+        let len = (total_size - off).min(chunk);
+        out.push((off, len));
+        off = off.saturating_add(len);
+    }
+    out
+}
+
+/// M3 Parallel multi-stream download (`2..=4` concurrent QUIC bi-streams on `qlink-bulk/2`) with
+/// per-range BLAKE3 verification, disk-space preflight, and atomic staging commit.
+/// Automatically falls back to single-stream [`download_file_resumable`] for small files (< 2 MiB).
+pub async fn download_file_parallel<F>(
+    conn: &quinn::Connection,
+    remote_path: &str,
+    local_path: &Path,
+    concurrency: usize,
+    mut on_progress: F,
+) -> Result<TransferReport>
+where
+    F: FnMut(u64, u64) + Send + 'static,
+{
+    let lanes = concurrency.clamp(1, 4);
+    let stat = stat_remote_file(conn, remote_path, 0).await?;
+    let total_size = match stat {
+        FileResponse::StatInfo {
+            exists: true,
+            is_dir: false,
+            size,
+            ..
+        } => size,
+        FileResponse::StatInfo { is_dir: true, .. } => {
+            return Err(anyhow!("remote path is a directory; use download_directory_recursive"));
+        }
+        _ => return Err(anyhow!("remote file not found: {remote_path}")),
+    };
+    const PARALLEL_MIN_BYTES: u64 = 2 * 1024 * 1024;
+    if lanes <= 1 || total_size < PARALLEL_MIN_BYTES {
+        return download_file_resumable(conn, remote_path, local_path, 0, on_progress).await;
+    }
+    if let Some(parent) = local_path.parent() {
+        fs::create_dir_all(parent).await?;
+        preflight_disk_space(parent, total_size)?;
+    }
+
+    let staging = make_staging_path(local_path);
+    {
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&staging)
+            .await?;
+        f.set_len(total_size).await?;
+    }
+
+    let ranges = plan_parallel_ranges(total_size, lanes);
+    let done_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut handles = Vec::with_capacity(ranges.len());
+    for (offset, len) in ranges {
+        let conn_c = conn.clone();
+        let rpath = remote_path.to_string();
+        let staging_c = staging.clone();
+        let done_c = done_bytes.clone();
+        handles.push(tokio::spawn(async move {
+            let (mut send, mut recv) = conn_c.open_bi().await?;
+            send.write_all(&[crate::STREAM_FILE_TRANSFER]).await?;
+            write_json_frame(
+                &mut send,
+                &FileRequest::Download {
+                    remote_path: rpath,
+                    offset,
+                    max_bytes: len,
+                },
+            )
+            .await?;
+            let _ = send.finish();
+
+            let data_bytes = match read_json_frame::<FileResponse>(&mut recv).await? {
+                FileResponse::DownloadStart { data_bytes, .. } => data_bytes,
+                FileResponse::Error { message } => return Err(anyhow!(message)),
+                other => return Err(anyhow!("unexpected parallel download start: {other:?}")),
+            };
+            let mut file = fs::OpenOptions::new().write(true).open(&staging_c).await?;
+            file.seek(std::io::SeekFrom::Start(offset)).await?;
+            let mut hasher = blake3::Hasher::new();
+            let mut buf = vec![0u8; CHUNK_SIZE];
+            let mut rem = data_bytes;
+            while rem > 0 {
+                let want = (rem as usize).min(buf.len());
+                let n = recv
+                    .read(&mut buf[..want])
+                    .await?
+                    .ok_or_else(|| anyhow!("unexpected EOF in parallel download range @{offset}"))?;
+                if n == 0 {
+                    return Err(anyhow!("zero-byte read in parallel download range @{offset}"));
+                }
+                file.write_all(&buf[..n]).await?;
+                hasher.update(&buf[..n]);
+                rem -= n as u64;
+                done_c.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            file.flush().await?;
+            match read_json_frame::<FileResponse>(&mut recv).await? {
+                FileResponse::DownloadDone { blake3_hex } => {
+                    let local_hex = hasher.finalize().to_hex().to_string();
+                    if !blake3_hex.eq_ignore_ascii_case(&local_hex) {
+                        return Err(anyhow!(
+                            "parallel range @{offset} BLAKE3 mismatch: remote={blake3_hex} local={local_hex}"
+                        ));
+                    }
+                    Ok::<u64, anyhow::Error>(data_bytes)
+                }
+                FileResponse::Error { message } => Err(anyhow!(message)),
+                other => Err(anyhow!("unexpected parallel download end: {other:?}")),
+            }
+        }));
+    }
+
+    let mut total_transferred = 0u64;
+    for h in handles {
+        match h.await {
+            Ok(Ok(n)) => {
+                total_transferred = total_transferred.saturating_add(n);
+                on_progress(
+                    done_bytes.load(std::sync::atomic::Ordering::Relaxed),
+                    total_size,
+                );
+            }
+            Ok(Err(e)) => {
+                let _ = fs::remove_file(&staging).await;
+                return Err(e);
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&staging).await;
+                return Err(anyhow!("parallel download worker panicked: {e}"));
+            }
+        }
+    }
+
+    let final_hash = hash_file_prefix(&staging, total_size).await?;
+    atomic_commit(&staging, local_path).await?;
+    on_progress(total_size, total_size);
+    Ok(TransferReport {
+        resumed_from_offset: 0,
+        transferred_bytes: total_transferred,
+        total_size,
+        chunk_blake3_hex: final_hash,
+    })
+}
+
+/// Summary report returned by recursive directory upload/download operations.
+#[derive(Debug, Clone, Default)]
+pub struct DirectoryTransferReport {
+    pub files_transferred: u64,
+    pub bytes_transferred: u64,
+}
+
+fn join_remote_path(base: &str, name: &str) -> String {
+    let trimmed = base.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        name.to_string()
+    } else if trimmed.contains('\\') && !trimmed.contains('/') {
+        format!("{trimmed}\\{name}")
+    } else {
+        format!("{trimmed}/{name}")
+    }
+}
+
+/// Recursively uploads all regular files under `local_dir` to `remote_dir` (max depth 32, symlinks skipped).
+pub async fn upload_directory_recursive<F>(
+    conn: &quinn::Connection,
+    local_dir: &Path,
+    remote_dir: &str,
+    mut on_file: F,
+) -> Result<DirectoryTransferReport>
+where
+    F: FnMut(&str, u64, u64),
+{
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(local_dir.to_path_buf(), remote_dir.to_string(), 0)];
+    let mut report = DirectoryTransferReport::default();
+    while let Some((cur_local, cur_remote, depth)) = stack.pop() {
+        if depth > 32 {
+            continue;
+        }
+        let mut rd = fs::read_dir(&cur_local).await?;
+        while let Some(ent) = rd.next_entry().await? {
+            let ft = ent.file_type().await?;
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = ent.file_name().to_string_lossy().to_string();
+            let next_remote = join_remote_path(&cur_remote, &name);
+            if ft.is_dir() {
+                stack.push((ent.path(), next_remote, depth + 1));
+            } else if ft.is_file() {
+                let rep = upload_file_resumable(conn, &ent.path(), &next_remote, |_, _| {}).await?;
+                report.files_transferred += 1;
+                report.bytes_transferred = report.bytes_transferred.saturating_add(rep.transferred_bytes);
+                on_file(&next_remote, report.files_transferred, report.bytes_transferred);
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Recursively downloads all files under `remote_dir` into `local_dir` (using 2-lane parallel
+/// download for large files; max depth 32).
+pub async fn download_directory_recursive<F>(
+    conn: &quinn::Connection,
+    remote_dir: &str,
+    local_dir: &Path,
+    mut on_file: F,
+) -> Result<DirectoryTransferReport>
+where
+    F: FnMut(&str, u64, u64),
+{
+    let mut stack: Vec<(String, PathBuf, usize)> = vec![(remote_dir.to_string(), local_dir.to_path_buf(), 0)];
+    let mut report = DirectoryTransferReport::default();
+    while let Some((cur_remote, cur_local, depth)) = stack.pop() {
+        if depth > 32 {
+            continue;
+        }
+        fs::create_dir_all(&cur_local).await?;
+        let entries = list_remote_dir(conn, &cur_remote).await?;
+        for ent in entries {
+            if ent.name.is_empty()
+                || ent.name == "."
+                || ent.name == ".."
+                || ent.name.contains('/')
+                || ent.name.contains('\\')
+            {
+                continue;
+            }
+            let next_remote = join_remote_path(&cur_remote, &ent.name);
+            let next_local = cur_local.join(&ent.name);
+            if ent.is_dir {
+                stack.push((next_remote, next_local, depth + 1));
+            } else {
+                let rep = download_file_parallel(conn, &next_remote, &next_local, 2, |_, _| {}).await?;
+                report.files_transferred += 1;
+                report.bytes_transferred = report.bytes_transferred.saturating_add(rep.transferred_bytes);
+                on_file(&next_remote, report.files_transferred, report.bytes_transferred);
+            }
+        }
+    }
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::resolve_host_path;
@@ -1179,5 +1436,20 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"NEW_VERIFIED_DATA");
         assert!(!staging.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_parallel_ranges_covers_file_exactly() {
+        let ranges = super::plan_parallel_ranges(10_000_003, 4);
+        assert_eq!(ranges.len(), 4);
+        assert_eq!(ranges[0].0, 0);
+        let mut cursor = 0u64;
+        for (off, len) in ranges {
+            assert_eq!(off, cursor);
+            assert!(len > 0);
+            cursor += len;
+        }
+        assert_eq!(cursor, 10_000_003);
+        assert!(super::plan_parallel_ranges(0, 4).is_empty());
     }
 }

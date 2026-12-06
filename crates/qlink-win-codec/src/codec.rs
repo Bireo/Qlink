@@ -357,6 +357,38 @@ pub fn negotiate_best_codec(
     VideoCodecKind::H264
 }
 
+/// Make-before-break dual-slot Media Foundation encoder wrapper (M2 §5.2):
+/// initializes the replacement MF encoder slot *before* tearing down the active slot so
+/// resolution/codec cutovers never leave a multi-frame blackout gap (≤1 frame transition).
+pub struct MfDualSlotEncoder {
+    active: Box<dyn VideoEncoder>,
+}
+
+impl MfDualSlotEncoder {
+    pub fn new(initial: Box<dyn VideoEncoder>) -> Self {
+        Self { active: initial }
+    }
+
+    pub fn active(&self) -> &dyn VideoEncoder {
+        self.active.as_ref()
+    }
+
+    pub fn active_mut(&mut self) -> &mut dyn VideoEncoder {
+        self.active.as_mut()
+    }
+
+    /// Pre-initializes a replacement encoder via `builder` and atomically swaps it in only on success;
+    /// if initialization fails, the live encoder keeps running without interruption.
+    pub fn swap_make_before_break<F>(&mut self, builder: F) -> Result<()>
+    where
+        F: FnOnce() -> Result<Box<dyn VideoEncoder>>,
+    {
+        let next = builder()?;
+        let _old = std::mem::replace(&mut self.active, next);
+        Ok(())
+    }
+}
+
 /// DXVA2 / D3D11 HEVC Main 444 (8-bit 4:4:4) hardware VLD profile GUID:
 /// `{107af0e0-ef1a-4d19-aba8-67a163073d13}`.
 pub const D3D11_DECODER_PROFILE_HEVC_VLD_MAIN444: GUID =

@@ -19,7 +19,7 @@ use std::sync::{Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HASH_ROUNDS: usize = 10_000;
-const TOKEN_TTL_SECS: u64 = 12 * 3600; // 12-hour access token (rotatable via /api/auth/refresh)
+const TOKEN_TTL_SECS: u64 = 30 * 24 * 3600; // 30-day persistent access token (rotatable via /api/auth/refresh, revocable per sid)
 const MAX_LOGIN_FAILURES: u32 = 5;
 const ACCOUNT_LOCKOUT_SECS: u64 = 15 * 60;
 

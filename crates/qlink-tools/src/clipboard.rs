@@ -19,6 +19,17 @@ pub enum ClipboardDirection {
     Disabled,
 }
 
+impl ClipboardDirection {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "send_only" | "send-only" | "send" => Self::SendOnly,
+            "receive_only" | "receive-only" | "recv_only" | "receive" => Self::ReceiveOnly,
+            "disabled" | "off" | "none" => Self::Disabled,
+            _ => Self::Bidirectional,
+        }
+    }
+}
+
 /// Detects high-risk credential patterns (private keys, JWTs, API tokens) so UI can warn before syncing.
 pub fn contains_sensitive_hint(text: &str) -> bool {
     let t = text.trim();

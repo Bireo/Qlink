@@ -176,6 +176,8 @@ struct RenditionState {
 struct DisplayCaptureEntry {
     renditions: HashMap<RenditionTier, RenditionState>,
     last_empty_at: Option<Instant>,
+    #[cfg(windows)]
+    shared_vram_ring: Option<Arc<qlink_win_codec::vram_ring::VramInputRing>>,
 }
 
 #[cfg(test)]
@@ -209,6 +211,42 @@ impl CaptureRegistry {
 
     pub fn last_encoded_bytes(&self) -> usize {
         self.last_encoded_bytes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(windows)]
+    pub fn publish_shared_ring(
+        &self,
+        display_index: u32,
+        ring: Arc<qlink_win_codec::vram_ring::VramInputRing>,
+    ) {
+        let mut displays = self.displays.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = displays
+            .entry(display_index)
+            .or_insert_with(|| DisplayCaptureEntry {
+                renditions: HashMap::new(),
+                last_empty_at: None,
+                shared_vram_ring: None,
+            });
+        entry.shared_vram_ring = Some(ring);
+    }
+
+    #[cfg(windows)]
+    pub fn shared_ring(
+        &self,
+        display_index: u32,
+    ) -> Option<Arc<qlink_win_codec::vram_ring::VramInputRing>> {
+        let displays = self.displays.lock().unwrap_or_else(|e| e.into_inner());
+        displays
+            .get(&display_index)
+            .and_then(|e| e.shared_vram_ring.clone())
+    }
+
+    #[cfg(windows)]
+    pub fn clear_shared_ring(&self, display_index: u32) {
+        let mut displays = self.displays.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = displays.get_mut(&display_index) {
+            entry.shared_vram_ring = None;
+        }
     }
 
     pub fn global() -> Arc<Self> {
@@ -275,6 +313,8 @@ impl CaptureRegistry {
             .or_insert_with(|| DisplayCaptureEntry {
                 renditions: HashMap::new(),
                 last_empty_at: None,
+                #[cfg(windows)]
+                shared_vram_ring: None,
             });
         entry.last_empty_at = None;
 
@@ -352,6 +392,8 @@ impl CaptureRegistry {
             .or_insert_with(|| DisplayCaptureEntry {
                 renditions: HashMap::new(),
                 last_empty_at: None,
+                #[cfg(windows)]
+                shared_vram_ring: None,
             });
         entry.last_empty_at = None;
 

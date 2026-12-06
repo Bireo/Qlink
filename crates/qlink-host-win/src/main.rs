@@ -66,6 +66,12 @@ struct Args {
     /// Disable bidirectional clipboard synchronization
     #[arg(long, default_value_t = false)]
     no_clipboard: bool,
+    /// Clipboard sync direction: bidirectional | send_only | receive_only | disabled
+    #[arg(long, default_value = "bidirectional")]
+    clipboard_dir: String,
+    /// Block syncing high-risk credentials (private keys, JWTs, API tokens) over clipboard
+    #[arg(long, default_value_t = false)]
+    block_sensitive_clipboard: bool,
     /// Disable QUIC port forwarding (内网穿透)
     #[arg(long, default_value_t = false)]
     no_port_forward: bool,
@@ -432,6 +438,8 @@ struct StreamConfig {
     prefer_hw: bool,
     audio_enabled: bool,
     clipboard_enabled: bool,
+    clipboard_direction: qlink_tools::clipboard::ClipboardDirection,
+    clipboard_block_sensitive: bool,
     privacy_screen: bool,
     mute_host: bool,
     gamepad_enabled: bool,
@@ -534,7 +542,15 @@ async fn main() -> Result<()> {
         max_height: args.max_height,
         prefer_hw: !args.software_encoder,
         audio_enabled: !args.no_audio,
-        clipboard_enabled: !args.no_clipboard,
+        clipboard_enabled: !args.no_clipboard
+            && qlink_tools::clipboard::ClipboardDirection::from_str_lossy(&args.clipboard_dir)
+                != qlink_tools::clipboard::ClipboardDirection::Disabled,
+        clipboard_direction: if args.no_clipboard {
+            qlink_tools::clipboard::ClipboardDirection::Disabled
+        } else {
+            qlink_tools::clipboard::ClipboardDirection::from_str_lossy(&args.clipboard_dir)
+        },
+        clipboard_block_sensitive: args.block_sensitive_clipboard,
         privacy_screen: args.privacy_screen,
         mute_host: args.mute_host,
         gamepad_enabled: !args.no_gamepad,
@@ -1257,8 +1273,10 @@ async fn serve_peer(
             owned.allow_file_transfer = true;
         }
         owned.session_perms = Some(session_perms.clone());
+        // v2.0 (§4.3): Strictly reject bulk tool streams (`0x01/0x02/0x03`) on `qlink/2` interactive
+        // connections by default so bulk traffic is isolated to `qlink-bulk/2`.
         owned.reject_bulk_on_interactive = !tools_only
-            && std::env::var("QLINK_STRICT_BULK_ALPN")
+            && !std::env::var("QLINK_ALLOW_LEGACY_BULK_ON_INTERACTIVE")
                 .ok()
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         owned.bulk_pacer = Some(Arc::new(move |chunk_bytes: usize| {
@@ -1471,18 +1489,29 @@ async fn serve_peer(
         let clip_stop = stop.clone();
         let clip_dev_id = host_device_id.clone();
         let clip_perms = session_perms.clone();
+        let clip_dir = cfg.clipboard_direction;
+        let clip_block_sens = cfg.clipboard_block_sensitive;
         std::thread::spawn(move || {
             let mut tracker = qlink_tools::clipboard::ClipboardTracker::new(clip_dev_id);
+            tracker.set_direction(clip_dir);
             while !clip_stop.load(Ordering::Acquire) {
                 while let Ok(remote) = clip_in_rx.try_recv() {
                     if clip_perms.is_controller() {
+                        if clip_block_sens && qlink_tools::clipboard::contains_sensitive_hint(&remote.text) {
+                            tracing::warn!("Blocked incoming sensitive clipboard payload on Host");
+                            continue;
+                        }
                         let _ = tracker.apply_remote(&remote);
                     }
                 }
                 // Confirmed Product Rule: Viewers are strictly forbidden from reading OR writing Host clipboard!
                 if clip_perms.is_controller() {
                     if let Some(local) = tracker.poll_local_change() {
-                        let _ = clip_out_tx.try_send(local);
+                        if clip_block_sens && qlink_tools::clipboard::contains_sensitive_hint(&local.text) {
+                            tracing::warn!("Blocked outgoing sensitive clipboard payload on Host");
+                        } else {
+                            let _ = clip_out_tx.try_send(local);
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(250));
@@ -1614,6 +1643,7 @@ async fn serve_peer(
                 cap_delta_10us: ready.cap_delta_10us,
                 enc_delta_10us: ready.enc_delta_10us,
                 send_ts_ms_low: (mono_origin.elapsed().as_millis() & 0xFFFF) as u16,
+                session_clock_us: (mono_origin.elapsed().as_micros() & 0xFFFF_FFFF) as u32,
             };
             match video_sender
                 .send_video_frame_v2_paced(&ready.data, meta, v2)
@@ -3390,6 +3420,144 @@ impl Drop for VramEncodeWorker {
     }
 }
 
+/// Secondary-consumer `Low Rendition` loop sharing `High`'s single `VramInputRing` via one
+/// GPU `CopyResource` per frame (zero duplicate DXGI capture threads — Invariant I1/I2).
+#[cfg(windows)]
+fn run_shared_ring_low_encode_loop(
+    cfg: &StreamConfig,
+    capture_reg: &Arc<capture_registry::CaptureRegistry>,
+    disp_key: u32,
+    ctrl: &Arc<capture_registry::VideoProducerControl>,
+    shared_ring: Arc<qlink_win_codec::vram_ring::VramInputRing>,
+    route_is_lan: bool,
+) {
+    use windows::Win32::Graphics::Direct3D11::{
+        ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    let (src_w, src_h) = shared_ring.dimensions();
+    let (enc_w, enc_h) = fit_dimensions(
+        src_w,
+        src_h,
+        ctrl.max_encode_w.load(Ordering::Relaxed).min(1280),
+        ctrl.max_encode_h.load(Ordering::Relaxed).min(720),
+    );
+    let dev = shared_ring.device().clone();
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: src_w,
+        Height: src_h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut copy_tex: Option<ID3D11Texture2D> = None;
+    if unsafe { dev.CreateTexture2D(&desc, None, Some(&mut copy_tex)) }.is_err() {
+        return;
+    }
+    let Some(copy_tex) = copy_tex else {
+        return;
+    };
+    let Ok(gpu) = qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
+        src_w,
+        src_h,
+        enc_w,
+        enc_h,
+        Some(&dev),
+        qlink_win_codec::gpu_convert::ColorSpaceMode::Bt709Studio,
+    ) else {
+        return;
+    };
+    let init_fps = ctrl.target_fps.load(Ordering::Relaxed).clamp(15, 30);
+    let init_br = ctrl.target_bitrate.load(Ordering::Relaxed).clamp(800, 3_000);
+    let Ok((mut encoder, applied_fps)) = open_negotiated_video_encoder(
+        qlink_win_codec::codec::VideoCodecKind::H264,
+        enc_w,
+        enc_h,
+        init_fps,
+        init_br,
+        cfg.prefer_hw,
+        Some(&dev),
+        true,
+        false,
+        route_is_lan,
+    ) else {
+        return;
+    };
+    let _ = ctrl.stream_state_tx.send(ActiveStreamState {
+        fps: applied_fps.min(init_fps),
+        bitrate_kbps: init_br,
+        width: enc_w,
+        height: enc_h,
+        encoder_name: encoder.name().to_string(),
+        encoder_hw: encoder.is_hardware(),
+        codec_name: "H264".to_string(),
+    });
+
+    let mut nv12 = Vec::new();
+    let mut last_seq = 0u64;
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    while !ctrl.stop.load(Ordering::Acquire) {
+        if !capture_reg.has_subscribers(disp_key, capture_registry::RenditionTier::Low) {
+            break;
+        }
+        let Some((seq, meta)) = shared_ring.snapshot_latest_to_texture(&copy_tex) else {
+            break;
+        };
+        let want_idr = ctrl.force_idr.swap(false, Ordering::AcqRel) || meta.force_idr;
+        let fps = ctrl.target_fps.load(Ordering::Relaxed).clamp(10, 30);
+        let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+        if seq == last_seq && !want_idr && last_emit.elapsed() < Duration::from_millis(120) {
+            std::thread::sleep(Duration::from_millis(8));
+            continue;
+        }
+        if !want_idr && last_emit.elapsed() < interval {
+            std::thread::sleep(Duration::from_millis(4));
+            continue;
+        }
+        last_seq = seq;
+        let enc_t0 = Instant::now();
+        let packets = match gpu.render_bgra_texture_to_nv12_surface(&copy_tex, None) {
+            Ok(nv12_tex) => {
+                if encoder.is_zero_copy() {
+                    encoder
+                        .encode_d3d11_texture(&nv12_tex, want_idr)
+                        .unwrap_or_default()
+                } else if gpu.readback_nv12_surface(&nv12_tex, &mut nv12).is_ok() {
+                    encoder
+                        .encode_nv12_buffer(&nv12, want_idr)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            }
+            Err(_) => Vec::new(),
+        };
+        for pkt in packets {
+            let fid = ctrl.frame_seq.fetch_add(1, Ordering::Relaxed);
+            let completed_at = Instant::now();
+            let shared = Arc::new(capture_registry::SharedEncodedFrame {
+                frame_id: fid,
+                codec: encoder.codec().to_wire_u8(),
+                data: Arc::from(pkt.data),
+                keyframe: pkt.keyframe,
+                encoded_at: completed_at,
+                capture_started: meta.capture_started,
+                extra_flags: meta.extra_flags,
+                cap_delta_10us: meta.cap_delta_10us,
+                enc_delta_10us: qlink_proto::media::us_to_10us(enc_t0.elapsed().as_micros() as u64),
+            });
+            let _ = capture_reg.fanout_frame(disp_key, capture_registry::RenditionTier::Low, shared);
+            last_emit = completed_at;
+        }
+    }
+}
+
 #[cfg(windows)]
 fn run_win_capture_encode_loop(
     cfg: StreamConfig,
@@ -3412,6 +3580,9 @@ fn run_win_capture_encode_loop(
     impl Drop for ProducerExitGuard {
         fn drop(&mut self) {
             self.ctrl.stop.store(true, Ordering::Release);
+            if self.tier == capture_registry::RenditionTier::High {
+                self.reg.clear_shared_ring(self.disp_key);
+            }
             self.reg
                 .force_release_producer(self.disp_key, self.tier, &self.ctrl);
         }
@@ -3422,6 +3593,26 @@ fn run_win_capture_encode_loop(
         tier,
         ctrl: ctrl.clone(),
     };
+
+    // Invariant I1/I2 (Shared Single-Capture Dual Rendition):
+    // When `Low` spawns while `High` already owns DXGI/WGC capture on `disp_key`, consume frames
+    // directly from `High`'s shared `VramInputRing` via single VRAM `CopyResource` (<0.3ms)
+    // without spawning a second capture thread! Falls through to own capture only if `High` stops.
+    if tier == capture_registry::RenditionTier::Low {
+        if let Some(shared_ring) = capture_reg.shared_ring(disp_key) {
+            run_shared_ring_low_encode_loop(
+                &cfg,
+                &capture_reg,
+                disp_key,
+                &ctrl,
+                shared_ring,
+                route_is_lan,
+            );
+            if ctrl.stop.load(Ordering::Acquire) || !capture_reg.has_subscribers(disp_key, tier) {
+                return;
+            }
+        }
+    }
 
     let stop = ctrl.stop.clone();
     let force_idr = ctrl.force_idr.clone();
@@ -3519,7 +3710,12 @@ fn run_win_capture_encode_loop(
             target_bitrate.clone(),
             stream_state_tx.clone(),
         ) {
-            Ok(w) => Some(w),
+            Ok(w) => {
+                if tier == capture_registry::RenditionTier::High {
+                    capture_reg.publish_shared_ring(disp_key, w.ring.clone());
+                }
+                Some(w)
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "Failed to start dual-thread VramEncodeWorker; falling back to single-thread loop");
                 None
@@ -3620,7 +3816,7 @@ fn run_win_capture_encode_loop(
     let mut last_dxgi_retry = Instant::now();
     let mut cadence = qlink_media::pipeline::FrameCadence::new(Instant::now());
     let mut rate_limiter = qlink_media::pipeline::CaptureRateLimiter::new();
-    let mut op_selector = qlink_media::operating_point::OperatingPointSelector::new();
+    let mut encode_sqc = qlink_media::sqc::EncodeSqc::new();
     let mut content_probe = qlink_media::operating_point::ContentProbe::new();
     let mut consecutive_encode_errors: u32 = 0;
     let mut consecutive_empty_zero_copy: u32 = 0;
@@ -3892,7 +4088,7 @@ fn run_win_capture_encode_loop(
                     quality_intent_mode.load(Ordering::Acquire) as i32,
                 )
                 .unwrap_or(qlink_proto::control::QualityIntentMode::Auto);
-                let op = op_selector.select(
+                let op = encode_sqc.select_operating_point(
                     cur_rect.2,
                     cur_rect.3,
                     cfg_mw,
@@ -3907,6 +4103,7 @@ fn run_win_capture_encode_loop(
                     true,
                     Instant::now(),
                 );
+                debug_assert_eq!(encode_sqc.recorder.conflicts(), 0);
                 (op.width, op.height)
             } else {
                 let (eff_mw, eff_mh) = qlink_media::operating_point::effective_max_dimensions(

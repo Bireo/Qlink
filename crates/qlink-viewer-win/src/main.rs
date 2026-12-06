@@ -51,6 +51,12 @@ struct Args {
     /// Disable bidirectional clipboard synchronization
     #[arg(long, default_value_t = false)]
     no_clipboard: bool,
+    /// Clipboard sync direction: bidirectional | send_only | receive_only | disabled
+    #[arg(long, default_value = "bidirectional")]
+    clipboard_dir: String,
+    /// Block syncing high-risk credentials (private keys, JWTs, API tokens) over clipboard
+    #[arg(long, default_value_t = false)]
+    block_sensitive_clipboard: bool,
     /// QUIC port forward spec LOCAL_PORT:REMOTE_HOST:REMOTE_PORT (repeatable)
     #[arg(long = "forward", value_name = "SPEC")]
     forwards: Vec<String>,
@@ -280,7 +286,15 @@ async fn main() -> Result<()> {
     // Dedicated background thread for Windows clipboard polling so Win32 OpenClipboard
     // contention (e.g. Office / WeChat / Chrome holding clipboard) NEVER stalls the Tokio
     // video/input event loop or causes QUIC keepalive timeouts!
-    let clipboard_enabled_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(!args.no_clipboard));
+    let clipboard_direction = if args.no_clipboard {
+        qlink_tools::clipboard::ClipboardDirection::Disabled
+    } else {
+        qlink_tools::clipboard::ClipboardDirection::from_str_lossy(&args.clipboard_dir)
+    };
+    let clipboard_block_sensitive = args.block_sensitive_clipboard;
+    let clipboard_enabled_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+        !args.no_clipboard && clipboard_direction != qlink_tools::clipboard::ClipboardDirection::Disabled,
+    ));
     let view_only_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(args.view_only));
     let (local_clip_tx, mut local_clip_rx) = mpsc::channel::<qlink_proto::control::ClipboardSync>(8);
     let (remote_clip_tx, remote_clip_rx) = std::sync::mpsc::channel::<qlink_proto::control::ClipboardSync>();
@@ -292,9 +306,16 @@ async fn main() -> Result<()> {
             .name("qlink-clipboard".into())
             .spawn(move || {
                 let mut tracker = qlink_tools::clipboard::ClipboardTracker::new(&clip_dev_id);
+                tracker.set_direction(clipboard_direction);
                 loop {
                     while let Ok(remote) = remote_clip_rx.try_recv() {
                         if clip_en.load(std::sync::atomic::Ordering::Relaxed) {
+                            if clipboard_block_sensitive
+                                && qlink_tools::clipboard::contains_sensitive_hint(&remote.text)
+                            {
+                                tracing::warn!("Blocked incoming sensitive clipboard payload on Viewer");
+                                continue;
+                            }
                             let _ = tracker.apply_remote(&remote);
                         }
                     }
@@ -302,7 +323,13 @@ async fn main() -> Result<()> {
                         && !clip_vo.load(std::sync::atomic::Ordering::Relaxed)
                     {
                         if let Some(clip) = tracker.poll_local_change() {
-                            let _ = local_clip_tx.try_send(clip);
+                            if clipboard_block_sensitive
+                                && qlink_tools::clipboard::contains_sensitive_hint(&clip.text)
+                            {
+                                tracing::warn!("Blocked outgoing sensitive clipboard payload on Viewer");
+                            } else {
+                                let _ = local_clip_tx.try_send(clip);
+                            }
                         }
                     }
                     std::thread::sleep(Duration::from_millis(280));
@@ -312,6 +339,11 @@ async fn main() -> Result<()> {
     } else {
         drop(remote_clip_rx);
     }
+
+    // Shared A/V sync clock (audio_pts_us, audio_wall_us) so video presentation stays within ±45ms of audio.
+    let av_audio_pts_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let av_audio_wall_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let av_clock_origin = std::sync::Arc::new(qlink_media::av_sync::SessionClock::new());
 
     // Session-scoped Relay-Assisted P2P flag: starts false (always auto-resets on exit),
     // toggled live in Quality drawer. CLI `--force-relay` stays pure-relay unless toggled in UI.
@@ -410,7 +442,7 @@ async fn main() -> Result<()> {
     let audio_dsp: Option<qlink_media::audio_dsp::IsolatedAudioDspWorker> =
         if !args.no_audio && !args.headless && !is_one_shot_cli {
             Some(qlink_media::audio_dsp::IsolatedAudioDspWorker::spawn(Box::new(
-                qlink_media::audio_dsp::Aec3NlmsBackend::new(true, true),
+                qlink_media::audio_dsp::SubbandAec3Backend::new(true, true),
             )))
         } else {
             None
@@ -521,6 +553,9 @@ async fn main() -> Result<()> {
     let decoder_reset_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let decoder_reset_for_dec = decoder_reset_flag.clone();
     let latency_slot_for_dec = active_latency_slot.clone();
+    let av_audio_pts_for_dec = av_audio_pts_us.clone();
+    let av_audio_wall_for_dec = av_audio_wall_us.clone();
+    let av_clock_for_dec = av_clock_origin.clone();
     #[cfg(windows)]
     let gui_for_dec = gui.clone();
     #[cfg(windows)]
@@ -549,6 +584,8 @@ async fn main() -> Result<()> {
             let mut zero_copy_stalls: u32 = 0;
             let mut force_cpu_decode = false;
             let mut last_size = (0u32, 0u32);
+            let mut video_pts_origin: Option<u32> = None;
+            let mut last_video_pts_us: u64 = 0;
             #[cfg(windows)]
             let mut recycle_bgra: Option<Vec<u8>> = None;
 
@@ -633,6 +670,13 @@ async fn main() -> Result<()> {
                             last_output_at = Instant::now();
                         }
                         let dec_t0 = Instant::now();
+                        let raw_pts = if unit.session_clock_us != 0 {
+                            unit.session_clock_us
+                        } else {
+                            ((u64::from(unit.rtp_ts_90k) * 1_000) / 90) as u32
+                        };
+                        let v0 = *video_pts_origin.get_or_insert(raw_pts);
+                        last_video_pts_us = u64::from(raw_pts.wrapping_sub(v0));
                         let frame_flags = unit.flags;
                         let cursor_omitted = (frame_flags & qlink_proto::media::FLAG_CURSOR_OMITTED) != 0;
                         if let Some(ref w) = gui_for_dec {
@@ -739,6 +783,28 @@ async fn main() -> Result<()> {
                         decoded_opt
                     });
                     if let Some(out) = newest {
+                        // A/V Phase Gate (±45ms): hold slightly if video runs ahead of audio, or skip
+                        // heavy presentation when lagging >45ms and a newer frame is already waiting.
+                        let a_pts = av_audio_pts_for_dec.load(std::sync::atomic::Ordering::Relaxed);
+                        let a_wall = av_audio_wall_for_dec.load(std::sync::atomic::Ordering::Relaxed);
+                        if a_pts > 0 && a_wall > 0 && last_video_pts_us > 0 {
+                            let now_wall = av_clock_for_dec.now_us();
+                            let est_audio_us = a_pts.saturating_add(now_wall.saturating_sub(a_wall).min(80_000));
+                            match qlink_media::av_sync::evaluate_av_sync(last_video_pts_us, est_audio_us) {
+                                qlink_media::av_sync::AvSyncAction::HoldVideoMs(hold_ms) => {
+                                    let clamped_ms = hold_ms.min(16);
+                                    if clamped_ms >= 2 {
+                                        std::thread::sleep(Duration::from_millis(u64::from(clamped_ms)));
+                                    }
+                                }
+                                qlink_media::av_sync::AvSyncAction::DropLateVideo
+                                    if !dec_in_rx.is_empty() =>
+                                {
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
                         decoded_frames_for_dec.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let sz = out.dimensions();
                         if sz != last_size {
@@ -1144,6 +1210,9 @@ async fn main() -> Result<()> {
         if let Some(mut audio_rx) = session.take_audio_rx() {
             let muted_flag = local_audio_muted.clone();
             let dsp_for_play = audio_dsp_render.clone();
+            let av_pts_pub = av_audio_pts_us.clone();
+            let av_wall_pub = av_audio_wall_us.clone();
+            let av_clk_play = av_clock_origin.clone();
             std::thread::spawn(move || {
                 #[cfg(windows)]
                 {
@@ -1160,7 +1229,6 @@ async fn main() -> Result<()> {
                     let mut audio_rx_dec = qlink_media::audio_jitter::OrderedAudioReceiver::new();
                     let mut drift_resampler = qlink_media::av_sync::DriftAdaptiveResampler::new();
                     let mut resampled_buf = Vec::<i16>::with_capacity(2048);
-                    let session_clock = qlink_media::av_sync::SessionClock::new();
                     let mut sync_anchor: Option<(u64, u64)> = None;
                     while let Some(pkt) = audio_rx.blocking_recv() {
                         let now = std::time::Instant::now();
@@ -1188,15 +1256,18 @@ async fn main() -> Result<()> {
                                     let _ = d.try_feed_render_ref(mono);
                                 }
                             }
-                            let wall_us = session_clock.now_us();
+                            let wall_us = av_clk_play.now_us();
                             let media_us = qlink_media::av_sync::SessionClock::samples_48k_to_us(
                                 u64::from(pkt.timestamp_48k),
                             );
                             let (wall0, media0) = *sync_anchor.get_or_insert((wall_us, media_us));
+                            let rel_audio_us = media_us.saturating_sub(media0);
+                            av_pts_pub.store(rel_audio_us, std::sync::atomic::Ordering::Relaxed);
+                            av_wall_pub.store(wall_us, std::sync::atomic::Ordering::Relaxed);
                             if matches!(
                                 qlink_media::av_sync::evaluate_av_sync(
                                     wall_us.saturating_sub(wall0),
-                                    media_us.saturating_sub(media0)
+                                    rel_audio_us
                                 ),
                                 qlink_media::av_sync::AvSyncAction::ResyncClock
                             ) {
@@ -2350,6 +2421,14 @@ async fn main() -> Result<()> {
     break 'session_loop;
     }
 
+    // Flush Viewer 5-minute FlightRecorder ring so Desktop one-click diagnostics captures both ends.
+    if let Some(dirs) = directories::ProjectDirs::from("io", "qlink", "Qlink") {
+        let diag_dir = dirs.data_local_dir().join("diag");
+        if std::fs::create_dir_all(&diag_dir).is_ok() {
+            let _ = qlink_media::diagnostics::flight_recorder()
+                .export_to_file(&diag_dir.join("viewer-flight.json"));
+        }
+    }
     #[cfg(windows)]
     if let Some(w) = gui {
         w.request_close();

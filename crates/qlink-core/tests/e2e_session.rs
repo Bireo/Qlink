@@ -346,6 +346,7 @@ async fn red_team_v2_phase1_ultra_stress_0x11_telemetry_bistream2_ordered_input_
                 cap_delta_10us: cap_120ms,
                 enc_delta_10us: enc_2ms,
                 send_ts_ms_low: (mono.elapsed().as_millis() & 0xFFFF) as u16,
+                session_clock_us: (mono.elapsed().as_micros() & 0xFFFF_FFFF) as u32,
             };
             sender.send_video_frame_v2_paced(&payload, meta, v2).await.unwrap();
             tokio::time::sleep(Duration::from_millis(8)).await;
@@ -1423,6 +1424,7 @@ async fn red_team_phase2_zero_hub_blinded_lan_discovery_privacy_audit_manual_dir
                     cap_delta_10us: 120,
                     enc_delta_10us: 260,
                     send_ts_ms_low: fid as u16,
+                    session_clock_us: fid * 16_667,
                 },
             )
             .await
