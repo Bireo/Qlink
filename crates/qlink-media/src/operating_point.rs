@@ -115,15 +115,23 @@ pub fn effective_max_dimensions(
         (false, false) => src_h,
     };
     let (mut w, mut h) = (src_w.max(320), src_h.max(240));
+    let mut scaled = false;
     if bound_w > 0 && w > bound_w {
         h = ((u64::from(h) * u64::from(bound_w)) / u64::from(w)) as u32;
         w = bound_w;
+        scaled = true;
     }
     if bound_h > 0 && h > bound_h {
         w = ((u64::from(w) * u64::from(bound_h)) / u64::from(h)) as u32;
         h = bound_h;
+        scaled = true;
     }
-    ((w & !1).max(320), (h & !1).max(240))
+    if scaled {
+        // Align downscaled frames to 16px blocks for NVENC/VideoToolbox sharpness (avoids odd 2094x1178 blur)
+        align16_bounded(w, h, bound_w.max(320), bound_h.max(240))
+    } else {
+        ((w & !1).max(320), (h & !1).max(240))
+    }
 }
 
 const SCALE_LADDER_PCT: [u32; 6] = [100, 85, 75, 67, 50, 38];
@@ -182,14 +190,31 @@ impl OperatingPointSelector {
         (base_low * scale, base_high * scale)
     }
 
-    fn qp_bounds(codec: VideoCodec, bitrate_kbps: u32, intent: QualityIntentMode) -> (u32, u32) {
-        let low_br = bitrate_kbps < 3_500;
-        match (codec, intent) {
-            (VideoCodec::H265, QualityIntentMode::OfficeText) => (14, if low_br { 36 } else { 32 }),
-            (VideoCodec::H265, _) => (14, if low_br { 40 } else { 35 }),
-            (_, QualityIntentMode::OfficeText) => (14, if low_br { 36 } else { 32 }),
-            _ => (16, if low_br { 38 } else { 34 }),
+    pub fn qp_bounds_for(codec: VideoCodec, bitrate_kbps: u32, intent: QualityIntentMode) -> (u32, u32) {
+        let low_br = bitrate_kbps < 4_500;
+        match intent {
+            QualityIntentMode::OfficeText => (8, if low_br { 30 } else { 24 }),
+            QualityIntentMode::Gaming => (14, if low_br { 38 } else { 34 }),
+            QualityIntentMode::PowerSave => (18, 38),
+            QualityIntentMode::Auto => {
+                // Unlock sharper QP floor at UHD (>=18M) and Original (>=28M) so higher presets
+                // actually emit finer detail instead of plateauing at QP=14 (~2.2 Mbps).
+                let is_hevc_or_av1 = matches!(codec, VideoCodec::H265 | VideoCodec::Av1);
+                if bitrate_kbps >= 28_000 {
+                    (8, 28)
+                } else if bitrate_kbps >= 18_000 {
+                    (10, 30)
+                } else if bitrate_kbps >= 8_000 {
+                    (if is_hevc_or_av1 { 12 } else { 14 }, 34)
+                } else {
+                    (16, if low_br { 40 } else { 36 })
+                }
+            }
         }
+    }
+
+    fn qp_bounds(codec: VideoCodec, bitrate_kbps: u32, intent: QualityIntentMode) -> (u32, u32) {
+        Self::qp_bounds_for(codec, bitrate_kbps, intent)
     }
 
     fn dims_for_tier(base_w: u32, base_h: u32, tier: usize) -> (u32, u32) {
@@ -220,16 +245,34 @@ impl OperatingPointSelector {
         link_clean: bool,
         now: Instant,
     ) -> OperatingPoint {
+        // OfficeText at >=8 Mbps preserves 1:1 native desktop pixels (bypassing phone screen downscale clamp).
+        let (eff_pmw, eff_pmh) = if intent == QualityIntentMode::OfficeText && bitrate_kbps >= 8_000 {
+            (peer_max_w.max(3840), peer_max_h.max(2160))
+        } else {
+            (peer_max_w, peer_max_h)
+        };
         let (mut base_w, mut base_h) =
-            effective_max_dimensions(src_w, src_h, cfg_max_w, cfg_max_h, peer_max_w, peer_max_h);
+            effective_max_dimensions(src_w, src_h, cfg_max_w, cfg_max_h, eff_pmw, eff_pmh);
         let mut eff_fps = fps_ceiling.clamp(15, 144);
-        if intent == QualityIntentMode::PowerSave {
-            (base_w, base_h) = effective_max_dimensions(base_w, base_h, 1920, 1080, 0, 0);
-            eff_fps = eff_fps.min(60);
+        match intent {
+            QualityIntentMode::PowerSave => {
+                (base_w, base_h) = effective_max_dimensions(base_w, base_h, 1920, 1080, 0, 0);
+                eff_fps = eff_fps.min(30);
+            }
+            QualityIntentMode::OfficeText => {
+                eff_fps = eff_fps.min(60);
+            }
+            QualityIntentMode::Auto if content == ContentClass::Static => {
+                eff_fps = eff_fps.min(24);
+            }
+            _ => {}
         }
 
         let (bpp_low, bpp_high) = Self::bpp_bounds(codec, intent, content);
-        let (min_qp, max_qp) = Self::qp_bounds(codec, bitrate_kbps, intent);
+        let (mut min_qp, max_qp) = Self::qp_bounds(codec, bitrate_kbps, intent);
+        if intent == QualityIntentMode::Auto && content == ContentClass::Static {
+            min_qp = min_qp.min(10);
+        }
 
         // Startup instant pick: immediately choose the highest tier whose bpp >= bpp_low so
         // 4K@4Mbps starts sharp on frame 1 instead of blurry for 3 seconds.
@@ -365,5 +408,31 @@ mod tests {
             VideoCodec::H265, QualityIntentMode::Auto, ContentClass::OfficeText, false, t0 + Duration::from_secs(5),
         );
         assert!(op2.tier_index > op0.tier_index);
+    }
+
+    #[test]
+    fn intents_and_high_presets_differentiate_qp_fps_and_native_pixels() {
+        let (q_smooth, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 5_000, QualityIntentMode::Auto);
+        let (q_hd, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 12_000, QualityIntentMode::Auto);
+        let (q_uhd, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 22_000, QualityIntentMode::Auto);
+        let (q_orig, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 35_000, QualityIntentMode::Auto);
+        assert!(q_smooth > q_hd && q_hd > q_uhd && q_uhd > q_orig);
+
+        let mut sel = OperatingPointSelector::new();
+        let t0 = Instant::now();
+        let ps = sel.select(
+            2560, 1440, 3840, 2160, 2556, 1179, 12_000, 60,
+            VideoCodec::H265, QualityIntentMode::PowerSave, ContentClass::Motion, true, t0,
+        );
+        assert_eq!(ps.fps, 30);
+
+        let mut sel_office = OperatingPointSelector::new();
+        let off = sel_office.select(
+            2560, 1440, 3840, 2160, 2556, 1179, 20_000, 120,
+            VideoCodec::H265, QualityIntentMode::OfficeText, ContentClass::OfficeText, true, t0,
+        );
+        assert_eq!((off.width, off.height), (2560, 1440));
+        assert_eq!(off.fps, 60);
+        assert_eq!(off.min_qp, 8);
     }
 }

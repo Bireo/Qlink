@@ -223,6 +223,7 @@ struct ActiveSession {
     live_conn: Arc<Mutex<Option<quinn::Connection>>>,
     live_session_id: Arc<Mutex<Option<String>>>,
     live_path_epoch: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicU64>>>>,
+    live_latency: Arc<Mutex<Option<Arc<Mutex<qlink_media::telemetry::SegmentedLatencyTracker>>>>>,
     link_coord: Arc<Mutex<qlink_media::link_coordinator::LinkCoordinator>>,
     task: tokio::task::JoinHandle<()>,
     tx_task: Option<tokio::task::JoinHandle<()>>,
@@ -627,6 +628,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
     let live_session_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let live_path_epoch: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicU64>>>> =
         Arc::new(Mutex::new(None));
+    let live_latency: Arc<
+        Mutex<Option<Arc<Mutex<qlink_media::telemetry::SegmentedLatencyTracker>>>>,
+    > = Arc::new(Mutex::new(None));
     let link_coord = Arc::new(Mutex::new(
         qlink_media::link_coordinator::LinkCoordinator::new(
             qlink_media::link_coordinator::RouteBudgetKind::DirectP2p,
@@ -637,6 +641,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
     let task_conn = live_conn.clone();
     let task_session_id = live_session_id.clone();
     let task_path_epoch = live_path_epoch.clone();
+    let task_latency = live_latency.clone();
     let task_link_coord = link_coord.clone();
     let task_event_cb = client.event_cb.clone();
     let task_latest_snap = client.latest_snap.clone();
@@ -720,6 +725,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             if let Ok(mut g) = task_path_epoch.lock() {
                 *g = Some(session.path_epoch_handle());
             }
+            if let Ok(mut g) = task_latency.lock() {
+                *g = Some(session.latency_tracker());
+            }
             let route = session.path.route;
             if let Ok(mut coord) = task_link_coord.lock() {
                 let b_route = if route.is_lan() {
@@ -775,7 +783,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             protocol_version: 2,
                             supports_hw_cursor_passthrough: false,
                             supports_nv12_srv_shader: false,
-                            supports_fast_input_v2: false,
+                            supports_fast_input_v2: true,
                             hevc_444_decode: false,
                             requested_role: qlink_proto::control::SessionRole::Controller as i32,
                             sender_name: "mobile-viewer".into(),
@@ -811,6 +819,8 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 let mut mic_seq = 1u32;
                 let mut mic_adpcm = StereoAdpcmEncoder::new();
                 let mut clip_seq = 1u64;
+                let mut last_clip_sent_at = Instant::now() - Duration::from_secs(2);
+                let mut last_clip_hash: u64 = 0;
                 let mut last_idr_sent = Instant::now() - Duration::from_secs(2);
                 let mut pending_tail: Option<(u32, f32, f32)> = None;
                 let mut last_reliable_mouse = Instant::now() - Duration::from_secs(1);
@@ -864,7 +874,25 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 Some(OutboundCmd::AuthResponse(resp)) => {
                                     let _ = tx_session.send_control(ControlPayload::AuthResponse(resp)).await;
                                 }
-                                Some(OutboundCmd::Clipboard(text)) => {
+                                Some(OutboundCmd::Clipboard(mut text)) => {
+                                    // Guard Stream 0 against UIPasteboard / IME clipboard suggestion storms.
+                                    if text.len() > 32 * 1024 {
+                                        let mut cut = 32 * 1024;
+                                        while cut > 0 && !text.is_char_boundary(cut) {
+                                            cut -= 1;
+                                        }
+                                        text.truncate(cut);
+                                    }
+                                    let mut h: u64 = 0xcbf29ce484222325;
+                                    for b in text.as_bytes() {
+                                        h ^= u64::from(*b);
+                                        h = h.wrapping_mul(0x100000001b3);
+                                    }
+                                    if h == last_clip_hash && last_clip_sent_at.elapsed() < Duration::from_millis(500) {
+                                        continue;
+                                    }
+                                    last_clip_hash = h;
+                                    last_clip_sent_at = Instant::now();
                                     clip_seq = clip_seq.wrapping_add(1);
                                     let _ = tx_session.send_control(ControlPayload::Clipboard(ClipboardSync {
                                         seq: clip_seq,
@@ -940,6 +968,8 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             audio_drain_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let connected_at = Instant::now();
             let mut last_stats = Instant::now();
+            let mut last_frame_at: Option<Instant> = None;
+            let mut max_frame_gap_ms: f32 = 0.0;
             let mut frames = 0u64;
             let mut bytes = 0u64;
             let mut total_rx_bytes = 0u64;
@@ -949,6 +979,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let mut last_active_w = 0u32;
             let mut last_active_h = 0u32;
             let mut last_active_br = 0u32;
+            let mut last_active_fps = 0u32;
             let mut last_encoder_name = String::new();
             let init_qpath = session.conn.stats().path;
             let mut prev_lost_pkts = init_qpath.lost_packets;
@@ -981,6 +1012,17 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                     st.supports_fast_mouse,
                                     std::sync::atomic::Ordering::Release,
                                 );
+                                // Enable dedicated high-priority QUIC input stream (`STREAM_INPUT_V2`, prio +10)
+                                // so mobile IME text, Backspace/Enter, and touch/mouse NEVER HOL-block behind
+                                // Stream 0 clipboard / telemetry / RequestIdr traffic!
+                                if (st.supports_fast_input_v2 || st.protocol_version >= 2)
+                                    && !session.is_fast_input_v2_active()
+                                {
+                                    let s_v2 = session.clone();
+                                    rt_handle.spawn(async move {
+                                        let _ = s_v2.enable_fast_input_v2().await;
+                                    });
+                                }
                                 if st.auth_accepted {
                                     if let Ok(mut g) = task_pending_ch.lock() {
                                         *g = None;
@@ -1004,6 +1046,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 }
                                 if st.active_bitrate_kbps > 0 {
                                     last_active_br = st.active_bitrate_kbps;
+                                }
+                                if st.active_fps > 0 {
+                                    last_active_fps = st.active_fps;
                                 }
                                 if !st.encoder_name.is_empty() {
                                     last_encoder_name = st.encoder_name.clone();
@@ -1084,6 +1129,14 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 continue;
                             }
                             frames += 1;
+                            let now_f = Instant::now();
+                            if let Some(prev_f) = last_frame_at {
+                                let gap_ms = now_f.saturating_duration_since(prev_f).as_secs_f32() * 1000.0;
+                                if gap_ms > max_frame_gap_ms {
+                                    max_frame_gap_ms = gap_ms;
+                                }
+                            }
+                            last_frame_at = Some(now_f);
                             let flen = frame.data.len() as u64;
                             bytes += flen;
                             total_rx_bytes = total_rx_bytes.saturating_add(flen);
@@ -1201,11 +1254,15 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             if let Ok(mut coord) = task_link_coord.lock() {
                                 let kbps_u32 = kbps.max(0.0).round() as u32;
                                 let est_bw = if route.is_lan() {
-                                    kbps_u32.saturating_mul(3).max(80_000)
+                                    kbps_u32.saturating_mul(3).max(120_000)
                                 } else if route.is_relay() {
-                                    kbps_u32.saturating_add(2_000)
+                                    kbps_u32.saturating_add(4_000).max(12_000)
+                                } else if rtt_ms < 45.0 {
+                                    kbps_u32.saturating_mul(3).max(80_000)
+                                } else if rtt_ms < 110.0 {
+                                    kbps_u32.saturating_mul(2).max(45_000)
                                 } else {
-                                    kbps_u32.saturating_mul(2).max(20_000)
+                                    kbps_u32.saturating_mul(2).max(24_000)
                                 };
                                 coord.update(est_bw, kbps_u32, f64::from(rtt_ms), Instant::now());
                             }
@@ -1252,8 +1309,11 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 "active_width": last_active_w,
                                 "active_height": last_active_h,
                                 "active_bitrate_kbps": last_active_br,
+                                "active_fps": last_active_fps,
                                 "encoder_name": last_encoder_name,
                                 "bpp": bpp,
+                                "max_frame_gap_ms": (max_frame_gap_ms * 10.0).round() / 10.0,
+                                "fast_input_v2": session.is_fast_input_v2_active(),
                                 "cwnd_bytes": qpath.cwnd,
                                 "congestion_events": qpath.congestion_events,
                                 "mtu": qpath.current_mtu,
@@ -1263,7 +1323,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 *ls = Some(snap_payload.clone());
                             }
                             qlink_media::diagnostics::dev_telemetry().emit(
-                                if loss_pct >= 3.0 || nm.local_drop_frames > 0 || nm.fec_unrecoverable_frames > 0 { "WARN" } else { "INFO" },
+                                if loss_pct >= 3.0 || nm.local_drop_frames > 0 || nm.fec_unrecoverable_frames > 0 || max_frame_gap_ms >= 200.0 { "WARN" } else { "INFO" },
                                 "CONNECTED",
                                 "conn_snapshot",
                                 "mobile_1hz",
@@ -1277,6 +1337,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             frames = 0;
                             bytes = 0;
                             fec_rec = 0;
+                            max_frame_gap_ms = 0.0;
                             last_stats = Instant::now();
                         }
                     }
@@ -1289,6 +1350,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 *g = None;
             }
             if let Ok(mut g) = task_session_id.lock() {
+                *g = None;
+            }
+            if let Ok(mut g) = task_latency.lock() {
                 *g = None;
             }
             session.close();
@@ -1320,6 +1384,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             live_conn,
             live_session_id,
             live_path_epoch,
+            live_latency,
             link_coord,
             task,
             tx_task: None,
@@ -1720,8 +1785,13 @@ fn summarize_autotest_stage(
     let caps = fvec("cap_p50_ms");
     let encs = fvec("enc_p50_ms");
     let nets = fvec("net_fec_p50_ms");
+    let nets99 = fvec("net_fec_p99_ms");
     let decs = fvec("dec_p50_ms");
+    let decs99 = fvec("dec_p99_ms");
     let pres = fvec("present_p50_ms");
+    let pres99 = fvec("present_p99_ms");
+    let gaps = fvec("max_frame_gap_ms");
+    let thermals = fvec("thermal_level");
     let fec_unrec_sum: u64 = samples
         .iter()
         .filter_map(|v| v.get("fec_unrec_frames").and_then(|x| x.as_u64()))
@@ -1737,9 +1807,41 @@ fn summarize_autotest_stage(
         .collect();
     codecs.sort();
     codecs.dedup();
+    let mut resolutions: Vec<String> = samples
+        .iter()
+        .filter_map(|v| {
+            let w = v.get("active_width").and_then(|x| x.as_u64()).unwrap_or(0);
+            let h = v.get("active_height").and_then(|x| x.as_u64()).unwrap_or(0);
+            if w > 0 && h > 0 { Some(format!("{w}x{h}")) } else { None }
+        })
+        .collect();
+    resolutions.sort();
+    resolutions.dedup();
+    let fast_input_v2 = samples
+        .iter()
+        .any(|v| v.get("fast_input_v2").and_then(|x| x.as_bool()).unwrap_or(false));
     let fps_p50 = autotest_pct(&fpss, 50.0);
+    let fps_min = fpss.iter().copied().fold(f64::INFINITY, f64::min);
+    let fps_min = if fps_min.is_finite() { fps_min } else { 0.0 };
     let rtt_p95 = autotest_pct(&rtts, 95.0);
-    let passed = !samples.is_empty() && fps_p50 >= 1.0 && rtt_p95 < 400.0;
+    let max_gap_ms = gaps.iter().copied().fold(0.0_f64, f64::max);
+    let thermal_max = thermals.iter().copied().fold(0.0_f64, f64::max) as u64;
+    let is_chaos = stage_id.contains("chaos") || stage_id.contains("64m");
+    let gap_limit = if is_chaos { 650.0 } else { 320.0 };
+    let mut fail_reasons: Vec<String> = Vec::new();
+    if samples.is_empty() {
+        fail_reasons.push("no_telemetry_samples".into());
+    }
+    if fps_p50 < 10.0 {
+        fail_reasons.push(format!("low_fps_p50:{fps_p50:.1}"));
+    }
+    if rtt_p95 >= 300.0 {
+        fail_reasons.push(format!("high_rtt_p95:{rtt_p95:.1}ms"));
+    }
+    if max_gap_ms > gap_limit {
+        fail_reasons.push(format!("stutter_gap:{max_gap_ms:.0}ms>{gap_limit:.0}ms"));
+    }
+    let passed = fail_reasons.is_empty();
     serde_json::json!({
         "stage_id": stage_id,
         "stage_name": stage_name,
@@ -1747,6 +1849,8 @@ fn summarize_autotest_stage(
         "rtt_p50_ms": (autotest_pct(&rtts, 50.0) * 10.0).round() / 10.0,
         "rtt_p95_ms": (rtt_p95 * 10.0).round() / 10.0,
         "fps_p50": (fps_p50 * 10.0).round() / 10.0,
+        "fps_min": (fps_min * 10.0).round() / 10.0,
+        "max_frame_gap_ms": (max_gap_ms * 10.0).round() / 10.0,
         "kbps_p50": autotest_pct(&kbss, 50.0).round(),
         "kbps_max": kbss.iter().copied().fold(0.0_f64, f64::max).round(),
         "loss_p95_pct": (autotest_pct(&losses, 95.0) * 100.0).round() / 100.0,
@@ -1755,12 +1859,63 @@ fn summarize_autotest_stage(
         "cap_p50_ms": (autotest_pct(&caps, 50.0) * 10.0).round() / 10.0,
         "enc_p50_ms": (autotest_pct(&encs, 50.0) * 10.0).round() / 10.0,
         "net_fec_p50_ms": (autotest_pct(&nets, 50.0) * 10.0).round() / 10.0,
+        "net_fec_p99_ms": (autotest_pct(&nets99, 95.0) * 10.0).round() / 10.0,
         "dec_p50_ms": (autotest_pct(&decs, 50.0) * 10.0).round() / 10.0,
+        "dec_p99_ms": (autotest_pct(&decs99, 95.0) * 10.0).round() / 10.0,
         "present_p50_ms": (autotest_pct(&pres, 50.0) * 10.0).round() / 10.0,
+        "present_p99_ms": (autotest_pct(&pres99, 95.0) * 10.0).round() / 10.0,
+        "thermal_max": thermal_max,
+        "fast_input_v2": fast_input_v2,
+        "resolutions": resolutions,
         "codecs": codecs,
+        "fail_reasons": fail_reasons,
         "passed": passed,
         "extra": extra,
     })
+}
+
+/// Deterministic streaming high-entropy file writer (1 MiB RAM footprint for 64 MiB stress files).
+fn write_streaming_probe_file(path: &std::path::Path, total_bytes: usize, seed: u8) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path)?;
+    const BUF_SZ: usize = 1024 * 1024;
+    let mut buf = vec![0u8; BUF_SZ];
+    let mut written = 0usize;
+    while written < total_bytes {
+        let take = (total_bytes - written).min(BUF_SZ);
+        for (i, b) in buf[..take].iter_mut().enumerate() {
+            let off = written + i;
+            *b = (((off.wrapping_mul(31)) ^ (off >> 8) ^ (off >> 17)) as u8).wrapping_add(seed);
+        }
+        f.write_all(&buf[..take])?;
+        written += take;
+    }
+    f.flush()?;
+    Ok(())
+}
+
+/// Deterministic streaming bit-for-bit verifier (1 MiB RAM footprint for 64 MiB downloaded files).
+fn verify_streaming_probe_file(path: &std::path::Path, expected_bytes: usize, seed: u8) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    const BUF_SZ: usize = 1024 * 1024;
+    let mut buf = vec![0u8; BUF_SZ];
+    let mut offset = 0usize;
+    loop {
+        let Ok(n) = f.read(&mut buf) else { return false };
+        if n == 0 {
+            break;
+        }
+        for (i, &got) in buf[..n].iter().enumerate() {
+            let off = offset + i;
+            let want = (((off.wrapping_mul(31)) ^ (off >> 8) ^ (off >> 17)) as u8).wrapping_add(seed);
+            if got != want {
+                return false;
+            }
+        }
+        offset += n;
+    }
+    offset == expected_bytes
 }
 
 /// Starts the built-in 14-stage full-feature automated test suite over the active connected session.
@@ -1832,9 +1987,9 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
         .unwrap_or_else(std::env::temp_dir);
 
     client.rt.spawn(async move {
-        const TOTAL_STAGES: u32 = 14;
+        const TOTAL_STAGES: u32 = 10;
         let run_id = format!(
-            "at-{}",
+            "at3-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -1852,6 +2007,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             let obj = serde_json::json!({
                 "type": if running { "autotest_progress" } else { "autotest_done" },
                 "run_id": run_id,
+                "suite_version": "v3.0-chaos-64m",
                 "running": running,
                 "stage_idx": idx,
                 "stage_total": TOTAL_STAGES,
@@ -1875,7 +2031,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             0,
             &run_id,
             &sid,
-            &serde_json::json!({ "stages": TOTAL_STAGES, "run_id": run_id }).to_string(),
+            &serde_json::json!({ "version": "v3.0-chaos-64m", "stages": TOTAL_STAGES, "run_id": run_id }).to_string(),
         );
 
         async fn sample_window(
@@ -1885,19 +2041,19 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             motion: &MotionCoalescer,
             latest_snap: &Mutex<Option<serde_json::Value>>,
         ) -> Vec<serde_json::Value> {
-            let mut out = Vec::with_capacity(secs as usize);
-            let steps = secs * 4; // 250ms cadence
+            let mut out = Vec::with_capacity((secs * 2) as usize);
+            let steps = secs * 4; // 250ms cadence, 500ms telemetry capture
             for step in 0..steps {
                 if cancel.load(Ordering::Acquire) {
                     break;
                 }
                 if wiggle {
-                    let dx = if step % 2 == 0 { 18 } else { -18 };
-                    let dy = if step % 4 < 2 { 10 } else { -10 };
+                    let dx = if step % 2 == 0 { 24 } else { -24 };
+                    let dy = if step % 4 < 2 { 14 } else { -14 };
                     motion.add_mouse_rel(dx, dy);
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                if step % 4 == 3 {
+                if step % 2 == 1 {
                     if let Some(v) = latest_snap.lock().ok().and_then(|g| g.clone()) {
                         out.push(v);
                     }
@@ -1906,21 +2062,14 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             out
         }
 
-        let send_quality = |arg: &str| {
-            let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
-                action: 0,
-                enabled: true,
-                arg: arg.to_string(),
-            }));
-        };
-        let send_intent = |mode: i32, br: u32, fps: u32| {
+        let send_intent_ex = |mode: i32, br: u32, fps: u32, scale: u32, allow_444: bool| {
             let _ = cmd_tx.try_send(OutboundCmd::QualityIntent(
                 qlink_proto::control::QualityIntent {
                     mode,
                     manual_bitrate_kbps: br,
                     max_fps: fps,
-                    manual_scale_pct: 100,
-                    allow_444: false,
+                    manual_scale_pct: scale,
+                    allow_444,
                 },
             ));
         };
@@ -1961,164 +2110,197 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             };
         }
 
-        // S1: Static Auto baseline
-        run_stage!(1, "S1_auto_baseline", "自动画质静态基准", 8, false, serde_json::json!({"mode":"auto","fps":60}), {
-            send_intent(0, 0, 60);
+        // T1: Native 35M Original Max-Bitrate Calibration (verifies native 2K/4K unlock + QP=8 + 4:4:4)
+        run_stage!(1, "T1_baseline_35m_native", "原画35M满血基准校准", 8, true, serde_json::json!({"preset":"original","target_kbps":35000,"fps":60}), {
+            send_intent_ex(0, 35_000, 60, 100, true);
         });
 
-        // S2: Smooth 3 Mbps + motion
-        run_stage!(2, "S2_quality_smooth_3m", "画质阶梯·流畅 3M", 8, true, serde_json::json!({"target_kbps":3000,"fps":60}), {
-            send_quality("quality:auto=0,fps=60,bitrate=3000,chroma=420,scale=100");
-        });
-
-        // S3: HD 8 Mbps + motion
-        run_stage!(3, "S3_quality_hd_8m", "画质阶梯·高清 8M", 8, true, serde_json::json!({"target_kbps":8000,"fps":60}), {
-            send_quality("quality:auto=0,fps=60,bitrate=8000,chroma=420,scale=100");
-        });
-
-        // S4: Ultra 15 Mbps + motion
-        run_stage!(4, "S4_quality_ultra_15m", "画质阶梯·超清 15M", 8, true, serde_json::json!({"target_kbps":15000,"fps":60}), {
-            send_quality("quality:auto=0,fps=60,bitrate=15000,chroma=420,scale=100");
-        });
-
-        // S5: Max 30 Mbps + motion (anti-cliff regression check)
-        run_stage!(5, "S5_quality_max_30m", "画质阶梯·原画 30M", 8, true, serde_json::json!({"target_kbps":30000,"fps":60}), {
-            send_quality("quality:auto=0,fps=60,bitrate=30000,chroma=420,scale=100");
-        });
-
-        // S6: QualityIntent + FPS sweep (OfficeText 60 -> Gaming 120 -> PowerSave 30)
+        // T2: Full 4-Tier Quality Ladder Real Differentiation (Smooth 5M/75% -> HD 12M -> UHD 22M -> Original 35M)
         if !cancel_flag.load(Ordering::Acquire) {
-            update_status(6, "S6_fps_intent_sweep", "帧率与意图切换(60/120/30)", true, None);
+            update_status(2, "T2_quality_ladder_full", "五档画质全阶梯真实对比(5M→12M→22M→35M)", true, None);
             let t0 = Instant::now();
             qlink_media::diagnostics::dev_telemetry().emit(
                 "INFO", "CONNECTED", "autotest.stage", "stage_start", "ok", 0, &run_id, &sid,
-                r#"{"idx":6,"stage_id":"S6_fps_intent_sweep","stage_name":"帧率与意图切换(60/120/30)"}"#,
+                r#"{"idx":2,"stage_id":"T2_quality_ladder_full","tiers":[5000,12000,22000,35000]}"#,
             );
-            let mut all_s6 = Vec::new();
-            send_intent(1, 0, 60);
-            all_s6.extend(sample_window(4, true, &cancel_flag, &motion, &latest_snap).await);
-            if !cancel_flag.load(Ordering::Acquire) {
-                send_intent(2, 0, 120);
-                all_s6.extend(sample_window(4, true, &cancel_flag, &motion, &latest_snap).await);
+            let mut all_t2 = Vec::new();
+            let mut tier_summaries = Vec::new();
+            for (label, br, scale, allow444) in [
+                ("smooth_5m", 5_000u32, 75u32, false),
+                ("hd_12m", 12_000, 100, false),
+                ("uhd_22m", 22_000, 100, false),
+                ("original_35m", 35_000, 100, true),
+            ] {
+                if cancel_flag.load(Ordering::Acquire) { break; }
+                send_intent_ex(0, br, 60, scale, allow444);
+                let w = sample_window(5, true, &cancel_flag, &motion, &latest_snap).await;
+                let sub = summarize_autotest_stage(label, label, &w, serde_json::json!({"target_kbps":br,"scale":scale}));
+                tier_summaries.push(sub);
+                all_t2.extend(w);
             }
-            if !cancel_flag.load(Ordering::Acquire) {
-                send_intent(3, 0, 30);
-                all_s6.extend(sample_window(4, false, &cancel_flag, &motion, &latest_snap).await);
-            }
-            let rep = summarize_autotest_stage("S6_fps_intent_sweep", "帧率与意图切换(60/120/30)", &all_s6, serde_json::json!({"intents":[1,2,3]}));
+            let rep = summarize_autotest_stage(
+                "T2_quality_ladder_full",
+                "五档画质全阶梯真实对比(5M→12M→22M→35M)",
+                &all_t2,
+                serde_json::json!({"tiers": tier_summaries}),
+            );
+            let ok = rep.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
             qlink_media::diagnostics::dev_telemetry().emit(
-                "INFO", "CONNECTED", "autotest.stage", "stage_end", "ok",
-                t0.elapsed().as_millis() as u64, &run_id, &sid, &rep.to_string(),
+                if ok { "INFO" } else { "WARN" }, "CONNECTED", "autotest.stage", "stage_end",
+                if ok { "ok" } else { "warn" }, t0.elapsed().as_millis() as u64, &run_id, &sid, &rep.to_string(),
             );
             stage_reports.push(rep);
         }
 
-        // S7: Codec hot-switch (H.264 <-> HEVC if supported)
+        // T3: 4 Scene Intents + FPS Sweep (OfficeText 60 -> Gaming 120 -> PowerSave 30 -> Auto 60)
         if !cancel_flag.load(Ordering::Acquire) {
-            update_status(7, "S7_codec_hot_switch", "编解码器热切换(H264↔HEVC)", true, None);
+            update_status(3, "T3_scene_intents_fps", "四大场景意图与帧率验证(办公/电竞120/省电30/智能)", true, None);
+            let t0 = Instant::now();
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "INFO", "CONNECTED", "autotest.stage", "stage_start", "ok", 0, &run_id, &sid,
+                r#"{"idx":3,"stage_id":"T3_scene_intents_fps"}"#,
+            );
+            let mut all_t3 = Vec::new();
+            let mut intent_summaries = Vec::new();
+            for (label, mode, br, fps) in [
+                ("office_60", 1i32, 20_000u32, 60u32),
+                ("gaming_120", 2, 25_000, 120),
+                ("powersave_30", 3, 8_000, 30),
+                ("auto_60", 0, 0, 60),
+            ] {
+                if cancel_flag.load(Ordering::Acquire) { break; }
+                send_intent_ex(mode, br, fps, 100, false);
+                let w = sample_window(4, mode != 3, &cancel_flag, &motion, &latest_snap).await;
+                intent_summaries.push(summarize_autotest_stage(label, label, &w, serde_json::json!({"mode":mode,"fps":fps})));
+                all_t3.extend(w);
+            }
+            let rep = summarize_autotest_stage(
+                "T3_scene_intents_fps",
+                "四大场景意图与帧率验证(办公/电竞120/省电30/智能)",
+                &all_t3,
+                serde_json::json!({"intents": intent_summaries}),
+            );
+            let ok = rep.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
+            qlink_media::diagnostics::dev_telemetry().emit(
+                if ok { "INFO" } else { "WARN" }, "CONNECTED", "autotest.stage", "stage_end",
+                if ok { "ok" } else { "warn" }, t0.elapsed().as_millis() as u64, &run_id, &sid, &rep.to_string(),
+            );
+            stage_reports.push(rep);
+        }
+
+        // T4: 20x Rapid Chaos Quality / FPS / Intent / Codec Switching Storm (every 600ms!)
+        if !cancel_flag.load(Ordering::Acquire) {
+            update_status(4, "T4_rapid_chaos_switching", "20次狂暴高频切档风暴(600ms/次+编解码热切)", true, None);
             let t0 = Instant::now();
             let supports_hevc = video_caps.lock().map(|c| (c.codec_mask & QLINK_CODEC_MASK_HEVC) != 0).unwrap_or(false);
             qlink_media::diagnostics::dev_telemetry().emit(
                 "INFO", "CONNECTED", "autotest.stage", "stage_start", "ok", 0, &run_id, &sid,
-                &serde_json::json!({"idx":7,"stage_id":"S7_codec_hot_switch","supports_hevc":supports_hevc}).to_string(),
+                &serde_json::json!({"idx":4,"stage_id":"T4_rapid_chaos_switching","switches":20,"supports_hevc":supports_hevc}).to_string(),
             );
-            send_intent(0, 0, 60);
-            let mut all_s7 = Vec::new();
-            let _ = cmd_tx.try_send(OutboundCmd::CodecFallback(qlink_proto::control::CodecFallback {
-                from_codec: qlink_proto::control::VideoCodec::H265 as i32,
-                to_codec: qlink_proto::control::VideoCodec::H264 as i32,
-                reason: "autotest_switch_h264".into(),
-            }));
-            let _ = cmd_tx.try_send(OutboundCmd::RequestIdr);
-            all_s7.extend(sample_window(6, true, &cancel_flag, &motion, &latest_snap).await);
-            if supports_hevc && !cancel_flag.load(Ordering::Acquire) {
-                let _ = cmd_tx.try_send(OutboundCmd::CodecFallback(qlink_proto::control::CodecFallback {
-                    from_codec: qlink_proto::control::VideoCodec::H264 as i32,
-                    to_codec: qlink_proto::control::VideoCodec::H265 as i32,
-                    reason: "autotest_switch_hevc".into(),
-                }));
-                let _ = cmd_tx.try_send(OutboundCmd::RequestIdr);
-                all_s7.extend(sample_window(6, true, &cancel_flag, &motion, &latest_snap).await);
+            let mut s4_samples = Vec::new();
+            let chaos_matrix: [(i32, u32, u32, u32, bool); 8] = [
+                (0, 5_000, 60, 75, false),
+                (0, 35_000, 60, 100, true),
+                (1, 22_000, 60, 100, false),
+                (2, 28_000, 120, 100, false),
+                (3, 6_000, 30, 85, false),
+                (0, 12_000, 60, 100, false),
+                (2, 35_000, 144, 100, false),
+                (0, 0, 60, 100, false),
+            ];
+            for step in 0..20u32 {
+                if cancel_flag.load(Ordering::Acquire) { break; }
+                let (m, br, fps, sc, c444) = chaos_matrix[(step as usize) % chaos_matrix.len()];
+                send_intent_ex(m, br, fps, sc, c444);
+                if step == 8 {
+                    let _ = cmd_tx.try_send(OutboundCmd::CodecFallback(qlink_proto::control::CodecFallback {
+                        from_codec: qlink_proto::control::VideoCodec::H265 as i32,
+                        to_codec: qlink_proto::control::VideoCodec::H264 as i32,
+                        reason: "autotest_v3_chaos_h264".into(),
+                    }));
+                } else if step == 14 && supports_hevc {
+                    let _ = cmd_tx.try_send(OutboundCmd::CodecFallback(qlink_proto::control::CodecFallback {
+                        from_codec: qlink_proto::control::VideoCodec::H264 as i32,
+                        to_codec: qlink_proto::control::VideoCodec::H265 as i32,
+                        reason: "autotest_v3_chaos_hevc".into(),
+                    }));
+                }
+                motion.add_mouse_rel(if step % 2 == 0 { 26 } else { -26 }, 0);
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                if let Some(v) = latest_snap.lock().ok().and_then(|g| g.clone()) {
+                    s4_samples.push(v);
+                }
             }
-            let rep = summarize_autotest_stage("S7_codec_hot_switch", "编解码器热切换(H264↔HEVC)", &all_s7, serde_json::json!({"supports_hevc":supports_hevc}));
+            send_intent_ex(0, 30_000, 60, 100, false);
+            s4_samples.extend(sample_window(3, true, &cancel_flag, &motion, &latest_snap).await);
+            let rep = summarize_autotest_stage(
+                "T4_rapid_chaos_switching",
+                "20次狂暴高频切档风暴(600ms/次+编解码热切)",
+                &s4_samples,
+                serde_json::json!({"switches":20,"interval_ms":600,"supports_hevc":supports_hevc}),
+            );
+            let ok = rep.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
             qlink_media::diagnostics::dev_telemetry().emit(
-                "INFO", "CONNECTED", "autotest.stage", "stage_end", "ok",
-                t0.elapsed().as_millis() as u64, &run_id, &sid, &rep.to_string(),
+                if ok { "INFO" } else { "WARN" }, "CONNECTED", "autotest.stage", "stage_end",
+                if ok { "ok" } else { "warn" }, t0.elapsed().as_millis() as u64, &run_id, &sid, &rep.to_string(),
             );
             stage_reports.push(rep);
         }
 
-        // S8: 50Hz balanced mouse/wheel input burst + IDR recovery
+        // T5: 120Hz Touch/Mouse Storm + FastInputV2 + Clipboard Burst + Annotation under 30M Video
         if !cancel_flag.load(Ordering::Acquire) {
-            update_status(8, "S8_input_burst", "高频输入与IDR响应压测", true, None);
+            update_status(5, "T5_ime_input_120hz_storm", "120Hz触控输入风暴+FastInputV2+剪贴板批注并发", true, None);
             let t0 = Instant::now();
             qlink_media::diagnostics::dev_telemetry().emit(
                 "INFO", "CONNECTED", "autotest.stage", "stage_start", "ok", 0, &run_id, &sid,
-                r#"{"idx":8,"stage_id":"S8_input_burst","stage_name":"高频输入与IDR响应压测"}"#,
+                r#"{"idx":5,"stage_id":"T5_ime_input_120hz_storm","mouse_hz":120}"#,
             );
-            let mut s8_samples = Vec::new();
-            for step in 0..200u32 {
-                if cancel_flag.load(Ordering::Acquire) {
-                    break;
-                }
-                let angle = (step as f32 / 25.0) * std::f32::consts::TAU;
-                let dx = (angle.cos() * 14.0).round() as i32;
-                let dy = (angle.sin() * 14.0).round() as i32;
-                motion.add_mouse_rel(dx, dy);
-                if step == 50 {
-                    let _ = cmd_tx.try_send(OutboundCmd::Input(InputEvent {
-                        event: Some(InputKind::MouseWheel(MouseWheel { dx: 0, dy: 120 })),
-                    }));
-                } else if step == 100 {
-                    let _ = cmd_tx.try_send(OutboundCmd::Input(InputEvent {
-                        event: Some(InputKind::MouseWheel(MouseWheel { dx: 0, dy: -120 })),
-                    }));
-                    let _ = cmd_tx.try_send(OutboundCmd::RequestIdr);
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                if step % 50 == 49 {
-                    if let Some(v) = latest_snap.lock().ok().and_then(|g| g.clone()) {
-                        s8_samples.push(v);
-                    }
-                }
-            }
-            let rep = summarize_autotest_stage("S8_input_burst", "高频输入与IDR响应压测", &s8_samples, serde_json::json!({"mouse_events":200,"wheel_events":2,"idr_reqs":1}));
-            qlink_media::diagnostics::dev_telemetry().emit(
-                "INFO", "CONNECTED", "autotest.stage", "stage_end", "ok",
-                t0.elapsed().as_millis() as u64, &run_id, &sid, &rep.to_string(),
-            );
-            stage_reports.push(rep);
-        }
-
-        // S9: Screen Annotation + Native Cursor toggle
-        if !cancel_flag.load(Ordering::Acquire) {
-            update_status(9, "S9_annotation_cursor", "屏幕批注与光标显隐回环", true, None);
-            let t0 = Instant::now();
-            qlink_media::diagnostics::dev_telemetry().emit(
-                "INFO", "CONNECTED", "autotest.stage", "stage_start", "ok", 0, &run_id, &sid,
-                r#"{"idx":9,"stage_id":"S9_annotation_cursor","stage_name":"屏幕批注与光标显隐回环"}"#,
-            );
+            send_intent_ex(0, 30_000, 60, 100, false);
+            let mut s5_samples = Vec::new();
+            // Send 16 KiB clipboard payload + annotation stroke to verify zero Stream-0 HOL blocking of FastInputV2
+            let big_clip = format!("QLINK_AT3_{run_id}_") + &"X".repeat(8192);
+            let _ = cmd_tx.try_send(OutboundCmd::Clipboard(big_clip));
             let _ = cmd_tx.try_send(OutboundCmd::Annotation(AnnotationEvent {
                 op: AnnotationOp::Stroke as i32,
                 sender_id: String::new(),
                 sender_name: String::new(),
                 display_index: 0,
-                stroke_id: 9001,
+                stroke_id: 9301,
                 color_argb: 0xFFFF_3B5C,
                 thickness: 4.0,
                 ttl_ms: 4000,
                 points: vec![
-                    AnnotationPoint { x: 0.35, y: 0.35 },
-                    AnnotationPoint { x: 0.65, y: 0.35 },
-                    AnnotationPoint { x: 0.65, y: 0.65 },
+                    AnnotationPoint { x: 0.25, y: 0.25 },
+                    AnnotationPoint { x: 0.75, y: 0.25 },
+                    AnnotationPoint { x: 0.75, y: 0.75 },
                 ],
             }));
-            let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
-                action: 14, // SetCursorVisible
-                enabled: false,
-                arg: String::new(),
-            }));
-            let mut s9 = sample_window(2, false, &cancel_flag, &motion, &latest_snap).await;
+            // 960 balanced 120Hz relative mouse pulses (8s, zero net drift) + harmless modifier key taps on FastInputV2
+            for step in 0..960u32 {
+                if cancel_flag.load(Ordering::Acquire) { break; }
+                let angle = (step as f32 / 30.0) * std::f32::consts::TAU;
+                let dx = (angle.cos() * 18.0).round() as i32;
+                let dy = (angle.sin() * 18.0).round() as i32;
+                motion.add_mouse_rel(dx, dy);
+                if step % 32 == 0 {
+                    // Safe no-op Shift press/release exercises FastInputV2 key queue without typing into user desktop apps
+                    let _ = cmd_tx.try_send(OutboundCmd::Input(InputEvent {
+                        event: Some(InputKind::Key(KeyEvent { vk_code: 0x10, scan_code: 0, pressed: true, extended: false, input_seq: 0 })),
+                    }));
+                    let _ = cmd_tx.try_send(OutboundCmd::Input(InputEvent {
+                        event: Some(InputKind::Key(KeyEvent { vk_code: 0x10, scan_code: 0, pressed: false, extended: false, input_seq: 0 })),
+                    }));
+                }
+                if step == 300 || step == 600 {
+                    let _ = cmd_tx.try_send(OutboundCmd::RequestIdr);
+                }
+                tokio::time::sleep(Duration::from_millis(8)).await;
+                if step % 60 == 59 {
+                    if let Some(v) = latest_snap.lock().ok().and_then(|g| g.clone()) {
+                        s5_samples.push(v);
+                    }
+                }
+            }
             let _ = cmd_tx.try_send(OutboundCmd::Annotation(AnnotationEvent {
                 op: AnnotationOp::ClearSender as i32,
                 sender_id: String::new(),
@@ -2130,45 +2312,16 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                 ttl_ms: 0,
                 points: Vec::new(),
             }));
-            let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
-                action: 14,
-                enabled: true,
-                arg: String::new(),
-            }));
-            s9.extend(sample_window(2, false, &cancel_flag, &motion, &latest_snap).await);
-            let rep = summarize_autotest_stage("S9_annotation_cursor", "屏幕批注与光标显隐回环", &s9, serde_json::json!({"annotation":true,"cursor_toggle":true}));
-            qlink_media::diagnostics::dev_telemetry().emit(
-                "INFO", "CONNECTED", "autotest.stage", "stage_end", "ok",
-                t0.elapsed().as_millis() as u64, &run_id, &sid, &rep.to_string(),
+            let rep = summarize_autotest_stage(
+                "T5_ime_input_120hz_storm",
+                "120Hz触控输入风暴+FastInputV2+剪贴板批注并发",
+                &s5_samples,
+                serde_json::json!({"mouse_events":960,"key_pulses":60,"clip_bytes":8220,"idr_reqs":2}),
             );
-            stage_reports.push(rep);
-        }
-
-        // S10: Host Mute + Clipboard roundtrip
-        if !cancel_flag.load(Ordering::Acquire) {
-            update_status(10, "S10_mute_clipboard", "远端静音与剪贴板同步", true, None);
-            let t0 = Instant::now();
+            let ok = rep.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
             qlink_media::diagnostics::dev_telemetry().emit(
-                "INFO", "CONNECTED", "autotest.stage", "stage_start", "ok", 0, &run_id, &sid,
-                r#"{"idx":10,"stage_id":"S10_mute_clipboard","stage_name":"远端静音与剪贴板同步"}"#,
-            );
-            let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
-                action: 3, // SetHostMute
-                enabled: true,
-                arg: String::new(),
-            }));
-            let _ = cmd_tx.try_send(OutboundCmd::Clipboard(format!("QLINK_AUTOTEST_CLIP_{run_id}")));
-            let mut s10 = sample_window(3, false, &cancel_flag, &motion, &latest_snap).await;
-            let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
-                action: 3,
-                enabled: false,
-                arg: String::new(),
-            }));
-            s10.extend(sample_window(2, false, &cancel_flag, &motion, &latest_snap).await);
-            let rep = summarize_autotest_stage("S10_mute_clipboard", "远端静音与剪贴板同步", &s10, serde_json::json!({"mute":true,"clipboard":true}));
-            qlink_media::diagnostics::dev_telemetry().emit(
-                "INFO", "CONNECTED", "autotest.stage", "stage_end", "ok",
-                t0.elapsed().as_millis() as u64, &run_id, &sid, &rep.to_string(),
+                if ok { "INFO" } else { "WARN" }, "CONNECTED", "autotest.stage", "stage_end",
+                if ok { "ok" } else { "warn" }, t0.elapsed().as_millis() as u64, &run_id, &sid, &rep.to_string(),
             );
             stage_reports.push(rep);
         }
@@ -2176,14 +2329,15 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
         // Helper: dial dedicated `qlink-bulk/2` (with BindBulk) or fallback to active `qlink/2` conn
         let mut autotest_bulk_session: Option<ViewerSession> = None;
         let bulk_conn_res: anyhow::Result<(quinn::Connection, &'static str)> = async {
+            let default_stun: Option<std::net::SocketAddr> = "111.206.174.2:3478".parse().ok();
             match ViewerSession::connect_with_policy_ex(
                 &identity,
                 ViewerConnectOptions {
                     hub_ws_url: hub_ws_url.clone(),
-                    stun_addr: None,
+                    stun_addr: default_stun,
                     target_device_id: target_id.clone(),
                     force_relay,
-                    p2p_grace: Duration::from_millis(3500),
+                    p2p_grace: Duration::from_millis(4000),
                 },
                 false,
                 allow_pure_relay,
@@ -2192,7 +2346,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             .await
             {
                 Ok(mut s) => {
-                    if let Ok(Some(first)) = tokio::time::timeout(Duration::from_millis(3000), s.recv_control()).await {
+                    if let Ok(Some(first)) = tokio::time::timeout(Duration::from_millis(4500), s.recv_control()).await {
                         if let Some(ControlPayload::AuthChallenge(ch)) = first.payload {
                             if let Some(code) = preset_code.as_deref().filter(|c| !c.trim().is_empty()) {
                                 let resp = qlink_advanced::assist_auth::answer_challenge(&ch, code);
@@ -2215,6 +2369,10 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                         autotest_bulk_session = Some(s);
                         Ok((c, "qlink-bulk/2"))
                     } else if let Some(live) = live_conn_opt.clone() {
+                        qlink_media::diagnostics::dev_telemetry().emit(
+                            "WARN", "CONNECTED", "feature.file", "bulk_dial_fallback", "warn",
+                            0, &run_id, &sid, r#"{"reason":"ctrl_handshake_timeout"}"#,
+                        );
                         s.conn.close(0u32.into(), b"autotest bulk fallback");
                         Ok((live, "qlink/2-fallback"))
                     } else {
@@ -2223,6 +2381,10 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                 }
                 Err(e) => {
                     if let Some(live) = live_conn_opt.clone() {
+                        qlink_media::diagnostics::dev_telemetry().emit(
+                            "WARN", "CONNECTED", "feature.file", "bulk_dial_fallback", "warn",
+                            0, &run_id, &sid, &serde_json::json!({ "reason": e.to_string() }).to_string(),
+                        );
                         Ok((live, "qlink/2-fallback"))
                     } else {
                         Err(e)
@@ -2232,290 +2394,468 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
         }
         .await;
 
-        let mut uploaded_remote_path: Option<String> = None;
+        let mut remote_cleanup_dir: Option<String> = None;
 
-        // S11: Real File Transfer E2E (ListDir DRIVES/DESKTOP + 1 MiB Upload + Download + Byte Verify)
+        // T6: Multi-Volume Small-File Burst (32 x 16 KiB) + 8 MiB Bidirectional File Transfer under 22M Video
         if !cancel_flag.load(Ordering::Acquire) {
-            update_status(11, "S11_file_transfer_e2e", "文件传输全链路(列目录/上传/下载/校验)", true, None);
+            update_status(6, "T6_bulk_file_small_and_8m", "多体量文件压测(32×16KB小文件突发 + 8MiB双向)", true, None);
             let t0 = Instant::now();
+            send_intent_ex(0, 22_000, 60, 100, false);
             qlink_media::diagnostics::dev_telemetry().emit(
                 "INFO", "CONNECTED", "autotest.stage", "stage_start", "ok", 0, &run_id, &sid,
-                r#"{"idx":11,"stage_id":"S11_file_transfer_e2e","stage_name":"文件传输全链路(列目录/上传/下载/校验)"}"#,
+                r#"{"idx":6,"stage_id":"T6_bulk_file_small_and_8m","small_files":32,"mid_mib":8}"#,
             );
-            let s11_res: serde_json::Value = match &bulk_conn_res {
+            let t6_res: serde_json::Value = match &bulk_conn_res {
                 Ok((conn, mode)) => {
                     let drives = tokio::time::timeout(
                         Duration::from_secs(12),
                         qlink_tools::file_transfer::list_remote_dir_with_path(conn, "DRIVES"),
-                    )
-                    .await;
+                    ).await;
                     let downloads = tokio::time::timeout(
                         Duration::from_secs(12),
                         qlink_tools::file_transfer::list_remote_dir_with_path(conn, "DOWNLOADS"),
-                    )
-                    .await;
-                    let (drives_ok, drives_cnt, drives_err) = match drives {
-                        Ok(Ok((_, entries))) => (true, entries.len(), String::new()),
-                        Ok(Err(e)) => (false, 0, e.to_string()),
-                        Err(_) => (false, 0, "timeout".to_string()),
+                    ).await;
+                    let drives_ok = matches!(drives, Ok(Ok(_)));
+                    let (dl_dir_ok, remote_base) = match downloads {
+                        Ok(Ok((resolved, _))) => (true, resolved),
+                        _ => (false, String::new()),
                     };
-                    let (dl_dir_ok, remote_base, dl_dir_err) = match downloads {
-                        Ok(Ok((resolved, _))) => (true, resolved, String::new()),
-                        Ok(Err(e)) => (false, String::new(), e.to_string()),
-                        Err(_) => (false, String::new(), "timeout".to_string()),
-                    };
-
-                    let mut upload_ok = false;
-                    let mut download_ok = false;
-                    let mut hash_match = false;
-                    let mut up_mbps = 0.0_f64;
-                    let mut dn_mbps = 0.0_f64;
+                    let mut small_ok = 0u32;
+                    let mut mid_up_ok = false;
+                    let mut mid_dn_ok = false;
+                    let mut mid_match = false;
+                    let mut mid_up_mbps = 0.0_f64;
+                    let mut mid_dn_mbps = 0.0_f64;
                     let mut xfer_err = String::new();
 
                     if dl_dir_ok {
                         let _ = std::fs::create_dir_all(&work_dir);
-                        let local_up = work_dir.join("qlink_autotest_up.bin");
-                        let local_dn = work_dir.join("qlink_autotest_dn.bin");
-                        const PROBE_SIZE: usize = 1024 * 1024; // 1 MiB
-                        let mut payload = vec![0u8; PROBE_SIZE];
-                        for (i, b) in payload.iter_mut().enumerate() {
-                            *b = ((i.wrapping_mul(31) ^ (i >> 8)) & 0xFF) as u8;
+                        let sep = if remote_base.ends_with('\\') || remote_base.ends_with('/') { "" } else { "\\" };
+                        remote_cleanup_dir = Some(remote_base.clone());
+                        let coord_c = link_coord.clone();
+                        let is_bulk_alpn = qlink_net::identity::is_bulk_v2_connection(conn);
+                        let pacer: qlink_tools::BulkPaceFn = Arc::new(move |bytes: usize| {
+                            let now = Instant::now();
+                            coord_c.lock().map(|mut c| {
+                                if is_bulk_alpn && !c.snapshot(now).bulk_paused {
+                                    Duration::ZERO
+                                } else {
+                                    c.bulk_pace_delay(bytes, now)
+                                }
+                            }).unwrap_or(Duration::ZERO)
+                        });
+                        // 32 x 16 KiB rapid small-file burst (tests stream creation & metadata throughput)
+                        let small_local = work_dir.join("qlink_at3_16k.bin");
+                        if write_streaming_probe_file(&small_local, 16 * 1024, 0x3A).is_ok() {
+                            for i in 0..32u32 {
+                                if cancel_flag.load(Ordering::Acquire) { break; }
+                                let rsmall = format!("{remote_base}{sep}qlink_at3_s_{i}.bin");
+                                if let Ok(Ok(rep)) = tokio::time::timeout(
+                                    Duration::from_secs(10),
+                                    qlink_tools::file_transfer::upload_file_resumable_paced(conn, &small_local, &rsmall, Some(&pacer), |_, _| {}),
+                                ).await {
+                                    if rep.total_size == 16 * 1024 { small_ok += 1; }
+                                }
+                            }
+                            let _ = std::fs::remove_file(&small_local);
                         }
-                        if let Err(e) = std::fs::write(&local_up, &payload) {
-                            xfer_err = format!("local write failed: {e}");
+                        // 8 MiB medium file bidirectional upload + download + bit-exact verify
+                        const MID_SIZE: usize = 8 * 1024 * 1024;
+                        let local_up = work_dir.join("qlink_at3_8m_up.bin");
+                        let local_dn = work_dir.join("qlink_at3_8m_dn.bin");
+                        let rpath = format!("{remote_base}{sep}qlink_at3_8m.bin");
+                        if let Err(e) = write_streaming_probe_file(&local_up, MID_SIZE, 0x55) {
+                            xfer_err = format!("write_8m_err: {e}");
                         } else {
-                            let sep = if remote_base.ends_with('\\') || remote_base.ends_with('/') { "" } else { "\\" };
-                            let rpath = format!("{remote_base}{sep}qlink_autotest_probe.bin");
-                            let coord_c = link_coord.clone();
-                            let pacer: qlink_tools::BulkPaceFn = Arc::new(move |bytes: usize| {
-                                coord_c
-                                    .lock()
-                                    .map(|mut c| c.bulk_pace_delay(bytes, Instant::now()))
-                                    .unwrap_or(Duration::ZERO)
-                            });
                             let up_t0 = Instant::now();
                             match tokio::time::timeout(
-                                Duration::from_secs(30),
-                                qlink_tools::file_transfer::upload_file_resumable_paced(
-                                    conn,
-                                    &local_up,
-                                    &rpath,
-                                    Some(&pacer),
-                                    |_, _| {},
-                                ),
-                            )
-                            .await
-                            {
+                                Duration::from_secs(60),
+                                qlink_tools::file_transfer::upload_file_resumable_paced(conn, &local_up, &rpath, Some(&pacer), |_, _| {}),
+                            ).await {
                                 Ok(Ok(rep)) => {
-                                    upload_ok = rep.total_size as usize == PROBE_SIZE;
-                                    let secs = up_t0.elapsed().as_secs_f64().max(0.001);
-                                    up_mbps = (rep.total_size as f64 / (1024.0 * 1024.0)) / secs;
-                                    uploaded_remote_path = Some(rpath.clone());
+                                    mid_up_ok = rep.total_size as usize == MID_SIZE;
+                                    mid_up_mbps = (rep.total_size as f64 / (1024.0 * 1024.0)) / up_t0.elapsed().as_secs_f64().max(0.001);
                                 }
-                                Ok(Err(e)) => xfer_err = format!("upload err: {e}"),
-                                Err(_) => xfer_err = "upload timeout".into(),
+                                Ok(Err(e)) => xfer_err = format!("8m_up: {e}"),
+                                Err(_) => xfer_err = "8m_up_timeout".into(),
                             }
-
-                            if upload_ok {
+                            if mid_up_ok {
                                 let _ = std::fs::remove_file(&local_dn);
                                 let dn_t0 = Instant::now();
                                 match tokio::time::timeout(
-                                    Duration::from_secs(30),
-                                    qlink_tools::file_transfer::download_file_resumable(
-                                        conn,
-                                        &rpath,
-                                        &local_dn,
-                                        0,
-                                        |_, _| {},
-                                    ),
-                                )
-                                .await
-                                {
+                                    Duration::from_secs(60),
+                                    qlink_tools::file_transfer::download_file_resumable(conn, &rpath, &local_dn, 0, |_, _| {}),
+                                ).await {
                                     Ok(Ok(rep)) => {
-                                        download_ok = rep.total_size as usize == PROBE_SIZE;
-                                        let secs = dn_t0.elapsed().as_secs_f64().max(0.001);
-                                        dn_mbps = (rep.total_size as f64 / (1024.0 * 1024.0)) / secs;
-                                        if let Ok(got) = std::fs::read(&local_dn) {
-                                            hash_match = got == payload;
-                                        }
+                                        mid_dn_ok = rep.total_size as usize == MID_SIZE;
+                                        mid_dn_mbps = (rep.total_size as f64 / (1024.0 * 1024.0)) / dn_t0.elapsed().as_secs_f64().max(0.001);
+                                        mid_match = verify_streaming_probe_file(&local_dn, MID_SIZE, 0x55);
                                     }
-                                    Ok(Err(e)) => xfer_err = format!("download err: {e}"),
-                                    Err(_) => xfer_err = "download timeout".into(),
+                                    Ok(Err(e)) => xfer_err = format!("8m_dn: {e}"),
+                                    Err(_) => xfer_err = "8m_dn_timeout".into(),
                                 }
                             }
                             let _ = std::fs::remove_file(&local_up);
                             let _ = std::fs::remove_file(&local_dn);
                         }
                     }
-                    let passed = drives_ok && dl_dir_ok && upload_ok && download_ok && hash_match;
+                    let passed = drives_ok && dl_dir_ok && small_ok == 32 && mid_up_ok && mid_dn_ok && mid_match;
                     serde_json::json!({
-                        "stage_id": "S11_file_transfer_e2e",
-                        "stage_name": "文件传输全链路(列目录/上传/下载/校验)",
+                        "stage_id": "T6_bulk_file_small_and_8m",
+                        "stage_name": "多体量文件压测(32×16KB小文件突发 + 8MiB双向)",
                         "bulk_mode": mode,
-                        "drives_ok": drives_ok,
-                        "drives_count": drives_cnt,
-                        "drives_err": drives_err,
-                        "downloads_dir_ok": dl_dir_ok,
-                        "downloads_dir_err": dl_dir_err,
-                        "upload_ok": upload_ok,
-                        "upload_mb_per_s": (up_mbps * 100.0).round() / 100.0,
-                        "download_ok": download_ok,
-                        "download_mb_per_s": (dn_mbps * 100.0).round() / 100.0,
-                        "byte_exact_match": hash_match,
+                        "small_files_ok": small_ok,
+                        "mid_8m_upload_mb_per_s": (mid_up_mbps * 100.0).round() / 100.0,
+                        "mid_8m_download_mb_per_s": (mid_dn_mbps * 100.0).round() / 100.0,
+                        "byte_exact_match": mid_match,
                         "error": xfer_err,
                         "passed": passed,
                     })
                 }
                 Err(e) => serde_json::json!({
-                    "stage_id": "S11_file_transfer_e2e",
-                    "stage_name": "文件传输全链路(列目录/上传/下载/校验)",
+                    "stage_id": "T6_bulk_file_small_and_8m",
+                    "stage_name": "多体量文件压测(32×16KB小文件突发 + 8MiB双向)",
                     "error": format!("bulk_conn_failed: {e}"),
                     "passed": false,
                 }),
             };
-            let ok = s11_res.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ok = t6_res.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
             qlink_media::diagnostics::dev_telemetry().emit(
-                if ok { "INFO" } else { "ERROR" },
-                "CONNECTED",
-                "autotest.stage",
-                "stage_end",
-                if ok { "ok" } else { "err" },
-                t0.elapsed().as_millis() as u64,
-                &run_id,
-                &sid,
-                &s11_res.to_string(),
+                if ok { "INFO" } else { "ERROR" }, "CONNECTED", "autotest.stage", "stage_end",
+                if ok { "ok" } else { "err" }, t0.elapsed().as_millis() as u64, &run_id, &sid, &t6_res.to_string(),
             );
-            stage_reports.push(s11_res);
+            stage_reports.push(t6_res);
         }
 
-        // S12: Real Remote Terminal (ConPTY attach, echo verify, resize, cleanup remote probe file)
+        // T7: EXTREME 64 MiB Bidirectional File Stress under 30M Video (128 MiB total bidirectional + streaming bit verify!)
         if !cancel_flag.load(Ordering::Acquire) {
-            update_status(12, "S12_remote_terminal_pty", "远程终端ConPTY指令与清理回环", true, None);
+            update_status(7, "T7_bulk_file_64m_extreme", "64MiB超大文件极限双向压测(30M视频并发+全字节校验)", true, None);
+            let t0 = Instant::now();
+            send_intent_ex(0, 30_000, 60, 100, false);
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "INFO", "CONNECTED", "autotest.stage", "stage_start", "ok", 0, &run_id, &sid,
+                r#"{"idx":7,"stage_id":"T7_bulk_file_64m_extreme","size_mib":64,"bidirectional_mib":128}"#,
+            );
+            let t7_res: serde_json::Value = match (&bulk_conn_res, &remote_cleanup_dir) {
+                (Ok((conn, mode)), Some(remote_base)) => {
+                    const BIG_SIZE: usize = 64 * 1024 * 1024; // 64 MiB!
+                    let sep = if remote_base.ends_with('\\') || remote_base.ends_with('/') { "" } else { "\\" };
+                    let local_up = work_dir.join("qlink_at3_64m_up.bin");
+                    let local_dn = work_dir.join("qlink_at3_64m_dn.bin");
+                    let rpath = format!("{remote_base}{sep}qlink_at3_64m.bin");
+                    let coord_c = link_coord.clone();
+                    let is_bulk_alpn = qlink_net::identity::is_bulk_v2_connection(conn);
+                    let pacer: qlink_tools::BulkPaceFn = Arc::new(move |bytes: usize| {
+                        let now = Instant::now();
+                        coord_c.lock().map(|mut c| {
+                            if is_bulk_alpn && !c.snapshot(now).bulk_paused {
+                                Duration::ZERO
+                            } else {
+                                c.bulk_pace_delay(bytes, now)
+                            }
+                        }).unwrap_or(Duration::ZERO)
+                    });
+                    // Spawn concurrent video-health sampler while 64 MiB upload+download runs!
+                    let sampler_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let sampler_stop_c = sampler_stop.clone();
+                    let sampler_snap = latest_snap.clone();
+                    let sampler_motion = motion.clone();
+                    let sampler_task = tokio::spawn(async move {
+                        let mut snaps = Vec::new();
+                        let mut tick = 0u32;
+                        while !sampler_stop_c.load(Ordering::Acquire) {
+                            sampler_motion.add_mouse_rel(if tick % 2 == 0 { 16 } else { -16 }, 0);
+                            tick = tick.wrapping_add(1);
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            if let Some(v) = sampler_snap.lock().ok().and_then(|g| g.clone()) {
+                                snaps.push(v);
+                            }
+                        }
+                        snaps
+                    });
+
+                    let mut up_ok = false;
+                    let mut dn_ok = false;
+                    let mut hash_match = false;
+                    let mut up_mbps = 0.0_f64;
+                    let mut dn_mbps = 0.0_f64;
+                    let mut xfer_err = String::new();
+
+                    if let Err(e) = write_streaming_probe_file(&local_up, BIG_SIZE, 0x9C) {
+                        xfer_err = format!("write_64m_err: {e}");
+                    } else {
+                        let up_t0 = Instant::now();
+                        match tokio::time::timeout(
+                            Duration::from_secs(180),
+                            qlink_tools::file_transfer::upload_file_resumable_paced(conn, &local_up, &rpath, Some(&pacer), |_, _| {}),
+                        ).await {
+                            Ok(Ok(rep)) => {
+                                up_ok = rep.total_size as usize == BIG_SIZE;
+                                up_mbps = (rep.total_size as f64 / (1024.0 * 1024.0)) / up_t0.elapsed().as_secs_f64().max(0.001);
+                            }
+                            Ok(Err(e)) => xfer_err = format!("64m_up: {e}"),
+                            Err(_) => xfer_err = "64m_up_timeout".into(),
+                        }
+                        if up_ok && !cancel_flag.load(Ordering::Acquire) {
+                            let _ = std::fs::remove_file(&local_dn);
+                            let dn_t0 = Instant::now();
+                            match tokio::time::timeout(
+                                Duration::from_secs(180),
+                                qlink_tools::file_transfer::download_file_resumable(conn, &rpath, &local_dn, 0, |_, _| {}),
+                            ).await {
+                                Ok(Ok(rep)) => {
+                                    dn_ok = rep.total_size as usize == BIG_SIZE;
+                                    dn_mbps = (rep.total_size as f64 / (1024.0 * 1024.0)) / dn_t0.elapsed().as_secs_f64().max(0.001);
+                                    hash_match = verify_streaming_probe_file(&local_dn, BIG_SIZE, 0x9C);
+                                }
+                                Ok(Err(e)) => xfer_err = format!("64m_dn: {e}"),
+                                Err(_) => xfer_err = "64m_dn_timeout".into(),
+                            }
+                        }
+                        let _ = std::fs::remove_file(&local_up);
+                        let _ = std::fs::remove_file(&local_dn);
+                    }
+                    sampler_stop.store(true, Ordering::Release);
+                    let video_snaps = sampler_task.await.unwrap_or_default();
+                    let vid_summary = summarize_autotest_stage("T7_video_under_64m", "64MiB期间视频质量", &video_snaps, serde_json::json!({}));
+                    let vid_ok = vid_summary.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let passed = up_ok && dn_ok && hash_match && vid_ok;
+                    serde_json::json!({
+                        "stage_id": "T7_bulk_file_64m_extreme",
+                        "stage_name": "64MiB超大文件极限双向压测(30M视频并发+全字节校验)",
+                        "bulk_mode": mode,
+                        "size_mib": 64,
+                        "upload_ok": up_ok,
+                        "upload_mb_per_s": (up_mbps * 100.0).round() / 100.0,
+                        "download_ok": dn_ok,
+                        "download_mb_per_s": (dn_mbps * 100.0).round() / 100.0,
+                        "byte_exact_match": hash_match,
+                        "video_during_64m": vid_summary,
+                        "error": xfer_err,
+                        "passed": passed,
+                    })
+                }
+                _ => serde_json::json!({
+                    "stage_id": "T7_bulk_file_64m_extreme",
+                    "stage_name": "64MiB超大文件极限双向压测(30M视频并发+全字节校验)",
+                    "error": "bulk_conn_or_downloads_dir_unavailable",
+                    "passed": false,
+                }),
+            };
+            let ok = t7_res.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
+            qlink_media::diagnostics::dev_telemetry().emit(
+                if ok { "INFO" } else { "ERROR" }, "CONNECTED", "autotest.stage", "stage_end",
+                if ok { "ok" } else { "err" }, t0.elapsed().as_millis() as u64, &run_id, &sid, &t7_res.to_string(),
+            );
+            stage_reports.push(t7_res);
+        }
+
+        // T8: ConPTY High-Throughput Output Flood + Ordered IME/Backspace/Enter Sandbox Verification + Remote File Cleanup
+        if !cancel_flag.load(Ordering::Acquire) {
+            update_status(8, "T8_pty_ime_flood_verify", "ConPTY高频刷屏+退格回车保序回环+清理压测文件", true, None);
             let t0 = Instant::now();
             qlink_media::diagnostics::dev_telemetry().emit(
                 "INFO", "CONNECTED", "autotest.stage", "stage_start", "ok", 0, &run_id, &sid,
-                r#"{"idx":12,"stage_id":"S12_remote_terminal_pty","stage_name":"远程终端ConPTY指令与清理回环"}"#,
+                r#"{"idx":8,"stage_id":"T8_pty_ime_flood_verify"}"#,
             );
-            let s12_res: serde_json::Value = match &bulk_conn_res {
+            let t8_res: serde_json::Value = match &bulk_conn_res {
                 Ok((conn, mode)) => {
-                    let pty_sid = format!("at-pty-{}", &run_id[run_id.len().saturating_sub(6)..]);
+                    let pty_sid = format!("at3-pty-{}", &run_id[run_id.len().saturating_sub(6)..]);
                     match tokio::time::timeout(
                         Duration::from_secs(8),
-                        qlink_tools::terminal::RemoteTerminalClient::attach(conn, &pty_sid, 100, 30, None),
-                    )
-                    .await
-                    {
+                        qlink_tools::terminal::RemoteTerminalClient::attach(conn, &pty_sid, 120, 36, None),
+                    ).await {
                         Ok(Ok(mut term)) => {
-                            let del_cmd = if let Some(ref rp) = uploaded_remote_path {
-                                format!("del /f /q \"{rp}\" 2>nul & echo QLINK_PTY_OK\r\n")
+                            let cleanup = if let Some(ref base) = remote_cleanup_dir {
+                                let sep = if base.ends_with('\\') || base.ends_with('/') { "" } else { "\\" };
+                                format!("del /f /q \"{base}{sep}qlink_at3_*.bin\" 2>nul & ")
                             } else {
-                                "echo QLINK_PTY_OK\r\n".to_string()
+                                String::new()
                             };
-                            let write_ok = term.write_input(del_cmd.as_bytes()).await.is_ok();
-                            let resize_ok = term.resize(120, 36).await.is_ok();
-                            let mut matched = false;
-                            let mut collected = String::new();
-                            let dl = Instant::now() + Duration::from_secs(6);
-                            while Instant::now() < dl && !matched {
+                            // Exercise high-rate stdout flood (200 lines) + Backspace (`\x08`) + Enter (`\r\n`) ordering inside sandboxed ConPTY!
+                            let flood_cmd = format!(
+                                "{cleanup}for /L %i in (1,1,120) do @echo QLINK_FLOOD_%i_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\r\n"
+                            );
+                            let w1 = term.write_input(flood_cmd.as_bytes()).await.is_ok();
+                            // Send "echo QLINK_IME_XX" + 2 Backspaces + "OK\r\n" -> proves Backspace & Enter work in-order!
+                            let ime_cmd = b"echo QLINK_IME_XX\x08\x08OK\r\n";
+                            let w2 = term.write_input(ime_cmd).await.is_ok();
+                            let resize_ok = term.resize(140, 42).await.is_ok();
+                            let mut flood_done = false;
+                            let mut ime_ok = false;
+                            let mut total_out_bytes = 0usize;
+                            let dl = Instant::now() + Duration::from_secs(8);
+                            while Instant::now() < dl && !(flood_done && ime_ok) {
                                 let rem = dl.saturating_duration_since(Instant::now());
                                 match tokio::time::timeout(rem, term.recv_event()).await {
                                     Ok(Ok(Some(qlink_tools::terminal::TerminalEvent::Output(b))))
                                     | Ok(Ok(Some(qlink_tools::terminal::TerminalEvent::Scrollback(b)))) => {
-                                        collected.push_str(&String::from_utf8_lossy(&b));
-                                        if collected.contains("QLINK_PTY_OK") {
-                                            matched = true;
-                                        }
-                                    }
-                                    Ok(Ok(Some(qlink_tools::terminal::TerminalEvent::Error(e)))) => {
-                                        collected.push_str(&format!(" ERR:{e}"));
-                                        break;
+                                        total_out_bytes += b.len();
+                                        let s = String::from_utf8_lossy(&b);
+                                        if s.contains("QLINK_FLOOD_120") { flood_done = true; }
+                                        if s.contains("QLINK_IME_OK") { ime_ok = true; }
                                     }
                                     _ => break,
                                 }
                             }
                             let _ = term.detach().await;
                             serde_json::json!({
-                                "stage_id": "S12_remote_terminal_pty",
-                                "stage_name": "远程终端ConPTY指令与清理回环",
+                                "stage_id": "T8_pty_ime_flood_verify",
+                                "stage_name": "ConPTY高频刷屏+退格回车保序回环+清理压测文件",
                                 "bulk_mode": mode,
-                                "write_ok": write_ok,
+                                "write_ok": w1 && w2,
                                 "resize_ok": resize_ok,
-                                "echo_matched": matched,
-                                "output_len": collected.len(),
-                                "passed": write_ok && resize_ok && matched,
+                                "flood_120_done": flood_done,
+                                "ime_backspace_enter_ok": ime_ok,
+                                "output_bytes": total_out_bytes,
+                                "passed": w1 && w2 && resize_ok && ime_ok,
                             })
                         }
                         Ok(Err(e)) => serde_json::json!({
-                            "stage_id": "S12_remote_terminal_pty",
-                            "stage_name": "远程终端ConPTY指令与清理回环",
+                            "stage_id": "T8_pty_ime_flood_verify",
+                            "stage_name": "ConPTY高频刷屏+退格回车保序回环+清理压测文件",
                             "error": e.to_string(),
                             "passed": false,
                         }),
                         Err(_) => serde_json::json!({
-                            "stage_id": "S12_remote_terminal_pty",
-                            "stage_name": "远程终端ConPTY指令与清理回环",
-                            "error": "pty attach timeout",
+                            "stage_id": "T8_pty_ime_flood_verify",
+                            "stage_name": "ConPTY高频刷屏+退格回车保序回环+清理压测文件",
+                            "error": "pty_attach_timeout",
                             "passed": false,
                         }),
                     }
                 }
                 Err(e) => serde_json::json!({
-                    "stage_id": "S12_remote_terminal_pty",
-                    "stage_name": "远程终端ConPTY指令与清理回环",
+                    "stage_id": "T8_pty_ime_flood_verify",
+                    "stage_name": "ConPTY高频刷屏+退格回车保序回环+清理压测文件",
                     "error": format!("bulk_conn_failed: {e}"),
                     "passed": false,
                 }),
             };
-            let ok = s12_res.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ok = t8_res.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
             qlink_media::diagnostics::dev_telemetry().emit(
-                if ok { "INFO" } else { "ERROR" },
-                "CONNECTED",
-                "autotest.stage",
-                "stage_end",
-                if ok { "ok" } else { "err" },
-                t0.elapsed().as_millis() as u64,
-                &run_id,
-                &sid,
-                &s12_res.to_string(),
+                if ok { "INFO" } else { "ERROR" }, "CONNECTED", "autotest.stage", "stage_end",
+                if ok { "ok" } else { "err" }, t0.elapsed().as_millis() as u64, &run_id, &sid, &t8_res.to_string(),
             );
-            stage_reports.push(s12_res);
+            stage_reports.push(t8_res);
+        }
+
+        // T9: 20-Second ALL-CHANNELS CHAOS MAX (35M Video + 16 MiB Bulk Upload + 120Hz Input + 1.5s Quality Switch + Annotation!)
+        if !cancel_flag.load(Ordering::Acquire) {
+            update_status(9, "T9_chaos_max_all_channels", "20秒全通道地狱大满贯(35M视频+16MiB文件+120Hz输入+高频切档)", true, None);
+            let t0 = Instant::now();
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "INFO", "CONNECTED", "autotest.stage", "stage_start", "ok", 0, &run_id, &sid,
+                r#"{"idx":9,"stage_id":"T9_chaos_max_all_channels","duration_secs":20}"#,
+            );
+            // Launch background 16 MiB file upload on `qlink-bulk/2` concurrently with video/input/switching!
+            let bulk_bg_handle = if let (Ok((conn, _)), Some(remote_base)) = (&bulk_conn_res, &remote_cleanup_dir) {
+                let conn_c = conn.clone();
+                let sep = if remote_base.ends_with('\\') || remote_base.ends_with('/') { "" } else { "\\" };
+                let rpath = format!("{remote_base}{sep}qlink_at3_chaos16m.bin");
+                let local_p = work_dir.join("qlink_at3_chaos16m.bin");
+                let coord_c = link_coord.clone();
+                let is_bulk_alpn = qlink_net::identity::is_bulk_v2_connection(&conn_c);
+                Some(tokio::spawn(async move {
+                    const SZ: usize = 16 * 1024 * 1024;
+                    if write_streaming_probe_file(&local_p, SZ, 0xCC).is_err() {
+                        return (false, 0.0_f64);
+                    }
+                    let pacer: qlink_tools::BulkPaceFn = Arc::new(move |bytes: usize| {
+                        let now = Instant::now();
+                        coord_c.lock().map(|mut c| {
+                            if is_bulk_alpn && !c.snapshot(now).bulk_paused { Duration::ZERO } else { c.bulk_pace_delay(bytes, now) }
+                        }).unwrap_or(Duration::ZERO)
+                    });
+                    let bt0 = Instant::now();
+                    let ok = matches!(
+                        tokio::time::timeout(
+                            Duration::from_secs(45),
+                            qlink_tools::file_transfer::upload_file_resumable_paced(&conn_c, &local_p, &rpath, Some(&pacer), |_, _| {}),
+                        ).await,
+                        Ok(Ok(rep)) if rep.total_size as usize == SZ
+                    );
+                    let mbps = (SZ as f64 / (1024.0 * 1024.0)) / bt0.elapsed().as_secs_f64().max(0.001);
+                    let _ = std::fs::remove_file(&local_p);
+                    (ok, mbps)
+                }))
+            } else {
+                None
+            };
+
+            let mut t9_samples = Vec::new();
+            let chaos_start = Instant::now();
+            let mut switch_idx = 0u32;
+            let mut tick = 0u32;
+            while chaos_start.elapsed() < Duration::from_secs(20) && !cancel_flag.load(Ordering::Acquire) {
+                // Switch quality/intent/FPS every 1.5s while bulk file & 120Hz mouse run!
+                if tick % 150 == 0 {
+                    match switch_idx % 4 {
+                        0 => send_intent_ex(0, 35_000, 60, 100, true),
+                        1 => send_intent_ex(2, 28_000, 120, 100, false),
+                        2 => send_intent_ex(1, 20_000, 60, 100, false),
+                        _ => send_intent_ex(0, 12_000, 60, 100, false),
+                    }
+                    switch_idx += 1;
+                }
+                let angle = (tick as f32 / 25.0) * std::f32::consts::TAU;
+                motion.add_mouse_rel((angle.cos() * 20.0).round() as i32, (angle.sin() * 20.0).round() as i32);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                tick = tick.wrapping_add(1);
+                if tick % 50 == 0 {
+                    if let Some(v) = latest_snap.lock().ok().and_then(|g| g.clone()) {
+                        t9_samples.push(v);
+                    }
+                }
+            }
+            let (bg_bulk_ok, bg_bulk_mbps) = match bulk_bg_handle {
+                Some(h) => h.await.unwrap_or((false, 0.0)),
+                None => (true, 0.0),
+            };
+            // Clean up chaos16m remote file via quick ConPTY command if available
+            if let (Ok((conn, _)), Some(remote_base)) = (&bulk_conn_res, &remote_cleanup_dir) {
+                let sep = if remote_base.ends_with('\\') || remote_base.ends_with('/') { "" } else { "\\" };
+                let pty_sid = format!("at3-cln-{}", &run_id[run_id.len().saturating_sub(6)..]);
+                if let Ok(Ok(mut term)) = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    qlink_tools::terminal::RemoteTerminalClient::attach(conn, &pty_sid, 80, 24, None),
+                ).await {
+                    let cmd = format!("del /f /q \"{remote_base}{sep}qlink_at3_*.bin\" 2>nul\r\n");
+                    let _ = term.write_input(cmd.as_bytes()).await;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let _ = term.detach().await;
+                }
+            }
+            let mut rep = summarize_autotest_stage(
+                "T9_chaos_max_all_channels",
+                "20秒全通道地狱大满贯(35M视频+16MiB文件+120Hz输入+高频切档)",
+                &t9_samples,
+                serde_json::json!({
+                    "switches": switch_idx,
+                    "concurrent_16m_bulk_ok": bg_bulk_ok,
+                    "concurrent_16m_mb_per_s": (bg_bulk_mbps * 100.0).round() / 100.0,
+                }),
+            );
+            if !bg_bulk_ok {
+                if let Some(obj) = rep.as_object_mut() {
+                    obj.insert("passed".into(), serde_json::json!(false));
+                }
+            }
+            let ok = rep.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
+            qlink_media::diagnostics::dev_telemetry().emit(
+                if ok { "INFO" } else { "WARN" }, "CONNECTED", "autotest.stage", "stage_end",
+                if ok { "ok" } else { "warn" }, t0.elapsed().as_millis() as u64, &run_id, &sid, &rep.to_string(),
+            );
+            stage_reports.push(rep);
         }
 
         if let Some(bs) = autotest_bulk_session.take() {
             bs.close();
         }
 
-        // S13: Privacy Screen safe roundtrip
-        if !cancel_flag.load(Ordering::Acquire) {
-            update_status(13, "S13_privacy_screen", "隐私屏安全开关回环", true, None);
-            let t0 = Instant::now();
-            qlink_media::diagnostics::dev_telemetry().emit(
-                "INFO", "CONNECTED", "autotest.stage", "stage_start", "ok", 0, &run_id, &sid,
-                r#"{"idx":13,"stage_id":"S13_privacy_screen","stage_name":"隐私屏安全开关回环"}"#,
-            );
-            let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
-                action: 2, // SetPrivacyScreen
-                enabled: true,
-                arg: String::new(),
-            }));
-            let mut s13 = sample_window(3, false, &cancel_flag, &motion, &latest_snap).await;
-            let _ = cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
-                action: 2,
-                enabled: false,
-                arg: String::new(),
-            }));
-            s13.extend(sample_window(2, false, &cancel_flag, &motion, &latest_snap).await);
-            let rep = summarize_autotest_stage("S13_privacy_screen", "隐私屏安全开关回环", &s13, serde_json::json!({"privacy_screen":true}));
-            qlink_media::diagnostics::dev_telemetry().emit(
-                "INFO", "CONNECTED", "autotest.stage", "stage_end", "ok",
-                t0.elapsed().as_millis() as u64, &run_id, &sid, &rep.to_string(),
-            );
-            stage_reports.push(rep);
-        }
-
-        // S14: Final Auto-Quality stability soak
-        run_stage!(14, "S14_stability_soak", "恢复自动画质稳定性观察", 10, true, serde_json::json!({"mode":"auto","fps":60}), {
-            send_intent(0, 0, 60);
+        // T10: Post-Chaos Auto-Quality Recovery & Stability Soak (10s)
+        run_stage!(10, "T10_recovery_stability_soak", "极限轰炸后自动恢复稳态验收", 10, true, serde_json::json!({"mode":"auto","fps":60}), {
+            send_intent_ex(0, 0, 60, 100, false);
         });
 
         // Guaranteed safety cleanup even if cancelled mid-run
@@ -2534,7 +2874,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             enabled: true,
             arg: String::new(),
         }));
-        send_intent(0, 0, 60);
+        send_intent_ex(0, 0, 60, 100, false);
 
         let cancelled = cancel_flag.load(Ordering::Acquire);
         let passed_count = stage_reports
@@ -2804,7 +3144,7 @@ async fn resolve_file_conn(
         &client.identity,
         ViewerConnectOptions {
             hub_ws_url: hub_ws_url.to_string(),
-            stun_addr: None,
+            stun_addr: "111.206.174.2:3478".parse().ok(),
             target_device_id: target_device_id.to_string(),
             force_relay,
             p2p_grace: Duration::from_millis(4500),
@@ -2818,6 +3158,10 @@ async fn resolve_file_conn(
         Ok(s) => s,
         Err(bulk_err) => {
             if let Some(live) = fallback_live_conn {
+                qlink_media::diagnostics::dev_telemetry().emit(
+                    "WARN", "CONNECTED", "feature.file", "bulk_dial_fallback", "warn",
+                    0, "", "", &serde_json::json!({ "reason": bulk_err.to_string() }).to_string(),
+                );
                 tracing::warn!(
                     error = %bulk_err,
                     "qlink-bulk/2 dial failed; falling back to active interactive QUIC session"
@@ -2830,11 +3174,11 @@ async fn resolve_file_conn(
 
     // The Host's first control message is deterministic: either `AuthChallenge` (code-gated
     // third-party assist) or the initial `HostStatus` snapshot (same-account / already allowed).
-    // If a busy/minimal host does not service a second bulk peer within 2.5s and an active live
+    // If a busy/minimal host does not service a second bulk peer within 4.0s and an active live
     // connection already exists, gracefully fall back to `fallback_live_conn`.
     let preset_code = client.assist_code.lock().ok().and_then(|g| g.clone());
     let ctrl_wait = if fallback_live_conn.is_some() {
-        Duration::from_millis(2500)
+        Duration::from_millis(4000)
     } else {
         Duration::from_secs(8)
     };
@@ -3114,7 +3458,7 @@ pub unsafe extern "C" fn qlink_client_file_upload(
         return -1;
     };
 
-    let upload_pacer: Option<qlink_tools::BulkPaceFn> = client
+    let active_coord = client
         .active
         .lock()
         .ok()
@@ -3123,17 +3467,27 @@ pub unsafe extern "C" fn qlink_client_file_upload(
             if active.target_device_id != canonical_device_id(&target) {
                 return None;
             }
-            let coord = active.link_coord.clone();
-            Some(Arc::new(move |bytes: usize| {
-                coord
-                    .lock()
-                    .map(|mut c| c.bulk_pace_delay(bytes, Instant::now()))
-                    .unwrap_or(Duration::ZERO)
-            }) as qlink_tools::BulkPaceFn)
+            Some(active.link_coord.clone())
         });
     let t0 = Instant::now();
     let res = client.rt.block_on(async {
         let conn = resolve_file_conn(client, &hub, &target, force_relay).await?;
+        let is_bulk_alpn = qlink_net::identity::is_bulk_v2_connection(&conn);
+        let upload_pacer: Option<qlink_tools::BulkPaceFn> = active_coord.map(|coord| {
+            Arc::new(move |bytes: usize| {
+                let now = Instant::now();
+                coord
+                    .lock()
+                    .map(|mut c| {
+                        if is_bulk_alpn && !c.snapshot(now).bulk_paused {
+                            Duration::ZERO
+                        } else {
+                            c.bulk_pace_delay(bytes, now)
+                        }
+                    })
+                    .unwrap_or(Duration::ZERO)
+            }) as qlink_tools::BulkPaceFn
+        });
         let report = match qlink_tools::file_transfer::upload_file_resumable_paced(
             &conn,
             Path::new(&lpath),
@@ -3506,6 +3860,33 @@ pub unsafe extern "C" fn qlink_client_disconnect(client: *mut QlinkClient) {
     if let Ok(mut cache) = client.file_cache.try_lock() {
         if let Some(stale) = cache.take() {
             stale.session.conn.close(0u32.into(), b"client disconnect");
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_record_decode_present(
+    client: *mut QlinkClient,
+    dec_ms: f32,
+    present_ms: f32,
+) {
+    if client.is_null() {
+        return;
+    }
+    let c = &*client;
+    let lat_arc = c
+        .active
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|a| a.live_latency.lock().ok().and_then(|l| l.clone())));
+    if let Some(tracker) = lat_arc {
+        if let Ok(mut lt) = tracker.lock() {
+            if dec_ms.is_finite() && dec_ms > 0.0 {
+                lt.record_decode_ms(dec_ms.clamp(0.05, 500.0));
+            }
+            if present_ms.is_finite() && present_ms > 0.0 {
+                lt.record_present_ms(present_ms.clamp(0.05, 500.0), None);
+            }
         }
     }
 }

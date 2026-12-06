@@ -27,8 +27,8 @@ enum IOSQualityPreset: Int, CaseIterable, Identifiable {
         case .auto: return "--"
         case .smooth: return "5M"
         case .hd: return "12M"
-        case .uhd: return "20M"
-        case .original: return "30M"
+        case .uhd: return "22M"
+        case .original: return "35M"
         }
     }
     var bitrateKbps: Int {
@@ -36,8 +36,8 @@ enum IOSQualityPreset: Int, CaseIterable, Identifiable {
         case .auto: return 12000
         case .smooth: return 5000
         case .hd: return 12000
-        case .uhd: return 20000
-        case .original: return 30000
+        case .uhd: return 22000
+        case .original: return 35000
         }
     }
     var isAuto: Bool { self == .auto }
@@ -353,19 +353,17 @@ final class RemoteSessionStore: ObservableObject {
         persist()
         let isAuto = !customBitrateMode && qualityPreset.isAuto
         let br = max(1000, min(50_000, effectiveBitrateKbps))
-        let chroma = trueColor444 ? "444" : "420"
-        // Smooth preset drops host render scale to 75% (unless user explicitly scaled lower) so
-        // switching between Smooth / HD / UHD / Original visibly changes both resolution & bitrate.
+        // Smooth preset drops host render scale to 75%; HD fits phone 1:1; UHD/Original unlock native 2K/4K on Host.
         let presetScale = (!customBitrateMode && qualityPreset == .smooth) ? min(selectedScalePct, 75) : selectedScalePct
         let hostScale = min(100, max(50, presetScale))
-        let arg = "quality:auto=\(isAuto ? 1 : 0),fps=\(targetFps),bitrate=\(br),chroma=\(chroma),scale=\(hostScale)"
-        bridge.sendHostCommand(action: QLINK_HOST_ACTION_QUALITY, enabled: true, arg: arg)
+        let want444 = trueColor444 || (!customBitrateMode && qualityPreset == .original)
+        // Send ONLY ONE atomic `QualityIntent` message (eliminates redundant `HostCommand(QUALITY)` double-reconfig / double-IDR stutter).
         bridge.setQualityIntent(
             mode: Int32(max(0, min(3, qualityIntentMode))),
             manualBitrateKbps: isAuto ? 0 : UInt32(br),
             maxFps: UInt32(max(15, targetFps)),
             manualScalePct: UInt32(hostScale),
-            allow444: trueColor444
+            allow444: want444
         )
     }
 

@@ -1027,7 +1027,10 @@ fn classify_route(kind: CandidateKind, addr: SocketAddr) -> RouteKind {
         SocketAddr::V4(v4) if v4.ip().is_private() || v4.ip().is_loopback() => {
             return RouteKind::LanDirect;
         }
-        SocketAddr::V6(v6) if !nic::is_public_v6(*v6.ip()) => {
+        SocketAddr::V6(v6) if nic::is_public_v6(*v6.ip()) => {
+            return RouteKind::Ipv6Direct;
+        }
+        SocketAddr::V6(_) => {
             return RouteKind::LanDirect;
         }
         _ => {}
@@ -1503,6 +1506,8 @@ pub async fn race_free_first_with_trickle(
             Duration::from_millis(65)
         });
         let mut round: u32 = 0;
+        let mut best_won: Option<WonPath> = None;
+        let mut rtt_settle_deadline: Option<tokio::time::Instant> = None;
 
         loop {
             let local_nat = read_local_nat();
@@ -1530,6 +1535,25 @@ pub async fn race_free_first_with_trickle(
 
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => break,
+                _ = async {
+                    match rtt_settle_deadline {
+                        Some(dl) => tokio::time::sleep_until(dl).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(won) = best_won.take() {
+                        aux_guard.abort_all();
+                        mux.set_relay_route(None);
+                        tracing::info!(
+                            route = won.route.label(),
+                            peer = %won.peer_addr,
+                            rtt_ms = format!("{:.2}", won.rtt_ms),
+                            "RTT-aware Happy Eyeballs selected lowest-RTT P2P path!"
+                        );
+                        return Ok(won);
+                    }
+                    rtt_settle_deadline = None;
+                }
                 // Live Trickle candidate/NAT injection (RFC 8838): probe immediately on arrival!
                 maybe_upd = async {
                     match trickle_rx.as_mut() {
@@ -1603,9 +1627,11 @@ pub async fn race_free_first_with_trickle(
                         } else {
                             match kind {
                                 CandidateKind::LanV4 | CandidateKind::LanV6 => true,
-                                CandidateKind::PublicV6 => elapsed >= Duration::from_millis(30) || round >= 1,
-                                CandidateKind::UpnpV4 => elapsed >= Duration::from_millis(45) || round >= 1,
-                                _ => elapsed >= Duration::from_millis(60) || round >= 1,
+                                // Probe Public IPv6, UPnP IPv4, and STUN IPv4 in parallel after 20ms LAN-first
+                                // window so fast IPv4 P2P can beat slow cross-carrier IPv6 routes by RTT!
+                                CandidateKind::PublicV6 | CandidateKind::UpnpV4 | _ => {
+                                    elapsed >= Duration::from_millis(20) || round >= 1
+                                }
                             }
                         };
                         if !allow {
@@ -1796,24 +1822,37 @@ pub async fn race_free_first_with_trickle(
                         }
                     } else if kind == PROBE_PONG {
                         if let Some((cand_kind, _sent_to, sent_at)) = pending.remove(&nonce) {
-                            aux_guard.abort_all();
                             let route = classify_route(cand_kind, pkt.from);
                             let rtt_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
-                            mux.set_relay_route(None);
-                            // Intentionally keep `ws_relay` armed until the QUIC handshake actually
-                            // completes on the direct peer address so asymmetric path-split fallbacks
-                            // (one side direct, peer fell back to WS relay) still converge cleanly!
-                            tracing::info!(
-                                route = route.label(),
-                                peer = %pkt.from,
-                                rtt_ms = format!("{rtt_ms:.2}"),
-                                "P2P/Direct path won!"
-                            );
-                            return Ok(WonPath {
+                            let candidate = WonPath {
                                 route,
                                 peer_addr: pkt.from,
                                 rtt_ms,
                                 hotspot_link,
+                            };
+                            // Immediate win for LAN or fast <=35ms direct P2P (0ms extra handshake delay).
+                            // If first PONG is a slower cross-carrier detour (e.g. 80ms IPv6), hold 90ms
+                            // so any faster parallel IPv4 P2P candidate can win by lower RTT!
+                            if route == RouteKind::LanDirect || rtt_ms <= 35.0 {
+                                aux_guard.abort_all();
+                                mux.set_relay_route(None);
+                                tracing::info!(
+                                    route = route.label(),
+                                    peer = %pkt.from,
+                                    rtt_ms = format!("{rtt_ms:.2}"),
+                                    "P2P/Direct path won!"
+                                );
+                                return Ok(candidate);
+                            }
+                            let is_better = match &best_won {
+                                None => true,
+                                Some(prev) => rtt_ms + 3.0 < prev.rtt_ms,
+                            };
+                            if is_better {
+                                best_won = Some(candidate);
+                            }
+                            rtt_settle_deadline.get_or_insert_with(|| {
+                                (tokio::time::Instant::now() + Duration::from_millis(90)).min(deadline)
                             });
                         }
                     }
@@ -1889,6 +1928,16 @@ pub async fn race_free_first_with_trickle(
             }
         }
         aux_guard.abort_all();
+        if let Some(won) = best_won.take() {
+            mux.set_relay_route(None);
+            tracing::info!(
+                route = won.route.label(),
+                peer = %won.peer_addr,
+                rtt_ms = format!("{:.2}", won.rtt_ms),
+                "Selected best RTT P2P path at race deadline!"
+            );
+            return Ok(won);
+        }
         }
     }
 
@@ -2556,5 +2605,25 @@ mod tests {
         record_stun_timeout(dead);
         let ranked = rank_stun_servers(&[dead, slow, fast]);
         assert_eq!(ranked, vec![fast, slow, dead]);
+    }
+
+    #[test]
+    fn classify_route_public_ipv6_never_mislabeled_as_ipv4_p2p() {
+        let pub_v6: SocketAddr = "[2408:846a:9810:3370:1ca2:9a91:2c02:ed63]:52311"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            classify_route(CandidateKind::SrflxV4, pub_v6),
+            RouteKind::Ipv6Direct
+        );
+        assert_eq!(
+            classify_route(CandidateKind::UpnpV4, pub_v6),
+            RouteKind::Ipv6Direct
+        );
+        let link_local_v6: SocketAddr = "[fe80::1]:52311".parse().unwrap();
+        assert_eq!(
+            classify_route(CandidateKind::PublicV6, link_local_v6),
+            RouteKind::LanDirect
+        );
     }
 }

@@ -17,8 +17,8 @@ enum class QualityPreset(val label: String, val subLabel: String, val bitrateKbp
     AUTO("自动", "--", 12000, true),
     SMOOTH("流畅", "5M", 5000, false),
     HD("高清", "12M", 12000, false),
-    UHD("超清", "20M", 20000, false),
-    ORIGINAL("原画", "30M", 30000, false),
+    UHD("超清", "22M", 22000, false),
+    ORIGINAL("原画", "35M", 35000, false),
 }
 enum class PrivacyMode(val code: Int, val label: String) {
     OFF(0, "不启用"),
@@ -281,23 +281,21 @@ class RemoteSessionController(
         persist()
         val isAuto = !customBitrateMode && qualityPreset.isAuto
         val br = effectiveBitrateKbps.coerceIn(1000, 50_000)
-        val chroma = if (trueColor444) "444" else "420"
-        // Smooth preset drops host render scale to 75% (unless user explicitly scaled lower) so
-        // switching between Smooth / HD / UHD / Original visibly changes both resolution & bitrate.
+        // Smooth preset drops host render scale to 75%; HD fits phone 1:1; UHD/Original unlock native 2K/4K on Host.
         val presetScale = if (!customBitrateMode && qualityPreset == QualityPreset.SMOOTH) {
             minOf(selectedScalePct, 75)
         } else {
             selectedScalePct
         }
         val hostScale = presetScale.coerceIn(50, 100)
-        val arg = "quality:auto=${if (isAuto) 1 else 0},fps=$targetFps,bitrate=$br,chroma=$chroma,scale=$hostScale"
-        nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_QUALITY, true, arg)
+        val want444 = trueColor444 || (!customBitrateMode && qualityPreset == QualityPreset.ORIGINAL)
+        // Send ONLY ONE atomic `QualityIntent` (eliminates duplicate `HostCommand(QUALITY)` double-IDR stutter).
         nativeClient.setQualityIntent(
             mode = qualityIntentMode.coerceIn(0, 3),
             manualBitrateKbps = if (isAuto) 0 else br,
             maxFps = targetFps,
             manualScalePct = hostScale,
-            allow444 = trueColor444,
+            allow444 = want444,
         )
     }
 

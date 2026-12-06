@@ -328,20 +328,23 @@ impl HostVideoSender {
         // home-router / 5G uplink buffers into a 1000ms+ startup latency spike!
         let is_relay = self.route == RouteKind::RelayBackup;
         let startup_pacing = self.route != RouteKind::LanDirect && elapsed_ms < 800;
-        // Fast zero-sleep path (M4):
+        // Fast zero-sleep path (M4 + Burst-4 Bypass):
         // - LAN direct up to 36 shards (~45 KiB); larger 2K/4K LAN IDRs use 1.5-4.0ms light pacer
         //   dispersion to eliminate Wi-Fi / consumer-switch microburst tail drops!
         // - Verified low-RTT (<25ms) wired/nearby P2P small P-frames (<= 16 shards).
+        // - Any non-relay P2P tiny P-frame (<= 4 shards, ~4-5 KiB) bypasses MicroPacer sleep when
+        //   the queue is empty, shaving 4-10ms of thread-wakeup & pacing jitter off normal frames!
         let low_rtt_direct = self.pacer.is_queue_empty()
             && ((self.route == RouteKind::LanDirect
                 && count <= qlink_media::pacer::LAN_DIRECT_BURST_SHARDS)
                 || (!is_relay
-                    && !self.hotspot_link
                     && !startup_pacing
                     && !meta.keyframe
-                    && count <= 16
-                    && rtt_ms > 0.0
-                    && rtt_ms < 25.0));
+                    && (count <= 4
+                        || (!self.hotspot_link
+                            && count <= 16
+                            && rtt_ms > 0.0
+                            && rtt_ms < 25.0))));
         let raw_wire_kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
         let wire_kbps = if startup_pacing {
             let progress = (elapsed_ms as f32 / 800.0).clamp(0.0, 1.0);
@@ -679,9 +682,22 @@ impl HostPeer {
         self.mic_rx.recv().await
     }
 
+    pub fn set_dynamic_fec_floor(&self, floor: f32) {
+        let clamped = floor.clamp(0.0, 0.35);
+        if let Ok(mut g) = self.governor.lock() {
+            g.set_fec_floor(clamped);
+        }
+        if let Ok(mut f) = self.fec_ratio.lock() {
+            if *f < clamped {
+                *f = clamped;
+            }
+        }
+    }
+
     /// Updates send-side congestion controller from Viewer's TelemetryFeedback.
-    /// `current_kbps` is the bitrate the encoder is using right now; the route-specific ceiling
-    /// (LAN 40 / direct 24 / relay 12 Mbps) is applied on top of the caller's `ceiling_kbps`.
+    /// `current_kbps` is the bitrate the encoder is using right now; in Auto mode (`is_auto == true`)
+    /// the route-specific ceiling (LAN 40 / direct 24 / relay 12 Mbps) is applied, whereas explicit
+    /// Manual presets (`is_auto == false`) honor `ceiling_kbps` up to 50 Mbps on Direct/LAN.
     pub fn apply_telemetry(
         &self,
         loss_percent: f32,
@@ -690,12 +706,20 @@ impl HostPeer {
         current_kbps: u32,
         current_fps: u32,
         ceiling_fps: u32,
+        is_auto: bool,
     ) -> GovernorDecision {
         let route = self.path.route;
-        let route_ceiling = auto_ceiling_for(
-            route == RouteKind::LanDirect,
-            route != RouteKind::RelayBackup,
-        );
+        let effective_ceiling = if is_auto {
+            let route_ceiling = auto_ceiling_for(
+                route == RouteKind::LanDirect,
+                route != RouteKind::RelayBackup,
+            );
+            ceiling_kbps.min(route_ceiling)
+        } else if route == RouteKind::RelayBackup {
+            ceiling_kbps.min(12_000)
+        } else {
+            ceiling_kbps
+        };
         // A poisoned lock only means some worker panicked mid-update. The Governor is a
         // heuristic controller that re-syncs from `current_kbps` below, so recovering the
         // inner state is strictly better than taking the whole session down with it.
@@ -704,7 +728,7 @@ impl HostPeer {
         let decision = g.observe(
             loss_percent,
             rtt_ms,
-            ceiling_kbps.min(route_ceiling),
+            effective_ceiling,
             current_fps,
             ceiling_fps,
             true,

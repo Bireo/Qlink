@@ -101,7 +101,7 @@ pub fn preflight_disk_space(dir: &Path, required_bytes: u64) -> Result<()> {
     Ok(())
 }
 
-const CHUNK_SIZE: usize = 64 * 1024;
+const CHUNK_SIZE: usize = 256 * 1024;
 const MAX_JSON_HEADER_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

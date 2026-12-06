@@ -626,3 +626,10 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeAutoTestStatus(
     free(buf);
     return res;
 }
+
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeRecordDecodePresent(
+    JNIEnv *env, jobject t, jlong h, jfloat decMs, jfloat presentMs
+) {
+    (void)env; (void)t;
+    if (h) qlink_client_record_decode_present((QlinkClient *)(uintptr_t)h, decMs, presentMs);
+}

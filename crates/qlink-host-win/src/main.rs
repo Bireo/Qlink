@@ -1346,10 +1346,18 @@ async fn serve_peer(
                 || std::env::var("QLINK_STRICT_REJECT_BULK_ON_INTERACTIVE")
                     .ok()
                     .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")));
+        let is_isolated_bulk = tools_only;
         owned.bulk_pacer = Some(Arc::new(move |chunk_bytes: usize| {
+            let now = Instant::now();
             bulk_pacer_coord
                 .lock()
-                .map(|mut c| c.bulk_pace_delay(chunk_bytes, Instant::now()))
+                .map(|mut c| {
+                    if is_isolated_bulk && !c.snapshot(now).bulk_paused {
+                        Duration::ZERO
+                    } else {
+                        c.bulk_pace_delay(chunk_bytes, now)
+                    }
+                })
                 .unwrap_or(Duration::ZERO)
         }));
         Arc::new(owned)
@@ -1599,6 +1607,12 @@ async fn serve_peer(
     let mut host_dl_loss_pct: f32 = 0.0;
     let mut host_dl_loss_valid = false;
     let mut host_dl_base_rtt_ms: f64 = 0.0;
+    let mut fec_unrec_1s_win: std::collections::VecDeque<(Instant, u32)> =
+        std::collections::VecDeque::with_capacity(8);
+    let mut fec_boost_until: Option<Instant> = None;
+    let mut enc_bytes_win_start = Instant::now();
+    let mut prev_total_enc_bytes = capture_registry::CaptureRegistry::global().total_encoded_bytes();
+    let mut actual_enc_kbps: u32 = 0;
 
     // Dedicated async video datagram sender decoupled from control/input loop:
     // receives directly from the capture/encode worker via keyframe-priority FrameQueueRx!
@@ -2760,23 +2774,32 @@ async fn serve_peer(
                         {
                             continue;
                         }
-                        quality_intent_mode.store(qi.mode.clamp(0, 3) as u8, Ordering::Release);
+                        let qi_mode = qi.mode.clamp(0, 3) as u8;
+                        quality_intent_mode.store(qi_mode, Ordering::Release);
                         let is_auto = qi.manual_bitrate_kbps == 0;
                         auto_quality_flag.store(is_auto, Ordering::Release);
                         if qi.max_fps >= 15 {
-                            let f = qi.max_fps.clamp(15, 144);
+                            let mut f = qi.max_fps.clamp(15, 144);
+                            if qi_mode == qlink_proto::control::QualityIntentMode::PowerSave as u8 {
+                                f = f.min(30);
+                            } else if qi_mode == qlink_proto::control::QualityIntentMode::OfficeText as u8 {
+                                f = f.min(60);
+                            }
                             user_fps_ceiling.store(f, Ordering::Relaxed);
                             target_fps.store(f, Ordering::Relaxed);
+                        } else if qi_mode == qlink_proto::control::QualityIntentMode::PowerSave as u8 {
+                            target_fps.store(30, Ordering::Relaxed);
                         }
                         if qi.manual_scale_pct >= 25 {
                             user_scale_pct.store(qi.manual_scale_pct.clamp(25, 100), Ordering::Relaxed);
                         } else if is_auto {
                             user_scale_pct.store(100, Ordering::Relaxed);
                         }
-                        high_fidelity_mode.store(qi.allow_444, Ordering::Relaxed);
-                        user_allow_444.store(qi.allow_444, Ordering::Relaxed);
+                        let auto_444 = qi.allow_444 || (!is_auto && qi.manual_bitrate_kbps >= 28_000);
+                        high_fidelity_mode.store(auto_444, Ordering::Relaxed);
+                        user_allow_444.store(auto_444, Ordering::Relaxed);
                         peer_hevc_444_decode.store(
-                            qi.allow_444 && peer_hevc_444_cap.load(Ordering::Acquire),
+                            auto_444 && peer_hevc_444_cap.load(Ordering::Acquire),
                             Ordering::Release,
                         );
                         if !is_auto {
@@ -2905,17 +2928,43 @@ async fn serve_peer(
                         let host_rtt_ms = peer.conn.rtt().as_secs_f64() * 1000.0;
                         let effective_rtt_ms = f64::from(t.rtt_ms).max(host_rtt_ms);
                         // M3: Feed live interactive demand & latency into shared LinkCoordinator so
-                        // any concurrent `qlink-bulk/2` file transfer yields immediately on spikes!
+                        // any concurrent `qlink-bulk/2` file transfer yields immediately on spikes,
+                        // without artificially capping clean Direct P2P links to 1.6 MB/s!
                         if let Ok(mut coord) = viewer_link_coord.lock() {
                             let est_bw = if peer.path.route.is_lan() {
-                                cur_br.saturating_mul(3).max(80_000)
+                                cur_br.saturating_mul(3).max(120_000)
                             } else if peer.path.route.is_relay() {
-                                cur_br.saturating_add(2_000)
+                                cur_br.saturating_add(4_000).max(12_000)
+                            } else if effective_rtt_ms < 45.0 {
+                                cur_br.saturating_mul(3).max(80_000)
+                            } else if effective_rtt_ms < 110.0 {
+                                cur_br.saturating_mul(2).max(45_000)
                             } else {
-                                cur_br.saturating_mul(2).max(20_000)
+                                cur_br.saturating_mul(2).max(24_000)
                             };
                             coord.update(est_bw, cur_br, effective_rtt_ms, Instant::now());
                         }
+                        // Measure true encoded wire output bitrate over a 1s window (`actual_enc_kbps`)
+                        let now_telem = Instant::now();
+                        let cur_total_enc =
+                            capture_registry::CaptureRegistry::global().total_encoded_bytes();
+                        let enc_dt_s = enc_bytes_win_start.elapsed().as_secs_f64();
+                        if enc_dt_s >= 0.95 {
+                            let d_bytes = cur_total_enc.saturating_sub(prev_total_enc_bytes);
+                            actual_enc_kbps =
+                                (((d_bytes as f64) * 8.0) / (enc_dt_s * 1000.0)).round() as u32;
+                            prev_total_enc_bytes = cur_total_enc;
+                            enc_bytes_win_start = now_telem;
+                        }
+                        while fec_unrec_1s_win
+                            .front()
+                            .is_some_and(|(ts, _)| now_telem.saturating_duration_since(*ts) > Duration::from_millis(1050))
+                        {
+                            fec_unrec_1s_win.pop_front();
+                        }
+                        fec_unrec_1s_win.push_back((now_telem, t.fec_unrecoverable_frames));
+                        let fec_unrec_1s: u32 = fec_unrec_1s_win.iter().map(|(_, c)| *c).sum();
+
                         // M4: Feed v2.0 3-domain telemetry into converged `NetSqc` first so local
                         // decode drops (`local_drop_frames > 0` with clean transport) NEVER halve
                         // LAN network bitrate or inflate FEC!
@@ -2953,18 +3002,33 @@ async fn serve_peer(
                         } else {
                             t.loss_percent
                         };
-                        let raw_dl_loss = if host_dl_loss_valid {
-                            host_dl_loss_pct.max(t.fec_unrecoverable_percent)
-                        } else {
-                            viewer_dl_loss.max(t.fec_unrecoverable_percent)
-                        };
-                        // If FEC recovered 100% of shards (fec_unrec==0), RTT is flat (<+40ms over base
-                        // to tolerate normal 5G cellular jitter), and downlink loss is minor (<6%), keep
-                        // effective congestion loss under Governor's backoff threshold so wireless shimmer
-                        // never traps bitrate at 1 Mbps!
                         let rtt_queue_ms = (host_rtt_ms - host_dl_base_rtt_ms).max(0.0);
-                        let v2_transport_loss = if t.fec_unrecoverable_frames == 0
-                            && raw_dl_loss < 6.0
+                        let base_dl_loss = if host_dl_loss_valid {
+                            host_dl_loss_pct
+                        } else {
+                            viewer_dl_loss
+                        };
+                        // Distinguish wireless burst tail loss (`fec_unrec_1s <= 3` while downlink shard
+                        // loss < 5% and RTT queue < 40ms) from true capacity congestion: boost RS-FEC
+                        // parity floor (`0.16`) for 4s instead of halving bitrate down to 1 Mbps!
+                        let raw_dl_loss = if base_dl_loss < 5.0 && rtt_queue_ms < 40.0 && fec_unrec_1s <= 3 {
+                            if fec_unrec_1s > 0 {
+                                fec_boost_until = Some(now_telem + Duration::from_secs(4));
+                                peer.set_dynamic_fec_floor(0.16);
+                            } else if fec_boost_until.is_some_and(|u| now_telem >= u) {
+                                fec_boost_until = None;
+                                peer.set_dynamic_fec_floor(if peer.path.hotspot_link && !peer.path.route.is_lan() {
+                                    0.06
+                                } else {
+                                    0.0
+                                });
+                            }
+                            base_dl_loss
+                        } else {
+                            base_dl_loss.max(t.fec_unrecoverable_percent)
+                        };
+                        let v2_transport_loss = if fec_unrec_1s <= 3
+                            && raw_dl_loss < 5.5
                             && rtt_queue_ms < 40.0
                         {
                             raw_dl_loss.min(0.8)
@@ -2975,13 +3039,17 @@ async fn serve_peer(
                             sqc.on_telemetry(
                                 qlink_media::sqc::TelemetrySampleV2 {
                                     transport_loss_pct: v2_transport_loss,
-                                    fec_unrec_frames: t.fec_unrecoverable_frames,
+                                    fec_unrec_frames: if fec_unrec_1s <= 3 && base_dl_loss < 5.0 && rtt_queue_ms < 40.0 {
+                                        0
+                                    } else {
+                                        t.fec_unrecoverable_frames
+                                    },
                                     local_drop_frames: t.local_drop_frames,
                                     rtt_ms: effective_rtt_ms,
                                     actual_bitrate_kbps: cur_br,
                                     bitrate_ceiling_kbps: br_cap,
                                 },
-                                Instant::now(),
+                                now_telem,
                             )
                         });
                         if !session_perms.is_controller()
@@ -3026,6 +3094,8 @@ async fn serve_peer(
                                 "auto_quality": is_auto_q,
                                 "quality_intent": quality_intent_mode.load(Ordering::Relaxed),
                                 "bitrate_video_kbps": dec.video_bitrate_kbps,
+                                "actual_enc_kbps": actual_enc_kbps,
+                                "fec_unrec_1s": fec_unrec_1s,
                                 "total_budget_kbps": dec.total_budget_kbps,
                                 "fec_ratio": dec.fec_ratio,
                                 "fps": st_snap.fps,
@@ -3121,19 +3191,27 @@ async fn serve_peer(
                             cur_br,
                             cur_fps,
                             fps_cap,
+                            is_auto_q,
                         );
                         // In Auto Quality mode, always follow Governor.
-                        // In Manual Quality mode, engage emergency congestion protection whenever
-                        // cellular/WAN loss (>=5%), RTT spike (>=180ms), or relay occurs (and ramp
-                        // smoothly back up to user_ceil once congestion clears) so 30M presets never
-                        // trigger a 5G/WAN backlog deadlock!
+                        // In Manual Quality mode, ONLY engage emergency congestion protection under
+                        // true sustained link overload (loss >=10% over 1s, >=8 unrec frames/s, RTT
+                        // queue >=120ms, or pure relay), with a non-relay floor of max(2500, ceil/3)
+                        // and smooth upward recovery all the way back to `user_ceil`!
                         if let Some(kbps) = decision.bitrate_kbps {
-                            let clamped = kbps.clamp(1_000, br_cap.max(1_000));
+                            let manual_floor = if peer.path.route.is_relay() {
+                                1_000
+                            } else {
+                                (br_cap / 3).clamp(1_000, 3_000)
+                            };
+                            let min_allowed = if is_auto_q { 1_000 } else { manual_floor };
+                            let clamped = kbps.clamp(min_allowed, br_cap.max(1_000));
                             let allow_manual_adapt = !is_auto_q
                                 && ((clamped < cur_br
-                                    && (t.fec_unrecoverable_frames >= 2
-                                        || raw_dl_loss >= 10.0
-                                        || effective_rtt_ms >= 220.0
+                                    && (fec_unrec_1s >= 8
+                                        || base_dl_loss >= 10.0
+                                        || rtt_queue_ms >= 120.0
+                                        || effective_rtt_ms >= 240.0
                                         || peer.path.route.is_relay()))
                                     || (clamped > cur_br && cur_br < br_cap));
                             if is_auto_q || allow_manual_adapt {
@@ -3395,6 +3473,10 @@ impl VramEncodeWorker {
         stop_global: Arc<AtomicBool>,
         force_idr: Arc<AtomicBool>,
         target_bitrate: Arc<AtomicU32>,
+        target_fps_live: Arc<AtomicU32>,
+        target_min_qp: Arc<AtomicU32>,
+        target_max_qp: Arc<AtomicU32>,
+        tight_vbv_live: Arc<AtomicBool>,
         stream_state_tx: watch::Sender<ActiveStreamState>,
     ) -> anyhow::Result<Self> {
         let color_mode = if v2_color {
@@ -3484,6 +3566,10 @@ impl VramEncodeWorker {
                 let mut cur_enc_h = enc_h;
                 let mut cur_enc_fps = cur_fps;
                 let mut last_bitrate = bitrate_kbps;
+                let mut last_min_qp = target_min_qp.load(Ordering::Relaxed);
+                let mut last_max_qp = target_max_qp.load(Ordering::Relaxed);
+                let mut last_tight_vbv = tight_vbv_live.load(Ordering::Relaxed);
+                let mut last_enc_fps = cur_fps;
                 let mut last_bitrate_rebuild = Instant::now();
 
                 while !stop_global.load(Ordering::Relaxed)
@@ -3502,11 +3588,8 @@ impl VramEncodeWorker {
                         .and_then(|mut g| g.take())
                     {
                         let d3d_dev = encode_gpu.device().clone();
-                        let max_qp = if encoder.codec() == qlink_win_codec::codec::VideoCodecKind::Hevc {
-                            40
-                        } else {
-                            38
-                        };
+                        let new_min_qp = target_min_qp.load(Ordering::Relaxed).clamp(4, 46);
+                        let new_max_qp = target_max_qp.load(Ordering::Relaxed).clamp(new_min_qp, 51);
                         match (
                             qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
                                 src_w,
@@ -3516,7 +3599,7 @@ impl VramEncodeWorker {
                                 Some(&d3d_dev),
                                 color_mode,
                             ),
-                            encoder.reconfigure_resolution(new_w, new_h, new_br, 16, max_qp),
+                            encoder.reconfigure_resolution(new_w, new_h, new_br, new_min_qp, new_max_qp),
                         ) {
                             (Ok(new_gpu), true) => {
                                 encode_gpu = new_gpu;
@@ -3524,8 +3607,16 @@ impl VramEncodeWorker {
                                 cur_enc_h = new_h;
                                 cur_enc_fps = new_fps;
                                 last_bitrate = new_br;
+                                last_min_qp = new_min_qp;
+                                last_max_qp = new_max_qp;
+                                last_enc_fps = new_fps;
+                                let rep_fps = if instant_bitrate_reconfig {
+                                    cur_enc_fps
+                                } else {
+                                    applied_fps.min(cur_enc_fps)
+                                };
                                 let st = ActiveStreamState {
-                                    fps: applied_fps.min(cur_enc_fps),
+                                    fps: rep_fps,
                                     bitrate_kbps: new_br,
                                     width: cur_enc_w,
                                     height: cur_enc_h,
@@ -3543,28 +3634,55 @@ impl VramEncodeWorker {
                         }
                     }
 
-                    // Live bitrate check inside encode worker (Native NVENC & MF ICodecAPI apply in-place).
-                    // Only trigger a full pipeline rebuild if `set_bitrate_kbps` is explicitly rejected,
-                    // preventing periodic 200ms encoder teardowns & FPS plunges during bitrate changes!
+                    let live_fps = target_fps_live.load(Ordering::Relaxed).clamp(5, 144);
+                    if live_fps != cur_enc_fps {
+                        cur_enc_fps = live_fps;
+                    }
+
+                    // Live bitrate + QP + FPS + VBV check inside encode worker (Native NVENC applies in <1ms, zero IDR!).
                     let new_br = target_bitrate.load(Ordering::Relaxed);
-                    if new_br != last_bitrate {
+                    let new_min_qp = target_min_qp.load(Ordering::Relaxed).clamp(4, 46);
+                    let new_max_qp = target_max_qp.load(Ordering::Relaxed).clamp(new_min_qp, 51);
+                    let new_tight_vbv = tight_vbv_live.load(Ordering::Relaxed);
+                    if new_br != last_bitrate
+                        || new_min_qp != last_min_qp
+                        || new_max_qp != last_max_qp
+                        || cur_enc_fps != last_enc_fps
+                        || new_tight_vbv != last_tight_vbv
+                    {
+                        let br_changed = new_br != last_bitrate;
                         let instant = encoder.supports_instant_bitrate_reconfigure();
-                        let accepted = encoder.set_bitrate_kbps(new_br);
+                        let accepted = encoder.set_rate_and_qp(
+                            new_br,
+                            new_min_qp,
+                            new_max_qp,
+                            cur_enc_fps,
+                            new_tight_vbv,
+                        );
                         let delta_ratio = new_br.abs_diff(last_bitrate) as f32
                             / last_bitrate.max(1) as f32;
                         last_bitrate = new_br;
-                        // Native NVENC applies bitrate in <1ms (`instant == true`).
+                        last_min_qp = new_min_qp;
+                        last_max_qp = new_max_qp;
+                        last_enc_fps = cur_enc_fps;
+                        last_tight_vbv = new_tight_vbv;
+                        // Native NVENC applies rate/QP/FPS in <1ms (`instant == true`).
                         // Media Foundation MFTs return S_OK while silently ignoring bitrate changes,
-                        // so rebuild cleanly when bitrate moves >= 15% (debounced 1.5s) to guarantee
-                        // quality preset changes actually alter encoded bitrate!
-                        let need_mf_rebuild = (!accepted || (!instant && delta_ratio >= 0.15))
+                        // so rebuild cleanly only when bitrate moves >= 15% (debounced 1.5s).
+                        let need_mf_rebuild = br_changed
+                            && (!accepted || (!instant && delta_ratio >= 0.15))
                             && last_bitrate_rebuild.elapsed() >= Duration::from_millis(1500);
                         if need_mf_rebuild {
                             last_bitrate_rebuild = Instant::now();
                             needs_rebuild_for_enc.store(true, Ordering::Release);
                         } else {
+                            let rep_fps = if instant {
+                                cur_enc_fps
+                            } else {
+                                applied_fps.min(cur_enc_fps)
+                            };
                             let st = ActiveStreamState {
-                                fps: applied_fps.min(cur_enc_fps),
+                                fps: rep_fps,
                                 bitrate_kbps: new_br,
                                 width: cur_enc_w,
                                 height: cur_enc_h,
@@ -3999,6 +4117,9 @@ fn run_win_capture_encode_loop(
     let peer_max_h = ctrl.peer_max_h.clone();
     let auto_quality = ctrl.auto_quality.clone();
     let quality_intent_mode = ctrl.quality_intent_mode.clone();
+    let target_min_qp = ctrl.target_min_qp.clone();
+    let target_max_qp = ctrl.target_max_qp.clone();
+    let tight_vbv = ctrl.tight_vbv.clone();
     let user_scale_pct = ctrl.user_scale_pct.clone();
     let show_native_cursor = ctrl.show_native_cursor.clone();
     let peer_hw_cursor_passthrough = ctrl.peer_hw_cursor_passthrough.clone();
@@ -4078,6 +4199,10 @@ fn run_win_capture_encode_loop(
             stop.clone(),
             force_idr.clone(),
             target_bitrate.clone(),
+            target_fps.clone(),
+            target_min_qp.clone(),
+            target_max_qp.clone(),
+            tight_vbv.clone(),
             stream_state_tx.clone(),
         ) {
             Ok(w) => {
@@ -4243,6 +4368,10 @@ fn run_win_capture_encode_loop(
                     stop.clone(),
                     force_idr.clone(),
                     target_bitrate.clone(),
+                    target_fps.clone(),
+                    target_min_qp.clone(),
+                    target_max_qp.clone(),
+                    tight_vbv.clone(),
                     stream_state_tx.clone(),
                 ) {
                     Ok(w) => {
@@ -4442,22 +4571,27 @@ fn run_win_capture_encode_loop(
                 need_bitrate_reconfig = true;
             }
         }
-        let (want_ew, want_eh) = {
+        let (want_ew, want_eh, eff_fps) = {
             let cfg_mw = max_encode_w.load(Ordering::Acquire);
             let cfg_mh = max_encode_h.load(Ordering::Acquire);
             let pmw = peer_max_w.load(Ordering::Acquire);
             let pmh = peer_max_h.load(Ordering::Acquire);
             let sc = user_scale_pct.load(Ordering::Acquire);
+            let br_now = target_bitrate.load(Ordering::Relaxed);
+            let proto_codec = match want_codec {
+                VideoCodecKind::Hevc => qlink_proto::control::VideoCodec::H265,
+                VideoCodecKind::Av1 => qlink_proto::control::VideoCodec::Av1,
+                VideoCodecKind::H264 => qlink_proto::control::VideoCodec::H264,
+            };
+            let intent = qlink_proto::control::QualityIntentMode::try_from(
+                quality_intent_mode.load(Ordering::Acquire) as i32,
+            )
+            .unwrap_or(qlink_proto::control::QualityIntentMode::Auto);
+            tight_vbv.store(
+                intent == qlink_proto::control::QualityIntentMode::Gaming,
+                Ordering::Relaxed,
+            );
             if auto_quality.load(Ordering::Relaxed) && sc >= 100 {
-                let proto_codec = match want_codec {
-                    VideoCodecKind::Hevc => qlink_proto::control::VideoCodec::H265,
-                    VideoCodecKind::Av1 => qlink_proto::control::VideoCodec::Av1,
-                    VideoCodecKind::H264 => qlink_proto::control::VideoCodec::H264,
-                };
-                let intent = qlink_proto::control::QualityIntentMode::try_from(
-                    quality_intent_mode.load(Ordering::Acquire) as i32,
-                )
-                .unwrap_or(qlink_proto::control::QualityIntentMode::Auto);
                 let op = encode_sqc.select_operating_point(
                     cur_rect.2,
                     cur_rect.3,
@@ -4465,7 +4599,7 @@ fn run_win_capture_encode_loop(
                     cfg_mh,
                     pmw,
                     pmh,
-                    target_bitrate.load(Ordering::Relaxed),
+                    br_now,
                     cur_fps,
                     proto_codec,
                     intent,
@@ -4474,14 +4608,55 @@ fn run_win_capture_encode_loop(
                     Instant::now(),
                 );
                 debug_assert_eq!(encode_sqc.recorder.conflicts(), 0);
-                (op.width, op.height)
+                target_min_qp.store(op.min_qp, Ordering::Relaxed);
+                target_max_qp.store(op.max_qp, Ordering::Relaxed);
+                (op.width, op.height, op.fps)
             } else {
-                let (eff_mw, eff_mh) = qlink_media::operating_point::effective_max_dimensions(
-                    cur_rect.2, cur_rect.3, cfg_mw, cfg_mh, pmw, pmh,
+                // Manual quality tiers + Scene Intent truly differentiate resolution, QP, and FPS:
+                // - Smooth (<=7M / scale 75): scaled phone-fit
+                // - HD (<18M): 16-aligned phone-fit (1:1 phone pixels)
+                // - UHD (18M..27M): unlocks native Host 2K (up to 2560x1440) + minQP=10
+                // - Original (>=28M) or OfficeText (>=8M): unlocks native Host 4K (up to 3840x2160) + minQP=8
+                let (eff_pmw, eff_pmh) = if br_now >= 28_000
+                    || (intent == qlink_proto::control::QualityIntentMode::OfficeText && br_now >= 8_000)
+                {
+                    (pmw.max(3840), pmh.max(2160))
+                } else if br_now >= 18_000 {
+                    (pmw.max(2560), pmh.max(1440))
+                } else {
+                    (pmw, pmh)
+                };
+                let (mut eff_mw, mut eff_mh) = qlink_media::operating_point::effective_max_dimensions(
+                    cur_rect.2, cur_rect.3, cfg_mw, cfg_mh, eff_pmw, eff_pmh,
                 );
-                compute_scaled_dimensions(cur_rect.2, cur_rect.3, eff_mw, eff_mh, sc)
+                let mut manual_fps = cur_fps;
+                match intent {
+                    qlink_proto::control::QualityIntentMode::PowerSave => {
+                        (eff_mw, eff_mh) = qlink_media::operating_point::effective_max_dimensions(
+                            eff_mw, eff_mh, 1920, 1080, 0, 0,
+                        );
+                        manual_fps = manual_fps.min(30);
+                    }
+                    qlink_proto::control::QualityIntentMode::OfficeText => {
+                        manual_fps = manual_fps.min(60);
+                    }
+                    qlink_proto::control::QualityIntentMode::Auto
+                        if content_probe.current() == qlink_media::operating_point::ContentClass::Static =>
+                    {
+                        manual_fps = manual_fps.min(24);
+                    }
+                    _ => {}
+                }
+                let (min_qp, max_qp) = qlink_media::operating_point::OperatingPointSelector::qp_bounds_for(
+                    proto_codec, br_now, intent,
+                );
+                target_min_qp.store(min_qp, Ordering::Relaxed);
+                target_max_qp.store(max_qp, Ordering::Relaxed);
+                let (sw, sh) = compute_scaled_dimensions(cur_rect.2, cur_rect.3, eff_mw, eff_mh, sc);
+                (sw, sh, manual_fps)
             }
         };
+        let cur_fps = eff_fps.clamp(5, 144);
         let desired_cfg = (
             want_ew,
             want_eh,
@@ -4516,10 +4691,11 @@ fn run_win_capture_encode_loop(
                 enc_fps = cur_fps;
                 last_bitrate = br_now;
                 failed_reconfig = None;
-                force_idr.store(true, Ordering::Release);
+                // NOTE: `reconfigure_resolution` already sets `NV_ENC_RECONFIGURE_PARAMS.flags = resetEncoder | forceIDR`;
+                // do NOT set `force_idr` again or NVENC emits 2 back-to-back IDR bursts!
                 tracing::info!(
                     encode = format!("{enc_w}x{enc_h}@{enc_fps}fps ({br_now}kbps)"),
-                    "M2 NVENC hot resolution reconfigure queued (<2ms, zero pipeline teardown)"
+                    "M2 NVENC hot resolution reconfigure queued (<2ms, zero pipeline teardown, single IDR)"
                 );
             } else {
             let keep_hw_only = cfg.prefer_hw

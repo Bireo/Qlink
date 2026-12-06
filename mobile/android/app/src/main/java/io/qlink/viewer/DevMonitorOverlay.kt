@@ -245,7 +245,7 @@ fun DevMonitorOverlay(
                             when (rc) {
                                 0 -> {
                                     autoTestRunning = true
-                                    onToast("已启动 14 阶段全功能自动测试（画质/延迟/文件传输/终端/批注/隐私屏，全程全量日志）")
+                                    onToast("已启动 v3.0 极限高压混沌自测（35M原画/20次狂切/120Hz输入/64MiB双向文件/20s全通道满载）")
                                 }
                                 -1 -> onToast("请先连接一台电脑后再启动全功能自测")
                                 else -> onToast("自测已在运行中")

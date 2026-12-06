@@ -81,22 +81,22 @@ impl Default for SecurityConfig {
             hmac_signing_secret: None,
             pow_difficulty: 14,
             require_captcha_on_register: false,
-            max_ws_per_ip: 32,
+            max_ws_per_ip: 128,
             auth_quota: RateQuota {
-                replenish_ms: 3_000,
-                burst_size: 5,
+                replenish_ms: 2_000,
+                burst_size: 8,
             },
             captcha_quota: RateQuota {
                 replenish_ms: 5_000,
                 burst_size: 4,
             },
             api_quota: RateQuota {
-                replenish_ms: 100, // 10 req/sec
-                burst_size: 20,
+                replenish_ms: 40, // 25 req/sec (shared 5G CGNAT + multi-device polling safe)
+                burst_size: 80,
             },
             ws_quota: RateQuota {
-                replenish_ms: 500, // 2 req/sec
-                burst_size: 6,
+                replenish_ms: 100, // 10 req/sec (signaling + qlink-bulk/2 + reconnect bursts)
+                burst_size: 32,
             },
         }
     }

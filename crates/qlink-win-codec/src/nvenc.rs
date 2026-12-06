@@ -173,6 +173,10 @@ struct NvencReconfigState {
     init_params: NV_ENC_INITIALIZE_PARAMS,
     enc_config: Box<NV_ENC_CONFIG>,
     current_bitrate_kbps: u32,
+    current_min_qp: u32,
+    current_max_qp: u32,
+    current_fps: u32,
+    current_tight_vbv: bool,
 }
 
 unsafe impl Send for NvencReconfigState {}
@@ -360,7 +364,7 @@ impl NvencEncoder {
         enc_config.rcParams.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
         enc_config.rcParams.set_zero_reorder_delay(true);
         enc_config.rcParams.set_spatial_aq(opts.enable_spatial_aq, 3);
-        enc_config.rcParams.set_qp_bounds(14, 34);
+        enc_config.rcParams.set_qp_bounds(10, 34);
 
         let ir_period = (fps * 2).clamp(30, 240);
         let ir_cnt = 10u32;
@@ -499,6 +503,10 @@ impl NvencEncoder {
                 init_params,
                 enc_config,
                 current_bitrate_kbps: opts.bitrate_kbps,
+                current_min_qp: 10,
+                current_max_qp: 34,
+                current_fps: fps,
+                current_tight_vbv: false,
             }),
             codec: opts.codec,
             chroma: opts.chroma,
@@ -795,6 +803,21 @@ impl VideoEncoder for NvencEncoder {
     /// Phase 3B Hero Feature: Zero-stall `< 1ms` live bitrate change via `nvEncReconfigureEncoder`
     /// (`resetEncoder = 0`, `forceIDR = 0`) — eliminates the 51ms MF encoder teardown/rebuild!
     fn set_bitrate_kbps(&self, bitrate_kbps: u32) -> bool {
+        let (min_qp, max_qp, fps, tight_vbv) = match self.reconfig.lock() {
+            Ok(g) => (g.current_min_qp, g.current_max_qp, g.current_fps, g.current_tight_vbv),
+            Err(_) => return false,
+        };
+        self.set_rate_and_qp(bitrate_kbps, min_qp, max_qp, fps, tight_vbv)
+    }
+
+    fn set_rate_and_qp(
+        &self,
+        bitrate_kbps: u32,
+        min_qp: u32,
+        max_qp: u32,
+        fps: u32,
+        tight_vbv: bool,
+    ) -> bool {
         let Some(reconf_fn) = self.fns.nvEncReconfigureEncoder else {
             return false;
         };
@@ -802,16 +825,31 @@ impl VideoEncoder for NvencEncoder {
             return false;
         };
         let clamped_kbps = bitrate_kbps.clamp(500, 150_000);
-        if clamped_kbps == st_guard.current_bitrate_kbps {
+        let clamped_min_qp = min_qp.clamp(4, 46);
+        let clamped_max_qp = max_qp.clamp(clamped_min_qp, 51);
+        let clamped_fps = fps.clamp(5, 240);
+        if clamped_kbps == st_guard.current_bitrate_kbps
+            && clamped_min_qp == st_guard.current_min_qp
+            && clamped_max_qp == st_guard.current_max_qp
+            && clamped_fps == st_guard.current_fps
+            && tight_vbv == st_guard.current_tight_vbv
+        {
             return true;
         }
         let avg_bps = clamped_kbps.saturating_mul(1000);
         let max_bps = (avg_bps / 4).saturating_mul(5).min(150_000_000).max(avg_bps);
-        let vbv_buf = (avg_bps / 4).clamp(128_000, 16_000_000);
+        // Gaming intent uses tight 2-frame VBV to cap burst jitter; Office/Auto uses 0.25s VBV for smooth quality.
+        let vbv_buf = if tight_vbv {
+            ((avg_bps / clamped_fps.max(30)).saturating_mul(2)).clamp(128_000, 4_000_000)
+        } else {
+            (avg_bps / 4).clamp(128_000, 16_000_000)
+        };
         st_guard.enc_config.rcParams.averageBitRate = avg_bps;
         st_guard.enc_config.rcParams.maxBitRate = max_bps;
         st_guard.enc_config.rcParams.vbvBufferSize = vbv_buf;
         st_guard.enc_config.rcParams.vbvInitialDelay = vbv_buf;
+        st_guard.enc_config.rcParams.set_qp_bounds(clamped_min_qp, clamped_max_qp);
+        st_guard.init_params.frameRateNum = clamped_fps;
         let cfg_ptr: *mut NV_ENC_CONFIG = (&mut *st_guard.enc_config) as *mut NV_ENC_CONFIG;
         st_guard.init_params.encodeConfig = cfg_ptr;
 
@@ -819,20 +857,26 @@ impl VideoEncoder for NvencEncoder {
             version: NV_ENC_RECONFIGURE_PARAMS_VER,
             reInitEncodeParams: st_guard.init_params,
             // bit 0 = resetEncoder = 0, bit 1 = forceIDR = 0:
-            // Seamless mid-GOP hardware CBR rate-control update WITHOUT invalidating DPB references!
-            // (Setting resetEncoder=1 with forceIDR=0 violates NVENC spec and corrupts subsequent P-frames.)
+            // Seamless mid-GOP hardware rate-control/QP/FPS update WITHOUT invalidating DPB references!
             flags: 0,
         };
         let rc = unsafe { reconf_fn(self.encoder, &mut reconf) };
         if rc == NV_ENC_SUCCESS {
             st_guard.current_bitrate_kbps = clamped_kbps;
+            st_guard.current_min_qp = clamped_min_qp;
+            st_guard.current_max_qp = clamped_max_qp;
+            st_guard.current_fps = clamped_fps;
+            st_guard.current_tight_vbv = tight_vbv;
             true
         } else {
             tracing::warn!(
                 status = status_name(rc),
                 code = rc,
                 bitrate_kbps = clamped_kbps,
-                "nvEncReconfigureEncoder rejected bitrate change"
+                min_qp = clamped_min_qp,
+                max_qp = clamped_max_qp,
+                fps = clamped_fps,
+                "nvEncReconfigureEncoder rejected rate/QP change"
             );
             false
         }
@@ -891,6 +935,10 @@ impl VideoEncoder for NvencEncoder {
             let rc = unsafe { reconf_fn(self.encoder, &mut reconf) };
             if rc == NV_ENC_SUCCESS {
                 st_guard.current_bitrate_kbps = clamped_kbps;
+                if min_qp > 0 && max_qp >= min_qp {
+                    st_guard.current_min_qp = min_qp.min(51);
+                    st_guard.current_max_qp = max_qp.min(51);
+                }
                 true
             } else {
                 tracing::warn!(

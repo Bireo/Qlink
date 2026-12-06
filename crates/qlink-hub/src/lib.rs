@@ -546,9 +546,12 @@ pub async fn start_hub_with_security(
             .layer(DefaultBodyLimit::max(20 * 1024 * 1024))
             .layer(build_governor_layer(&cfg.api_quota, &cfg.trusted_proxies));
 
+        let telemetry_routes = Router::new()
+            .route("/api/telemetry/connect", post(ingest_connect_telemetry_handler))
+            .layer(build_governor_layer(&cfg.api_quota, &cfg.trusted_proxies));
+
         let ws_routes = Router::new()
             .route("/ws", get(ws_handler))
-            .route("/api/telemetry/connect", post(ingest_connect_telemetry_handler))
             .layer(build_governor_layer(&cfg.ws_quota, &cfg.trusted_proxies));
 
         Router::new()
@@ -560,6 +563,7 @@ pub async fn start_hub_with_security(
             .merge(captcha_routes)
             .merge(api_routes)
             .merge(dev_diag_upload_route)
+            .merge(telemetry_routes)
             .merge(ws_routes)
     };
 
@@ -646,24 +650,37 @@ async fn blacklist_and_audit_middleware(
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
     let ip = state.security.client_ip(peer, req.headers());
     let path = req.uri().path().to_string();
+    let has_valid_account = extract_bearer(req.headers())
+        .and_then(|tok| state.accounts.verify_token(tok))
+        .is_some();
 
     if let Some(ban) = state.security.check_banned(ip) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "error": "当前来源 IP 因触发安全风控已被临时封禁",
-                "code": "ip_blacklisted",
-                "banned_until": ban.banned_until_secs,
-            })),
-        )
-            .into_response();
+        // Shared provincial 5G CGNAT protection: never lock out a cryptographically valid
+        // logged-in Qlink user due to rate-limit/ws-slot noise from the same carrier NAT IP
+        // (while still enforcing manual/scanner/auth bans on unauthenticated or auth routes).
+        let is_rate_ban = ban.reason.starts_with("rate_limited")
+            || ban.reason.starts_with("ws_conn_limit");
+        if !(has_valid_account && is_rate_ban) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": "当前来源 IP 因触发安全风控已被临时封禁",
+                    "code": "ip_blacklisted",
+                    "banned_until": ban.banned_until_secs,
+                })),
+            )
+                .into_response();
+        }
     }
 
     let resp = next.run(req).await;
-    if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+    if resp.status() == StatusCode::TOO_MANY_REQUESTS
+        && !has_valid_account
+        && !path.ends_with("/ws")
+    {
         state
             .security
-            .record_anomaly(ip, "rate_limited", &path, "触发接口限流阈值", 10);
+            .record_anomaly(ip, "rate_limited", &path, "触发接口限流阈值", 6);
     }
     resp
 }
@@ -2495,7 +2512,7 @@ async fn ws_handler(
     let Some(permit) = state.security.try_acquire_ws_slot(ip) else {
         state
             .security
-            .record_anomaly(ip, "ws_conn_limit", "/ws", "WebSocket 并发连接数超限", 15);
+            .record_anomaly(ip, "ws_conn_limit", "/ws", "WebSocket 并发连接数超限", 3);
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({ "error": "并发连接数超过限制", "code": "ws_limit_exceeded" })),
@@ -2513,13 +2530,25 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
     let (tx, mut rx) = mpsc::channel::<WsOutFrame>(128);
 
     let writer = tokio::spawn(async move {
-        while let Some(frame) = rx.recv().await {
-            let data = match frame {
-                WsOutFrame::Signal(env) => env.encode_to_vec(),
-                WsOutFrame::Raw(raw) => raw,
-            };
-            if ws_tx.send(Message::Binary(data.into())).await.is_err() {
-                break;
+        let mut ping_iv = tokio::time::interval(Duration::from_secs(35));
+        ping_iv.tick().await;
+        loop {
+            tokio::select! {
+                maybe_frame = rx.recv() => {
+                    let Some(frame) = maybe_frame else { break };
+                    let data = match frame {
+                        WsOutFrame::Signal(env) => env.encode_to_vec(),
+                        WsOutFrame::Raw(raw) => raw,
+                    };
+                    if ws_tx.send(Message::Binary(data.into())).await.is_err() {
+                        break;
+                    }
+                }
+                _ = ping_iv.tick() => {
+                    if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -2528,7 +2557,10 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
     let mut request_window = Instant::now();
     let mut request_count = 0u32;
 
-    while let Some(Ok(frame)) = ws_rx.next().await {
+    // Reap half-open cellular NAT-dropped TCP sockets within 90s so stale sessions never exhaust WsIpPermit!
+    while let Ok(Some(Ok(frame))) =
+        tokio::time::timeout(Duration::from_secs(90), ws_rx.next()).await
+    {
         let Message::Binary(bytes) = frame else {
             continue;
         };

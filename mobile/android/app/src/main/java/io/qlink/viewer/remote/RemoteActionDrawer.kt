@@ -554,6 +554,12 @@ private fun QualitySubPage(
                 selectedIndex = controller.qualityIntentMode.coerceIn(0, 3),
                 onSelect = {
                     controller.qualityIntentMode = it
+                    when (it) {
+                        1 -> if (controller.targetFps > 60) controller.targetFps = 60
+                        2 -> if (controller.targetFps < 90) controller.targetFps = 90
+                        3 -> controller.targetFps = 30
+                        else -> if (controller.targetFps < 60) controller.targetFps = 60
+                    }
                     controller.pushQualityToHost()
                 },
             )

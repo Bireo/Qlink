@@ -2,7 +2,18 @@ package io.qlink.viewer.remote
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Color as AndroidColor
+import android.text.InputType
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputConnectionWrapper
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import androidx.activity.compose.BackHandler
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -134,14 +145,6 @@ fun TriModalKeyboardPanel(
         // Hide bulky keyboard tabs/grid completely — show only an ultra-slim floating IME capsule!
         // In landscape, center a sleek 480dp maxWidth pill bar directly above the system IME (zero double nav+ime gap!).
         val isLand = controller.isLandscape
-        val focusReq = remember { FocusRequester() }
-        val kbCtrl = LocalSoftwareKeyboardController.current
-        LaunchedEffect(Unit) {
-            runCatching {
-                focusReq.requestFocus()
-                kbCtrl?.show()
-            }
-        }
         val pillH = if (isLand) 34.dp else 36.dp
         Box(
             modifier = modifier
@@ -166,44 +169,42 @@ fun TriModalKeyboardPanel(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(if (isLand) 5.dp else 6.dp),
                 ) {
-                    AppleTextField(
-                        value = imeDraft,
-                        onValueChange = { imeDraft = it },
-                        placeholder = if (isLand) "输入发送至电脑..." else "输入文本发送至电脑...",
-                        darkTheme = true,
+                    AndroidView(
+                        factory = { ctx ->
+                            SentinelImeEditText(
+                                context = ctx,
+                                hintText = if (isLand) "直通打字 · 系统退格/回车即发" else "直通打字 · 支持系统键盘删除与回车...",
+                                textSizeSp = if (isLand) 12.5f else 13f,
+                                onCommitText = { text ->
+                                    if (ensureControllable() && text.isNotEmpty()) {
+                                        controller.nativeClient.sendText(text)
+                                    }
+                                },
+                                onBackspace = { tapPcKey(0x08) },
+                                onEnter = { tapPcKey(0x0D) },
+                            ).apply {
+                                post {
+                                    requestFocus()
+                                    val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                                    imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+                                }
+                            }
+                        },
                         modifier = Modifier
                             .weight(1f)
                             .height(pillH)
-                            .focusRequester(focusReq),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                        keyboardActions = KeyboardActions(
-                            onSend = {
-                                if (!ensureControllable()) return@KeyboardActions
-                                if (imeDraft.isNotEmpty()) {
-                                    controller.nativeClient.sendText(imeDraft)
-                                    imeDraft = ""
-                                } else {
-                                    tapPcKey(0x0D)
-                                }
-                            }
-                        ),
+                            .clip(CircleShape)
+                            .background(RemoteColors.CardSurface)
+                            .padding(horizontal = 11.dp),
                     )
                     Surface(
-                        onClick = {
-                            if (!ensureControllable()) return@Surface
-                            if (imeDraft.isNotEmpty()) {
-                                controller.nativeClient.sendText(imeDraft)
-                                imeDraft = ""
-                            } else {
-                                tapPcKey(0x0D)
-                            }
-                        },
+                        onClick = { tapPcKey(0x0D) },
                         shape = CircleShape,
                         color = RemoteColors.PrimaryBlue,
                         modifier = Modifier.height(pillH),
                     ) {
                         Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = if (isLand) 10.dp else 12.dp)) {
-                            Text(if (imeDraft.isEmpty()) "回车" else "发送", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                            Text("回车", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                         }
                     }
                     Surface(
@@ -658,6 +659,108 @@ internal fun PcKeyCap(
                 textAlign = TextAlign.Center,
                 maxLines = 1,
             )
+        }
+    }
+}
+
+/**
+ * Real-time Android IME proxy backed by a custom [InputConnectionWrapper]:
+ * - Preserves Chinese Pinyin / Gboard / Sogou composing text in the system candidate bar.
+ * - Forwards committed text immediately to Host PC via `FastInputV2`.
+ * - Intercepts native Backspace (`deleteSurroundingText` / `KEYCODE_DEL`) even when empty -> `VK_BACK (0x08)`.
+ * - Intercepts native Return/Enter (`KEYCODE_ENTER` / `"\n"`) -> `VK_RETURN (0x0D)` without dismissing IME.
+ */
+private class SentinelImeEditText(
+    context: Context,
+    hintText: String,
+    textSizeSp: Float,
+    private val onCommitText: (String) -> Unit,
+    private val onBackspace: () -> Unit,
+    private val onEnter: () -> Unit,
+) : EditText(context) {
+
+    init {
+        background = null
+        setTextColor(AndroidColor.WHITE)
+        setHintTextColor(AndroidColor.argb(120, 255, 255, 255))
+        hint = hintText
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, 0, 0, 0)
+        isSingleLine = true
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        imeOptions = EditorInfo.IME_ACTION_NONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_DEL && text.isNullOrEmpty()) {
+            onBackspace()
+            return true
+        }
+        if (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+            onEnter()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+        val base = super.onCreateInputConnection(outAttrs) ?: return null
+        outAttrs.imeOptions = outAttrs.imeOptions and EditorInfo.IME_MASK_ACTION.inv()
+        outAttrs.imeOptions = outAttrs.imeOptions or EditorInfo.IME_ACTION_NONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+        return object : InputConnectionWrapper(base, true) {
+            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                val s = text?.toString().orEmpty()
+                if (s.isNotEmpty()) {
+                    val parts = s.split('\n')
+                    parts.forEachIndexed { idx, part ->
+                        if (part.isNotEmpty()) onCommitText(part)
+                        if (idx + 1 < parts.size) onEnter()
+                    }
+                    setText("")
+                    return true
+                }
+                return super.commitText(text, newCursorPosition)
+            }
+
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                if (this@SentinelImeEditText.text.isNullOrEmpty()) {
+                    if (beforeLength > 0) {
+                        repeat(beforeLength.coerceAtMost(8)) { onBackspace() }
+                    }
+                    return true
+                }
+                return super.deleteSurroundingText(beforeLength, afterLength)
+            }
+
+            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+                if (this@SentinelImeEditText.text.isNullOrEmpty()) {
+                    if (beforeLength > 0) {
+                        repeat(beforeLength.coerceAtMost(8)) { onBackspace() }
+                    }
+                    return true
+                }
+                return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+            }
+
+            override fun sendKeyEvent(event: KeyEvent): Boolean {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    if (event.keyCode == KeyEvent.KEYCODE_DEL && this@SentinelImeEditText.text.isNullOrEmpty()) {
+                        onBackspace()
+                        return true
+                    }
+                    if (event.keyCode == KeyEvent.KEYCODE_ENTER || event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                        onEnter()
+                        return true
+                    }
+                }
+                return super.sendKeyEvent(event)
+            }
+
+            override fun performEditorAction(editorAction: Int): Boolean {
+                onEnter()
+                return true
+            }
         }
     }
 }

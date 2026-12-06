@@ -34,11 +34,10 @@ struct IOSTriModalKeyboardPanel: View {
     let onClose: () -> Void
 
     @State private var activeTab = 0 // 0=输入法 1=快捷键 2=电脑键盘
-    @State private var imeDraft = ""
+    @State private var imeShouldFocus = true
     @State private var editingShortcuts = false
     @State private var showAddShortcut = false
     @State private var shortcuts = iosDefaultShortcuts
-    @FocusState private var imeFocused: Bool
 
     @State private var lockModifiers = false
     @State private var fnPage = false
@@ -87,18 +86,27 @@ struct IOSTriModalKeyboardPanel: View {
                 // In landscape, center a sleek 480pt maxWidth floating capsule so it never spans edge-to-edge or clips under Dynamic Island.
                 let pillH: CGFloat = isLandscape ? 32 : 34
                 HStack(spacing: isLandscape ? 5 : 6) {
-                    TextField(isLandscape ? "输入发送至电脑..." : "输入文本发送至电脑...", text: $imeDraft)
-                        .focused($imeFocused)
-                        .foregroundStyle(.white)
-                        .font(.system(size: isLandscape ? 12.5 : 13))
-                        .padding(.horizontal, 11)
-                        .frame(height: pillH)
-                        .background(RemotePalette.cardSurface, in: Capsule())
-                        .submitLabel(.send)
-                        .onSubmit { submitImeText() }
+                    IOSLiveImeProxyView(
+                        placeholder: isLandscape ? "直通打字 · 系统退格/回车即发" : "直通打字 · 支持系统键盘删除与回车...",
+                        shouldFocus: imeShouldFocus,
+                        fontSize: isLandscape ? 12.5 : 13,
+                        onCommitText: { text in
+                            guard ensureControllable(), !text.isEmpty else { return }
+                            bridge.sendText(text)
+                        },
+                        onBackspace: {
+                            tapKey(0x08)
+                        },
+                        onEnter: {
+                            tapKey(0x0D)
+                        }
+                    )
+                    .padding(.horizontal, 11)
+                    .frame(height: pillH)
+                    .background(RemotePalette.cardSurface, in: Capsule())
 
-                    Button { submitImeText() } label: {
-                        Text(imeDraft.isEmpty ? "回车" : "发送")
+                    Button { tapKey(0x0D) } label: {
+                        Text("回车")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, isLandscape ? 10 : 11)
@@ -134,7 +142,7 @@ struct IOSTriModalKeyboardPanel: View {
                     .buttonStyle(.plain)
 
                     Button {
-                        imeFocused = false
+                        imeShouldFocus = false
                         withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
                             activeTab = 2
                         }
@@ -148,7 +156,7 @@ struct IOSTriModalKeyboardPanel: View {
                     .buttonStyle(.plain)
 
                     Button {
-                        imeFocused = false
+                        imeShouldFocus = false
                         releaseSticky()
                         onClose()
                     } label: {
@@ -168,7 +176,7 @@ struct IOSTriModalKeyboardPanel: View {
                 )
                 .frame(maxWidth: isLandscape ? 480 : .infinity)
                 .onAppear {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { imeFocused = true }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { imeShouldFocus = true }
                 }
             } else {
                 VStack(spacing: 0) {
@@ -182,9 +190,9 @@ struct IOSTriModalKeyboardPanel: View {
                                     activeTab = idx
                                 }
                                 if idx == 0 {
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { imeFocused = true }
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { imeShouldFocus = true }
                                 } else {
-                                    imeFocused = false
+                                    imeShouldFocus = false
                                 }
                             } label: {
                                 VStack(spacing: 4) {
@@ -252,16 +260,6 @@ struct IOSTriModalKeyboardPanel: View {
             }
         }
         .onDisappear { releaseSticky() }
-    }
-
-    private func submitImeText() {
-        guard ensureControllable() else { return }
-        if !imeDraft.isEmpty {
-            bridge.sendText(imeDraft)
-            imeDraft = ""
-        } else {
-            tapKey(0x0D)
-        }
     }
 
     private var shortcutsTabBody: some View {
@@ -485,5 +483,192 @@ struct IOSTriModalKeyboardPanel: View {
                 )
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// Sentinel-anchored real-time UIKit IME proxy:
+/// - Keeps a zero-width sentinel (`\u{200B}`) so native iOS Backspace (`⌫`) works even on an empty field
+///   (including continuous long-press delete) without interfering with Chinese Pinyin marked-text editing.
+/// - Intercepts system Return/Enter (`↵`) -> sends native `VK_RETURN` directly to Host while keeping keyboard focused.
+/// - Commits finalized English/Chinese/Emoji characters live as soon as `markedTextRange == nil`.
+private final class SentinelImeTextView: UITextView {
+    static let sentinel = "\u{200B}"
+    var onEmptyBackspace: (() -> Void)?
+    let placeholderLabel = UILabel()
+
+    override init(frame: CGRect, textContainer: NSTextContainer?) {
+        super.init(frame: frame, textContainer: textContainer)
+        backgroundColor = .clear
+        textColor = .white
+        tintColor = UIColor.systemBlue
+        autocorrectionType = .no
+        autocapitalizationType = .none
+        spellCheckingType = .no
+        smartQuotesType = .no
+        smartDashesType = .no
+        smartInsertDeleteType = .no
+        returnKeyType = .default
+        isScrollEnabled = false
+        textContainerInset = UIEdgeInsets(top: 7, left: 0, bottom: 7, right: 0)
+        self.textContainer.lineFragmentPadding = 0
+        self.textContainer.maximumNumberOfLines = 1
+        self.textContainer.lineBreakMode = .byTruncatingHead
+        text = Self.sentinel
+
+        placeholderLabel.textColor = UIColor.white.withAlphaComponent(0.46)
+        placeholderLabel.lineBreakMode = .byTruncatingTail
+        placeholderLabel.isUserInteractionEnabled = false
+        addSubview(placeholderLabel)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        placeholderLabel.frame = bounds.inset(by: UIEdgeInsets(top: 0, left: 2, bottom: 0, right: 2))
+    }
+
+    func updatePlaceholderVisibility() {
+        let stripped = (text ?? "").replacingOccurrences(of: Self.sentinel, with: "")
+        placeholderLabel.isHidden = !stripped.isEmpty || markedTextRange != nil
+    }
+
+    override func deleteBackward() {
+        // Let iOS handle Backspace inside active Chinese Pinyin / Japanese / Korean pre-edit composition!
+        if markedTextRange != nil {
+            super.deleteBackward()
+            updatePlaceholderVisibility()
+            return
+        }
+        let stripped = (text ?? "").replacingOccurrences(of: Self.sentinel, with: "")
+        if stripped.isEmpty {
+            // Field is empty -> immediately forward native VK_BACK to Host PC (supports hold-to-repeat)!
+            onEmptyBackspace?()
+            resetToSentinel()
+            return
+        }
+        super.deleteBackward()
+        updatePlaceholderVisibility()
+    }
+
+    func resetToSentinel() {
+        text = Self.sentinel
+        selectedRange = NSRange(location: Self.sentinel.utf16.count, length: 0)
+        updatePlaceholderVisibility()
+    }
+}
+
+private struct IOSLiveImeProxyView: UIViewRepresentable {
+    let placeholder: String
+    let shouldFocus: Bool
+    let fontSize: CGFloat
+    let onCommitText: (String) -> Void
+    let onBackspace: () -> Void
+    let onEnter: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onCommitText: onCommitText, onBackspace: onBackspace, onEnter: onEnter)
+    }
+
+    func makeUIView(context: Context) -> SentinelImeTextView {
+        let tv = SentinelImeTextView()
+        tv.delegate = context.coordinator
+        tv.font = .systemFont(ofSize: fontSize)
+        tv.placeholderLabel.font = .systemFont(ofSize: fontSize)
+        tv.placeholderLabel.text = placeholder
+        tv.onEmptyBackspace = { [weak coord = context.coordinator] in
+            coord?.onBackspace()
+        }
+        tv.resetToSentinel()
+        return tv
+    }
+
+    func updateUIView(_ tv: SentinelImeTextView, context: Context) {
+        context.coordinator.onCommitText = onCommitText
+        context.coordinator.onBackspace = onBackspace
+        context.coordinator.onEnter = onEnter
+        tv.font = .systemFont(ofSize: fontSize)
+        tv.placeholderLabel.font = .systemFont(ofSize: fontSize)
+        tv.placeholderLabel.text = placeholder
+        if shouldFocus && !tv.isFirstResponder {
+            DispatchQueue.main.async {
+                if tv.window != nil && !tv.isFirstResponder {
+                    tv.becomeFirstResponder()
+                }
+            }
+        } else if !shouldFocus && tv.isFirstResponder {
+            DispatchQueue.main.async {
+                tv.resignFirstResponder()
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var onCommitText: (String) -> Void
+        var onBackspace: () -> Void
+        var onEnter: () -> Void
+        private var resetting = false
+
+        init(onCommitText: @escaping (String) -> Void, onBackspace: @escaping () -> Void, onEnter: @escaping () -> Void) {
+            self.onCommitText = onCommitText
+            self.onBackspace = onBackspace
+            self.onEnter = onEnter
+        }
+
+        func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+            guard let tv = textView as? SentinelImeTextView else { return true }
+            if textView.markedTextRange != nil {
+                return true
+            }
+            if text == "\n" {
+                // Flush any stray text first, then send native VK_RETURN while keeping keyboard open!
+                let pending = (tv.text ?? "").replacingOccurrences(of: SentinelImeTextView.sentinel, with: "")
+                if !pending.isEmpty {
+                    onCommitText(pending)
+                    resetting = true
+                    tv.resetToSentinel()
+                    resetting = false
+                }
+                onEnter()
+                return false
+            }
+            if text.isEmpty && range.length > 0 {
+                // Deleting sentinel directly via delegate path (some third-party iOS keyboards)
+                let current = tv.text ?? ""
+                if current == SentinelImeTextView.sentinel || range.location == 0 {
+                    onBackspace()
+                    resetting = true
+                    tv.resetToSentinel()
+                    resetting = false
+                    return false
+                }
+            }
+            return true
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            guard !resetting, let tv = textView as? SentinelImeTextView else { return }
+            tv.updatePlaceholderVisibility()
+            // Wait while user is composing Pinyin/Bopomofo/Kana candidates!
+            if tv.markedTextRange != nil {
+                return
+            }
+            let raw = tv.text ?? ""
+            let committed = raw.replacingOccurrences(of: SentinelImeTextView.sentinel, with: "")
+            if !committed.isEmpty {
+                let parts = committed.split(separator: "\n", omittingEmptySubsequences: false)
+                for (idx, part) in parts.enumerated() {
+                    if !part.isEmpty {
+                        onCommitText(String(part))
+                    }
+                    if idx + 1 < parts.count {
+                        onEnter()
+                    }
+                }
+            }
+            resetting = true
+            tv.resetToSentinel()
+            resetting = false
+        }
     }
 }

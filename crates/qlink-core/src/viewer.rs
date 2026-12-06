@@ -535,7 +535,7 @@ impl ViewerSession {
         .await?;
         let race_ms = race_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
         if won.route == RouteKind::LanDirect {
-            if let Some(h) = local_trickle_abort {
+            if let Some(ref h) = local_trickle_abort {
                 h.abort();
             }
         }
@@ -837,9 +837,15 @@ impl ViewerSession {
             }
         };
 
+        if let Some(ref h) = local_trickle_abort {
+            h.abort();
+        }
         let ws_pump_handle = if won.route == RouteKind::RelayBackup && mux_handle.has_ws_relay() {
+            drop(sig_tx);
             Some(ws_pump.abort_handle())
         } else {
+            drop(signal_ws_backup);
+            drop(sig_tx);
             ws_pump.abort();
             None
         };
@@ -1025,6 +1031,9 @@ impl ViewerSession {
             let mut local_dropped_frames: u32 = 0;
             let mut frames_in_window: u32 = 0;
             let mut last_frame_id: u32 = 0;
+            // 5 x 200ms = 1.0s sliding window: (elapsed_ms, rx_frames, net_dropped_frames, rx_shards, est_lost_shards)
+            let mut win_1s: std::collections::VecDeque<(u32, u32, u32, u32, u32)> =
+                std::collections::VecDeque::with_capacity(6);
             let init_path = dg_conn.stats().path;
             let mut prev_lost_pkts: u64 = init_path.lost_packets;
             let mut prev_sent_pkts: u64 = init_path.sent_packets;
@@ -1206,46 +1215,66 @@ impl ViewerSession {
                                 })),
                             });
                         }
-                        if last_fb.elapsed() >= Duration::from_millis(200) {
+                        let fb_elapsed = last_fb.elapsed();
+                        if fb_elapsed >= Duration::from_millis(200) {
+                            let dt_ms = (fb_elapsed.as_millis() as u32).clamp(50, 2000);
                             let rtt_ms = dg_conn.rtt().as_secs_f32() * 1000.0;
                             let qpath = dg_conn.stats().path;
                             let _ = qpath.lost_packets.saturating_sub(prev_lost_pkts);
                             let _ = qpath.sent_packets.saturating_sub(prev_sent_pkts);
                             prev_lost_pkts = qpath.lost_packets;
                             prev_sent_pkts = qpath.sent_packets;
-                            let total_frames = frames_in_window.saturating_add(net_dropped_frames);
-                            // Measure TRUE Host->Viewer downlink shard loss rather than Viewer's tiny
-                            // uplink ACK stream (`dg_conn.stats().path`), which had only 10-20 packets
-                            // per 200ms and falsely triggered 8-25% loss spikes on single ACK drops.
+                            // Measure TRUE Host->Viewer downlink shard & frame loss over a 1.0s sliding
+                            // window (5 x 200ms) so a single unrecovered frame at 60fps reports ~1.7%
+                            // instead of a fake 16.7% spike, and `present_fps` never quantizes to 65/70!
                             let est_lost_shards = fec_rec.saturating_add(net_dropped_frames.saturating_mul(2));
-                            let total_dl_shards = rx_pkts.saturating_add(est_lost_shards);
-                            let transport_loss_percent = if total_dl_shards >= 25 {
-                                ((est_lost_shards as f32 / total_dl_shards as f32) * 100.0)
+                            if win_1s.len() >= 5 {
+                                win_1s.pop_front();
+                            }
+                            win_1s.push_back((
+                                dt_ms,
+                                frames_in_window,
+                                net_dropped_frames,
+                                rx_pkts,
+                                est_lost_shards,
+                            ));
+                            let (sum_ms, sum_frames, sum_net_drop, sum_rx_shards, sum_lost_shards) =
+                                win_1s.iter().fold((0u32, 0u32, 0u32, 0u32, 0u32), |acc, x| {
+                                    (
+                                        acc.0.saturating_add(x.0),
+                                        acc.1.saturating_add(x.1),
+                                        acc.2.saturating_add(x.2),
+                                        acc.3.saturating_add(x.3),
+                                        acc.4.saturating_add(x.4),
+                                    )
+                                });
+                            let total_frames_1s = sum_frames.saturating_add(sum_net_drop);
+                            let total_dl_shards_1s = sum_rx_shards.saturating_add(sum_lost_shards);
+                            let transport_loss_percent = if total_dl_shards_1s >= 30 {
+                                ((sum_lost_shards as f32 / total_dl_shards_1s as f32) * 100.0)
                                     .clamp(0.0, 100.0)
-                            } else if net_dropped_frames > 0 && total_frames > 0 {
-                                ((net_dropped_frames as f32 / total_frames.max(15) as f32) * 100.0)
+                            } else if sum_net_drop > 0 && total_frames_1s > 0 {
+                                ((sum_net_drop as f32 / total_frames_1s.max(30) as f32) * 100.0)
                                     .clamp(0.0, 100.0)
                             } else {
                                 0.0
                             };
-                            let loss_percent = if net_dropped_frames == 0 || total_frames == 0 {
+                            let fec_unrecoverable_percent = if sum_net_drop == 0 || total_frames_1s == 0 {
                                 0.0
                             } else {
-                                let denom = if net_dropped_frames == 1 {
-                                    total_frames.max(15)
-                                } else {
-                                    total_frames.max(6)
-                                };
-                                (net_dropped_frames as f32 / denom as f32 * 100.0).clamp(0.0, 100.0)
+                                (sum_net_drop as f32 / total_frames_1s.max(30) as f32 * 100.0)
+                                    .clamp(0.0, 100.0)
                             };
-                            let fec_unrecoverable_percent = if net_dropped_frames == 0 || total_frames == 0 {
-                                0.0
-                            } else {
-                                (net_dropped_frames as f32 / total_frames.max(6) as f32 * 100.0).clamp(0.0, 100.0)
-                            };
+                            let loss_percent = fec_unrecoverable_percent;
                             let total_local_drops = local_dropped_frames
                                 .saturating_add(dg_ext_local_drops.swap(0, Ordering::Relaxed));
-                            let present_fps = frames_in_window.saturating_mul(5);
+                            let present_fps = if sum_ms >= 250 {
+                                ((u64::from(sum_frames) * 1000 + u64::from(sum_ms / 2))
+                                    / u64::from(sum_ms)) as u32
+                            } else {
+                                frames_in_window.saturating_mul(5)
+                            };
+                            let total_dl_shards = rx_pkts.saturating_add(est_lost_shards);
                             if let Ok(mut nm) = dg_net_metrics.lock() {
                                 *nm = ViewerNetMetrics {
                                     transport_loss_percent,

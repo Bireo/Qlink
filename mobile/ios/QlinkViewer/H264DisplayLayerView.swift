@@ -33,6 +33,11 @@ final class H264DisplayLayerController {
     private var backgroundObserver: NSObjectProtocol?
     private var proMotionLink: CADisplayLink?
     private var proMotionWanted: Bool = false
+    private var proMotionActiveFps: Float = 0
+    private var lastFrameWallTime: CFAbsoluteTime = 0
+    private var idlePauseWorkItem: DispatchWorkItem?
+    private var emaFrameInterval: Double = 1.0 / 60.0
+    private var lastDisplayRateUpdate: CFAbsoluteTime = 0
 
     /// Current decoded video aspect ratio (width / height) for accurate zoomed coordinate mapping.
     var videoAspect: CGFloat {
@@ -46,6 +51,8 @@ final class H264DisplayLayerController {
     var onFirstFrameDisplayed: (() -> Void)?
     var onVideoAspectChanged: ((CGFloat) -> Void)?
     var onRequestCodecFallback: ((UInt8, UInt8, String) -> Void)?
+    var onDecodePresent: ((Float, Float) -> Void)?
+    private var lastPresentAt: CFAbsoluteTime = 0
 
     init() {
         displayLayer.videoGravity = .resizeAspect
@@ -91,25 +98,49 @@ final class H264DisplayLayerController {
         }
     }
 
-    /// Requests 120Hz ProMotion cadence on iPhone Pro / iPad Pro while remote video is active
-    /// so iOS never steps the display down to 60Hz (+8ms VSync latency) during passive viewing.
-    private func setProMotionActive(_ active: Bool) {
+    /// Dynamically matches iOS ProMotion LTPO display cadence to the live video frame rate
+    /// (30Hz for PowerSave/Static, 60Hz for standard 60fps, 120Hz only when >65fps) and pauses
+    /// after 1s of static desktop so the OLED panel drops to 10Hz and stays cool!
+    private func setProMotionActive(_ active: Bool, preferredFps: Float = 60) {
+        let clampedTier: Float = preferredFps > 68 ? 120 : (preferredFps <= 34 ? 30 : 60)
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             if active {
                 if self.proMotionLink == nil {
                     let link = CADisplayLink(target: ProMotionTicker.shared, selector: #selector(ProMotionTicker.noop))
-                    if #available(iOS 15.0, *) {
-                        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
-                    }
                     link.add(to: .main, forMode: .common)
                     self.proMotionLink = link
                 }
+                if #available(iOS 15.0, *), self.proMotionActiveFps != clampedTier {
+                    let minFps: Float = clampedTier >= 120 ? 60 : (clampedTier <= 30 ? 24 : 30)
+                    self.proMotionLink?.preferredFrameRateRange = CAFrameRateRange(
+                        minimum: minFps,
+                        maximum: clampedTier,
+                        preferred: clampedTier
+                    )
+                    self.proMotionActiveFps = clampedTier
+                }
                 self.proMotionLink?.isPaused = false
+                self.scheduleIdleProMotionPause()
             } else {
+                self.idlePauseWorkItem?.cancel()
+                self.idlePauseWorkItem = nil
                 self.proMotionLink?.isPaused = true
             }
         }
+    }
+
+    private func scheduleIdleProMotionPause() {
+        idlePauseWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - self.lastFrameWallTime >= 1.0 {
+                self.proMotionLink?.isPaused = true
+            }
+        }
+        idlePauseWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.15, execute: item)
     }
 
     /// Resets decoder state cleanly between sessions so stale SPS/PPS/formatDesc/PTS
@@ -177,16 +208,17 @@ final class H264DisplayLayerController {
     }
 
     /// Parses H.264/HEVC Annex-B NALUs -> extracts VPS/SPS/PPS -> converts slices to 4-byte AVCC/HVCC -> enqueues to displayLayer.
-    /// Bounded queue prevents multi-second frame backlog and main-thread / Jetsam stalls.
+    /// Smooth 6-slot queue absorbs normal 5G TTI microbursts (2-5 frames) with ZERO frame drops and ZERO IDR storms!
     func enqueueAnnexB(_ annexB: Data, keyframe: Bool, rtpTs90k: UInt32, codec: UInt8 = 1) {
         guard !annexB.isEmpty else { return }
-        let independent = containsIdr(annexB, codec: codec)
+        // Trust Rust `ReconstructedFrame.keyframe` directly (eliminates duplicate O(N) byte-by-byte Annex-B scan on every P-frame!).
+        let independent = keyframe
         stateLock.lock()
         if independent {
             generation &+= 1
             pendingUnits.removeAll(keepingCapacity: true)
             admissionNeedsKeyframe = false
-        } else if admissionNeedsKeyframe || pendingUnits.count >= 2 {
+        } else if admissionNeedsKeyframe || pendingUnits.count >= 6 {
             if !admissionNeedsKeyframe {
                 generation &+= 1
                 pendingUnits.removeAll(keepingCapacity: true)
@@ -253,6 +285,7 @@ final class H264DisplayLayerController {
     }
 
     private func processAnnexB(_ data: Data, keyframeHint: Bool, rtpTs90k: UInt32, expectedGen: UInt64, codec: UInt8) {
+        let decodeStart = CFAbsoluteTimeGetCurrent()
         stateLock.lock()
         let curGen = generation
         stateLock.unlock()
@@ -485,7 +518,22 @@ final class H264DisplayLayerController {
             }
         }
 
+        let enqueueStart = CFAbsoluteTimeGetCurrent()
         displayLayer.enqueue(sampleBuf)
+        let afterEnqueue = CFAbsoluteTimeGetCurrent()
+        let decMs = Float(max(0.05, (afterEnqueue - decodeStart) * 1000.0))
+        if lastPresentAt > 0 {
+            let dt = max(0.005, min(0.5, afterEnqueue - lastPresentAt))
+            emaFrameInterval = emaFrameInterval * 0.85 + dt * 0.15
+        }
+        let liveFps = Float(1.0 / max(0.006, emaFrameInterval))
+        // `DisplayImmediately = true` presents on the next VSync; measure enqueue + display handoff latency.
+        let activeHz: Float = liveFps > 68 ? 120.0 : (liveFps <= 34 ? 30.0 : 60.0)
+        let vsyncHalfMs: Float = 500.0 / activeHz
+        let handoffMs = Float(max(0.0, (afterEnqueue - enqueueStart) * 1000.0))
+        lastPresentAt = afterEnqueue
+        lastFrameWallTime = afterEnqueue
+        onDecodePresent?(decMs, handoffMs + vsyncHalfMs * 0.5)
         if isIdr {
             waitingForKeyframe = false
             if isHevc && firstHevcIdrAt == nil {
@@ -497,8 +545,12 @@ final class H264DisplayLayerController {
             stateLock.lock()
             proMotionWanted = true
             stateLock.unlock()
-            setProMotionActive(true)
+            lastDisplayRateUpdate = afterEnqueue
+            setProMotionActive(true, preferredFps: liveFps)
             onFirstFrameDisplayed?()
+        } else if afterEnqueue - lastDisplayRateUpdate >= 0.75 {
+            lastDisplayRateUpdate = afterEnqueue
+            setProMotionActive(true, preferredFps: liveFps)
         }
     }
 

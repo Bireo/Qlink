@@ -524,6 +524,16 @@ struct IOSRemoteActionDrawerHost: View {
                         selectedIndex: max(0, min(3, store.qualityIntentMode))
                     ) { idx in
                         store.qualityIntentMode = idx
+                        switch idx {
+                        case 1: // 办公锐利: native pixels + QP8 @ <=60fps
+                            if store.targetFps > 60 { store.targetFps = 60 }
+                        case 2: // 电竞极速: boost to >=90fps + tight VBV
+                            if store.targetFps < 90 { store.targetFps = 90 }
+                        case 3: // 省电: cap Host & screen to 30fps
+                            store.targetFps = 30
+                        default: // 智能: restore 60fps if coming from PowerSave 30fps
+                            if store.targetFps < 60 { store.targetFps = 60 }
+                        }
                         store.pushQuality(to: bridge)
                     }
 

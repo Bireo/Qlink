@@ -230,6 +230,7 @@ struct IOSRemoteWorkspaceShell: View {
     @State private var lastUiInteractionTick: Int = 0
     @State private var assistCodeDraft: String = ""
     @State private var lastLocalClipboard: String = ""
+    @State private var lastLocalClipboardAt: Date = .distantPast
     @State private var drawerExpanded: Bool = false
     @State private var drawerCanExpand: Bool = true
     @State private var drawerDragging: Bool = false
@@ -615,6 +616,9 @@ struct IOSRemoteWorkspaceShell: View {
                 videoAndOverlaysStage
                     .padding(.bottom, bottomReserve)
                     .padding(.trailing, rightReserve)
+                    // Isolate video GeometryReader / AVSampleBufferDisplayLayer from keyboard & Chinese IME
+                    // candidate-bar height animations (eliminates `ios_vt_hevc_layer_failed` crashes & typing freezes!).
+                    .ignoresSafeArea(.keyboard, edges: .bottom)
 
                 // Fixed Mouse Buttons + Visual Scroll Slider (hidden in Watch-Only Mode — Req 6 & 14)
                 if !store.viewOnly &&
@@ -1322,9 +1326,13 @@ struct IOSRemoteWorkspaceShell: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)) { _ in
             guard bridge.isConnected && store.clipboardSyncEnabled && !store.viewOnly else { return }
+            let now = Date()
+            guard now.timeIntervalSince(lastLocalClipboardAt) >= 0.5 else { return }
             if let s = UIPasteboard.general.string, !s.isEmpty, s != lastLocalClipboard {
                 lastLocalClipboard = s
-                bridge.sendClipboard(s)
+                lastLocalClipboardAt = now
+                let capped = s.count > 16_384 ? String(s.prefix(16_384)) : s
+                bridge.sendClipboard(capped)
             }
         }
         .onDisappear {

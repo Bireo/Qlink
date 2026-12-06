@@ -303,6 +303,13 @@ void qlink_client_request_codec_fallback(
     const char *reason_utf8
 );
 
+/* Reports measured mobile hardware decode (`dec_ms`) and VSync/layer present (`present_ms`) latency. */
+void qlink_client_record_decode_present(
+    QlinkClient *client,
+    float dec_ms,
+    float present_ms
+);
+
 /* Disconnects the active session (keeps `QlinkClient` reusable). */
 void qlink_client_disconnect(QlinkClient *client);
 

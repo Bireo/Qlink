@@ -250,6 +250,18 @@ pub trait VideoEncoder: Send {
     ) -> bool {
         false
     }
+    /// Hot-updates live bitrate, QP bounds, target FPS, and VBV tightness without resetting DPB/IDR (`<1ms` on NVENC).
+    fn set_rate_and_qp(
+        &self,
+        bitrate_kbps: u32,
+        min_qp: u32,
+        max_qp: u32,
+        fps: u32,
+        tight_vbv: bool,
+    ) -> bool {
+        let _ = (min_qp, max_qp, fps, tight_vbv);
+        self.set_bitrate_kbps(bitrate_kbps)
+    }
     fn encode_d3d11_texture(
         &mut self,
         nv12_tex: &ID3D11Texture2D,

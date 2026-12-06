@@ -160,6 +160,11 @@ final class QlinkBridge: ObservableObject {
         }
         if let h = self.handle {
             self.mediaCallbacks.rawHandle = h
+            self.videoController.onDecodePresent = { [weak self] decMs, presentMs in
+                if let rawH = self?.mediaCallbacks.rawHandle {
+                    qlink_client_record_decode_present(rawH, decMs, presentMs)
+                }
+            }
             var buf = [CChar](repeating: 0, count: 64)
             let len = qlink_client_device_id(h, &buf, buf.count)
             if len > 0 {

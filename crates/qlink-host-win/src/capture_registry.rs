@@ -52,6 +52,9 @@ pub struct VideoProducerControl {
     pub peer_max_h: Arc<AtomicU32>,
     pub auto_quality: Arc<AtomicBool>,
     pub quality_intent_mode: Arc<AtomicU8>,
+    pub target_min_qp: Arc<AtomicU32>,
+    pub target_max_qp: Arc<AtomicU32>,
+    pub tight_vbv: Arc<AtomicBool>,
     pub user_scale_pct: Arc<AtomicU32>,
     pub show_native_cursor: Arc<AtomicBool>,
     pub peer_hw_cursor_passthrough: Arc<AtomicBool>,
@@ -105,6 +108,9 @@ impl VideoProducerControl {
             peer_max_h: Arc::new(AtomicU32::new(0)),
             auto_quality: Arc::new(AtomicBool::new(auto_quality)),
             quality_intent_mode: Arc::new(AtomicU8::new(QualityIntentMode::Auto as u8)),
+            target_min_qp: Arc::new(AtomicU32::new(10)),
+            target_max_qp: Arc::new(AtomicU32::new(34)),
+            tight_vbv: Arc::new(AtomicBool::new(false)),
             user_scale_pct: Arc::new(AtomicU32::new(100)),
             show_native_cursor: Arc::new(AtomicBool::new(true)),
             peer_hw_cursor_passthrough: Arc::new(AtomicBool::new(false)),
@@ -193,6 +199,7 @@ pub struct RegistrySnapshot {
 pub struct CaptureRegistry {
     displays: Mutex<HashMap<u32, DisplayCaptureEntry>>,
     last_encoded_bytes: AtomicUsize,
+    total_encoded_bytes: std::sync::atomic::AtomicU64,
 }
 
 impl Default for CaptureRegistry {
@@ -206,11 +213,16 @@ impl CaptureRegistry {
         Self {
             displays: Mutex::new(HashMap::new()),
             last_encoded_bytes: AtomicUsize::new(0),
+            total_encoded_bytes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
     pub fn last_encoded_bytes(&self) -> usize {
         self.last_encoded_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn total_encoded_bytes(&self) -> u64 {
+        self.total_encoded_bytes.load(Ordering::Relaxed)
     }
 
     #[cfg(windows)]
@@ -548,6 +560,8 @@ impl CaptureRegistry {
     ) -> (usize, usize) {
         self.last_encoded_bytes
             .store(frame.data.len(), Ordering::Relaxed);
+        self.total_encoded_bytes
+            .fetch_add(frame.data.len() as u64, Ordering::Relaxed);
         let senders: Vec<SubscriberSender> = {
             let g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
             let Some(rend) = g.get(&display_index).and_then(|d| d.renditions.get(&tier)) else {

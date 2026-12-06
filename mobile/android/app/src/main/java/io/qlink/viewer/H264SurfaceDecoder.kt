@@ -26,6 +26,7 @@ class H264SurfaceDecoder(
     private val onFirstFrameRendered: (() -> Unit)? = null,
     private val onVideoAspectChanged: ((Float) -> Unit)? = null,
     private val onRequestCodecFallback: ((Int, Int, String) -> Unit)? = null,
+    private val onDecodePresent: ((Float, Float) -> Unit)? = null,
 ) {
     private data class QueuedFrame(
         val annexB: ByteArray,
@@ -60,13 +61,16 @@ class H264SurfaceDecoder(
 
     private val queueLock = Object()
     private val codecFlushLock = Object()
-    private val pendingQueue = KeyframeQueue<QueuedFrame>(2)
+    private val pendingQueue = KeyframeQueue<QueuedFrame>(6)
     private val running = AtomicBoolean(false)
     private val surfaceReleased = AtomicBoolean(false)
     private var workerThread: Thread? = null
     @Volatile
     private var outputThread: Thread? = null
     private var lastPtsUs = 0L
+    private val submitTimeNsRing = LongArray(64)
+    private val submitPtsUsRing = LongArray(64)
+    private var submitRingPos = 0
 
     private fun releaseSurfaceIfOwned() {
         if (releaseSurfaceOnStop && surfaceReleased.compareAndSet(false, true)) {
@@ -251,11 +255,8 @@ class H264SurfaceDecoder(
      */
     fun decodeFrame(annexB: ByteArray, keyframe: Boolean, rtpTs90k: Int, codecType: Int = CODEC_H264) {
         if (!running.get() || annexB.isEmpty()) return
-        val independent = if (codecType == CODEC_HEVC) {
-            keyframe || containsAnnexBIrapHevc(annexB)
-        } else {
-            containsAnnexBIdr(annexB)
-        }
+        // Trust Rust's already-parsed keyframe flag to avoid full O(N) Annex-B byte scanning on every P-frame.
+        val independent = keyframe
         var dropped = false
         synchronized(queueLock) {
             if (!running.get()) return
@@ -337,10 +338,28 @@ class H264SurfaceDecoder(
                         break
                     }
                 }
+                val decodedNowNs = System.nanoTime()
+                var matchedSubmitNs = 0L
+                val outPts = info.presentationTimeUs
+                synchronized(queueLock) {
+                    for (i in submitPtsUsRing.indices) {
+                        if (submitPtsUsRing[i] == outPts) {
+                            matchedSubmitNs = submitTimeNsRing[i]
+                            break
+                        }
+                    }
+                }
+                val renderStartNs = System.nanoTime()
                 synchronized(codecFlushLock) {
                     if (running.get()) {
                         runCatching { mc.releaseOutputBuffer(newestIdx, true) }
                     }
+                }
+                val afterRenderNs = System.nanoTime()
+                if (matchedSubmitNs > 0L && decodedNowNs >= matchedSubmitNs) {
+                    val decMs = ((decodedNowNs - matchedSubmitNs) / 1_000_000.0).toFloat().coerceIn(0.1f, 200f)
+                    val presentMs = (((afterRenderNs - renderStartNs) / 1_000_000.0).toFloat() + 4.0f).coerceIn(0.2f, 100f)
+                    onDecodePresent?.invoke(decMs, presentMs)
                 }
                 if (!notifiedFirstFrame) {
                     notifiedFirstFrame = true
@@ -609,6 +628,12 @@ class H264SurfaceDecoder(
         buf.clear()
         val cap = buf.capacity()
         val framePts = nextMonotonicPtsUs()
+        synchronized(queueLock) {
+            val slot = submitRingPos and 63
+            submitPtsUsRing[slot] = framePts
+            submitTimeNsRing[slot] = System.nanoTime()
+            submitRingPos++
+        }
         if (payload.size <= cap) {
             buf.put(payload)
             val flags = if (isIdr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0

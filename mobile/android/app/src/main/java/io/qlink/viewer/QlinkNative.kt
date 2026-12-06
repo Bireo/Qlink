@@ -297,6 +297,10 @@ class QlinkNative(identityPath: String?) {
         return runCatching { nativeAutoTestStatus(handle) }.getOrDefault("{}")
     }
 
+    fun recordDecodePresent(decMs: Float, presentMs: Float) {
+        if (isReady()) runCatching { nativeRecordDecodePresent(handle, decMs, presentMs) }
+    }
+
     fun disconnect() {
         if (isReady() && cbCtx != 0L) {
             DevTelemetry.log("INFO", "ffi.session", "disconnect", "ok", phase = "DISCONNECTING")
@@ -350,4 +354,5 @@ class QlinkNative(identityPath: String?) {
     private external fun nativeStartAutoTest(handle: Long): Int
     private external fun nativeStopAutoTest(handle: Long)
     private external fun nativeAutoTestStatus(handle: Long): String
+    private external fun nativeRecordDecodePresent(handle: Long, decMs: Float, presentMs: Float)
 }

@@ -1636,6 +1636,9 @@ private fun RemoteVideoTouchStage(
                                 onRequestCodecFallback = { fromCodec, toCodec, reason ->
                                     controller.nativeClient.requestCodecFallback(fromCodec, toCodec, reason)
                                 },
+                                onDecodePresent = { decMs, presentMs ->
+                                    controller.nativeClient.recordDecodePresent(decMs, presentMs)
+                                },
                             )
                             boundDecoder = dec
                             dec.start()
