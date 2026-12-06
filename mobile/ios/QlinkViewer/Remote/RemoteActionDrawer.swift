@@ -518,6 +518,15 @@ struct IOSRemoteActionDrawerHost: View {
             RemoteDrawerHeaderView(title: "画质", onBack: pop)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    RemoteSectionHeader(title: "场景意图")
+                    RemoteSegmentedBarView(
+                        options: [.init(0, "智能"), .init(1, "办公锐利"), .init(2, "电竞极速"), .init(3, "省电")],
+                        selectedIndex: max(0, min(3, store.qualityIntentMode))
+                    ) { idx in
+                        store.qualityIntentMode = idx
+                        store.pushQuality(to: bridge)
+                    }
+
                     RemoteSectionHeader(title: "帧率与画面")
                     RemoteSegmentedBarView(
                         options: fpsList.enumerated().map { .init($0.offset, "\($0.element)帧") },

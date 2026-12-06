@@ -35,15 +35,21 @@ import {
   X,
 } from "./AnimatedIcons";
 import {
+  AccountSessionInfo,
   AccountUser,
   DEFAULT_HUB_HTTP,
   hubChangePassword,
   hubHealth,
   HubHealth,
   hubLatestUpdate,
+  hubListSessions,
   hubLogoutAll,
+  hubRevokeSession,
   hubSendBindCode,
   hubSetRelayPolicy,
+  hubTotpConfirm,
+  hubTotpDisable,
+  hubTotpSetup,
   hubUpdateDevice,
   hubUpdateProfile,
   hubVerifyBind,
@@ -187,6 +193,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [newPw, setNewPw] = useState("");
   const [pwBusy, setPwBusy] = useState(false);
 
+  const [totpSecret, setTotpSecret] = useState<string | null>(null);
+  const [totpUri, setTotpUri] = useState<string | null>(null);
+  const [totpCodeDraft, setTotpCodeDraft] = useState("");
+  const [totpBusy, setTotpBusy] = useState(false);
+  const [showTotpDisable, setShowTotpDisable] = useState(false);
+  const [showSessions, setShowSessions] = useState(false);
+  const [sessionsList, setSessionsList] = useState<AccountSessionInfo[]>([]);
+  const [sessionsBusy, setSessionsBusy] = useState(false);
+
   // Keyboard states
   const [recordingLocalOnly, setRecordingLocalOnly] = useState(false);
   const [recordingFuncId, setRecordingFuncId] = useState<string | null>(null);
@@ -201,6 +216,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [pinging, setPinging] = useState(false);
   const [netDiag, setNetDiag] = useState<NetworkDiagReport | null>(null);
   const [diagRunning, setDiagRunning] = useState(false);
+  const [diagExporting, setDiagExporting] = useState(false);
   const [copiedId, setCopiedId] = useState(false);
 
   useEffect(() => {
@@ -677,6 +693,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       onToast(String(e));
     } finally {
       setDiagRunning(false);
+    }
+  };
+
+  const handleExportDiag = async () => {
+    setDiagExporting(true);
+    try {
+      const res = await native.exportDiagnosticsBundle(buildSafeProxyUrl(prefs.proxy));
+      onToast(`已导出黑匣子诊断包（${res.host_events} 条事件）：${res.path}`);
+    } catch (e: unknown) {
+      onToast(String(e));
+    } finally {
+      setDiagExporting(false);
     }
   };
 
@@ -1607,6 +1635,210 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
               <div className="set-item">
                 <div className="set-item-left">
+                  <span className="set-icon">
+                    <Shield size={17} />
+                  </span>
+                  <div className="set-meta">
+                    <div className="set-title">
+                      两步验证 (TOTP)
+                      <span className={`pill-status ${user.totp_enabled ? "ok" : ""}`} style={{ marginLeft: 8 }}>
+                        {user.totp_enabled ? "已开启" : "未开启"}
+                      </span>
+                    </div>
+                    <div className="set-sub">使用验证器 App 生成 6 位动态口令保护账号登录</div>
+                  </div>
+                </div>
+                {user.totp_enabled ? (
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => {
+                      setShowTotpDisable((v) => !v);
+                      setTotpCodeDraft("");
+                    }}
+                  >
+                    {showTotpDisable ? "取消" : "关闭 2FA"}
+                  </button>
+                ) : (
+                  <button
+                    className="btn btn-sm"
+                    disabled={totpBusy}
+                    onClick={async () => {
+                      if (totpSecret) {
+                        setTotpSecret(null);
+                        setTotpUri(null);
+                        setTotpCodeDraft("");
+                        return;
+                      }
+                      setTotpBusy(true);
+                      try {
+                        const res = await hubTotpSetup(prefs.hubHttp, token);
+                        setTotpSecret(res.secret);
+                        setTotpUri(res.otpauth_uri);
+                      } catch (e: unknown) {
+                        onToast(e instanceof Error ? e.message : "初始化 2FA 失败");
+                      } finally {
+                        setTotpBusy(false);
+                      }
+                    }}
+                  >
+                    {totpSecret ? "收起" : "开启 2FA"}
+                  </button>
+                )}
+              </div>
+
+              {totpSecret && !user.totp_enabled && (
+                <div className="set-subpanel panel-anim">
+                  <div className="set-sub" style={{ marginBottom: 6 }}>
+                    请在验证器中手动添加密钥 <code>{totpSecret}</code>
+                    {totpUri ? `（或 URI：${totpUri}）` : ""}
+                  </div>
+                  <div className="inline-form">
+                    <input
+                      className="input"
+                      maxLength={6}
+                      value={totpCodeDraft}
+                      onChange={(e) => setTotpCodeDraft(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                      placeholder="输入 6 位动态码确认启用"
+                    />
+                    <button
+                      className="btn btn-sm btn-primary"
+                      style={{ flexShrink: 0 }}
+                      disabled={totpBusy || totpCodeDraft.length !== 6}
+                      onClick={async () => {
+                        setTotpBusy(true);
+                        try {
+                          await hubTotpConfirm(prefs.hubHttp, token, totpCodeDraft);
+                          setTotpSecret(null);
+                          setTotpUri(null);
+                          setTotpCodeDraft("");
+                          onUserUpdated({ ...user, totp_enabled: true });
+                          onToast("已开启两步验证 (TOTP)");
+                        } catch (e: unknown) {
+                          onToast(e instanceof Error ? e.message : "启用失败");
+                        } finally {
+                          setTotpBusy(false);
+                        }
+                      }}
+                    >
+                      确认开启
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {showTotpDisable && user.totp_enabled && (
+                <div className="set-subpanel panel-anim">
+                  <div className="inline-form">
+                    <input
+                      className="input"
+                      maxLength={6}
+                      value={totpCodeDraft}
+                      onChange={(e) => setTotpCodeDraft(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                      placeholder="输入当前 6 位动态码以关闭 2FA"
+                    />
+                    <button
+                      className="btn btn-sm btn-danger"
+                      style={{ flexShrink: 0 }}
+                      disabled={totpBusy || totpCodeDraft.length !== 6}
+                      onClick={async () => {
+                        setTotpBusy(true);
+                        try {
+                          await hubTotpDisable(prefs.hubHttp, token, totpCodeDraft);
+                          setShowTotpDisable(false);
+                          setTotpCodeDraft("");
+                          onUserUpdated({ ...user, totp_enabled: false });
+                          onToast("已关闭两步验证");
+                        } catch (e: unknown) {
+                          onToast(e instanceof Error ? e.message : "关闭失败");
+                        } finally {
+                          setTotpBusy(false);
+                        }
+                      }}
+                    >
+                      确认关闭
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="set-item">
+                <div className="set-item-left">
+                  <span className="set-icon">
+                    <KeyRound size={17} />
+                  </span>
+                  <div className="set-meta">
+                    <div className="set-title">活跃登录会话</div>
+                    <div className="set-sub">查看并可单独吊销异常设备的登录会话令牌</div>
+                  </div>
+                </div>
+                <button
+                  className="btn btn-sm"
+                  disabled={sessionsBusy}
+                  onClick={async () => {
+                    if (showSessions) {
+                      setShowSessions(false);
+                      return;
+                    }
+                    setSessionsBusy(true);
+                    try {
+                      const res = await hubListSessions(prefs.hubHttp, token);
+                      setSessionsList(res.sessions);
+                      setShowSessions(true);
+                    } catch (e: unknown) {
+                      onToast(e instanceof Error ? e.message : "获取会话列表失败");
+                    } finally {
+                      setSessionsBusy(false);
+                    }
+                  }}
+                >
+                  {showSessions ? "收起" : "管理会话"}
+                </button>
+              </div>
+
+              {showSessions && (
+                <div className="set-subpanel panel-anim">
+                  {sessionsList.length === 0 ? (
+                    <div className="set-sub">暂无其他活跃会话记录</div>
+                  ) : (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      {sessionsList.map((s) => (
+                        <div
+                          key={s.sid}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            fontSize: 12,
+                          }}
+                        >
+                          <span>
+                            会话 {s.sid.slice(0, 8)} · 登录于{" "}
+                            {new Date(s.created_at_ms).toLocaleString()}
+                          </span>
+                          <button
+                            className="btn btn-sm btn-danger"
+                            onClick={async () => {
+                              try {
+                                await hubRevokeSession(prefs.hubHttp, token, s.sid);
+                                setSessionsList((prev) => prev.filter((x) => x.sid !== s.sid));
+                                onToast(`已吊销会话 ${s.sid.slice(0, 8)}`);
+                              } catch (e: unknown) {
+                                onToast(e instanceof Error ? e.message : "吊销失败");
+                              }
+                            }}
+                          >
+                            下线
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="set-item">
+                <div className="set-item-left">
                   <span className="set-icon" style={{ color: "var(--red)" }}>
                     <Shield size={17} />
                   </span>
@@ -1959,14 +2191,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </div>
                   </div>
                 </div>
-                <button
-                  className="btn btn-sm"
-                  disabled={diagRunning}
-                  onClick={() => void handleRunNetDiag()}
-                >
-                  {diagRunning && <ArcSpinnerSvg size={12} />}
-                  {diagRunning ? "诊断中" : "开始诊断"}
-                </button>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button
+                    className="btn btn-sm"
+                    disabled={diagExporting}
+                    onClick={() => void handleExportDiag()}
+                  >
+                    {diagExporting && <ArcSpinnerSvg size={12} />}
+                    {diagExporting ? "导出中" : "导出诊断包"}
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    disabled={diagRunning}
+                    onClick={() => void handleRunNetDiag()}
+                  >
+                    {diagRunning && <ArcSpinnerSvg size={12} />}
+                    {diagRunning ? "诊断中" : "开始诊断"}
+                  </button>
+                </div>
               </div>
 
               {netDiag && (

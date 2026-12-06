@@ -243,6 +243,13 @@ impl OrderedAudioReceiver {
         self.frames.len()
     }
 
+    /// Signed jitter-buffer fill error (`actual_buffered_ms - target_depth_ms`) for M3 drift resampling.
+    pub fn buffer_error_ms(&self) -> f64 {
+        let actual_ms = (self.frames.len() as f64) * f64::from(FRAME_MS);
+        let target_ms = self.depth.as_secs_f64() * 1000.0;
+        actual_ms - target_ms
+    }
+
     fn observe_arrival(&mut self, ts_48k: u32, now: Instant) {
         if let Some((prev_at, prev_ts)) = self.last_arrival {
             let arrival_ms = now.saturating_duration_since(prev_at).as_secs_f64() * 1000.0;

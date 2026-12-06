@@ -548,6 +548,16 @@ private fun QualitySubPage(
             modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            RemoteSectionTitle("场景意图")
+            RemoteSegmentedBar(
+                options = listOf("智能" to null, "办公锐利" to null, "电竞极速" to null, "省电" to null),
+                selectedIndex = controller.qualityIntentMode.coerceIn(0, 3),
+                onSelect = {
+                    controller.qualityIntentMode = it
+                    controller.pushQualityToHost()
+                },
+            )
+
             RemoteSectionTitle("帧率与画面")
             RemoteSegmentedBar(
                 options = fpsOptions.map { "${it}帧" to null },

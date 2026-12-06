@@ -190,6 +190,24 @@ enum DspCommand {
     Shutdown,
 }
 
+#[derive(Clone)]
+pub struct DspRenderRefHandle {
+    cmd_tx: SyncSender<DspCommand>,
+}
+
+impl DspRenderRefHandle {
+    pub fn try_feed_render_ref(&self, render_mono_48k: Vec<i16>) -> bool {
+        !matches!(
+            self.cmd_tx.try_send(DspCommand::RenderRef(render_mono_48k)),
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_))
+        )
+    }
+
+    pub fn reset(&self) {
+        let _ = self.cmd_tx.try_send(DspCommand::Reset);
+    }
+}
+
 /// Isolated dedicated OS-thread Audio DSP worker with bounded non-blocking queues.
 /// Guarantees audio DSP never contends with QUIC transport, capture, or video encode threads.
 pub struct IsolatedAudioDspWorker {
@@ -199,6 +217,11 @@ pub struct IsolatedAudioDspWorker {
 }
 
 impl IsolatedAudioDspWorker {
+    pub fn render_ref_handle(&self) -> DspRenderRefHandle {
+        DspRenderRefHandle {
+            cmd_tx: self.cmd_tx.clone(),
+        }
+    }
     pub fn spawn(mut backend: Box<dyn AudioDspBackend>) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<DspCommand>(16);
         let (out_tx, out_rx) = mpsc::sync_channel::<Vec<i16>>(16);

@@ -119,6 +119,13 @@ impl WinCapturer {
         }
     }
 
+    pub fn last_damage_ratio(&self) -> f32 {
+        match self {
+            Self::Dxgi(d) => d.last_damage_ratio,
+            Self::Wgc(_) | Self::Gdi(_) => 0.25,
+        }
+    }
+
     /// Acquires the next desktop frame into CPU BGRA (fallback path).
     pub fn acquire_next(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
         match self {
@@ -140,6 +147,8 @@ pub struct DxgiCapturer {
     pub origin_y: i32,
     pub width: u32,
     pub height: u32,
+    pub last_damage_ratio: f32,
+    dirty_rect_buf: Vec<windows::Win32::Foundation::RECT>,
 }
 
 #[cfg(windows)]
@@ -314,6 +323,8 @@ impl DxgiCapturer {
                 origin_y,
                 width,
                 height,
+                last_damage_ratio: 0.0,
+                dirty_rect_buf: Vec::with_capacity(64),
             })
         }
     }
@@ -405,8 +416,44 @@ impl DxgiCapturer {
                     && info.TotalMetadataBufferSize == 0
                     && ring.has_published_frame()
                 {
+                    self.last_damage_ratio = 0.0;
                     return Ok(DxgiAcquireOutcome::PointerOnly);
                 }
+                let damage_ratio = if info.TotalMetadataBufferSize > 0 {
+                    let rect_sz = std::mem::size_of::<windows::Win32::Foundation::RECT>() as u32;
+                    let max_rects = (info.TotalMetadataBufferSize / rect_sz).clamp(1, 512) as usize;
+                    if self.dirty_rect_buf.len() < max_rects {
+                        self.dirty_rect_buf.resize(max_rects, windows::Win32::Foundation::RECT::default());
+                    }
+                    let buf_bytes = (self.dirty_rect_buf.len() * rect_sz as usize) as u32;
+                    let mut req_bytes = 0u32;
+                    if self
+                        .duplication
+                        .GetFrameDirtyRects(
+                            buf_bytes,
+                            self.dirty_rect_buf.as_mut_ptr(),
+                            &mut req_bytes,
+                        )
+                        .is_ok()
+                        && req_bytes > 0
+                    {
+                        let count = (req_bytes as usize / rect_sz as usize)
+                            .min(self.dirty_rect_buf.len());
+                        let mut dirty_px: u64 = 0;
+                        for r in &self.dirty_rect_buf[..count] {
+                            let w = (r.right - r.left).max(0) as u64;
+                            let h = (r.bottom - r.top).max(0) as u64;
+                            dirty_px = dirty_px.saturating_add(w.saturating_mul(h));
+                        }
+                        let total_px = u64::from(self.width.max(1)) * u64::from(self.height.max(1));
+                        (dirty_px as f32 / total_px as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.25
+                    }
+                } else {
+                    0.25
+                };
+                self.last_damage_ratio = damage_ratio;
                 let resource = resource.ok_or_else(|| anyhow!("missing desktop resource"))?;
                 let tex: ID3D11Texture2D = resource.cast()?;
                 ring.publish_with_hdr_fallback(&tex, hdr_converter, 240.0, meta)?;

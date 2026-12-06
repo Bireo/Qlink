@@ -171,6 +171,7 @@ final class RemoteSessionStore: ObservableObject {
     @Published var qualityPreset: IOSQualityPreset
     @Published var customBitrateKbps: Double
     @Published var trueColor444: Bool
+    @Published var qualityIntentMode: Int
     @Published var forceRelayBoost = false
     @Published var allowPureRelay = true
     @Published var annotateMode = false
@@ -230,6 +231,7 @@ final class RemoteSessionStore: ObservableObject {
         let savedBr = defaults.double(forKey: "qlink.custom.br.kbps")
         customBitrateKbps = savedBr >= 1000 ? savedBr : 8000
         trueColor444 = defaults.bool(forKey: "qlink.truecolor")
+        qualityIntentMode = max(0, min(3, defaults.integer(forKey: "qlink.quality.intent")))
 
         quickSwitchScreenInTopBar = defaults.bool(forKey: "qlink.screen.quick")
         adaptiveNotchAvoidance = defaults.object(forKey: "qlink.screen.notch") as? Bool ?? true
@@ -281,6 +283,7 @@ final class RemoteSessionStore: ObservableObject {
         targetFps = savedFps > 0 ? savedFps : 60
         qualityPreset = IOSQualityPreset(rawValue: defaults.integer(forKey: "qlink.quality.preset")) ?? .auto
         trueColor444 = defaults.bool(forKey: "qlink.truecolor")
+        qualityIntentMode = max(0, min(3, defaults.integer(forKey: "qlink.quality.intent")))
         clipboardSyncEnabled = defaults.object(forKey: "qlink.sec.clip") as? Bool ?? true
         showDesktopNetworkHud = defaults.object(forKey: "qlink.hud.show") as? Bool ?? true
         showMouseButtons = defaults.object(forKey: "qlink.mouse.btns") as? Bool ?? true
@@ -317,6 +320,7 @@ final class RemoteSessionStore: ObservableObject {
         defaults.set(qualityPreset.rawValue, forKey: "qlink.quality.preset")
         defaults.set(customBitrateKbps, forKey: "qlink.custom.br.kbps")
         defaults.set(trueColor444, forKey: "qlink.truecolor")
+        defaults.set(qualityIntentMode, forKey: "qlink.quality.intent")
         defaults.set(quickSwitchScreenInTopBar, forKey: "qlink.screen.quick")
         defaults.set(adaptiveNotchAvoidance, forKey: "qlink.screen.notch")
         defaults.set(micQuickBarVisible, forKey: "qlink.mic.bar")
@@ -356,6 +360,13 @@ final class RemoteSessionStore: ObservableObject {
         let hostScale = min(100, max(50, presetScale))
         let arg = "quality:auto=\(isAuto ? 1 : 0),fps=\(targetFps),bitrate=\(br),chroma=\(chroma),scale=\(hostScale)"
         bridge.sendHostCommand(action: QLINK_HOST_ACTION_QUALITY, enabled: true, arg: arg)
+        bridge.setQualityIntent(
+            mode: Int32(max(0, min(3, qualityIntentMode))),
+            manualBitrateKbps: isAuto ? 0 : UInt32(br),
+            maxFps: UInt32(max(15, targetFps)),
+            manualScalePct: UInt32(hostScale),
+            allow444: trueColor444
+        )
     }
 
     func applyPrivacy(_ mode: IOSPrivacyMode, bridge: QlinkBridge) {

@@ -23,6 +23,7 @@ export interface AccountUser {
   is_admin?: boolean;
   bio?: string;
   avatar?: string;
+  totp_enabled?: boolean;
   created_at_ms: number;
 }
 
@@ -492,11 +493,16 @@ export async function hubRegister(
 export async function hubLogin(
   hubHttp: string,
   username: string,
-  password: string
+  password: string,
+  totpCode?: string
 ): Promise<{ token: string; user: AccountUser }> {
   return apiFetch(hubHttp, "/api/auth/login", {
     method: "POST",
-    body: JSON.stringify({ username, password }),
+    body: JSON.stringify({
+      username,
+      password,
+      totp_code: totpCode?.trim() || undefined,
+    }),
   });
 }
 
@@ -608,6 +614,65 @@ export async function hubVerifyBind(
     hubHttp,
     "/api/account/verify-bind",
     { method: "POST", body: JSON.stringify({ target, code, channel }) },
+    token
+  );
+}
+
+export interface AccountSessionInfo {
+  sid: string;
+  created_at_ms: number;
+  exp_secs: number;
+}
+
+export async function hubListSessions(
+  hubHttp: string,
+  token: string
+): Promise<{ sessions: AccountSessionInfo[] }> {
+  return apiFetch(hubHttp, "/api/account/sessions", { method: "GET" }, token);
+}
+
+export async function hubRevokeSession(
+  hubHttp: string,
+  token: string,
+  sid: string
+): Promise<{ ok: boolean; revoked: boolean }> {
+  return apiFetch(
+    hubHttp,
+    `/api/account/sessions/${encodeURIComponent(sid)}`,
+    { method: "DELETE" },
+    token
+  );
+}
+
+export async function hubTotpSetup(
+  hubHttp: string,
+  token: string
+): Promise<{ secret: string; otpauth_uri: string }> {
+  return apiFetch(hubHttp, "/api/account/2fa/setup", { method: "POST" }, token);
+}
+
+export async function hubTotpConfirm(
+  hubHttp: string,
+  token: string,
+  code: string
+): Promise<{ ok: boolean; totp_enabled: boolean }> {
+  return apiFetch(
+    hubHttp,
+    "/api/account/2fa/confirm",
+    { method: "POST", body: JSON.stringify({ code }) },
+    token
+  );
+}
+
+export async function hubTotpDisable(
+  hubHttp: string,
+  token: string,
+  code: string
+): Promise<{ ok: boolean; totp_enabled: boolean }> {
+  return apiFetch(
+    hubHttp,
+    "/api/account/2fa/disable",
+    { method: "POST", body: JSON.stringify({ code }) },
     token
   );
 }
@@ -778,6 +843,12 @@ export async function hubNudgeDevice(
   return data;
 }
 
+export interface DiagExportResult {
+  path: string;
+  bytes: number;
+  host_events: number;
+}
+
 export const native = {
   getLocalDeviceInfo: () => invoke<LocalDeviceInfo>("get_local_device_info"),
   getSystemProfile: () => invoke<SystemProfile>("get_system_profile"),
@@ -921,4 +992,6 @@ export const native = {
     }),
   runNetworkDiag: (proxyUrl?: string) =>
     invoke<NetworkDiagReport>("run_network_diag", { proxyUrl: proxyUrl ?? null }),
+  exportDiagnosticsBundle: (proxyUrl?: string) =>
+    invoke<DiagExportResult>("export_diagnostics_bundle", { proxyUrl: proxyUrl ?? null }),
 };

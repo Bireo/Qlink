@@ -139,6 +139,7 @@ class RemoteSessionController(
     )
     var customBitrateKbps by mutableIntStateOf(prefs.getInt("custom_bitrate_kbps", 8000))
     var trueColor444 by mutableStateOf(prefs.getBoolean("true_color_444", false))
+    var qualityIntentMode by mutableIntStateOf(prefs.getInt("quality_intent", 0).coerceIn(0, 3))
     var forceRelayBoost by mutableStateOf(false)
     var allowPureRelay by mutableStateOf(true)
 
@@ -232,6 +233,7 @@ class RemoteSessionController(
         targetFps = prefs.getInt("target_fps", 60)
         qualityPreset = QualityPreset.entries.getOrElse(prefs.getInt("quality_preset", 0)) { QualityPreset.AUTO }
         trueColor444 = prefs.getBoolean("true_color_444", false)
+        qualityIntentMode = prefs.getInt("quality_intent", 0).coerceIn(0, 3)
         clipboardSyncEnabled = prefs.getBoolean("clipboard_sync", true)
         showDesktopNetworkHud = prefs.getBoolean("show_hud", true)
         showMouseButtons = prefs.getBoolean("show_mouse_buttons", true)
@@ -249,6 +251,7 @@ class RemoteSessionController(
             .putInt("quality_preset", qualityPreset.ordinal)
             .putInt("custom_bitrate_kbps", customBitrateKbps)
             .putBoolean("true_color_444", trueColor444)
+            .putInt("quality_intent", qualityIntentMode)
             .putBoolean("quick_switch_screen", quickSwitchScreenInTopBar)
             .putBoolean("adaptive_notch", adaptiveNotchAvoidance)
             .putBoolean("mic_quick_bar", micQuickBarVisible)
@@ -289,6 +292,13 @@ class RemoteSessionController(
         val hostScale = presetScale.coerceIn(50, 100)
         val arg = "quality:auto=${if (isAuto) 1 else 0},fps=$targetFps,bitrate=$br,chroma=$chroma,scale=$hostScale"
         nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_QUALITY, true, arg)
+        nativeClient.setQualityIntent(
+            mode = qualityIntentMode.coerceIn(0, 3),
+            manualBitrateKbps = if (isAuto) 0 else br,
+            maxFps = targetFps,
+            manualScalePct = hostScale,
+            allow444 = trueColor444,
+        )
     }
 
     fun applyPrivacyMode(mode: PrivacyMode) {

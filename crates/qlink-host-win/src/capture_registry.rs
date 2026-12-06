@@ -8,7 +8,7 @@
 
 use qlink_proto::control::{CursorShape, QualityIntentMode, VideoCodec};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(test)]
 use std::time::Duration;
@@ -190,6 +190,7 @@ pub struct RegistrySnapshot {
 /// Global single-owner registry for per-display capture & dual-rendition (`High`/`Low`) fanout.
 pub struct CaptureRegistry {
     displays: Mutex<HashMap<u32, DisplayCaptureEntry>>,
+    last_encoded_bytes: AtomicUsize,
 }
 
 impl Default for CaptureRegistry {
@@ -202,7 +203,12 @@ impl CaptureRegistry {
     pub fn new() -> Self {
         Self {
             displays: Mutex::new(HashMap::new()),
+            last_encoded_bytes: AtomicUsize::new(0),
         }
+    }
+
+    pub fn last_encoded_bytes(&self) -> usize {
+        self.last_encoded_bytes.load(Ordering::Relaxed)
     }
 
     pub fn global() -> Arc<Self> {
@@ -498,6 +504,8 @@ impl CaptureRegistry {
         tier: RenditionTier,
         frame: Arc<SharedEncodedFrame>,
     ) -> (usize, usize) {
+        self.last_encoded_bytes
+            .store(frame.data.len(), Ordering::Relaxed);
         let senders: Vec<SubscriberSender> = {
             let g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
             let Some(rend) = g.get(&display_index).and_then(|d| d.renditions.get(&tier)) else {

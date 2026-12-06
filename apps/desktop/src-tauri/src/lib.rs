@@ -2931,6 +2931,87 @@ async fn run_network_diag(
 }
 
 #[tauri::command]
+async fn export_diagnostics_bundle(
+    state: State<'_, AppState>,
+    proxy_url: Option<String>,
+) -> Result<serde_json::Value, String> {
+    use std::io::Write;
+    let _ = validate_optional_proxy_url(&proxy_url)?;
+    let host_flight_path = directories::ProjectDirs::from("io", "qlink", "Qlink")
+        .map(|p| p.data_local_dir().join("diag").join("host-flight.json"))
+        .unwrap_or_else(|| std::env::temp_dir().join("qlink-host-flight.json"));
+
+    let mut host_running = false;
+    {
+        let mut hp = lock_unpoisoned(&state.host_proc);
+        if let Some(child) = hp.as_mut() {
+            if matches!(child.try_wait(), Ok(None)) {
+                host_running = true;
+                if let Some(ref mut stdin) = child.stdin {
+                    let cmd = serde_json::json!({
+                        "type": "export_diag",
+                        "path": host_flight_path.to_string_lossy(),
+                    })
+                    .to_string();
+                    let _ = writeln!(stdin, "{cmd}");
+                    let _ = stdin.flush();
+                }
+            }
+        }
+    }
+    if host_running {
+        tokio::time::sleep(Duration::from_millis(160)).await;
+    }
+
+    let host_flight: serde_json::Value = std::fs::read(&host_flight_path)
+        .ok()
+        .filter(|b| b.len() <= 4 * 1024 * 1024)
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let host_events = host_flight
+        .get("event_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    let net_report = qlink_net::diag::run_network_diagnostics(None).await.ok();
+    let active_viewers = {
+        let mut procs = lock_unpoisoned(&state.viewer_procs);
+        procs.retain(|_, ch| matches!(ch.try_wait(), Ok(None)));
+        procs.len()
+    };
+    let incoming_sessions = lock_unpoisoned(&state.incoming_sessions).len();
+    let local_hub_running = is_child_alive(&state.hub_proc);
+    let ts_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let out_dir = ensure_safe_user_folder(&get_default_download_dir())?;
+    let out_path = out_dir.join(format!("qlink-diag-{ts_secs}.json"));
+    let bundle = serde_json::json!({
+        "schema": "qlink-diag-bundle-v2",
+        "exported_at_unix": ts_secs,
+        "client_version": env!("CARGO_PKG_VERSION"),
+        "runtime": {
+            "host_running": host_running,
+            "local_hub_running": local_hub_running,
+            "active_viewers": active_viewers,
+            "incoming_sessions": incoming_sessions,
+        },
+        "network_diag": net_report,
+        "host_flight_recorder": host_flight,
+    });
+    let payload = serde_json::to_vec_pretty(&bundle)
+        .map_err(|e| format!("序列化诊断包失败: {e}"))?;
+    std::fs::write(&out_path, &payload).map_err(|e| format!("写入诊断包失败: {e}"))?;
+    Ok(serde_json::json!({
+        "path": out_path.to_string_lossy(),
+        "bytes": payload.len(),
+        "host_events": host_events,
+    }))
+}
+
+#[tauri::command]
 fn begin_update_download(file_name: String) -> Result<String, String> {
     let trimmed = file_name.trim();
     if trimmed.is_empty()
@@ -3058,6 +3139,36 @@ async fn cancel_updater_and_restore_main(
 }
 
 #[tauri::command]
+fn get_rollback_slot() -> Option<serde_json::Value> {
+    let path = std::env::temp_dir()
+        .join("QlinkUpdates")
+        .join("rollback-slot.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn reconcile_rollback_slot_on_startup() {
+    let path = std::env::temp_dir()
+        .join("QlinkUpdates")
+        .join("rollback-slot.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        let _ = std::fs::remove_file(&path);
+        return;
+    };
+    let target_ver = val
+        .get("target_version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if target_ver == env!("CARGO_PKG_VERSION") {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[tauri::command]
 fn commit_and_launch_update(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -3131,6 +3242,7 @@ fn commit_and_launch_update(
             serde_json::json!({
                 "previous_exe": exe_path.to_string_lossy(),
                 "previous_version": env!("CARGO_PKG_VERSION"),
+                "target_version": manifest_version.as_deref().unwrap_or(""),
                 "target_installer": file_name,
                 "target_sha256": actual_sha,
             })
@@ -3297,6 +3409,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .manage(state)
         .setup(|app| {
+            reconcile_rollback_slot_on_startup();
             if let Some(win) = app.get_webview_window("main") {
                 let os_dark = detect_os_dark_theme();
                 apply_window_theme_chrome(&win, os_dark, true);
@@ -3368,12 +3481,14 @@ pub fn run() {
             send_wol,
             test_proxy_connectivity,
             run_network_diag,
+            export_diagnostics_bundle,
             sign_api_request,
             security_devtool_triggered,
             begin_update_download,
             append_update_chunk,
             launch_standalone_updater,
             get_pending_update_task,
+            get_rollback_slot,
             cancel_updater_and_restore_main,
             commit_and_launch_update,
         ])

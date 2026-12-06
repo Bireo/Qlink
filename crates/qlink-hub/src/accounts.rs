@@ -68,6 +68,8 @@ pub struct AccountPublic {
     pub bio: String,
     #[serde(default)]
     pub avatar: String,
+    #[serde(default)]
+    pub totp_enabled: bool,
     pub created_at_ms: u64,
 }
 
@@ -138,6 +140,7 @@ impl AccountRecord {
             is_admin,
             bio: self.bio.clone(),
             avatar: self.avatar.clone(),
+            totp_enabled: self.totp_enabled,
             created_at_ms: self.created_at_ms,
         }
     }

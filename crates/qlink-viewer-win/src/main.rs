@@ -406,10 +406,21 @@ async fn main() -> Result<()> {
     }
 
     // Phase 4: Bidirectional remote microphone capture (Viewer -> Host `MEDIA_MIC_ADPCM 0x22`)
+    // M3: Isolated AEC3/NLMS DSP worker cancels remote speaker echo picked up by local mic.
+    let audio_dsp: Option<qlink_media::audio_dsp::IsolatedAudioDspWorker> =
+        if !args.no_audio && !args.headless && !is_one_shot_cli {
+            Some(qlink_media::audio_dsp::IsolatedAudioDspWorker::spawn(Box::new(
+                qlink_media::audio_dsp::Aec3NlmsBackend::new(true, true),
+            )))
+        } else {
+            None
+        };
+    let audio_dsp_render = audio_dsp.as_ref().map(|d| d.render_ref_handle());
     let (mic_tx, mut mic_rx) = mpsc::channel::<(u32, u32, Vec<u8>)>(8);
     if !is_one_shot_cli && !args.headless {
         let mic_flag = local_mic_enabled.clone();
         let vo_flag = view_only_flag.clone();
+        let dsp_for_mic = audio_dsp;
         std::thread::spawn(move || {
             #[cfg(windows)]
             {
@@ -429,6 +440,9 @@ async fn main() -> Result<()> {
                         cap = None;
                         pcm_buf.clear();
                         mic_adpcm.reset();
+                        if let Some(ref d) = dsp_for_mic {
+                            d.reset();
+                        }
                         std::thread::sleep(Duration::from_millis(60));
                         continue;
                     }
@@ -446,7 +460,33 @@ async fn main() -> Result<()> {
                     if let Some(ref c) = cap {
                         let _ = c.drain_samples(&mut pcm_buf);
                         while pcm_buf.len() >= frame_samples {
-                            let frame: Vec<i16> = pcm_buf.drain(..frame_samples).collect();
+                            let mut frame: Vec<i16> = pcm_buf.drain(..frame_samples).collect();
+                            if let Some(ref d) = dsp_for_mic {
+                                // Process in 10ms (480-sample mono) AEC3/NLMS slices off-thread.
+                                let chunk_pairs = qlink_media::audio_dsp::DSP_FRAME_SAMPLES_48K;
+                                let mut clean_stereo = Vec::with_capacity(frame.len());
+                                let mut failed = false;
+                                for slice in frame.chunks_exact(chunk_pairs * 2) {
+                                    let mono: Vec<i16> = slice
+                                        .chunks_exact(2)
+                                        .map(|lr| ((i32::from(lr[0]) + i32::from(lr[1])) / 2) as i16)
+                                        .collect();
+                                    if d.try_submit_mic(mono) {
+                                        if let Some(out_mono) = d.recv_clean_mic_timeout(Duration::from_millis(8)) {
+                                            for s in out_mono {
+                                                clean_stereo.push(s);
+                                                clean_stereo.push(s);
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                    failed = true;
+                                    break;
+                                }
+                                if !failed && clean_stereo.len() == frame.len() {
+                                    frame = clean_stereo;
+                                }
+                            }
                             let encoded = mic_adpcm.encode_packet(&frame);
                             if mic_tx.try_send((seq, ts_48k, encoded)).is_err() {
                                 break;
@@ -459,7 +499,7 @@ async fn main() -> Result<()> {
                 }
             }
             #[cfg(not(windows))]
-            let _ = (mic_tx, mic_flag, vo_flag);
+            let _ = (mic_tx, mic_flag, vo_flag, dsp_for_mic);
         });
     } else {
         drop(mic_tx);
@@ -731,6 +771,11 @@ async fn main() -> Result<()> {
     // Force H.264 decoder flush + keyframe gate on every new/reconnected session
     decoder_reset_flag.store(true, std::sync::atomic::Ordering::Release);
     println!("Connecting to {} via {} (relay_assist={}, force_relay={}) ...", target, args.hub_url, relay_assist_session, cli_force_relay_active);
+    let is_bulk_cli = args.file_ipc
+        || args.ls.is_some()
+        || args.download.is_some()
+        || args.upload.is_some()
+        || args.shell.is_some();
     let connect_fut = ViewerSession::connect_with_policy_ex(
         &identity,
         ViewerConnectOptions {
@@ -742,7 +787,7 @@ async fn main() -> Result<()> {
         },
         relay_assist_session,
         !args.disallow_pure_relay,
-        args.file_ipc,
+        is_bulk_cli,
     );
 
     let mut session = if !args.headless && !is_one_shot_cli {
@@ -1051,25 +1096,54 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Start any requested QUIC Port Forwards (内网穿透) alongside the remote desktop session
+    // Start any requested QUIC Port Forwards (内网穿透) on isolated `qlink-bulk/2` (Cubic)
+    // bound via Ed25519 `BindBulk` so bulk TCP tunnels never starve interactive video/input!
     let mut active_forwards = Vec::new();
-    for spec in &args.forwards {
-        let (bind, rhost, rport) = qlink_tools::port_forward::parse_forward_spec(spec)?;
-        let handle =
-            qlink_tools::port_forward::start_local_port_forward(session.conn.clone(), bind, rhost, rport)
-                .await?;
-        println!(
-            "  PORT FORWARD  : {} -> {} (via E2EE QUIC)",
-            handle.local_addr(),
-            handle.remote_target()
-        );
-        active_forwards.push(handle);
+    let mut _bulk_forward_session: Option<ViewerSession> = None;
+    if !args.forwards.is_empty() {
+        let fwd_conn = match ViewerSession::connect_bulk_bound(
+            &identity,
+            ViewerConnectOptions {
+                hub_ws_url: args.hub_url.clone(),
+                stun_addr: args.stun,
+                target_device_id: target.clone(),
+                force_relay: cli_force_relay_active,
+                p2p_grace: Duration::from_millis(args.p2p_grace_ms),
+            },
+            !args.disallow_pure_relay,
+            Some(&session.session_id),
+        )
+        .await
+        {
+            Ok(bulk_sess) => {
+                let c = bulk_sess.conn.clone();
+                _bulk_forward_session = Some(bulk_sess);
+                c
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "qlink-bulk/2 port-forward dial failed; falling back to primary connection");
+                session.conn.clone()
+            }
+        };
+        for spec in &args.forwards {
+            let (bind, rhost, rport) = qlink_tools::port_forward::parse_forward_spec(spec)?;
+            let handle =
+                qlink_tools::port_forward::start_local_port_forward(fwd_conn.clone(), bind, rhost, rport)
+                    .await?;
+            println!(
+                "  PORT FORWARD  : {} -> {} (via E2EE qlink-bulk/2)",
+                handle.local_addr(),
+                handle.remote_target()
+            );
+            active_forwards.push(handle);
+        }
     }
 
-    // Dedicated OS thread for WASAPI audio playback (48kHz stereo IMA-ADPCM)
+    // Dedicated OS thread for WASAPI audio playback (48kHz stereo Opus/ADPCM + M3 ppm drift compensation)
     if !args.no_audio && !args.headless {
         if let Some(mut audio_rx) = session.take_audio_rx() {
             let muted_flag = local_audio_muted.clone();
+            let dsp_for_play = audio_dsp_render.clone();
             std::thread::spawn(move || {
                 #[cfg(windows)]
                 {
@@ -1084,6 +1158,10 @@ async fn main() -> Result<()> {
                     // Decode Opus/ADPCM strictly in sequence order after XOR-FEC recovery & jitter
                     // buffering so stateful Opus MDCT state never corrupts on reordered datagrams.
                     let mut audio_rx_dec = qlink_media::audio_jitter::OrderedAudioReceiver::new();
+                    let mut drift_resampler = qlink_media::av_sync::DriftAdaptiveResampler::new();
+                    let mut resampled_buf = Vec::<i16>::with_capacity(2048);
+                    let session_clock = qlink_media::av_sync::SessionClock::new();
+                    let mut sync_anchor: Option<(u64, u64)> = None;
                     while let Some(pkt) = audio_rx.blocking_recv() {
                         let now = std::time::Instant::now();
                         let playable = audio_rx_dec.push_packet(
@@ -1093,16 +1171,42 @@ async fn main() -> Result<()> {
                             &pkt.payload,
                             now,
                         );
+                        drift_resampler.update_from_buffer_error_ms(audio_rx_dec.buffer_error_ms());
                         if muted_flag.load(std::sync::atomic::Ordering::Relaxed) {
                             continue;
                         }
                         for chunk in playable {
-                            let _ = player.write_samples(&chunk);
+                            drift_resampler.process_stereo(&chunk, &mut resampled_buf);
+                            let _ = player.write_samples(&resampled_buf);
+                            if let Some(ref d) = dsp_for_play {
+                                let aec_n = qlink_media::audio_dsp::DSP_FRAME_SAMPLES_48K;
+                                for slice in resampled_buf.chunks_exact(aec_n * 2) {
+                                    let mono: Vec<i16> = slice
+                                        .chunks_exact(2)
+                                        .map(|lr| ((i32::from(lr[0]) + i32::from(lr[1])) / 2) as i16)
+                                        .collect();
+                                    let _ = d.try_feed_render_ref(mono);
+                                }
+                            }
+                            let wall_us = session_clock.now_us();
+                            let media_us = qlink_media::av_sync::SessionClock::samples_48k_to_us(
+                                u64::from(pkt.timestamp_48k),
+                            );
+                            let (wall0, media0) = *sync_anchor.get_or_insert((wall_us, media_us));
+                            if matches!(
+                                qlink_media::av_sync::evaluate_av_sync(
+                                    wall_us.saturating_sub(wall0),
+                                    media_us.saturating_sub(media0)
+                                ),
+                                qlink_media::av_sync::AvSyncAction::ResyncClock
+                            ) {
+                                sync_anchor = Some((wall_us, media_us));
+                            }
                         }
                     }
                 }
                 #[cfg(not(windows))]
-                let _ = (&mut audio_rx, muted_flag);
+                let _ = (&mut audio_rx, muted_flag, dsp_for_play);
             });
         }
     }

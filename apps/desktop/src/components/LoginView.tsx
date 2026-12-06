@@ -61,6 +61,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const [account, setAccount] = useState("");
   const [code, setCode] = useState("");
   const [password, setPassword] = useState("");
+  const [totpCode, setTotpCode] = useState("");
+  const [needTotp, setNeedTotp] = useState(false);
   const [showPw, setShowPw] = useState(false);
   const [agreed, setAgreed] = useState(true);
   const [cooldown, setCooldown] = useState(0);
@@ -251,12 +253,20 @@ export const LoginView: React.FC<LoginViewProps> = ({
         setError("请输入密码");
         return;
       }
+      if (needTotp && !/^\d{6}$/.test(totpCode.trim())) {
+        setError("请输入 6 位动态验证码");
+        return;
+      }
       setBusy(true);
       try {
-        const res = await hubLogin(base, trimmed, password);
+        const res = await hubLogin(base, trimmed, password, totpCode.trim() || undefined);
         onSuccess(res.token, res.user);
       } catch (err: unknown) {
-        setError(err instanceof Error ? err.message : "账号或密码错误");
+        const msg = err instanceof Error ? err.message : "账号或密码错误";
+        if (msg.includes("TOTP_REQUIRED") || msg.includes("动态验证码") || msg.includes("2FA")) {
+          setNeedTotp(true);
+        }
+        setError(msg.replace(/^TOTP_REQUIRED:\s*/, ""));
       } finally {
         setBusy(false);
       }
@@ -489,6 +499,23 @@ export const LoginView: React.FC<LoginViewProps> = ({
                     >
                       {showPw ? <Eye size={17} /> : <EyeOff size={17} />}
                     </button>
+                  </div>
+                )}
+
+                {mode === "password" && needTotp && (
+                  <div className="login-grouped-row">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      maxLength={6}
+                      placeholder="6 位两步验证动态口令 (TOTP)"
+                      value={totpCode}
+                      onChange={(e) => {
+                        setTotpCode(e.target.value.replace(/\D/g, "").slice(0, 6));
+                        if (error) setError(null);
+                      }}
+                    />
                   </div>
                 )}
               </div>

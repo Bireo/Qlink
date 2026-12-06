@@ -582,6 +582,31 @@ async fn main() -> Result<()> {
                                     set_global_privacy_wallpaper(wp);
                                 }
                             }
+                            Some("export_diag") => {
+                                let target_path = val
+                                    .get("path")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(std::path::PathBuf::from)
+                                    .unwrap_or_else(default_host_flight_diag_path);
+                                if let Some(parent) = target_path.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                match qlink_media::diagnostics::flight_recorder().export_to_file(&target_path) {
+                                    Ok(bytes) => {
+                                        let ev = serde_json::json!({
+                                            "type": "diag_exported",
+                                            "path": target_path.to_string_lossy(),
+                                            "bytes": bytes,
+                                        });
+                                        println!("QLINK_HOST_EVENT:{ev}");
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, "Failed to export host flight recorder");
+                                    }
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -623,6 +648,20 @@ fn global_overlay() -> &'static Arc<physical_overlay::PhysicalOverlayManager> {
     static GLOBAL: std::sync::OnceLock<Arc<physical_overlay::PhysicalOverlayManager>> =
         std::sync::OnceLock::new();
     GLOBAL.get_or_init(physical_overlay::PhysicalOverlayManager::new)
+}
+
+fn default_host_flight_diag_path() -> std::path::PathBuf {
+    directories::ProjectDirs::from("io", "qlink", "Qlink")
+        .map(|p| p.data_local_dir().join("diag").join("host-flight.json"))
+        .unwrap_or_else(|| std::env::temp_dir().join("qlink-host-flight.json"))
+}
+
+fn export_host_flight_diag_best_effort() {
+    let path = default_host_flight_diag_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = qlink_media::diagnostics::flight_recorder().export_to_file(&path);
 }
 
 fn global_privacy_wallpaper_slot() -> &'static std::sync::Mutex<String> {
@@ -1152,6 +1191,11 @@ async fn serve_peer(
     ) {
         Ok(g) => g,
         Err(reject) => {
+            qlink_media::diagnostics::record_diag(
+                qlink_media::diagnostics::DiagCategory::Capability,
+                "s1_policy_reject",
+                format!("viewer={} tools_only={} reason={}", peer.viewer_device_id, tools_only, reject.message()),
+            );
             tracing::warn!(
                 viewer = %peer.viewer_device_id,
                 tools_only,
@@ -1180,6 +1224,17 @@ async fn serve_peer(
     let _ = session_perms.update_capabilities(
         initial_grant.granted_caps_mask,
         initial_assigned_role == qlink_proto::control::SessionRole::Controller,
+    );
+    qlink_media::diagnostics::record_diag(
+        qlink_media::diagnostics::DiagCategory::PathSwitch,
+        "peer_connected",
+        format!(
+            "viewer={} route={} tools_only={} rtt_ms={:.1}",
+            peer.viewer_device_id,
+            peer.path.route.label(),
+            tools_only,
+            peer.conn.rtt().as_secs_f64() * 1000.0
+        ),
     );
     // Phase 3 + INP-16 + VIEW-03: Accept auxiliary QUIC Bi-Streams with protocol-layer role enforcement.
     // Viewers are strictly restricted to Download-Only file transfer (`ListDir`/`Stat`/`Download` under
@@ -2633,11 +2688,44 @@ async fn serve_peer(
                         {
                             continue;
                         }
+                        if let Some(dec) = sqc_dec {
+                            if dec.step_down_operating_point || v2_transport_loss >= 1.0 || t.local_drop_frames > 0 {
+                                qlink_media::diagnostics::record_diag(
+                                    if dec.step_down_operating_point {
+                                        qlink_media::diagnostics::DiagCategory::Sqc
+                                    } else {
+                                        qlink_media::diagnostics::DiagCategory::Telemetry
+                                    },
+                                    dec.reason,
+                                    format!(
+                                        "loss={:.2}% fec_unrec={} local_drop={} rtt={:.1}ms budget={}kbps fec={:.2}",
+                                        v2_transport_loss,
+                                        t.fec_unrecoverable_frames,
+                                        t.local_drop_frames,
+                                        effective_rtt_ms,
+                                        dec.total_budget_kbps,
+                                        dec.fec_ratio
+                                    ),
+                                );
+                            }
+                        }
                         if sqc_dec.is_some_and(|d| d.step_down_operating_point) {
+                            let reduced_fps = match cur_fps {
+                                f if f > 60 => 60,
+                                f if f > 45 => 45,
+                                f if f > 30 => 30,
+                                f => f,
+                            };
+                            if reduced_fps < cur_fps {
+                                target_fps.store(reduced_fps, Ordering::Relaxed);
+                                video_sender_ctrl.set_rate_hints(cur_br, reduced_fps);
+                            }
                             tracing::info!(
                                 local_drops = t.local_drop_frames,
                                 transport_loss = v2_transport_loss,
-                                "M4 isolated local decode bottleneck: keeping network bitrate & FEC intact"
+                                cur_fps,
+                                reduced_fps,
+                                "M4 isolated local decode bottleneck: stepped down FPS while keeping network bitrate & FEC intact"
                             );
                             continue;
                         }
@@ -2816,6 +2904,7 @@ async fn serve_peer(
         let _ = qlink_advanced::lock_screen::lock_workstation();
     }
     let _ = restore_mute_on_exit.load(Ordering::Relaxed);
+    export_host_flight_diag_best_effort();
     peer.close();
     tracing::info!(session = %peer.session_id, "Viewer session ended; all held keys & physical overlays cleared");
 }
@@ -4042,7 +4131,11 @@ fn run_win_capture_encode_loop(
                 Ok(capture::DxgiAcquireOutcome::Updated) => {
                     let now = Instant::now();
                     last_damage_at = now;
-                    content_probe.observe(0.15, 16_000, now);
+                    content_probe.observe(
+                        capturer.last_damage_ratio(),
+                        capture_reg.last_encoded_bytes(),
+                        now,
+                    );
                     rate_limiter.record_emitted(capture_started);
                     cadence.started(capture_started, frame_interval);
                     last_emit = now;
