@@ -12,8 +12,8 @@ android {
         applicationId = "io.qlink.viewer"
         minSdk = 26
         targetSdk = 35
-        versionCode = 20001
-        versionName = "2.0.1"
+        versionCode = 21000
+        versionName = "2.1.0"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
@@ -78,6 +78,15 @@ android {
             resValue("string", "app_name", "Qlink Lab")
             buildConfigField("Boolean", "IS_DEV_CHANNEL", "true")
             buildConfigField("String", "QLINK_CHANNEL", "\"lab\"")
+        }
+    }
+
+    sourceSets {
+        getByName("dev") {
+            java.srcDir("src/devShared/java")
+        }
+        getByName("lab") {
+            java.srcDir("src/devShared/java")
         }
     }
 

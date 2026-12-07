@@ -339,6 +339,7 @@ struct RemoteDesktopView: View {
                 }
             }
 
+            #if QLINK_DEV_CHANNEL
             DevMonitorOverlay(
                 hubHttp: hubHttp,
                 token: authToken,
@@ -346,6 +347,7 @@ struct RemoteDesktopView: View {
                 bridge: bridge,
                 onToast: showToast
             )
+            #endif
 
             // Floating Toast Pill (normal flat solid pill during active remote control — no Liquid Glass)
             if let toastMsg {
