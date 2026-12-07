@@ -193,6 +193,9 @@ enum HubAccountClient {
                 DevTelemetry.logApi(method: method, path: path, status: status, durationMs: dur, error: nil)
                 return try JSONDecoder().decode(T.self, from: data)
             } catch let e as URLError {
+                if e.code == .cancelled {
+                    throw CancellationError()
+                }
                 let retryable = attempt == 0 && (e.code == .timedOut || e.code == .networkConnectionLost || e.code == .cannotConnectToHost)
                 if retryable {
                     try? await Task.sleep(nanoseconds: 400_000_000)

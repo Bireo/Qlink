@@ -2604,7 +2604,7 @@ async fn main() -> Result<()> {
                 };
                 if matches!(
                     dec_in_tx.push(frame, keyframe),
-                    qlink_media::pipeline::PushOutcome::Dropped
+                    qlink_media::pipeline::PushOutcome::Overflow
                 ) {
                     session.record_local_drop();
                     if last_idr_sent.elapsed() >= Duration::from_millis(600) {

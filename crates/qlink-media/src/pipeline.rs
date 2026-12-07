@@ -151,9 +151,12 @@ impl DependencyGate {
 pub enum PushOutcome {
     /// Frame queued. `superseded` counts older queued frames removed by a new keyframe.
     Queued { superseded: usize },
-    /// Frame dropped: queue full, or a P-frame arrived while waiting for a keyframe.
-    /// The caller should count it as loss and request an IDR.
-    Dropped,
+    /// Frame dropped because the local consumer queue was full (genuine local backpressure).
+    /// Transitions the queue into `needs_idr` and warrants counting as a local drop + requesting an IDR.
+    Overflow,
+    /// P-frame skipped because the queue is already waiting for a keyframe (startup or post-drop).
+    /// Must NOT be counted as an additional local decode drop or trigger an IDR storm.
+    WaitingForIdr,
     /// Receiver is gone; the producer should stop.
     Closed,
 }
@@ -226,9 +229,11 @@ impl<T> FrameQueueTx<T> {
                 st.queue.push_back(frame);
                 st.needs_idr = false;
                 PushOutcome::Queued { superseded }
-            } else if st.needs_idr || st.queue.len() >= self.shared.capacity {
+            } else if st.needs_idr {
+                return PushOutcome::WaitingForIdr;
+            } else if st.queue.len() >= self.shared.capacity {
                 st.needs_idr = true;
-                return PushOutcome::Dropped;
+                return PushOutcome::Overflow;
             } else {
                 st.queue.push_back(frame);
                 PushOutcome::Queued { superseded: 0 }
@@ -342,7 +347,7 @@ mod frame_queue_tests {
     #[test]
     fn p_frames_wait_for_first_keyframe() {
         let (tx, mut rx) = frame_queue(3);
-        assert_eq!(tx.push(0, false), PushOutcome::Dropped);
+        assert_eq!(tx.push(0, false), PushOutcome::WaitingForIdr);
         assert_eq!(tx.push(1, true), PushOutcome::Queued { superseded: 0 });
         assert_eq!(tx.push(2, false), PushOutcome::Queued { superseded: 0 });
         assert_eq!(drain(&mut rx), vec![1, 2]);
@@ -354,9 +359,9 @@ mod frame_queue_tests {
         tx.push(1, true);
         tx.push(2, false);
         tx.push(3, false);
-        assert_eq!(tx.push(4, false), PushOutcome::Dropped);
-        // Chain broken: later P-frames rejected even though nothing was consumed.
-        assert_eq!(tx.push(5, false), PushOutcome::Dropped);
+        assert_eq!(tx.push(4, false), PushOutcome::Overflow);
+        // Chain broken: later P-frames report WaitingForIdr (not repeat Overflow).
+        assert_eq!(tx.push(5, false), PushOutcome::WaitingForIdr);
         assert_eq!(tx.push(8, true), PushOutcome::Queued { superseded: 3 });
         assert_eq!(tx.push(9, false), PushOutcome::Queued { superseded: 0 });
         assert_eq!(drain(&mut rx), vec![8, 9]);
@@ -376,7 +381,7 @@ mod frame_queue_tests {
         let (tx, mut rx) = frame_queue(3);
         tx.push(1, true);
         tx.require_idr();
-        assert_eq!(tx.push(2, false), PushOutcome::Dropped);
+        assert_eq!(tx.push(2, false), PushOutcome::WaitingForIdr);
         tx.push(3, true);
         assert_eq!(drain(&mut rx), vec![3]);
     }

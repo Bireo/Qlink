@@ -86,13 +86,20 @@ impl RetransmitRing {
         }
         let ttl = if is_keyframe {
             let scaled_ms = if rtt_ms.is_finite() && rtt_ms > 0.0 {
-                (rtt_ms * 2.8).clamp(KEYFRAME_RETRANSMIT_TTL.as_millis() as f64, 480.0) as u64
+                (rtt_ms * 2.8).clamp(KEYFRAME_RETRANSMIT_TTL.as_millis() as f64, 650.0) as u64
             } else {
                 KEYFRAME_RETRANSMIT_TTL.as_millis() as u64
             };
             Duration::from_millis(scaled_ms)
         } else {
-            PFRAME_RETRANSMIT_TTL
+            // Scale P-frame NACK cache TTL with live RTT so 200-300ms cross-region links do not
+            // evict P-frame shards before a 0x24 selective NACK even arrives back at the Host.
+            let scaled_ms = if rtt_ms.is_finite() && rtt_ms > 0.0 {
+                (rtt_ms * 1.8).clamp(PFRAME_RETRANSMIT_TTL.as_millis() as f64, 480.0) as u64
+            } else {
+                PFRAME_RETRANSMIT_TTL.as_millis() as u64
+            };
+            Duration::from_millis(scaled_ms)
         };
 
         let byte_len: usize = shards.iter().map(|s| s.len()).sum();
@@ -846,6 +853,27 @@ mod tests {
         assert!(
             stats.dropped_queue_overflow > 0,
             "incoming P-frames must be dropped when protected keyframes saturate MAX_PACED_QUEUE_SHARDS"
+        );
+    }
+
+    #[test]
+    fn pframe_retransmit_ring_scales_ttl_for_high_rtt_nack_recovery() {
+        let mut ring = RetransmitRing::default();
+        let t0 = Instant::now();
+        let shards = vec![Bytes::from(vec![1u8; 1000]), Bytes::from(vec![2u8; 1000])];
+        // On a 250ms RTT path, P-frame NACK arrives ~150-200ms later; 120ms fixed TTL caused 100% miss.
+        ring.insert_frame(99, false, &shards, 250.0, t0);
+        let nack = NackShardsDatagram {
+            flags: 0,
+            frame_id: 99,
+            base_shard: 0,
+            missing_mask_48: 0b10,
+        };
+        let resent = ring.lookup_nack(&nack, t0 + Duration::from_millis(220));
+        assert_eq!(
+            resent.len(),
+            1,
+            "250ms RTT P-frame shard must remain cached past 220ms for 0x24 NACK recovery"
         );
     }
 }

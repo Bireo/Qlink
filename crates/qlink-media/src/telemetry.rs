@@ -159,6 +159,8 @@ pub struct SegmentedLatencyTracker {
     present_jitter: SampleRing,
     total: SampleRing,
     transit: SkewSafeTransitFilter,
+    last_present_at: Option<std::time::Instant>,
+    ema_present_dt_ms: f32,
 }
 
 impl SegmentedLatencyTracker {
@@ -197,6 +199,22 @@ impl SegmentedLatencyTracker {
         self.present.push(present_ms);
         if let Some(j) = interval_jitter_ms {
             self.present_jitter.push(j);
+            self.last_present_at = Some(std::time::Instant::now());
+        } else {
+            let now = std::time::Instant::now();
+            if let Some(prev) = self.last_present_at {
+                let dt_ms = now.saturating_duration_since(prev).as_secs_f32() * 1000.0;
+                if dt_ms >= 2.0 && dt_ms <= 250.0 {
+                    if self.ema_present_dt_ms <= 0.0 {
+                        self.ema_present_dt_ms = dt_ms;
+                    } else {
+                        let jitter = (dt_ms - self.ema_present_dt_ms).abs();
+                        self.present_jitter.push(jitter);
+                        self.ema_present_dt_ms = self.ema_present_dt_ms * 0.85 + dt_ms * 0.15;
+                    }
+                }
+            }
+            self.last_present_at = Some(now);
         }
     }
 

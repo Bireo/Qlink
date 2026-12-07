@@ -839,10 +839,25 @@ export default function App() {
     if (!user || !token) return;
     void refreshDevices(false);
     const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       void refreshDevices(false);
       void refreshLocalInfo();
     }, 3500);
-    return () => clearInterval(timer);
+    const onVis = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        void refreshDevices(false);
+        void refreshLocalInfo();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVis);
+    }
+    return () => {
+      clearInterval(timer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVis);
+      }
+    };
   }, [user, token, refreshDevices, refreshLocalInfo]);
 
   const selfDevice = useMemo(

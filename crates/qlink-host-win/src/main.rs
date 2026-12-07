@@ -1776,9 +1776,10 @@ async fn serve_peer(
             if tx_rtt_ms.is_finite() && tx_rtt_ms > 0.0 {
                 if tx_base_rtt_ms <= 0.0 || tx_rtt_ms < tx_base_rtt_ms {
                     tx_base_rtt_ms = tx_rtt_ms;
-                } else if tx_rtt_ms < tx_base_rtt_ms * 1.5 && tx_base_rtt_ms < 250.0 {
-                    // Never let multi-second congested queue RTTs poison `tx_base_rtt_ms`!
-                    tx_base_rtt_ms = (tx_base_rtt_ms * 0.998 + tx_rtt_ms * 0.002).min(250.0);
+                } else if tx_rtt_ms < tx_base_rtt_ms * 1.5 && tx_base_rtt_ms < 600.0 {
+                    // Track physical base RTT up to 600ms (overseas/proxy/satellite) while never
+                    // letting multi-second congested queue RTTs poison `tx_base_rtt_ms`!
+                    tx_base_rtt_ms = (tx_base_rtt_ms * 0.998 + tx_rtt_ms * 0.002).min(600.0);
                 }
             }
             let tx_rtt_q = if tx_base_rtt_ms > 0.0 && tx_rtt_ms.is_finite() {
@@ -2031,8 +2032,23 @@ async fn serve_peer(
             "remote_addr": peer.conn.remote_address().to_string(),
             "tools_only": tools_only,
             "rtt_ms": peer.rtt_ms(),
+            "hotspot_link": peer.path.hotspot_link,
+            "is_ipv6": peer.conn.remote_address().is_ipv6(),
+            "won_peer_addr": peer.path.peer_addr.to_string(),
         })
         .to_string(),
+    );
+    qlink_media::diagnostics::record_diag(
+        qlink_media::diagnostics::DiagCategory::PathSwitch,
+        "host_peer_connected",
+        format!(
+            "viewer={} route={} remote={} rtt={:.1}ms tools_only={}",
+            peer.viewer_device_id,
+            peer.path.route.label(),
+            peer.conn.remote_address(),
+            peer.rtt_ms(),
+            tools_only
+        ),
     );
     {
         let st_now = stream_state_rx.borrow().clone();
@@ -3302,13 +3318,16 @@ async fn serve_peer(
                                 interactive_use.saturating_mul(3).max(120_000)
                             } else if peer.path.route.is_relay() {
                                 interactive_use.saturating_add(3_000).max(8_000)
-                            } else if rtt_q_est >= 40.0 {
-                                // Queue already building: do NOT invent fake spare bandwidth!
-                                interactive_use.saturating_add(2_000)
+                            } else if rtt_q_est >= 35.0 || t.transport_loss_percent >= 3.0 {
+                                // Queue or loss already present: never invent fake 24 Mbps spare headroom!
+                                interactive_use.saturating_add(1_500)
                             } else if effective_rtt_ms < 45.0 {
                                 interactive_use.saturating_mul(3).max(60_000)
+                            } else if effective_rtt_ms < 120.0 {
+                                interactive_use.saturating_mul(2).max(18_000)
                             } else {
-                                interactive_use.saturating_mul(2).max(24_000)
+                                // Long-haul / cross-region WAN: stay realistic relative to active video rate
+                                interactive_use.saturating_add(interactive_use / 2).max(8_000)
                             };
                             coord.update_delta_rtt(est_bw, interactive_use, effective_rtt_ms, Instant::now());
                         }
@@ -3374,7 +3393,17 @@ async fn serve_peer(
                             t.loss_percent
                         };
                         let rtt_queue_ms = (host_rtt_ms - host_dl_base_rtt_ms).max(0.0);
-                        let base_dl_loss = if host_dl_loss_valid {
+                        // Prefer Viewer's real 1s sliding-window downlink shard loss (`viewer_dl_loss`)
+                        // whenever v2 telemetry has active video packets: Quinn's `qpath.lost_packets`
+                        // double-counts reordered/PTO packets on high-RTT links (~2x inflated).
+                        let base_dl_loss = if t.telemetry_schema_ver >= 2 && t.received_packets >= 10 {
+                            if host_dl_loss_valid {
+                                // Cap upward influence of noisy host loss to at most +3% above viewer truth
+                                viewer_dl_loss.max(host_dl_loss_pct.min(viewer_dl_loss + 3.0))
+                            } else {
+                                viewer_dl_loss
+                            }
+                        } else if host_dl_loss_valid {
                             host_dl_loss_pct
                         } else {
                             viewer_dl_loss
@@ -3389,8 +3418,8 @@ async fn serve_peer(
                         } else {
                             0.0
                         };
-                        if fec_unrec_1s > 0 || base_dl_loss >= 4.0 {
-                            fec_boost_until = Some(now_telem + Duration::from_secs(6));
+                        if fec_unrec_1s > 0 || base_dl_loss >= 6.0 {
+                            fec_boost_until = Some(now_telem + Duration::from_secs(4));
                             peer.set_dynamic_fec_floor(if peer.path.route.is_lan() { 0.10 } else { 0.24 });
                         } else if fec_boost_until.is_none_or(|u| now_telem >= u) {
                             fec_boost_until = None;
@@ -3412,6 +3441,19 @@ async fn serve_peer(
                         } else {
                             raw_dl_loss
                         };
+                        // Only treat `local_drop_frames` as a true decode/render bottleneck when the
+                        // Viewer actually shows elevated decode or present latency (never punish a
+                        // sub-millisecond hardware decoder for transient WAN packet-burst clumping!).
+                        let genuine_local_decode_drops = if t.local_drop_frames >= 3
+                            && (t.dec_p50_ms >= 10.0
+                                || t.dec_p99_ms >= 25.0
+                                || t.present_p50_ms >= 20.0
+                                || (t.dec_p50_ms == 0.0 && t.present_p50_ms == 0.0))
+                        {
+                            t.local_drop_frames
+                        } else {
+                            0
+                        };
                         let sqc_dec = net_sqc.lock().ok().map(|mut sqc| {
                             sqc.on_telemetry(
                                 qlink_media::sqc::TelemetrySampleV2 {
@@ -3421,7 +3463,7 @@ async fn serve_peer(
                                     } else {
                                         t.fec_unrecoverable_frames
                                     },
-                                    local_drop_frames: t.local_drop_frames,
+                                    local_drop_frames: genuine_local_decode_drops,
                                     rtt_ms: effective_rtt_ms,
                                     actual_bitrate_kbps: cur_br,
                                     bitrate_ceiling_kbps: br_cap,
@@ -3490,7 +3532,12 @@ async fn serve_peer(
                                 "mtu": qpath.current_mtu,
                             });
                             qlink_media::diagnostics::dev_telemetry().emit(
-                                if dec.step_down_operating_point || raw_dl_loss >= 3.0 || t.local_drop_frames > 0 || t.fec_unrecoverable_frames > 0 {
+                                if dec.step_down_operating_point
+                                    || base_dl_loss >= 8.0
+                                    || rtt_queue_ms >= 80.0
+                                    || t.local_drop_frames > 0
+                                    || t.fec_unrecoverable_frames > 0
+                                {
                                     "WARN"
                                 } else {
                                     "INFO"
@@ -3504,7 +3551,7 @@ async fn serve_peer(
                                 &peer.session_id,
                                 &host_snap.to_string(),
                             );
-                            if dec.step_down_operating_point || v2_transport_loss >= 1.0 || t.local_drop_frames > 0 {
+                            if dec.step_down_operating_point || v2_transport_loss >= 1.0 || genuine_local_decode_drops > 0 {
                                 qlink_media::diagnostics::record_diag(
                                     if dec.step_down_operating_point {
                                         qlink_media::diagnostics::DiagCategory::Sqc
@@ -3519,7 +3566,7 @@ async fn serve_peer(
                                         t.local_drop_frames,
                                         effective_rtt_ms,
                                         dec.total_budget_kbps,
-                                        dec.fec_ratio
+                                        peer.current_fec_ratio()
                                     ),
                                 );
                             }
@@ -3576,10 +3623,12 @@ async fn serve_peer(
                         // queue >=120ms, or pure relay), with a non-relay floor of max(2500, ceil/3)
                         // and smooth upward recovery all the way back to `user_ceil`!
                         if let Some(kbps) = decision.bitrate_kbps {
+                            // Judge severe congestion strictly by queuing delay (`rtt_queue_ms`),
+                            // real unrecoverable frames, or high packet loss — NEVER an absolute
+                            // RTT >= 240ms wall that permanently locks overseas/proxy links at 1000kbps!
                             let raw_manual_severe = fec_unrec_1s >= 8
                                 || base_dl_loss >= 10.0
-                                || rtt_queue_ms >= 120.0
-                                || effective_rtt_ms >= 240.0;
+                                || rtt_queue_ms >= 120.0;
                             // Under real congestion (`raw_manual_severe`) or Relay, NEVER enforce a 3 Mbps floor
                             // that yanks a 1.2 Mbps congested link back up to 3 Mbps every second!
                             let manual_floor = if peer.path.route.is_relay() || raw_manual_severe {
@@ -3594,9 +3643,10 @@ async fn serve_peer(
                             } else {
                                 0
                             };
-                            // NEVER ramp bitrate UP while link is still queued/congested!
+                            // Gate upward ramp by queuing delay & real loss (not absolute RTT < 220ms!)
+                            // so 240ms+ cross-region links can smoothly recover back up to target bitrate.
                             let link_clean_for_ramp =
-                                rtt_queue_ms < 60.0 && effective_rtt_ms < 220.0 && base_dl_loss < 3.0;
+                                rtt_queue_ms < 60.0 && base_dl_loss < 4.5 && fec_unrec_1s <= 1;
                             let allow_manual_adapt = !is_auto_q
                                 && ((clamped < cur_br
                                     && (manual_severe_streak >= 2
@@ -3641,7 +3691,7 @@ async fn serve_peer(
                             let allow = if is_auto_q {
                                 true
                             } else {
-                                t.loss_percent >= 6.0 || effective_rtt_ms >= 200.0
+                                t.loss_percent >= 6.0 || rtt_queue_ms >= 120.0
                             };
                             let stepping_up = next_fps > cur_fps;
                             if allow
@@ -3675,6 +3725,44 @@ async fn serve_peer(
                                     old = cur_fps,
                                     new = next_fps,
                                     "Governor applied FPS ladder step"
+                                );
+                            }
+                        } else if cur_fps < fps_cap
+                            && genuine_local_decode_drops == 0
+                            && fec_unrec_1s == 0
+                            && rtt_queue_ms < 50.0
+                            && last_local_step_down.elapsed() >= Duration::from_secs(6)
+                            && last_fps_step.elapsed() >= Duration::from_secs(4)
+                        {
+                            // Symmetric FPS recovery: once a local decode/thermal step-down clears,
+                            // smoothly climb back up the FPS ladder instead of locking at 30 FPS forever!
+                            let next_up = match cur_fps {
+                                f if f < 30 => 30.min(fps_cap),
+                                f if f < 45 => 45.min(fps_cap),
+                                f if f < 60 => 60.min(fps_cap),
+                                _ => fps_cap,
+                            };
+                            if next_up > cur_fps {
+                                last_fps_step = Instant::now();
+                                target_fps.store(next_up, Ordering::Relaxed);
+                                video_sender_ctrl.set_rate_hints(
+                                    target_bitrate.load(Ordering::Relaxed),
+                                    next_up,
+                                );
+                                qlink_media::diagnostics::dev_telemetry().emit(
+                                    "INFO",
+                                    "CONNECTED",
+                                    "media.sqc",
+                                    "fps_step_up",
+                                    "ok",
+                                    0,
+                                    "",
+                                    &peer.session_id,
+                                    &serde_json::json!({
+                                        "from_fps": cur_fps,
+                                        "to_fps": next_up,
+                                    })
+                                    .to_string(),
                                 );
                             }
                         }

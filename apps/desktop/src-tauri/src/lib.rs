@@ -4351,7 +4351,7 @@ pub fn run() {
                     0,
                     "",
                     "",
-                    &serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "channel": CHANNEL_STR }).to_string(),
+                    &serde_json::json!({ "version": APP_VERSION, "channel": CHANNEL_STR }).to_string(),
                 );
             }
             if let Err(e) = setup_system_tray(app) {

@@ -777,6 +777,43 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let session = Arc::new(session);
 
             // M5: Advertise hardware-probed mobile codecs ([H265, H264] when HW HEVC is verified,
+            // F3 + F8: Record connected route decision in both dev_telemetry and flight_recorder
+            // so mobile diagnostic zips always include route/RTT/peer context.
+            {
+                let init_rtt_ms = session.conn.rtt().as_secs_f64() * 1000.0;
+                let init_remote = session.conn.remote_address().to_string();
+                let init_route = session.path.route;
+                qlink_media::diagnostics::dev_telemetry().emit(
+                    "INFO",
+                    "CONNECTED",
+                    "net.route",
+                    "decision",
+                    "ok",
+                    0,
+                    "",
+                    &session.session_id,
+                    &serde_json::json!({
+                        "route": init_route.label(),
+                        "remote_addr": init_remote,
+                        "rtt_ms": (init_rtt_ms * 10.0).round() / 10.0,
+                        "is_relay": init_route.is_relay(),
+                        "relay_assist": effective_relay_assist && !init_route.is_relay(),
+                        "path_epoch": session.path_epoch(),
+                    })
+                    .to_string(),
+                );
+                qlink_media::diagnostics::record_diag(
+                    qlink_media::diagnostics::DiagCategory::PathSwitch,
+                    "mobile_session_connected",
+                    format!(
+                        "route={} remote={} rtt={:.1}ms relay_assist={}",
+                        init_route.label(),
+                        init_remote,
+                        init_rtt_ms,
+                        effective_relay_assist && !init_route.is_relay()
+                    ),
+                );
+            }
             // else [H264]) and physical display bounds so Host never overshoots mobile screen pixels.
             {
                 let hello_session = session.clone();
@@ -1342,7 +1379,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 *ls = Some(snap_payload.clone());
                             }
                             qlink_media::diagnostics::dev_telemetry().emit(
-                                if loss_pct >= 3.0 || nm.local_drop_frames > 0 || nm.fec_unrecoverable_frames > 0 || max_frame_gap_ms >= 200.0 { "WARN" } else { "INFO" },
+                                if loss_pct >= 8.0 || nm.local_drop_frames > 0 || nm.fec_unrecoverable_frames > 0 || max_frame_gap_ms >= 300.0 { "WARN" } else { "INFO" },
                                 "CONNECTED",
                                 "conn_snapshot",
                                 "mobile_1hz",
@@ -1352,6 +1389,22 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 &session.session_id,
                                 &snap_payload.to_string(),
                             );
+                            if max_frame_gap_ms >= 300.0 || nm.fec_unrecoverable_frames > 0 || nm.local_drop_frames > 0 {
+                                qlink_media::diagnostics::record_diag(
+                                    qlink_media::diagnostics::DiagCategory::Telemetry,
+                                    "mobile_stutter_or_drop",
+                                    format!(
+                                        "gap={:.0}ms fps={:.1} rtt={:.1}ms loss={:.2}% unr={} local_drop={} br={}kbps",
+                                        max_frame_gap_ms,
+                                        fps,
+                                        rtt_ms,
+                                        loss_pct,
+                                        nm.fec_unrecoverable_frames,
+                                        nm.local_drop_frames,
+                                        last_active_br
+                                    ),
+                                );
+                            }
                             emit_event_json(&task_event_cb, &snap_payload);
                             frames = 0;
                             bytes = 0;
@@ -2888,9 +2941,11 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                     Duration::from_secs(4),
                     qlink_tools::terminal::RemoteTerminalClient::attach(conn, &pty_sid, 80, 24, None),
                 ).await {
-                    let cmd = format!("del /f /q \"{remote_base}{sep}qlink_at3_*.bin\" 2>nul\r\n");
+                    // Use `cmd /c del` so cleanup succeeds under BOTH PowerShell and cmd.exe,
+                    // and allow enough time on high-RTT links before detaching the PTY.
+                    let cmd = format!("cmd /c del /f /q \"{remote_base}{sep}qlink_at3_*.bin\" 2>nul\r\n");
                     let _ = term.write_input(cmd.as_bytes()).await;
-                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    tokio::time::sleep(Duration::from_millis(800)).await;
                     let _ = term.detach().await;
                 }
             }

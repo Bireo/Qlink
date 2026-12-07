@@ -171,8 +171,12 @@ impl Governor {
                 .base_rtt_updated_at
                 .is_some_and(|at| now.duration_since(at) >= BASE_RTT_REFRESH);
             // Never let a congestion / bufferbloat spike poison `base_rtt_ms` upward during a
-            // periodic 45s refresh — only refresh upward when the link is genuinely clean!
-            let can_refresh_up = stale && loss_percent < CLEAN_LOSS_PERCENT && rtt < 160.0;
+            // periodic 45s refresh — only refresh upward when the link is genuinely clean and
+            // RTT is close to the tracked baseline (never hardcode an absolute 160ms ceiling
+            // that breaks 240ms+ cross-region / overseas links!).
+            let can_refresh_up = stale
+                && loss_percent < CLEAN_LOSS_PERCENT
+                && self.base_rtt_ms.is_none_or(|b| rtt < (b * 1.35).max(b + 35.0));
             if self.base_rtt_ms.is_none_or(|b| rtt <= b) {
                 self.base_rtt_ms = Some(rtt);
                 self.base_rtt_updated_at = Some(now);
@@ -211,8 +215,14 @@ impl Governor {
         } else {
             0
         };
+        // Severe RTT must be judged by queuing delta above `base_rtt_ms`, NOT an absolute
+        // 260ms ceiling that permanently traps 240-350ms physical RTT links at 1000kbps!
         let raw_severe_rtt = rtt_ms.is_some_and(|r| {
-            r >= 260.0 || (base > 0.0 && r >= base + 120.0)
+            if base > 0.0 {
+                r >= base + 120.0
+            } else {
+                r >= 450.0
+            }
         });
         // Require consecutive severe RTT samples so a single 200ms 5G radio blip NEVER halves bitrate!
         self.severe_rtt_over = if raw_severe_rtt {
@@ -507,6 +517,29 @@ mod tests {
         assert!(
             cur <= 2_000,
             "1s telemetry under sustained 22% loss must continue halving every 3s down toward FLOOR_KBPS, stuck at {cur}"
+        );
+    }
+
+    #[test]
+    fn high_base_rtt_248ms_clean_link_never_locks_at_floor_and_ramps_up() {
+        let mut t = Instant::now();
+        let mut g = Governor::default();
+        g.set_fast_ramp(true);
+        g.sync_current(3_000);
+        // Simulate a 248ms cross-region / overseas link with 0ms queuing (248..256ms) and 0.4% loss.
+        // Previously hardcoded `r >= 260ms` / `rtt < 160ms` locked bitrate at 1000kbps forever!
+        let mut cur = 3_000u32;
+        for i in 0..20 {
+            t += Duration::from_secs(1);
+            let rtt = 248.0 + ((i % 3) as f64) * 4.0;
+            let d = g.observe(0.4, Some(rtt), 24_000, 60, 60, true, false, t);
+            if let Some(k) = d.bitrate_kbps {
+                cur = k;
+            }
+        }
+        assert!(
+            cur >= 12_000,
+            "clean 248ms physical-RTT link must ramp up cleanly instead of stalling at 1000kbps (got {cur})"
         );
     }
 }

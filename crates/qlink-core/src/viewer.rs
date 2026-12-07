@@ -922,7 +922,7 @@ impl ViewerSession {
         let (in_tx, in_rx) = mpsc::channel::<ControlMessage>(128);
         // 6-slot keyframe-priority receiver queue: absorbs brief decode/OS scheduler jitter without
         // triggering false IDR storms, while fresh keyframes still evict stale frames immediately.
-        let (video_tx, video_rx) = qlink_media::pipeline::frame_queue::<ReconstructedFrame>(6);
+        let (video_tx, video_rx) = qlink_media::pipeline::frame_queue::<ReconstructedFrame>(12);
         let (audio_tx, audio_rx) = mpsc::channel::<AudioDatagram>(32);
         let latency = Arc::new(Mutex::new(SegmentedLatencyTracker::default()));
 
@@ -1058,13 +1058,14 @@ impl ViewerSession {
             let mut prev_lost_pkts: u64 = init_path.lost_packets;
             let mut prev_sent_pkts: u64 = init_path.sent_packets;
 
-            // RTT-aware IDR recovery cooldown: ultra-fast (80ms) on LAN, storm-safe (110..300ms) on WAN/Relay.
+            // RTT-aware IDR recovery cooldown: ultra-fast (80ms) on LAN, storm-safe (120..650ms)
+            // on high-RTT WAN/Relay so we never fire a second IDR while the first is still in flight.
             let idr_cooldown = |conn: &quinn::Connection| -> Duration {
                 let rtt_ms = conn.rtt().as_secs_f64() * 1000.0;
                 if rtt_ms < 15.0 {
                     Duration::from_millis(80)
                 } else {
-                    Duration::from_millis((rtt_ms * 1.5).clamp(110.0, 300.0) as u64)
+                    Duration::from_millis((rtt_ms * 2.0).clamp(120.0, 650.0) as u64)
                 }
             };
 
@@ -1135,13 +1136,27 @@ impl ViewerSession {
                                 }
                             }
                             // Non-blocking push: NEVER stall the QUIC datagram reader when decoder hiccups!
-                            // Note: local queue overflow requests an IDR for decoder recovery, but does NOT
-                            // inflate `net_dropped_frames` so Governor won't halve LAN bitrate!
+                            // Only genuine queue `Overflow` counts as `local_dropped_frames` & requests IDR;
+                            // `WaitingForIdr` skips P-frames while an IDR is already in flight without inflating
+                            // local decode drops or spamming duplicate IDRs on high-RTT links!
                             let keyframe = frame.keyframe;
                             match video_tx.push(frame, keyframe) {
                                 qlink_media::pipeline::PushOutcome::Closed => return,
                                 qlink_media::pipeline::PushOutcome::Queued { .. } => {}
-                                qlink_media::pipeline::PushOutcome::Dropped => {
+                                qlink_media::pipeline::PushOutcome::WaitingForIdr => {
+                                    got_first_keyframe = false;
+                                    if last_idr_req.elapsed() >= idr_cooldown(&dg_conn) {
+                                        last_idr_req = Instant::now();
+                                        let _ = fb_tx.try_send(ControlMessage {
+                                            seq: 0,
+                                            ts_ms: now_ms(),
+                                            payload: Some(ControlPayload::RequestIdr(RequestIdr {
+                                                last_received_frame_id: last_frame_id,
+                                            })),
+                                        });
+                                    }
+                                }
+                                qlink_media::pipeline::PushOutcome::Overflow => {
                                     got_first_keyframe = false;
                                     local_dropped_frames = local_dropped_frames.saturating_add(1);
                                     if last_idr_req.elapsed() >= idr_cooldown(&dg_conn) {
@@ -1216,7 +1231,20 @@ impl ViewerSession {
                             match video_tx.push(frame, keyframe) {
                                 qlink_media::pipeline::PushOutcome::Closed => return,
                                 qlink_media::pipeline::PushOutcome::Queued { .. } => {}
-                                qlink_media::pipeline::PushOutcome::Dropped => {
+                                qlink_media::pipeline::PushOutcome::WaitingForIdr => {
+                                    got_first_keyframe = false;
+                                    if last_idr_req.elapsed() >= idr_cooldown(&dg_conn) {
+                                        last_idr_req = Instant::now();
+                                        let _ = fb_tx.try_send(ControlMessage {
+                                            seq: 0,
+                                            ts_ms: now_ms(),
+                                            payload: Some(ControlPayload::RequestIdr(RequestIdr {
+                                                last_received_frame_id: last_frame_id,
+                                            })),
+                                        });
+                                    }
+                                }
+                                qlink_media::pipeline::PushOutcome::Overflow => {
                                     got_first_keyframe = false;
                                     local_dropped_frames = local_dropped_frames.saturating_add(1);
                                 }

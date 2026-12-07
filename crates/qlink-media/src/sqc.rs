@@ -136,9 +136,10 @@ impl NetSqc {
                 self.baseline_rtt_ms = s.rtt_ms;
             } else if s.rtt_ms < self.baseline_rtt_ms {
                 self.baseline_rtt_ms = self.baseline_rtt_ms * 0.8 + s.rtt_ms * 0.2;
-            } else if s.rtt_ms < self.baseline_rtt_ms * 1.5 && self.baseline_rtt_ms < 250.0 {
-                // Never allow multi-second congested bufferbloat RTTs to poison `baseline_rtt_ms`!
-                self.baseline_rtt_ms = (self.baseline_rtt_ms * 0.995 + s.rtt_ms * 0.005).min(250.0);
+            } else if s.rtt_ms < self.baseline_rtt_ms * 1.5 && self.baseline_rtt_ms < 600.0 {
+                // Track true physical baseline RTT up to 600ms (overseas/proxy/satellite) while
+                // never allowing multi-second bufferbloat spikes to poison `baseline_rtt_ms`!
+                self.baseline_rtt_ms = (self.baseline_rtt_ms * 0.995 + s.rtt_ms * 0.005).min(600.0);
             }
         }
         let rtt_delta = (s.rtt_ms - self.baseline_rtt_ms).max(0.0);

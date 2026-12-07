@@ -588,16 +588,25 @@ export function loadSafePartnerFavorites(
 }
 
 export function compareVersionStrings(a: string, b: string): number {
-  const parse = (v: string): number[] | null => {
-    if (!/^\d{1,4}(\.\d{1,4}){0,3}$/.test(v)) return null;
-    return v.split(".").map((n) => Number(n));
+  const parse = (v: string): { nums: number[]; preRank: number; preNum: number } | null => {
+    const trimmed = v.trim();
+    const m = /^(\d{1,4}(?:\.\d{1,4}){0,3})(?:-([a-zA-Z]+)\.?(\d+)?)?$/.exec(trimmed);
+    if (!m) return null;
+    const nums = m[1].split(".").map((n) => Number(n));
+    // Release (no suffix) > pre-release (-devN / -rcN / -labN) for the same numeric base;
+    // within pre-releases, compare numeric suffix (-dev2 > -dev1 / -dev).
+    const preRank = m[2] ? 0 : 1;
+    const preNum = m[3] ? Number(m[3]) : m[2] ? 1 : 0;
+    return { nums, preRank, preNum };
   };
   const pa = parse(a);
   const pb = parse(b);
   if (!pa || !pb) return 0;
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
+  for (let i = 0; i < Math.max(pa.nums.length, pb.nums.length); i++) {
+    const d = (pa.nums[i] ?? 0) - (pb.nums[i] ?? 0);
     if (d !== 0) return d > 0 ? 1 : -1;
   }
+  if (pa.preRank !== pb.preRank) return pa.preRank > pb.preRank ? 1 : -1;
+  if (pa.preNum !== pb.preNum) return pa.preNum > pb.preNum ? 1 : -1;
   return 0;
 }

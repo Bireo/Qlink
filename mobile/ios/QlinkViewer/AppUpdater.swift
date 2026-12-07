@@ -51,6 +51,16 @@ enum AppVersionComparator {
             let vb = i < pb.count ? pb[i] : 0
             if va != vb { return va < vb ? -1 : 1 }
         }
+        // Tie-break dev/pre-release suffix numbers (e.g. 2.1.1-dev2 > 2.1.1-dev)
+        let preNum: (String) -> Int = { raw in
+            guard let dash = raw.firstIndex(of: "-") else { return 0 }
+            let tail = raw[raw.index(after: dash)...]
+            let digits = tail.filter { $0.isNumber }
+            return Int(digits) ?? 1
+        }
+        let na = preNum(a)
+        let nb = preNum(b)
+        if na != nb { return na < nb ? -1 : 1 }
         return 0
     }
 

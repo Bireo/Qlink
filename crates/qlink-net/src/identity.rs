@@ -297,11 +297,10 @@ fn low_latency_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportCo
     Ok(transport)
 }
 
-/// Separate BBR congestion-domain transport for `qlink-bulk/2` (files, terminal, port-forward).
-/// Uses BBR (with a conservative 64 KiB initial window and bounded 1 MiB send / 2 MiB stream /
-/// 4 MiB connection windows) so cellular random micro-loss never collapses throughput like Cubic
-/// while preventing Quinn from buffering multiple seconds of bulk data ahead of `LinkCoordinator`
-/// scavenger throttling on weak Wi-Fi / 5G uplinks!
+/// Separate Cubic congestion-domain transport for `qlink-bulk/2` (files, terminal, port-forward).
+/// Uses Cubic (with a conservative 64 KiB initial window and bounded 1 MiB send / 2 MiB stream /
+/// 4 MiB connection windows) so bulk file transfers yield cleanly to interactive BBR video instead
+/// of competing head-to-head on high-RTT / 5G uplinks!
 fn bulk_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     transport.max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into()?));
@@ -314,9 +313,9 @@ fn bulk_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportConfig> {
     transport.receive_window(quinn::VarInt::from_u32(4 * 1024 * 1024));
     transport.stream_receive_window(quinn::VarInt::from_u32(2 * 1024 * 1024));
     transport.send_window(1024 * 1024);
-    let mut bbr = quinn::congestion::BbrConfig::default();
-    bbr.initial_window(64 * 1024);
-    transport.congestion_controller_factory(Arc::new(bbr));
+    let mut cubic = quinn::congestion::CubicConfig::default();
+    cubic.initial_window(64 * 1024);
+    transport.congestion_controller_factory(Arc::new(cubic));
     Ok(transport)
 }
 
