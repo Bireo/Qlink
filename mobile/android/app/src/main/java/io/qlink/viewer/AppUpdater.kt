@@ -1,13 +1,17 @@
 package io.qlink.viewer
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -58,9 +62,11 @@ sealed class ApkInstallLaunchResult {
 object AppUpdater {
     private const val UPDATES_SUBDIR = "updates"
     private const val MAX_REDIRECTS = 5
+    private const val MAX_DOWNLOAD_RETRIES = 3
 
     /**
-     * Semantic version comparison aligned with Qlink desktop updater.
+     * Semantic version comparison aligned with Qlink desktop & iOS updaters.
+     * Supports pre-release numeric suffixes (e.g. `2.1.2-dev2 > 2.1.2-dev`, `2.1.2 > 2.1.2-dev`).
      * Returns > 0 when [a] > [b], < 0 when [a] < [b], 0 when equal.
      */
     fun compareVersionStrings(a: String, b: String): Int {
@@ -72,7 +78,19 @@ object AppUpdater {
             val vb = pb.getOrElse(i) { 0 }
             if (va != vb) return va.compareTo(vb)
         }
-        return 0
+        val ra = parsePreReleaseRank(a)
+        val rb = parsePreReleaseRank(b)
+        if (ra.first != rb.first) return if (ra.first) 1 else -1
+        return ra.second.compareTo(rb.second)
+    }
+
+    private fun parsePreReleaseRank(raw: String): Pair<Boolean, Int> {
+        val trimmed = raw.trim()
+        val dash = trimmed.indexOf('-')
+        if (dash < 0) return Pair(true, Int.MAX_VALUE)
+        val tail = trimmed.substring(dash + 1)
+        val digits = tail.filter { it.isDigit() }
+        return Pair(false, digits.toIntOrNull() ?: 1)
     }
 
     internal fun parseVersionParts(raw: String): List<Int> {
@@ -177,6 +195,7 @@ object AppUpdater {
         initialUrl: String,
         connectTimeoutMs: Int,
         readTimeoutMs: Int,
+        rangeStartBytes: Long = 0L,
     ): HttpURLConnection {
         var currentUrl = initialUrl
         for (hop in 0..MAX_REDIRECTS) {
@@ -186,7 +205,11 @@ object AppUpdater {
                 connectTimeout = connectTimeoutMs
                 readTimeout = readTimeoutMs
                 setRequestProperty("Accept", "*/*")
+                setRequestProperty("Accept-Encoding", "identity")
                 setRequestProperty("User-Agent", "Qlink-Android-Updater")
+                if (rangeStartBytes > 0L) {
+                    setRequestProperty("Range", "bytes=$rangeStartBytes-")
+                }
             }
             val code = conn.responseCode
             if (code in setOf(301, 302, 303, 307, 308)) {
@@ -228,63 +251,95 @@ object AppUpdater {
             runCatching { finalFile.delete() }
         }
 
-        if (partFile.exists()) runCatching { partFile.delete() }
-        val conn = openFollowedConnection(asset.url, connectTimeoutMs = 15_000, readTimeoutMs = 30_000)
-        try {
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                throw IllegalStateException("下载安装包失败 (HTTP $code)")
+        // Resumable download with up to MAX_DOWNLOAD_RETRIES attempts so cellular blips never fail outright
+        var lastError: Throwable? = null
+        for (attempt in 1..MAX_DOWNLOAD_RETRIES) {
+            currentCoroutineContext().ensureActive()
+            val existingBytes = if (partFile.isFile && partFile.length() > 0L) partFile.length() else 0L
+            val resumeOffset = if (asset.size > 0L && existingBytes >= asset.size) 0L else existingBytes
+            if (resumeOffset == 0L && partFile.exists()) {
+                runCatching { partFile.delete() }
             }
-            val contentLen = conn.contentLengthLong.takeIf { it > 0L } ?: asset.size.coerceAtLeast(0L)
-            val digest = MessageDigest.getInstance("SHA-256")
-            var downloaded = 0L
-            var lastNotifyNs = 0L
-            onState(UpdateDownloadState.Downloading(0L, contentLen))
-
-            BufferedInputStream(conn.inputStream, 32 * 1024).use { input ->
-                FileOutputStream(partFile).use { output ->
-                    val buf = ByteArray(32 * 1024)
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val read = input.read(buf)
-                        if (read < 0) break
-                        output.write(buf, 0, read)
-                        digest.update(buf, 0, read)
-                        downloaded += read
-                        val nowNs = System.nanoTime()
-                        if (nowNs - lastNotifyNs >= 80_000_000L || (contentLen > 0L && downloaded >= contentLen)) {
-                            lastNotifyNs = nowNs
-                            onState(UpdateDownloadState.Downloading(downloaded, contentLen))
-                        }
-                    }
-                    output.flush()
+            var conn: HttpURLConnection? = null
+            try {
+                conn = openFollowedConnection(
+                    asset.url,
+                    connectTimeoutMs = 20_000,
+                    readTimeoutMs = 45_000,
+                    rangeStartBytes = resumeOffset,
+                )
+                val code = conn.responseCode
+                if (code == 416) {
+                    // Range not satisfiable -> clean partial file and retry from 0
+                    runCatching { partFile.delete() }
+                    continue
                 }
-            }
-            if (downloaded <= 0L) {
-                runCatching { partFile.delete() }
-                throw IllegalStateException("下载的安装包为空")
-            }
+                if (code !in 200..299) {
+                    throw IllegalStateException("下载安装包失败 (HTTP $code)")
+                }
+                val isResumed = (code == 206 && resumeOffset > 0L)
+                val baseOffset = if (isResumed) resumeOffset else 0L
+                val respLen = conn.contentLengthLong.takeIf { it > 0L } ?: 0L
+                val totalLen = when {
+                    isResumed && respLen > 0L -> baseOffset + respLen
+                    !isResumed && respLen > 0L -> respLen
+                    else -> asset.size.coerceAtLeast(0L)
+                }
+                var downloaded = baseOffset
+                var lastNotifyNs = 0L
+                onState(UpdateDownloadState.Downloading(downloaded, totalLen))
 
-            onState(UpdateDownloadState.Verifying)
-            val actualHash = digest.digest().joinToString("") { "%02x".format(it) }
-            val expectedHash = asset.sha256.trim()
-            if (expectedHash.isNotEmpty() && !actualHash.equals(expectedHash, ignoreCase = true)) {
-                runCatching { partFile.delete() }
-                throw IllegalStateException("安装包 SHA-256 校验失败，请重试下载")
-            }
+                BufferedInputStream(conn.inputStream, 64 * 1024).use { input ->
+                    FileOutputStream(partFile, isResumed).use { output ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val read = input.read(buf)
+                            if (read < 0) break
+                            output.write(buf, 0, read)
+                            downloaded += read
+                            val nowNs = System.nanoTime()
+                            if (nowNs - lastNotifyNs >= 80_000_000L || (totalLen > 0L && downloaded >= totalLen)) {
+                                lastNotifyNs = nowNs
+                                onState(UpdateDownloadState.Downloading(downloaded, totalLen))
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+                if (downloaded <= 0L) {
+                    runCatching { partFile.delete() }
+                    throw IllegalStateException("下载的安装包为空")
+                }
+                if (asset.size > 0L && downloaded < asset.size) {
+                    throw IllegalStateException("下载中断（仅完成 ${formatByteSize(downloaded)} / ${formatByteSize(asset.size)}）")
+                }
 
-            if (finalFile.exists()) runCatching { finalFile.delete() }
-            if (!partFile.renameTo(finalFile)) {
-                partFile.copyTo(finalFile, overwrite = true)
-                runCatching { partFile.delete() }
+                onState(UpdateDownloadState.Verifying)
+                val actualHash = computeSha256Hex(partFile)
+                val expectedHash = asset.sha256.trim()
+                if (expectedHash.isNotEmpty() && !actualHash.equals(expectedHash, ignoreCase = true)) {
+                    runCatching { partFile.delete() }
+                    throw IllegalStateException("安装包 SHA-256 校验失败，请重试下载")
+                }
+
+                if (finalFile.exists()) runCatching { finalFile.delete() }
+                if (!partFile.renameTo(finalFile)) {
+                    partFile.copyTo(finalFile, overwrite = true)
+                    runCatching { partFile.delete() }
+                }
+                return@withContext finalFile
+            } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                lastError = t
+                if (attempt < MAX_DOWNLOAD_RETRIES) {
+                    delay(1_200L * attempt)
+                }
+            } finally {
+                conn?.disconnect()
             }
-            finalFile
-        } catch (t: Throwable) {
-            runCatching { partFile.delete() }
-            throw t
-        } finally {
-            conn.disconnect()
         }
+        throw (lastError ?: IllegalStateException("下载更新失败，请检查网络后重试"))
     }
 
     private fun computeSha256Hex(file: File): String {
@@ -319,9 +374,60 @@ object AppUpdater {
         }
     }
 
+    private fun signingCertSha256Set(info: PackageInfo?): Set<String> {
+        if (info == null) return emptySet()
+        val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.signingInfo?.let { si ->
+                if (si.hasMultipleSigners()) si.apkContentsSigners else si.signingCertificateHistory
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            info.signatures
+        } ?: return emptySet()
+        return sigs.map { sig ->
+            MessageDigest.getInstance("SHA-256")
+                .digest(sig.toByteArray())
+                .joinToString("") { "%02x".format(it) }
+        }.toSet()
+    }
+
+    private fun preflightVerifyApk(context: Context, apkFile: File): String? {
+        val pm = context.packageManager
+        val sigFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            @Suppress("DEPRECATION")
+            PackageManager.GET_SIGNATURES
+        }
+        @Suppress("DEPRECATION")
+        val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, sigFlag)
+            ?: return "安装包解析失败或文件损坏，请重新下载"
+        if (archiveInfo.packageName != context.packageName) {
+            return "安装包渠道不匹配（包名 ${archiveInfo.packageName} != ${context.packageName}），请下载对应渠道安装包"
+        }
+        @Suppress("DEPRECATION")
+        val installedInfo = runCatching { pm.getPackageInfo(context.packageName, sigFlag) }.getOrNull()
+        if (installedInfo != null) {
+            val installedCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) installedInfo.longVersionCode else @Suppress("DEPRECATION") installedInfo.versionCode.toLong()
+            val archiveCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) archiveInfo.longVersionCode else @Suppress("DEPRECATION") archiveInfo.versionCode.toLong()
+            if (archiveCode < installedCode) {
+                return "下载的安装包版本代码 ($archiveCode) 低于当前已安装版本 ($installedCode)，无法覆盖安装"
+            }
+            val installedCerts = signingCertSha256Set(installedInfo)
+            val archiveCerts = signingCertSha256Set(archiveInfo)
+            if (installedCerts.isNotEmpty() && archiveCerts.isNotEmpty() && installedCerts.intersect(archiveCerts).isEmpty()) {
+                return "新版本签名证书与当前旧测试版不同，请先卸载当前旧版后再安装新版（此后更新可无缝覆盖安装）"
+            }
+        }
+        return null
+    }
+
     fun launchApkInstaller(context: Context, apkFile: File): ApkInstallLaunchResult {
         if (!apkFile.isFile || apkFile.length() <= 0L) {
             return ApkInstallLaunchResult.Failed("安装包文件不存在，请重新下载")
+        }
+        preflightVerifyApk(context, apkFile)?.let { reason ->
+            return ApkInstallLaunchResult.Failed(reason)
         }
         if (!canInstallPackages(context)) {
             return ApkInstallLaunchResult.NeedsUnknownSourcesPermission
@@ -334,6 +440,8 @@ object AppUpdater {
             )
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, "application/vnd.android.package-archive")
+                // Required by MIUI/HyperOS/ColorOS/HarmonyOS cross-process package installers
+                clipData = ClipData.newRawUri("apk", uri)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }

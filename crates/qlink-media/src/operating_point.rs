@@ -136,8 +136,8 @@ pub fn effective_max_dimensions(
 
 const SCALE_LADDER_PCT: [u32; 6] = [100, 85, 75, 67, 50, 38];
 const DOWNSCALE_DWELL: Duration = Duration::from_secs(3);
-const UPSCALE_DWELL: Duration = Duration::from_secs(8);
-const SWITCH_COOLDOWN: Duration = Duration::from_secs(4);
+const UPSCALE_DWELL: Duration = Duration::from_secs(3);
+const SWITCH_COOLDOWN: Duration = Duration::from_millis(2500);
 
 #[derive(Clone, Debug)]
 pub struct OperatingPointSelector {
@@ -175,9 +175,9 @@ impl OperatingPointSelector {
 
     fn bpp_bounds(codec: VideoCodec, intent: QualityIntentMode, content: ContentClass) -> (f32, f32) {
         let (base_low, base_high) = match codec {
-            VideoCodec::H265 => (0.025, 0.055),
-            VideoCodec::Av1 => (0.020, 0.045),
-            _ => (0.045, 0.095), // H.264
+            VideoCodec::H265 => (0.019, 0.036),
+            VideoCodec::Av1 => (0.016, 0.032),
+            _ => (0.038, 0.072), // H.264
         };
         let scale = match (intent, content) {
             (QualityIntentMode::OfficeText, _) => 1.15,
@@ -263,7 +263,7 @@ impl OperatingPointSelector {
                 eff_fps = eff_fps.min(30);
             }
             QualityIntentMode::OfficeText => {
-                eff_fps = eff_fps.min(60);
+                // Honor explicit user FPS selection (e.g. 90/144fps) instead of silently clamping to 60.
             }
             QualityIntentMode::Auto if content == ContentClass::Static && bitrate_kbps < 15_000 => {
                 eff_fps = eff_fps.min(30);
@@ -435,7 +435,7 @@ mod tests {
             VideoCodec::H265, QualityIntentMode::OfficeText, ContentClass::OfficeText, true, t0,
         );
         assert_eq!((off.width, off.height), (2560, 1440));
-        assert_eq!(off.fps, 60);
+        assert_eq!(off.fps, 120);
         assert_eq!(off.min_qp, 8);
     }
 }

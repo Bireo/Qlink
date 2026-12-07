@@ -229,15 +229,32 @@ impl NetSqc {
         }
 
         // 4. WAN / P2P / Relay congestion response (bounded wire budget = video + FEC)
+        // Enforce a 1.5s backoff cooldown so a 500ms 5G RTT blip cannot multiply-collapse
+        // budget 3-5x in a row at 5Hz (e.g. 48 Mbps -> 1 Mbps in 0.6s!).
+        let wan_cooled = self
+            .last_backoff_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(1500));
+        if !wan_cooled {
+            return SqcDecision {
+                total_budget_kbps: self.total_budget_kbps.min(ceiling),
+                video_bitrate_kbps: Self::video_bitrate_for_budget(
+                    self.total_budget_kbps.min(ceiling),
+                    self.fec_ratio,
+                ),
+                fec_ratio: self.fec_ratio,
+                step_down_operating_point: false,
+                reason: "wan_sqc_backoff_cooldown_hold",
+            };
+        }
         let prev = self.total_budget_kbps;
         let factor = if s.transport_loss_pct >= 8.0 || s.fec_unrec_frames >= 4 {
-            0.65
+            0.70
         } else {
-            self.tuning.wan_loss_backoff_factor
+            self.tuning.wan_loss_backoff_factor.max(0.78)
         };
         self.total_budget_kbps = ((self.total_budget_kbps as f32) * factor)
             .round()
-            .clamp(1_000.0, ceiling as f32) as u32;
+            .clamp(1_200.0, ceiling as f32) as u32;
         self.fec_ratio = ((s.transport_loss_pct / 100.0) * 1.8).clamp(0.08, 0.35);
         self.clean_windows = 0;
         self.last_backoff_at = Some(now);

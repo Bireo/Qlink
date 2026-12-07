@@ -582,12 +582,13 @@ struct IOSRemoteWorkspaceShell: View {
                 dragButtonHeld = false
                 isPotentialDoubleTapDrag = false
                 bridge.sendMouseButton(1, pressed: false)
-            } else if !longPressFired && touchMovedDist < 0.036 {
-                // Always sync cursor coordinates right before click & hold 28ms so Windows never drops rapid taps
+            } else if !longPressFired && touchMovedDist < 0.042 {
+                // Always sync cursor coordinates right before click & hold 18ms so Windows never drops rapid taps
+                // while minimizing jitter-stretched accidental drag selection on WAN/5G.
                 bridge.sendMouseAbs(x: Float(cursorModel.norm.x), y: Float(cursorModel.norm.y))
                 bridge.sendMouseButton(1, pressed: true)
                 Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 28_000_000)
+                    try? await Task.sleep(nanoseconds: 18_000_000)
                     bridge.sendMouseButton(1, pressed: false)
                 }
                 lastTapEndedAt = Date()

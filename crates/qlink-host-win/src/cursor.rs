@@ -155,8 +155,9 @@ unsafe fn extract_cursor_bgra(
                     bgra[p..p + 4].copy_from_slice(&[255, 255, 255, 255]);
                 }
                 (true, true) => {
-                    // Inverted pixel -> render high-contrast black with white alpha visibility
-                    bgra[p..p + 4].copy_from_slice(&[30, 30, 30, 255]);
+                    // Inverted/XOR pixel (e.g. I-Beam text caret): render crisp light-gray/white
+                    // so text cursors stay clearly visible on dark IDEs & terminals as well as light UIs.
+                    bgra[p..p + 4].copy_from_slice(&[240, 240, 240, 255]);
                 }
                 (true, false) => {
                     // Transparent

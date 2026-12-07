@@ -42,7 +42,7 @@ enum AppVersionComparator {
         }
     }
 
-    static func compare(_ a: String, _ b: String) -> Int {
+    static func compare(_ a: String, _ b: String, isDevChannel: Bool = DevTelemetry.isDevChannel) -> Int {
         let pa = parseParts(a)
         let pb = parseParts(b)
         let count = max(pa.count, pb.count)
@@ -51,23 +51,32 @@ enum AppVersionComparator {
             let vb = i < pb.count ? pb[i] : 0
             if va != vb { return va < vb ? -1 : 1 }
         }
-        // Tie-break dev/pre-release suffix numbers (e.g. 2.1.1-dev2 > 2.1.1-dev)
-        let preNum: (String) -> Int = { raw in
-            guard let dash = raw.firstIndex(of: "-") else { return 0 }
-            let tail = raw[raw.index(after: dash)...]
+        // Pre-release tie-breaker:
+        // - SemVer: release (no "-") > pre-release (has "-").
+        // - Legacy iOS Dev builds store numeric `CFBundleShortVersionString` (e.g. "2.1.1") without "-dev",
+        //   while `/api/update/dev` returns "2.1.1-dev". On dev channel, treat bare "X.Y.Z" as preNum=1
+        //   (equivalent to "X.Y.Z-dev") so installing "2.1.1-dev" NEVER loops prompting to re-install "2.1.1-dev",
+        //   while "2.1.1-dev2" (preNum=2) still cleanly triggers an update!
+        let preRank: (String) -> (isRelease: Bool, num: Int) = { raw in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let dash = trimmed.firstIndex(of: "-") else {
+                return isDevChannel ? (false, 1) : (true, Int.max)
+            }
+            let tail = trimmed[trimmed.index(after: dash)...]
             let digits = tail.filter { $0.isNumber }
-            return Int(digits) ?? 1
+            return (false, Int(digits) ?? 1)
         }
-        let na = preNum(a)
-        let nb = preNum(b)
-        if na != nb { return na < nb ? -1 : 1 }
+        let ra = preRank(a)
+        let rb = preRank(b)
+        if ra.isRelease != rb.isRelease { return ra.isRelease ? 1 : -1 }
+        if ra.num != rb.num { return ra.num < rb.num ? -1 : 1 }
         return 0
     }
 
     static func isNewer(_ latest: String, than current: String) -> Bool {
         let trimmed = latest.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        return compare(trimmed, current) > 0
+        return compare(trimmed, current, isDevChannel: DevTelemetry.isDevChannel) > 0
     }
 }
 
@@ -170,6 +179,11 @@ final class AppUpdateManager: ObservableObject {
     private let skippedVersionKey = "qlink_v2_skipped_update_version"
 
     var currentVersion: String {
+        if let full = (Bundle.main.infoDictionary?["QlinkFullVersion"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !full.isEmpty {
+            return full
+        }
         let v = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return v.isEmpty ? "2.0.0" : v

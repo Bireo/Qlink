@@ -147,8 +147,16 @@ async fn flush_pending_mouse(
     pending_tail: &mut Option<(u32, f32, f32)>,
     last_reliable_sent: &mut Instant,
 ) -> anyhow::Result<Option<Duration>> {
-    let (abs_opt, (rdx, rdy)) = motion.drain_mouse();
+    let (mut abs_opt, (rdx, rdy)) = motion.drain_mouse();
     let mut next_tail_delay: Option<Duration> = None;
+    // Causal click/wheel guarantee: if the latest move was just sent via unreliable 0-RTT datagram
+    // and is still awaiting its 30ms stationary tail flush, promote it onto the reliable stream
+    // right before the click/wheel so packet loss or Host queue ordering NEVER causes a stale click!
+    if reliable && abs_opt.is_none() {
+        if let Some((_tail_seq, tx, ty)) = pending_tail.take() {
+            abs_opt = Some((tx, ty));
+        }
+    }
     if let Some((x, y)) = abs_opt {
         let seq = session.next_mouse_seq();
         if reliable {

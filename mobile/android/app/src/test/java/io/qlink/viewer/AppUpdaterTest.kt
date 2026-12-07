@@ -16,6 +16,10 @@ class AppUpdaterTest {
         assertTrue(AppUpdater.compareVersionStrings("1.1.6", "1.1.7") < 0)
         assertTrue(AppUpdater.compareVersionStrings("2.0", "1.9.9") > 0)
         assertTrue(AppUpdater.compareVersionStrings("1.1.8-beta.1", "1.1.7") > 0)
+        assertTrue(AppUpdater.compareVersionStrings("2.1.2-dev", "2.1.1-dev") > 0)
+        assertTrue(AppUpdater.compareVersionStrings("2.1.2-dev2", "2.1.2-dev") > 0)
+        assertEquals(0, AppUpdater.compareVersionStrings("2.1.2-dev", "2.1.2-dev"))
+        assertTrue(AppUpdater.compareVersionStrings("2.1.2", "2.1.2-dev") > 0)
     }
 
     @Test

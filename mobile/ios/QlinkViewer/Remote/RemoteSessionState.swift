@@ -356,7 +356,8 @@ final class RemoteSessionStore: ObservableObject {
         // Smooth preset drops host render scale to 75%; HD fits phone 1:1; UHD/Original unlock native 2K/4K on Host.
         let presetScale = (!customBitrateMode && qualityPreset == .smooth) ? min(selectedScalePct, 75) : selectedScalePct
         let hostScale = min(100, max(50, presetScale))
-        let want444 = trueColor444 || (!customBitrateMode && qualityPreset == .original)
+        // iOS VideoToolbox HW decoder is 4:2:0 only; never advertise a misleading 4:4:4 request.
+        let want444 = false
         // Send ONLY ONE atomic `QualityIntent` message (eliminates redundant `HostCommand(QUALITY)` double-reconfig / double-IDR stutter).
         bridge.setQualityIntent(
             mode: Int32(max(0, min(3, qualityIntentMode))),

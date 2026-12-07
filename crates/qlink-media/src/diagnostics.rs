@@ -535,7 +535,9 @@ impl DiskSink {
             active_path,
             writer: BufWriter::with_capacity(16 * 1024, file),
             written_bytes: existing_len,
-            last_flush: Instant::now(),
+            // Allow the very first lifecycle line (`desktop_started` / `host_started`) to flush
+            // immediately to disk instead of sitting in the 16KB BufWriter as a 0-byte file!
+            last_flush: Instant::now() - Duration::from_secs(1),
         };
         sink.prune_old_files();
         Ok(sink)

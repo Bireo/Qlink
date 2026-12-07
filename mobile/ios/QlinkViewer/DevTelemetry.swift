@@ -35,7 +35,10 @@ enum DevTelemetry {
             }
         }
 
-        let ver = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.0.0"
+        let ver = ((Bundle.main.infoDictionary?["QlinkFullVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines))
+            .flatMap { $0.isEmpty ? nil : $0 }
+            ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
+            ?? "2.0.0"
         log(
             level: "INFO",
             domain: "app.lifecycle",
@@ -51,8 +54,10 @@ enum DevTelemetry {
 
         guard isDevChannel else { return }
 
-        // Observe iOS network interface transitions (Wi-Fi <-> 5G / VPN / lost)
+        // Observe iOS network interface transitions (Wi-Fi <-> 5G / VPN / lost), deduplicated!
         let monitor = NWPathMonitor()
+        let bootUptime = ProcessInfo.processInfo.systemUptime
+        var lastPathSig = ""
         monitor.pathUpdateHandler = { path in
             let kind: String
             if path.usesInterfaceType(.wifi) { kind = "wifi" }
@@ -60,6 +65,13 @@ enum DevTelemetry {
             else if path.usesInterfaceType(.wiredEthernet) { kind = "ethernet" }
             else { kind = "other" }
             let satisfied = (path.status == .satisfied)
+            // Ignore transient cold-boot unsettled unsatisfied path in first 1.5s
+            if !satisfied && (ProcessInfo.processInfo.systemUptime - bootUptime) < 1.5 {
+                return
+            }
+            let sig = "\(satisfied)|\(kind)|\(path.isExpensive)|\(path.isConstrained)"
+            if sig == lastPathSig { return }
+            lastPathSig = sig
             log(
                 level: satisfied ? "INFO" : "WARN",
                 domain: "net.os",

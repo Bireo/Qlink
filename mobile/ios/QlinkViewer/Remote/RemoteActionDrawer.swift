@@ -542,7 +542,13 @@ struct IOSRemoteActionDrawerHost: View {
                         options: fpsList.enumerated().map { .init($0.offset, "\($0.element)帧") },
                         selectedIndex: fpsList.firstIndex(of: store.targetFps) ?? 1
                     ) { idx in
-                        store.targetFps = fpsList[idx]
+                        let chosenFps = fpsList[idx]
+                        store.targetFps = chosenFps
+                        if store.qualityIntentMode == 3 && chosenFps > 30 {
+                            store.qualityIntentMode = 0
+                        } else if store.qualityIntentMode == 1 && chosenFps > 60 {
+                            store.qualityIntentMode = 0
+                        }
                         store.pushQuality(to: bridge)
                     }
 
@@ -581,13 +587,15 @@ struct IOSRemoteActionDrawerHost: View {
                         .foregroundStyle(RemotePalette.textSecondary)
                         .padding(.leading, 4)
 
-                    RemoteSegmentedBarView(
-                        options: [.init(0, "常规"), .init(1, "真彩")],
-                        selectedIndex: store.trueColor444 ? 1 : 0
-                    ) { idx in
-                        store.trueColor444 = (idx == 1)
-                        store.pushQuality(to: bridge)
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle")
+                            .font(.system(size: 12))
+                            .foregroundStyle(RemotePalette.textSecondary)
+                        Text("色彩格式：HEVC 4:2:0 硬件解码（iOS VideoToolbox 暂不支持 4:4:4）")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(RemotePalette.textSecondary)
                     }
+                    .padding(.horizontal, 4)
 
                     VStack(spacing: 0) {
                         RemoteSwitchRowView(

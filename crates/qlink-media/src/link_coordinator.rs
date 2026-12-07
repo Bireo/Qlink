@@ -135,10 +135,10 @@ impl LinkCoordinator {
             0.0
         };
 
-        let (hard_pause_q_ms, throttle_q_ms, clean_q_ms, pause_dur) = match self.route {
-            RouteBudgetKind::LanDirect => (15.0, 8.0, 4.0, INTERACTIVE_SPIKE_PAUSE),
-            RouteBudgetKind::DirectP2p => (75.0, 30.0, 22.0, Duration::from_millis(400)),
-            RouteBudgetKind::RelayBackup => (75.0, 30.0, 20.0, Duration::from_millis(400)),
+        let (hard_pause_q_ms, throttle_q_ms, clean_q_ms, pause_dur, min_floor_kbps) = match self.route {
+            RouteBudgetKind::LanDirect => (15.0, 8.0, 4.0, INTERACTIVE_SPIKE_PAUSE, 2_000.0),
+            RouteBudgetKind::DirectP2p => (130.0, 65.0, 40.0, Duration::from_millis(250), 2_500.0),
+            RouteBudgetKind::RelayBackup => (140.0, 70.0, 40.0, Duration::from_millis(250), 1_000.0),
         };
 
         let lan_abs_spike =
@@ -146,9 +146,9 @@ impl LinkCoordinator {
         if rtt_queue_ms >= hard_pause_q_ms || lan_abs_spike {
             self.pause_until = Some(now + pause_dur);
             // Cut remembered quota aggressively so resuming after pause never re-bursts the queue.
-            self.bulk_quota_kbps = ((self.bulk_quota_kbps as f32) * 0.45)
+            self.bulk_quota_kbps = ((self.bulk_quota_kbps as f32) * 0.55)
                 .round()
-                .clamp(1_000.0, self.route.bulk_ceiling_kbps() as f32) as u32;
+                .clamp(min_floor_kbps, self.route.bulk_ceiling_kbps() as f32) as u32;
             return 0;
         }
 
@@ -162,28 +162,28 @@ impl LinkCoordinator {
         // Permanent >=30% headroom via LEDBAT delta-RTT scavenger:
         // When `rtt_queue_ms <= clean_q_ms` (zero queuing delay on link), allow smooth AIMD probing
         // up to the route ceiling (NOT starved at 1 Mbps when `bw_est == interactive_demand`!), while
-        // cutting aggressively the instant real queuing delay (`rtt_queue_ms >= 30ms`) appears.
+        // cutting cleanly when real queuing delay appears without starving 5G cellular jitter.
         let route_cap = self.route.bulk_ceiling_kbps();
         let spare = bw_est_kbps.saturating_sub(interactive_demand_kbps) as f32;
-        let spare_hint = (spare * 0.70).round().clamp(1_000.0, route_cap as f32) as u32;
+        let spare_hint = (spare * 0.70).round().clamp(min_floor_kbps, route_cap as f32) as u32;
 
         if rtt_queue_ms >= throttle_q_ms {
             // Early bufferbloat detected: LEDBAT scavenger multiplicative decrease.
-            let next = ((self.bulk_quota_kbps.max(2_000) as f32) * 0.55)
+            let next = ((self.bulk_quota_kbps.max(2_500) as f32) * 0.65)
                 .round()
-                .clamp(1_000.0, route_cap as f32) as u32;
+                .clamp(min_floor_kbps, route_cap as f32) as u32;
             self.bulk_quota_kbps = next;
         } else if rtt_queue_ms <= clean_q_ms {
             // Queue is genuinely empty: smooth AIMD ramp up so 64MiB transfers use clean 5G/WAN
             // capacity without timing out, stopping automatically as soon as delta-RTT rises.
-            let cur = self.bulk_quota_kbps.max(1_000);
-            let grown = (((cur as f32) * 1.25).round() as u32)
-                .max(cur.saturating_add(800))
+            let cur = self.bulk_quota_kbps.max(min_floor_kbps as u32);
+            let grown = (((cur as f32) * 1.30).round() as u32)
+                .max(cur.saturating_add(1_200))
                 .max(spare_hint)
                 .min(route_cap);
             self.bulk_quota_kbps = grown;
         } else {
-            self.bulk_quota_kbps = self.bulk_quota_kbps.clamp(1_000, route_cap);
+            self.bulk_quota_kbps = self.bulk_quota_kbps.clamp(min_floor_kbps as u32, route_cap);
         }
         self.bulk_quota_kbps
     }
@@ -316,13 +316,13 @@ mod tests {
         let q1 = lc.update_delta_rtt(30_000, 10_000, 82.0, t0);
         assert!(q1 >= 10_000, "clean 5G baseline should allow bulk, got {q1}");
         assert!(!lc.snapshot(t0).bulk_paused);
-        // +40ms queue inflation (122ms) triggers LEDBAT scavenger cut.
-        let q2 = lc.update_delta_rtt(30_000, 10_000, 122.0, t0 + Duration::from_millis(200));
+        // +75ms queue inflation (157ms) triggers LEDBAT scavenger cut (normal 30-40ms 5G jitter passes cleanly).
+        let q2 = lc.update_delta_rtt(30_000, 10_000, 157.0, t0 + Duration::from_millis(200));
         assert!(q2 < q1, "early queue buildup must throttle bulk: {q2} vs {q1}");
-        // +90ms queue explosion (172ms) hard-pauses bulk for 400ms.
-        let q3 = lc.update_delta_rtt(30_000, 10_000, 172.0, t0 + Duration::from_millis(400));
+        // +140ms queue explosion (222ms) hard-pauses bulk for 250ms.
+        let q3 = lc.update_delta_rtt(30_000, 10_000, 222.0, t0 + Duration::from_millis(400));
         assert_eq!(q3, 0);
-        assert!(lc.snapshot(t0 + Duration::from_millis(600)).bulk_paused);
+        assert!(lc.snapshot(t0 + Duration::from_millis(550)).bulk_paused);
         // Clean link probes upward via AIMD even when bw_est == interactive_demand (no 0.125 MB/s starvation).
         let mut lc2 = LinkCoordinator::new(RouteBudgetKind::DirectP2p, 6_000);
         let q_a = lc2.update_delta_rtt(6_000, 6_000, 80.0, t0);

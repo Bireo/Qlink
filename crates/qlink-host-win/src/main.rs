@@ -298,9 +298,22 @@ impl InputWorkerHandle {
                     let rel_all = std::mem::take(&mut st.release_all);
                     if rel_all {
                         st.discrete.clear();
+                        st.latest_mouse = None;
                         (None, None, mon, true, st.closed)
                     } else if let Some(ev) = st.discrete.pop_front() {
-                        (None, Some(ev), mon, false, st.closed)
+                        // Causal ordering: if a click/wheel arrives right after a 0-RTT fast mouse
+                        // move, inject the pending latest_mouse BEFORE the button/wheel event so
+                        // Windows never clicks at stale cursor coordinates!
+                        let pre_mouse = if matches!(
+                            ev.event,
+                            Some(qlink_proto::control::InputKind::MouseButton(_))
+                                | Some(qlink_proto::control::InputKind::MouseWheel(_))
+                        ) {
+                            st.latest_mouse.take()
+                        } else {
+                            None
+                        };
+                        (pre_mouse, Some(ev), mon, false, st.closed)
                     } else {
                         (st.latest_mouse.take(), None, mon, false, st.closed)
                     }
@@ -1788,33 +1801,33 @@ async fn serve_peer(
                 0.0
             };
             if !video_sender.is_lan() {
-                if tx_rtt_q >= 95.0 {
+                if tx_rtt_q >= 110.0 {
                     high_q_since.get_or_insert_with(Instant::now);
-                } else if tx_rtt_q < 55.0 {
+                } else if tx_rtt_q < 60.0 {
                     high_q_since = None;
                 }
-                let severe_queue = tx_rtt_q >= 200.0;
-                let extreme_queue = tx_rtt_q >= 280.0;
+                let severe_queue = tx_rtt_q >= 220.0;
+                let extreme_queue = tx_rtt_q >= 300.0;
                 let sustained_queue = high_q_since
-                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(350));
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(500));
                 if video_perms.is_controller() && (severe_queue || sustained_queue) {
                     let min_cd = if severe_queue {
-                        Duration::from_millis(450)
+                        Duration::from_millis(900)
                     } else {
-                        Duration::from_millis(750)
+                        Duration::from_millis(1400)
                     };
                     if last_local_backoff.elapsed() >= min_cd {
                         last_local_backoff = Instant::now();
                         if let Ok(mut sqc) = net_sqc_tx.lock() {
                             let cur_br = video_target_bitrate.load(Ordering::Relaxed);
-                            let dec = sqc.on_send_pressure(tx_rtt_ms, 0, Instant::now());
-                            let scale_num = if severe_queue { 55u32 } else { 75u32 };
-                            let floor_kbps = if severe_queue { 1_000u32 } else { 1_500u32 };
+                            let _ = sqc.on_send_pressure(tx_rtt_ms, 0, Instant::now());
+                            // Step down proportionally from `cur_br` instead of importing a
+                            // stale/collapsed NetSqc budget (prevents 35M->1.5M 95% cliff drops
+                            // on single transient 5G RTT spikes!).
+                            let scale_num = if severe_queue { 68u32 } else { 82u32 };
+                            let floor_kbps = if extreme_queue { 1_200u32 } else { 2_000u32 };
                             let target_cut = ((cur_br as u64 * scale_num as u64) / 100) as u32;
-                            let bounded = dec
-                                .video_bitrate_kbps
-                                .min(target_cut)
-                                .max(floor_kbps);
+                            let bounded = target_cut.max(floor_kbps);
                             if bounded < cur_br {
                                 sqc.sync_manual_bitrate(bounded);
                                 video_target_bitrate.store(bounded, Ordering::Relaxed);
@@ -2654,7 +2667,6 @@ async fn serve_peer(
                             }
                             HostActionKind::SetCursorVisible => {
                                 show_native_cursor.store(cmd.enabled, Ordering::Relaxed);
-                                force_idr_flag.store(true, Ordering::Release);
                             }
                             HostActionKind::ReleaseAllInput => {
                                 input_worker.release_all();
@@ -3141,8 +3153,6 @@ async fn serve_peer(
                             let mut f = qi.max_fps.clamp(15, 144);
                             if qi_mode == qlink_proto::control::QualityIntentMode::PowerSave as u8 {
                                 f = f.min(30);
-                            } else if qi_mode == qlink_proto::control::QualityIntentMode::OfficeText as u8 {
-                                f = f.min(60);
                             }
                             user_fps_ceiling.store(f, Ordering::Relaxed);
                             target_fps.store(f, Ordering::Relaxed);
@@ -3418,8 +3428,8 @@ async fn serve_peer(
                         } else {
                             0.0
                         };
-                        if fec_unrec_1s > 0 || base_dl_loss >= 6.0 {
-                            fec_boost_until = Some(now_telem + Duration::from_secs(4));
+                        if fec_unrec_1s >= 2 || base_dl_loss >= 6.0 {
+                            fec_boost_until = Some(now_telem + Duration::from_millis(2500));
                             peer.set_dynamic_fec_floor(if peer.path.route.is_lan() { 0.10 } else { 0.24 });
                         } else if fec_boost_until.is_none_or(|u| now_telem >= u) {
                             fec_boost_until = None;
@@ -3522,6 +3532,11 @@ async fn serve_peer(
                                 "width": st_snap.width,
                                 "height": st_snap.height,
                                 "codec": st_snap.codec_name,
+                                "capture_mode": producer_ctrl
+                                    .capture_mode_label
+                                    .lock()
+                                    .map(|g| g.clone())
+                                    .unwrap_or_else(|_| "DXGI".to_string()),
                                 "encoder": st_snap.encoder_name,
                                 "last_encoded_bytes": last_enc_bytes,
                                 "pacer_queued_bytes": video_sender_ctrl.queued_bytes(),
@@ -3551,7 +3566,10 @@ async fn serve_peer(
                                 &peer.session_id,
                                 &host_snap.to_string(),
                             );
-                            if dec.step_down_operating_point || v2_transport_loss >= 1.0 || genuine_local_decode_drops > 0 {
+                            // Rate-limit routine wan_sqc_backoff flight-recorder entries so 5Hz
+                            // ticks never evict connection/codec/step-down lifecycle records.
+                            let important_diag = dec.step_down_operating_point || genuine_local_decode_drops > 0;
+                            if important_diag || (v2_transport_loss >= 3.0 && dl_loss_window_fresh) {
                                 qlink_media::diagnostics::record_diag(
                                     if dec.step_down_operating_point {
                                         qlink_media::diagnostics::DiagCategory::Sqc
@@ -4531,7 +4549,7 @@ fn run_shared_ring_low_encode_loop(
         height: enc_h,
         encoder_name: encoder.name().to_string(),
         encoder_hw: encoder.is_hardware(),
-        codec_name: "H264".to_string(),
+        codec_name: "H.264".to_string(),
     });
 
     let mut nv12 = Vec::new();
@@ -4910,6 +4928,7 @@ fn run_win_capture_encode_loop(
     let mut last_bitrate = init_br;
     let mut last_frame: Option<capture::CapturedFrame> = None;
     let mut cursor_overlay = cursor::FrameCursorOverlay::default();
+    let mut prev_draw_cursor = show_native_cursor.load(Ordering::Relaxed);
     let mut last_emit = Instant::now() - Duration::from_secs(2);
     let mut last_damage_at = Instant::now();
     let mut last_dxgi_retry = Instant::now();
@@ -5545,6 +5564,8 @@ fn run_win_capture_encode_loop(
             let _ = cursor_tx.send(shape);
         }
         let draw_cursor = show_native_cursor.load(Ordering::Relaxed);
+        let cursor_vis_toggled = draw_cursor != prev_draw_cursor;
+        prev_draw_cursor = draw_cursor;
         // R7 Hardware Cursor Passthrough: active whenever Viewer supports HW cursor passthrough,
         // capturer omits the cursor from the captured desktop frame (DXGI or WGC with
         // SetIsCursorCaptureEnabled(false)), and current cursor is <=64x64 eligible.
@@ -5610,7 +5631,7 @@ fn run_win_capture_encode_loop(
                 }
                 Ok(capture::DxgiAcquireOutcome::PointerOnly) => {
                     let keepalive_due = last_emit.elapsed() >= keepalive_iv;
-                    if (cursor_changed && bake_cursor) || want_idr || keepalive_due {
+                    if (cursor_changed && bake_cursor) || cursor_vis_toggled || want_idr || keepalive_due {
                         let reemit_meta = qlink_win_codec::vram_ring::CapturedSlotMeta {
                             capture_started,
                             cap_delta_10us,
@@ -5657,7 +5678,7 @@ fn run_win_capture_encode_loop(
                         }
                     } else {
                         let keepalive_due = last_emit.elapsed() >= keepalive_iv;
-                        if (cursor_changed && bake_cursor) || want_idr || keepalive_due {
+                        if (cursor_changed && bake_cursor) || cursor_vis_toggled || want_idr || keepalive_due {
                             let reemit_meta = qlink_win_codec::vram_ring::CapturedSlotMeta {
                                 capture_started,
                                 cap_delta_10us,

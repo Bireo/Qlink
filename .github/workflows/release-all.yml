@@ -24,8 +24,8 @@ on:
 
 env:
   RELEASE_VER: "2.0.1"
-  DEV_RELEASE_VER: "2.1.1"
-  DEV_FILE_TAG: "2.1.1-dev"
+  DEV_RELEASE_VER: "2.1.2"
+  DEV_FILE_TAG: "2.1.2-dev"
   QLINK_CHANNEL: ${{ inputs.channel || 'prod' }}
 
 jobs:
@@ -71,7 +71,7 @@ jobs:
           if [ "$QLINK_CHANNEL" = "dev" ]; then
             FLAVOR_CAP="Dev"
             FLAVOR_LOW="dev"
-            OUT_APK="Qlink-Dev-Android-${RELEASE_VER}.apk"
+            OUT_APK="Qlink-Dev-Android-${DEV_FILE_TAG}.apk"
           else
             FLAVOR_CAP="Prod"
             FLAVOR_LOW="prod"

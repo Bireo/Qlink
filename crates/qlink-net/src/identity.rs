@@ -297,10 +297,10 @@ fn low_latency_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportCo
     Ok(transport)
 }
 
-/// Separate Cubic congestion-domain transport for `qlink-bulk/2` (files, terminal, port-forward).
-/// Uses Cubic (with a conservative 64 KiB initial window and bounded 1 MiB send / 2 MiB stream /
-/// 4 MiB connection windows) so bulk file transfers yield cleanly to interactive BBR video instead
-/// of competing head-to-head on high-RTT / 5G uplinks!
+/// Separate BBR congestion-domain transport for `qlink-bulk/2` (files, terminal, port-forward).
+/// Uses BBR (with conservative 128 KiB initial window and bounded 4 MiB send / 8 MiB stream /
+/// 16 MiB connection windows) so 5G random micro-loss (2-3%) never collapses throughput like Cubic,
+/// while `LinkCoordinator` handles LEDBAT delta-RTT yielding to protect concurrent interactive video.
 fn bulk_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     transport.max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into()?));
@@ -310,12 +310,12 @@ fn bulk_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportConfig> {
     transport.initial_mtu(mtu);
     transport.min_mtu(1200);
     transport.mtu_discovery_config(None);
-    transport.receive_window(quinn::VarInt::from_u32(4 * 1024 * 1024));
-    transport.stream_receive_window(quinn::VarInt::from_u32(2 * 1024 * 1024));
-    transport.send_window(1024 * 1024);
-    let mut cubic = quinn::congestion::CubicConfig::default();
-    cubic.initial_window(64 * 1024);
-    transport.congestion_controller_factory(Arc::new(cubic));
+    transport.receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
+    transport.stream_receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024));
+    transport.send_window(4 * 1024 * 1024);
+    let mut bbr = quinn::congestion::BbrConfig::default();
+    bbr.initial_window(128 * 1024);
+    transport.congestion_controller_factory(Arc::new(bbr));
     Ok(transport)
 }
 

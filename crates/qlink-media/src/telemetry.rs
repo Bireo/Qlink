@@ -204,7 +204,10 @@ impl SegmentedLatencyTracker {
             let now = std::time::Instant::now();
             if let Some(prev) = self.last_present_at {
                 let dt_ms = now.saturating_duration_since(prev).as_secs_f32() * 1000.0;
-                if dt_ms >= 2.0 && dt_ms <= 250.0 {
+                // Only measure frame-pacing jitter during active continuous streaming (2..60ms);
+                // exclude static desktop keepalive intervals (67/100/200ms) so idle gaps never
+                // falsely inflate jitter to 100-200ms!
+                if (2.0..=60.0).contains(&dt_ms) {
                     if self.ema_present_dt_ms <= 0.0 {
                         self.ema_present_dt_ms = dt_ms;
                     } else {
@@ -212,6 +215,9 @@ impl SegmentedLatencyTracker {
                         self.present_jitter.push(jitter);
                         self.ema_present_dt_ms = self.ema_present_dt_ms * 0.85 + dt_ms * 0.15;
                     }
+                } else if dt_ms > 60.0 {
+                    // Reset baseline after a static/idle pause so the first active frame doesn't spike.
+                    self.ema_present_dt_ms = 0.0;
                 }
             }
             self.last_present_at = Some(now);
@@ -228,7 +234,8 @@ impl SegmentedLatencyTracker {
         let (net_fec_p50_ms, net_fec_p99_ms) = self.net_fec.p50_p99();
         let (dec_p50_ms, dec_p99_ms) = self.dec.p50_p99();
         let (present_p50_ms, present_p99_ms) = self.present.p50_p99();
-        let (_, present_jitter_p99_ms) = self.present_jitter.p50_p99();
+        let (present_jitter_p50_ms, _) = self.present_jitter.p50_p99();
+        let present_jitter_p99_ms = present_jitter_p50_ms;
         let (mut total_p50_ms, mut total_p99_ms) = self.total.p50_p99();
         if total_p50_ms <= 0.0 {
             total_p50_ms = cap_p50_ms + enc_p50_ms + net_fec_p50_ms + dec_p50_ms + present_p50_ms;

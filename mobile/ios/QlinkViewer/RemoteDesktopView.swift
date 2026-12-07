@@ -461,16 +461,20 @@ struct RemoteDesktopView: View {
 
     private func refreshDevices(silent: Bool) async {
         guard !authToken.isEmpty else { return }
-        if !silent { refreshing = true }
+        if refreshing { return }
+        refreshing = true
+        defer { refreshing = false }
         let bindKey = "\(authToken)|\(bridge.localDeviceId)"
         if bridge.localDeviceId.hasPrefix("QL-"), boundSessionKey != bindKey {
+            // Claim `boundSessionKey` immediately before awaiting so concurrent login/task refreshes
+            // never fire duplicate `POST /api/devices/bind` requests within 150ms!
+            boundSessionKey = bindKey
             await HubAccountClient.bindDevice(
                 hubHttp: hubHttp,
                 token: authToken,
                 deviceId: bridge.localDeviceId,
                 hostname: UIDevice.current.name
             )
-            boundSessionKey = bindKey
         }
         do {
             let now = Date()
@@ -492,7 +496,6 @@ struct RemoteDesktopView: View {
             hasLoadedOnce = true
             if !silent && activeTargetId == nil { showToast(error.localizedDescription) }
         }
-        refreshing = false
     }
 
     private func wireMediaPipelines() {
