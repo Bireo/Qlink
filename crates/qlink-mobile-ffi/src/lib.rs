@@ -467,6 +467,16 @@ pub unsafe extern "C" fn qlink_client_create(identity_path_utf8: *const c_char) 
     }))
 }
 
+/// M3 OS network change hook for Android (`ConnectivityManager.NetworkCallback`) and
+/// iOS (`NWPathMonitor`): immediately wakes Qlink's `netmon` watcher and invalidates relay netcheck cache.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_notify_network_changed() {
+    qlink_net::netcheck::invalidate_netcheck_cache();
+    let _ = qlink_net::netmon::notify_network_changed(
+        qlink_net::netmon::NetworkChangeSource::MobileFfi,
+    );
+}
+
 /// Configures whether pure server relay fallback and force-relay are permitted (default: true).
 #[no_mangle]
 pub unsafe extern "C" fn qlink_client_set_allow_pure_relay(client: *mut QlinkClient, allow: bool) {

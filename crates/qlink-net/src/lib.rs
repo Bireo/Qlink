@@ -6,15 +6,20 @@
 //! - 4-Tier Free-First connectivity engine (LAN -> IPv6 -> IPv4 P2P -> Relay Backup)
 //! - Proxy-bypassing WebSocket signaling client with half-open watchdog
 
+pub mod birthday;
 pub mod cf_relay;
 pub mod connector;
 pub mod diag;
+pub mod disco;
 pub mod identity;
 pub mod lan_discovery;
 pub mod migration;
 pub mod mux;
+pub mod netcheck;
+pub mod netmon;
 pub mod nic;
 pub mod pmtu;
+pub mod portmap;
 pub mod signaling;
 pub mod stun;
 pub mod upnp;

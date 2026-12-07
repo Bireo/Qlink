@@ -698,7 +698,7 @@ pub struct CapabilityGrantUpdate {
     pub reason: String,
 }
 
-/// v3.0 coordinated background P2P punch trigger sent over an active Relay QUIC control stream.
+/// v3.0+ coordinated background P2P punch trigger sent over an active Relay QUIC control stream.
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct PunchSync {
     #[prost(uint64, tag = "1")]
@@ -708,6 +708,27 @@ pub struct PunchSync {
     /// Fresh `"ip:port"` candidates discovered after initial connect (optional).
     #[prost(string, repeated, tag = "3")]
     pub fresh_addrs: Vec<String>,
+    /// Sender's classified NAT type hint (`NatType::to_hint()`).
+    #[prost(uint32, tag = "4")]
+    pub sender_nat_hint: u32,
+    /// Explicit complementary BirthdayRole requested for the receiver (`0=Auto, 1=HardOpener, 2=EasySprayer, 3=DualStride`).
+    #[prost(uint32, tag = "5")]
+    pub peer_birthday_role: u32,
+    /// Shared deterministic RNG seed for non-overlapping birthday spray.
+    #[prost(uint64, tag = "6")]
+    pub round_seed: u64,
+}
+
+/// M3 mid-session incremental candidate update pushed over the surviving QUIC control stream
+/// after an OS network interface change (`netmon`) or port-mapping lease renewal change.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct CandidateUpdate {
+    #[prost(string, repeated, tag = "1")]
+    pub addrs: Vec<String>,
+    #[prost(uint32, tag = "2")]
+    pub nat_hint: u32,
+    #[prost(bool, tag = "3")]
+    pub network_changed: bool,
 }
 
 #[derive(Clone, PartialEq, prost::Oneof)]
@@ -758,6 +779,8 @@ pub enum ControlPayload {
     BindBulk(BindBulk),
     #[prost(message, tag = "32")]
     PunchSync(PunchSync),
+    #[prost(message, tag = "33")]
+    CandidateUpdate(CandidateUpdate),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -766,7 +789,7 @@ pub struct ControlMessage {
     pub seq: u64,
     #[prost(uint64, tag = "2")]
     pub ts_ms: u64,
-    #[prost(oneof = "ControlPayload", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32")]
+    #[prost(oneof = "ControlPayload", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33")]
     pub payload: Option<ControlPayload>,
 }
 

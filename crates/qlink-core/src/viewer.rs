@@ -10,7 +10,13 @@ use crate::stream_io::{read_control, write_control};
 use anyhow::{anyhow, Result};
 use qlink_media::fec::{FecDecoder, ReconstructedFrame};
 use qlink_media::telemetry::SegmentedLatencyTracker;
+use qlink_net::birthday::{
+    is_peer_in_birthday_cooldown, negotiate_birthday_role, record_peer_birthday_cooldown,
+    run_bg_birthday_easy_sprayer, run_bg_birthday_hard_opener, BgBirthdayConfig, BgBirthdayPermit,
+    BirthdayRole, BG_BIRTHDAY_EASY_SPRAY_ROUND1, BG_BIRTHDAY_EASY_SPRAY_ROUND2,
+};
 use qlink_net::cf_relay::{connect_cf_ws_relay, CfRelayHandle};
+use qlink_net::portmap::PortMapLeaseGuard;
 use qlink_net::connector::{
     gather_instant_candidates, race_free_first_with_trickle, spawn_trickle_gatherer, NatType,
     RouteKind, TrickleUpdate, WonPath,
@@ -27,8 +33,8 @@ use qlink_net::mux::{
 };
 use qlink_net::signaling::{connect_signaling, SignalClientEvent};
 use qlink_proto::control::{
-    AuthResponse, ControlMessage, ControlPayload, InputEvent, InputKind, PunchSync, RequestIdr,
-    SwitchPath, TelemetryFeedback,
+    AuthResponse, CandidateUpdate, ControlMessage, ControlPayload, InputEvent, InputKind,
+    PunchSync, RequestIdr, SwitchPath, TelemetryFeedback,
 };
 use qlink_proto::media::{
     FastDiscreteInputDatagram, FastMouseDatagram, FastMouseRelDatagram, FastWheelDatagram,
@@ -88,6 +94,8 @@ pub struct ViewerSession {
     _ws_pump: Option<tokio::task::AbortHandle>,
     _cf_relay: Arc<Mutex<Option<CfRelayHandle>>>,
     _bg_promoter: Option<tokio::task::AbortHandle>,
+    _disco_netmon: Option<tokio::task::AbortHandle>,
+    _portmap_lease: Arc<Mutex<Option<PortMapLeaseGuard>>>,
     path_epoch: Arc<AtomicU64>,
     probe_rx: Arc<tokio::sync::Mutex<Option<mpsc::Receiver<DemuxPacket>>>>,
     probe_key: [u8; 32],
@@ -113,6 +121,9 @@ impl Drop for ViewerSession {
             h.abort();
         }
         if let Some(h) = self._bg_promoter.take() {
+            h.abort();
+        }
+        if let Some(h) = self._disco_netmon.take() {
             h.abort();
         }
     }
@@ -329,6 +340,8 @@ impl ViewerSession {
             instant_candidates.iter().map(|c| c.addr.clone()).collect(),
         ));
         let local_nat_hint = Arc::new(AtomicU32::new(0));
+        let viewer_portmap_lease: Arc<Mutex<Option<PortMapLeaseGuard>>> =
+            Arc::new(Mutex::new(None));
         let local_trickle_abort = if !(is_loopback_hub && stun_addr.is_none()) {
             let mut local_trickle_rx = spawn_trickle_gatherer(
                 mux_handle.clone(),
@@ -341,11 +354,17 @@ impl ViewerSession {
             let target_trickle = opts.target_device_id.clone();
             let nat_slot = local_nat_hint.clone();
             let punch_addrs = local_addrs_for_punch.clone();
+            let lease_slot = viewer_portmap_lease.clone();
             Some(
                 tokio::spawn(async move {
-                    while let Some(upd) = local_trickle_rx.recv().await {
+                    while let Some(mut upd) = local_trickle_rx.recv().await {
                         if let Some(n) = upd.nat_hint {
                             nat_slot.store(n.to_hint(), Ordering::Relaxed);
+                        }
+                        if let Some(pm) = upd.port_mapping.take() {
+                            if let Ok(mut g) = lease_slot.lock() {
+                                *g = Some(PortMapLeaseGuard::spawn(pm, None));
+                            }
                         }
                         if let Ok(mut guard) = punch_addrs.lock() {
                             for c in &upd.candidates {
@@ -1415,6 +1434,8 @@ impl ViewerSession {
             let prom_init_route = initial_route_tag.clone();
             let prom_mode = mode_tag.clone();
             let prom_local_nat = local_nat_str.clone();
+            let prom_local_nat_atomic = local_nat_hint.clone();
+            let prom_target_id = opts.target_device_id.clone();
             Some(
                 tokio::spawn(async move {
                     let mut ctrl = PathMigrationController::new(if safe_mode_plan1 {
@@ -1423,6 +1444,7 @@ impl ViewerSession {
                         PathMigrationConfig::default()
                     });
                     let mut round_id: u64 = 0;
+                    let mut birthday_failed_rounds: u32 = 0;
                     loop {
                         let wait = if round_id == 0 && !safe_mode_plan1 {
                             Duration::from_secs(1)
@@ -1431,18 +1453,56 @@ impl ViewerSession {
                         };
                         tokio::time::sleep(wait).await;
                         round_id = round_id.saturating_add(1);
-                        let fresh_addrs = prom_local_addrs
+                        let mut fresh_addrs = prom_local_addrs
                             .lock()
                             .map(|g| g.clone())
                             .unwrap_or_default();
+                        if let Some(qad_addr) = prom_mux.relay_observed_addr() {
+                            let s = qad_addr.to_string();
+                            if !fresh_addrs.contains(&s) {
+                                fresh_addrs.push(s);
+                            }
+                        }
+                        let local_nat =
+                            NatType::from_hint(prom_local_nat_atomic.load(Ordering::Relaxed));
+                        let mut v4_ports_by_ip: std::collections::HashMap<std::net::Ipv4Addr, Vec<u16>> =
+                            std::collections::HashMap::new();
+                        for &sa in &prom_cands {
+                            if let SocketAddr::V4(v4) = sa {
+                                if qlink_net::upnp::is_routable_public_v4(*v4.ip()) {
+                                    let e = v4_ports_by_ip.entry(*v4.ip()).or_default();
+                                    if !e.contains(&v4.port()) {
+                                        e.push(v4.port());
+                                    }
+                                }
+                            }
+                        }
+                        let remote_inferred_nat = if v4_ports_by_ip.values().any(|p| p.len() >= 2) {
+                            NatType::Symmetric { stride: None }
+                        } else {
+                            NatType::Unknown
+                        };
+                        let my_role =
+                            negotiate_birthday_role(local_nat, remote_inferred_nat, true);
+                        let allow_bg_birthday = round_id <= 2
+                            && my_role != BirthdayRole::None
+                            && !is_peer_in_birthday_cooldown(&prom_target_id);
+                        let round_seed = rand::random::<u64>().max(1);
                         let _ = prom_ctrl_tx
                             .send(ControlMessage {
                                 seq: 0,
                                 ts_ms: now_ms(),
                                 payload: Some(ControlPayload::PunchSync(PunchSync {
                                     round_id,
-                                    allow_birthday: round_id <= 2,
+                                    allow_birthday: allow_bg_birthday,
                                     fresh_addrs,
+                                    sender_nat_hint: local_nat.to_hint(),
+                                    peer_birthday_role: if allow_bg_birthday {
+                                        my_role.complement() as u32
+                                    } else {
+                                        0
+                                    },
+                                    round_seed,
                                 })),
                             })
                             .await;
@@ -1450,7 +1510,7 @@ impl ViewerSession {
                         let Some(rx) = guard.as_mut() else {
                             break;
                         };
-                        if let Some((peer_addr, epoch)) = run_p2p_promotion_probe_burst_ex(
+                        let mut promoted = run_p2p_promotion_probe_burst_ex(
                             &prom_mux,
                             rx,
                             &probe_key,
@@ -1459,8 +1519,70 @@ impl ViewerSession {
                             Duration::from_millis(250),
                             round_id <= 2,
                         )
-                        .await
-                        {
+                        .await;
+
+                        // M2 Background Role-Asymmetric 256-Socket Birthday Upgrade (0ms user wait!)
+                        if promoted.is_none() && allow_bg_birthday {
+                            if let Some((&hard_ip, anchor_ports)) = v4_ports_by_ip.iter().next() {
+                                if let Some(_permit) = BgBirthdayPermit::try_acquire() {
+                                    let cfg = BgBirthdayConfig {
+                                        easy_spray_ports: if round_id == 1 {
+                                            BG_BIRTHDAY_EASY_SPRAY_ROUND1
+                                        } else {
+                                            BG_BIRTHDAY_EASY_SPRAY_ROUND2
+                                        },
+                                        round_seed,
+                                        ..BgBirthdayConfig::default()
+                                    };
+                                    let bg_win = match my_role {
+                                        BirthdayRole::EasySprayer | BirthdayRole::DualStride => {
+                                            run_bg_birthday_easy_sprayer(
+                                                prom_mux.clone(),
+                                                rx,
+                                                probe_key,
+                                                hard_ip,
+                                                anchor_ports,
+                                                None,
+                                                cfg,
+                                                None,
+                                            )
+                                            .await
+                                        }
+                                        BirthdayRole::HardOpener => {
+                                            let targets: Vec<SocketAddr> = prom_cands
+                                                .iter()
+                                                .copied()
+                                                .filter(|a| a.is_ipv4())
+                                                .collect();
+                                            run_bg_birthday_hard_opener(
+                                                prom_mux.clone(),
+                                                probe_key,
+                                                targets,
+                                                cfg,
+                                                None,
+                                            )
+                                            .await
+                                        }
+                                        BirthdayRole::None => None,
+                                    };
+                                    if let Some(win) = bg_win {
+                                        let overlap = ctrl.config().dual_send_overlap;
+                                        let ep = prom_mux.switch_alias_with_dual_send(
+                                            PhysicalTarget::Direct(win.peer_addr),
+                                            overlap,
+                                        );
+                                        promoted = Some((win.peer_addr, ep));
+                                    } else {
+                                        birthday_failed_rounds += 1;
+                                        if birthday_failed_rounds >= 2 {
+                                            record_peer_birthday_cooldown(&prom_target_id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some((peer_addr, epoch)) = promoted {
                             let overlap_ms = ctrl.config().dual_send_overlap.as_millis() as u32;
                             let route_kind = match peer_addr {
                                 SocketAddr::V4(v4) if v4.ip().is_private() || v4.ip().is_loopback() => 0,
@@ -1518,6 +1640,84 @@ impl ViewerSession {
             None
         };
 
+        // M3 Active Disco 3s keepalive + OS netmon network-change handler (Wi-Fi <-> 5G roaming).
+        let disco_netmon_handle = {
+            let dn_mux = mux_handle.clone();
+            let dn_ctrl_tx = out_tx.clone();
+            let dn_nat_atomic = local_nat_hint.clone();
+            let dn_is_loopback = is_loopback_hub;
+            Some(
+                tokio::spawn(async move {
+                    let mut net_rx = qlink_net::netmon::subscribe_network_changes();
+                    let mut hb_tick =
+                        tokio::time::interval(qlink_net::disco::DISCO_HEARTBEAT_INTERVAL);
+                    hb_tick.tick().await;
+                    loop {
+                        tokio::select! {
+                            _ = hb_tick.tick() => {
+                                if let Some(alias) = dn_mux.alias_snapshot() {
+                                    if let PhysicalTarget::Direct(peer) = alias.active {
+                                        let mut nonce = [0u8; 8];
+                                        rand::thread_rng().fill_bytes(&mut nonce);
+                                        let ping = qlink_net::connector::build_probe(
+                                            qlink_net::migration::PROBE_KIND_PING,
+                                            nonce,
+                                            &probe_key,
+                                        );
+                                        let _ = dn_mux.send_raw(&ping, peer).await;
+                                    }
+                                }
+                            }
+                            Ok(ev) = net_rx.recv() => {
+                                if dn_is_loopback {
+                                    continue;
+                                }
+                                tracing::info!(
+                                    seq = ev.seq,
+                                    ?ev.source,
+                                    "Viewer netmon: network interface changed; refreshing TUN bypass & pushing CandidateUpdate"
+                                );
+                                qlink_net::netcheck::invalidate_netcheck_cache();
+                                let _ = dn_mux.enable_tun_bypass();
+                                // Re-register armed UDP Relay on new uplink so rescue path stays hot
+                                if let Some(alias) = dn_mux.alias_snapshot() {
+                                    if let Some(relay) = alias.armed_relay {
+                                        let _ = dn_mux
+                                            .register_with_relay(relay.server_addr, relay.session_token)
+                                            .await;
+                                    }
+                                }
+                                let (fresh_cands, _) =
+                                    gather_instant_candidates(dn_mux.local_addr().port());
+                                let mut addrs: Vec<String> =
+                                    fresh_cands.into_iter().map(|c| c.addr).collect();
+                                if let Some(qad) = dn_mux.relay_observed_addr() {
+                                    let s = qad.to_string();
+                                    if !addrs.contains(&s) {
+                                        addrs.push(s);
+                                    }
+                                }
+                                let _ = dn_ctrl_tx
+                                    .send(ControlMessage {
+                                        seq: 0,
+                                        ts_ms: now_ms(),
+                                        payload: Some(ControlPayload::CandidateUpdate(
+                                            CandidateUpdate {
+                                                addrs,
+                                                nat_hint: dn_nat_atomic.load(Ordering::Relaxed),
+                                                network_changed: true,
+                                            },
+                                        )),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                })
+                .abort_handle(),
+            )
+        };
+
         Ok(Self {
             session_id,
             path: won,
@@ -1527,6 +1727,8 @@ impl ViewerSession {
             _ws_pump: ws_pump_handle,
             _cf_relay: cf_relay_slot,
             _bg_promoter: bg_promoter_handle,
+            _disco_netmon: disco_netmon_handle,
+            _portmap_lease: viewer_portmap_lease,
             path_epoch,
             probe_rx: probe_rx_slot,
             probe_key,
@@ -1828,6 +2030,8 @@ impl ViewerSession {
             _ws_pump: None,
             _cf_relay: Arc::new(Mutex::new(None)),
             _bg_promoter: None,
+            _disco_netmon: None,
+            _portmap_lease: Arc::new(Mutex::new(None)),
             path_epoch: Arc::new(AtomicU64::new(0)),
             probe_rx: Arc::new(tokio::sync::Mutex::new(None)),
             probe_key: [0u8; 32],

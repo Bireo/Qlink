@@ -22,7 +22,7 @@ use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
 use qlink_net::identity::{derive_device_id, verify_ed25519};
-use qlink_net::mux::{unwrap_v4_mapped, MAGIC_RELAY, RELAY_HEADER_LEN};
+use qlink_net::mux::{build_relay_qad_echo, unwrap_v4_mapped, MAGIC_RELAY, RELAY_HEADER_LEN};
 use qlink_net::stun;
 use qlink_proto::signaling::{
     ConnectResponse, Pong, RegisterAck, RelayGrant, SignalBody, SignalEnvelope,
@@ -3099,6 +3099,9 @@ async fn run_relay_server(sock: UdpSocket, state: Arc<HubState>) {
         };
 
         if n == RELAY_HEADER_LEN {
+            // M4 Relay QAD: echo observed public SocketAddr back on registration (zero extra STUN RTT!)
+            let qad = build_relay_qad_echo(&token, from_unwrapped);
+            let _ = sock.send_to(&qad, from_raw).await;
             continue;
         }
 

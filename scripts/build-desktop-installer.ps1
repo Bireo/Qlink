@@ -48,6 +48,12 @@ Copy-Item -Force "$env:CARGO_TARGET_DIR\release\qlink-hub.exe" $binDir
 Copy-Item -Force "$env:CARGO_TARGET_DIR\release\qlink-host-win.exe" $binDir
 Copy-Item -Force "$env:CARGO_TARGET_DIR\release\qlink-viewer-win.exe" $binDir
 
+$releaseVer = (Get-Content (Join-Path $root "apps\desktop\src-tauri\tauri.conf.json") -Raw | ConvertFrom-Json).version
+$devConfObj = Get-Content (Join-Path $root "apps\desktop\src-tauri\tauri.dev.conf.json") -Raw | ConvertFrom-Json
+$devVer = if ($devConfObj.PSObject.Properties.Name -contains "version" -and -not [string]::IsNullOrWhiteSpace($devConfObj.version)) { $devConfObj.version } else { $releaseVer }
+$versionTag = if ($isLab) { "${releaseVer}-${LabTag}" } elseif ($isDev) { $devVer } else { $releaseVer }
+$env:QLINK_BUILD_VERSION = $versionTag
+
 Set-Location (Join-Path $root "apps\desktop")
 $env:LOCALAPPDATA = "D:\Tool\cargo-ascii\tauri-cache"
 New-Item -ItemType Directory -Force -Path $env:LOCALAPPDATA | Out-Null
@@ -77,10 +83,8 @@ if ($isLab) {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-$releaseVer = (Get-Content (Join-Path $root "apps\desktop\src-tauri\tauri.conf.json") -Raw | ConvertFrom-Json).version
 $distDir = if ($isLab) { Join-Path $root "dist-local-lab" } else { Join-Path $root "dist-release" }
 $prefix = if ($isLab) { "Qlink-Lab" } elseif ($isDev) { "Qlink-Dev" } else { "Qlink" }
-$versionTag = if ($isLab) { "${releaseVer}-${LabTag}" } else { $releaseVer }
 $portableDir = Join-Path $distDir "$prefix-Portable"
 New-Item -ItemType Directory -Force -Path $distDir, (Join-Path $portableDir "bin") | Out-Null
 

@@ -10,7 +10,11 @@ use anyhow::{anyhow, Result};
 use qlink_media::fec::{encode_frame_v2_with_mtu, FrameMeta, FrameTelemetryV2, MAX_SHARD_PAYLOAD};
 use qlink_media::governor::{auto_ceiling_for, Governor, GovernorDecision};
 use qlink_media::pacer::{MicroPacer, PacerStats};
+use qlink_net::birthday::{
+    run_bg_birthday_hard_opener, BgBirthdayConfig, BgBirthdayPermit, BirthdayRole,
+};
 use qlink_net::cf_relay::{connect_cf_ws_relay, CfRelayHandle};
+use qlink_net::portmap::PortMapLeaseGuard;
 use qlink_net::connector::{
     gather_instant_candidates, race_free_first_with_trickle, spawn_trickle_gatherer, RouteKind,
     TrickleUpdate, WonPath,
@@ -102,6 +106,8 @@ pub struct HostPeer {
     capability_mask: Arc<AtomicU32>,
     /// Phase 2.2: Persistent HMAC probe responder so Viewer's background Relay -> P2P promotion converges live.
     _probe_responder: Option<tokio::task::AbortHandle>,
+    /// M2 automatic PCP / NAT-PMP / UPnP lease renewal guard (refreshes every 300s).
+    _portmap_lease: Arc<Mutex<Option<PortMapLeaseGuard>>>,
 }
 
 impl Drop for HostPeer {
@@ -1072,6 +1078,7 @@ async fn accept_peer_session(
         .await?;
 
     let local_nat_hint = Arc::new(AtomicU32::new(0));
+    let host_portmap_lease: Arc<Mutex<Option<PortMapLeaseGuard>>> = Arc::new(Mutex::new(None));
     let mut local_trickle_rx =
         spawn_trickle_gatherer(mux_handle.clone(), channels.stun_rx, stun_addr, local_ips);
     let local_trickle_abort = {
@@ -1079,10 +1086,16 @@ async fn accept_peer_session(
         let sid_trickle = req.session_id.clone();
         let viewer_id_trickle = req.viewer_device_id.clone();
         let nat_slot = local_nat_hint.clone();
+        let lease_slot = host_portmap_lease.clone();
         tokio::spawn(async move {
-            while let Some(upd) = local_trickle_rx.recv().await {
+            while let Some(mut upd) = local_trickle_rx.recv().await {
                 if let Some(n) = upd.nat_hint {
                     nat_slot.store(n.to_hint(), AtomicOrdering::Relaxed);
+                }
+                if let Some(pm) = upd.port_mapping.take() {
+                    if let Ok(mut g) = lease_slot.lock() {
+                        *g = Some(PortMapLeaseGuard::spawn(pm, None));
+                    }
                 }
                 let proto = upd.into_proto(sid_trickle.clone(), viewer_id_trickle.clone());
                 let _ = sig_trickle
@@ -1558,17 +1571,66 @@ async fn accept_peer_session(
                 let punch_mux = ctrl_mux.clone();
                 let addrs = ps.fresh_addrs.clone();
                 let allow_pred = ps.allow_birthday;
+                let peer_role = BirthdayRole::from_u32(ps.peer_birthday_role);
+                let round_seed = ps.round_seed;
                 tracing::debug!(
                     round_id = ps.round_id,
                     addrs = addrs.len(),
+                    ?peer_role,
                     "Host executing coordinated PunchSync background burst"
+                );
+                let burst_mux = punch_mux.clone();
+                let burst_addrs = addrs.clone();
+                tokio::spawn(async move {
+                    qlink_net::migration::run_host_punch_sync_burst(
+                        burst_mux,
+                        probe_key,
+                        burst_addrs,
+                        allow_pred,
+                    )
+                    .await;
+                });
+                if allow_pred && peer_role == BirthdayRole::HardOpener {
+                    let easy_targets: Vec<SocketAddr> = addrs
+                        .iter()
+                        .filter_map(|s| s.parse::<SocketAddr>().ok())
+                        .filter(|a| a.is_ipv4())
+                        .collect();
+                    if !easy_targets.is_empty() {
+                        tokio::spawn(async move {
+                            let Some(_permit) = BgBirthdayPermit::try_acquire() else {
+                                return;
+                            };
+                            let cfg = BgBirthdayConfig {
+                                round_seed: if round_seed != 0 { round_seed } else { 1 },
+                                ..BgBirthdayConfig::default()
+                            };
+                            let _ = run_bg_birthday_hard_opener(
+                                punch_mux,
+                                probe_key,
+                                easy_targets,
+                                cfg,
+                                None,
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
+            if let Some(ControlPayload::CandidateUpdate(ref cu)) = msg.payload {
+                let punch_mux = ctrl_mux.clone();
+                let addrs = cu.addrs.clone();
+                tracing::info!(
+                    addrs = addrs.len(),
+                    network_changed = cu.network_changed,
+                    "Host received mid-session CandidateUpdate; launching immediate re-punch burst"
                 );
                 tokio::spawn(async move {
                     qlink_net::migration::run_host_punch_sync_burst(
                         punch_mux,
                         probe_key,
                         addrs,
-                        allow_pred,
+                        true,
                     )
                     .await;
                 });
@@ -1666,6 +1728,7 @@ async fn accept_peer_session(
         max_shard_payload,
         capability_mask,
         _probe_responder: probe_responder_handle,
+        _portmap_lease: host_portmap_lease,
     };
     let _ = peer_tx.send(peer).await;
     Ok(())
@@ -2050,6 +2113,7 @@ async fn accept_direct_lan_connection(
         max_shard_payload,
         capability_mask,
         _probe_responder: None,
+        _portmap_lease: Arc::new(Mutex::new(None)),
     };
     let _ = peer_tx.send(peer).await;
     Ok(())

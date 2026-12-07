@@ -315,6 +315,9 @@ void qlink_client_record_decode_present(
     float present_ms
 );
 
+/* Notifies Rust `netmon` of an OS network interface/route change (Wi-Fi <-> 5G roaming). */
+void qlink_client_notify_network_changed(void);
+
 /* Disconnects the active session (keeps `QlinkClient` reusable). */
 void qlink_client_disconnect(QlinkClient *client);
 

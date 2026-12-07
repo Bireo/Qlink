@@ -2,6 +2,7 @@ fn main() {
     println!("cargo:rerun-if-changed=icons/icon.ico");
     println!("cargo:rerun-if-changed=icons/icon.png");
     println!("cargo:rerun-if-changed=nsis-hooks.nsh");
+    println!("cargo:rerun-if-env-changed=QLINK_BUILD_VERSION");
 
     // Copy icon.ico into OUT_DIR (which resides on an ASCII path under CARGO_TARGET_DIR)
     // so MinGW `windres.exe` never receives non-ASCII source directory paths.

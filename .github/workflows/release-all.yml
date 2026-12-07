@@ -24,6 +24,8 @@ on:
 
 env:
   RELEASE_VER: "2.0.1"
+  DEV_RELEASE_VER: "2.1.0"
+  DEV_FILE_TAG: "2.1.0-dev"
   QLINK_CHANNEL: ${{ inputs.channel || 'prod' }}
 
 jobs:
@@ -152,9 +154,11 @@ jobs:
         run: |
           if [ "$QLINK_CHANNEL" = "dev" ]; then
             IOS_SCHEME="QlinkDev"
-            OUT_IPA="Qlink-Dev-iOS-${RELEASE_VER}.ipa"
+            EXPECTED_VER="${DEV_RELEASE_VER}"
+            OUT_IPA="Qlink-Dev-iOS-${DEV_FILE_TAG}.ipa"
           else
             IOS_SCHEME="Qlink"
+            EXPECTED_VER="${RELEASE_VER}"
             OUT_IPA="Qlink-iOS-${RELEASE_VER}.ipa"
           fi
           xcodegen generate
@@ -169,7 +173,7 @@ jobs:
           ls -lh "Payload/${IOS_SCHEME}.app/Assets.car"
           PLIST_DUMP="$(plutil -p "Payload/${IOS_SCHEME}.app/Info.plist")"
           echo "$PLIST_DUMP" | grep -E "CFBundleShortVersionString|CFBundleDisplayName|CFBundleIdentifier|UIUserInterfaceStyle|NSCameraUsageDescription|NSLocalNetworkUsageDescription|NSMicrophoneUsageDescription"
-          echo "$PLIST_DUMP" | grep -q "\"CFBundleShortVersionString\" => \"${RELEASE_VER}\""
+          echo "$PLIST_DUMP" | grep -q "\"CFBundleShortVersionString\" => \"${EXPECTED_VER}\""
           echo "$PLIST_DUMP" | grep -q '"UIUserInterfaceStyle" => "Light"'
           echo "$PLIST_DUMP" | grep -q '"NSCameraUsageDescription"'
           echo "$PLIST_DUMP" | grep -q '"NSLocalNetworkUsageDescription"'

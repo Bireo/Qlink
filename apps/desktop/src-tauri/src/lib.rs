@@ -3433,6 +3433,11 @@ async fn run_network_diag(
     Ok(report)
 }
 
+const APP_VERSION: &str = match option_env!("QLINK_BUILD_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 #[tauri::command]
 fn get_app_channel() -> serde_json::Value {
     serde_json::json!({
@@ -3440,7 +3445,7 @@ fn get_app_channel() -> serde_json::Value {
         "is_dev": ENABLE_DEV_TELEMETRY,
         "is_lab": IS_LAB_CHANNEL,
         "local_only": IS_LAB_CHANNEL,
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": APP_VERSION,
         "app_name": APP_DIR_NAME,
         "log_dir": dev_logs_dir().to_string_lossy(),
     })

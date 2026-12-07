@@ -10,7 +10,7 @@ use crate::mux::{
     bind_aux_udp_socket_on, normalize_target, unwrap_v4_mapped, DemuxPacket, MuxHandle, RelayRoute,
     MAGIC_PROBE, RELAY_VIRTUAL_PEER_V4,
 };
-use crate::{nic, stun, upnp};
+use crate::{nic, portmap, stun, upnp};
 use anyhow::{anyhow, Result};
 use qlink_proto::signaling::{Candidate, CandidateKind, RelayGrant};
 use rand::{Rng, RngCore};
@@ -26,8 +26,9 @@ const PROBE_PONG: u8 = 0x02;
 /// `[0x02 | kind(1) | nonce(8) | mac(16)]` = 26 bytes
 const PROBE_LEN: usize = 26;
 
-/// Number of lightweight auxiliary UDP sockets opened during Birthday-Attack Symmetric NAT punching.
-const BIRTHDAY_SOCKET_COUNT: usize = 96;
+/// Number of lightweight auxiliary UDP sockets opened during initial Birthday-Attack Symmetric NAT punching.
+/// (Background live-session asymmetric birthday uses 256 sockets in `crate::birthday`.)
+const BIRTHDAY_SOCKET_COUNT: usize = 128;
 /// Max predicted ports sent per tick (65ms) to stay polite on carrier/home routers.
 const PRED_BATCH_SIZE: usize = 20;
 /// Max random ephemeral ports sprayed per tick (65ms) toward a Symmetric NAT peer.
@@ -235,6 +236,8 @@ pub struct TrickleUpdate {
     pub candidates: Vec<Candidate>,
     pub nat_hint: Option<NatType>,
     pub end_of_candidates: bool,
+    /// Present when local gateway PCP / NAT-PMP / UPnP IGD mapping succeeded (for session lease renewal).
+    pub port_mapping: Option<portmap::PortMapping>,
 }
 
 impl TrickleUpdate {
@@ -248,6 +251,7 @@ impl TrickleUpdate {
             candidates: cands,
             nat_hint,
             end_of_candidates: t.end_of_candidates,
+            port_mapping: None,
         }
     }
 
@@ -756,23 +760,22 @@ pub fn spawn_trickle_gatherer(
         let local_port = mux.local_addr().port();
         let is_loopback_stun = stun_server.is_some_and(|sa| sa.ip().is_loopback());
 
-        // Spawn UPnP IGD in parallel so its 650ms timeout never blocks STUN replies.
+        // Spawn PCP + NAT-PMP + UPnP IGD race in parallel so its 650ms timeout never blocks STUN replies.
         let upnp_tx = tx.clone();
         let upnp_handle = tokio::spawn(async move {
             if is_loopback_stun {
                 return;
             }
             if let Some(m) =
-                upnp::discover_and_map_udp(local_port, 600, Duration::from_millis(650)).await
+                portmap::discover_and_map_any(local_port, 600, Duration::from_millis(650)).await
             {
+                let ext = m.external_addr.to_string();
                 let _ = upnp_tx
                     .send(TrickleUpdate {
-                        candidates: vec![Candidate::new(
-                            CandidateKind::UpnpV4,
-                            m.external_addr.to_string(),
-                        )],
+                        candidates: vec![Candidate::new(CandidateKind::UpnpV4, ext)],
                         nat_hint: None,
                         end_of_candidates: false,
+                        port_mapping: Some(m),
                     })
                     .await;
             }
@@ -858,6 +861,7 @@ pub fn spawn_trickle_gatherer(
                                 candidates: vec![Candidate::new(kind, mapped.to_string())],
                                 nat_hint: None,
                                 end_of_candidates: false,
+                                port_mapping: None,
                             }).await;
                         }
                         if mapped.is_ipv4() {
@@ -886,6 +890,7 @@ pub fn spawn_trickle_gatherer(
                     candidates: Vec::new(),
                     nat_hint: Some(nat_type),
                     end_of_candidates: false,
+                    port_mapping: None,
                 })
                 .await;
         }
@@ -896,6 +901,7 @@ pub fn spawn_trickle_gatherer(
                 candidates: Vec::new(),
                 nat_hint: Some(nat_type),
                 end_of_candidates: true,
+                port_mapping: None,
             })
             .await;
     });
@@ -948,7 +954,7 @@ pub async fn gather_candidates_with_report(
             if is_loopback_stun {
                 None
             } else {
-                upnp::discover_and_map_udp(local_port, 600, Duration::from_millis(650)).await
+                portmap::discover_and_map_any(local_port, 600, Duration::from_millis(650)).await
             }
         };
         tokio::join!(stun_fut, upnp_fut)
@@ -963,7 +969,7 @@ pub async fn gather_candidates_with_report(
             &local_ips,
             Duration::from_millis(950),
         );
-        let upnp_fut = upnp::discover_and_map_udp(local_port, 600, Duration::from_millis(650));
+        let upnp_fut = portmap::discover_and_map_any(local_port, 600, Duration::from_millis(650));
         tokio::join!(stun_fut, upnp_fut)
     };
 
@@ -1773,7 +1779,7 @@ pub async fn race_free_first_with_trickle(
                                 let mut rng = rand::thread_rng();
                                 for i in 0..RANDOM_BATCH_SIZE {
                                     let ip = sym_hint.public_v4_ips[i % sym_hint.public_v4_ips.len()];
-                                    let port: u16 = rng.gen_range(10240..=65000);
+                                    let port: u16 = rng.gen_range(1024..=65535);
                                     if !sprayed_random_ports.insert((ip, port)) {
                                         continue;
                                     }
@@ -2568,6 +2574,7 @@ mod tests {
                     candidates: vec![Candidate::new(CandidateKind::LanV4, peer_addr.to_string())],
                     nat_hint: Some(NatType::Cone),
                     end_of_candidates: true,
+                    port_mapping: None,
                 })
                 .await;
         });

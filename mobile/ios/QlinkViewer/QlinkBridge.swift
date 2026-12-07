@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import Network
 import QlinkCore
 import UIKit
 import VideoToolbox
@@ -66,6 +67,16 @@ private final class MediaCallbackBox: @unchecked Sendable {
     private var _audioOutputMuted: Bool = false
     private var _lastVideoFrameAt: Date = .distantPast
     private var _rawHandle: OpaquePointer?
+    private var _lastNetPathKey: String = ""
+
+    /// Records the latest NWPath fingerprint; returns true only when an existing path actually changed.
+    func updateNetPathKey(_ key: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let changed = !_lastNetPathKey.isEmpty && _lastNetPathKey != key
+        _lastNetPathKey = key
+        return changed
+    }
 
     var onVideoFrame: ((_ codec: UInt8, _ keyframe: Bool, _ rtpTs90k: UInt32, _ data: Data) -> Void)? {
         get { lock.lock(); defer { lock.unlock() }; return _onVideoFrame }
@@ -133,6 +144,8 @@ final class QlinkBridge: ObservableObject {
     private nonisolated let mediaCallbacks = MediaCallbackBox()
     private var lastTelemetryExAt: Date = .distantPast
     private let ffiControlQueue = DispatchQueue(label: "io.qlink.ios.ffi.lifecycle", qos: .userInitiated)
+    private let pathMonitor = NWPathMonitor()
+    private let pathMonitorQueue = DispatchQueue(label: "io.qlink.ios.netmon", qos: .utility)
 
     nonisolated var onVideoFrame: ((_ codec: UInt8, _ keyframe: Bool, _ rtpTs90k: UInt32, _ data: Data) -> Void)? {
         get { mediaCallbacks.onVideoFrame }
@@ -197,6 +210,16 @@ final class QlinkBridge: ObservableObject {
                     self?.reportCurrentThermalState()
                 }
             }
+            // M3: Watch Wi-Fi <-> 5G / route transitions via native NWPathMonitor (<50ms roaming trigger)
+            let cbBox = self.mediaCallbacks
+            pathMonitor.pathUpdateHandler = { path in
+                let ifNames = path.availableInterfaces.map { $0.name }.joined(separator: ",")
+                let key = "\(path.status)|\(path.usesInterfaceType(.wifi))|\(path.usesInterfaceType(.cellular))|\(ifNames)"
+                if cbBox.updateNetPathKey(key) {
+                    qlink_client_notify_network_changed()
+                }
+            }
+            pathMonitor.start(queue: pathMonitorQueue)
         }
     }
 
@@ -846,6 +869,7 @@ final class QlinkBridge: ObservableObject {
     }
 
     deinit {
+        pathMonitor.cancel()
         mediaCallbacks.rawHandle = nil
         if let h = handle {
             ffiControlQueue.sync {
