@@ -363,9 +363,9 @@ impl NvencEncoder {
         let fps = opts.fps.clamp(5, 240);
         let avg_bps = opts.bitrate_kbps.clamp(500, 150_000).saturating_mul(1000);
         let max_bps = (avg_bps / 4).saturating_mul(5).min(150_000_000).max(avg_bps);
-        // Tight ~3-frame VBV cap (<=4Mbit = 500 KiB) prevents sparse DXGI idle-gap dumps from
-        // blasting 150-500 KiB single-frame microbursts into Wi-Fi/5G AP buffers!
-        let vbv_buf = ((avg_bps / fps.max(30)).saturating_mul(3)).clamp(128_000, 4_000_000);
+        // Resolution-aware time-bounded VBV: never collapse to 16-20 KB at 144fps (which crushed
+        // 2560x1440 keyframes into 12 KB QP-51 mush and caused 1s periodic blur breathing!).
+        let vbv_buf = Self::compute_vbv_buffer_bits(avg_bps, opts.width, opts.height, true);
 
         enc_config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
         enc_config.rcParams.averageBitRate = avg_bps;
@@ -378,7 +378,9 @@ impl NvencEncoder {
         enc_config.rcParams.set_qp_bounds(10, 34);
 
         let ir_period = (fps * 2).clamp(30, 240);
-        let ir_cnt = 10u32;
+        // Spread intra-refresh across 20 frames (5%/frame) instead of 10 frames (10%/frame) so
+        // static 2K IDE text never exhibits visible periodic blur waves under tight WAN VBV.
+        let ir_cnt = 20u32;
 
         match opts.codec {
             VideoCodecKind::Hevc => {
@@ -778,6 +780,25 @@ impl NvencEncoder {
         encode_res
     }
 
+    fn compute_vbv_buffer_bits(avg_bps: u32, width: u32, height: u32, tight_vbv: bool) -> u32 {
+        let pixels = u64::from(width).saturating_mul(u64::from(height));
+        // Floor ensures a 1440p/4K keyframe or full-screen text scroll never gets crushed into
+        // 12-16 KB QP-51 mush at 90-144 FPS, while staying <= 500 KB to avoid AP bufferbloat.
+        let min_bits: u32 = if pixels >= 2_500_000 {
+            1_024_000 // >= 1440p: >= 128 KB
+        } else if pixels >= 1_500_000 {
+            640_000 // 1080p: >= 80 KB
+        } else {
+            384_000 // <= 720p: >= 48 KB
+        };
+        if tight_vbv {
+            // Fixed ~83ms window (not 2/144 = 13.9ms!) bounded by [min_bits, 4 Mbit]
+            (avg_bps / 12).clamp(min_bits, 4_000_000)
+        } else {
+            (avg_bps / 4).clamp(min_bits, 16_000_000)
+        }
+    }
+
     fn apply_rc_reconfigure(
         &self,
         bitrate_kbps: u32,
@@ -809,11 +830,12 @@ impl NvencEncoder {
         }
         let avg_bps = clamped_kbps.saturating_mul(1000);
         let max_bps = (avg_bps / 4).saturating_mul(5).min(150_000_000).max(avg_bps);
-        let vbv_buf = if tight_vbv {
-            ((avg_bps / clamped_fps.max(30)).saturating_mul(2)).clamp(128_000, 4_000_000)
-        } else {
-            (avg_bps / 4).clamp(128_000, 16_000_000)
-        };
+        let vbv_buf = Self::compute_vbv_buffer_bits(
+            avg_bps,
+            st_guard.init_params.encodeWidth,
+            st_guard.init_params.encodeHeight,
+            tight_vbv,
+        );
         st_guard.enc_config.rcParams.averageBitRate = avg_bps;
         st_guard.enc_config.rcParams.maxBitRate = max_bps;
         st_guard.enc_config.rcParams.vbvBufferSize = vbv_buf;
@@ -859,7 +881,7 @@ impl NvencEncoder {
                         .set_spatial_aq(self.spatial_aq_active, if low_br_constrained { 4 } else { 8 });
                     st_guard.enc_config.rcParams.set_temporal_aq(false);
                     st_guard.enc_config.rcParams.lowDelayKeyFrameScale =
-                        if low_br_constrained { 1 } else { 2 };
+                        if clamped_kbps <= 2_000 { 2 } else { 3 };
                 }
                 crate::codec::EncoderContentHint::Motion => {
                     st_guard.enc_config.rcParams.set_qp_bounds_split(
@@ -873,7 +895,8 @@ impl NvencEncoder {
                         .rcParams
                         .set_spatial_aq(self.spatial_aq_active, 5);
                     st_guard.enc_config.rcParams.set_temporal_aq(true);
-                    st_guard.enc_config.rcParams.lowDelayKeyFrameScale = 1;
+                    st_guard.enc_config.rcParams.lowDelayKeyFrameScale =
+                        if clamped_kbps <= 2_000 { 1 } else { 2 };
                 }
             }
         } else {
@@ -1018,11 +1041,12 @@ impl VideoEncoder for NvencEncoder {
             let clamped_kbps = bitrate_kbps.clamp(500, 150_000);
             let avg_bps = clamped_kbps.saturating_mul(1000);
             let max_bps = (avg_bps / 4).saturating_mul(5).min(150_000_000).max(avg_bps);
-            let vbv_buf = if st_guard.current_tight_vbv {
-                ((avg_bps / st_guard.current_fps.max(30)).saturating_mul(2)).clamp(128_000, 3_200_000)
-            } else {
-                ((avg_bps / st_guard.current_fps.max(30)).saturating_mul(3)).clamp(128_000, 4_000_000)
-            };
+            let vbv_buf = Self::compute_vbv_buffer_bits(
+                avg_bps,
+                width,
+                height,
+                st_guard.current_tight_vbv,
+            );
             // Stage changes in local copies so a rejected `nvEncReconfigureEncoder` never poisons `st_guard`!
             let mut next_enc_cfg = *st_guard.enc_config;
             next_enc_cfg.rcParams.averageBitRate = avg_bps;
@@ -1031,10 +1055,12 @@ impl VideoEncoder for NvencEncoder {
             next_enc_cfg.rcParams.vbvInitialDelay = vbv_buf;
             let eff_max_qp = if min_qp > 0 && max_qp >= min_qp {
                 let raw_max = max_qp.min(51);
-                if clamped_kbps <= 2_000 {
+                if clamped_kbps <= 1_800 {
                     raw_max.max(51)
+                } else if clamped_kbps <= 2_500 {
+                    raw_max.max(44)
                 } else if clamped_kbps <= 4_500 {
-                    raw_max.max(48)
+                    raw_max.max(36)
                 } else {
                     raw_max
                 }
@@ -1545,5 +1571,24 @@ mod tests {
             }
         }
         println!("[NVENC HOT-RESIZE 20 CYCLES] max_reconf_ms={max_reconf_ms:.2}ms");
+    }
+
+    #[test]
+    fn tight_vbv_at_144fps_preserves_resolution_keyframe_headroom() {
+        // Regression (2.1.7-dev V-03): 144fps + tight_vbv at 2560x1440 must NEVER shrink VBV to 16 KB!
+        let vbv_1440_12m = NvencEncoder::compute_vbv_buffer_bits(12_000_000, 2560, 1440, true);
+        assert!(
+            vbv_1440_12m >= 1_000_000,
+            "1440p@12M tight_vbv must be >= 125 KB to avoid 12KB IDR blur; got {} bits",
+            vbv_1440_12m
+        );
+        let vbv_1440_3m = NvencEncoder::compute_vbv_buffer_bits(3_000_000, 2560, 1440, true);
+        assert!(
+            vbv_1440_3m >= 1_024_000,
+            "1440p@3M tight_vbv must enforce 128 KB pixel floor; got {} bits",
+            vbv_1440_3m
+        );
+        let vbv_1080_6m = NvencEncoder::compute_vbv_buffer_bits(6_000_000, 1920, 1080, true);
+        assert!(vbv_1080_6m >= 640_000 && vbv_1080_6m <= 4_000_000);
     }
 }

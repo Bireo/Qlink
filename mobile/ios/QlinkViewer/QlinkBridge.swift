@@ -190,6 +190,7 @@ final class QlinkBridge: ObservableObject {
     private nonisolated let callbackBoxPtr: UnsafeMutableRawPointer
     private var thermalObserver: NSObjectProtocol?
     private var lastTelemetryExAt: Date = .distantPast
+    private nonisolated static let ffiQueueKey = DispatchSpecificKey<UInt8>()
     private let ffiControlQueue = DispatchQueue(label: "io.qlink.ios.ffi.lifecycle", qos: .userInitiated)
     private let pathMonitor = NWPathMonitor()
     private let pathMonitorQueue = DispatchQueue(label: "io.qlink.ios.netmon", qos: .utility)
@@ -232,6 +233,7 @@ final class QlinkBridge: ObservableObject {
     }
 
     init() {
+        ffiControlQueue.setSpecific(key: Self.ffiQueueKey, value: 1)
         let box = WeakBridgeBox()
         self.callbackBox = box
         self.callbackBoxPtr = Unmanaged.passRetained(box).toOpaque()
@@ -352,6 +354,8 @@ final class QlinkBridge: ObservableObject {
             if let cap = obj["capture_mode"] as? String, !cap.isEmpty { telemetry.captureMode = cap }
             if let cod = obj["codec_name"] as? String, !cod.isEmpty { telemetry.codecName = cod }
             if let dispArr = obj["displays"],
+               !(dispArr is NSNull),
+               JSONSerialization.isValidJSONObject(dispArr),
                let dispData = try? JSONSerialization.data(withJSONObject: dispArr),
                let parsed = try? JSONDecoder().decode([RemoteDisplayInfo].self, from: dispData) {
                 displays = parsed
@@ -625,10 +629,13 @@ final class QlinkBridge: ObservableObject {
         let engine = AVAudioEngine()
         let input = engine.inputNode
         let hwFormat = input.inputFormat(forBus: 0)
-        guard hwFormat.sampleRate > 0 else { return }
+        // Guard both sampleRate AND channelCount > 0 (installing a tap on a 0-channel format
+        // throws an uncaught Obj-C NSException and crashes iOS immediately!).
+        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else { return }
         guard let dstFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000, channels: 2, interleaved: true),
               let converter = AVAudioConverter(from: hwFormat, to: dstFormat) else { return }
 
+        input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
             guard let self else { return }
             let outFrames = AVAudioFrameCount(Double(buffer.frameLength) * (48_000.0 / hwFormat.sampleRate) + 32)
@@ -970,9 +977,14 @@ final class QlinkBridge: ObservableObject {
         pathMonitor.cancel()
         mediaCallbacks.rawHandle = nil
         if let h = handle {
-            ffiControlQueue.sync {
+            if DispatchQueue.getSpecific(key: Self.ffiQueueKey) != nil {
                 qlink_client_set_event_callback(h, nil, nil)
                 qlink_client_destroy(h)
+            } else {
+                ffiControlQueue.sync {
+                    qlink_client_set_event_callback(h, nil, nil)
+                    qlink_client_destroy(h)
+                }
             }
         }
         // Safe to release only after `qlink_client_destroy` has synchronously drained

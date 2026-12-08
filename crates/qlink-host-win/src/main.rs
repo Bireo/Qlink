@@ -6425,7 +6425,12 @@ fn run_win_capture_encode_loop(
                     qlink_media::operating_point::ContentClass::Static => 0u8,
                     _ => 1u8,
                 },
-                qlink_proto::control::QualityIntentMode::Gaming => 2u8,
+                // In Gaming mode, still allow Static(0) on completely idle text desktops so IDE/doc
+                // screens benefit from crisp low-QP I-frames instead of Motion's softer quantization!
+                qlink_proto::control::QualityIntentMode::Gaming => match cur_content {
+                    qlink_media::operating_point::ContentClass::Static => 0u8,
+                    _ => 2u8,
+                },
                 _ => match cur_content {
                     qlink_media::operating_point::ContentClass::Static => 0u8,
                     qlink_media::operating_point::ContentClass::OfficeText => 1u8,
@@ -6534,10 +6539,8 @@ fn run_win_capture_encode_loop(
                         manual_fps = manual_fps.min(30);
                     }
                     qlink_proto::control::QualityIntentMode::OfficeText => {
-                        // OfficeText: preserve sharp native text resolution; cap FPS gently on tight links.
-                        if !route_is_lan && br_now < 3_000 {
-                            manual_fps = manual_fps.min(24);
-                        }
+                        // Manual OfficeText strictly honors the user's chosen FPS (highest priority);
+                        // never silently clamp manual 60fps down to 24fps on WAN links!
                     }
                     qlink_proto::control::QualityIntentMode::Gaming => {
                         // Gaming: cap resolution at 1080p only if the user's manual preset is < 12M
@@ -6568,13 +6571,18 @@ fn run_win_capture_encode_loop(
             want_v2_color,
             want_444,
         );
-        let _ = enc_fps;
-        // Decouple FPS changes from full GPU encoder teardown: capture `cadence` enforces exact
-        // target FPS with 0ms stutter and zero IDR burst! Only rebuild on resolution/codec/color/4:4:4.
+        // Decouple routine FPS changes from GPU encoder teardown, EXCEPT when crossing up from
+        // <=60fps (NVENC P3 slow preset) into >=90fps (needs P1+ULL to avoid 5.9ms headroom_fps_guard!).
+        let need_preset_upgrade = cur_fps >= 90
+            && enc_fps < 90
+            && vram_worker
+                .as_ref()
+                .is_some_and(|w| w.instant_bitrate_reconfig);
         let need_cfg_change = (want_ew, want_eh) != (enc_w, enc_h)
             || want_codec != active_codec
             || want_v2_color != active_v2_color
-            || want_444 != active_hevc_444;
+            || want_444 != active_hevc_444
+            || need_preset_upgrade;
         if (need_cfg_change && failed_reconfig != Some(desired_cfg)) || need_bitrate_reconfig {
             let was_bitrate_only = need_bitrate_reconfig && !need_cfg_change;
             need_bitrate_reconfig = false;
@@ -6583,6 +6591,7 @@ fn run_win_capture_encode_loop(
                 && want_codec == active_codec
                 && want_v2_color == active_v2_color
                 && want_444 == active_hevc_444
+                && !need_preset_upgrade
                 && !was_bitrate_only;
             if resolution_only_change
                 && vram_worker

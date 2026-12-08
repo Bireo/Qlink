@@ -842,7 +842,10 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             emit_state(&task_cb, QLINK_STATE_CONNECTED, &connected_route_label, &target_device_id);
 
             let mut video_rx = session.take_video_rx();
-            let mut audio_rx = session.take_audio_rx().unwrap();
+            let Some(mut audio_rx) = session.take_audio_rx() else {
+                emit_state(&task_cb, QLINK_STATE_ERROR, "", "audio channel unavailable");
+                continue;
+            };
             let mut ctrl_rx = session.take_control_rx();
             let session = Arc::new(session);
 
@@ -1346,7 +1349,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 reconnect_attempts = 0;
                             }
                             let rtt_ms = session.conn.rtt().as_secs_f32() * 1000.0;
-                            let fps = frames as f32 / secs;
+                            let raw_fps = frames as f32 / secs;
                             let kbps = (bytes as f32 * 8.0) / (secs * 1000.0);
                             let qpath = session.conn.stats().path;
                             let _ = qpath.lost_packets.saturating_sub(prev_lost_pkts);
@@ -1354,6 +1357,18 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             prev_lost_pkts = qpath.lost_packets;
                             prev_sent_pkts = qpath.sent_packets;
                             let nm = session.net_metrics();
+                            // Smooth HUD FPS using the 1.0s sliding window `nm.present_fps` when active
+                            // (bounded by `active_fps + 5`), eliminating 0.5s 5G burst whipsaw (`2 <-> 124fps`)!
+                            let fps_cap = if last_active_fps > 0 {
+                                (last_active_fps + 5) as f32
+                            } else {
+                                144.0
+                            };
+                            let fps = if nm.present_fps > 0 && frames > 0 {
+                                (nm.present_fps as f32).min(fps_cap)
+                            } else {
+                                raw_fps.min(fps_cap)
+                            };
                             // Use TRUE Host->Viewer downlink shard loss instead of Viewer's tiny uplink ACK stream.
                             let loss_pct = nm.transport_loss_percent;
                             let lat = session
@@ -4277,7 +4292,7 @@ pub unsafe extern "C" fn qlink_client_pty_open(
         .unwrap_or_else(|| "mobile-main".into());
 
     // Close any prior PTY session
-    if let Some(old) = client.active_pty.lock().unwrap().take() {
+    if let Some(old) = client.active_pty.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = old.tx.try_send(PtyOutbound::Close);
         old.task.abort();
     }
@@ -4420,7 +4435,7 @@ pub unsafe extern "C" fn qlink_client_pty_open(
         }
     });
 
-    *client.active_pty.lock().unwrap() = Some(ActivePtySession { tx, task });
+    *client.active_pty.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActivePtySession { tx, task });
     0
 }
 
@@ -4436,7 +4451,7 @@ pub unsafe extern "C" fn qlink_client_pty_write(
         return -2;
     };
     let client = &*client;
-    if let Some(pty) = client.active_pty.lock().unwrap().as_ref() {
+    if let Some(pty) = client.active_pty.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         if pty.tx.try_send(PtyOutbound::Write(data.into_bytes())).is_ok() {
             return 0;
         }
@@ -4454,7 +4469,7 @@ pub unsafe extern "C" fn qlink_client_pty_resize(
         return -1;
     }
     let client = &*client;
-    if let Some(pty) = client.active_pty.lock().unwrap().as_ref() {
+    if let Some(pty) = client.active_pty.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         if pty
             .tx
             .try_send(PtyOutbound::Resize(cols.clamp(40, 240), rows.clamp(12, 80)))
@@ -4472,7 +4487,7 @@ pub unsafe extern "C" fn qlink_client_pty_close(client: *mut QlinkClient) {
         return;
     }
     let client = &*client;
-    if let Some(pty) = client.active_pty.lock().unwrap().take() {
+    if let Some(pty) = client.active_pty.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = pty.tx.try_send(PtyOutbound::Close);
         pty.task.abort();
     }
@@ -4522,7 +4537,7 @@ pub unsafe extern "C" fn qlink_client_port_forward_start(
         Ok(handle) => {
             let bound_port = handle.local_addr().port();
             let info = format!("127.0.0.1:{} -> {}", bound_port, handle.remote_target());
-            client.port_forwards.lock().unwrap().insert(bound_port, handle);
+            client.port_forwards.lock().unwrap_or_else(|e| e.into_inner()).insert(bound_port, handle);
             write_c_buf(out_buf, out_cap, &info);
             bound_port as i32
         }
@@ -4542,7 +4557,7 @@ pub unsafe extern "C" fn qlink_client_port_forward_stop(
         return -1;
     }
     let client = &*client;
-    if let Some(handle) = client.port_forwards.lock().unwrap().remove(&local_port) {
+    if let Some(handle) = client.port_forwards.lock().unwrap_or_else(|e| e.into_inner()).remove(&local_port) {
         handle.stop();
         return 0;
     }
@@ -4772,6 +4787,7 @@ mod tests {
 
         unsafe {
             assert_eq!(qlink_client_init_dev_log(std::ptr::null_mut(), c_dir.as_ptr(), c_plat.as_ptr(), true), 0);
+            assert_eq!(qlink_client_set_stage7_capture(true, false), 0);
             qlink_net::wire_tap::record_wire_packet(
                 qlink_net::wire_tap::DIR_TX,
                 qlink_net::wire_tap::TRANSPORT_UDP_DIRECT,

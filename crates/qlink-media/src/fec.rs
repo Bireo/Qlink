@@ -8,7 +8,7 @@
 
 use bytes::Bytes;
 use qlink_proto::media::{NackShardsDatagram, VideoShardHeader, FLAG_KEYFRAME, FLAG_NEW_FRAME};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Max payload per shard (even number; + 22-byte header = 1122 bytes, safely below 1200-byte QUIC MTU
@@ -365,6 +365,9 @@ pub struct FecOutput {
     pub completed: Vec<ReconstructedFrame>,
     pub dropped_frames: u32,
     pub fec_recovered_shards: u32,
+    /// Out-of-order original data shards that arrived shortly AFTER a frame already finished
+    /// via RS parity (pure UDP reordering, NOT packet loss — deducted from loss telemetry!).
+    pub reordered_late_shards: u32,
     pub need_idr: bool,
     /// Phase 2.1: Time-budget gated selective shard NACK datagrams (`0x24`, 14 bytes each).
     pub nack_requests: Vec<NackShardsDatagram>,
@@ -412,6 +415,9 @@ pub struct FecDecoder {
     /// Receive-side 1s sliding-window NACK emission limiter (aligned with Stage 0 / QLK-050 cap).
     nack_win_start: Option<Instant>,
     nack_win_shards: usize,
+    /// Recently FEC-reconstructed frames `(frame_id, missing_data_mask_lo128, completed_at)` used to
+    /// distinguish 5G UDP reordering (late original data shard arriving within 250ms) from true loss.
+    recent_fec_completed: VecDeque<(u32, u128, Instant)>,
 }
 
 impl Default for FecDecoder {
@@ -434,6 +440,7 @@ impl FecDecoder {
             jitter_ms: 0.0,
             nack_win_start: None,
             nack_win_shards: 0,
+            recent_fec_completed: VecDeque::with_capacity(64),
         }
     }
 
@@ -714,9 +721,27 @@ impl FecDecoder {
             return out;
         }
         // Ignore frames we already delivered or superseded (u32 wrap-safe half-range comparison).
+        // If an original data shard arrives shortly after FEC early-reconstruction, credit it as
+        // pure UDP reordering (`reordered_late_shards`) so 5G jitter never inflates loss by 2x!
         if let Some(last) = self.last_completed_frame {
             let delta = hdr.frame_id.wrapping_sub(last);
             if delta == 0 || delta >= 0x8000_0000 {
+                if idx < k && idx < 128 {
+                    let bit = 1u128 << idx;
+                    if let Some((_, mask, done_at)) = self
+                        .recent_fec_completed
+                        .iter_mut()
+                        .rev()
+                        .find(|(fid, _, _)| *fid == hdr.frame_id)
+                    {
+                        if (*mask & bit) != 0
+                            && now.saturating_duration_since(*done_at) <= Duration::from_millis(250)
+                        {
+                            *mask &= !bit;
+                            out.reordered_late_shards += 1;
+                        }
+                    }
+                }
                 return out;
             }
         }
@@ -809,8 +834,23 @@ impl FecDecoder {
         }
         if total_received >= k {
             let assembly = self.pending.remove(&hdr.frame_id).unwrap();
+            let mut missing_mask: u128 = 0;
+            if assembly.data.len() < k {
+                for di in 0..k.min(128) {
+                    if !assembly.data.contains_key(&di) {
+                        missing_mask |= 1u128 << di;
+                    }
+                }
+            }
             if let Some((frame, recovered_shards)) = Self::finish(assembly, now) {
                 out.fec_recovered_shards += recovered_shards;
+                if recovered_shards > 0 && missing_mask != 0 {
+                    while self.recent_fec_completed.len() >= 64 {
+                        self.recent_fec_completed.pop_front();
+                    }
+                    self.recent_fec_completed
+                        .push_back((frame.frame_id, missing_mask, now));
+                }
 
                 if frame.keyframe {
                     // A completed keyframe resets the decode chain cleanly: immediately evict all older pending/deferred frames.
@@ -1642,5 +1682,33 @@ mod tests {
             "high-RTT WAN keyframe expire must scale past 520ms, got {:?}",
             dec.keyframe_expire_limit()
         );
+    }
+
+    #[test]
+    fn reordered_late_data_shard_offsets_false_fec_loss_credit() {
+        let mut dec = FecDecoder::new();
+        let t0 = Instant::now();
+        let payload = vec![0x5Au8; 2000]; // k=2, m=1
+        let meta = FrameMeta {
+            codec: 2,
+            display_index: 0,
+            frame_id: 1,
+            rtp_ts_90k: 90_000,
+            keyframe: true,
+            new_frame: true,
+        };
+        let shards = encode_frame_v2(&payload, meta, FrameTelemetryV2::default(), 0.25).unwrap();
+        assert!(shards.len() >= 3);
+        // Arrive in 5G reordered order: data[0], parity[0], then 2ms later data[1] (ZERO packet loss!)
+        let o0 = dec.push_datagram(shards[0].clone(), t0);
+        assert!(o0.completed.is_empty());
+        let o1 = dec.push_datagram(shards[2].clone(), t0 + Duration::from_millis(1));
+        assert_eq!(o1.completed.len(), 1);
+        assert_eq!(o1.fec_recovered_shards, 1);
+        let o2 = dec.push_datagram(shards[1].clone(), t0 + Duration::from_millis(3));
+        assert_eq!(o2.reordered_late_shards, 1, "late data shard within 250ms must cancel false FEC loss");
+        // Duplicate of same late shard must NOT double-credit
+        let o3 = dec.push_datagram(shards[1].clone(), t0 + Duration::from_millis(4));
+        assert_eq!(o3.reordered_late_shards, 0);
     }
 }

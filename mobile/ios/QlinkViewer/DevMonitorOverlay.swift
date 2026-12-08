@@ -15,7 +15,7 @@ struct DevMonitorOverlay: View {
     let hubHttp: String
     let token: String
     let deviceId: String
-    let bridge: QlinkBridge
+    @ObservedObject var bridge: QlinkBridge
     let onToast: (String) -> Void
 
     @State private var open = false
@@ -44,15 +44,22 @@ struct DevMonitorOverlay: View {
     var body: some View {
         if DevTelemetry.isDevChannel {
             GeometryReader { geo in
-                let fps = (snapDict?["fps"] as? NSNumber)?.doubleValue ?? 0
-                let rtt = (snapDict?["rtt_ms"] as? NSNumber)?.doubleValue ?? 0
+                let liveFps = Double(bridge.telemetry.fps)
+                let liveRtt = Double(bridge.telemetry.rttMs)
+                let snapFps = (snapDict?["fps"] as? NSNumber)?.doubleValue ?? 0
+                let snapRtt = (snapDict?["rtt_ms"] as? NSNumber)?.doubleValue ?? 0
+                let fps = bridge.isConnected && liveFps > 0.5 ? liveFps : snapFps
+                let rtt = bridge.isConnected && liveRtt > 0.5 ? liveRtt : snapRtt
+                let dotColor: Color = (errorCount > 0 || rtt >= 120)
+                    ? Color.red
+                    : (rtt >= 60 ? Color.orange : Color.green)
 
                 Button {
                     open = true
                 } label: {
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(errorCount > 0 ? Color.red : Color.green)
+                            .fill(dotColor)
                             .frame(width: 7, height: 7)
                         Text("DEV")
                             .font(.system(size: 11, weight: .bold, design: .monospaced))
@@ -165,10 +172,16 @@ struct DevMonitorOverlay: View {
                 let dur = (e["duration_ms"] as? NSNumber)?.uint64Value ?? 0
                 let tag = (e["tag"] as? String) ?? ""
                 var dataStr = ""
-                if let d = e["data"],
-                   let jb = try? JSONSerialization.data(withJSONObject: d),
-                   let s = String(data: jb, encoding: .utf8) {
-                    dataStr = String(s.prefix(220))
+                if let d = e["data"], !(d is NSNull) {
+                    if JSONSerialization.isValidJSONObject(d),
+                       let jb = try? JSONSerialization.data(withJSONObject: d),
+                       let s = String(data: jb, encoding: .utf8) {
+                        dataStr = String(s.prefix(220))
+                    } else if let s = d as? String {
+                        dataStr = String(s.prefix(220))
+                    } else {
+                        dataStr = String(String(describing: d).prefix(220))
+                    }
                 }
                 incoming.append(IOSDevEventRow(id: seq, level: lvl, domain: dom, action: act, outcome: out, durationMs: dur, tag: tag, dataSummary: dataStr))
             }

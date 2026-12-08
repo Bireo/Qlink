@@ -11,6 +11,7 @@ final class LowLatencyAudioEngine {
     private let stateLock = NSLock()
     private var format: AVAudioFormat?
     private var nodeAttached = false
+    private var needsReconnect = true
     private var started = false
     private var pendingBuffers: Int = 0
     private var maxPendingBuffers: Int = 24
@@ -37,9 +38,17 @@ final class LowLatencyAudioEngine {
                         self.engine.pause()
                     }
                 } else if type == .ended, self.started {
-                    try? AVAudioSession.sharedInstance().setActive(true)
-                    if (try? self.engine.start()) != nil || self.engine.isRunning {
-                        self.player.play()
+                    if self.nodeAttached && !self.needsReconnect && self.format != nil && self.player.engine === self.engine {
+                        try? AVAudioSession.sharedInstance().setActive(true)
+                        if (try? self.engine.start()) != nil && self.engine.isRunning {
+                            self.player.play()
+                        } else {
+                            self.started = false
+                            self.needsReconnect = true
+                        }
+                    } else {
+                        self.started = false
+                        self.needsReconnect = true
                     }
                 }
             }
@@ -51,10 +60,15 @@ final class LowLatencyAudioEngine {
         ) { [weak self] _ in
             guard let self else { return }
             self.audioQueue.async {
-                guard self.started else { return }
+                // CoreAudio invalidates internal graph connections on configuration change
+                // (Bluetooth / Screen Recording / Mic toggle / PiP). Force full reconnect on next
+                // writePcm so player.play() NEVER throws Obj-C NSInternalInconsistencyException!
                 self.player.stop()
                 self.engine.stop()
+                self.engine.reset()
+                self.format = nil
                 self.started = false
+                self.needsReconnect = true
             }
         }
         routeChangeObserver = NotificationCenter.default.addObserver(
@@ -66,9 +80,17 @@ final class LowLatencyAudioEngine {
             self.audioQueue.async {
                 guard self.started else { return }
                 if !self.engine.isRunning {
-                    try? AVAudioSession.sharedInstance().setActive(true)
-                    if (try? self.engine.start()) != nil {
-                        self.player.play()
+                    if self.nodeAttached && !self.needsReconnect && self.format != nil && self.player.engine === self.engine {
+                        try? AVAudioSession.sharedInstance().setActive(true)
+                        if (try? self.engine.start()) != nil && self.engine.isRunning {
+                            self.player.play()
+                        } else {
+                            self.started = false
+                            self.needsReconnect = true
+                        }
+                    } else {
+                        self.started = false
+                        self.needsReconnect = true
                     }
                 }
             }
@@ -85,6 +107,8 @@ final class LowLatencyAudioEngine {
         if let obs = routeChangeObserver {
             NotificationCenter.default.removeObserver(obs)
         }
+        player.stop()
+        engine.stop()
     }
 
     /// Resets engine & generation immediately when starting a new connection or reconnecting,
@@ -145,10 +169,10 @@ final class LowLatencyAudioEngine {
             let chCount = max(1, min(2, Int(channels)))
             let wantSr = Double(sampleRate)
             let wantCh = AVAudioChannelCount(chCount)
-            if !self.started || self.format?.sampleRate != wantSr || self.format?.channelCount != wantCh {
+            if !self.started || self.needsReconnect || self.format?.sampleRate != wantSr || self.format?.channelCount != wantCh {
                 self.setupLocked(sampleRate: wantSr, channels: wantCh)
             }
-            guard self.started, let fmt = self.format else {
+            guard self.started, !self.needsReconnect, self.nodeAttached, self.player.engine === self.engine, let fmt = self.format else {
                 self.decrementPending(expectedGen: enqueueGen)
                 return
             }
@@ -175,7 +199,9 @@ final class LowLatencyAudioEngine {
             if !self.engine.isRunning {
                 try? self.engine.start()
             }
-            guard self.engine.isRunning else {
+            guard self.engine.isRunning && self.nodeAttached && !self.needsReconnect && self.player.engine === self.engine else {
+                self.started = false
+                self.needsReconnect = true
                 self.decrementPending(expectedGen: enqueueGen)
                 return
             }
@@ -209,17 +235,29 @@ final class LowLatencyAudioEngine {
             engine.attach(player)
             nodeAttached = true
         }
-        if format?.sampleRate != fmt.sampleRate || format?.channelCount != fmt.channelCount {
+        if needsReconnect || format?.sampleRate != fmt.sampleRate || format?.channelCount != fmt.channelCount {
+            player.stop()
+            if engine.isRunning {
+                engine.stop()
+            }
             engine.disconnectNodeOutput(player)
             engine.connect(player, to: engine.mainMixerNode, format: fmt)
             format = fmt
         }
         do {
+            engine.prepare()
             try engine.start()
+            guard engine.isRunning else {
+                started = false
+                needsReconnect = true
+                return
+            }
             player.play()
             started = true
+            needsReconnect = false
         } catch {
             started = false
+            needsReconnect = true
         }
     }
 

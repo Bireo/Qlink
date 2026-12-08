@@ -127,6 +127,7 @@ enum DevTelemetry {
         if !isDevChannel && level != "ERROR" { return }
         var jsonStr = ""
         if let data, !data.isEmpty,
+           JSONSerialization.isValidJSONObject(data),
            let raw = try? JSONSerialization.data(withJSONObject: data),
            let s = String(data: raw, encoding: .utf8) {
             jsonStr = String(s.prefix(3500))

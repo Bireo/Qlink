@@ -1136,6 +1136,7 @@ impl ViewerSession {
             let mut got_first_keyframe = false;
             let mut rx_pkts: u32 = 0;
             let mut fec_rec: u32 = 0;
+            let mut reordered_late: u32 = 0;
             // Strictly separated 3-domain telemetry counters (never mix local drops into network loss):
             let mut net_dropped_frames: u32 = 0;
             let mut local_dropped_frames: u32 = 0;
@@ -1314,6 +1315,7 @@ impl ViewerSession {
                             let _ = dg_conn.send_datagram(nack.encode());
                         }
                         fec_rec = fec_rec.saturating_add(out.fec_recovered_shards);
+                        reordered_late = reordered_late.saturating_add(out.reordered_late_shards);
                         net_dropped_frames = net_dropped_frames.saturating_add(out.dropped_frames);
                         if out.need_idr && last_idr_req.elapsed() >= idr_cooldown(&dg_conn) {
                             last_idr_req = Instant::now();
@@ -1560,9 +1562,11 @@ impl ViewerSession {
                             prev_lost_pkts = qpath.lost_packets;
                             prev_sent_pkts = qpath.sent_packets;
                             // Measure TRUE Host->Viewer downlink shard & frame loss over a 1.0s sliding
-                            // window (5 x 200ms) so a single unrecovered frame at 60fps reports ~1.7%
-                            // instead of a fake 16.7% spike, and `present_fps` never quantizes to 65/70!
-                            let est_lost_shards = fec_rec.saturating_add(net_dropped_frames.saturating_mul(8));
+                            // window (5 x 200ms): deduct pure UDP-reordered late data shards that arrived
+                            // after early RS parity reconstruction so 5G reordering never inflates loss 2x!
+                            let true_fec_lost = fec_rec.saturating_sub(reordered_late);
+                            let est_lost_shards =
+                                true_fec_lost.saturating_add(net_dropped_frames.saturating_mul(4));
                             if win_1s.len() >= 5 {
                                 win_1s.pop_front();
                             }
@@ -1658,6 +1662,7 @@ impl ViewerSession {
                             });
                             rx_pkts = 0;
                             fec_rec = 0;
+                            reordered_late = 0;
                             net_dropped_frames = 0;
                             local_dropped_frames = 0;
                             frames_in_window = 0;

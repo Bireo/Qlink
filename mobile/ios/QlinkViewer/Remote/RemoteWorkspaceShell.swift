@@ -367,14 +367,18 @@ struct IOSRemoteWorkspaceShell: View {
     private func startPiP() {
         pipManager.onStateChanged = { active in
             store.isPipMode = active
+            videoController.allowBackgroundDecode = active
         }
         pipManager.onError = { msg in
+            videoController.allowBackgroundDecode = false
             store.showTransientToast(msg)
         }
+        videoController.allowBackgroundDecode = true
         pipManager.start(displayLayer: videoController.displayLayer)
     }
 
     private func stopPiP() {
+        videoController.allowBackgroundDecode = false
         pipManager.stop()
         videoController.recoverAfterInterruption()
         bridge.requestIdr()
@@ -674,6 +678,9 @@ struct IOSRemoteWorkspaceShell: View {
                                     store.showDrawer = false
                                     drawerExpanded = false
                                     drawerDragOffset = 0
+                                    if store.autoHideToolbar != .never {
+                                        store.toolbarCollapsed = true
+                                    }
                                 }
                                 bumpUiActivity()
                             } else {
@@ -863,6 +870,9 @@ struct IOSRemoteWorkspaceShell: View {
                                     withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
                                         store.showDrawer = false
                                         drawerExpanded = false
+                                        if store.autoHideToolbar != .never {
+                                            store.toolbarCollapsed = true
+                                        }
                                     }
                                     bumpUiActivity()
                                 }

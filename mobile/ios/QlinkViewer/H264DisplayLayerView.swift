@@ -41,7 +41,25 @@ final class H264DisplayLayerController {
     private var lastFrameWallTime: CFAbsoluteTime = 0
     private var idlePauseWorkItem: DispatchWorkItem?
     private var emaFrameInterval: Double = 1.0 / 60.0
+    private var lockedEstFps: Double = 60.0
+    private var isInBackground: Bool = false
+    private var _allowBackgroundDecode: Bool = false
     private var lastDisplayRateUpdate: CFAbsoluteTime = 0
+
+    /// Enables VideoToolbox decoding while backgrounded ONLY during active Picture-in-Picture.
+    var allowBackgroundDecode: Bool {
+        get {
+            stateLock.lock()
+            let v = _allowBackgroundDecode
+            stateLock.unlock()
+            return v
+        }
+        set {
+            stateLock.lock()
+            _allowBackgroundDecode = newValue
+            stateLock.unlock()
+        }
+    }
 
     /// Current decoded video aspect ratio (width / height) for accurate zoomed coordinate mapping.
     var videoAspect: CGFloat {
@@ -72,10 +90,11 @@ final class H264DisplayLayerController {
             queue: nil
         ) { [weak self] _ in
             guard let self else { return }
-            self.recoverAfterInterruption()
             self.stateLock.lock()
+            self.isInBackground = false
             let want = self.proMotionWanted
             self.stateLock.unlock()
+            self.recoverAfterInterruption()
             if want {
                 self.setProMotionActive(true)
             }
@@ -85,7 +104,17 @@ final class H264DisplayLayerController {
             object: nil,
             queue: nil
         ) { [weak self] _ in
-            self?.setProMotionActive(false)
+            guard let self else { return }
+            self.stateLock.lock()
+            let pipAllowed = self._allowBackgroundDecode
+            if !pipAllowed {
+                self.isInBackground = true
+                self.generation &+= 1
+                self.pendingUnits.removeAll(keepingCapacity: true)
+                self.admissionNeedsKeyframe = true
+            }
+            self.stateLock.unlock()
+            self.setProMotionActive(false)
         }
     }
 
@@ -216,18 +245,25 @@ final class H264DisplayLayerController {
     }
 
     /// Parses H.264/HEVC Annex-B NALUs -> extracts VPS/SPS/PPS -> converts slices to 4-byte AVCC/HVCC -> enqueues to displayLayer.
-    /// Smooth 6-slot queue absorbs normal 5G TTI microbursts (2-5 frames) with ZERO frame drops and ZERO IDR storms!
+    /// FPS-aware bounded queue (~160ms, 10..24 slots) absorbs 5G TTI microbursts even at 120-144fps
+    /// with ZERO premature P-frame chain drops and ZERO spurious IDR freeze storms!
     func enqueueAnnexB(_ annexB: Data, keyframe: Bool, rtpTs90k: UInt32, codec: UInt8 = 1) {
         guard !annexB.isEmpty else { return }
         // Trust Rust `ReconstructedFrame.keyframe` directly (eliminates duplicate O(N) byte-by-byte Annex-B scan on every P-frame!).
         let independent = keyframe
         stateLock.lock()
+        if isInBackground && !_allowBackgroundDecode {
+            // Never enqueue into VideoToolbox while backgrounded without PiP (prevents iOS decoder crash/hang).
+            stateLock.unlock()
+            return
+        }
+        let maxPending = max(10, min(24, Int(ceil(lockedEstFps * 0.16))))
         if independent {
             generation &+= 1
             pendingUnits.removeAll(keepingCapacity: true)
             admissionNeedsKeyframe = false
             recoveryRequested = false
-        } else if admissionNeedsKeyframe || pendingUnits.count >= 6 {
+        } else if admissionNeedsKeyframe || pendingUnits.count >= maxPending {
             if !admissionNeedsKeyframe {
                 generation &+= 1
                 pendingUnits.removeAll(keepingCapacity: true)
@@ -326,7 +362,7 @@ final class H264DisplayLayerController {
         // so silent VideoToolbox HEVC stalls ALWAYS fall back to H.264 after 1.2s!
         if isHevc && !hevcFallbackSent {
             let failedNow = (displayLayer.status == .failed)
-            let timedOut = (!hevcDecodeConfirmed && firstHevcIdrAt != nil && Date().timeIntervalSince(firstHevcIdrAt!) >= 1.2)
+            let timedOut = (!hevcDecodeConfirmed && (firstHevcIdrAt.map { Date().timeIntervalSince($0) >= 1.2 } ?? false))
             if failedNow && hevcDecodeConfirmed {
                 let now = Date()
                 if now.timeIntervalSince(hevcLayerFailWindowStart) > 5.0 {
@@ -577,6 +613,7 @@ final class H264DisplayLayerController {
         lastPresentAt = afterEnqueue
         stateLock.lock()
         lastFrameWallTime = afterEnqueue
+        lockedEstFps = Double(liveFps)
         stateLock.unlock()
         onDecodePresent?(decMs, handoffMs + vsyncHalfMs * 0.5)
         if isIdr {

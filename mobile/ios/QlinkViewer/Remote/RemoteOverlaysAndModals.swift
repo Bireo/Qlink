@@ -33,10 +33,10 @@ struct IOSRemoteNetworkHudView: View {
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
-                .background(relayWarn ? Color(red: 0.24, green: 0.11, blue: 0.04).opacity(0.86) : Color.black.opacity(0.68), in: Capsule())
+                .background(relayWarn ? Color(red: 0.24, green: 0.11, blue: 0.04).opacity(0.86) : Color.black.opacity(0.74), in: Capsule())
                 .overlay(
                     Capsule()
-                        .strokeBorder(relayWarn ? Color(red: 1.0, green: 0.72, blue: 0.0).opacity(0.85) : Color.clear, lineWidth: 1.0)
+                        .strokeBorder(relayWarn ? Color(red: 1.0, green: 0.72, blue: 0.0).opacity(0.85) : Color.white.opacity(0.20), lineWidth: relayWarn ? 1.0 : 0.7)
                 )
             } else {
                 let kbpsStr = t.kbps >= 1000
@@ -297,6 +297,15 @@ struct IOSFloatingMouseOrbsView: View {
     @State private var rightDown = false
     @State private var wheelThumbOffset: CGFloat = 0
     @State private var lastWheelEmitY: CGFloat = 0
+    @State private var idleFaded = false
+    @State private var lastInteractTick: Int = 0
+
+    private func touchActivity() {
+        if idleFaded {
+            withAnimation(.easeOut(duration: 0.14)) { idleFaded = false }
+        }
+        lastInteractTick &+= 1
+    }
 
     private func releaseAllIfHeld() {
         if leftDown { leftDown = false; onButton(1, false) }
@@ -307,28 +316,65 @@ struct IOSFloatingMouseOrbsView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                // Lower-right group: Compact Middle button + Slim draggable scroll slider
-                HStack(spacing: 10) {
-                    mouseCircleButton(zone: .middle, btn: 3, size: 40, pressed: $midDown)
+                // Right group: vertically separated Middle click (top) + Scroll slider (below)
+                // so thumb scrolling NEVER grazes middle-click and triggers Windows ⊕ autoscroll!
+                VStack(spacing: 16) {
+                    middleClickButton(size: 36)
                     scrollSliderTrack
                 }
                 .position(
-                    x: geo.size.width - 56,
-                    y: isLandscape ? geo.size.height * 0.56 : geo.size.height * 0.68
+                    x: geo.size.width - 30,
+                    y: isLandscape ? geo.size.height * 0.54 : geo.size.height * 0.64
                 )
 
-                // Bottom-center group: Compact Left button + Right button
+                // Bottom-center group: Compact Left + Right buttons positioned near bottom edge
+                // with idle auto-fade so video subtitles & IDE inputs stay readable.
                 HStack(spacing: 42) {
-                    mouseCircleButton(zone: .left, btn: 1, size: 40, pressed: $leftDown)
-                    mouseCircleButton(zone: .right, btn: 2, size: 40, pressed: $rightDown)
+                    mouseCircleButton(zone: .left, btn: 1, size: isLandscape ? 36 : 40, pressed: $leftDown)
+                    mouseCircleButton(zone: .right, btn: 2, size: isLandscape ? 36 : 40, pressed: $rightDown)
                 }
                 .position(
                     x: isLandscape ? geo.size.width * 0.62 : geo.size.width * 0.48,
-                    y: isLandscape ? geo.size.height - 42 : geo.size.height * 0.84
+                    y: isLandscape ? geo.size.height - 26 : geo.size.height * 0.84
                 )
             }
+            .opacity(idleFaded ? 0.36 : 0.94)
+        }
+        .task(id: lastInteractTick) {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled && !leftDown && !midDown && !rightDown else { return }
+            withAnimation(.easeOut(duration: 0.35)) { idleFaded = true }
         }
         .onDisappear { releaseAllIfHeld() }
+    }
+
+    /// Deliberate-tap middle click button: avoids accidental 0ms stray drags firing WM_MBUTTONDOWN
+    /// and trapping the user in Windows/Electron 4-way ⊕ autoscroll mode.
+    private func middleClickButton(size: CGFloat) -> some View {
+        ZStack {
+            Circle()
+                .fill(midDown ? Color(white: 0.28).opacity(0.88) : Color(white: 0.14).opacity(0.76))
+                .overlay(
+                    Circle().strokeBorder(
+                        midDown ? RemotePalette.primaryBlue.opacity(0.75) : Color.white.opacity(0.14),
+                        lineWidth: 0.9
+                    )
+                )
+            UuMouseButtonIcon(zone: .middle, size: size * 0.52)
+        }
+        .frame(width: size, height: size)
+        .scaleEffect(midDown ? 0.94 : 1.0)
+        .contentShape(Circle())
+        .onTapGesture {
+            touchActivity()
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            midDown = true
+            onButton(3, true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
+                midDown = false
+                onButton(3, false)
+            }
+        }
     }
 
     private var scrollSliderTrack: some View {
@@ -341,7 +387,7 @@ struct IOSFloatingMouseOrbsView: View {
                 .fill(Color(white: 0.14).opacity(0.80))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.7)
+                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.7)
                 )
                 .frame(width: 28, height: trackH)
 
@@ -361,10 +407,12 @@ struct IOSFloatingMouseOrbsView: View {
             .background(Color(white: 0.86), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             .offset(y: wheelThumbOffset)
         }
+        .padding(.horizontal, 6)
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { val in
+                    touchActivity()
                     let clamped = min(maxTravel, max(-maxTravel, val.translation.height))
                     wheelThumbOffset = clamped
                     let delta = val.translation.height - lastWheelEmitY
@@ -388,7 +436,7 @@ struct IOSFloatingMouseOrbsView: View {
                 .fill(pressed.wrappedValue ? Color(white: 0.28).opacity(0.88) : Color(white: 0.14).opacity(0.76))
                 .overlay(
                     Circle().strokeBorder(
-                        pressed.wrappedValue ? RemotePalette.primaryBlue.opacity(0.75) : Color.white.opacity(0.12),
+                        pressed.wrappedValue ? RemotePalette.primaryBlue.opacity(0.75) : Color.white.opacity(0.14),
                         lineWidth: 0.9
                     )
                 )
@@ -400,6 +448,7 @@ struct IOSFloatingMouseOrbsView: View {
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { _ in
+                    touchActivity()
                     if !pressed.wrappedValue {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         pressed.wrappedValue = true

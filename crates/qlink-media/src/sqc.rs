@@ -661,11 +661,15 @@ impl NetSqc {
             };
         }
 
-        // 2. Single-frame deadzone OR 100% FEC-absorbed ambient random loss (<6% on 5G/WAN, 0 unrec, flat RTT):
-        //    Prevents real 5G/WAN links with 2-6% ambient shard loss from resetting clean_windows every
-        //    second and getting permanently stuck at low bitrate after a transient bottleneck clears!
+        // 2. Single-frame deadzone OR 100% FEC-absorbed ambient random loss (0 unrec, flat RTT):
+        //    Prevents real 5G/WAN links with 4-10% ambient wireless shard loss (100% absorbed by FEC
+        //    with flat queue delay) from resetting `clean_windows` every second and stalling ramp-up!
         let max_absorbed_loss = if self.weaknet_adapt {
-            6.0
+            if rtt_delta < 18.0 && self.rtt_q_ewma < 18.0 {
+                10.0
+            } else {
+                6.0
+            }
         } else {
             2.5
         };
@@ -1580,5 +1584,30 @@ mod tests {
         assert!(uhd >= 16_000, "flat-RTT manual UHD must not stay trapped at 3M; got {uhd}");
         let orig = sqc.sync_manual_bitrate_respecting_congestion(35_000, false);
         assert!(orig >= 22_000, "flat-RTT manual Original must break out cleanly; got {orig}");
+    }
+
+    #[test]
+    fn flat_rtt_5g_with_8pct_fec_absorbed_random_loss_ramps_up_smoothly() {
+        let mut sqc = NetSqc::new(SqcRouteKind::DirectP2p, 2_400, crate::tuning::TuningProfile::default());
+        let t0 = Instant::now();
+        for i in 1..=14 {
+            let cur = sqc.current_budget_kbps();
+            let _ = sqc.on_telemetry(
+                TelemetrySampleV2 {
+                    transport_loss_pct: 8.5,
+                    fec_unrec_frames: 0,
+                    local_drop_frames: 0,
+                    rtt_ms: 80.0,
+                    actual_bitrate_kbps: cur.saturating_mul(9) / 10,
+                    bitrate_ceiling_kbps: 22_000,
+                },
+                t0 + Duration::from_secs(i),
+            );
+        }
+        assert!(
+            sqc.current_budget_kbps() > 3_500,
+            "100% FEC-absorbed 8.5% flat-RTT 5G random loss must ramp up; stuck at {}",
+            sqc.current_budget_kbps()
+        );
     }
 }
