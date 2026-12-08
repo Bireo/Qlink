@@ -822,29 +822,50 @@ impl NvencEncoder {
             std::env::var("QLINK_CONTENT_ADAPTIVE_ENC").as_deref(),
             Ok("0") | Ok("false") | Ok("FALSE")
         );
+        // Under constrained WAN bitrates or tight VBV, NVENC hardware `enableMaxQP` strictly
+        // overrides `averageBitRate`/`maxBitRate`/VBV and causes 3x-4.5x overshoot + 137-shard IDRs.
+        // Relax maxQP (up to 48-51) and suppress `max_i = max_qp - 4` / `lowDelayKeyFrameScale = 2`
+        // so NVENC obeys the real wire bitrate budget and keeps IDRs compact.
+        let low_br_constrained = clamped_kbps <= 4_500 || tight_vbv;
+        let eff_max_qp = if clamped_kbps <= 2_000 {
+            clamped_max_qp.max(51)
+        } else if low_br_constrained {
+            clamped_max_qp.max(48)
+        } else {
+            clamped_max_qp
+        };
         if adaptive {
             match next_hint {
                 crate::codec::EncoderContentHint::Static
                 | crate::codec::EncoderContentHint::OfficeText => {
-                    let min_i = clamped_min_qp.saturating_sub(2).max(4);
-                    let max_i = clamped_max_qp.saturating_sub(4).max(min_i);
+                    let min_i = if low_br_constrained {
+                        clamped_min_qp
+                    } else {
+                        clamped_min_qp.saturating_sub(2).max(4)
+                    };
+                    let max_i = if low_br_constrained {
+                        eff_max_qp
+                    } else {
+                        eff_max_qp.saturating_sub(4).max(min_i)
+                    };
                     st_guard
                         .enc_config
                         .rcParams
-                        .set_qp_bounds_split(clamped_min_qp, clamped_max_qp, min_i, max_i);
+                        .set_qp_bounds_split(clamped_min_qp, eff_max_qp, min_i, max_i);
                     st_guard
                         .enc_config
                         .rcParams
-                        .set_spatial_aq(self.spatial_aq_active, 8);
+                        .set_spatial_aq(self.spatial_aq_active, if low_br_constrained { 4 } else { 8 });
                     st_guard.enc_config.rcParams.set_temporal_aq(false);
-                    st_guard.enc_config.rcParams.lowDelayKeyFrameScale = 2;
+                    st_guard.enc_config.rcParams.lowDelayKeyFrameScale =
+                        if low_br_constrained { 1 } else { 2 };
                 }
                 crate::codec::EncoderContentHint::Motion => {
                     st_guard.enc_config.rcParams.set_qp_bounds_split(
                         clamped_min_qp,
-                        clamped_max_qp,
+                        eff_max_qp,
                         clamped_min_qp,
-                        clamped_max_qp,
+                        eff_max_qp,
                     );
                     st_guard
                         .enc_config
@@ -858,7 +879,7 @@ impl NvencEncoder {
             st_guard
                 .enc_config
                 .rcParams
-                .set_qp_bounds(clamped_min_qp, clamped_max_qp);
+                .set_qp_bounds(clamped_min_qp, eff_max_qp);
         }
         st_guard.enc_config.frameIntervalP = 1; // Always enforce zero B-frames!
         st_guard.init_params.frameRateNum = clamped_fps;

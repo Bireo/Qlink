@@ -270,12 +270,15 @@ impl PathMigrationController {
         } else {
             base_rescue_ms
         };
-        let s4_enabled = std::env::var("QLINK_S4_WEAKNET_ADAPT")
-            .map(|v| {
-                let t = v.trim();
-                t != "0" && !t.eq_ignore_ascii_case("false")
-            })
-            .unwrap_or(true);
+        static S4_WEAKNET_ADAPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let s4_enabled = *S4_WEAKNET_ADAPT.get_or_init(|| {
+            std::env::var("QLINK_S4_WEAKNET_ADAPT")
+                .map(|v| {
+                    let t = v.trim();
+                    t != "0" && !t.eq_ignore_ascii_case("false")
+                })
+                .unwrap_or(true)
+        });
         if s4_enabled && net_jitter_ms.is_finite() && net_jitter_ms >= 10.0 {
             let rtt_clean = if rtt_ms.is_finite() && rtt_ms > 0.0 {
                 rtt_ms

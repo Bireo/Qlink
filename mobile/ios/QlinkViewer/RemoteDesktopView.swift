@@ -50,6 +50,7 @@ struct RemoteDesktopView: View {
     /// Per-session only relay optimization (always defaults to false = Direct/P2P, auto-resets on exit!)
     @State private var sessionRelayBoost = false
     @State private var controlLeaseTask: Task<Void, Never>? = nil
+    @State private var sessionStartTask: Task<Void, Never>? = nil
     @State private var devicePollTask: Task<Void, Never>? = nil
     @State private var nudgingDeviceId: String? = nil
     @State private var boundSessionKey: String = ""
@@ -582,7 +583,8 @@ struct RemoteDesktopView: View {
         let ctrlId = bridge.localDeviceId
         let ctrlName = localDeviceDisplayName
 
-        Task {
+        sessionStartTask?.cancel()
+        sessionStartTask = Task {
             if !preserveAssistCode && !tok.isEmpty && !ctrlId.isEmpty {
                 let lease = await HubAccountClient.controlSession(
                     hubHttp: hub,
@@ -592,6 +594,7 @@ struct RemoteDesktopView: View {
                     controllerDeviceId: ctrlId,
                     controllerName: ctrlName
                 )
+                guard !Task.isCancelled else { return }
                 if lease?.busy == true {
                     let holder = lease?.controlled_by_name ?? "另一台设备"
                     showToast("设备正在被「\(holder)」控制中，可点击提醒对方")
@@ -599,6 +602,7 @@ struct RemoteDesktopView: View {
                     return
                 }
             }
+            guard !Task.isCancelled else { return }
 
             if forceRelayOverride == true && !allowPureRelay {
                 showToast("中转服务维护中，暂不可用")
@@ -638,14 +642,24 @@ struct RemoteDesktopView: View {
             // Only heartbeat while genuinely connected (never hold a stale lease after disconnect/error!).
             controlLeaseTask?.cancel()
             controlLeaseTask = Task {
-                var everConnected = false
+                var leaseHeld = false
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                     guard !Task.isCancelled, !tok.isEmpty, !ctrlId.isEmpty else { break }
                     let connectedNow = await MainActor.run { bridge.isConnected }
                     if connectedNow {
-                        everConnected = true
-                    } else if everConnected {
+                        if !leaseHeld {
+                            _ = await HubAccountClient.controlSession(
+                                hubHttp: hub,
+                                token: tok,
+                                targetDeviceId: targetId,
+                                action: "acquire",
+                                controllerDeviceId: ctrlId,
+                                controllerName: ctrlName
+                            )
+                            leaseHeld = true
+                        }
+                    } else if leaseHeld {
                         _ = await HubAccountClient.controlSession(
                             hubHttp: hub,
                             token: tok,
@@ -654,7 +668,8 @@ struct RemoteDesktopView: View {
                             controllerDeviceId: ctrlId,
                             controllerName: ctrlName
                         )
-                        break
+                        leaseHeld = false
+                        continue
                     } else {
                         continue
                     }
@@ -3526,7 +3541,8 @@ private struct IOSProfileTab: View {
                                     Text("自动").tag(0)
                                     Text("流畅").tag(1)
                                     Text("高清").tag(2)
-                                    Text("原画").tag(3)
+                                    Text("超清").tag(3)
+                                    Text("原画").tag(4)
                                 }
                                 .pickerStyle(.segmented)
 

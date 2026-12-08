@@ -84,7 +84,7 @@ pub struct HostPeer {
     _endpoint: quinn::Endpoint,
     _mux: MuxHandle,
     _ws_relay_guard: Option<SessionRouteGuard>,
-    _cf_relay: Option<CfRelayHandle>,
+    _cf_relay: Arc<Mutex<Option<CfRelayHandle>>>,
     control_tx: mpsc::Sender<ControlMessage>,
     control_rx: mpsc::Receiver<ControlMessage>,
     mic_rx: mpsc::Receiver<crate::viewer::AudioDatagram>,
@@ -1485,10 +1485,12 @@ async fn accept_peer_session(
             h.abort();
         }
         local_trickle_abort.abort();
-        if let Some(h) = host_cf_predial_handle.take() {
-            if matches!(&outcome, RaceOrAccept::EarlyConn(c) if unwrap_v4_mapped(c.remote_address()) != RELAY_VIRTUAL_PEER_V4)
-                || matches!(&outcome, RaceOrAccept::RaceDone(w) if w.route != RouteKind::RelayBackup)
-            {
+        if let Some(mut h) = host_cf_predial_handle.take() {
+            let needs_relay = matches!(&outcome, RaceOrAccept::EarlyConn(c) if unwrap_v4_mapped(c.remote_address()) == RELAY_VIRTUAL_PEER_V4)
+                || matches!(&outcome, RaceOrAccept::RaceDone(w) if w.route == RouteKind::RelayBackup);
+            if !needs_relay {
+                h.abort();
+            } else if tokio::time::timeout(Duration::from_millis(300), &mut h).await.is_err() {
                 h.abort();
             }
         }
@@ -2055,12 +2057,9 @@ async fn accept_peer_session(
                 });
             }
             if let Some(ControlPayload::SwitchPath(ref sw)) = msg.payload {
-                // Prefer the live NAT-mapped `known_direct` address observed from authenticated HMAC probes;
-                // fall back to `sw.peer_addr` only if no probe address was recorded yet.
-                let target_peer = ctrl_mux
-                    .alias_snapshot()
-                    .and_then(|a| a.known_direct)
-                    .or_else(|| sw.peer_addr.parse::<SocketAddr>().ok());
+                // Only switch to a live NAT-mapped `known_direct` address observed from authenticated
+                // HMAC probes; never fall back to `sw.peer_addr` (which may be Host's own candidate).
+                let target_peer = ctrl_mux.alias_snapshot().and_then(|a| a.known_direct);
                 if let Some(peer_addr) = target_peer {
                     let overlap = Duration::from_millis(sw.overlap_ms.clamp(50, 500) as u64);
                     let _ = ctrl_mux
@@ -2136,7 +2135,7 @@ async fn accept_peer_session(
         _endpoint: endpoint,
         _mux: mux_handle,
         _ws_relay_guard: ws_relay_guard,
-        _cf_relay: cf_relay_slot.lock().unwrap_or_else(|e| e.into_inner()).take(),
+        _cf_relay: cf_relay_slot,
         control_tx: out_tx,
         control_rx: in_rx,
         mic_rx,
@@ -2583,7 +2582,7 @@ async fn accept_direct_lan_connection(
         _endpoint: endpoint,
         _mux: mux_handle,
         _ws_relay_guard: None,
-        _cf_relay: None,
+        _cf_relay: Arc::new(Mutex::new(None)),
         control_tx: out_tx,
         control_rx: in_rx,
         mic_rx,

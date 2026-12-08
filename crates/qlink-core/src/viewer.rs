@@ -109,6 +109,7 @@ pub struct ViewerSession {
     latency: Arc<Mutex<SegmentedLatencyTracker>>,
     net_metrics: Arc<Mutex<ViewerNetMetrics>>,
     external_local_drops: Arc<AtomicU32>,
+    thermal_level: Arc<AtomicU32>,
     seq: AtomicU64,
     mouse_seq: AtomicU32,
     input_seq: AtomicU32,
@@ -618,11 +619,11 @@ impl ViewerSession {
         )
         .await?;
         let race_ms = race_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
-        if let Some(h) = cf_predial_handle.take() {
+        if let Some(mut h) = cf_predial_handle.take() {
             if won.route != RouteKind::RelayBackup {
                 h.abort();
-            } else {
-                let _ = tokio::time::timeout(Duration::from_millis(300), h).await;
+            } else if tokio::time::timeout(Duration::from_millis(300), &mut h).await.is_err() {
+                h.abort();
             }
         }
         let cf_relay_connected = cf_relay_connected_flag.load(Ordering::Acquire);
@@ -993,14 +994,13 @@ impl ViewerSession {
         let _ = ctrl_send.set_priority(0);
         let (out_tx, mut out_rx) = mpsc::channel::<ControlMessage>(256);
         let (in_tx, in_rx) = mpsc::channel::<ControlMessage>(128);
-        // Bounded keyframe-priority receiver queue (default 4 slots ~= 67ms @ 60fps, matching direct path):
-        // avoids 12+4+64 multi-stage queue stacking while absorbing 5G/Wi-Fi microbursts without false IDR storms.
-        // Rollback override: `QLINK_VIEWER_RX_QUEUE_CAP=12`.
+        // Bounded keyframe-priority receiver queue (default 24 slots > MAX_DEFERRED_BEHIND_KEYFRAME=20):
+        // prevents synchronous IDR+deferred P-frame flush from self-overflowing into WaitingForIdr.
         let rx_queue_cap = std::env::var("QLINK_VIEWER_RX_QUEUE_CAP")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .map(|v| v.clamp(2, 24))
-            .unwrap_or(4);
+            .map(|v| v.clamp(4, 32))
+            .unwrap_or(24);
         let (video_tx, video_rx) =
             qlink_media::pipeline::frame_queue::<ReconstructedFrame>(rx_queue_cap);
         let (audio_tx, audio_rx) = mpsc::channel::<AudioDatagram>(32);
@@ -1096,6 +1096,8 @@ impl ViewerSession {
         let dg_net_metrics = net_metrics.clone();
         let external_local_drops = Arc::new(AtomicU32::new(0));
         let dg_ext_local_drops = external_local_drops.clone();
+        let thermal_level = Arc::new(AtomicU32::new(0));
+        let dg_thermal_level = thermal_level.clone();
         tokio::spawn(async move {
             // File-transfer workers install no media pipeline: no FEC reassembly, no IDR
             // requests, no blackhole watchdog. Flush QUIC Stream 0 with a no-op ControlMessage
@@ -1476,6 +1478,27 @@ impl ViewerSession {
                             }
                             last_frame_id = frame.frame_id;
                             frames_in_window += 1;
+                            if qlink_media::perf_trace::is_enabled() {
+                                let now_us = qlink_media::perf_trace::qpc_now_us();
+                                let fec_span_us = (frame.fec_span_ms.max(0.0) * 1000.0) as u64;
+                                let rtt_us = (dg_conn.rtt().as_micros()).min(u32::MAX as u128) as u32;
+                                let fl = u16::from(frame.keyframe)
+                                    | (u16::from(frame.flags & qlink_proto::media::FLAG_STATIC_KEEPALIVE != 0) << 1);
+                                qlink_media::perf_trace::record_stage(
+                                    qlink_media::perf_trace::ROLE_VIEWER,
+                                    qlink_media::perf_trace::PerfEventKind::RecvComplete,
+                                    frame.frame_id,
+                                    now_us,
+                                    fec_span_us,
+                                    rtt_us,
+                                    out.fec_recovered_shards,
+                                    0,
+                                    0,
+                                    0,
+                                    fl,
+                                    u32::from(frame.codec),
+                                );
+                            }
                             let keyframe = frame.keyframe;
                             match video_tx.push(frame, keyframe) {
                                 qlink_media::pipeline::PushOutcome::Closed => return,
@@ -1531,7 +1554,7 @@ impl ViewerSession {
                             // Measure TRUE Host->Viewer downlink shard & frame loss over a 1.0s sliding
                             // window (5 x 200ms) so a single unrecovered frame at 60fps reports ~1.7%
                             // instead of a fake 16.7% spike, and `present_fps` never quantizes to 65/70!
-                            let est_lost_shards = fec_rec.saturating_add(net_dropped_frames.saturating_mul(2));
+                            let est_lost_shards = fec_rec.saturating_add(net_dropped_frames.saturating_mul(8));
                             if win_1s.len() >= 5 {
                                 win_1s.pop_front();
                             }
@@ -1621,7 +1644,7 @@ impl ViewerSession {
                                     local_drop_frames: total_local_drops,
                                     present_fps,
                                     transport_sent_packets: total_dl_shards,
-                                    thermal_level: 0,
+                                    thermal_level: dg_thermal_level.load(Ordering::Relaxed),
                                     telemetry_schema_ver: qlink_proto::control::TELEMETRY_SCHEMA_V2,
                                 })),
                             });
@@ -2076,7 +2099,7 @@ impl ViewerSession {
                                                                 payload: Some(ControlPayload::SwitchPath(SwitchPath {
                                                                     epoch,
                                                                     route_kind,
-                                                                    peer_addr: new_addr.to_string(),
+                                                                    peer_addr: String::new(),
                                                                     overlap_ms: 200,
                                                                 })),
                                                             });
@@ -2111,7 +2134,7 @@ impl ViewerSession {
                                     }
                                 }
 
-                                // 2) Stage 5.4: Check fast network-change migration verification window (1.5s cap)
+                                // 2) Stage 5.4: Check fast network-change migration verification window (4.5s WAN-safe cap)
                                 if let Some((changed_at, baseline_aead)) = pending_net_migration {
                                     if cur_aead > baseline_aead || got_fresh_pong {
                                         let recovery_ms = changed_at.elapsed().as_millis() as u64;
@@ -2127,12 +2150,12 @@ impl ViewerSession {
                                             recovery_ms,
                                             "Stage 5.4: Network switch migrated seamlessly over rebound UDP socket (0 reconnects)"
                                         );
-                                    } else if changed_at.elapsed() >= Duration::from_millis(1500) {
+                                    } else if changed_at.elapsed() >= Duration::from_millis(4500) {
                                         let gap = dn_mux.disconnect_gap_snapshot();
                                         tracing::warn!(
                                             elapsed_ms = changed_at.elapsed().as_millis() as u64,
                                             last_rx_gap_ms = gap.last_rx_gap_ms,
-                                            "Stage 5.4: Rebound socket saw no peer reply within 1.5s after network change; closing stale QUIC to trigger <=3s fast rebuild"
+                                            "Stage 5.4: Rebound socket saw no peer reply within 4.5s after network change; closing stale QUIC to trigger fast rebuild"
                                         );
                                         dn_conn.close(3u32.into(), b"netmon fast migration rebuild");
                                         break;
@@ -2221,7 +2244,18 @@ impl ViewerSession {
                                 );
                                 qlink_net::netcheck::invalidate_netcheck_cache();
                                 qlink_net::connector::invalidate_stun_pool_cache();
-                                if fast_migration_enabled {
+                                let gap_now = dn_mux.disconnect_gap_snapshot();
+                                let on_ws_relay = dn_mux
+                                    .alias_snapshot()
+                                    .is_some_and(|a| matches!(a.active, PhysicalTarget::WsRelay));
+                                if on_ws_relay || gap_now.last_rx_gap_ms < 1500 {
+                                    tracing::info!(
+                                        seq = ev.seq,
+                                        on_ws_relay,
+                                        last_rx_gap_ms = gap_now.last_rx_gap_ms,
+                                        "Viewer netmon: active path still healthy; skipping destructive UDP rebind"
+                                    );
+                                } else if fast_migration_enabled {
                                     if let Err(e) = dn_mux.rebind_for_network_change() {
                                         tracing::warn!(error = %e, "Stage 5.4: UDP socket rebind failed; refreshing TUN bypass");
                                         let _ = dn_mux.enable_tun_bypass();
@@ -2298,6 +2332,7 @@ impl ViewerSession {
             latency,
             net_metrics,
             external_local_drops,
+            thermal_level,
             seq: AtomicU64::new(1),
             mouse_seq: AtomicU32::new(1),
             input_seq: AtomicU32::new(1),
@@ -2314,6 +2349,12 @@ impl ViewerSession {
     /// Reports a local decoder/render queue drop without polluting network congestion loss.
     pub fn record_local_drop(&self) {
         self.external_local_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Updates mobile/client device thermal state (0=Nominal, 1=Fair, 2=Serious, 3=Critical)
+    /// so `TelemetryFeedback` reports genuine thermal pressure to Host.
+    pub fn set_thermal_level(&self, level: u32) {
+        self.thermal_level.store(level.min(3), Ordering::Relaxed);
     }
 
     /// Shared 10us-resolution segmented latency tracker (also fed by Viewer decoder & presenter).
@@ -2648,6 +2689,7 @@ impl ViewerSession {
             latency,
             net_metrics: Arc::new(Mutex::new(ViewerNetMetrics::default())),
             external_local_drops: Arc::new(AtomicU32::new(0)),
+            thermal_level: Arc::new(AtomicU32::new(0)),
             seq: AtomicU64::new(1),
             mouse_seq: AtomicU32::new(1),
             input_seq: AtomicU32::new(1),

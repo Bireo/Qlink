@@ -1296,6 +1296,11 @@ struct IOSRemoteWorkspaceShell: View {
                     resumeWatchdogTask = Task { @MainActor in
                         try? await Task.sleep(nanoseconds: 1_500_000_000)
                         guard !Task.isCancelled else { return }
+                        if bridge.isConnected && bridge.lastVideoFrameAt <= prevFrameAt {
+                            bridge.requestIdr()
+                            try? await Task.sleep(nanoseconds: 2_000_000_000)
+                            guard !Task.isCancelled else { return }
+                        }
                         if !bridge.isConnected || bridge.lastVideoFrameAt <= prevFrameAt {
                             onToggleRelayReconnect(store.forceRelayBoost)
                         }

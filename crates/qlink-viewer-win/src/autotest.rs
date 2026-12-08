@@ -832,12 +832,17 @@ pub async fn run_pc_autotest(ctx: PcAutoTestContext) {
         } else {
             (false, 0.0)
         };
-        let rep = summarize_stage(
+        let mut rep = summarize_stage(
             "T9_chaos_max_all_channels",
             "20秒全通道极限并发混沌",
             &snaps,
             serde_json::json!({"switches":12,"concurrent_16m_bulk_ok":bg_ok,"concurrent_16m_mb_per_s":(bg_mbps*100.0).round()/100.0}),
         );
+        if !bg_ok || bg_mbps <= 0.0 {
+            if let Some(obj) = rep.as_object_mut() {
+                obj.insert("passed".into(), serde_json::json!(false));
+            }
+        }
         let ok = rep["passed"].as_bool().unwrap_or(false);
         qlink_media::diagnostics::dev_telemetry().emit(
             if ok { "INFO" } else { "WARN" }, "CONNECTED", "autotest.stage", "stage_end",

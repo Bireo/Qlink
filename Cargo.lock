@@ -1245,6 +1245,7 @@ dependencies = [
  "qlink-tools",
  "qlink-vdd",
  "qlink-win-codec",
+ "quinn",
  "serde",
  "serde_json",
  "tokio",

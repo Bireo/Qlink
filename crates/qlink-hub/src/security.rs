@@ -588,7 +588,7 @@ impl SecurityState {
         if !any_sig_header && !self.config.require_signature {
             // Even in hybrid mode, if timestamp+nonce are provided, validate replay & clock skew
             if let (Some(ts_str), Some(nonce)) = (ts_hdr, nonce_hdr) {
-                self.check_timestamp_and_nonce(ip, path, ts_str, nonce)?;
+                self.check_timestamp_and_nonce(ip, method, path, ts_str, nonce)?;
             }
             return Ok(());
         }
@@ -598,7 +598,7 @@ impl SecurityState {
             return Err((StatusCode::FORBIDDEN, "signature_missing", "请求缺少安全签名头"));
         };
 
-        self.check_timestamp_and_nonce(ip, path, ts_str, nonce)?;
+        self.check_timestamp_and_nonce(ip, method, path, ts_str, nonce)?;
 
         let body_sha256 = sha256_hex(body_bytes);
         if let Some(claimed_hash) = headers.get("x-qlink-body-sha256").and_then(|v| v.to_str().ok())
@@ -659,6 +659,7 @@ impl SecurityState {
     fn check_timestamp_and_nonce(
         &self,
         ip: IpAddr,
+        method: &str,
         path: &str,
         ts_str: &str,
         nonce_raw: &str,
@@ -689,6 +690,16 @@ impl SecurityState {
         if nonce.len() < 16 || nonce.len() > 128 || !nonce.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
             self.record_anomaly(ip, "bad_nonce", path, "Nonce 格式非法", 25);
             return Err((StatusCode::BAD_REQUEST, "invalid_nonce", "请求 Nonce 格式非法"));
+        }
+
+        // RFC 9110: HTTP/2 stacks (WebView2/Chromium/proxies) legitimately auto-retry idempotent
+        // GET/HEAD/OPTIONS requests with identical headers on GOAWAY/RST_STREAM. Enforce strict
+        // single-use nonce anti-replay on state-mutating methods only, never banning GET retries!
+        let is_safe_idempotent = method.eq_ignore_ascii_case("GET")
+            || method.eq_ignore_ascii_case("HEAD")
+            || method.eq_ignore_ascii_case("OPTIONS");
+        if is_safe_idempotent {
+            return Ok(());
         }
 
         let mut cache = self.seen_nonces.lock().unwrap();

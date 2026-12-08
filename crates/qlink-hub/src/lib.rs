@@ -3430,8 +3430,10 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
             // so its device card never stays stuck showing "被控中".
             state.control_leases.write().await.remove(&dev_id);
             state.control_nudges.write().await.remove(&dev_id);
+            tracing::info!(device_id = %dev_id, "Host disconnected");
+        } else {
+            tracing::debug!(device_id = %dev_id, "Superseded Host WS cleaned up");
         }
-        tracing::info!(device_id = %dev_id, "Host disconnected");
     }
 }
 

@@ -300,10 +300,11 @@ fn verify_opened_file_within_root(file: &std::fs::File, file_root: Option<&Path>
 
 #[cfg(windows)]
 fn is_reparse_point(path: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    // Use `file_type().is_symlink()` which checks IO_REPARSE_TAG_SYMLINK & IO_REPARSE_TAG_MOUNT_POINT
+    // (blocking symlinks and NTFS junctions) WITHOUT falsely rejecting OneDrive Files On-Demand
+    // cloud placeholders (`IO_REPARSE_TAG_CLOUD*`). Defense-in-depth canonicalize check also runs below.
     std::fs::symlink_metadata(path)
-        .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
 }
 
@@ -332,20 +333,80 @@ pub fn resolve_host_path(requested: &str, file_root: Option<&Path>) -> Result<Pa
         {
             return Err(anyhow!("trailing space or dot in path rejected"));
         }
-        // Reject UNC paths (`\\server\share` / `//server/share`) and absolute drive/root prefixes
+        // Reject UNC paths (`\\server\share` / `//server/share`)
         if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
             return Err(anyhow!("UNC path outside file_root rejected"));
         }
-        // Reject URL-encoded traversal attempts (`%2e%2e`, `%2f`, `%5c`) and NTFS ADS (`:`)
+        // Reject URL-encoded traversal attempts (`%2e%2e`, `%2f`, `%5c`)
         let lower = trimmed.to_ascii_lowercase();
         if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
             return Err(anyhow!("encoded path traversal rejected"));
         }
-        if trimmed.contains(':') {
+
+        // Normalize mobile/desktop shortcut aliases (`DESKTOP`, `DOWNLOADS`, `DOCUMENTS`, `HOME`, `~`, `DRIVES`)
+        // AND legitimate client round-trip absolute paths inside `root` (e.g. `DirList.path + "\\file.bin"`)
+        // BEFORE checking for drive colons, while preserving strict containment inside `root` (SEC-07).
+        let normalized_in_root: String = {
+            let strip_root_prefix = |input: &str, base: &Path| -> Option<String> {
+                let base_s = base.to_string_lossy();
+                let base_norm = base_s
+                    .trim_start_matches(r"\\?\")
+                    .trim_end_matches(['\\', '/']);
+                let in_norm = input.trim_start_matches(r"\\?\");
+                if base_norm.is_empty() {
+                    return None;
+                }
+                let matches_prefix = if cfg!(windows) {
+                    in_norm.len() >= base_norm.len()
+                        && in_norm.is_char_boundary(base_norm.len())
+                        && in_norm[..base_norm.len()].eq_ignore_ascii_case(base_norm)
+                } else {
+                    in_norm.starts_with(base_norm)
+                };
+                if !matches_prefix {
+                    return None;
+                }
+                let rest = &in_norm[base_norm.len()..];
+                if rest.is_empty() {
+                    Some(String::new())
+                } else if let Some(after_sep) = rest.strip_prefix(['\\', '/']) {
+                    Some(after_sep.to_string())
+                } else {
+                    None
+                }
+            };
+
+            if let Some(rel_after_root) = strip_root_prefix(trimmed, root).or_else(|| {
+                std::fs::canonicalize(root)
+                    .ok()
+                    .and_then(|cr| strip_root_prefix(trimmed, &cr))
+            }) {
+                rel_after_root
+            } else {
+                let upper = trimmed.to_ascii_uppercase();
+                let is_shortcut = |s: &str| {
+                    matches!(s, "DESKTOP" | "DOWNLOADS" | "DOCUMENTS" | "HOME" | "~" | "DRIVES")
+                };
+                if is_shortcut(&upper) {
+                    String::new()
+                } else if let Some(split_idx) = trimmed.find(['\\', '/']) {
+                    let prefix_upper = trimmed[..split_idx].to_ascii_uppercase();
+                    if is_shortcut(&prefix_upper) {
+                        trimmed[split_idx + 1..].to_string()
+                    } else {
+                        trimmed.to_string()
+                    }
+                } else {
+                    trimmed.to_string()
+                }
+            }
+        };
+
+        if normalized_in_root.contains(':') {
             return Err(anyhow!("NTFS ADS / drive colon inside file_root rejected"));
         }
         let mut rel = PathBuf::new();
-        for comp in Path::new(trimmed).components() {
+        for comp in Path::new(&normalized_in_root).components() {
             match comp {
                 Component::Normal(p) => {
                     let s = p.to_string_lossy();
@@ -778,17 +839,16 @@ pub async fn handle_host_stream_with_perms_paced(
                         None,
                         "file_download_revoked_mid_stream",
                     ) {
-                        return write_error_response(
-                            &mut send,
-                            "download aborted: FILE_DOWNLOAD capability revoked",
-                        )
-                        .await;
+                        // Never write a JSON error frame into an already-started raw binary payload!
+                        let _ = send.reset(quinn::VarInt::from_u32(403));
+                        return Err(anyhow!("download aborted: FILE_DOWNLOAD capability revoked"));
                     }
                 }
                 let want = (remaining as usize).min(buf.len());
                 let n = file.read(&mut buf[..want]).await?;
                 if n == 0 {
-                    break;
+                    let _ = send.reset(quinn::VarInt::from_u32(409));
+                    return Err(anyhow!("download aborted: source file truncated during transfer"));
                 }
                 hasher.update(&buf[..n]);
                 if let Some(pacer) = bulk_pacer {
@@ -1341,8 +1401,7 @@ where
         let staging_c = staging.clone();
         let done_c = done_bytes.clone();
         handles.push(tokio::spawn(async move {
-            let (mut send, mut recv) = conn_c.open_bi().await?;
-            send.write_all(&[crate::STREAM_FILE_TRANSFER]).await?;
+            let (mut send, mut recv) = open_file_stream(&conn_c).await?;
             write_json_frame(
                 &mut send,
                 &FileRequest::Download {
@@ -1396,7 +1455,9 @@ where
     }
 
     let mut total_transferred = 0u64;
-    for h in handles {
+    let mut first_err: Option<anyhow::Error> = None;
+    let mut remaining = handles.into_iter();
+    while let Some(h) = remaining.next() {
         match h.await {
             Ok(Ok(n)) => {
                 total_transferred = total_transferred.saturating_add(n);
@@ -1406,14 +1467,22 @@ where
                 );
             }
             Ok(Err(e)) => {
-                let _ = fs::remove_file(&staging).await;
-                return Err(e);
+                first_err = Some(e);
+                break;
             }
             Err(e) => {
-                let _ = fs::remove_file(&staging).await;
-                return Err(anyhow!("parallel download worker panicked: {e}"));
+                first_err = Some(anyhow!("parallel download worker panicked: {e}"));
+                break;
             }
         }
+    }
+    if let Some(err) = first_err {
+        for h in remaining {
+            h.abort();
+            let _ = h.await;
+        }
+        let _ = fs::remove_file(&staging).await;
+        return Err(err);
     }
 
     let final_hash = hash_file_prefix(&staging, total_size).await?;
@@ -1558,6 +1627,28 @@ mod tests {
         assert!(resolve_host_path("sub/trailing.", Some(root)).is_err());
         assert!(resolve_host_path("sub/trailing ", Some(root)).is_err());
         assert!(resolve_host_path("CON.txt", Some(root)).is_err());
+
+        // Regression (Dec 8 P0): mobile/desktop shortcut aliases & DirList absolute path round-trip
+        // under `--file-root` must resolve safely inside `root` while still rejecting escapes/ADS.
+        assert_eq!(resolve_host_path("DESKTOP", Some(root)).unwrap(), root);
+        assert_eq!(resolve_host_path("DOWNLOADS", Some(root)).unwrap(), root);
+        assert_eq!(resolve_host_path("DRIVES", Some(root)).unwrap(), root);
+        assert_eq!(
+            resolve_host_path("DOWNLOADS\\sub\\payload.bin", Some(root)).unwrap(),
+            root.join("sub").join("payload.bin")
+        );
+        assert!(resolve_host_path("DESKTOP\\..\\..\\outside.txt", Some(root)).is_err());
+        let win_root = Path::new(r"C:\Users\十二\Downloads");
+        assert_eq!(
+            resolve_host_path(r"C:\Users\十二\Downloads", Some(win_root)).unwrap(),
+            win_root
+        );
+        assert_eq!(
+            resolve_host_path(r"C:\Users\十二\Downloads\qlink_at3_8m.bin", Some(win_root)).unwrap(),
+            win_root.join("qlink_at3_8m.bin")
+        );
+        assert!(resolve_host_path(r"C:\Windows\System32\cmd.exe", Some(win_root)).is_err());
+        assert!(resolve_host_path(r"C:\Users\十二\Downloads\evil.txt:ads", Some(win_root)).is_err());
     }
 
     #[tokio::test]

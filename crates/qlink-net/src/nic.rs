@@ -435,7 +435,13 @@ fn read_default_routes() -> Vec<(Ipv4Addr, u32, u32)> {
         let max_rows = buf.len().saturating_sub(4) / row_sz;
         for i in 0..count.min(max_rows) {
             let row = std::ptr::read_unaligned(buf.as_ptr().add(4 + i * row_sz) as *const Row);
-            if row.dest == 0 && row.mask == 0 {
+            let is_default_v4 = row.dest == 0 && row.mask == 0;
+            // Also detect split-prefix TUN hijacks (`0.0.0.0/1` and `128.0.0.0/1` used by WireGuard/sing-box/Clash)
+            let mask_octets = row.mask.to_ne_bytes();
+            let dest_octets = row.dest.to_ne_bytes();
+            let is_split_tun_v4 = mask_octets == [128, 0, 0, 0]
+                && (dest_octets == [0, 0, 0, 0] || dest_octets == [128, 0, 0, 0]);
+            if is_default_v4 || is_split_tun_v4 {
                 out.push((Ipv4Addr::from(row.next_hop.to_ne_bytes()), row.if_index, row.metric1));
             }
         }
@@ -508,12 +514,38 @@ impl TunBypassPolicy {
     }
 }
 
+/// Smart runtime TUN bypass selection: if a Clash/Mihomo Fake-IP (`198.18.0.0/15`) or split-TUN
+/// hijacks the default route and >=1 physical private gateway exists, picks the single physical NIC
+/// (or lowest-metric physical NIC on multi-NIC PCs like Wi-Fi + Ethernet/Hyper-V).
+pub fn decide_tun_bypass_if_index_smart(routes: &[(Ipv4Addr, u32, u32)]) -> Option<u32> {
+    if let Some(single) = decide_tun_bypass_if_index(routes) {
+        return Some(single);
+    }
+    let mut fake_ip_hijacked = false;
+    let mut best_phys: Option<(u32, u32)> = None; // (metric, if_index)
+    for &(gw, if_index, metric) in routes {
+        let [a, b, ..] = gw.octets();
+        if a == 198 && (b == 18 || b == 19) {
+            fake_ip_hijacked = true;
+        } else if !is_filtered_virtual_v4(gw) && gw.is_private() {
+            if best_phys.is_none_or(|(best_m, _)| metric < best_m) {
+                best_phys = Some((metric, if_index));
+            }
+        }
+    }
+    if fake_ip_hijacked {
+        best_phys.map(|(_, idx)| idx)
+    } else {
+        None
+    }
+}
+
 /// Windows interface index of the physical NIC to pin P2P UDP sockets to when Clash/Mihomo TUN hijacks
 /// the default route (so hole-punching & media bypass the user-space TUN: real NAT mapping, lower latency).
 pub fn tun_bypass_if_index() -> Option<u32> {
     #[cfg(windows)]
     {
-        decide_tun_bypass_if_index(&read_default_routes())
+        decide_tun_bypass_if_index_smart(&read_default_routes())
     }
     #[cfg(not(windows))]
     {

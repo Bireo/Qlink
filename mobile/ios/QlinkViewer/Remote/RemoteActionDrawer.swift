@@ -591,7 +591,8 @@ struct IOSRemoteActionDrawerHost: View {
                         Image(systemName: "info.circle")
                             .font(.system(size: 12))
                             .foregroundStyle(RemotePalette.textSecondary)
-                        Text("色彩格式：HEVC 4:2:0 硬件解码（iOS VideoToolbox 暂不支持 4:4:4）")
+                        let activeCodec = bridge.telemetry.codecName.isEmpty ? "HEVC" : bridge.telemetry.codecName
+                        Text("色彩格式：\(activeCodec) 4:2:0 硬件解码（移动端暂不支持 4:4:4）")
                             .font(.system(size: 11.5))
                             .foregroundStyle(RemotePalette.textSecondary)
                     }

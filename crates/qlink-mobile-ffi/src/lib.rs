@@ -1359,6 +1359,16 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 .lock()
                                 .map(|lt| lt.snapshot())
                                 .unwrap_or_default();
+                            // Report ongoing freeze duration when 0 frames arrived in this tick,
+                            // instead of resetting `max_frame_gap_ms` to 0.0 and hiding blackouts!
+                            if frames == 0 {
+                                if let Some(prev_f) = last_frame_at {
+                                    let ongoing_ms = prev_f.elapsed().as_secs_f32() * 1000.0;
+                                    if ongoing_ms > max_frame_gap_ms {
+                                        max_frame_gap_ms = ongoing_ms;
+                                    }
+                                }
+                            }
                             let bpp = if last_active_w > 0 && last_active_h > 0 && fps > 0.5 {
                                 (kbps * 1000.0) / (last_active_w as f32 * last_active_h as f32 * fps)
                             } else {
@@ -1443,7 +1453,11 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 "cwnd_bytes": qpath.cwnd,
                                 "congestion_events": qpath.congestion_events,
                                 "mtu": qpath.current_mtu,
-                                "thermal_level": task_thermal.load(std::sync::atomic::Ordering::Relaxed),
+                                "thermal_level": {
+                                    let th = task_thermal.load(std::sync::atomic::Ordering::Relaxed);
+                                    session.set_thermal_level(th);
+                                    th
+                                },
                             });
                             if let Ok(mut ls) = task_latest_snap.lock() {
                                 *ls = Some(snap_payload.clone());
@@ -1935,7 +1949,10 @@ pub unsafe extern "C" fn qlink_client_init_dev_log(
     if let Ok(mut g) = MOBILE_STAGE7_ROLE.get_or_init(|| Mutex::new(String::new())).lock() {
         *g = format!("mobile_{platform}");
     }
-    if is_dev {
+    // Do NOT unconditionally start heavy continuous Stage-7 per-packet `.pcapng` + JSONL flash
+    // capture on normal dev boot (causes sustained mobile overheating). Stage-7 capture is armed
+    // on demand via DevMonitor toggle or during AutoTest runs; lightweight flight recorder stays active.
+    if is_dev && std::env::var("QLINK_STAGE7_AUTOSTART").ok().as_deref() == Some("1") {
         let _ = apply_mobile_stage7_capture(true, false);
     }
     match qlink_media::diagnostics::dev_telemetry().configure_disk(
@@ -2208,11 +2225,24 @@ fn summarize_autotest_stage(
     let rtt_p95 = autotest_pct(&rtts, 95.0);
     let max_gap_ms = gaps.iter().copied().fold(0.0_f64, f64::max);
     let thermal_max = thermals.iter().copied().fold(0.0_f64, f64::max) as u64;
+    let cwnd_max_bytes: u64 = samples
+        .iter()
+        .filter_map(|v| v.get("cwnd_bytes").and_then(|x| x.as_u64()))
+        .max()
+        .unwrap_or(0);
+    let unique_rx_bytes: std::collections::HashSet<u64> = samples
+        .iter()
+        .filter_map(|v| v.get("bytes_rx_total").and_then(|x| x.as_u64()))
+        .collect();
+    let stale_frozen = samples.len() >= 6 && unique_rx_bytes.len() <= 1;
     let is_chaos = stage_id.contains("chaos") || stage_id.contains("64m");
     let gap_limit = if is_chaos { 650.0 } else { 320.0 };
     let mut fail_reasons: Vec<String> = Vec::new();
     if samples.is_empty() {
         fail_reasons.push("no_telemetry_samples".into());
+    }
+    if stale_frozen {
+        fail_reasons.push("stale_or_zero_rx_bytes".into());
     }
     if fps_p50 < 10.0 {
         fail_reasons.push(format!("low_fps_p50:{fps_p50:.1}"));
@@ -2223,11 +2253,19 @@ fn summarize_autotest_stage(
     if max_gap_ms > gap_limit {
         fail_reasons.push(format!("stutter_gap:{max_gap_ms:.0}ms>{gap_limit:.0}ms"));
     }
+    if cwnd_max_bytes > 16 * 1024 * 1024 {
+        fail_reasons.push(format!(
+            "cwnd_bloat:{:.1}MB>16MB",
+            cwnd_max_bytes as f64 / (1024.0 * 1024.0)
+        ));
+    }
     let passed = fail_reasons.is_empty();
     serde_json::json!({
         "stage_id": stage_id,
         "stage_name": stage_name,
         "samples": samples.len(),
+        "cwnd_max_mb": ((cwnd_max_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0,
+        "stale_frozen": stale_frozen,
         "rtt_p50_ms": (autotest_pct(&rtts, 50.0) * 10.0).round() / 10.0,
         "rtt_p95_ms": (rtt_p95 * 10.0).round() / 10.0,
         "fps_p50": (fps_p50 * 10.0).round() / 10.0,
@@ -2373,8 +2411,12 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
 
     client.rt.spawn(async move {
         const TOTAL_STAGES: u32 = 10;
+        let stage7_was_active = qlink_net::wire_tap::is_enabled() || qlink_media::stage7_log::is_enabled();
+        if !stage7_was_active {
+            let _ = apply_mobile_stage7_capture(true, false);
+        }
         let run_id = format!(
-            "at3-{}",
+            "at4-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -2392,7 +2434,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             let obj = serde_json::json!({
                 "type": if running { "autotest_progress" } else { "autotest_done" },
                 "run_id": run_id,
-                "suite_version": "v3.0-chaos-64m",
+                "suite_version": "v4.0-chaos-64m",
                 "running": running,
                 "stage_idx": idx,
                 "stage_total": TOTAL_STAGES,
@@ -2416,7 +2458,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             0,
             &run_id,
             &sid,
-            &serde_json::json!({ "version": "v3.0-chaos-64m", "stages": TOTAL_STAGES, "run_id": run_id }).to_string(),
+            &serde_json::json!({ "version": "v4.0-chaos-64m", "stages": TOTAL_STAGES, "run_id": run_id }).to_string(),
         );
 
         async fn sample_window(
@@ -2731,37 +2773,75 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             .await
             {
                 Ok(mut s) => {
-                    if let Ok(Some(first)) = tokio::time::timeout(Duration::from_millis(4500), s.recv_control()).await {
-                        if let Some(ControlPayload::AuthChallenge(ch)) = first.payload {
-                            if let Some(code) = preset_code.as_deref().filter(|c| !c.trim().is_empty()) {
-                                let resp = qlink_advanced::assist_auth::answer_challenge(&ch, code);
-                                let _ = s.send_control(ControlPayload::AuthResponse(resp)).await;
-                                let _ = tokio::time::timeout(Duration::from_secs(5), s.recv_control()).await;
-                            }
-                        }
-                        if s.send_bind_bulk(&identity, &sid).await.is_ok() {
-                            let dl = Instant::now() + Duration::from_secs(2);
-                            while Instant::now() < dl {
-                                let rem = dl.saturating_duration_since(Instant::now());
-                                match tokio::time::timeout(rem, s.recv_control()).await {
-                                    Ok(Some(m)) if matches!(m.payload, Some(ControlPayload::HostStatus(_))) => break,
-                                    Ok(Some(_)) => continue,
-                                    _ => break,
+                    let first_res = tokio::time::timeout(Duration::from_millis(6000), s.recv_control()).await;
+                    match first_res {
+                        Ok(Some(first)) => {
+                            let mut auth_ok = true;
+                            match first.payload {
+                                Some(ControlPayload::AuthChallenge(ch)) => {
+                                    if let Some(code) = preset_code.as_deref().filter(|c| !c.trim().is_empty()) {
+                                        let resp = qlink_advanced::assist_auth::answer_challenge(&ch, code);
+                                        let _ = s.send_control(ControlPayload::AuthResponse(resp)).await;
+                                        match tokio::time::timeout(Duration::from_secs(5), s.recv_control()).await {
+                                            Ok(Some(m)) => {
+                                                if let Some(ControlPayload::HostStatus(hs)) = m.payload {
+                                                    auth_ok = hs.auth_accepted;
+                                                }
+                                            }
+                                            _ => auth_ok = false,
+                                        }
+                                    } else {
+                                        auth_ok = false;
+                                    }
                                 }
+                                Some(ControlPayload::HostStatus(hs)) => {
+                                    auth_ok = hs.auth_accepted;
+                                }
+                                _ => {}
+                            }
+                            if auth_ok {
+                                if s.send_bind_bulk(&identity, &sid).await.is_ok() {
+                                    let dl = Instant::now() + Duration::from_secs(2);
+                                    while Instant::now() < dl {
+                                        let rem = dl.saturating_duration_since(Instant::now());
+                                        match tokio::time::timeout(rem, s.recv_control()).await {
+                                            Ok(Some(m)) if matches!(m.payload, Some(ControlPayload::HostStatus(_))) => break,
+                                            Ok(Some(_)) => continue,
+                                            _ => break,
+                                        }
+                                    }
+                                }
+                                let c = s.conn.clone();
+                                autotest_bulk_session = Some(s);
+                                Ok((c, "qlink-bulk/2"))
+                            } else if let Some(live) = live_conn_opt.clone() {
+                                qlink_media::diagnostics::dev_telemetry().emit(
+                                    "WARN", "CONNECTED", "feature.file", "bulk_dial_fallback", "warn",
+                                    0, &run_id, &sid, r#"{"reason":"bulk_auth_rejected"}"#,
+                                );
+                                s.conn.close(0u32.into(), b"autotest bulk auth rejected");
+                                Ok((live, "qlink/2-fallback"))
+                            } else {
+                                anyhow::bail!("qlink-bulk/2 auth rejected")
                             }
                         }
-                        let c = s.conn.clone();
-                        autotest_bulk_session = Some(s);
-                        Ok((c, "qlink-bulk/2"))
-                    } else if let Some(live) = live_conn_opt.clone() {
-                        qlink_media::diagnostics::dev_telemetry().emit(
-                            "WARN", "CONNECTED", "feature.file", "bulk_dial_fallback", "warn",
-                            0, &run_id, &sid, r#"{"reason":"ctrl_handshake_timeout"}"#,
-                        );
-                        s.conn.close(0u32.into(), b"autotest bulk fallback");
-                        Ok((live, "qlink/2-fallback"))
-                    } else {
-                        anyhow::bail!("qlink-bulk/2 handshake timeout")
+                        other => {
+                            let reason = if matches!(other, Ok(None)) {
+                                "ctrl_stream_eof"
+                            } else {
+                                "ctrl_handshake_timeout"
+                            };
+                            if let Some(live) = live_conn_opt.clone() {
+                                qlink_media::diagnostics::dev_telemetry().emit(
+                                    "WARN", "CONNECTED", "feature.file", "bulk_dial_fallback", "warn",
+                                    0, &run_id, &sid, &serde_json::json!({ "reason": reason }).to_string(),
+                                );
+                                s.conn.close(0u32.into(), b"autotest bulk fallback");
+                                Ok((live, "qlink/2-fallback"))
+                            } else {
+                                anyhow::bail!("qlink-bulk/2 handshake failed: {reason}")
+                            }
+                        }
                     }
                 }
                 Err(e) => {
@@ -2801,9 +2881,10 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                         qlink_tools::file_transfer::list_remote_dir_with_path(conn, "DOWNLOADS"),
                     ).await;
                     let drives_ok = matches!(drives, Ok(Ok(_)));
-                    let (dl_dir_ok, remote_base) = match downloads {
-                        Ok(Ok((resolved, _))) => (true, resolved),
-                        _ => (false, String::new()),
+                    let (dl_dir_ok, remote_base, dl_err) = match downloads {
+                        Ok(Ok((resolved, _))) => (true, resolved, String::new()),
+                        Ok(Err(e)) => (false, String::new(), format!("list_downloads_error: {e}")),
+                        Err(_) => (false, String::new(), "list_downloads_timeout".to_string()),
                     };
                     let mut small_ok = 0u32;
                     let mut mid_up_ok = false;
@@ -2811,7 +2892,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                     let mut mid_match = false;
                     let mut mid_up_mbps = 0.0_f64;
                     let mut mid_dn_mbps = 0.0_f64;
-                    let mut xfer_err = String::new();
+                    let mut xfer_err = dl_err;
 
                     if dl_dir_ok {
                         let _ = std::fs::create_dir_all(&work_dir);
@@ -3117,7 +3198,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                                 "flood_120_done": flood_done,
                                 "ime_backspace_enter_ok": ime_ok,
                                 "output_bytes": total_out_bytes,
-                                "passed": w1 && w2 && resize_ok && ime_ok,
+                                "passed": w1 && w2 && resize_ok && flood_done && ime_ok,
                             })
                         }
                         Ok(Err(e)) => serde_json::json!({
@@ -3222,7 +3303,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             }
             let (bg_bulk_ok, bg_bulk_mbps) = match bulk_bg_handle {
                 Some(h) => h.await.unwrap_or((false, 0.0)),
-                None => (true, 0.0),
+                None => (false, 0.0),
             };
             // Clean up chaos16m remote file via quick ConPTY command if available
             if let (Ok((conn, _)), Some(remote_base)) = (&bulk_conn_res, &remote_cleanup_dir) {
@@ -3250,7 +3331,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                     "concurrent_16m_mb_per_s": (bg_bulk_mbps * 100.0).round() / 100.0,
                 }),
             );
-            if !bg_bulk_ok {
+            if !bg_bulk_ok || bg_bulk_mbps <= 0.0 {
                 if let Some(obj) = rep.as_object_mut() {
                     obj.insert("passed".into(), serde_json::json!(false));
                 }
@@ -3289,6 +3370,9 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             arg: String::new(),
         }));
         send_intent_ex(0, 0, 60, 100, false);
+        if !stage7_was_active {
+            let _ = apply_mobile_stage7_capture(false, false);
+        }
 
         let cancelled = cancel_flag.load(Ordering::Acquire);
         let passed_count = stage_reports

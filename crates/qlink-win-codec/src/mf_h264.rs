@@ -680,7 +680,8 @@ impl MfH264Encoder {
         // Android MediaCodec, and Windows DXVA all decode with 0-frame reorder delay!
         let gop_size = (fps * 4).clamp(120, 300);
         let max_bitrate_bps = ((bitrate_bps as u64) * 5 / 4).min(55_000_000) as u32;
-        let vbv_bytes = (bitrate_bps / 4).clamp(128_000, 4_000_000);
+        // CODECAPI_AV_ENC_COMMON_BUFFER_SIZE expects BYTES (~250ms VBV = bitrate_bps / 8 / 4).
+        let vbv_bytes = ((bitrate_bps / 8) / 4).clamp(16_000, 1_000_000);
         if let Ok(attrs) = mft.GetAttributes() {
             let _ = attrs.SetUINT32(&CODECAPI_AV_LOW_LATENCY_MODE, 1);
         }
@@ -860,7 +861,7 @@ impl MfH264Encoder {
     pub fn set_bitrate_kbps(&self, bitrate_kbps: u32) -> bool {
         let bps = bitrate_kbps.clamp(400, 50_000) * 1000;
         let max_bps = ((bps as u64) * 5 / 4).min(55_000_000) as u32;
-        let vbv_bytes = (bps / 4).clamp(128_000, 4_000_000);
+        let vbv_bytes = ((bps / 8) / 4).clamp(16_000, 1_000_000);
         let accepted = try_set_codec_u32(&self.mft, &CODECAPI_AV_ENC_COMMON_MEAN_BITRATE, bps);
         let _ = try_set_codec_u32(&self.mft, &CODECAPI_AV_ENC_COMMON_MAX_BITRATE, max_bps);
         let _ = try_set_codec_u32(&self.mft, &CODECAPI_AV_ENC_COMMON_BUFFER_SIZE, vbv_bytes);

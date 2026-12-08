@@ -318,8 +318,8 @@ class H264SurfaceDecoder(
 
             val firstIdx = synchronized(codecFlushLock) {
                 if (!running.get() || Thread.currentThread().isInterrupted) return
-                // 1.5ms poll timeout cuts worst-case flush()/teardownCodec() lock wait by >60%
-                runCatching { mc.dequeueOutputBuffer(info, 1_500) }.getOrDefault(-1)
+                // 12ms poll timeout wakes immediately on decoded output while avoiding 667Hz idle spin heat
+                runCatching { mc.dequeueOutputBuffer(info, 12_000) }.getOrDefault(-1)
             }
             if (firstIdx >= 0) {
                 // Drain any additional ready outputs and render ONLY the newest decoded frame immediately!

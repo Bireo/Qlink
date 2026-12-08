@@ -55,6 +55,7 @@ final class H264DisplayLayerController {
     var onRequestCodecFallback: ((UInt8, UInt8, String) -> Void)?
     var onDecodePresent: ((Float, Float) -> Void)?
     private var lastPresentAt: CFAbsoluteTime = 0
+    private var monotonicPtsCounter: Int64 = 0
 
     init() {
         displayLayer.videoGravity = .resizeAspect
@@ -220,6 +221,7 @@ final class H264DisplayLayerController {
             generation &+= 1
             pendingUnits.removeAll(keepingCapacity: true)
             admissionNeedsKeyframe = false
+            recoveryRequested = false
         } else if admissionNeedsKeyframe || pendingUnits.count >= 6 {
             if !admissionNeedsKeyframe {
                 generation &+= 1
@@ -510,8 +512,10 @@ final class H264DisplayLayerController {
         }
         guard status == noErr, let blockBuf else { return }
 
-        // Immediate-display timing (`DisplayImmediately = true` ignores PTS scheduling)
-        let pts = CMTime.zero
+        // Monotonic 90 kHz PTS so AVSampleBufferDisplayLayer / VideoToolbox never misorders or
+        // stalls P-frames due to duplicate CMTime.zero timestamps under DisplayImmediately.
+        monotonicPtsCounter &+= 1
+        let pts = CMTime(value: monotonicPtsCounter, timescale: 90_000)
 
         var sampleBuf: CMSampleBuffer?
         var sampleSize = avcc.count

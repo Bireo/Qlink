@@ -285,6 +285,8 @@ struct HostLaunchOptions {
     proxy_url: Option<String>,
     auto_headless_vdd: Option<bool>,
     disable_telemetry: Option<bool>,
+    #[serde(default)]
+    allow_tun_bypass: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -2417,6 +2419,10 @@ fn build_host_command(
     if opts.disable_telemetry.unwrap_or(false) {
         cmd.env("QLINK_DISABLE_TELEMETRY", "1");
     }
+    // Bypass local Clash/Mihomo Fake-IP TUN on desktop Host by default unless user explicitly opted out,
+    // preventing domestic P2P UDP from tromboning through overseas proxy exits (260-505ms base RTT).
+    let allow_tun = opts.allow_tun_bypass.unwrap_or(true);
+    cmd.env("QLINK_ALLOW_TUN_BYPASS", if allow_tun { "1" } else { "0" });
     if ENABLE_DEV_TELEMETRY {
         cmd.env("QLINK_CHANNEL", CHANNEL_STR);
         cmd.env("QLINK_DEV_LOG_DIR", dev_logs_dir());

@@ -457,6 +457,10 @@ fun RemoteWorkspaceShell(
                             resumeWatchdogJob?.cancel()
                             resumeWatchdogJob = shellScope.launch {
                                 delay(1500L)
+                                if (curConnected && controller.lastVideoFrameAtMs <= beforeTs) {
+                                    controller.nativeClient.requestIdr()
+                                    delay(2000L)
+                                }
                                 if (!curConnected || controller.lastVideoFrameAtMs <= beforeTs) {
                                     curReconnect(controller.forceRelayBoost)
                                 }

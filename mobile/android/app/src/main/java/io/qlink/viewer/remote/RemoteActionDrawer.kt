@@ -569,7 +569,14 @@ private fun QualitySubPage(
                 options = fpsOptions.map { "${it}帧" to null },
                 selectedIndex = fpsOptions.indexOf(controller.targetFps).coerceAtLeast(0),
                 onSelect = {
-                    controller.targetFps = fpsOptions[it]
+                    val chosen = fpsOptions[it]
+                    controller.targetFps = chosen
+                    // Clear incompatible scene intent cap (PowerSave clamps to 30fps on Host)
+                    if (controller.qualityIntentMode == 3 && chosen > 30) {
+                        controller.qualityIntentMode = 0
+                    } else if (controller.qualityIntentMode == 1 && chosen > 60) {
+                        controller.qualityIntentMode = 0
+                    }
                     controller.pushQualityToHost()
                 },
             )

@@ -186,6 +186,7 @@ pub struct PeerAliasState {
     pub rescue_guard_until: Instant,
     pub armed_relay: Option<RelayRoute>,
     pub known_direct: Option<SocketAddr>,
+    pub prev_direct: Option<SocketAddr>,
     pub switch_count: u64,
     pub last_quic_rx_at: Instant,
     /// Duration (in ms) of continuous unanswered outbound QUIC traffic (`0` when idle or receiving ACKs/data).
@@ -628,6 +629,7 @@ impl MuxHandle {
             rescue_guard_until: now,
             armed_relay,
             known_direct,
+            prev_direct: None,
             switch_count: 0,
             last_quic_rx_at: now,
             unanswered_tx_ms: 0,
@@ -642,7 +644,13 @@ impl MuxHandle {
     /// are transparently rewritten to `logical_peer` even before the outbound flip completes.
     pub fn register_known_direct(&self, addr: SocketAddr) {
         if let Some(alias) = self.peer_alias.write().unwrap().as_mut() {
-            alias.known_direct = Some(unwrap_v4_mapped(addr));
+            let norm = unwrap_v4_mapped(addr);
+            if alias.known_direct != Some(norm) {
+                if let Some(old) = alias.known_direct {
+                    alias.prev_direct = Some(old);
+                }
+                alias.known_direct = Some(norm);
+            }
         }
     }
 
@@ -669,6 +677,9 @@ impl MuxHandle {
             return alias.switch_count;
         }
         let prev = std::mem::replace(&mut alias.active, normalized);
+        if let PhysicalTarget::Direct(old_addr) = prev {
+            alias.prev_direct = Some(old_addr);
+        }
         let now = Instant::now();
         if !overlap.is_zero() {
             alias.dual_send = Some((prev, now + overlap));
@@ -1303,6 +1314,8 @@ impl MuxUdpSocket {
         if let Some(alias) = self.peer_alias.read().unwrap().as_ref() {
             let matches_direct = matches!(alias.active, PhysicalTarget::Direct(p) if p == from)
                 || alias.known_direct == Some(from)
+                || alias.prev_direct == Some(from)
+                || matches!(alias.dual_send, Some((PhysicalTarget::Direct(p), _)) if p == from)
                 || alias.logical_peer == from;
             if matches_direct {
                 self.last_quic_rx_ms.store(
@@ -1395,7 +1408,18 @@ impl MuxUdpSocket {
             match recv_res {
                 Err(e) => {
                     #[cfg(windows)]
-                    if matches!(e.raw_os_error(), Some(10054 | 10040)) {
+                    if matches!(e.raw_os_error(), Some(10054 | 10040 | 10051 | 10052 | 10065)) {
+                        continue;
+                    }
+                    #[cfg(not(windows))]
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionRefused
+                            | io::ErrorKind::NetworkUnreachable
+                            | io::ErrorKind::HostUnreachable
+                            | io::ErrorKind::Interrupted
+                    ) {
                         continue;
                     }
                     if *count > 0 {
@@ -1560,6 +1584,11 @@ impl AsyncUdpSocket for MuxUdpSocket {
             while count < cap {
                 match rx.poll_recv(cx) {
                     Poll::Ready(Some((from, data))) => {
+                        self.last_quic_rx_ms.store(
+                            self.mux_origin.elapsed().as_millis() as u64,
+                            Ordering::Relaxed,
+                        );
+                        self.unanswered_since_ms_plus1.store(0, Ordering::Relaxed);
                         let n = data.len().min(bufs[count].len());
                         bufs[count][..n].copy_from_slice(&data[..n]);
                         let addr = normalize_target(norm_local, from);
@@ -1586,6 +1615,11 @@ impl AsyncUdpSocket for MuxUdpSocket {
                         if !ws_active {
                             continue;
                         }
+                        self.last_quic_rx_ms.store(
+                            self.mux_origin.elapsed().as_millis() as u64,
+                            Ordering::Relaxed,
+                        );
+                        self.unanswered_since_ms_plus1.store(0, Ordering::Relaxed);
                         if self.peer_alias.read().unwrap().is_none()
                             && self.relay.read().unwrap().is_some()
                         {

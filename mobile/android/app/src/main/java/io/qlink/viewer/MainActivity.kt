@@ -4457,7 +4457,7 @@ private fun ProfileTab(
                                 ) {
                                     Text("默认画质档位", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TextSecondary)
                                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                                        listOf(0 to "自动", 1 to "流畅", 2 to "高清", 3 to "原画").forEach { (idx, lbl) ->
+                                        listOf(0 to "自动", 1 to "流畅", 2 to "高清", 3 to "超清", 4 to "原画").forEach { (idx, lbl) ->
                                             val sel = prefQualityIdx == idx
                                             Surface(
                                                 onClick = {

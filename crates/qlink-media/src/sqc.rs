@@ -434,6 +434,37 @@ impl NetSqc {
         self.last_emitted_video_kbps = Self::video_bitrate_for_budget(clamped, self.fec_ratio);
     }
 
+    /// Congestion-aware manual preset sync: on LAN jumps immediately to `desired_kbps`, while on
+    /// congested WAN preserves `congestion_ceiling_kbps` & caps the initial jump so switching presets
+    /// (e.g. Smooth -> 35M Original) never blasts 35 Mbps into a 1-3 Mbps bottleneck!
+    pub fn sync_manual_bitrate_respecting_congestion(&mut self, desired_kbps: u32, is_lan: bool) -> u32 {
+        let desired = desired_kbps.clamp(1_000, 50_000);
+        if is_lan {
+            self.sync_manual_bitrate(desired);
+            return desired;
+        }
+        let recently_congested = self
+            .last_backoff_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(20));
+        if recently_congested || self.congestion_ceiling_kbps.is_some() {
+            let safe_cap = self
+                .congestion_ceiling_kbps
+                .map(|(c, _)| c)
+                .unwrap_or(self.total_budget_kbps.saturating_mul(13) / 10)
+                .max(1_000);
+            let bounded = desired.min(safe_cap);
+            self.total_budget_kbps = bounded;
+            self.estimated_bw_kbps = (self.estimated_bw_kbps).min(bounded as f32);
+            self.last_emitted_video_kbps = Self::video_bitrate_for_budget(bounded, self.fec_ratio);
+            return bounded;
+        }
+        let bounded = desired.min(self.total_budget_kbps.saturating_mul(2).max(6_000));
+        self.total_budget_kbps = bounded;
+        self.estimated_bw_kbps = bounded as f32;
+        self.last_emitted_video_kbps = Self::video_bitrate_for_budget(bounded, self.fec_ratio);
+        bounded
+    }
+
     /// Computes video bitrate after reserving FEC parity overhead so wire rate NEVER exceeds budget.
     #[inline]
     pub fn video_bitrate_for_budget(total_budget_kbps: u32, fec_ratio: f32) -> u32 {
@@ -1488,5 +1519,23 @@ mod tests {
             "fast recovery should restore >=85% of pre-drop budget within 6s, got {}",
             last.total_budget_kbps
         );
+    }
+
+    #[test]
+    fn dec8_manual_switch_on_congested_wan_preserves_ceiling() {
+        let mut sqc = NetSqc::new(SqcRouteKind::DirectP2p, 10_000, crate::tuning::TuningProfile::default());
+        let t0 = Instant::now();
+        let _ = sqc.on_send_pressure(450.0, 3, t0);
+        let after_pressure = sqc.current_budget_kbps();
+        assert!(after_pressure < 10_000);
+        // Switching to 35M Original on congested WAN must NOT blast 35 Mbps immediately!
+        let bounded = sqc.sync_manual_bitrate_respecting_congestion(35_000, false);
+        assert!(
+            bounded <= after_pressure.saturating_mul(2),
+            "congested WAN preset switch must stay bounded near safe ceiling, got {bounded} (after_pressure={after_pressure})"
+        );
+        // On LAN, switching to 35M Original still jumps immediately.
+        let lan_jump = sqc.sync_manual_bitrate_respecting_congestion(35_000, true);
+        assert_eq!(lan_jump, 35_000);
     }
 }

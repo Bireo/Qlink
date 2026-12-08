@@ -98,6 +98,20 @@ private final class MediaCallbackBox: @unchecked Sendable {
     private var _lastVideoFrameAt: Date = .distantPast
     private var _rawHandle: OpaquePointer?
     private var _lastNetPathKey: String = ""
+    private var _sessionGen: UInt64 = 0
+
+    func bumpSessionGen() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        _sessionGen &+= 1
+        return _sessionGen
+    }
+
+    var sessionGen: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _sessionGen
+    }
 
     /// Records the latest NWPath fingerprint; returns true only when an existing path actually changed.
     func updateNetPathKey(_ key: String) -> Bool {
@@ -263,11 +277,13 @@ final class QlinkBridge: ObservableObject {
                     self?.reportCurrentThermalState()
                 }
             }
-            // M3: Watch Wi-Fi <-> 5G / route transitions via native NWPathMonitor (<50ms roaming trigger)
+            // M3: Watch active primary Wi-Fi <-> 5G route transitions via NWPathMonitor.
+            // Ignore background auxiliary interface churn (utun*, awdl0, dormant pdp) so healthy
+            // sessions do not trigger spurious UDP socket rebinds & QUIC teardowns.
             let cbBox = self.mediaCallbacks
             pathMonitor.pathUpdateHandler = { path in
-                let ifNames = path.availableInterfaces.map { $0.name }.joined(separator: ",")
-                let key = "\(path.status)|\(path.usesInterfaceType(.wifi))|\(path.usesInterfaceType(.cellular))|\(ifNames)"
+                let primaryIf = path.availableInterfaces.first?.name ?? ""
+                let key = "\(path.status)|\(path.usesInterfaceType(.wifi))|\(path.usesInterfaceType(.cellular))|\(path.usesInterfaceType(.wiredEthernet))|\(primaryIf)"
                 if cbBox.updateNetPathKey(key) {
                     qlink_client_notify_network_changed()
                 }
@@ -432,6 +448,7 @@ final class QlinkBridge: ObservableObject {
             data: ["target": targetId, "force_relay": forceRelay, "relay_assist": relayAssist]
         )
         qlink_client_set_allow_pure_relay(h, allowPureRelay)
+        _ = mediaCallbacks.bumpSessionGen()
         isConnected = false
         hasFirstVideoFrame = false
         lastVideoFrameAt = .distantPast
@@ -449,6 +466,7 @@ final class QlinkBridge: ObservableObject {
                 guard let bridge = box.resolve() else { return }
                 let route = routePtr.map { String(cString: $0) } ?? ""
                 let detail = detailPtr.map { String(cString: $0) } ?? ""
+                let capturedGen = bridge.mediaCallbacks.sessionGen
                 if code == QLINK_STATE_CONNECTING || code == QLINK_STATE_DISCONNECTED || code == QLINK_STATE_ERROR {
                     bridge.audioEngine.resetForNewSession()
                     if code == QLINK_STATE_CONNECTING {
@@ -457,6 +475,8 @@ final class QlinkBridge: ObservableObject {
                 }
                 Task { @MainActor [weak bridge] in
                     guard let bridge else { return }
+                    // Guard against stale async Task from a superseded session overwriting live CONNECTED state!
+                    guard capturedGen == bridge.mediaCallbacks.sessionGen else { return }
                     switch code {
                     case QLINK_STATE_CONNECTING:
                         bridge.isConnected = false

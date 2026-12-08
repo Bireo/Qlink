@@ -282,6 +282,7 @@ final class RemoteSessionStore: ObservableObject {
         let savedFps = defaults.integer(forKey: "qlink.fps")
         targetFps = savedFps > 0 ? savedFps : 60
         qualityPreset = IOSQualityPreset(rawValue: defaults.integer(forKey: "qlink.quality.preset")) ?? .auto
+        customBitrateMode = false
         trueColor444 = defaults.bool(forKey: "qlink.truecolor")
         qualityIntentMode = max(0, min(3, defaults.integer(forKey: "qlink.quality.intent")))
         clipboardSyncEnabled = defaults.object(forKey: "qlink.sec.clip") as? Bool ?? true

@@ -406,14 +406,14 @@ const MEDIA_INITIAL_WINDOW: u64 = 96 * 1024;
 /// Shared QUIC datagram send buffer size. Exported so `HostVideoSender` computes exact queued
 /// backlog (`QUIC_DGRAM_SEND_BUF_BYTES - conn.datagram_send_buffer_space()`) with zero drift,
 /// while route-aware `backlog_limit()` + `keyframe_limit` strictly bound WAN/5G/Relay queuing!
-pub const QUIC_DGRAM_SEND_BUF_BYTES: usize = 2 * 1024 * 1024;
+pub const QUIC_DGRAM_SEND_BUF_BYTES: usize = 512 * 1024;
 
 /// Shared QUIC transport tuning for Host and Viewer.
 ///
-/// Uses BBR instead of the default Cubic. Cubic halves its window on any loss and then
-/// regrows it slowly, so on Wi-Fi a single lost packet makes datagrams queue in the
-/// send buffer and latency climbs. BBR paces to the measured bottleneck bandwidth and
-/// does not collapse its window on random (non-congestive) loss, which RS-FEC already covers.
+/// Uses Cubic instead of `quinn-proto 0.11.19`'s experimental BBR (which contains an upstream
+/// `cwnd_gain < target_window` typo + app-limited startup trap that balloons `cwnd` to 45–934 MB
+/// on frame-paced video streams and disables congestion control). Cubic respects packet loss and
+/// keeps `cwnd` bounded while `NetSqc` + `MicroPacer` handle smooth media rate control.
 fn low_latency_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     // 30s idle timeout + 2.5s keepalive prevents spurious disconnects across aggressive
@@ -431,16 +431,15 @@ fn low_latency_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportCo
     transport.mtu_discovery_config(None);
     transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
     transport.datagram_send_buffer_size(QUIC_DGRAM_SEND_BUF_BYTES);
-    let mut bbr = quinn::congestion::BbrConfig::default();
-    bbr.initial_window(MEDIA_INITIAL_WINDOW);
-    transport.congestion_controller_factory(Arc::new(bbr));
+    let mut cubic = quinn::congestion::CubicConfig::default();
+    cubic.initial_window(MEDIA_INITIAL_WINDOW);
+    transport.congestion_controller_factory(Arc::new(cubic));
     Ok(transport)
 }
 
-/// Separate BBR congestion-domain transport for `qlink-bulk/2` (files, terminal, port-forward).
-/// Uses BBR (with conservative 128 KiB initial window and bounded 4 MiB send / 8 MiB stream /
-/// 16 MiB connection windows) so 5G random micro-loss (2-3%) never collapses throughput like Cubic,
-/// while `LinkCoordinator` handles LEDBAT delta-RTT yielding to protect concurrent interactive video.
+/// Separate Cubic congestion-domain transport for `qlink-bulk/2` (files, terminal, port-forward).
+/// Bounded 4 MiB send / 8 MiB stream / 16 MiB connection windows prevent `quinn-proto 0.11.19`
+/// experimental BBR `cwnd` explosion, while `LinkCoordinator` handles LEDBAT delta-RTT yielding.
 fn bulk_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     transport.max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into()?));
@@ -453,9 +452,9 @@ fn bulk_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportConfig> {
     transport.receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
     transport.stream_receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024));
     transport.send_window(4 * 1024 * 1024);
-    let mut bbr = quinn::congestion::BbrConfig::default();
-    bbr.initial_window(128 * 1024);
-    transport.congestion_controller_factory(Arc::new(bbr));
+    let mut cubic = quinn::congestion::CubicConfig::default();
+    cubic.initial_window(128 * 1024);
+    transport.congestion_controller_factory(Arc::new(cubic));
     Ok(transport)
 }
 

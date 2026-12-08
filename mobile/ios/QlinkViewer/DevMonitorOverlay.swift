@@ -98,7 +98,7 @@ struct DevMonitorOverlay: View {
             .zIndex(99)
             .task(id: open) {
                 while !Task.isCancelled {
-                    pollOnce()
+                    await pollOnceAsync()
                     try? await Task.sleep(nanoseconds: open ? 1_000_000_000 : 2_500_000_000)
                 }
             }
@@ -110,8 +110,12 @@ struct DevMonitorOverlay: View {
         }
     }
 
-    private func pollOnce() {
+    private func pollOnceAsync() async {
+        let seqSnapshot = lastSeq
         let atRaw = bridge.autoTestStatusJson()
+        let (s7Raw, raw) = await Task.detached(priority: .utility) {
+            (DevTelemetry.getStage7StatusJSON(), DevTelemetry.poll(sinceSeq: seqSnapshot))
+        }.value
         if let atData = atRaw.data(using: .utf8),
            let atObj = try? JSONSerialization.jsonObject(with: atData) as? [String: Any] {
             let runningNow = (atObj["running"] as? Bool) ?? false
@@ -130,14 +134,13 @@ struct DevMonitorOverlay: View {
                 runUpload(sliceOnly: false, key: "auto_full")
             }
         }
-        if let s7Data = DevTelemetry.getStage7StatusJSON().data(using: .utf8),
+        if let s7Data = s7Raw.data(using: .utf8),
            let s7 = (try? JSONSerialization.jsonObject(with: s7Data)) as? [String: Any] {
             if let en = s7["enabled"] as? Bool { stage7Enabled = en }
             if let fc = s7["file_count"] as? NSNumber { stage7FileCount = fc.intValue }
             if let pc = s7["pcap_count"] as? NSNumber { stage7PcapCount = pc.intValue }
             if let tb = s7["total_bytes"] as? NSNumber { stage7Bytes = tb.int64Value }
         }
-        let raw = DevTelemetry.poll(sinceSeq: lastSeq)
         guard let data = raw.data(using: .utf8),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
         if let v = obj["error_count"] as? NSNumber { errorCount = v.intValue }

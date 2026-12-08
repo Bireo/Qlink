@@ -238,6 +238,7 @@ class RemoteSessionController(
     fun reloadPrefsFromStorage() {
         targetFps = prefs.getInt("target_fps", 60)
         qualityPreset = QualityPreset.entries.getOrElse(prefs.getInt("quality_preset", 0)) { QualityPreset.AUTO }
+        customBitrateMode = false
         trueColor444 = prefs.getBoolean("true_color_444", false)
         qualityIntentMode = prefs.getInt("quality_intent", 0).coerceIn(0, 3)
         clipboardSyncEnabled = prefs.getBoolean("clipboard_sync", true)

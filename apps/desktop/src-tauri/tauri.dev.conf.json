@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Qlink Dev",
-  "version": "2.1.4-dev",
+  "version": "2.1.5-dev",
   "identifier": "io.qlink.desktop.dev",
   "app": {
     "windows": [

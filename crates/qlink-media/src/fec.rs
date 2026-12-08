@@ -147,8 +147,16 @@ pub fn plan_shards_adaptive(
         m = m.max(1);
     }
     if congested {
-        let cap = ((k as f64) * 0.16).ceil() as usize;
-        m = m.min(cap.max(usize::from(is_keyframe)));
+        let cap = ((k as f64) * 0.20).ceil() as usize;
+        // Preserve a viable keyframe parity floor even under congestion so large IDRs (e.g. k=49)
+        // never drop to m=2 (4% parity) and die on 1-2 lost shards during 8-12% real loss.
+        let kf_floor = if is_keyframe && k >= 12 {
+            let baseline = ((k as f64) * f64::from(fallback_ratio.clamp(0.10, 0.16))).ceil() as usize;
+            baseline.max(3)
+        } else {
+            usize::from(is_keyframe)
+        };
+        m = m.max(kf_floor).min(cap.max(kf_floor));
     } else if eff_loss < 0.2 && fallback_ratio <= 0.001 && !is_keyframe {
         m = 0;
     } else if linear_m > 0 && eff_loss < 0.5 && fallback_ratio > 0.05 {
@@ -463,9 +471,10 @@ impl FecDecoder {
             };
             if crate::sqc::weaknet_adapt_enabled() {
                 let jitter_grace = if j >= 2.0 { j * 1.55 + 12.0 } else { 0.0 };
-                let ms = rtt_grace.max(jitter_grace).clamp(floor, 140.0) as u64;
+                let ms = rtt_grace.max(jitter_grace).clamp(floor, 280.0) as u64;
                 self.reorder_grace = Duration::from_millis(ms);
-                let exp_ms = (FRAME_EXPIRE.as_millis() as f64 + j * 1.6).clamp(120.0, 260.0) as u64;
+                let exp_ms = (FRAME_EXPIRE.as_millis() as f64 + j * 1.6 + self.rtt_ms * 0.5)
+                    .clamp(120.0, 550.0) as u64;
                 self.pframe_expire = Duration::from_millis(exp_ms);
                 self.max_deferred_p_frames = if j >= 20.0 {
                     ((ms as usize) / 14 + 2).clamp(MAX_DEFERRED_P_FRAMES, 12)
@@ -490,7 +499,7 @@ impl FecDecoder {
         } else {
             base_ms
         };
-        let ms = rtt_part.max(jit_part).clamp(base_ms, 520.0);
+        let ms = rtt_part.max(jit_part).clamp(base_ms, 1600.0);
         Duration::from_millis(ms as u64)
     }
 
@@ -1603,6 +1612,26 @@ mod tests {
         assert!(
             dec.pending.is_empty(),
             "all malformed frame_byte_len shards must be rejected before entering pending"
+        );
+    }
+
+    #[test]
+    fn dec8_congested_keyframe_fec_never_collapses_to_4pct_and_wan_expire_scales() {
+        // Regression (Dec 8 P0): k=49 keyframe under congestion & low reported loss must NOT drop to m=2 (4%)
+        let (k, m, _) = plan_shards_adaptive(49 * 1128, 0.8, true, true, 0.14, 1128);
+        assert_eq!(k, 49);
+        assert!(
+            m >= 5,
+            "congested k=49 keyframe must retain viable parity floor (>=10%), got m={m}"
+        );
+        // Regression (Dec 8 P0): WAN high-RTT keyframe expire limit must exceed old 520ms hard cap
+        let mut dec = FecDecoder::new();
+        dec.rtt_ms = 450.0;
+        dec.jitter_ms = 80.0;
+        assert!(
+            dec.keyframe_expire_limit() >= Duration::from_millis(1000),
+            "high-RTT WAN keyframe expire must scale past 520ms, got {:?}",
+            dec.keyframe_expire_limit()
         );
     }
 }

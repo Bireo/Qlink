@@ -359,10 +359,12 @@ impl MicroPacer {
         let raw_ms = (total_bytes as f64 * 8.0) / target_bps * 1000.0;
         let frame_iv_ms = 1000.0 / (fps.clamp(15, 144) as f64);
         let clamped_ms = if is_keyframe {
+            // Scale keyframe spread to actual wire serialization time (capped at 350ms P2P / 420ms Relay)
+            // instead of 45ms/120ms, preventing 10x-26x IDR bursts into constrained WAN/5G bottlenecks.
             if is_relay {
-                raw_ms.clamp(4.0, 120.0)
+                raw_ms.clamp(4.0, 420.0)
             } else {
-                raw_ms.clamp(3.0, 45.0)
+                raw_ms.clamp(3.0, 350.0)
             }
         } else {
             let max_p_ms = (frame_iv_ms * 0.80).clamp(4.0, 26.0);
@@ -1283,8 +1285,15 @@ mod tests {
             "smooth 30fps P-frame spread should scale up to <=26ms, got {:?}",
             smooth_30
         );
-        // Direct P2P keyframe stays strictly bounded <= 45ms so latency never balloons.
+        // Direct P2P keyframe disperses at ~1.10x estimated wire rate (80KB @ 8Mbps ~= 72.7ms)
+        // instead of blasting in 45ms, while remaining strictly bounded <= 350ms on slow WAN links.
         let smooth_kf = MicroPacer::compute_spread_window_smooth(80_000, 8_000, 60, true, false);
-        assert!(smooth_kf <= Duration::from_millis(45));
+        assert!(
+            smooth_kf >= Duration::from_millis(65) && smooth_kf <= Duration::from_millis(85),
+            "80KB IDR @ 8Mbps should pace near wire rate (~72.7ms), got {:?}",
+            smooth_kf
+        );
+        let slow_wan_kf = MicroPacer::compute_spread_window_smooth(150_000, 1_000, 30, true, false);
+        assert!(slow_wan_kf <= Duration::from_millis(350));
     }
 }

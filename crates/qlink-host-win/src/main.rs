@@ -1203,6 +1203,7 @@ async fn serve_peer(
                 )),
             })
             .await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
         peer.close();
         return;
     }
@@ -1464,10 +1465,10 @@ async fn serve_peer(
         privacy.set_enabled(true);
     }
 
-    // Phase 4: Dedicated thread for Host physical speaker mute-run (auto-restores original mute on exit when enabled!)
+    // Phase 4: Dedicated thread for Host physical speaker mute-run (skip on tools_only bulk sessions)
     let (mute_tx, mute_rx) = std::sync::mpsc::channel::<MuteCmd>();
     let host_muted_flag = Arc::new(AtomicBool::new(false));
-    let mute_thread = {
+    let mute_thread = if !tools_only {
         let muted_flag = host_muted_flag.clone();
         let initial_mute = cfg.mute_host;
         std::thread::Builder::new()
@@ -1521,13 +1522,16 @@ async fn serve_peer(
                 let _ = (mute_rx, muted_flag, initial_mute);
             })
             .ok()
+    } else {
+        drop(mute_rx);
+        None
     };
 
     // Phase 4: Dedicated thread for ViGEmBus Virtual Xbox 360 Controller (4 slots + rumble feedback)
     let (rumble_tx, mut rumble_rx) = mpsc::channel::<qlink_proto::control::GamepadRumble>(32);
     let (gamepad_tx, gamepad_rx) = std::sync::mpsc::channel::<qlink_proto::control::GamepadState>();
     let gamepad_ready_flag = Arc::new(AtomicBool::new(false));
-    let gamepad_thread = if cfg.gamepad_enabled {
+    let gamepad_thread = if !tools_only && cfg.gamepad_enabled {
         let ready_flag = gamepad_ready_flag.clone();
         std::thread::Builder::new()
             .name("qlink-host-gamepad".into())
@@ -1547,7 +1551,7 @@ async fn serve_peer(
     };
 
     // Phase 4 + VIEW-04 + QLK-041: Multi-Viewer & Controller real per-stream voice mixer (`MEDIA_MIC_ADPCM 0x22`)
-    let mic_thread = if cfg.mic_enabled {
+    let mic_thread = if !tools_only && cfg.mic_enabled {
         let mut mic_rx = peer.take_mic_rx();
         let mic_session_id = peer.session_id.clone();
         std::thread::Builder::new()
@@ -2466,7 +2470,7 @@ async fn serve_peer(
                         if let Ok(mut sqc) = net_sqc_tx.lock() {
                             let cur_br = video_target_bitrate.load(Ordering::Relaxed);
                             let dec = sqc.on_send_pressure(video_sender.rtt_ms(), streak, Instant::now());
-                            let bounded = dec.video_bitrate_kbps.clamp(1_000, cur_br.max(1_000));
+                            let bounded = dec.video_bitrate_kbps.clamp(800, cur_br.max(800));
                             if bounded < cur_br {
                                 video_target_bitrate.store(bounded, Ordering::Relaxed);
                                 video_sender.set_rate_hints(
@@ -2476,6 +2480,9 @@ async fn serve_peer(
                             }
                         }
                     }
+                    // Do not advance `frame_id` when 0 shards were transmitted; otherwise the
+                    // viewer's `is_contiguous_next()` observes permanent frame_id holes!
+                    continue;
                 }
                 Ok(_) => {
                     dropping = false;
@@ -4003,14 +4010,22 @@ async fn serve_peer(
                             } else {
                                 br.min(4_500)
                             };
-                            target_bitrate.store(init_br, Ordering::Relaxed);
+                            let effective_init = if let Ok(mut sqc) = net_sqc.lock() {
+                                sqc.sync_manual_bitrate_respecting_congestion(
+                                    init_br,
+                                    peer.path.route.is_lan(),
+                                )
+                            } else {
+                                init_br
+                            };
+                            target_bitrate.store(effective_init, Ordering::Relaxed);
                             if use_legacy_governor {
-                                peer.on_manual_bitrate_change(init_br);
+                                peer.on_manual_bitrate_change(effective_init);
                             }
-                            if let Ok(mut sqc) = net_sqc.lock() {
-                                sqc.sync_manual_bitrate(init_br);
-                            }
-                            video_sender_ctrl.set_rate_hints(init_br, target_fps.load(Ordering::Relaxed));
+                            video_sender_ctrl.set_rate_hints(
+                                effective_init,
+                                target_fps.load(Ordering::Relaxed),
+                            );
                         } else {
                             user_bitrate_ceiling.store(50_000, Ordering::Relaxed);
                             // Only reset bitrate & Governor when transitioning FROM manual -> auto.
@@ -4600,12 +4615,12 @@ async fn serve_peer(
                                 || base_dl_loss >= 10.0
                                 || rtt_queue_ms >= 120.0;
                             let manual_floor = if peer.path.route.is_relay() || raw_manual_severe {
-                                1_000
+                                800
                             } else {
-                                (br_cap / 3).clamp(1_000, 3_000)
+                                (br_cap / 3).clamp(800, 3_000)
                             };
-                            let min_allowed = if is_auto_q { 1_000 } else { manual_floor };
-                            let clamped = kbps.clamp(min_allowed, br_cap.max(1_000));
+                            let min_allowed = if is_auto_q { 800 } else { manual_floor };
+                            let clamped = kbps.clamp(min_allowed, br_cap.max(800));
                             manual_severe_streak = if raw_manual_severe {
                                 manual_severe_streak.saturating_add(1)
                             } else {
@@ -6392,23 +6407,38 @@ fn run_win_capture_encode_loop(
                 !route_is_lan || intent == qlink_proto::control::QualityIntentMode::Gaming,
                 Ordering::Relaxed,
             );
-            if auto_quality.load(Ordering::Relaxed) && sc >= 100 {
+            // Always propagate ContentProbe hint (even in manual mode) so NVENC isn't stuck in Static.
+            let cur_content = content_probe.current();
+            let hint_u8 = match cur_content {
+                qlink_media::operating_point::ContentClass::Static => 0u8,
+                qlink_media::operating_point::ContentClass::OfficeText => 1u8,
+                qlink_media::operating_point::ContentClass::Motion => 2u8,
+            };
+            ctrl.content_hint.store(hint_u8, Ordering::Relaxed);
+            if let Some(ref enc) = fallback_encoder {
+                enc.set_content_hint(qlink_win_codec::codec::EncoderContentHint::from_u8(
+                    hint_u8,
+                ));
+            }
+            // Emergency BPP safety: even in manual presets, if WAN congestion crushes bitrate so
+            // hard that BPP falls below usable floor (<0.020 HEVC / <0.028 H264), let EncodeSqc
+            // downscale resolution instead of emitting 137-shard IDRs at 2076x1168@1000kbps.
+            let manual_pixels_per_sec = (pmw.max(1280) as f64) * (pmh.max(720) as f64) * (cur_fps.max(15) as f64);
+            let manual_est_bpp = if manual_pixels_per_sec > 0.0 {
+                (br_now as f64 * 1000.0) / manual_pixels_per_sec
+            } else {
+                1.0
+            };
+            let emergency_bpp_floor = if want_codec == VideoCodecKind::Hevc { 0.020 } else { 0.028 };
+            let emergency_manual_downscale = !route_is_lan
+                && !auto_quality.load(Ordering::Relaxed)
+                && br_now < 4_000
+                && manual_est_bpp < emergency_bpp_floor;
+            if (auto_quality.load(Ordering::Relaxed) && sc >= 100) || emergency_manual_downscale {
                 let s2_cap_opt = qlink_media::pipeline::capture_opt_enabled();
                 encode_sqc.set_recent_input_wake(
                     s2_cap_opt && ctrl.input_active_within_ms(1500),
                 );
-                let cur_content = content_probe.current();
-                let hint_u8 = match cur_content {
-                    qlink_media::operating_point::ContentClass::Static => 0u8,
-                    qlink_media::operating_point::ContentClass::OfficeText => 1u8,
-                    qlink_media::operating_point::ContentClass::Motion => 2u8,
-                };
-                ctrl.content_hint.store(hint_u8, Ordering::Relaxed);
-                if let Some(ref enc) = fallback_encoder {
-                    enc.set_content_hint(qlink_win_codec::codec::EncoderContentHint::from_u8(
-                        hint_u8,
-                    ));
-                }
                 let is_link_clean = link_clean.load(Ordering::Relaxed);
                 let op = encode_sqc.select_operating_point(
                     cur_rect.2,
@@ -6484,7 +6514,20 @@ fn run_win_capture_encode_loop(
                         manual_fps = manual_fps.min(30);
                     }
                     qlink_proto::control::QualityIntentMode::OfficeText => {
-                        // Align with Auto mode: honor explicit user FPS (e.g. 90/144fps) when bandwidth allows.
+                        // OfficeText: prioritize sharp native text resolution; trade FPS down to 20fps
+                        // on constrained links (<4 Mbps) so every pixel stays crisp without blur.
+                        if !route_is_lan && br_now < 4_000 {
+                            manual_fps = manual_fps.min(20);
+                        }
+                    }
+                    qlink_proto::control::QualityIntentMode::Gaming => {
+                        // Gaming: prioritize fluid frame rate & low latency; cap resolution at 1080p
+                        // when WAN bandwidth < 12 Mbps so 60-120fps never stalls on giant 2K/4K frames.
+                        if !route_is_lan && br_now < 12_000 {
+                            (eff_mw, eff_mh) = qlink_media::operating_point::effective_max_dimensions(
+                                eff_mw, eff_mh, 1920, 1080, 0, 0,
+                            );
+                        }
                     }
                     _ => {}
                 }
