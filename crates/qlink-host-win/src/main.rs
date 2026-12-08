@@ -3752,6 +3752,7 @@ async fn serve_peer(
                                             effective
                                         };
                                         user_bitrate_ceiling.store(route_safe_effective, Ordering::Relaxed);
+                                        producer_ctrl.manual_bitrate_ceiling.store(route_safe_effective, Ordering::Relaxed);
                                         let is_startup_sync =
                                             peer.session_elapsed() < Duration::from_secs(3);
                                         if !is_auto || !prev_auto || chroma_changed {
@@ -3856,6 +3857,7 @@ async fn serve_peer(
                                     auto_quality_flag.store(false, Ordering::Relaxed);
                                     base_bitrate_kbps.store(clamped, Ordering::Relaxed);
                                     user_bitrate_ceiling.store(clamped, Ordering::Relaxed);
+                                    producer_ctrl.manual_bitrate_ceiling.store(clamped, Ordering::Relaxed);
                                     target_bitrate.store(clamped, Ordering::Relaxed);
                                     if use_legacy_governor {
                                         peer.on_manual_bitrate_change(clamped);
@@ -3999,6 +4001,7 @@ async fn serve_peer(
                             let br = qi.manual_bitrate_kbps.clamp(1_000, 50_000);
                             base_bitrate_kbps.store(br, Ordering::Relaxed);
                             user_bitrate_ceiling.store(br, Ordering::Relaxed);
+                            producer_ctrl.manual_bitrate_ceiling.store(br, Ordering::Relaxed);
                             // On non-LAN startup (<3s), cap initial rate safely to <=4.5 Mbps (Relay <=3 Mbps)
                             // so a saved 35M Original preset NEVER blasts 39 Mbps into a weak 5G uplink on frame 1!
                             // Governor will ramp smoothly up to `user_bitrate_ceiling` as soon as the link proves clean.
@@ -4614,23 +4617,24 @@ async fn serve_peer(
                             let raw_manual_severe = fec_unrec_1s >= 8
                                 || base_dl_loss >= 10.0
                                 || rtt_queue_ms >= 120.0;
-                            let manual_floor = if peer.path.route.is_relay() || raw_manual_severe {
-                                800
-                            } else {
-                                (br_cap / 3).clamp(800, 3_000)
-                            };
-                            let min_allowed = if is_auto_q { 800 } else { manual_floor };
-                            let clamped = kbps.clamp(min_allowed, br_cap.max(800));
+                            // Single-owner NetSqc bitrate (v2.1.6-dev): NEVER artificially clamp manual
+                            // mode UP to 3,000 kbps against NetSqc's own congestion decision (which caused
+                            // 5Hz 877 <-> 3000 oscillation and 365 resolution resizes in 2.1.5-dev!).
+                            let clamped = kbps.clamp(800, br_cap.max(800));
                             manual_severe_streak = if raw_manual_severe {
                                 manual_severe_streak.saturating_add(1)
                             } else {
                                 0
                             };
-                            let link_clean_for_ramp =
-                                rtt_queue_ms < 60.0 && base_dl_loss < 4.5 && fec_unrec_1s <= 1;
+                            let link_clean_for_ramp = rtt_queue_ms < 55.0
+                                && base_dl_loss < 4.5
+                                && fec_unrec_1s <= 1
+                                && !sqc_congested
+                                && video_sender_ctrl.queued_bytes() < 24 * 1024;
                             let allow_manual_adapt = !is_auto_q
                                 && ((clamped < cur_br
                                     && (manual_severe_streak >= 2
+                                        || sqc_congested
                                         || peer.path.route.is_relay()))
                                     || (clamped > cur_br && cur_br < br_cap && link_clean_for_ramp));
                             if (is_auto_q && (clamped <= cur_br || link_clean_for_ramp)) || allow_manual_adapt {
@@ -6420,21 +6424,11 @@ fn run_win_capture_encode_loop(
                     hint_u8,
                 ));
             }
-            // Emergency BPP safety: even in manual presets, if WAN congestion crushes bitrate so
-            // hard that BPP falls below usable floor (<0.020 HEVC / <0.028 H264), let EncodeSqc
-            // downscale resolution instead of emitting 137-shard IDRs at 2076x1168@1000kbps.
-            let manual_pixels_per_sec = (pmw.max(1280) as f64) * (pmh.max(720) as f64) * (cur_fps.max(15) as f64);
-            let manual_est_bpp = if manual_pixels_per_sec > 0.0 {
-                (br_now as f64 * 1000.0) / manual_pixels_per_sec
-            } else {
-                1.0
-            };
-            let emergency_bpp_floor = if want_codec == VideoCodecKind::Hevc { 0.020 } else { 0.028 };
-            let emergency_manual_downscale = !route_is_lan
-                && !auto_quality.load(Ordering::Relaxed)
-                && br_now < 4_000
-                && manual_est_bpp < emergency_bpp_floor;
-            if (auto_quality.load(Ordering::Relaxed) && sc >= 100) || emergency_manual_downscale {
+            // Strict priority rule (v2.1.6-dev):
+            // - ONLY Auto quality mode (`auto_quality == true && sc >= 100`) may adapt resolution via EncodeSqc.
+            // - Manual quality presets have highest priority and strictly lock resolution to the user's
+            //   chosen tier (`manual_bitrate_ceiling`), eliminating 365x mid-session resize oscillation!
+            if auto_quality.load(Ordering::Relaxed) && sc >= 100 {
                 let s2_cap_opt = qlink_media::pipeline::capture_opt_enabled();
                 encode_sqc.set_recent_input_wake(
                     s2_cap_opt && ctrl.input_active_within_ms(1500),
@@ -6489,15 +6483,14 @@ fn run_win_capture_encode_loop(
                 }
                 (op.width, op.height, op.fps)
             } else {
-                // Manual quality tiers + Scene Intent truly differentiate resolution, QP, and FPS:
-                // - Smooth (<=7M / scale 75): scaled phone-fit
-                // - HD (>=8M) & UHD (>=18M): unlocks native Host 2K (up to 2560x1440) so GPU skips blurry 0.81x downscale!
-                // - Original (>=28M) or OfficeText (>=8M): unlocks native Host 4K (up to 3840x2160) + minQP=8
-                let (eff_pmw, eff_pmh) = if br_now >= 28_000
-                    || (intent == qlink_proto::control::QualityIntentMode::OfficeText && br_now >= 8_000)
+                // Manual quality tiers + Scene Intent strictly lock resolution on `manual_ceil`
+                // (never dynamic `br_now`), so congestion never triggers mid-session encoder rebuilds!
+                let manual_ceil = ctrl.manual_bitrate_ceiling.load(Ordering::Relaxed).max(br_now);
+                let (eff_pmw, eff_pmh) = if manual_ceil >= 28_000
+                    || (intent == qlink_proto::control::QualityIntentMode::OfficeText && manual_ceil >= 8_000)
                 {
                     (pmw.max(3840), pmh.max(2160))
-                } else if br_now >= 8_000 {
+                } else if manual_ceil >= 8_000 {
                     (pmw.max(2560), pmh.max(1440))
                 } else {
                     (pmw, pmh)
@@ -6514,16 +6507,15 @@ fn run_win_capture_encode_loop(
                         manual_fps = manual_fps.min(30);
                     }
                     qlink_proto::control::QualityIntentMode::OfficeText => {
-                        // OfficeText: prioritize sharp native text resolution; trade FPS down to 20fps
-                        // on constrained links (<4 Mbps) so every pixel stays crisp without blur.
-                        if !route_is_lan && br_now < 4_000 {
-                            manual_fps = manual_fps.min(20);
+                        // OfficeText: preserve sharp native text resolution; cap FPS gently on tight links.
+                        if !route_is_lan && br_now < 3_000 {
+                            manual_fps = manual_fps.min(24);
                         }
                     }
                     qlink_proto::control::QualityIntentMode::Gaming => {
-                        // Gaming: prioritize fluid frame rate & low latency; cap resolution at 1080p
-                        // when WAN bandwidth < 12 Mbps so 60-120fps never stalls on giant 2K/4K frames.
-                        if !route_is_lan && br_now < 12_000 {
+                        // Gaming: cap resolution at 1080p only if the user's manual preset is < 12M
+                        // (locked on `manual_ceil`, never resizing mid-session on congestion!).
+                        if !route_is_lan && manual_ceil < 12_000 {
                             (eff_mw, eff_mh) = qlink_media::operating_point::effective_max_dimensions(
                                 eff_mw, eff_mh, 1920, 1080, 0, 0,
                             );

@@ -2228,12 +2228,23 @@ fn summarize_autotest_stage(
         .filter_map(|v| v.get("cwnd_bytes").and_then(|x| x.as_u64()))
         .max()
         .unwrap_or(0);
+    let cwnd_min_bytes: u64 = samples
+        .iter()
+        .filter_map(|v| v.get("cwnd_bytes").and_then(|x| x.as_u64()))
+        .filter(|&c| c > 0)
+        .min()
+        .unwrap_or(0);
+    let rtt_p50 = autotest_pct(&rtts, 50.0);
     let unique_rx_bytes: std::collections::HashSet<u64> = samples
         .iter()
         .filter_map(|v| v.get("bytes_rx_total").and_then(|x| x.as_u64()))
         .collect();
     let stale_frozen = samples.len() >= 6 && unique_rx_bytes.len() <= 1;
     let is_chaos = stage_id.contains("chaos") || stage_id.contains("64m");
+    let is_single_manual_tier = matches!(
+        stage_id,
+        "T1_baseline_35m_native" | "smooth_5m" | "hd_12m" | "uhd_22m" | "original_35m"
+    );
     let gap_limit = if is_chaos { 650.0 } else { 320.0 };
     let mut fail_reasons: Vec<String> = Vec::new();
     if samples.is_empty() {
@@ -2245,8 +2256,8 @@ fn summarize_autotest_stage(
     if fps_p50 < 10.0 {
         fail_reasons.push(format!("low_fps_p50:{fps_p50:.1}"));
     }
-    if rtt_p95 >= 300.0 {
-        fail_reasons.push(format!("high_rtt_p95:{rtt_p95:.1}ms"));
+    if rtt_p95 >= 300.0 || (rtt_p50 > 0.0 && rtt_p95 > (rtt_p50 * 3.0).max(300.0)) {
+        fail_reasons.push(format!("high_rtt_p95:{rtt_p95:.1}ms(p50:{rtt_p50:.1}ms)"));
     }
     if max_gap_ms > gap_limit {
         fail_reasons.push(format!("stutter_gap:{max_gap_ms:.0}ms>{gap_limit:.0}ms"));
@@ -2257,14 +2268,28 @@ fn summarize_autotest_stage(
             cwnd_max_bytes as f64 / (1024.0 * 1024.0)
         ));
     }
+    if cwnd_min_bytes > 0 && cwnd_min_bytes < 16 * 1024 {
+        fail_reasons.push(format!(
+            "cwnd_min_collapse:{:.1}KB<16KB",
+            cwnd_min_bytes as f64 / 1024.0
+        ));
+    }
+    if is_single_manual_tier && resolutions.len() > 1 {
+        fail_reasons.push(format!(
+            "manual_res_unlocked:{}x_resolutions",
+            resolutions.len()
+        ));
+    }
     let passed = fail_reasons.is_empty();
     serde_json::json!({
         "stage_id": stage_id,
         "stage_name": stage_name,
         "samples": samples.len(),
+        "cwnd_min_kb": ((cwnd_min_bytes as f64 / 1024.0) * 10.0).round() / 10.0,
         "cwnd_max_mb": ((cwnd_max_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0,
+        "manual_res_lock_ok": !(is_single_manual_tier && resolutions.len() > 1),
         "stale_frozen": stale_frozen,
-        "rtt_p50_ms": (autotest_pct(&rtts, 50.0) * 10.0).round() / 10.0,
+        "rtt_p50_ms": (rtt_p50 * 10.0).round() / 10.0,
         "rtt_p95_ms": (rtt_p95 * 10.0).round() / 10.0,
         "fps_p50": (fps_p50 * 10.0).round() / 10.0,
         "fps_min": (fps_min * 10.0).round() / 10.0,
@@ -2432,7 +2457,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             let obj = serde_json::json!({
                 "type": if running { "autotest_progress" } else { "autotest_done" },
                 "run_id": run_id,
-                "suite_version": "v4.0-chaos-64m",
+                "suite_version": "v4.1-hell-64m",
                 "running": running,
                 "stage_idx": idx,
                 "stage_total": TOTAL_STAGES,
@@ -2456,7 +2481,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             0,
             &run_id,
             &sid,
-            &serde_json::json!({ "version": "v4.0-chaos-64m", "stages": TOTAL_STAGES, "run_id": run_id }).to_string(),
+            &serde_json::json!({ "version": "v4.1-hell-64m", "stages": TOTAL_STAGES, "run_id": run_id }).to_string(),
         );
 
         async fn sample_window(
@@ -3279,13 +3304,14 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             let mut switch_idx = 0u32;
             let mut tick = 0u32;
             while chaos_start.elapsed() < Duration::from_secs(20) && !cancel_flag.load(Ordering::Acquire) {
-                // Switch quality/intent/FPS every 1.5s while bulk file & 120Hz mouse run!
-                if tick % 150 == 0 {
-                    match switch_idx % 4 {
+                // Switch quality/intent/FPS 20 times (every ~1.0s) while bulk file & 120Hz mouse run!
+                if tick % 100 == 0 {
+                    match switch_idx % 5 {
                         0 => send_intent_ex(0, 35_000, 60, 100, true),
                         1 => send_intent_ex(2, 28_000, 120, 100, false),
                         2 => send_intent_ex(1, 20_000, 60, 100, false),
-                        _ => send_intent_ex(0, 12_000, 60, 100, false),
+                        3 => send_intent_ex(0, 12_000, 60, 100, false),
+                        _ => send_intent_ex(0, 5_000, 60, 75, false),
                     }
                     switch_idx += 1;
                 }

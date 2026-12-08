@@ -130,6 +130,12 @@ impl Drop for HostPeer {
     }
 }
 
+/// Reserved headroom inside `QUIC_DGRAM_SEND_BUF_BYTES` (128 KiB) exclusively protected for
+/// Opus audio datagrams (`0x20`/`0x28`), NACK (`0x24`), and ClockSync (`0x26`) on non-LAN links.
+/// Video shards are never admitted into this reserved slice, eliminating 388 KB video-induced
+/// FIFO starvation and audio tearing!
+const AUDIO_RESERVED_DGRAM_HEADROOM: usize = 48 * 1024;
+
 fn compute_backlog_limit(
     route: RouteKind,
     hotspot_link: bool,
@@ -139,31 +145,27 @@ fn compute_backlog_limit(
     now: Instant,
 ) -> usize {
     let base = if route == RouteKind::LanDirect {
-        (384 * 1024)
-            .max((kbps as usize).saturating_mul(32) / 8)
-            .min(768 * 1024)
+        96 * 1024
     } else {
-        // Tight ~20 ms wire-rate P-frame backlog budget (floor 32 KiB) so slow links stay
-        // responsive without queueing 200ms+ of stale delta frames inside Quinn's buffer.
-        let dynamic_20ms = ((kbps as usize).saturating_mul(20) / 8).clamp(32 * 1024, 192 * 1024);
+        // Tight ~20 ms wire-rate P-frame backlog budget capped strictly below the 80 KiB
+        // video admission slice inside QUIC_DGRAM_SEND_BUF_BYTES (128 KiB - 48 KiB audio reserve).
+        let dynamic_20ms = ((kbps as usize).saturating_mul(20) / 8).clamp(24 * 1024, 48 * 1024);
         match route {
-            RouteKind::RelayBackup => dynamic_20ms.clamp(64 * 1024, 96 * 1024),
-            _ if hotspot_link => dynamic_20ms.min(112 * 1024),
+            RouteKind::RelayBackup => dynamic_20ms.min(40 * 1024),
+            _ if hotspot_link => dynamic_20ms.min(44 * 1024),
             _ => dynamic_20ms,
         }
     };
     let fps_clamped = fps.clamp(15, 144) as u64;
     let frame_grace_ms = (2000 / fps_clamped).clamp(25, 65);
     let max_cap = match route {
-        RouteKind::RelayBackup => 192 * 1024,
-        RouteKind::LanDirect => 1024 * 1024,
-        _ if hotspot_link => 256 * 1024,
-        _ => 384 * 1024,
+        RouteKind::LanDirect => 104 * 1024,
+        RouteKind::RelayBackup => 64 * 1024,
+        _ if hotspot_link => 68 * 1024,
+        _ => 72 * 1024,
     };
     if let Some((idr_at, idr_bytes)) = last_idr {
-        // Wire-drain-aware post-IDR grace: size grace to the actual wire drain time of the IDR
-        // (`idr_bytes * 8 / kbps`, capped at 240ms) and decay its headroom linearly so P-frames
-        // right behind a draining IDR never trigger self-oscillating IDR storms!
+        // Wire-drain-aware post-IDR grace bounded strictly below Audio's reserved headroom!
         let drain_ms = ((idr_bytes as u64).saturating_mul(8) / u64::from(kbps.max(1_000)))
             .saturating_add(15)
             .clamp(frame_grace_ms, 240);
@@ -173,7 +175,7 @@ fn compute_backlog_limit(
             let rem_idr = ((idr_bytes as f64) * rem_frac).round() as usize;
             return base
                 .saturating_add(rem_idr)
-                .max(base.saturating_add(32 * 1024))
+                .max(base.saturating_add(16 * 1024))
                 .min(max_cap);
         }
     }
@@ -182,10 +184,10 @@ fn compute_backlog_limit(
 
 fn compute_keyframe_backlog_limit(route: RouteKind, hotspot_link: bool, limit: usize) -> usize {
     match route {
-        RouteKind::LanDirect => 1024 * 1024,
-        RouteKind::RelayBackup => limit.saturating_mul(2).clamp(160 * 1024, 320 * 1024),
-        _ if hotspot_link => limit.saturating_mul(3).clamp(256 * 1024, 512 * 1024),
-        _ => limit.saturating_mul(4).clamp(320 * 1024, 640 * 1024),
+        RouteKind::LanDirect => 112 * 1024,
+        RouteKind::RelayBackup => limit.saturating_mul(2).clamp(56 * 1024, 72 * 1024),
+        _ if hotspot_link => limit.saturating_mul(2).clamp(64 * 1024, 76 * 1024),
+        _ => limit.saturating_mul(2).clamp(64 * 1024, 80 * 1024),
     }
 }
 
@@ -1640,8 +1642,22 @@ async fn accept_peer_session(
     mux_handle.set_logical_peer_alias(actual_remote, initial_physical, armed_relay);
 
     // Phase 2.1: Dedicated persistent OS Micro-Pacer thread + 120ms/320ms RetransmitRing + NACK preemption.
+    // Two-tier Quinn datagram admission control: video shards NEVER invade Audio's reserved 48 KiB
+    // slice of QUIC_DGRAM_SEND_BUF_BYTES on non-LAN links, eliminating 388 KB FIFO audio tearing!
     let pacer_conn = conn.clone();
+    let pacer_is_lan = won.route == RouteKind::LanDirect;
     let pacer = Arc::new(MicroPacer::new(Arc::new(move |pkt| {
+        if !pacer_is_lan {
+            let mut free = pacer_conn.datagram_send_buffer_space();
+            if free < AUDIO_RESERVED_DGRAM_HEADROOM {
+                // Brief 2ms yield to let Quinn drain a couple of packets without starving Audio's lane.
+                std::thread::sleep(Duration::from_millis(2));
+                free = pacer_conn.datagram_send_buffer_space();
+                if free < AUDIO_RESERVED_DGRAM_HEADROOM {
+                    return;
+                }
+            }
+        }
         if qlink_net::wire_tap::is_enabled() {
             if let Some((vh, _)) = qlink_proto::media::VideoShardHeader::decode(pkt.clone()) {
                 qlink_net::wire_tap::record_media_datagram(
@@ -2663,45 +2679,57 @@ mod relay_negotiation_tests {
     #[test]
     fn red_team_post_idr_backlog_grace_prevents_self_oscillating_idr_storm() {
         let t0 = Instant::now();
-        // Normal cross-network P2P at 12 Mbps, 60fps: tight 20ms backlog ceiling (~30-32 KiB)
+        // Normal cross-network P2P at 12 Mbps, 60fps: tight 20ms backlog ceiling (~30 KiB)
         let steady = compute_backlog_limit(RouteKind::Ipv4P2p, false, 12_000, 60, None, t0);
-        assert_eq!(steady, 32 * 1024);
-        // Right after emitting a 200 KiB IDR on 12 Mbps (~136ms wire drain), P1 arriving 16ms later
-        // sees wire-drain-aware grace ceiling >= 200 KiB so P1 is NOT dropped by the IDR's own bytes!
+        assert_eq!(steady, 30_000);
+        // Right after emitting a 60 KiB IDR on 12 Mbps, P1 arriving 16ms later sees bounded
+        // wire-drain grace ceiling <= 72 KiB (strictly protecting Audio's 48 KiB reserved slice!).
         let during_grace = compute_backlog_limit(
             RouteKind::Ipv4P2p,
             false,
             12_000,
             60,
-            Some((t0, 200 * 1024)),
+            Some((t0, 60 * 1024)),
             t0 + Duration::from_millis(16),
         );
-        assert!(during_grace >= 200 * 1024, "P1 grace too low: {during_grace}");
-        // Mid-drain (60ms): ceiling decays smoothly below initial grace while still protecting in-flight IDR bytes.
+        assert!(
+            during_grace > steady && during_grace <= 72 * 1024,
+            "P1 grace must protect IDR without invading audio reserve: {during_grace}"
+        );
+        // Mid-drain (35ms): ceiling decays smoothly below initial grace while protecting in-flight IDR bytes.
         let mid_drain = compute_backlog_limit(
             RouteKind::Ipv4P2p,
             false,
             12_000,
             60,
-            Some((t0, 200 * 1024)),
-            t0 + Duration::from_millis(60),
+            Some((t0, 60 * 1024)),
+            t0 + Duration::from_millis(35),
         );
-        assert!(mid_drain > steady && mid_drain < during_grace, "mid-drain should decay smoothly: {mid_drain}");
-        // After wire-drain grace window expires (~151ms), steady low-latency ceiling resumes!
+        assert!(
+            mid_drain > steady && mid_drain <= during_grace,
+            "mid-drain should stay bounded and decay smoothly: {mid_drain} vs {during_grace}"
+        );
+        // After wire-drain grace window expires, steady low-latency ceiling resumes!
         let after_grace = compute_backlog_limit(
             RouteKind::Ipv4P2p,
             false,
             12_000,
             60,
-            Some((t0, 200 * 1024)),
-            t0 + Duration::from_millis(180),
+            Some((t0, 60 * 1024)),
+            t0 + Duration::from_millis(120),
         );
-        assert_eq!(after_grace, 32 * 1024);
+        assert_eq!(after_grace, 30_000);
 
-        // Keyframe backlog ceiling must keep >= 160 KiB recovery headroom on P2P (never 48 KiB deadlock!)
+        // Keyframe backlog ceiling must stay strictly <= 80 KiB on P2P/Relay so Audio ALWAYS keeps >=48 KiB headroom!
         let kf_p2p = compute_keyframe_backlog_limit(RouteKind::Ipv6Direct, false, steady);
-        assert!(kf_p2p >= 160 * 1024, "P2P keyframe limit too low: {kf_p2p}");
+        assert!(
+            (64 * 1024..=80 * 1024).contains(&kf_p2p),
+            "P2P keyframe limit must stay within 64-80 KiB audio-safe tier: {kf_p2p}"
+        );
         let kf_relay = compute_keyframe_backlog_limit(RouteKind::RelayBackup, false, steady);
-        assert!(kf_relay >= 96 * 1024, "Relay keyframe limit too low: {kf_relay}");
+        assert!(
+            (56 * 1024..=72 * 1024).contains(&kf_relay),
+            "Relay keyframe limit must stay within 56-72 KiB audio-safe tier: {kf_relay}"
+        );
     }
 }

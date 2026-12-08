@@ -489,6 +489,7 @@ final class QlinkBridge: ObservableObject {
                         t.isRelayOnly = route.contains("纯中转") || route.localizedCaseInsensitiveContains("relay")
                         bridge.telemetry = t
                         bridge.statusText = "正在加载桌面画面..."
+                        bridge.reportCurrentThermalState()
                         bridge.requestIdr()
                     case QLINK_STATE_ERROR:
                         bridge.isConnected = false

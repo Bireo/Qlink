@@ -13,7 +13,7 @@ final class LowLatencyAudioEngine {
     private var nodeAttached = false
     private var started = false
     private var pendingBuffers: Int = 0
-    private var maxPendingBuffers: Int = 10
+    private var maxPendingBuffers: Int = 16
     private var needsFadeIn: Bool = true
     private var lastWriteUptime: TimeInterval = 0
     private var generation: UInt64 = 0
@@ -88,9 +88,9 @@ final class LowLatencyAudioEngine {
             stateLock.unlock()
             return
         }
-        // Only apply 1ms fade-in after genuine silence/underrun (>= 85ms gap) or reset/drop;
-        // NEVER chop every normal 20ms packet when `pendingBuffers == 0`!
-        let genuineGap = lastWriteUptime > 0 && (now - lastWriteUptime) > 0.085
+        // Only apply 1ms fade-in after genuine silence/underrun (>= 140ms gap) or reset/drop;
+        // normal 5G jitter (40-120ms) plays smoothly without repetitive fade-chop tearing!
+        let genuineGap = lastWriteUptime > 0 && (now - lastWriteUptime) > 0.140
         let applyFade = needsFadeIn || genuineGap
         needsFadeIn = false
         lastWriteUptime = now

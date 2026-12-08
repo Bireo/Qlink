@@ -63,6 +63,9 @@ pub struct VideoProducerControl {
     pub stop: Arc<AtomicBool>,
     pub force_idr: Arc<AtomicBool>,
     pub target_bitrate: Arc<AtomicU32>,
+    /// User's explicit manual preset bitrate ceiling (never modified by dynamic congestion backoff),
+    /// used to strictly lock manual resolution tiers without mid-session resize oscillation.
+    pub manual_bitrate_ceiling: Arc<AtomicU32>,
     pub target_fps: Arc<AtomicU32>,
     pub target_display: Arc<AtomicU32>,
     pub reload_capture: Arc<AtomicBool>,
@@ -131,6 +134,7 @@ impl VideoProducerControl {
             stop: Arc::new(AtomicBool::new(false)),
             force_idr: Arc::new(AtomicBool::new(true)),
             target_bitrate: Arc::new(AtomicU32::new(init_bitrate_kbps)),
+            manual_bitrate_ceiling: Arc::new(AtomicU32::new(init_bitrate_kbps)),
             target_fps: Arc::new(AtomicU32::new(init_fps)),
             target_display: Arc::new(AtomicU32::new(0)),
             reload_capture: Arc::new(AtomicBool::new(false)),

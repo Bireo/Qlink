@@ -20,8 +20,10 @@ pub const PFRAME_RETRANSMIT_TTL: Duration = Duration::from_millis(120);
 pub const KEYFRAME_RETRANSMIT_TTL: Duration = Duration::from_millis(320);
 /// Hard memory cap for the sender retransmit ring (4 MiB).
 pub const DEFAULT_RING_MAX_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum queued regular video shards before dropping stale tail shards to prevent sender bloat.
+/// Maximum queued regular video shards on LAN before evicting oldest whole frames.
 const MAX_PACED_QUEUE_SHARDS: usize = 512;
+/// Tighter WAN/5G paced queue cap (~96 shards ≈ 115 KiB) so slow links never accumulate multi-second stale queues.
+const WAN_MAX_PACED_QUEUE_SHARDS: usize = 96;
 /// Minimum per-shard retransmission cooldown to prevent duplicate NACK amplification.
 const SHARD_NACK_COOLDOWN: Duration = Duration::from_millis(12);
 /// Hard cap on `high_prio_nack` queue depth so NACK floods never cause OOM or starve video (QLK-050).
@@ -504,20 +506,21 @@ impl MicroPacer {
                     _ => now,
                 };
 
-                // Under WAN pacing congestion (> 64 queued shards), a fresh keyframe supersedes
-                // stale queued P-frame shards so recovery IDRs never queue behind obsolete deltas!
-                if is_keyframe && !low_rtt_bypass && st.paced_queue.len() > 64 {
+                // Under WAN pacing congestion, a fresh keyframe supersedes ALL older queued frames
+                // (both stale P-frames AND obsolete older keyframes!) so recovery IDRs never stack
+                // behind dead frames for seconds!
+                if is_keyframe && !low_rtt_bypass && st.paced_queue.len() > 24 {
                     let before = st.paced_queue.len();
-                    st.paced_queue.retain(|s| s.is_keyframe);
-                    let evicted = before.saturating_sub(st.paced_queue.len());
+                    st.paced_queue.clear();
+                    let evicted = before;
                     st.stats.dropped_queue_overflow += evicted as u64;
                     if evicted > 0 {
                         crate::metrics::emit_decision_trace(
                             crate::metrics::ControllerSource::MicroPacer,
                             crate::metrics::DecisionParam::PacerFrameDropped,
                             before as f64,
-                            st.paced_queue.len() as f64,
-                            "keyframe_evict_stale_pframes",
+                            0.0,
+                            "keyframe_evict_all_stale_frames",
                             crate::metrics::DecisionContext {
                                 rtt_ms,
                                 queued_bytes: evicted,
@@ -529,9 +532,14 @@ impl MicroPacer {
 
                 // Bound queue depth with ATOMIC WHOLE-FRAME EVICTION: never slice a queued P-frame
                 // in half (partial frames waste weak-net bandwidth and always fail FEC reassembly!).
+                let max_queue_cap = if is_lan {
+                    MAX_PACED_QUEUE_SHARDS
+                } else {
+                    WAN_MAX_PACED_QUEUE_SHARDS
+                };
                 let needed = st.paced_queue.len() + shards.len();
-                if needed > MAX_PACED_QUEUE_SHARDS {
-                    while st.paced_queue.len() + shards.len() > MAX_PACED_QUEUE_SHARDS {
+                if needed > max_queue_cap {
+                    while st.paced_queue.len() + shards.len() > max_queue_cap {
                         let Some(front) = st.paced_queue.front() else {
                             break;
                         };
@@ -562,14 +570,14 @@ impl MicroPacer {
                             crate::metrics::DecisionContext {
                                 rtt_ms,
                                 queued_bytes: st.paced_queue.len(),
-                                backlog_limit: MAX_PACED_QUEUE_SHARDS,
+                                backlog_limit: max_queue_cap,
                                 ..Default::default()
                             },
                         );
                     }
                     // If protected keyframes at the head prevented evicting enough room, drop the
-                    // incoming P-frame atomically rather than blowing past MAX_PACED_QUEUE_SHARDS.
-                    if !is_keyframe && st.paced_queue.len() + shards.len() > MAX_PACED_QUEUE_SHARDS {
+                    // incoming P-frame atomically rather than blowing past max_queue_cap.
+                    if !is_keyframe && st.paced_queue.len() + shards.len() > max_queue_cap {
                         st.stats.dropped_queue_overflow += shards.len() as u64;
                         st.stats.evicted_whole_frames += 1;
                         crate::metrics::emit_decision_trace(
@@ -581,7 +589,7 @@ impl MicroPacer {
                             crate::metrics::DecisionContext {
                                 rtt_ms,
                                 queued_bytes: st.paced_queue.len(),
-                                backlog_limit: MAX_PACED_QUEUE_SHARDS,
+                                backlog_limit: max_queue_cap,
                                 ..Default::default()
                             },
                         );

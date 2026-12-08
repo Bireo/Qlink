@@ -74,8 +74,8 @@ android {
         create("dev") {
             dimension = "channel"
             applicationIdSuffix = ".dev"
-            versionCode = 21400
-            versionName = "2.1.5"
+            versionCode = 21600
+            versionName = "2.1.6"
             versionNameSuffix = "-dev"
             resValue("string", "app_name", "Qlink Dev")
             buildConfigField("Boolean", "IS_DEV_CHANNEL", "true")

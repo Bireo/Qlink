@@ -14,8 +14,8 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(8);
-const HEARTBEAT_TIMEOUT_MS: u64 = 30_000;
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(6);
+const HEARTBEAT_TIMEOUT_MS: u64 = 45_000;
 
 pub const MAGIC_WS_RELAY: u8 = 0x04;
 pub const WS_RELAY_HEADER_LEN: usize = 1 + 16;
@@ -365,7 +365,14 @@ pub async fn connect_signaling(
                         }
                     }
                 }
-                Ok(Message::Close(_)) | Err(_) => break,
+                Ok(Message::Close(frame)) => {
+                    tracing::warn!(?frame, "signaling WS closed by peer");
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "signaling WS read error");
+                    break;
+                }
                 _ => {
                     rx_last.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
                 }

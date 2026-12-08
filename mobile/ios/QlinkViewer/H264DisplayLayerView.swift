@@ -435,13 +435,19 @@ final class H264DisplayLayerController {
                 if dims.width > 0 && dims.height > 0 {
                     let aspect = CGFloat(dims.width) / CGFloat(dims.height)
                     stateLock.lock()
-                    let changed = abs(_videoAspect - aspect) > 0.005
-                    _videoAspect = aspect
+                    // Lock viewport aspect against minor 16px-alignment rounding drift (< 8%) during
+                    // Auto-mode resolution scaling so AVSampleBufferDisplayLayer NEVER flushes or
+                    // shakes the viewport! Only relayout on genuine monitor orientation/display switch.
+                    let isFirstAspect = _videoAspect <= 0.01
+                    let changed = isFirstAspect || abs(_videoAspect - aspect) > 0.08
+                    if changed {
+                        _videoAspect = aspect
+                    }
                     stateLock.unlock()
                     if changed {
-                        // Flush old-resolution frames before presenting the new aspect ratio so
-                        // AVSampleBufferDisplayLayer transitions cleanly with zero UI misalignment!
-                        displayLayer.flush()
+                        if !isFirstAspect {
+                            displayLayer.flush()
+                        }
                         DispatchQueue.main.async { [weak self] in
                             self?.onVideoAspectChanged?(aspect)
                         }

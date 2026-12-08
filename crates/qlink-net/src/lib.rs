@@ -8,6 +8,7 @@
 
 pub mod birthday;
 pub mod cf_relay;
+pub mod congestion;
 pub mod connector;
 pub mod diag;
 pub mod disco;

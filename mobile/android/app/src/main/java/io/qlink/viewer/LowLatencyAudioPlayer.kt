@@ -15,7 +15,7 @@ class LowLatencyAudioPlayer {
 
     private var track: AudioTrack? = null
     private val queueLock = Object()
-    private val queue = ArrayDeque<PcmChunk>(10)
+    private val queue = ArrayDeque<PcmChunk>(16)
     private val running = AtomicBoolean(false)
     private var worker: Thread? = null
     @Volatile
@@ -25,8 +25,8 @@ class LowLatencyAudioPlayer {
         if (pcm.isEmpty()) return
         ensureStarted()
         synchronized(queueLock) {
-            // Keep at most ~160ms (8x 20ms chunks) queued so jitter bursts never truncate active waveforms
-            if (queue.size >= 8) {
+            // Keep at most ~280ms (14x 20ms chunks) queued so 5G jitter bursts never chop audio
+            if (queue.size >= 14) {
                 queue.pollFirst()
                 needsFadeIn = true
             }

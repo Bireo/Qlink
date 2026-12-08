@@ -921,7 +921,7 @@ impl ViewerSession {
                     error = %direct_err,
                     "Direct QUIC handshake failed while pure relay is in maintenance"
                 );
-                return Err(anyhow!("中转服务维护中，直连建立失败，请检查网络后重试"));
+                return Err(anyhow!("P2P直连已断开且中继已关闭，请重新连接或检查网络"));
             }
             Err(e) => {
                 ws_pump.abort();
@@ -1447,6 +1447,7 @@ impl ViewerSession {
                                 );
                                 tracing::warn!(
                                     silent_ms,
+                                    close_reason = ?dg_conn.close_reason(),
                                     "Sustained >3s path silence (network switch / blackhole): closing stale QUIC socket to trigger immediate auto-reconnect"
                                 );
                                 if qlink_media::perf_trace::is_enabled() {

@@ -20,6 +20,7 @@ if-addrs.workspace = true
 prost.workspace = true
 qlink-proto.workspace = true
 quinn.workspace = true
+quinn-proto = "0.11"
 rand.workspace = true
 rcgen.workspace = true
 serde.workspace = true

@@ -2174,65 +2174,22 @@ pub async fn race_free_first_with_trickle(
         }
         aux_guard.abort_all();
         if let Some(won) = best_won.take() {
-            // P2P vs domestic Relay RTT ceiling: if P2P only succeeded over a severe overseas/VPN
-            // trombone (RTT >= 180ms, e.g. Clash TUN -> AWS Singapore 260-505ms) and domestic UDP
-            // Relay is available, probe UDP Relay RTT quickly (<=140ms). Prefer domestic Relay
-            // whenever it beats the detoured P2P path by >= 60ms!
-            let mut defer_to_faster_relay = false;
-            if won.route != RouteKind::LanDirect
-                && won.rtt_ms >= 180.0
-                && allow_pure_relay
-            {
-                if let Some(grant) = relay_grant {
-                    if let (Some(server_addr), Ok(token)) = (
-                        resolve_relay_addr(&grant.relay_udp_addr).await,
-                        <[u8; 16]>::try_from(grant.session_token.as_slice()),
-                    ) {
-                        let probe_t0 = Instant::now();
-                        let had_qad_before = mux.relay_observed_addr();
-                        if mux.register_with_relay(server_addr, token).await.is_ok() {
-                            let wait_cap = Duration::from_millis(
-                                ((won.rtt_ms - 60.0).clamp(40.0, 140.0)) as u64,
-                            );
-                            let dl = Instant::now() + wait_cap;
-                            while Instant::now() < dl {
-                                if mux.relay_observed_addr().is_some()
-                                    && (had_qad_before.is_none() || probe_t0.elapsed() >= Duration::from_millis(12))
-                                {
-                                    let relay_rtt = probe_t0.elapsed().as_secs_f64() * 1000.0;
-                                    if relay_rtt + 60.0 < won.rtt_ms {
-                                        tracing::warn!(
-                                            p2p_route = won.route.label(),
-                                            p2p_rtt_ms = format!("{:.1}", won.rtt_ms),
-                                            relay_rtt_ms = format!("{relay_rtt:.1}"),
-                                            "Detoured P2P RTT exceeds domestic Relay by >=60ms; preferring faster Relay!"
-                                        );
-                                        defer_to_faster_relay = true;
-                                    }
-                                    break;
-                                }
-                                tokio::time::sleep(Duration::from_millis(8)).await;
-                            }
-                        }
-                    }
-                }
-            }
-            if !defer_to_faster_relay {
-                mux.set_relay_route(None);
-                tracing::info!(
-                    route = won.route.label(),
-                    peer = %won.peer_addr,
-                    rtt_ms = format!("{:.2}", won.rtt_ms),
-                    "Selected best RTT P2P path at race deadline!"
-                );
-                return Ok(won);
-            }
+            // Strict P2P-first policy (v2.1.6-dev): always honor a working P2P path;
+            // Relay is ONLY used as fallback when P2P fails to establish or disconnects.
+            mux.set_relay_route(None);
+            tracing::info!(
+                route = won.route.label(),
+                peer = %won.peer_addr,
+                rtt_ms = format!("{:.2}", won.rtt_ms),
+                "Selected best RTT P2P path at race deadline!"
+            );
+            return Ok(won);
         }
         }
     }
 
     if !allow_pure_relay {
-        return Err(anyhow!("中转服务维护中，直连建立失败，请检查网络或开启中转辅助"));
+        return Err(anyhow!("P2P直连失败且中继已关闭，请重新连接或检查网络"));
     }
 
     // Tier 3A (CF-First cost optimization): when Aliyun Hub signed an independent CF WS Relay URL
@@ -2858,7 +2815,7 @@ mod tests {
         .await
         .expect_err("relay_assist must not fall back to pure relay when allow_pure_relay == false");
         let s_assist = err_assist.to_string();
-        assert!(s_assist.contains("维护中"));
+        assert!(s_assist.contains("中继已关闭"));
         assert!(!s_assist.contains("管理员"));
     }
 

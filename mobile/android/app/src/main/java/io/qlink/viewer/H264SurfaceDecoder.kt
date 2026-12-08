@@ -82,6 +82,7 @@ class H264SurfaceDecoder(
     @Volatile
     var videoAspect: Float = 16f / 9f
         private set
+    private var hasReportedAspect: Boolean = false
 
     fun start(width: Int = 1920, height: Int = 1080) {
         stop()
@@ -94,6 +95,7 @@ class H264SurfaceDecoder(
             hevcFallbackRequested = false
             waitingKeyframe = true
             notifiedFirstFrame = false
+            hasReportedAspect = false
             cachedVps = null
             cachedSps = null
             cachedPps = null
@@ -388,7 +390,10 @@ class H264SurfaceDecoder(
     private fun updateAspectIfChanged(w: Int, h: Int) {
         if (w <= 0 || h <= 0) return
         val nextAspect = w.toFloat() / h.toFloat()
-        if (kotlin.math.abs(videoAspect - nextAspect) > 0.005f) {
+        // v2.1.6: Ignore 16px-alignment rounding drift (e.g. 1.777 <-> 1.837) so auto-quality
+        // scaling never shakes the viewport; only real orientation/monitor switches (>8%) trigger layout.
+        if (!hasReportedAspect || kotlin.math.abs(videoAspect - nextAspect) > 0.08f) {
+            hasReportedAspect = true
             videoAspect = nextAspect
             onVideoAspectChanged?.invoke(nextAspect)
         }
