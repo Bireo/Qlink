@@ -54,7 +54,9 @@ jobs:
           echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/26.3.11579264" >> $GITHUB_ENV
           cargo install cargo-ndk --locked
       - name: Compile Rust Static Core for Android (arm64-v8a & x86_64)
-        run: bash mobile/android/build-rust-android.sh
+        run: |
+          rustup target add aarch64-linux-android x86_64-linux-android
+          bash mobile/android/build-rust-android.sh
       - name: Build Signed Installable Android APK (${{ env.QLINK_CHANNEL }})
         working-directory: mobile/android
         env:
@@ -144,6 +146,7 @@ jobs:
         run: brew install xcodegen
       - name: Compile Rust Core for iOS (aarch64-apple-ios)
         run: |
+          rustup target add aarch64-apple-ios
           if [ "$QLINK_CHANNEL" = "dev" ]; then
             cargo build --release --target aarch64-apple-ios -p qlink-mobile-ffi --features dev-telemetry
           else
@@ -207,6 +210,7 @@ jobs:
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: |
+          rustup target add x86_64-unknown-linux-musl
           cargo build --release --target x86_64-unknown-linux-musl --bin qlink-hub
           cp target/x86_64-unknown-linux-musl/release/qlink-hub qlink-hub-linux-x64
           chmod +x qlink-hub-linux-x64
