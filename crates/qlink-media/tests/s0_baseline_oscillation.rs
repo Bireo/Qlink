@@ -1157,7 +1157,7 @@ fn m4_gate5_lan_large_idr_gt36_shards_uses_light_pacer() {
         sent_c.fetch_add(1, Ordering::Relaxed);
     }));
 
-    // <= 36 shards on LAN -> DirectSent (zero sleep)
+    // <= LAN_DIRECT_BURST_SHARDS (56) on LAN -> DirectSent (zero sleep)
     let small: Vec<Bytes> = (0..LAN_DIRECT_BURST_SHARDS)
         .map(|_| Bytes::from_static(&[0u8; 100]))
         .collect();
@@ -1166,18 +1166,19 @@ fn m4_gate5_lan_large_idr_gt36_shards_uses_light_pacer() {
         EnqueueOutcome::DirectSent
     );
 
-    // > 36 shards (e.g. 64-shard 4K LAN IDR) -> MUST enter light pacer (`Queued`), NOT direct bypass!
+    // > LAN_DIRECT_BURST_SHARDS (e.g. 64-shard 4K LAN IDR) -> MUST enter light pacer (`Queued`), NOT direct bypass!
     let large_idr: Vec<Bytes> = (0..64).map(|_| Bytes::from_static(&[0u8; 100])).collect();
+    let expected_total = LAN_DIRECT_BURST_SHARDS + 64;
     let t0 = Instant::now();
     assert_eq!(
         pacer.enqueue_frame_routed_checked(2, true, large_idr, 12_000, 1.0, true, false),
         EnqueueOutcome::Queued
     );
-    // Wait up to 100ms for all 36 + 64 = 100 shards to flush
-    while sent.load(Ordering::Relaxed) < 100 && t0.elapsed() < Duration::from_millis(100) {
+    // Wait up to 100ms for all shards to flush
+    while sent.load(Ordering::Relaxed) < expected_total && t0.elapsed() < Duration::from_millis(100) {
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(sent.load(Ordering::Relaxed), 100);
+    assert_eq!(sent.load(Ordering::Relaxed), expected_total);
     let spread = MicroPacer::compute_lan_light_spread_window(64);
     assert!(spread >= Duration::from_micros(1500) && spread <= Duration::from_millis(4));
 }

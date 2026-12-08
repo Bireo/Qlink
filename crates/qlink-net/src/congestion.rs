@@ -27,13 +27,13 @@ use std::time::{Duration, Instant};
 const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
 const BW_SAMPLE_MIN_WINDOW: Duration = Duration::from_millis(80);
 
-const MEDIA_MIN_CWND_CLEAN: u64 = 32 * 1024;
-const MEDIA_MIN_CWND_CONGESTED: u64 = 16 * 1024;
+const MEDIA_MIN_CWND_CLEAN: u64 = 96 * 1024;
+const MEDIA_MIN_CWND_CONGESTED: u64 = 24 * 1024;
 const MEDIA_MAX_CWND_HARD: u64 = 4 * 1024 * 1024;
 const MEDIA_MAX_CWND_FLOOR: u64 = 512 * 1024;
 
-const BULK_MIN_CWND_CLEAN: u64 = 64 * 1024;
-const BULK_MIN_CWND_CONGESTED: u64 = 16 * 1024;
+const BULK_MIN_CWND_CLEAN: u64 = 128 * 1024;
+const BULK_MIN_CWND_CONGESTED: u64 = 24 * 1024;
 const BULK_MAX_CWND_HARD: u64 = 8 * 1024 * 1024;
 const BULK_MAX_CWND_FLOOR: u64 = 1024 * 1024;
 
@@ -343,8 +343,10 @@ impl QlinkDelayCc {
                 // Bounded startup growth (+bytes, never unbounded BBR explosion)
                 self.cwnd = self.cwnd.saturating_add(bytes);
             } else {
-                // Additive congestion avoidance (~1.25 MSS per RTT for responsive WAN/LAN ramp)
-                let inc = (self.mtu.saturating_mul(bytes).saturating_mul(5) / 4)
+                // Responsive additive congestion avoidance (~4 MSS per RTT when queue is empty)
+                // so 5G/WAN links escape low cwnd and reach 15-35 Mbps within ~1.5s without bloat.
+                let mult = if delta_ms < 15.0 { 4 } else { 2 };
+                let inc = (self.mtu.saturating_mul(bytes).saturating_mul(mult))
                     .checked_div(self.cwnd.max(self.mtu))
                     .unwrap_or(self.mtu)
                     .max(1);
@@ -402,9 +404,11 @@ impl Controller for QlinkDelayCc {
         let delta_ms = self.delta_rtt_ms();
         let bdp = self.bdp_bytes();
 
-        if delta_ms < 30.0 {
+        if delta_ms < 25.0 {
             // Queue is EMPTY -> wireless random packet loss (5G/Wi-Fi RF noise), NOT bufferbloat!
-            // Keep cwnd above BDP & safe clean floor so 2–5% 5G loss NEVER collapses to 2,400 B!
+            // Never apply Reno-style -10% cuts on empty-queue wireless loss (Mathis law traps cwnd
+            // at the floor -> 3.2 Mbps cap on 5G!). Hold cwnd steady & preserve ssthresh headroom
+            // while delay-based protection (`delta_ms >= 35ms`) still bounds queue delay immediately.
             self.wireless_loss_streak = self.wireless_loss_streak.saturating_add(1);
             let floor = self.min_cwnd_clean();
             let bdp_floor = match self.domain {
@@ -415,23 +419,27 @@ impl Controller for QlinkDelayCc {
 
             let factor = match self.domain {
                 QlinkCcDomain::Media => {
-                    if self.wireless_loss_streak >= 3 {
-                        0.90
+                    if self.wireless_loss_streak >= 6 {
+                        0.97
                     } else {
-                        0.95
+                        1.0
                     }
                 }
                 QlinkCcDomain::Bulk => {
-                    if self.wireless_loss_streak >= 3 {
-                        0.82
+                    if self.wireless_loss_streak >= 4 {
+                        0.92
                     } else {
-                        0.90
+                        0.97
                     }
                 }
             };
             let trimmed = ((self.cwnd as f64) * factor).round() as u64;
             self.cwnd = trimmed.max(bdp_floor).min(self.dynamic_max_cwnd());
-            self.ssthresh = self.cwnd;
+            // Keep ssthresh above cwnd during empty-queue RF loss so recovery never stalls!
+            self.ssthresh = self
+                .ssthresh
+                .max(self.cwnd.saturating_mul(5) / 4)
+                .min(self.dynamic_max_cwnd());
         } else {
             // Queue inflation + packet loss -> genuine router/link congestion: back off cleanly!
             self.wireless_loss_streak = 0;
@@ -643,6 +651,40 @@ mod tests {
         assert!(
             cc.window() >= 64 * 1024,
             "post-idle single jitter must not collapse cwnd to 16KiB: got {}",
+            cc.window()
+        );
+    }
+
+    #[test]
+    fn media_cc_sustains_high_bitrate_under_5g_random_loss_without_32kb_prison() {
+        let t0 = Instant::now();
+        let mut cc = QlinkDelayCc::new(QlinkCcDomain::Media, 192 * 1024, t0, 1200);
+
+        // Simulate 60 rounds (~6s) of 5G IPv6 Direct with flat 80ms RTT + heavy 5% RF random loss
+        // (1 loss event every 100ms, matching real 2.1.6-dev field logs where ce climbed 10/sec!).
+        for i in 1..=60 {
+            let now = t0 + Duration::from_millis(i * 100);
+            let sent = now - Duration::from_millis(80);
+            cc.on_congestion_event(now, sent, false, 1200);
+            ack(&mut cc, now + Duration::from_millis(10), 180_000, 80, 80);
+        }
+
+        // At 80ms RTT, >= 160 KiB cwnd supports >= 16 Mbps (vs 32 KiB = 3.2 Mbps prison!)
+        assert!(
+            cc.window() >= 160 * 1024,
+            "empty-queue 5G random loss must NOT trap cwnd at 32KiB; got {} B",
+            cc.window()
+        );
+
+        // Now inject genuine bufferbloat (RTT 80ms -> 200ms) -> must still cut decisively!
+        let pre_bloat = cc.window();
+        for i in 1..=6 {
+            let now = t0 + Duration::from_millis(6200 + i * 120);
+            ack(&mut cc, now, 20_000, 200, 80);
+        }
+        assert!(
+            cc.window() < pre_bloat * 3 / 4,
+            "genuine queue inflation must still cut cwnd (was {pre_bloat}, now {})",
             cc.window()
         );
     }

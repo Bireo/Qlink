@@ -3896,7 +3896,8 @@ private fun ProfileTab(
     val prefQualityLabel = when (prefQualityIdx) {
         1 -> "流畅"
         2 -> "高清"
-        3 -> "原画"
+        3 -> "超清"
+        4 -> "原画"
         else -> "自动"
     }
 

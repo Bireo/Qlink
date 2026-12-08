@@ -13,7 +13,7 @@ final class LowLatencyAudioEngine {
     private var nodeAttached = false
     private var started = false
     private var pendingBuffers: Int = 0
-    private var maxPendingBuffers: Int = 16
+    private var maxPendingBuffers: Int = 24
     private var needsFadeIn: Bool = true
     private var lastWriteUptime: TimeInterval = 0
     private var generation: UInt64 = 0
@@ -125,9 +125,9 @@ final class LowLatencyAudioEngine {
             stateLock.unlock()
             return
         }
-        // Only apply 1ms fade-in after genuine silence/underrun (>= 140ms gap) or reset/drop;
-        // normal 5G jitter (40-120ms) plays smoothly without repetitive fade-chop tearing!
-        let genuineGap = lastWriteUptime > 0 && (now - lastWriteUptime) > 0.140
+        // Only apply smooth 3ms fade-in after genuine silence/underrun (empty queue + >= 240ms gap)
+        // or reset/drop; normal 5G cellular jitter (40-200ms) plays continuously without fade-chop!
+        let genuineGap = pendingBuffers == 0 && lastWriteUptime > 0 && (now - lastWriteUptime) > 0.240
         let applyFade = needsFadeIn || genuineGap
         needsFadeIn = false
         lastWriteUptime = now
@@ -163,7 +163,7 @@ final class LowLatencyAudioEngine {
             buf.frameLength = frameCount
             let ch1 = stride >= 2 ? buf.floatChannelData?[1] : nil
             let scale: Float = 1.0 / 32768.0
-            let rampFrames = applyFade ? min(48, Int(frameCount)) : 0
+            let rampFrames = applyFade ? min(144, Int(frameCount)) : 0
             for i in 0..<Int(frameCount) {
                 let base = i * stride
                 let gain: Float = (rampFrames > 0 && i < rampFrames) ? (Float(i) / Float(rampFrames)) : 1.0

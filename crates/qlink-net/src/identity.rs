@@ -401,7 +401,7 @@ impl DeviceIdentity {
 /// Initial congestion window for media sessions. Kept conservative (96 KB) so the first IDR +
 /// FEC burst on cross-network WAN/5G P2P links never triggers a 1000ms+ router/uplink bufferbloat
 /// spike before BBR converges; on 1ms LAN, BBR opens cwnd within a couple of RTTs (<5ms).
-const MEDIA_INITIAL_WINDOW: u64 = 96 * 1024;
+const MEDIA_INITIAL_WINDOW: u64 = 192 * 1024;
 
 /// Shared QUIC datagram send buffer size (128 KiB).
 /// Two-tier admission control inside `MicroPacer` / `HostVideoSender` bounds video shards inside

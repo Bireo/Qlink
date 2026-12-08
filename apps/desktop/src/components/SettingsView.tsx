@@ -125,10 +125,10 @@ const QUALITY_INTENTS = [
 
 // Aligned 1:1 with iOS/Android mobile presets — strictly controls quality/bitrate ONLY, NEVER modifies FPS!
 const QUALITY_PRESETS = [
-  { id: "auto", label: "自动", sub: "--", autoQuality: true, bitrateKbps: 8000 },
-  { id: "hd", label: "高清", sub: "8M", autoQuality: false, bitrateKbps: 8000 },
-  { id: "uhd", label: "超清", sub: "14M", autoQuality: false, bitrateKbps: 14000 },
-  { id: "original", label: "原画", sub: "30M", autoQuality: false, bitrateKbps: 30000 },
+  { id: "auto", label: "自动", sub: "--", autoQuality: true, bitrateKbps: 12000 },
+  { id: "hd", label: "高清", sub: "12M", autoQuality: false, bitrateKbps: 12000 },
+  { id: "uhd", label: "超清", sub: "22M", autoQuality: false, bitrateKbps: 22000 },
+  { id: "original", label: "原画", sub: "35M", autoQuality: false, bitrateKbps: 35000 },
 ] as const;
 
 const FPS_OPTIONS = [30, 60, 90, 120, 144] as const;
@@ -2737,12 +2737,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     )
                   }
                 >
-                  <option value={4000}>4 Mbps</option>
-                  <option value={8000}>8 Mbps (高清)</option>
-                  <option value={10000}>10 Mbps</option>
-                  <option value={14000}>14 Mbps (超清)</option>
-                  <option value={20000}>20 Mbps</option>
-                  <option value={30000}>30 Mbps (原画)</option>
+                  <option value={5000}>5 Mbps (流畅)</option>
+                  <option value={12000}>12 Mbps (高清)</option>
+                  <option value={22000}>22 Mbps (超清)</option>
+                  <option value={35000}>35 Mbps (原画)</option>
                   <option value={50000}>50 Mbps (蓝光无损)</option>
                 </select>
               </div>

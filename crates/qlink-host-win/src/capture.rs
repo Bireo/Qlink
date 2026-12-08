@@ -633,8 +633,13 @@ pub struct WgcCapturer {
     frame_pool: windows::Graphics::Capture::Direct3D11CaptureFramePool,
     session: windows::Graphics::Capture::GraphicsCaptureSession,
     _item: windows::Graphics::Capture::GraphicsCaptureItem,
-    frame_signal: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
-    seen_seq: u64,
+    /// Continuously drained by the WinRT free-threaded `FrameArrived` callback so the 3-slot WGC
+    /// pool NEVER fills up while the capture loop sleeps at 30/60/90Hz (prevents Windows 11 DWM /
+    /// G-SYNC VRR backpressure from locking the PC monitor's refresh rate to the phone's FPS!).
+    latest_frame: std::sync::Arc<(
+        std::sync::Mutex<Option<windows::Graphics::Capture::Direct3D11CaptureFrame>>,
+        std::sync::Condvar,
+    )>,
     frame_token: windows::Foundation::EventRegistrationToken,
     staging: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
     pub adapter_name: String,
@@ -795,7 +800,7 @@ impl WgcCapturer {
             let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &winrt_dev,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
+                3,
                 item_size,
             )
             .map_err(|e| anyhow!("WGC CreateFreeThreaded failed: {e}"))?;
@@ -815,17 +820,36 @@ impl WgcCapturer {
                 }
             };
 
-            let frame_signal = std::sync::Arc::new((std::sync::Mutex::new(0u64), std::sync::Condvar::new()));
-            let sig_clone = frame_signal.clone();
+            let latest_frame = std::sync::Arc::new((
+                std::sync::Mutex::new(None::<windows::Graphics::Capture::Direct3D11CaptureFrame>),
+                std::sync::Condvar::new(),
+            ));
+            let latest_clone = latest_frame.clone();
             let frame_token = frame_pool
                 .FrameArrived(&TypedEventHandler::<
                     Direct3D11CaptureFramePool,
                     windows::core::IInspectable,
-                >::new(move |_, _| {
-                    let (lock, cv) = &*sig_clone;
-                    if let Ok(mut seq) = lock.lock() {
-                        *seq = seq.wrapping_add(1);
-                        cv.notify_one();
+                >::new(move |pool_opt, _| {
+                    // Drain immediately on WinRT's free-threaded pool and Close() any superseded
+                    // frame so >=2 of 3 WGC buffers stay permanently free for DWM scanout!
+                    let mut newest = None::<windows::Graphics::Capture::Direct3D11CaptureFrame>;
+                    if let Some(pool) = pool_opt {
+                        while let Ok(f) = pool.TryGetNextFrame() {
+                            if let Some(old) = newest.replace(f) {
+                                let _ = old.Close();
+                            }
+                        }
+                    }
+                    if let Some(fresh) = newest {
+                        let (lock, cv) = &*latest_clone;
+                        if let Ok(mut slot) = lock.lock() {
+                            if let Some(old) = slot.replace(fresh) {
+                                let _ = old.Close();
+                            }
+                            cv.notify_one();
+                        } else {
+                            let _ = fresh.Close();
+                        }
                     }
                     Ok(())
                 }))
@@ -841,8 +865,7 @@ impl WgcCapturer {
                 frame_pool,
                 session,
                 _item: item,
-                frame_signal,
-                seen_seq: 0,
+                latest_frame,
                 frame_token,
                 staging: None,
                 adapter_name,
@@ -856,29 +879,30 @@ impl WgcCapturer {
     }
 
     fn drain_latest_frame(&mut self, timeout_ms: u32) -> Result<Option<windows::Graphics::Capture::Direct3D11CaptureFrame>> {
-        let mut latest = None;
+        let (lock, cv) = &*self.latest_frame;
+        let mut latest = lock.lock().ok().and_then(|mut slot| slot.take());
+        // Opportunistically drain any frame that just arrived ahead of the callback.
         while let Ok(f) = self.frame_pool.TryGetNextFrame() {
-            latest = Some(f);
-        }
-        if latest.is_some() {
-            let (lock, _) = &*self.frame_signal;
-            if let Ok(seq) = lock.lock() {
-                self.seen_seq = *seq;
+            if let Some(old) = latest.replace(f) {
+                let _ = old.Close();
             }
+        }
+        if latest.is_some() || timeout_ms == 0 {
             return Ok(latest);
         }
-        if timeout_ms > 0 {
-            let (lock, cv) = &*self.frame_signal;
-            if let Ok(guard) = lock.lock() {
-                if *guard == self.seen_seq {
-                    let _ = cv.wait_timeout(guard, std::time::Duration::from_millis(u64::from(timeout_ms)));
+        if let Ok(mut guard) = lock.lock() {
+            if guard.is_none() {
+                let res = cv.wait_timeout(guard, std::time::Duration::from_millis(u64::from(timeout_ms)));
+                if let Ok((mut g, _)) = res {
+                    latest = g.take();
                 }
+            } else {
+                latest = guard.take();
             }
-            while let Ok(f) = self.frame_pool.TryGetNextFrame() {
-                latest = Some(f);
-            }
-            if let Ok(seq) = lock.lock() {
-                self.seen_seq = *seq;
+        }
+        while let Ok(f) = self.frame_pool.TryGetNextFrame() {
+            if let Some(old) = latest.replace(f) {
+                let _ = old.Close();
             }
         }
         Ok(latest)
@@ -898,27 +922,31 @@ impl WgcCapturer {
         let Some(frame) = self.drain_latest_frame(timeout_ms)? else {
             return Ok(DxgiAcquireOutcome::Timeout);
         };
-        let sz = frame.ContentSize().map_err(|e| anyhow!("WGC ContentSize failed: {e}"))?;
-        if sz.Width as u32 != self.width || sz.Height as u32 != self.height {
-            return Err(anyhow!(
-                "WGC monitor resized from {}x{} to {}x{}",
-                self.width,
-                self.height,
-                sz.Width,
-                sz.Height
-            ));
-        }
-        let surface = frame.Surface().map_err(|e| anyhow!("WGC Surface failed: {e}"))?;
-        let access: IDirect3DDxgiInterfaceAccess = surface
-            .cast()
-            .map_err(|e| anyhow!("WGC IDirect3DDxgiInterfaceAccess failed: {e}"))?;
-        let tex: ID3D11Texture2D = unsafe {
-            access
-                .GetInterface()
-                .map_err(|e| anyhow!("WGC GetInterface<ID3D11Texture2D> failed: {e}"))?
-        };
-        let _ = gpu.upload_desktop_texture_hdr_aware(&tex, 240.0)?;
-        Ok(DxgiAcquireOutcome::Updated)
+        let res = (|| -> Result<DxgiAcquireOutcome> {
+            let sz = frame.ContentSize().map_err(|e| anyhow!("WGC ContentSize failed: {e}"))?;
+            if sz.Width as u32 != self.width || sz.Height as u32 != self.height {
+                return Err(anyhow!(
+                    "WGC monitor resized from {}x{} to {}x{}",
+                    self.width,
+                    self.height,
+                    sz.Width,
+                    sz.Height
+                ));
+            }
+            let surface = frame.Surface().map_err(|e| anyhow!("WGC Surface failed: {e}"))?;
+            let access: IDirect3DDxgiInterfaceAccess = surface
+                .cast()
+                .map_err(|e| anyhow!("WGC IDirect3DDxgiInterfaceAccess failed: {e}"))?;
+            let tex: ID3D11Texture2D = unsafe {
+                access
+                    .GetInterface()
+                    .map_err(|e| anyhow!("WGC GetInterface<ID3D11Texture2D> failed: {e}"))?
+            };
+            let _ = gpu.upload_desktop_texture_hdr_aware(&tex, 240.0)?;
+            Ok(DxgiAcquireOutcome::Updated)
+        })();
+        let _ = frame.Close();
+        res
     }
 
     /// Phase 3A.3 (R12): Zero-copy WGC VRAM acquisition directly into a 4-slot `VramInputRing`!
@@ -936,46 +964,50 @@ impl WgcCapturer {
         let Some(frame) = self.drain_latest_frame(timeout_ms)? else {
             return Ok(DxgiAcquireOutcome::Timeout);
         };
-        let sz = frame.ContentSize().map_err(|e| anyhow!("WGC ContentSize failed: {e}"))?;
-        if sz.Width as u32 != self.width || sz.Height as u32 != self.height {
-            return Err(anyhow!(
-                "WGC monitor resized from {}x{} to {}x{}",
-                self.width,
-                self.height,
-                sz.Width,
-                sz.Height
-            ));
-        }
-        let surface = frame.Surface().map_err(|e| anyhow!("WGC Surface failed: {e}"))?;
-        let access: IDirect3DDxgiInterfaceAccess = surface
-            .cast()
-            .map_err(|e| anyhow!("WGC IDirect3DDxgiInterfaceAccess failed: {e}"))?;
-        let tex: ID3D11Texture2D = unsafe {
-            access
-                .GetInterface()
-                .map_err(|e| anyhow!("WGC GetInterface<ID3D11Texture2D> failed: {e}"))?
-        };
-        let cap_us = meta.capture_started.elapsed().as_micros() as u64;
-        meta.cap_delta_10us = qlink_proto::media::us_to_10us(cap_us);
-        if qlink_media::perf_trace::is_enabled() {
-            let t_done_us = qlink_media::perf_trace::qpc_now_us();
-            qlink_media::perf_trace::record_stage(
-                qlink_media::perf_trace::ROLE_HOST,
-                qlink_media::perf_trace::PerfEventKind::Capture,
-                0,
-                t_done_us,
-                t_done_us.saturating_sub(cap_us),
-                cap_us.min(u32::MAX as u64) as u32,
-                0,
-                0,
-                0,
-                0,
-                u16::from(meta.extra_flags),
-                2,
-            );
-        }
-        ring.publish_with_hdr_fallback(&tex, hdr_converter, 240.0, meta)?;
-        Ok(DxgiAcquireOutcome::Updated)
+        let res = (|| -> Result<DxgiAcquireOutcome> {
+            let sz = frame.ContentSize().map_err(|e| anyhow!("WGC ContentSize failed: {e}"))?;
+            if sz.Width as u32 != self.width || sz.Height as u32 != self.height {
+                return Err(anyhow!(
+                    "WGC monitor resized from {}x{} to {}x{}",
+                    self.width,
+                    self.height,
+                    sz.Width,
+                    sz.Height
+                ));
+            }
+            let surface = frame.Surface().map_err(|e| anyhow!("WGC Surface failed: {e}"))?;
+            let access: IDirect3DDxgiInterfaceAccess = surface
+                .cast()
+                .map_err(|e| anyhow!("WGC IDirect3DDxgiInterfaceAccess failed: {e}"))?;
+            let tex: ID3D11Texture2D = unsafe {
+                access
+                    .GetInterface()
+                    .map_err(|e| anyhow!("WGC GetInterface<ID3D11Texture2D> failed: {e}"))?
+            };
+            let cap_us = meta.capture_started.elapsed().as_micros() as u64;
+            meta.cap_delta_10us = qlink_proto::media::us_to_10us(cap_us);
+            if qlink_media::perf_trace::is_enabled() {
+                let t_done_us = qlink_media::perf_trace::qpc_now_us();
+                qlink_media::perf_trace::record_stage(
+                    qlink_media::perf_trace::ROLE_HOST,
+                    qlink_media::perf_trace::PerfEventKind::Capture,
+                    0,
+                    t_done_us,
+                    t_done_us.saturating_sub(cap_us),
+                    cap_us.min(u32::MAX as u64) as u32,
+                    0,
+                    0,
+                    0,
+                    0,
+                    u16::from(meta.extra_flags),
+                    2,
+                );
+            }
+            ring.publish_with_hdr_fallback(&tex, hdr_converter, 240.0, meta)?;
+            Ok(DxgiAcquireOutcome::Updated)
+        })();
+        let _ = frame.Close();
+        res
     }
 
     pub fn acquire_next(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
@@ -1017,6 +1049,7 @@ impl WgcCapturer {
                 bgra.extend_from_slice(std::slice::from_raw_parts(src_ptr.add(y * pitch), row_bytes));
             }
             self.context.Unmap(staging, 0);
+            let _ = frame.Close();
             Ok(Some(CapturedFrame {
                 width: desc.Width,
                 height: desc.Height,
@@ -1031,6 +1064,11 @@ impl WgcCapturer {
 impl Drop for WgcCapturer {
     fn drop(&mut self) {
         let _ = self.frame_pool.RemoveFrameArrived(self.frame_token);
+        if let Ok(mut slot) = self.latest_frame.0.lock() {
+            if let Some(f) = slot.take() {
+                let _ = f.Close();
+            }
+        }
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
     }

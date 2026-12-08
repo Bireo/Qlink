@@ -2837,7 +2837,8 @@ private struct IOSProfileTab: View {
         switch prefQualityPreset {
         case 1: return "流畅"
         case 2: return "高清"
-        case 3: return "原画"
+        case 3: return "超清"
+        case 4: return "原画"
         default: return "自动"
         }
     }

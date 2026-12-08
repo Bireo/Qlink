@@ -271,7 +271,7 @@ pub struct MicroPacer {
 /// Maximum shards allowed on the zero-sleep LAN direct burst path (`M4`).
 /// Large LAN IDRs (`> 36` shards, ~45 KiB+) use the 1.5-4.0ms light pacer window to prevent
 /// Wi-Fi / consumer-switch microburst tail drops while adding <= 4ms latency.
-pub const LAN_DIRECT_BURST_SHARDS: usize = 36;
+pub const LAN_DIRECT_BURST_SHARDS: usize = 56;
 
 /// Outcome of enqueuing one frame into `MicroPacer` (enables upstream dependency/IDR feedback).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

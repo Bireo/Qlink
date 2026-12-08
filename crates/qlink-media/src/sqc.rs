@@ -434,33 +434,43 @@ impl NetSqc {
         self.last_emitted_video_kbps = Self::video_bitrate_for_budget(clamped, self.fec_ratio);
     }
 
-    /// Congestion-aware manual preset sync: on LAN jumps immediately to `desired_kbps`, while on
-    /// congested WAN preserves `congestion_ceiling_kbps` & caps the initial jump so switching presets
-    /// (e.g. Smooth -> 35M Original) never blasts 35 Mbps into a 1-3 Mbps bottleneck!
+    /// Congestion-aware manual preset sync: on LAN or clean-queue WAN (`rtt_q_ewma < 25ms`) honors
+    /// explicit manual presets (HD 12M / UHD 22M / Original 35M) immediately instead of trapping them
+    /// under a stale `congestion_ceiling_kbps`; only clamps gently during active real queue buildup!
     pub fn sync_manual_bitrate_respecting_congestion(&mut self, desired_kbps: u32, is_lan: bool) -> u32 {
         let desired = desired_kbps.clamp(1_000, 50_000);
         if is_lan {
             self.sync_manual_bitrate(desired);
             return desired;
         }
-        let recently_congested = self
+        let actively_congested = self
             .last_backoff_at
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(20));
-        if recently_congested || self.congestion_ceiling_kbps.is_some() {
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(6))
+            && self.rtt_q_ewma >= 25.0;
+        if actively_congested {
             let safe_cap = self
                 .congestion_ceiling_kbps
                 .map(|(c, _)| c)
-                .unwrap_or(self.total_budget_kbps.saturating_mul(13) / 10)
-                .max(1_000);
+                .unwrap_or(self.total_budget_kbps.saturating_mul(15) / 10)
+                .max(3_000);
             let bounded = desired.min(safe_cap);
             self.total_budget_kbps = bounded;
-            self.estimated_bw_kbps = (self.estimated_bw_kbps).min(bounded as f32);
+            self.estimated_bw_kbps = self.estimated_bw_kbps.min(bounded as f32);
             self.last_emitted_video_kbps = Self::video_bitrate_for_budget(bounded, self.fec_ratio);
             return bounded;
         }
-        let bounded = desired.min(self.total_budget_kbps.saturating_mul(2).max(6_000));
+        // Queue is clean (e.g. flat-RTT 5G/Wi-Fi): clear stale congestion ceiling & oscillation latch
+        // so clicking 超清 (22M) / 原画 (35M) visibly raises sharpness right away!
+        self.congestion_ceiling_kbps = None;
+        self.osc_damp_level = 0;
+        self.pre_drop_budget_kbps = None;
+        let bounded = if self.rtt_q_ewma < 15.0 {
+            desired
+        } else {
+            desired.min(self.total_budget_kbps.saturating_mul(3).max(16_000))
+        };
         self.total_budget_kbps = bounded;
-        self.estimated_bw_kbps = bounded as f32;
+        self.estimated_bw_kbps = self.estimated_bw_kbps.max(bounded as f32);
         self.last_emitted_video_kbps = Self::video_bitrate_for_budget(bounded, self.fec_ratio);
         bounded
     }
@@ -518,6 +528,7 @@ impl NetSqc {
             self.record_congestion_ceiling(prev, self.total_budget_kbps, rtt_q >= 55.0, now);
             self.estimated_bw_kbps = self.estimated_bw_kbps.min(self.total_budget_kbps as f32 * 1.05);
             self.last_backoff_at = Some(now);
+            self.rtt_q_ewma = self.rtt_q_ewma.max(rtt_q);
             self.last_regime = LossRegime::Congestion;
             self.link_clean = false;
             self.clean_windows = 0;
@@ -650,18 +661,18 @@ impl NetSqc {
             };
         }
 
-        // 2. Single-frame deadzone OR 100% FEC-absorbed ambient random loss (<2.2%, 0 unrec, flat RTT):
-        //    Prevents real WAN/5G links with 1% ambient shard loss from getting permanently stuck
-        //    at low bitrate after a transient bottleneck clears!
-        let max_absorbed_loss = if self.weaknet_adapt && self.path_switch_upgraded {
-            3.5
+        // 2. Single-frame deadzone OR 100% FEC-absorbed ambient random loss (<6% on 5G/WAN, 0 unrec, flat RTT):
+        //    Prevents real 5G/WAN links with 2-6% ambient shard loss from resetting clean_windows every
+        //    second and getting permanently stuck at low bitrate after a transient bottleneck clears!
+        let max_absorbed_loss = if self.weaknet_adapt {
+            6.0
         } else {
-            2.2
+            2.5
         };
         let fec_absorbed_clean = self.route != SqcRouteKind::LanDirect
             && s.fec_unrec_frames == 0
             && s.transport_loss_pct < max_absorbed_loss
-            && rtt_delta < 18.0;
+            && rtt_delta < 20.0;
         if (s.transport_loss_pct < self.tuning.single_frame_deadzone_loss_pct
             && s.fec_unrec_frames <= 1
             && rtt_delta < self.tuning.single_frame_deadzone_rtt_delta_ms)
@@ -1034,10 +1045,10 @@ impl NetSqc {
                     ((ceil_latch as f32) * 0.82) as u32
                 };
                 eff_fast_target = eff_fast_target.min(safe_latch);
-                // Hold steady at 88% of latched ceiling for 60s ONLY when NOT trapped in a deep
-                // temporary dip (prevents 12M<->14M sawtooth while allowing 3M->20M breakout!).
+                // Hold steady at 88-90% of latched ceiling for 15s (was 60s, which trapped manual
+                // recovery after transient 5G blips!) when NOT trapped in a deep temporary dip.
                 if self.weaknet_adapt && !deep_dip {
-                    let hold_window = Duration::from_secs(60);
+                    let hold_window = Duration::from_secs(15);
                     if now.saturating_duration_since(latched_at) < hold_window {
                         ceiling_hold_active = true;
                         safe_ceiling_cap = Some(safe_latch);
@@ -1121,12 +1132,16 @@ impl NetSqc {
             2
         };
         let mut budget_changed = false;
-        // Do NOT blindly inflate bitrate cap on static screens where actual_bitrate < 55% of cap!
+        // Do NOT blindly inflate high bitrate caps on static screens where actual_bitrate < 55%,
+        // EXCEPT when currently below 12 Mbps so static IDE/text desktops are never trapped in
+        // low-bitrate QP-blur (1.5-3.1 Mbps) just because static pixels compress tightly!
+        let util_ok = util >= self.tuning.ramp_up_utilization_floor
+            || self.total_budget_kbps < 12_000;
         if self.clean_windows >= min_clean_windows
             && hold_elapsed
             && ramp_cooled
             && self.total_budget_kbps < ceiling
-            && util >= self.tuning.ramp_up_utilization_floor
+            && util_ok
         {
             let prev = self.total_budget_kbps;
             let (step, reason) = if in_fast_recovery {
@@ -1537,5 +1552,33 @@ mod tests {
         // On LAN, switching to 35M Original still jumps immediately.
         let lan_jump = sqc.sync_manual_bitrate_respecting_congestion(35_000, true);
         assert_eq!(lan_jump, 35_000);
+    }
+
+    #[test]
+    fn manual_uhd_and_original_break_out_of_stale_ceiling_on_flat_rtt_5g() {
+        let mut sqc = NetSqc::new(SqcRouteKind::DirectP2p, 10_000, crate::tuning::TuningProfile::default());
+        let t0 = Instant::now();
+        // Transient congestion drops budget and latches a ceiling
+        let _ = sqc.on_send_pressure(280.0, 3, t0);
+        assert!(sqc.current_budget_kbps() < 10_000);
+        // Queue drains completely on flat-RTT 80ms 5G (5% ambient RF loss absorbed by FEC)
+        for i in 1..=6 {
+            let _ = sqc.on_telemetry(
+                TelemetrySampleV2 {
+                    transport_loss_pct: 4.5,
+                    fec_unrec_frames: 0,
+                    local_drop_frames: 0,
+                    rtt_ms: 80.0,
+                    actual_bitrate_kbps: 1_500,
+                    bitrate_ceiling_kbps: 35_000,
+                },
+                t0 + Duration::from_secs(i),
+            );
+        }
+        // User explicitly clicks 超清 (22M) and 原画 (35M) -> MUST break out of stale ceiling!
+        let uhd = sqc.sync_manual_bitrate_respecting_congestion(22_000, false);
+        assert!(uhd >= 16_000, "flat-RTT manual UHD must not stay trapped at 3M; got {uhd}");
+        let orig = sqc.sync_manual_bitrate_respecting_congestion(35_000, false);
+        assert!(orig >= 22_000, "flat-RTT manual Original must break out cleanly; got {orig}");
     }
 }

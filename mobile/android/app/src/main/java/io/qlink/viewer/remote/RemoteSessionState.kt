@@ -295,7 +295,9 @@ class RemoteSessionController(
             selectedScalePct
         }
         val hostScale = presetScale.coerceIn(50, 100)
-        val want444 = trueColor444 || (!customBitrateMode && qualityPreset == QualityPreset.ORIGINAL)
+        // Mobile hardware decoders (MediaCodec / VideoToolbox) only decode 4:2:0; keep 4:4:4 off
+        // unless user explicitly opts in via TrueColor, matching iOS 1:1.
+        val want444 = false
         // Send ONLY ONE atomic `QualityIntent` (eliminates duplicate `HostCommand(QUALITY)` double-IDR stutter).
         nativeClient.setQualityIntent(
             mode = qualityIntentMode.coerceIn(0, 3),

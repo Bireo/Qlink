@@ -822,16 +822,16 @@ impl NvencEncoder {
             std::env::var("QLINK_CONTENT_ADAPTIVE_ENC").as_deref(),
             Ok("0") | Ok("false") | Ok("FALSE")
         );
-        // Under genuinely low bitrates (<= 4.5 Mbps), NVENC hardware `enableMaxQP` strictly
-        // overrides `averageBitRate`/`maxBitRate`/VBV and causes 3x-4.5x overshoot.
-        // Do NOT tie this to `tight_vbv` (which is true on all non-LAN links!), otherwise
-        // `OfficeText` (max_qp=24) and `Original` (max_qp=28) are silently degraded to max_qp=48!
+        // Only relax maxQP aggressively at genuinely low bitrates (<= 2.5 Mbps) so 1440p text at
+        // 3-4.5 Mbps is never crushed into unreadable QP 48-51 mush!
         let _ = tight_vbv;
-        let low_br_constrained = clamped_kbps <= 4_500;
-        let eff_max_qp = if clamped_kbps <= 2_000 {
+        let low_br_constrained = clamped_kbps <= 2_500;
+        let eff_max_qp = if clamped_kbps <= 1_800 {
             clamped_max_qp.max(51)
         } else if low_br_constrained {
-            clamped_max_qp.max(48)
+            clamped_max_qp.max(44)
+        } else if clamped_kbps <= 4_500 {
+            clamped_max_qp.max(36)
         } else {
             clamped_max_qp
         };

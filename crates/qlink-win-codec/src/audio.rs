@@ -220,6 +220,20 @@ mod wasapi {
         }
     }
 
+    fn float32_48k_stereo_format() -> WAVEFORMATEX {
+        const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
+        let block_align = AUDIO_CHANNELS * 4;
+        WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_IEEE_FLOAT_TAG,
+            nChannels: AUDIO_CHANNELS,
+            nSamplesPerSec: AUDIO_SAMPLE_RATE,
+            nAvgBytesPerSec: AUDIO_SAMPLE_RATE * u32::from(block_align),
+            nBlockAlign: block_align,
+            wBitsPerSample: 32,
+            cbSize: 0,
+        }
+    }
+
     /// Resamples a contiguous stereo scratch buffer (including optional `prev` sample at index 0)
     /// into 48 kHz i16 stereo samples while preserving exact sub-sample phase across blocks.
     pub(super) fn resample_stereo_block(
@@ -353,17 +367,36 @@ mod wasapi {
             .recv_timeout(Duration::from_secs(2))
             .map_err(|_| anyhow!("ProcessLoopback activation timed out"))??;
 
-        let fmt = pcm_48k_stereo_format();
-        client
+        // Prefer native 32-bit IEEE Float (Windows Audio Engine's native mix bus format) so
+        // Process Loopback preserves full dynamic range without un-dithered 16-bit truncation;
+        // fall back cleanly to 16-bit PCM if the OS rejects Float32.
+        let float_fmt = float32_48k_stereo_format();
+        let encoding = if client
             .Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_LOOPBACK,
                 800_000, // 80ms shared ring buffer
                 0,
-                &fmt,
+                &float_fmt,
                 None,
             )
-            .map_err(|e| anyhow!("ProcessLoopback IAudioClient::Initialize failed: {e}"))?;
+            .is_ok()
+        {
+            SampleEncoding::Float32
+        } else {
+            let pcm_fmt = pcm_48k_stereo_format();
+            client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    800_000,
+                    0,
+                    &pcm_fmt,
+                    None,
+                )
+                .map_err(|e| anyhow!("ProcessLoopback IAudioClient::Initialize failed: {e}"))?;
+            SampleEncoding::Int16
+        };
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
         Ok((
@@ -372,7 +405,7 @@ mod wasapi {
             NativeLoopbackFormat {
                 sample_rate: AUDIO_SAMPLE_RATE,
                 channels: AUDIO_CHANNELS as usize,
-                encoding: SampleEncoding::Int16,
+                encoding,
             },
         ))
     }

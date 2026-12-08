@@ -64,9 +64,9 @@ targets:
       properties:
         CFBundleDevelopmentRegion: zh_CN
         CFBundleDisplayName: "Qlink Dev"
-        CFBundleShortVersionString: "2.1.6"
-        CFBundleVersion: "21600"
-        QlinkFullVersion: "2.1.6-dev"
+        CFBundleShortVersionString: "2.1.7"
+        CFBundleVersion: "21700"
+        QlinkFullVersion: "2.1.7-dev"
         LSRequiresIPhoneOS: true
         LSApplicationQueriesSchemes:
           - altstore

@@ -4590,7 +4590,7 @@ async fn serve_peer(
                         let (decision_kbps, decision_fps) = if !use_legacy_governor {
                             if let Some(dec) = sqc_dec {
                                 peer.set_fec_ratio_authoritative(dec.fec_ratio);
-                                let fps_hint = if dec.video_bitrate_kbps <= 1_400 && cur_fps > 30 {
+                                let fps_hint = if is_auto_q && dec.video_bitrate_kbps <= 1_400 && cur_fps > 30 {
                                     Some(Some(30))
                                 } else if dec.video_bitrate_kbps >= 3_000 && sqc_link_clean && cur_fps < fps_cap {
                                     Some(None)
@@ -7400,15 +7400,16 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
         }
         while pcm_accum.len() >= frame_i16 {
             let chunk: Vec<i16> = pcm_accum.drain(..frame_i16).collect();
-            // Send 6 trailing silence frames (~120ms) before pausing transmission so the
-            // receiver's audio buffer drains smoothly without tail-cutoff clicks!
+            // Keep sending 18 trailing silence frames (~360ms) across natural inter-word speech
+            // pauses so receiver never chops sentences, and only reset Opus state once after 1.0s
+            // of genuine silence (avoids onset transient pops on every syllable!).
             let silent = chunk.iter().all(|&s| s.unsigned_abs() < 4);
             if silent {
                 silent_tail_frames = silent_tail_frames.saturating_add(1);
             } else {
                 silent_tail_frames = 0;
             }
-            if silent_tail_frames <= 6 {
+            if silent_tail_frames <= 18 {
                 let mut need_adpcm = want_adpcm;
                 if want_opus {
                     if let Some(ref mut enc) = opus {
@@ -7454,7 +7455,7 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
                         let _ = reg.fanout(AudioCodecChoice::Opus, pkt);
                     }
                 }
-            } else {
+            } else if silent_tail_frames == 50 {
                 adpcm.reset();
                 if let Some(ref mut enc) = opus {
                     enc.reset();

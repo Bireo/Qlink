@@ -1651,9 +1651,9 @@ async fn main() -> Result<()> {
     ) {
         let (auto_i, br) = match quality_idx {
             1 => (0, 5_000),
-            2 => (0, 16_000),
-            3 => (0, init_bitrate.max(32_000)),
-            4 => (0, 45_000),
+            2 => (0, 12_000),
+            3 => (0, 22_000),
+            4 => (0, 35_000),
             _ => (1, init_bitrate),
         };
         let sc = scale_pct.clamp(50, 100);
@@ -2261,9 +2261,9 @@ async fn main() -> Result<()> {
                         let (idx, default_scale, label) = match act {
                             ViewerShortcutAction::SetQualityAuto => (0, 100, "自动"),
                             ViewerShortcutAction::SetQualitySmooth => (1, 75, "流畅 5M"),
-                            ViewerShortcutAction::SetQualityHd => (2, 100, "高清 16M"),
-                            ViewerShortcutAction::SetQualityOriginal => (3, 100, "原画 32M"),
-                            _ => (4, 100, "4K 45M"),
+                            ViewerShortcutAction::SetQualityHd => (2, 100, "高清 12M"),
+                            ViewerShortcutAction::SetQualityOriginal => (3, 100, "超清 22M"),
+                            _ => (4, 100, "原画 35M"),
                         };
                         quality_idx = idx;
                         scale_pct_sel = default_scale;

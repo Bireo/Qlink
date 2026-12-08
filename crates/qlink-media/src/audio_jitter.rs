@@ -15,18 +15,16 @@ use std::time::{Duration, Instant};
 pub const FRAME_MS: u32 = 20;
 /// Interleaved stereo samples in one 20 ms frame (960 frames × 2 channels).
 pub const FRAME_SAMPLES: usize = AUDIO_FRAME_SAMPLES * 2;
-const MAX_FRAMES: usize = 8;
+const MAX_FRAMES: usize = 20;
 /// A jump this large is a re-sync (session restart / u32 wrap), not loss.
 const RESYNC_GAP: u32 = 256;
 /// After this many consecutive concealed frames, jump to the newest frame instead of
 /// smearing the last one forever.
 const MAX_CONCEAL_RUN: u32 = 5;
 /// Concealment only makes sense for an isolated loss. The Host deliberately stops sending
-/// after ~6 silent frames (a game cutscene, a music gap, nobody talking), so the next packet
-/// can arrive with a large sequence jump while the listener has already heard real silence.
-/// Once that much wall-clock time has passed since the last real frame, resync instead of
-/// smearing the old sound across the pause.
-const CONCEAL_MAX_WALL: Duration = Duration::from_millis(120);
+/// after ~18 silent frames (~360ms tail) during genuine silence pauses, while 5G cellular
+/// jitter routinely bursts 120-240ms. Waiting 280ms cleanly separates real silence from 5G jitter.
+const CONCEAL_MAX_WALL: Duration = Duration::from_millis(280);
 
 pub struct AudioJitterBuffer {
     frames: BTreeMap<u32, Vec<i16>>,
@@ -60,9 +58,9 @@ impl AudioJitterBuffer {
         Self::default()
     }
 
-    /// Adaptive depth: one frame on a clean link, up to 120 ms when jitter demands it.
+    /// Adaptive depth: one frame (20ms) on a clean LAN link, up to 200ms on jittery 5G links.
     pub fn set_jitter(&mut self, jitter_ms: f32) {
-        let ms = ((jitter_ms * 2.0) as u64).clamp(u64::from(FRAME_MS), 120);
+        let ms = ((jitter_ms * 2.0) as u64).clamp(u64::from(FRAME_MS), 200);
         self.depth = Duration::from_millis(ms);
     }
 
@@ -257,7 +255,7 @@ impl OrderedAudioReceiver {
             let dev = (arrival_ms - ts_ms).abs();
             if dev < 500.0 {
                 self.jitter_ms = self.jitter_ms * 0.9 + dev * 0.1;
-                let ms = ((self.jitter_ms * 2.0) as u64).clamp(u64::from(FRAME_MS), 120);
+                let ms = ((self.jitter_ms * 2.0) as u64).clamp(u64::from(FRAME_MS), 200);
                 self.depth = Duration::from_millis(ms);
             }
         }
@@ -344,7 +342,16 @@ impl OrderedAudioReceiver {
                     EncodedFrame::Opus(pkt) => self.opus_dec.as_mut().and_then(|d| d.decode_packet(&pkt)),
                     EncodedFrame::Adpcm(pkt) => decode_stereo_adpcm(&pkt),
                 };
-                if let Some(pcm) = decoded {
+                if let Some(mut pcm) = decoded {
+                    // Apply a gentle 2ms (96-sample) anti-click ramp only when recovering from PLC/outage
+                    if self.conceal_run > 0 {
+                        let ramp = 96usize.min(pcm.len() / 2);
+                        for (i, pair) in pcm.chunks_exact_mut(2).take(ramp).enumerate() {
+                            let g = i as f32 / ramp as f32;
+                            pair[0] = (pair[0] as f32 * g) as i16;
+                            pair[1] = (pair[1] as f32 * g) as i16;
+                        }
+                    }
                     self.fallback_pcm = pcm.clone();
                     self.last_play_at = Some(now);
                     self.conceal_run = 0;
@@ -466,6 +473,23 @@ mod tests {
         assert_eq!(out[0][0], 1000);
         assert_ne!(out[1][0], 0, "concealment must not be digital silence");
         assert_eq!(out[2][0], 3000);
+    }
+
+    #[test]
+    fn jitter_buffer_absorbs_5g_200ms_burst_without_evicting_playable_frames() {
+        let mut jb = AudioJitterBuffer::new();
+        jb.set_jitter(90.0); // 180ms adaptive depth on 5G
+        assert_eq!(jb.depth_ms(), 180);
+        let t0 = Instant::now();
+        // 12 consecutive frames (240ms) arrive in one 5G cellular burst: MAX_FRAMES=20 must keep all 12!
+        let mut out = Vec::new();
+        for seq in 10..22u32 {
+            out.extend(jb.push(seq, vec![seq as i16; FRAME_SAMPLES], t0));
+        }
+        out.extend(jb.drain_ready(t0 + Duration::from_millis(200)));
+        let values: Vec<i16> = out.iter().map(|c| c[0]).collect();
+        let expected: Vec<i16> = (10..22).collect();
+        assert_eq!(values, expected, "5G 240ms burst must not evict oldest frames");
     }
 
     #[test]
