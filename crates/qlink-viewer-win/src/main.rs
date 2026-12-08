@@ -217,6 +217,19 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    // Stage 7: Initialize lock-free perf_trace, wire_tap (.pcapng), and decision/resource logger if enabled.
+    if std::env::var_os("QLINK_STAGE7_ROLE").is_none() {
+        std::env::set_var("QLINK_STAGE7_ROLE", "viewer");
+    }
+    if std::env::var_os("QLINK_PERF_TRACE_ROLE").is_none() {
+        std::env::set_var("QLINK_PERF_TRACE_ROLE", "viewer");
+    }
+    if std::env::var_os("QLINK_WIRE_CAPTURE_ROLE").is_none() {
+        std::env::set_var("QLINK_WIRE_CAPTURE_ROLE", "viewer");
+    }
+    let _ = qlink_media::perf_trace::init_from_env();
+    let _ = qlink_media::stage7_log::init_from_env();
+    let _ = qlink_net::wire_tap::init_from_env();
     let dev_channel = cfg!(feature = "dev-telemetry")
         || std::env::var("QLINK_CHANNEL")
             .ok()
@@ -465,6 +478,36 @@ async fn main() -> Result<()> {
                                             .and_then(|v| v.as_str())
                                             .unwrap_or("另一台设备");
                                         g.show_nudge_pill(format!("{from} 想控制此设备"));
+                                    }
+                                }
+                                Some("flush_stage7") => {
+                                    qlink_media::stage7_log::record_resource_sample_now();
+                                    qlink_media::perf_trace::flush_now();
+                                    qlink_media::stage7_log::flush_now();
+                                    qlink_net::wire_tap::flush_now();
+                                }
+                                Some("set_stage7_capture") => {
+                                    let enabled = val.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                                    if enabled {
+                                        let dir = val
+                                            .get("dir")
+                                            .and_then(|v| v.as_str())
+                                            .map(std::path::PathBuf::from)
+                                            .unwrap_or_else(|| std::env::temp_dir().join("qlink-stage7-capture"));
+                                        let raw_ip = val.get("raw_ip").and_then(|v| v.as_bool()).unwrap_or(false);
+                                        let pid = std::process::id();
+                                        let _ = qlink_media::perf_trace::enable_to_path(
+                                            &dir.join(format!("perf_trace_viewer_{pid}.jsonl")),
+                                        );
+                                        let _ = qlink_media::stage7_log::enable_in_dir(&dir, "viewer");
+                                        let _ = qlink_net::wire_tap::enable_in_dir(&dir, "viewer", raw_ip);
+                                    } else {
+                                        qlink_media::perf_trace::flush_now();
+                                        qlink_media::stage7_log::flush_now();
+                                        qlink_net::wire_tap::flush_now();
+                                        qlink_media::perf_trace::disable();
+                                        qlink_media::stage7_log::disable();
+                                        qlink_net::wire_tap::disable();
                                     }
                                 }
                                 #[cfg(feature = "dev-telemetry")]
@@ -2818,6 +2861,13 @@ async fn main() -> Result<()> {
                             kbps_u32.saturating_mul(2).max(24_000)
                         };
                         coord.update_delta_rtt(est_bw, kbps_u32, rtt, Instant::now());
+                    }
+                    if qlink_media::stage7_log::is_enabled() {
+                        qlink_media::stage7_log::record_decision_json(
+                            "viewer_snapshot",
+                            "WinViewer",
+                            &viewer_snap.to_string(),
+                        );
                     }
                     qlink_media::diagnostics::dev_telemetry().emit(
                         if loss_pct >= 2.0 || nm.local_drop_frames > 0 { "WARN" } else { "INFO" },

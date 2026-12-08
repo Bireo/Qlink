@@ -1269,6 +1269,8 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             if frame.recovered_by_fec {
                                 fec_rec = fec_rec.saturating_add(1);
                             }
+                            LAST_VIDEO_FRAME_ID.store(frame.frame_id, std::sync::atomic::Ordering::Relaxed);
+                            LAST_VIDEO_FRAME_FLAGS.store(frame.flags, std::sync::atomic::Ordering::Relaxed);
                             with_live_cb(&task_cb, |cb| {
                                 if let Some(f) = cb.on_video_frame {
                                     unsafe {
@@ -1445,6 +1447,13 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             });
                             if let Ok(mut ls) = task_latest_snap.lock() {
                                 *ls = Some(snap_payload.clone());
+                            }
+                            if qlink_media::stage7_log::is_enabled() {
+                                qlink_media::stage7_log::record_decision_json(
+                                    "viewer_snapshot",
+                                    "MobileViewer",
+                                    &snap_payload.to_string(),
+                                );
                             }
                             qlink_media::diagnostics::dev_telemetry().emit(
                                 if loss_pct >= 8.0 || nm.local_drop_frames > 0 || nm.fec_unrecoverable_frames > 0 || max_frame_gap_ms >= 300.0 { "WARN" } else { "INFO" },
@@ -1764,7 +1773,139 @@ pub unsafe extern "C" fn qlink_client_set_audio_dsp_mode(
         .store(mode.min(1), std::sync::atomic::Ordering::Release);
 }
 
-/// Initializes persistent rotating disk JSONL logging (`5 x 10 MiB`) for `Qlink Dev` / Blackbox.
+static MOBILE_STAGE7_DIR: std::sync::OnceLock<Mutex<Option<std::path::PathBuf>>> = std::sync::OnceLock::new();
+static MOBILE_STAGE7_ROLE: std::sync::OnceLock<Mutex<String>> = std::sync::OnceLock::new();
+static MOBILE_STAGE7_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MOBILE_STAGE7_RAW_IP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_VIDEO_FRAME_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LAST_VIDEO_FRAME_FLAGS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn mobile_stage7_dir() -> std::path::PathBuf {
+    MOBILE_STAGE7_DIR
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(|| std::env::temp_dir().join("qlink-mobile-stage7"))
+}
+
+fn mobile_stage7_role() -> String {
+    MOBILE_STAGE7_ROLE
+        .get_or_init(|| {
+            Mutex::new(if cfg!(target_os = "ios") {
+                "mobile_ios".to_string()
+            } else {
+                "mobile_android".to_string()
+            })
+        })
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "mobile".to_string())
+}
+
+fn apply_mobile_stage7_capture(enabled: bool, raw_ip: bool) -> i32 {
+    MOBILE_STAGE7_ACTIVE.store(enabled, std::sync::atomic::Ordering::Release);
+    MOBILE_STAGE7_RAW_IP.store(raw_ip, std::sync::atomic::Ordering::Release);
+    if enabled {
+        let dir = mobile_stage7_dir();
+        let role = mobile_stage7_role();
+        if std::fs::create_dir_all(&dir).is_err() {
+            return -1;
+        }
+        let pid = std::process::id();
+        let _ = qlink_media::perf_trace::enable_to_path(&dir.join(format!("perf_trace_{role}_{pid}.jsonl")));
+        let _ = qlink_media::stage7_log::enable_in_dir(&dir, &role);
+        let _ = qlink_net::wire_tap::enable_in_dir(&dir, &role, raw_ip);
+        0
+    } else {
+        qlink_media::stage7_log::record_resource_sample_now();
+        qlink_media::perf_trace::flush_now();
+        qlink_media::stage7_log::flush_now();
+        qlink_net::wire_tap::flush_now();
+        qlink_media::perf_trace::disable();
+        qlink_media::stage7_log::disable();
+        qlink_net::wire_tap::disable();
+        0
+    }
+}
+
+/// Enables or disables Stage 7 full-stack capture (`.pcapng` + `wire_events` + `perf_trace` +
+/// `sqc_decisions` + 5s OS `sys_resources`) live on Android / iOS Dev builds.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_set_stage7_capture(enabled: bool, raw_ip: bool) -> i32 {
+    apply_mobile_stage7_capture(enabled, raw_ip)
+}
+
+/// Clears cached Stage 7 capture files (`.pcapng`/`.jsonl`/`.json`) so a fresh mobile run starts clean.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_clear_stage7_capture() -> i32 {
+    qlink_media::perf_trace::flush_now();
+    qlink_media::stage7_log::flush_now();
+    qlink_net::wire_tap::flush_now();
+    let dir = mobile_stage7_dir();
+    let mut removed: i32 = 0;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file() && std::fs::remove_file(&p).is_ok() {
+                removed = removed.saturating_add(1);
+            }
+        }
+    }
+    if MOBILE_STAGE7_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        let _ = apply_mobile_stage7_capture(
+            true,
+            MOBILE_STAGE7_RAW_IP.load(std::sync::atomic::Ordering::Acquire),
+        );
+    }
+    removed
+}
+
+/// Returns Stage 7 mobile capture status JSON (`enabled`, `dir`, `file_count`, `pcap_count`, `total_bytes`).
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_get_stage7_status(
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    if out_buf.is_null() || out_cap < 2 {
+        return -1;
+    }
+    let dir = mobile_stage7_dir();
+    let mut file_count = 0usize;
+    let mut pcap_count = 0usize;
+    let mut total_bytes = 0u64;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = std::fs::metadata(&p) {
+                if meta.is_file() {
+                    file_count += 1;
+                    total_bytes = total_bytes.saturating_add(meta.len());
+                    if entry.file_name().to_string_lossy().ends_with(".pcapng") {
+                        pcap_count += 1;
+                    }
+                }
+            }
+        }
+    }
+    let json = serde_json::json!({
+        "enabled": MOBILE_STAGE7_ACTIVE.load(std::sync::atomic::Ordering::Acquire),
+        "raw_ip": MOBILE_STAGE7_RAW_IP.load(std::sync::atomic::Ordering::Acquire),
+        "dir": dir.to_string_lossy(),
+        "file_count": file_count,
+        "pcap_count": pcap_count,
+        "total_bytes": total_bytes,
+    })
+    .to_string();
+    let bytes = json.as_bytes();
+    let copy_len = bytes.len().min(out_cap - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), copy_len);
+    *out_buf.add(copy_len) = 0;
+    copy_len as i32
+}
+
+/// Initializes persistent rotating disk JSONL logging (`5 x 10 MiB`) for `Qlink Dev` / Blackbox
+/// and (on Dev channel) automatically enables Stage 7 full-stack capture.
 #[no_mangle]
 pub unsafe extern "C" fn qlink_client_init_dev_log(
     client: *mut QlinkClient,
@@ -1787,6 +1928,16 @@ pub unsafe extern "C" fn qlink_client_init_dev_log(
             "android".to_string()
         }
     });
+    let s7_dir = std::path::Path::new(&dir).join("stage7");
+    if let Ok(mut g) = MOBILE_STAGE7_DIR.get_or_init(|| Mutex::new(None)).lock() {
+        *g = Some(s7_dir);
+    }
+    if let Ok(mut g) = MOBILE_STAGE7_ROLE.get_or_init(|| Mutex::new(String::new())).lock() {
+        *g = format!("mobile_{platform}");
+    }
+    if is_dev {
+        let _ = apply_mobile_stage7_capture(true, false);
+    }
     match qlink_media::diagnostics::dev_telemetry().configure_disk(
         std::path::Path::new(&dir),
         if is_dev { "dev" } else { "prod" },
@@ -1910,7 +2061,51 @@ pub unsafe extern "C" fn qlink_client_export_diagnostics(
     let Some(path) = read_c_str(out_zip_path_utf8).filter(|s| !s.trim().is_empty()) else {
         return -1;
     };
-    let zip = qlink_media::diagnostics::dev_telemetry().export_zip_bytes(slice_only, &[]);
+    qlink_media::stage7_log::record_resource_sample_now();
+    qlink_media::perf_trace::flush_now();
+    qlink_media::stage7_log::flush_now();
+    qlink_net::wire_tap::flush_now();
+
+    let mut extra_owned: Vec<(String, Vec<u8>)> = Vec::new();
+    let s7_dir = mobile_stage7_dir();
+    if s7_dir.exists() {
+        let mut candidates: Vec<(std::time::SystemTime, String, std::path::PathBuf, u64)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&s7_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                // Use `std::fs::metadata(&p)` (not `entry.metadata()`) to bypass stale Windows NTFS FindNextFileW 0B cache on open files.
+                let Ok(meta) = std::fs::metadata(&p) else { continue };
+                if !meta.is_file() {
+                    continue;
+                }
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+                if !(name.ends_with(".jsonl") || name.ends_with(".json") || name.ends_with(".pcapng")) {
+                    continue;
+                }
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                candidates.push((mtime, name.to_string(), p, meta.len()));
+            }
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut budget_bytes: u64 = 24 * 1024 * 1024;
+        for (_, name, p, len) in candidates.into_iter().take(16) {
+            if len > budget_bytes {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(&p) {
+                if bytes.is_empty() || (bytes.len() as u64) > budget_bytes {
+                    continue;
+                }
+                budget_bytes = budget_bytes.saturating_sub(bytes.len() as u64);
+                extra_owned.push((format!("stage7/{name}"), bytes));
+            }
+        }
+    }
+    let extra_refs: Vec<(&str, &[u8])> = extra_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    let zip = qlink_media::diagnostics::dev_telemetry().export_zip_bytes(slice_only, &extra_refs);
     if let Some(parent) = std::path::Path::new(&path).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -4187,6 +4382,47 @@ pub unsafe extern "C" fn qlink_client_record_decode_present(
             }
         }
     }
+    if qlink_media::perf_trace::is_enabled() {
+        let now_us = qlink_media::perf_trace::qpc_now_us();
+        let fid = LAST_VIDEO_FRAME_ID.load(std::sync::atomic::Ordering::Relaxed);
+        let vflags = LAST_VIDEO_FRAME_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
+        let trace_fl = u16::from(vflags & qlink_proto::media::FLAG_KEYFRAME != 0)
+            | (u16::from(vflags & qlink_proto::media::FLAG_STATIC_KEEPALIVE != 0) << 1);
+        if dec_ms.is_finite() && dec_ms > 0.0 {
+            let dec_us = (dec_ms.clamp(0.05, 500.0) * 1000.0) as u64;
+            qlink_media::perf_trace::record_stage(
+                qlink_media::perf_trace::ROLE_VIEWER,
+                qlink_media::perf_trace::PerfEventKind::DecodeOut,
+                fid,
+                now_us,
+                now_us.saturating_sub(dec_us),
+                dec_us.min(u32::MAX as u64) as u32,
+                0,
+                0,
+                0,
+                0,
+                trace_fl,
+                0,
+            );
+        }
+        if present_ms.is_finite() && present_ms > 0.0 {
+            let pres_us = (present_ms.clamp(0.05, 500.0) * 1000.0) as u64;
+            qlink_media::perf_trace::record_stage(
+                qlink_media::perf_trace::ROLE_VIEWER,
+                qlink_media::perf_trace::PerfEventKind::DisplayScanout,
+                fid,
+                now_us,
+                now_us.saturating_sub(pres_us),
+                pres_us.min(u32::MAX as u64) as u32,
+                0,
+                0,
+                0,
+                0,
+                trace_fl,
+                0,
+            );
+        }
+    }
 }
 
 #[no_mangle]
@@ -4275,6 +4511,7 @@ mod tests {
         handle.join().unwrap();
     }
 
+    #[cfg(feature = "dev-telemetry")]
     #[test]
     fn autotest_stage_summary_computes_percentiles_and_pass_verdict() {
         let samples = vec![
@@ -4297,5 +4534,60 @@ mod tests {
         assert_eq!(rep["fec_unrec_sum"], serde_json::json!(1));
         assert_eq!(rep["kbps_max"], serde_json::json!(9200.0));
         assert_eq!(rep["codecs"], serde_json::json!(["HEVC"]));
+    }
+
+    #[test]
+    fn stage7_mobile_ffi_init_capture_and_export_zip_bundles_pcapng_and_traces() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros();
+        let dir = std::env::temp_dir().join(format!("qlink_mobile_s7_{}_{ts}", std::process::id()));
+        let zip_path = dir.join("mobile_export.qlink-diag.zip");
+        let c_dir = std::ffi::CString::new(dir.to_string_lossy().as_ref()).unwrap();
+        let c_plat = std::ffi::CString::new("android").unwrap();
+        let c_zip = std::ffi::CString::new(zip_path.to_string_lossy().as_ref()).unwrap();
+
+        unsafe {
+            assert_eq!(qlink_client_init_dev_log(std::ptr::null_mut(), c_dir.as_ptr(), c_plat.as_ptr(), true), 0);
+            qlink_net::wire_tap::record_wire_packet(
+                qlink_net::wire_tap::DIR_TX,
+                qlink_net::wire_tap::TRANSPORT_UDP_DIRECT,
+                "192.168.1.20:51000".parse().unwrap(),
+                "192.168.1.10:52000".parse().unwrap(),
+                &[0xC0u8; 40],
+                0,
+                0,
+            );
+            qlink_media::stage7_log::record_decision_json(
+                "viewer_snapshot",
+                "MobileViewer",
+                r#"{"route":"lan","fps":60.0,"rtt_ms":4.2}"#,
+            );
+            let mut status_buf = vec![0i8; 1024];
+            let slen = qlink_client_get_stage7_status(status_buf.as_mut_ptr(), status_buf.len());
+            assert!(slen > 0);
+            let status_str = std::ffi::CStr::from_ptr(status_buf.as_ptr()).to_str().unwrap();
+            assert!(status_str.contains("\"enabled\":true"), "got {status_str}");
+
+            let zip_len = qlink_client_export_diagnostics(std::ptr::null_mut(), c_zip.as_ptr(), false);
+            assert!(zip_len > 200, "zip_len={zip_len}");
+            assert_eq!(qlink_client_set_stage7_capture(false, false), 0);
+        }
+        let entries: Vec<String> = std::fs::read_dir(dir.join("stage7"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| format!("{}({}B)", e.file_name().to_string_lossy(), e.metadata().map(|m| m.len()).unwrap_or(0)))
+            .collect();
+        let raw_zip = std::fs::read(&zip_path).unwrap();
+        let raw_lossy = String::from_utf8_lossy(&raw_zip);
+        assert!(
+            raw_lossy.contains("stage7/wire_tap_mobile_android_"),
+            "pcapng missing in mobile diag zip; stage7_dir={entries:?}; zip_len={}",
+            raw_zip.len()
+        );
+        assert!(raw_lossy.contains("stage7/manifest_mobile_android_"), "manifest missing in mobile diag zip");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

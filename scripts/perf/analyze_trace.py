@@ -104,8 +104,19 @@ def estimate_clock_offset_us(clock_sync_records: List[Dict[str, Any]], same_host
     """
     Returns (offset_us, drift_ppm, sample_count) where:
       host_qpc_us_aligned = viewer_qpc_us - offset_us
-    Using NTP four-timestamp samples:
-      theta = ((t2 - t1) + (t3 - t4)) / 2, filtered to lowest-RTT quartile.
+      => offset_us = viewer_qpc_us - host_qpc_us
+
+    Using NTP four-timestamp samples recorded by Viewer (`PerfEventKind::ClockSync`):
+      qpc_us = t1 (viewer TX), aux_us = t2 (host RX),
+      v0 = rtt_us = (t4 - t1) - (t3 - t2),
+      v1 = host_proc_us = (t3 - t2),
+      v2 = t4_minus_t1_us = (t4 - t1).
+    Then:
+      t3 = t2 + host_proc_us, t4 = t1 + t4_minus_t1_us
+      offset_us = ((t1 - t2) + (t4 - t3)) / 2
+                = (t1 - t2) + (t4_minus_t1_us - host_proc_us) / 2
+                = (t1 - t2) + rtt_us / 2
+    Filtered to lowest-RTT quartile to suppress asymmetric queueing spikes.
     """
     if same_host or not clock_sync_records:
         return (0.0, 0.0, 0)
@@ -113,18 +124,31 @@ def estimate_clock_offset_us(clock_sync_records: List[Dict[str, Any]], same_host
     for r in clock_sync_records:
         t1 = float(r.get("qpc_us", 0))
         t2 = float(r.get("aux_us", 0))
-        # Optional packed t3/t4 if recorded as delta in v0/v1
         rtt = float(r.get("v0", 0))
-        theta = (t2 - t1) - (rtt / 2.0)
-        if rtt > 0:
-            pts.append((rtt, t1, theta))
+        host_proc = float(r.get("v1", 0))
+        t4_minus_t1 = float(r.get("v2", 0))
+        if t4_minus_t1 > 0.0:
+            t3 = t2 + host_proc
+            t4 = t1 + t4_minus_t1
+            offset = ((t1 - t2) + (t4 - t3)) / 2.0
+            eff_rtt = max(1.0, t4_minus_t1 - host_proc)
+            pts.append((eff_rtt, t1, offset))
+        elif rtt > 0.0:
+            offset = (t1 - t2) + (rtt / 2.0)
+            pts.append((rtt, t1, offset))
     if not pts:
         return (0.0, 0.0, 0)
     pts.sort(key=lambda x: x[0])
     keep = pts[: max(1, len(pts) // 4)]
-    thetas = [x[2] for x in keep]
-    median_theta = statistics.median(thetas)
-    return (median_theta, 0.0, len(keep))
+    offsets = [x[2] for x in keep]
+    median_offset = statistics.median(offsets)
+    drift_ppm = 0.0
+    if len(keep) >= 2:
+        by_time = sorted(keep, key=lambda x: x[1])
+        dt_us = by_time[-1][1] - by_time[0][1]
+        if dt_us >= 2_000_000.0:
+            drift_ppm = round(((by_time[-1][2] - by_time[0][2]) / dt_us) * 1_000_000.0, 3)
+    return (median_offset, drift_ppm, len(keep))
 
 
 def load_records(paths: List[str]) -> List[Dict[str, Any]]:

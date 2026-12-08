@@ -2421,6 +2421,7 @@ fn build_host_command(
         cmd.env("QLINK_CHANNEL", CHANNEL_STR);
         cmd.env("QLINK_DEV_LOG_DIR", dev_logs_dir());
     }
+    apply_stage7_capture_env(&mut cmd, "host");
 
     cmd.arg("--ipc-stdin")
         .stdin(Stdio::piped())
@@ -2854,6 +2855,7 @@ fn launch_viewer(
         cmd.env("QLINK_CHANNEL", CHANNEL_STR);
         cmd.env("QLINK_DEV_LOG_DIR", dev_logs_dir());
     }
+    apply_stage7_capture_env(&mut cmd, "viewer");
 
     cmd.arg("--ipc-stdin").stdin(Stdio::piped());
     let child = cmd
@@ -3791,6 +3793,178 @@ fn dev_clear_events() {
     qlink_media::diagnostics::dev_telemetry().clear_ring();
 }
 
+// Enabled out-of-the-box in Qlink Dev / Lab builds; strictly OFF by default in Prod builds.
+static STAGE7_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(ENABLE_DEV_TELEMETRY);
+static STAGE7_CAPTURE_RAW_IP: AtomicBool = AtomicBool::new(false);
+
+fn broadcast_stage7_ipc(state: &AppState, cmd_json: &str) {
+    {
+        let mut hp = lock_unpoisoned(&state.host_proc);
+        if let Some(child) = hp.as_mut() {
+            if matches!(child.try_wait(), Ok(None)) {
+                if let Some(ref mut stdin) = child.stdin {
+                    let _ = writeln!(stdin, "{cmd_json}");
+                    let _ = stdin.flush();
+                }
+            }
+        }
+    }
+    {
+        let mut vps = lock_unpoisoned(&state.viewer_procs);
+        for child in vps.values_mut() {
+            if matches!(child.try_wait(), Ok(None)) {
+                if let Some(ref mut stdin) = child.stdin {
+                    let _ = writeln!(stdin, "{cmd_json}");
+                    let _ = stdin.flush();
+                }
+            }
+        }
+    }
+}
+
+fn stage7_capture_dir() -> PathBuf {
+    std::env::var("QLINK_STAGE7_DIR")
+        .or_else(|_| std::env::var("QLINK_PERF_TRACE_DIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| dev_logs_dir().join("stage7"))
+}
+
+fn env_is_truthy(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|v| {
+        let t = v.trim();
+        t == "1"
+            || t.eq_ignore_ascii_case("true")
+            || t.eq_ignore_ascii_case("yes")
+            || t.eq_ignore_ascii_case("on")
+    })
+}
+
+fn apply_stage7_capture_env(cmd: &mut Command, role: &str) {
+    let active = STAGE7_CAPTURE_ACTIVE.load(Ordering::Acquire)
+        || env_is_truthy("QLINK_STAGE7_CAPTURE")
+        || env_is_truthy("QLINK_PERF_TRACE")
+        || env_is_truthy("QLINK_WIRE_CAPTURE");
+    if active {
+        let dir = stage7_capture_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        cmd.env("QLINK_STAGE7_CAPTURE", "1");
+        cmd.env("QLINK_STAGE7_DIR", &dir);
+        cmd.env("QLINK_STAGE7_ROLE", role);
+        cmd.env("QLINK_PERF_TRACE", "1");
+        cmd.env("QLINK_PERF_TRACE_DIR", &dir);
+        cmd.env("QLINK_PERF_TRACE_ROLE", role);
+        cmd.env("QLINK_WIRE_CAPTURE", "1");
+        cmd.env("QLINK_WIRE_CAPTURE_DIR", &dir);
+        cmd.env("QLINK_WIRE_CAPTURE_ROLE", role);
+        if STAGE7_CAPTURE_RAW_IP.load(Ordering::Acquire) || env_is_truthy("QLINK_WIRE_CAPTURE_RAW_IP") {
+            cmd.env("QLINK_WIRE_CAPTURE_RAW_IP", "1");
+        }
+    }
+    // Forward explicit Stage 0-6 tuning & rollback switches from parent environment so GUI dual-machine A/B works.
+    for (k, v) in std::env::vars() {
+        let is_forwardable = k.starts_with("QLINK_S2_")
+            || k.starts_with("QLINK_S4_")
+            || k.starts_with("QLINK_S5_")
+            || k.starts_with("QLINK_S6_")
+            || matches!(
+                k.as_str(),
+                "QLINK_PERF_FORCE_VENDOR"
+                    | "QLINK_DEGRADE_ORDER"
+                    | "QLINK_SQC_LEGACY_GOVERNOR"
+                    | "QLINK_NACK_POLICY_LEGACY"
+                    | "QLINK_CONTENT_ADAPTIVE_ENC"
+                    | "QLINK_UNIFIED_COLOR_SCALE"
+                    | "QLINK_RENDER_PACER"
+                    | "QLINK_LEGACY_DECODE_QUEUE"
+                    | "QLINK_ALLOW_TUN_BYPASS"
+                    | "QLINK_DISABLE_VIEWER_IDR_ARBITER"
+                    | "QLINK_TIER_AUTO_MIGRATE"
+            );
+        if is_forwardable {
+            cmd.env(k, v);
+        }
+    }
+}
+
+#[tauri::command]
+fn set_stage7_capture(
+    state: State<'_, AppState>,
+    enabled: bool,
+    raw_ip: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    STAGE7_CAPTURE_ACTIVE.store(enabled, Ordering::Release);
+    if let Some(r) = raw_ip {
+        STAGE7_CAPTURE_RAW_IP.store(r, Ordering::Release);
+    }
+    let dir = stage7_capture_dir();
+    if enabled {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建 Stage 7 采集目录失败: {e}"))?;
+    }
+    let raw = STAGE7_CAPTURE_RAW_IP.load(Ordering::Acquire);
+    let ipc = serde_json::json!({
+        "type": "set_stage7_capture",
+        "enabled": enabled,
+        "dir": dir.to_string_lossy(),
+        "raw_ip": raw,
+    })
+    .to_string();
+    broadcast_stage7_ipc(&state, &ipc);
+    Ok(serde_json::json!({
+        "enabled": enabled,
+        "raw_ip": raw,
+        "dir": dir.to_string_lossy(),
+    }))
+}
+
+#[tauri::command]
+fn clear_stage7_capture(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    broadcast_stage7_ipc(&state, r#"{"type":"flush_stage7"}"#);
+    let dir = stage7_capture_dir();
+    let mut removed = 0usize;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file() && std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    Ok(serde_json::json!({
+        "removed": removed,
+        "dir": dir.to_string_lossy(),
+    }))
+}
+
+#[tauri::command]
+fn get_stage7_capture_status() -> serde_json::Value {
+    let dir = stage7_capture_dir();
+    let mut file_count = 0usize;
+    let mut pcap_count = 0usize;
+    let mut total_bytes = 0u64;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = std::fs::metadata(&p) {
+                if meta.is_file() {
+                    file_count += 1;
+                    total_bytes = total_bytes.saturating_add(meta.len());
+                    if entry.file_name().to_string_lossy().ends_with(".pcapng") {
+                        pcap_count += 1;
+                    }
+                }
+            }
+        }
+    }
+    serde_json::json!({
+        "enabled": STAGE7_CAPTURE_ACTIVE.load(Ordering::Acquire) || env_is_truthy("QLINK_STAGE7_CAPTURE"),
+        "raw_ip": STAGE7_CAPTURE_RAW_IP.load(Ordering::Acquire) || env_is_truthy("QLINK_WIRE_CAPTURE_RAW_IP"),
+        "dir": dir.to_string_lossy(),
+        "file_count": file_count,
+        "pcap_count": pcap_count,
+        "total_bytes": total_bytes,
+    })
+}
+
 #[tauri::command]
 async fn dev_export_zip_bundle(
     state: State<'_, AppState>,
@@ -3818,14 +3992,63 @@ async fn dev_export_zip_bundle(
             extra_owned.push((format!("{prefix}latest.jsonl"), buf.into_bytes()));
         }
     }
+    // Flush live Host & Viewer Stage 7 buffers (.pcapng / perf_trace / sqc_decisions / sys_resources) before zipping!
+    broadcast_stage7_ipc(&state, r#"{"type":"flush_stage7"}"#);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let s7_dir = stage7_capture_dir();
+    let mut stage7_bundled: Vec<String> = Vec::new();
+    if s7_dir.exists() {
+        let mut candidates: Vec<(std::time::SystemTime, String, PathBuf, u64)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&s7_dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                // Use `std::fs::metadata(&path)` to bypass stale Windows NTFS directory-entry 0B cache on open files.
+                let Ok(meta) = std::fs::metadata(&path) else { continue };
+                if !meta.is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let ok_ext = name.ends_with(".jsonl")
+                    || name.ends_with(".json")
+                    || name.ends_with(".pcapng")
+                    || name.ends_with(".txt");
+                if !ok_ext {
+                    continue;
+                }
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                candidates.push((mtime, name.to_string(), path, meta.len()));
+            }
+        }
+        // Newest files first; cap at 16 files / 32 MiB total so export stays fast & OOM-safe.
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut budget_bytes: u64 = 32 * 1024 * 1024;
+        for (_, name, path, len) in candidates.into_iter().take(16) {
+            if len > budget_bytes {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(&path) {
+                if bytes.is_empty() || (bytes.len() as u64) > budget_bytes {
+                    continue;
+                }
+                budget_bytes = budget_bytes.saturating_sub(bytes.len() as u64);
+                let zip_name = format!("stage7/{name}");
+                stage7_bundled.push(zip_name.clone());
+                extra_owned.push((zip_name, bytes));
+            }
+        }
+    }
     let net_report = qlink_net::diag::run_network_diagnostics(None).await.ok();
     let summary = serde_json::json!({
-        "schema": "qlink-dev-diag-v2",
+        "schema": "qlink-dev-diag-v3",
         "channel": CHANNEL_STR,
         "slice_only": slice,
         "exported_at_unix": ts_secs,
         "client_version": env!("CARGO_PKG_VERSION"),
         "device_id": state.identity.device_id,
+        "stage7_capture_dir": s7_dir.to_string_lossy(),
+        "stage7_files": stage7_bundled,
         "network_diag": net_report,
     })
     .to_string();
@@ -4734,6 +4957,9 @@ pub fn run() {
             dev_poll_events,
             dev_clear_events,
             dev_export_zip_bundle,
+            set_stage7_capture,
+            clear_stage7_capture,
+            get_stage7_capture_status,
             sign_api_request,
             security_devtool_triggered,
             begin_update_download,

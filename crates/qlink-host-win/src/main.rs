@@ -647,6 +647,19 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    // Stage 7: Initialize lock-free perf_trace, wire_tap (.pcapng), and decision/resource logger if enabled.
+    if std::env::var_os("QLINK_STAGE7_ROLE").is_none() {
+        std::env::set_var("QLINK_STAGE7_ROLE", "host");
+    }
+    if std::env::var_os("QLINK_PERF_TRACE_ROLE").is_none() {
+        std::env::set_var("QLINK_PERF_TRACE_ROLE", "host");
+    }
+    if std::env::var_os("QLINK_WIRE_CAPTURE_ROLE").is_none() {
+        std::env::set_var("QLINK_WIRE_CAPTURE_ROLE", "host");
+    }
+    let _ = qlink_media::perf_trace::init_from_env();
+    let _ = qlink_media::stage7_log::init_from_env();
+    let _ = qlink_net::wire_tap::init_from_env();
     // Initialize persistent rotating JSONL telemetry sink when running in `Qlink Dev` channel or with explicit log dir.
     let dev_channel = cfg!(feature = "dev-telemetry")
         || std::env::var("QLINK_CHANNEL")
@@ -827,6 +840,36 @@ async fn main() -> Result<()> {
                             Some("set_privacy_wallpaper") => {
                                 if let Some(wp) = val.get("wallpaper").and_then(|v| v.as_str()) {
                                     set_global_privacy_wallpaper(wp);
+                                }
+                            }
+                            Some("flush_stage7") => {
+                                qlink_media::stage7_log::record_resource_sample_now();
+                                qlink_media::perf_trace::flush_now();
+                                qlink_media::stage7_log::flush_now();
+                                qlink_net::wire_tap::flush_now();
+                            }
+                            Some("set_stage7_capture") => {
+                                let enabled = val.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                                if enabled {
+                                    let dir = val
+                                        .get("dir")
+                                        .and_then(|v| v.as_str())
+                                        .map(std::path::PathBuf::from)
+                                        .unwrap_or_else(|| std::env::temp_dir().join("qlink-stage7-capture"));
+                                    let raw_ip = val.get("raw_ip").and_then(|v| v.as_bool()).unwrap_or(false);
+                                    let pid = std::process::id();
+                                    let _ = qlink_media::perf_trace::enable_to_path(
+                                        &dir.join(format!("perf_trace_host_{pid}.jsonl")),
+                                    );
+                                    let _ = qlink_media::stage7_log::enable_in_dir(&dir, "host");
+                                    let _ = qlink_net::wire_tap::enable_in_dir(&dir, "host", raw_ip);
+                                } else {
+                                    qlink_media::perf_trace::flush_now();
+                                    qlink_media::stage7_log::flush_now();
+                                    qlink_net::wire_tap::flush_now();
+                                    qlink_media::perf_trace::disable();
+                                    qlink_media::stage7_log::disable();
+                                    qlink_net::wire_tap::disable();
                                 }
                             }
                             Some("export_diag") => {
@@ -4374,7 +4417,25 @@ async fn serve_peer(
                                 "cwnd_bytes": qpath.cwnd,
                                 "congestion_events": qpath.congestion_events,
                                 "mtu": qpath.current_mtu,
+                                "content_class": producer_ctrl.content_hint.load(Ordering::Relaxed),
+                                "tx_backpressure_level": producer_ctrl.tx_backpressure_level.load(Ordering::Relaxed),
+                                "path_epoch": peer.path_switch_state().0,
+                                "bpp": if st_snap.width > 0 && st_snap.height > 0 && st_snap.fps > 0 {
+                                    (dec.video_bitrate_kbps as f64 * 1000.0)
+                                        / (st_snap.width as f64 * st_snap.height as f64 * st_snap.fps as f64)
+                                } else {
+                                    0.0
+                                },
+                                "sqc_pacing_kbps": sqc_pacing_kbps,
+                                "sqc_congested": sqc_congested,
                             });
+                            if qlink_media::stage7_log::is_enabled() {
+                                qlink_media::stage7_log::record_decision_json(
+                                    "sqc_tick",
+                                    "NetSqc",
+                                    &host_snap.to_string(),
+                                );
+                            }
                             qlink_media::diagnostics::dev_telemetry().emit(
                                 if dec.step_down_operating_point
                                     || base_dl_loss >= 8.0

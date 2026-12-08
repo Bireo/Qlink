@@ -291,6 +291,11 @@ int32_t qlink_client_export_diagnostics(
     bool slice_only
 );
 
+/* Stage 7 full-stack capture controls (PCAPNG + 8-stage QPC + ClockSync + OS resources). */
+int32_t qlink_client_set_stage7_capture(bool enabled, bool raw_ip);
+int32_t qlink_client_clear_stage7_capture(void);
+int32_t qlink_client_get_stage7_status(char *out_buf, size_t out_cap);
+
 /* Built-in 10-stage Dev AutoTest Suite (zero manual bookmarking; full telemetry recorded). */
 int32_t qlink_client_start_auto_test(QlinkClient *client);
 void qlink_client_stop_auto_test(QlinkClient *client);

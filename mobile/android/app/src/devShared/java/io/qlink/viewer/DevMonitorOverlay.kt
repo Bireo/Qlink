@@ -71,6 +71,10 @@ fun DevMonitorOverlay(
     var autoTestStageText by remember { mutableStateOf("") }
     var autoTestPct by remember { mutableIntStateOf(0) }
     var autoTestLastRunId by remember { mutableStateOf("") }
+    var stage7Enabled by remember { mutableStateOf(true) }
+    var stage7FileCount by remember { mutableIntStateOf(0) }
+    var stage7PcapCount by remember { mutableIntStateOf(0) }
+    var stage7Bytes by remember { mutableLongStateOf(0L) }
 
     LaunchedEffect(open, autoTestRunning) {
         while (true) {
@@ -135,6 +139,13 @@ fun DevMonitorOverlay(
                     events = (events + incoming).takeLast(300)
                 }
             }
+            runCatching {
+                val s7Obj = JSONObject(DevTelemetry.getStage7StatusJson())
+                stage7Enabled = s7Obj.optBoolean("enabled", stage7Enabled)
+                stage7FileCount = s7Obj.optInt("file_count", 0)
+                stage7PcapCount = s7Obj.optInt("pcap_count", 0)
+                stage7Bytes = s7Obj.optLong("total_bytes", 0L)
+            }
             delay(if (open || autoTestRunning) 1000L else 2500L)
         }
     }
@@ -194,6 +205,14 @@ fun DevMonitorOverlay(
                 }
                 if (errorCount > 0) {
                     Text("E$errorCount", color = Color(0xFFFCA5A5), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                }
+                if (stage7Enabled) {
+                    Text(
+                        "抓包${stage7Bytes / 1024}K",
+                        color = Color(0xFF86EFAC),
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
                 }
             }
         }
@@ -256,6 +275,23 @@ fun DevMonitorOverlay(
                         DevTelemetry.markAnomaly("android_manual_mark")
                         markCount += 1
                         onToast("已打点异常书签 (-60s/+15s)")
+                    }
+                    DevActionChip(
+                        if (stage7Enabled) "暂停抓包(${stage7Bytes / 1024}K)" else "开启抓包",
+                        if (stage7Enabled) Color(0xFF0F766E) else Color(0xFF475569),
+                        busyAction == null,
+                    ) {
+                        val next = !stage7Enabled
+                        DevTelemetry.setStage7Capture(next, false)
+                        stage7Enabled = next
+                        onToast(if (next) "已开启手机端全链路抓包(.pcapng + 8段QPC + ClockSync)" else "已暂停抓包并落盘缓冲")
+                    }
+                    DevActionChip("清抓包", Color(0xFF475569), busyAction == null) {
+                        val n = DevTelemetry.clearStage7Capture()
+                        stage7FileCount = 0
+                        stage7PcapCount = 0
+                        stage7Bytes = 0L
+                        onToast("已清空 $n 个旧抓包文件，可直接开始新一轮手机控电脑实测")
                     }
                     DevActionChip(if (busyAction == "slice") "上传中..." else "上传切片", Color(0xFF0284C7), busyAction == null) {
                         busyAction = "slice"

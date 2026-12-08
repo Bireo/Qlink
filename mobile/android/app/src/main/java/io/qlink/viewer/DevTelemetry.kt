@@ -126,6 +126,9 @@ object DevTelemetry {
     fun markAnomaly(note: String = ""): Long = QlinkNative.markAnomaly(note)
     fun poll(sinceSeq: Long): String = QlinkNative.pollDiagEvents(sinceSeq)
     fun clear() = QlinkNative.clearDiagEvents()
+    fun setStage7Capture(enabled: Boolean, rawIp: Boolean = false): Int = QlinkNative.setStage7Capture(enabled, rawIp)
+    fun clearStage7Capture(): Int = QlinkNative.clearStage7Capture()
+    fun getStage7StatusJson(): String = QlinkNative.getStage7StatusJson()
 
     suspend fun exportZipFile(context: Context, sliceOnly: Boolean): Result<File> = withContext(Dispatchers.IO) {
         runCatching {

@@ -38,6 +38,14 @@ export const DevMonitorDrawer: React.FC<DevMonitorDrawerProps> = ({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [expandedSeq, setExpandedSeq] = useState<number | null>(null);
   const [stressPatternOn, setStressPatternOn] = useState(false);
+  const [stage7Status, setStage7Status] = useState<{
+    enabled: boolean;
+    raw_ip: boolean;
+    dir: string;
+    file_count: number;
+    pcap_count: number;
+    total_bytes: number;
+  } | null>(null);
   const [drawerNotice, setDrawerNotice] = useState<{ kind: "ok" | "warn" | "err"; text: string } | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const seqRef = useRef(0);
@@ -139,6 +147,19 @@ export const DevMonitorDrawer: React.FC<DevMonitorDrawerProps> = ({
             const merged = [...prev, ...res.events];
             return merged.length > 800 ? merged.slice(merged.length - 800) : merged;
           });
+        }
+        try {
+          const s7 = await invoke<{
+            enabled: boolean;
+            raw_ip: boolean;
+            dir: string;
+            file_count: number;
+            pcap_count: number;
+            total_bytes: number;
+          }>("get_stage7_capture_status");
+          if (alive && s7) setStage7Status(s7);
+        } catch {
+          // Ignore outside Tauri
         }
       } catch {
         // Ignore poll errors outside Tauri
@@ -326,6 +347,24 @@ export const DevMonitorDrawer: React.FC<DevMonitorDrawerProps> = ({
         >
           DEV · {events.length}条
         </button>
+        {stage7Status && (
+          <span
+            style={{
+              background: stage7Status.enabled ? "rgba(22, 163, 74, 0.28)" : "rgba(100, 116, 139, 0.25)",
+              border: stage7Status.enabled ? "1px solid rgba(74, 222, 128, 0.55)" : "1px solid rgba(148, 163, 184, 0.35)",
+              color: stage7Status.enabled ? "#86efac" : "#cbd5e1",
+              borderRadius: 99,
+              padding: "1px 6px",
+              fontSize: 10,
+              fontWeight: 600,
+            }}
+            title={`Stage 7 内置抓包目录: ${stage7Status.dir}`}
+          >
+            {stage7Status.enabled
+              ? `抓包中 ${(stage7Status.total_bytes / 1024).toFixed(0)}KB`
+              : "抓包已停"}
+          </span>
+        )}
         {errorCount > 0 && (
           <span style={{ background: "#ef4444", color: "#fff", borderRadius: 99, padding: "1px 6px", fontWeight: 700 }}>
             {errorCount} 错
@@ -460,6 +499,94 @@ export const DevMonitorDrawer: React.FC<DevMonitorDrawerProps> = ({
               <>
                 {renderMetricGrid("被控端 Host 实时快照（5Hz 全量五段延迟）", hostSnap)}
                 {renderMetricGrid("本机作为控制端快照（PC控其他PC时显示）", viewerSnap)}
+                <div
+                  style={{
+                    background: "rgba(15, 23, 42, 0.72)",
+                    border: "1px solid rgba(56, 189, 248, 0.32)",
+                    borderRadius: 10,
+                    padding: "8px 10px",
+                    marginBottom: 8,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ fontSize: 11, lineHeight: 1.5 }}>
+                    <div style={{ fontWeight: 700, color: "#7dd3fc" }}>
+                      内置全链路抓包与证据录制（PCAPNG + 8段QPC + ClockSync + SQC决策 + 句柄/内存斜率）
+                    </div>
+                    <div style={{ color: "#94a3b8" }}>
+                      状态：<b style={{ color: stage7Status?.enabled ? "#4ade80" : "#cbd5e1" }}>
+                        {stage7Status?.enabled ? "自动录制中（导出/上传诊断包将自动 flush 并打包全部 .pcapng 与日志）" : "已暂停"}
+                      </b>
+                      {stage7Status && (
+                        <>
+                          {" "}· 文件 <b>{stage7Status.file_count}</b>（含 <b>{stage7Status.pcap_count}</b> 个 .pcapng）·{" "}
+                          <b>{(stage7Status.total_bytes / 1024).toFixed(1)} KB</b>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const next = !(stage7Status?.enabled ?? true);
+                        try {
+                          await invoke("set_stage7_capture", { enabled: next, rawIp: null });
+                          const s7 = await invoke<typeof stage7Status>("get_stage7_capture_status");
+                          if (s7) setStage7Status(s7);
+                          showNotice(
+                            "ok",
+                            next
+                              ? "已开启内置全链路抓包（已即时通知运行中的 Host/Viewer 开始录制 .pcapng 与 trace）"
+                              : "已暂停内置抓包并将已录缓冲落盘"
+                          );
+                        } catch (e: unknown) {
+                          showNotice("err", `切换抓包状态失败: ${String(e)}`);
+                        }
+                      }}
+                      style={{
+                        padding: "4px 10px",
+                        borderRadius: 7,
+                        border: stage7Status?.enabled ? "1px solid rgba(251,191,36,0.55)" : "1px solid rgba(74,222,128,0.6)",
+                        background: stage7Status?.enabled ? "rgba(217,119,6,0.22)" : "rgba(22,163,74,0.25)",
+                        color: "#f8fafc",
+                        cursor: "pointer",
+                        fontSize: 11,
+                        fontWeight: 600,
+                      }}
+                    >
+                      {stage7Status?.enabled ? "暂停抓包" : "开启抓包"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const res = await invoke<{ removed: number }>("clear_stage7_capture");
+                          const s7 = await invoke<typeof stage7Status>("get_stage7_capture_status");
+                          if (s7) setStage7Status(s7);
+                          showNotice("ok", `已清空旧抓包缓存（删除 ${res.removed} 个历史文件），可直接开始新一轮实测`);
+                        } catch (e: unknown) {
+                          showNotice("err", `清空抓包缓存失败: ${String(e)}`);
+                        }
+                      }}
+                      style={{
+                        padding: "4px 10px",
+                        borderRadius: 7,
+                        border: "1px solid rgba(148,163,184,0.4)",
+                        background: "rgba(30,41,59,0.7)",
+                        color: "#e2e8f0",
+                        cursor: "pointer",
+                        fontSize: 11,
+                      }}
+                    >
+                      清空抓包缓存
+                    </button>
+                  </div>
+                </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8, margin: "8px 0", flexWrap: "wrap" }}>
                   <button
                     type="button"

@@ -36,6 +36,10 @@ struct DevMonitorOverlay: View {
     @State private var autoTestStageText = ""
     @State private var autoTestPct = 0
     @State private var autoTestLastRunId = ""
+    @State private var stage7Enabled = true
+    @State private var stage7FileCount = 0
+    @State private var stage7PcapCount = 0
+    @State private var stage7Bytes: Int64 = 0
 
     var body: some View {
         if DevTelemetry.isDevChannel {
@@ -126,6 +130,13 @@ struct DevMonitorOverlay: View {
                 runUpload(sliceOnly: false, key: "auto_full")
             }
         }
+        if let s7Data = DevTelemetry.getStage7StatusJSON().data(using: .utf8),
+           let s7 = (try? JSONSerialization.jsonObject(with: s7Data)) as? [String: Any] {
+            if let en = s7["enabled"] as? Bool { stage7Enabled = en }
+            if let fc = s7["file_count"] as? NSNumber { stage7FileCount = fc.intValue }
+            if let pc = s7["pcap_count"] as? NSNumber { stage7PcapCount = pc.intValue }
+            if let tb = s7["total_bytes"] as? NSNumber { stage7Bytes = tb.int64Value }
+        }
         let raw = DevTelemetry.poll(sinceSeq: lastSeq)
         guard let data = raw.data(using: .utf8),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
@@ -199,6 +210,19 @@ struct DevMonitorOverlay: View {
                         markCount += 1
                         onToast("已打点异常书签 (-60s/+15s)")
                     }
+                    devBtn(stage7Enabled ? "暂停抓包(\(stage7Bytes / 1024)K)" : "开启抓包", tint: stage7Enabled ? .teal : .gray) {
+                        let next = !stage7Enabled
+                        DevTelemetry.setStage7Capture(enabled: next, rawIp: false)
+                        stage7Enabled = next
+                        onToast(next ? "已开启 iOS 全链路抓包(.pcapng + 8段QPC + ClockSync)" : "已暂停抓包并落盘缓冲")
+                    }
+                    devBtn("清抓包", tint: Color(.gray)) {
+                        let n = DevTelemetry.clearStage7Capture()
+                        stage7FileCount = 0
+                        stage7PcapCount = 0
+                        stage7Bytes = 0
+                        onToast("已清空 \(n) 个旧抓包文件，可直接开始新一轮手机控电脑实测")
+                    }
                     devBtn(busyAction == "slice" ? "上传中..." : "上传切片", tint: .blue) {
                         runUpload(sliceOnly: true, key: "slice")
                     }
@@ -222,6 +246,14 @@ struct DevMonitorOverlay: View {
                     }
                 }
             }
+
+            Text(
+                stage7Enabled
+                    ? "● 内置抓包录制中：\(stage7FileCount) 文件（\(stage7PcapCount) .pcapng）· \(stage7Bytes / 1024) KB（导出/上传 ZIP 自动包含）"
+                    : "○ 内置抓包已暂停"
+            )
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(stage7Enabled ? Color.green : Color.gray)
 
             if !autoTestStageText.isEmpty {
                 Text(autoTestRunning ? "▶ 正在自测：\(autoTestStageText)（全量日志自动落盘）" : "✓ 上次自测：\(autoTestStageText)")

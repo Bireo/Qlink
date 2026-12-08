@@ -33,8 +33,8 @@ use qlink_proto::control::{
     AuthChallenge, ControlMessage, ControlPayload, InputEvent, InputKind, MouseMoveRel, MouseWheel,
 };
 use qlink_proto::media::{
-    FastDiscreteInputDatagram, FastMouseDatagram, FastMouseRelDatagram, FastWheelDatagram,
-    NackShardsDatagram,
+    ClockSyncDatagram, FastDiscreteInputDatagram, FastMouseDatagram, FastMouseRelDatagram,
+    FastWheelDatagram, NackShardsDatagram,
 };
 use qlink_proto::signaling::{
     ConnectRequest, ConnectResponse, RegisterHost, RelayGrant, SignalBody, SignalEnvelope,
@@ -423,6 +423,23 @@ impl HostVideoSender {
                 24usize
             };
             for (idx, shard) in shards.into_iter().enumerate() {
+                if qlink_net::wire_tap::is_enabled() {
+                    if let Some((vh, _)) = qlink_proto::media::VideoShardHeader::decode(shard.clone()) {
+                        qlink_net::wire_tap::record_media_datagram(
+                            qlink_net::wire_tap::DIR_TX,
+                            qlink_net::wire_tap::WireProtoKind::MediaVideoV2,
+                            0,
+                            shard.len(),
+                            vh.frame_id,
+                            vh.shard_index,
+                            vh.data_shards,
+                            vh.parity_shards,
+                            u16::from(vh.flags),
+                            (rtt_ms * 1000.0) as u32,
+                            0,
+                        );
+                    }
+                }
                 match self.conn.send_datagram(shard) {
                     Ok(()) => {}
                     Err(quinn::SendDatagramError::TooLarge) => return Ok(0),
@@ -1617,6 +1634,23 @@ async fn accept_peer_session(
     // Phase 2.1: Dedicated persistent OS Micro-Pacer thread + 120ms/320ms RetransmitRing + NACK preemption.
     let pacer_conn = conn.clone();
     let pacer = Arc::new(MicroPacer::new(Arc::new(move |pkt| {
+        if qlink_net::wire_tap::is_enabled() {
+            if let Some((vh, _)) = qlink_proto::media::VideoShardHeader::decode(pkt.clone()) {
+                qlink_net::wire_tap::record_media_datagram(
+                    qlink_net::wire_tap::DIR_TX,
+                    qlink_net::wire_tap::WireProtoKind::MediaVideoV2,
+                    2,
+                    pkt.len(),
+                    vh.frame_id,
+                    vh.shard_index,
+                    vh.data_shards,
+                    vh.parity_shards,
+                    u16::from(vh.flags),
+                    (pacer_conn.rtt().as_micros()).min(u32::MAX as u128) as u32,
+                    1,
+                );
+            }
+        }
         if let Err(e) = pacer_conn.send_datagram(pkt) {
             tracing::warn!(error = %e, max_dgram = ?pacer_conn.max_datagram_size(), "Direct LAN MicroPacer send_datagram failed");
         }
@@ -1682,7 +1716,46 @@ async fn accept_peer_session(
                 qlink_net::mux::quic_aead_decrypted_frame_count(&dg_conn.stats()),
             );
             let live_caps = dg_cap_mask.load(AtomicOrdering::Acquire);
+            if let Some(cs) = ClockSyncDatagram::decode(dgram.clone()) {
+                if !cs.is_resp {
+                    let t2 = qlink_media::perf_trace::qpc_now_us();
+                    let t3 = qlink_media::perf_trace::qpc_now_us();
+                    let resp = ClockSyncDatagram::response(cs.seq, cs.t1_us, t2, t3);
+                    let _ = dg_conn.send_datagram(resp.encode());
+                    if qlink_net::wire_tap::is_enabled() {
+                        qlink_net::wire_tap::record_media_datagram(
+                            qlink_net::wire_tap::DIR_RX,
+                            qlink_net::wire_tap::WireProtoKind::MediaClockSyncReq,
+                            0,
+                            dgram.len(),
+                            cs.seq,
+                            0,
+                            0,
+                            0,
+                            0,
+                            (t3.saturating_sub(t2)).min(u32::MAX as u64) as u32,
+                            0,
+                        );
+                    }
+                }
+                continue;
+            }
             if let Some(nack) = NackShardsDatagram::decode(dgram.clone()) {
+                if qlink_net::wire_tap::is_enabled() {
+                    qlink_net::wire_tap::record_media_datagram(
+                        qlink_net::wire_tap::DIR_RX,
+                        qlink_net::wire_tap::WireProtoKind::MediaNack,
+                        0,
+                        dgram.len(),
+                        nack.frame_id,
+                        nack.base_shard,
+                        nack.missing_mask_48.count_ones() as u16,
+                        0,
+                        u16::from(nack.flags),
+                        (dg_conn.rtt().as_micros()).min(u32::MAX as u128) as u32,
+                        0,
+                    );
+                }
                 // v3.1 #11: `0x24` video shard NACK gated by `CAP_VIEW` + QLK-050 Host R9/rate gate.
                 if qlink_proto::capability::caps_allow(live_caps, qlink_proto::capability::CAP_VIEW) {
                     let rtt_ms = dg_conn.rtt().as_secs_f64() * 1000.0;
@@ -1779,6 +1852,21 @@ async fn accept_peer_session(
             }
         }
         let gap = dg_mux.disconnect_gap_snapshot();
+        if qlink_media::stage7_log::is_enabled() {
+            qlink_media::stage7_log::record_decision_json(
+                "disconnect_gap",
+                "HostMux",
+                &format!(
+                    "{{\"last_rx_gap_ms\":{},\"last_tx_gap_ms\":{},\"unanswered_tx_ms\":{},\"active_route\":\"{}\",\"switch_count\":{},\"nat_timeout_suspected\":{}}}",
+                    gap.last_rx_gap_ms,
+                    gap.last_tx_gap_ms,
+                    gap.unanswered_tx_ms,
+                    gap.active_route,
+                    gap.switch_count,
+                    gap.nat_timeout_suspected
+                ),
+            );
+        }
         tracing::warn!(
             last_rx_gap_ms = gap.last_rx_gap_ms,
             last_tx_gap_ms = gap.last_tx_gap_ms,
@@ -2256,6 +2344,23 @@ async fn accept_direct_lan_connection(
 
     let pacer_conn = conn.clone();
     let pacer = Arc::new(MicroPacer::new(Arc::new(move |pkt| {
+        if qlink_net::wire_tap::is_enabled() {
+            if let Some((vh, _)) = qlink_proto::media::VideoShardHeader::decode(pkt.clone()) {
+                qlink_net::wire_tap::record_media_datagram(
+                    qlink_net::wire_tap::DIR_TX,
+                    qlink_net::wire_tap::WireProtoKind::MediaVideoV2,
+                    2,
+                    pkt.len(),
+                    vh.frame_id,
+                    vh.shard_index,
+                    vh.data_shards,
+                    vh.parity_shards,
+                    u16::from(vh.flags),
+                    (pacer_conn.rtt().as_micros()).min(u32::MAX as u128) as u32,
+                    1,
+                );
+            }
+        }
         if let Err(e) = pacer_conn.send_datagram(pkt) {
             tracing::warn!(error = %e, max_dgram = ?pacer_conn.max_datagram_size(), "Direct LAN MicroPacer send_datagram failed");
         }
@@ -2286,7 +2391,46 @@ async fn accept_direct_lan_connection(
         let mut last_wheel_seq: Option<u32> = None;
         while let Ok(dgram) = dg_conn.read_datagram().await {
             let live_caps = dg_cap_mask.load(AtomicOrdering::Acquire);
+            if let Some(cs) = ClockSyncDatagram::decode(dgram.clone()) {
+                if !cs.is_resp {
+                    let t2 = qlink_media::perf_trace::qpc_now_us();
+                    let t3 = qlink_media::perf_trace::qpc_now_us();
+                    let resp = ClockSyncDatagram::response(cs.seq, cs.t1_us, t2, t3);
+                    let _ = dg_conn.send_datagram(resp.encode());
+                    if qlink_net::wire_tap::is_enabled() {
+                        qlink_net::wire_tap::record_media_datagram(
+                            qlink_net::wire_tap::DIR_RX,
+                            qlink_net::wire_tap::WireProtoKind::MediaClockSyncReq,
+                            0,
+                            dgram.len(),
+                            cs.seq,
+                            0,
+                            0,
+                            0,
+                            0,
+                            (t3.saturating_sub(t2)).min(u32::MAX as u64) as u32,
+                            0,
+                        );
+                    }
+                }
+                continue;
+            }
             if let Some(nack) = NackShardsDatagram::decode(dgram.clone()) {
+                if qlink_net::wire_tap::is_enabled() {
+                    qlink_net::wire_tap::record_media_datagram(
+                        qlink_net::wire_tap::DIR_RX,
+                        qlink_net::wire_tap::WireProtoKind::MediaNack,
+                        0,
+                        dgram.len(),
+                        nack.frame_id,
+                        nack.base_shard,
+                        nack.missing_mask_48.count_ones() as u16,
+                        0,
+                        u16::from(nack.flags),
+                        (dg_conn.rtt().as_micros()).min(u32::MAX as u128) as u32,
+                        0,
+                    );
+                }
                 // v3.1 #11: `0x24` video shard NACK gated by `CAP_VIEW` + QLK-050 Host R9/rate gate.
                 if qlink_proto::capability::caps_allow(live_caps, qlink_proto::capability::CAP_VIEW) {
                     let rtt_ms = dg_conn.rtt().as_secs_f64() * 1000.0;

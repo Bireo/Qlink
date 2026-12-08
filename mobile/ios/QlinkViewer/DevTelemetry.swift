@@ -186,6 +186,22 @@ enum DevTelemetry {
         qlink_client_clear_diag_events(nil)
     }
 
+    @discardableResult
+    static func setStage7Capture(enabled: Bool, rawIp: Bool = false) -> Int32 {
+        qlink_client_set_stage7_capture(enabled, rawIp)
+    }
+
+    @discardableResult
+    static func clearStage7Capture() -> Int32 {
+        qlink_client_clear_stage7_capture()
+    }
+
+    static func getStage7StatusJSON() -> String {
+        var buf = [CChar](repeating: 0, count: 2048)
+        let n = qlink_client_get_stage7_status(&buf, buf.count)
+        return n > 0 ? String(cString: buf) : "{}"
+    }
+
     static func exportZipURL(sliceOnly: Bool) throws -> URL {
         let baseDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory

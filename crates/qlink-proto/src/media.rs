@@ -26,6 +26,86 @@ pub const MEDIA_INPUT_WHEEL: u8 = 0x26;
 pub const MEDIA_INPUT_DISCRETE: u8 = 0x27;
 /// 0-RTT XOR-parity FEC datagram covering a group of 4 consecutive `MEDIA_AUDIO_OPUS` packets.
 pub const MEDIA_AUDIO_OPUS_FEC: u8 = 0x28;
+/// Stage 7: Viewer -> Host 0-RTT 4-timestamp NTP-style QPC clock sync request (29 bytes).
+pub const MEDIA_CLOCK_SYNC_REQ: u8 = 0x29;
+/// Stage 7: Host -> Viewer 0-RTT 4-timestamp NTP-style QPC clock sync response (29 bytes).
+pub const MEDIA_CLOCK_SYNC_RESP: u8 = 0x2A;
+
+/// Fixed 29-byte wire format for `MEDIA_CLOCK_SYNC_REQ` (`0x29`) & `MEDIA_CLOCK_SYNC_RESP` (`0x2A`):
+/// `[0]     kind (0x29 req | 0x2A resp)`
+/// `[1..5]  seq (u32 BE)`
+/// `[5..13] t1_viewer_tx_qpc_us (u64 BE)`
+/// `[13..21] t2_host_rx_qpc_us (u64 BE)` (0 in req)
+/// `[21..29] t3_host_tx_qpc_us (u64 BE)` (0 in req)
+pub const CLOCK_SYNC_DATAGRAM_LEN: usize = 29;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockSyncDatagram {
+    pub is_resp: bool,
+    pub seq: u32,
+    pub t1_us: u64,
+    pub t2_us: u64,
+    pub t3_us: u64,
+}
+
+impl ClockSyncDatagram {
+    pub fn request(seq: u32, t1_us: u64) -> Self {
+        Self {
+            is_resp: false,
+            seq,
+            t1_us,
+            t2_us: 0,
+            t3_us: 0,
+        }
+    }
+
+    pub fn response(seq: u32, t1_us: u64, t2_us: u64, t3_us: u64) -> Self {
+        Self {
+            is_resp: true,
+            seq,
+            t1_us,
+            t2_us,
+            t3_us,
+        }
+    }
+
+    pub fn encode(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(CLOCK_SYNC_DATAGRAM_LEN);
+        buf.put_u8(if self.is_resp {
+            MEDIA_CLOCK_SYNC_RESP
+        } else {
+            MEDIA_CLOCK_SYNC_REQ
+        });
+        buf.put_u32(self.seq);
+        buf.put_u64(self.t1_us);
+        buf.put_u64(self.t2_us);
+        buf.put_u64(self.t3_us);
+        buf.freeze()
+    }
+
+    pub fn decode(mut data: Bytes) -> Option<Self> {
+        if data.len() != CLOCK_SYNC_DATAGRAM_LEN {
+            return None;
+        }
+        let kind = data.get_u8();
+        let is_resp = match kind {
+            MEDIA_CLOCK_SYNC_REQ => false,
+            MEDIA_CLOCK_SYNC_RESP => true,
+            _ => return None,
+        };
+        let seq = data.get_u32();
+        let t1_us = data.get_u64();
+        let t2_us = data.get_u64();
+        let t3_us = data.get_u64();
+        Some(Self {
+            is_resp,
+            seq,
+            t1_us,
+            t2_us,
+            t3_us,
+        })
+    }
+}
 
 /// Flags for `VideoShardHeader` (`0x10` uses bits 0..1; `0x11` additionally uses bits 2..6).
 pub const FLAG_KEYFRAME: u8 = 0x01;
@@ -641,5 +721,22 @@ mod tests {
         };
         assert!(NackShardsDatagram::decode(zero_mask.encode()).is_none());
         assert!(NackShardsDatagram::decode(Bytes::from_static(&[MEDIA_NACK_SHARDS; 13])).is_none());
+    }
+
+    #[test]
+    fn clock_sync_datagram_roundtrip_and_bounds() {
+        let req = ClockSyncDatagram::request(7, 123_456_789);
+        let raw_req = req.encode();
+        assert_eq!(raw_req.len(), CLOCK_SYNC_DATAGRAM_LEN);
+        assert_eq!(raw_req[0], MEDIA_CLOCK_SYNC_REQ);
+        assert_eq!(ClockSyncDatagram::decode(raw_req), Some(req));
+
+        let resp = ClockSyncDatagram::response(7, 123_456_789, 987_654_000, 987_654_120);
+        let raw_resp = resp.encode();
+        assert_eq!(raw_resp.len(), CLOCK_SYNC_DATAGRAM_LEN);
+        assert_eq!(raw_resp[0], MEDIA_CLOCK_SYNC_RESP);
+        assert_eq!(ClockSyncDatagram::decode(raw_resp), Some(resp));
+
+        assert!(ClockSyncDatagram::decode(Bytes::from_static(&[MEDIA_CLOCK_SYNC_REQ; 28])).is_none());
     }
 }

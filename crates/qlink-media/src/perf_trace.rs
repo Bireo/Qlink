@@ -331,10 +331,16 @@ pub fn init_from_env() -> bool {
     if ENV_CHECKED.swap(true, Ordering::AcqRel) {
         return ENABLED.load(Ordering::Relaxed);
     }
-    let on = std::env::var("QLINK_PERF_TRACE").ok().is_some_and(|v| {
-        let t = v.trim();
-        t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes") || t.eq_ignore_ascii_case("on")
-    });
+    let on = std::env::var("QLINK_PERF_TRACE")
+        .ok()
+        .is_some_and(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes") || t.eq_ignore_ascii_case("on")
+        })
+        || std::env::var("QLINK_STAGE7_CAPTURE").ok().is_some_and(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes") || t.eq_ignore_ascii_case("on")
+        });
     if !on {
         return false;
     }
@@ -342,9 +348,12 @@ pub fn init_from_env() -> bool {
         PathBuf::from(f)
     } else {
         let dir = std::env::var("QLINK_PERF_TRACE_DIR")
+            .or_else(|_| std::env::var("QLINK_STAGE7_DIR"))
             .map(PathBuf::from)
             .unwrap_or_else(|_| std::env::temp_dir().join("qlink-perf-trace"));
-        let role = std::env::var("QLINK_PERF_TRACE_ROLE").unwrap_or_else(|_| "proc".into());
+        let role = std::env::var("QLINK_PERF_TRACE_ROLE")
+            .or_else(|_| std::env::var("QLINK_STAGE7_ROLE"))
+            .unwrap_or_else(|_| "proc".into());
         let pid = std::process::id();
         dir.join(format!("perf_trace_{role}_{pid}.jsonl"))
     };

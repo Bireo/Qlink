@@ -23,3 +23,4 @@ pub mod portmap;
 pub mod signaling;
 pub mod stun;
 pub mod upnp;
+pub mod wire_tap;

@@ -87,6 +87,15 @@ class QlinkNative(identityPath: String?) {
         fun exportDiagnosticsZip(outPath: String, sliceOnly: Boolean): Int =
             if (nativeLoaded) runCatching { nativeExportDiagnostics(0L, outPath, sliceOnly) }.getOrDefault(-1) else -1
 
+        fun setStage7Capture(enabled: Boolean, rawIp: Boolean = false): Int =
+            if (nativeLoaded) runCatching { nativeSetStage7Capture(enabled, rawIp) }.getOrDefault(-1) else -1
+
+        fun clearStage7Capture(): Int =
+            if (nativeLoaded) runCatching { nativeClearStage7Capture() }.getOrDefault(0) else 0
+
+        fun getStage7StatusJson(): String =
+            if (nativeLoaded) runCatching { nativeGetStage7Status() }.getOrDefault("{}") else "{}"
+
         fun notifyNetworkChanged() {
             if (nativeLoaded) runCatching { nativeNotifyNetworkChanged() }
         }
@@ -108,6 +117,9 @@ class QlinkNative(identityPath: String?) {
         @JvmStatic private external fun nativePollDiagEvents(handle: Long, sinceSeq: Long): String
         @JvmStatic private external fun nativeClearDiagEvents(handle: Long)
         @JvmStatic private external fun nativeExportDiagnostics(handle: Long, outPath: String, sliceOnly: Boolean): Int
+        @JvmStatic private external fun nativeSetStage7Capture(enabled: Boolean, rawIp: Boolean): Int
+        @JvmStatic private external fun nativeClearStage7Capture(): Int
+        @JvmStatic private external fun nativeGetStage7Status(): String
     }
 
     private var handle: Long = if (nativeLoaded) {

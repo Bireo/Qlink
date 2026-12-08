@@ -472,6 +472,18 @@ impl MuxHandle {
     pub async fn send_raw(&self, data: &[u8], to: SocketAddr) -> io::Result<usize> {
         let slot = self.active_direct_slot();
         let target = normalize_target(slot.local_addr, to);
+        if crate::wire_tap::is_enabled() {
+            let tun_if = self.tun_bypass_if_index().unwrap_or(0);
+            crate::wire_tap::record_wire_packet(
+                crate::wire_tap::DIR_TX,
+                crate::wire_tap::TRANSPORT_UDP_DIRECT,
+                slot.local_addr,
+                to,
+                data,
+                2,
+                tun_if,
+            );
+        }
         slot.sock.send_to(data, target).await
     }
 
@@ -479,6 +491,18 @@ impl MuxHandle {
     pub async fn send_raw_on_relay_socket(&self, data: &[u8], to: SocketAddr) -> io::Result<usize> {
         let slot = self.relay_socket_slot();
         let target = normalize_target(slot.local_addr, to);
+        if crate::wire_tap::is_enabled() {
+            let tun_if = self.tun_bypass_if_index().unwrap_or(0);
+            crate::wire_tap::record_wire_packet(
+                crate::wire_tap::DIR_TX,
+                crate::wire_tap::TRANSPORT_UDP_RELAY,
+                slot.local_addr,
+                to,
+                data,
+                3,
+                tun_if,
+            );
+        }
         slot.sock.send_to(data, target).await
     }
 
@@ -548,6 +572,18 @@ impl MuxHandle {
 
     /// Feeds an incoming E2EE QUIC datagram received via the signaling WebSocket relay tunnel into `quinn`.
     pub fn inject_ws_relay_datagram(&self, data: Vec<u8>) {
+        if crate::wire_tap::is_enabled() {
+            let tun_if = self.tun_bypass_if_index().unwrap_or(0);
+            crate::wire_tap::record_wire_packet(
+                crate::wire_tap::DIR_RX,
+                crate::wire_tap::TRANSPORT_WS_RELAY,
+                self.relay_local_addr(),
+                RELAY_VIRTUAL_PEER_V4,
+                &data,
+                4,
+                tun_if,
+            );
+        }
         let _ = self.ws_inbound_tx.try_send(data);
     }
 
@@ -966,6 +1002,18 @@ impl MuxUdpSocket {
             PhysicalTarget::Direct(peer) => {
                 let slot = direct_slot.unwrap_or(relay_slot);
                 let dst = normalize_target(slot.local_addr, *peer);
+                if crate::wire_tap::is_enabled() {
+                    let tun_if = 0u32;
+                    crate::wire_tap::record_wire_packet(
+                        crate::wire_tap::DIR_TX,
+                        crate::wire_tap::TRANSPORT_UDP_DIRECT,
+                        slot.local_addr,
+                        *peer,
+                        contents,
+                        2,
+                        tun_if,
+                    );
+                }
                 Self::try_send_datagram(&slot.sock, contents, dst)
             }
             PhysicalTarget::UdpRelay(route) => {
@@ -976,16 +1024,52 @@ impl MuxUdpSocket {
                     stack_buf[0] = MAGIC_RELAY;
                     stack_buf[1..RELAY_HEADER_LEN].copy_from_slice(&route.session_token);
                     stack_buf[RELAY_HEADER_LEN..total].copy_from_slice(contents);
+                    if crate::wire_tap::is_enabled() {
+                        let tun_if = 0u32;
+                        crate::wire_tap::record_wire_packet(
+                            crate::wire_tap::DIR_TX,
+                            crate::wire_tap::TRANSPORT_UDP_RELAY,
+                            relay_slot.local_addr,
+                            route.server_addr,
+                            &stack_buf[..total],
+                            3,
+                            tun_if,
+                        );
+                    }
                     Self::try_send_datagram(&relay_slot.sock, &stack_buf[..total], dst)
                 } else {
                     let mut wrapped = Vec::with_capacity(total);
                     wrapped.push(MAGIC_RELAY);
                     wrapped.extend_from_slice(&route.session_token);
                     wrapped.extend_from_slice(contents);
+                    if crate::wire_tap::is_enabled() {
+                        let tun_if = 0u32;
+                        crate::wire_tap::record_wire_packet(
+                            crate::wire_tap::DIR_TX,
+                            crate::wire_tap::TRANSPORT_UDP_RELAY,
+                            relay_slot.local_addr,
+                            route.server_addr,
+                            &wrapped,
+                            3,
+                            tun_if,
+                        );
+                    }
                     Self::try_send_datagram(&relay_slot.sock, &wrapped, dst)
                 }
             }
             PhysicalTarget::WsRelay => {
+                if crate::wire_tap::is_enabled() {
+                    let tun_if = 0u32;
+                    crate::wire_tap::record_wire_packet(
+                        crate::wire_tap::DIR_TX,
+                        crate::wire_tap::TRANSPORT_WS_RELAY,
+                        relay_slot.local_addr,
+                        RELAY_VIRTUAL_PEER_V4,
+                        contents,
+                        4,
+                        tun_if,
+                    );
+                }
                 if let Some(ws) = self.ws_relay.read().unwrap().as_ref() {
                     let _ = ws.sig_tx.try_send_ws_relay(&ws.session_id_16, contents);
                 }
@@ -1011,6 +1095,24 @@ impl MuxUdpSocket {
         let from = unwrap_v4_mapped(from_raw);
         let filled = &buf_out[..len];
         let first = filled[0];
+        if crate::wire_tap::is_enabled() {
+            let tun_if = 0u32;
+            let tr = if first == MAGIC_RELAY || first == MAGIC_RELAY_QAD {
+                crate::wire_tap::TRANSPORT_UDP_RELAY
+            } else {
+                crate::wire_tap::TRANSPORT_UDP_DIRECT
+            };
+            let rc = if tr == crate::wire_tap::TRANSPORT_UDP_RELAY { 3 } else { 2 };
+            crate::wire_tap::record_wire_packet(
+                crate::wire_tap::DIR_RX,
+                tr,
+                slot.local_addr,
+                from,
+                filled,
+                rc,
+                tun_if,
+            );
+        }
 
         // 1) STUN response / request -> demux to STUN channel
         if stun::is_stun_packet(filled) {

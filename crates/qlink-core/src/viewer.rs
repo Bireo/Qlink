@@ -37,7 +37,8 @@ use qlink_proto::control::{
     PunchSync, RequestIdr, SwitchPath, TelemetryFeedback,
 };
 use qlink_proto::media::{
-    FastDiscreteInputDatagram, FastMouseDatagram, FastMouseRelDatagram, FastWheelDatagram,
+    ClockSyncDatagram, FastDiscreteInputDatagram, FastMouseDatagram, FastMouseRelDatagram,
+    FastWheelDatagram,
 };
 use qlink_proto::signaling::{ConnectRequest, SignalBody, SignalEnvelope};
 use rand::RngCore;
@@ -1158,8 +1159,23 @@ impl ViewerSession {
                 })),
             });
 
+            let mut clock_sync_seq: u32 = 0;
+            let mut clock_sync_tick = tokio::time::interval(Duration::from_millis(1000));
+            clock_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Fire an immediate initial probe if tracing is active so short captures have >=1 offset sample.
+            if qlink_media::perf_trace::is_enabled() {
+                clock_sync_seq = clock_sync_seq.wrapping_add(1);
+                let t1 = qlink_media::perf_trace::qpc_now_us();
+                let _ = dg_conn.send_datagram(ClockSyncDatagram::request(clock_sync_seq, t1).encode());
+            }
+
             loop {
                 tokio::select! {
+                    _ = clock_sync_tick.tick(), if qlink_media::perf_trace::is_enabled() => {
+                        clock_sync_seq = clock_sync_seq.wrapping_add(1);
+                        let t1 = qlink_media::perf_trace::qpc_now_us();
+                        let _ = dg_conn.send_datagram(ClockSyncDatagram::request(clock_sync_seq, t1).encode());
+                    }
                     dg = dg_conn.read_datagram() => {
                         let bytes = match dg {
                             Ok(bytes) => {
@@ -1171,6 +1187,21 @@ impl ViewerSession {
                             }
                             Err(err) => {
                                 let gap = dg_mux.disconnect_gap_snapshot();
+                                if qlink_media::stage7_log::is_enabled() {
+                                    qlink_media::stage7_log::record_decision_json(
+                                        "disconnect_gap",
+                                        "ViewerMux",
+                                        &format!(
+                                            "{{\"last_rx_gap_ms\":{},\"last_tx_gap_ms\":{},\"unanswered_tx_ms\":{},\"active_route\":\"{}\",\"switch_count\":{},\"nat_timeout_suspected\":{}}}",
+                                            gap.last_rx_gap_ms,
+                                            gap.last_tx_gap_ms,
+                                            gap.unanswered_tx_ms,
+                                            gap.active_route,
+                                            gap.switch_count,
+                                            gap.nat_timeout_suspected
+                                        ),
+                                    );
+                                }
                                 tracing::warn!(
                                     error = %err,
                                     last_rx_gap_ms = gap.last_rx_gap_ms,
@@ -1185,6 +1216,63 @@ impl ViewerSession {
                                 break;
                             }
                         };
+                        if let Some(cs) = ClockSyncDatagram::decode(bytes.clone()) {
+                            if cs.is_resp {
+                                let t4 = qlink_media::perf_trace::qpc_now_us();
+                                let t4_minus_t1 = t4.saturating_sub(cs.t1_us);
+                                let host_proc = cs.t3_us.saturating_sub(cs.t2_us);
+                                let rtt_us = t4_minus_t1.saturating_sub(host_proc);
+                                if qlink_media::perf_trace::is_enabled() {
+                                    qlink_media::perf_trace::record_stage(
+                                        qlink_media::perf_trace::ROLE_VIEWER,
+                                        qlink_media::perf_trace::PerfEventKind::ClockSync,
+                                        cs.seq,
+                                        cs.t1_us,
+                                        cs.t2_us,
+                                        rtt_us.min(u32::MAX as u64) as u32,
+                                        host_proc.min(u32::MAX as u64) as u32,
+                                        t4_minus_t1.min(u32::MAX as u64) as u32,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                    );
+                                }
+                                if qlink_net::wire_tap::is_enabled() {
+                                    qlink_net::wire_tap::record_media_datagram(
+                                        qlink_net::wire_tap::DIR_RX,
+                                        qlink_net::wire_tap::WireProtoKind::MediaClockSyncResp,
+                                        0,
+                                        bytes.len(),
+                                        cs.seq,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        rtt_us.min(u32::MAX as u64) as u32,
+                                        host_proc.min(u32::MAX as u64) as u32,
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        if qlink_net::wire_tap::is_enabled() {
+                            if let Some((vh, _)) = qlink_proto::media::VideoShardHeader::decode(bytes.clone()) {
+                                qlink_net::wire_tap::record_media_datagram(
+                                    qlink_net::wire_tap::DIR_RX,
+                                    qlink_net::wire_tap::WireProtoKind::MediaVideoV2,
+                                    0,
+                                    bytes.len(),
+                                    vh.frame_id,
+                                    vh.shard_index,
+                                    vh.data_shards,
+                                    vh.parity_shards,
+                                    u16::from(vh.flags),
+                                    (dg_conn.rtt().as_micros()).min(u32::MAX as u128) as u32,
+                                    0,
+                                );
+                            }
+                        }
                         if let Some((ahdr, apayload)) = qlink_proto::media::AudioPacketHeader::decode(bytes.clone()) {
                             // Bounded try_send: drop stale audio packet rather than stalling video!
                             let _ = audio_tx.try_send(AudioDatagram {
@@ -1199,6 +1287,21 @@ impl ViewerSession {
                         let out = decoder.push_datagram(bytes, Instant::now());
                         // Phase 2.1: Immediately dispatch 14B 0x24 R9-gated selective shard NACKs!
                         for nack in out.nack_requests {
+                            if qlink_net::wire_tap::is_enabled() {
+                                qlink_net::wire_tap::record_media_datagram(
+                                    qlink_net::wire_tap::DIR_TX,
+                                    qlink_net::wire_tap::WireProtoKind::MediaNack,
+                                    0,
+                                    qlink_proto::media::NACK_SHARDS_LEN,
+                                    nack.frame_id,
+                                    nack.base_shard,
+                                    nack.missing_mask_48.count_ones() as u16,
+                                    0,
+                                    u16::from(nack.flags),
+                                    (dg_conn.rtt().as_micros()).min(u32::MAX as u128) as u32,
+                                    0,
+                                );
+                            }
                             let _ = dg_conn.send_datagram(nack.encode());
                         }
                         fec_rec = fec_rec.saturating_add(out.fec_recovered_shards);
@@ -1978,6 +2081,15 @@ impl ViewerSession {
                                                                 })),
                                                             });
                                                         dn_path_epoch.fetch_add(1, Ordering::AcqRel);
+                                                        if qlink_media::stage7_log::is_enabled() {
+                                                            qlink_media::stage7_log::record_decision_json(
+                                                                "path_switch",
+                                                                "DiscoTracker",
+                                                                &format!(
+                                                                    "{{\"new_rtt_ms\":{new_rtt_ms:.2},\"old_rtt_ms\":{old_rtt_ms:.2},\"route_kind\":{route_kind}}}"
+                                                                ),
+                                                            );
+                                                        }
                                                         tracing::info!(
                                                             %new_addr,
                                                             new_rtt_ms = format!("{new_rtt_ms:.1}"),
@@ -2004,6 +2116,13 @@ impl ViewerSession {
                                     if cur_aead > baseline_aead || got_fresh_pong {
                                         let recovery_ms = changed_at.elapsed().as_millis() as u64;
                                         pending_net_migration = None;
+                                        if qlink_media::stage7_log::is_enabled() {
+                                            qlink_media::stage7_log::record_decision_json(
+                                                "net_migration_ok",
+                                                "NetMon",
+                                                &format!("{{\"recovery_ms\":{recovery_ms},\"reconnects\":0}}"),
+                                            );
+                                        }
                                         tracing::info!(
                                             recovery_ms,
                                             "Stage 5.4: Network switch migrated seamlessly over rebound UDP socket (0 reconnects)"
@@ -2382,10 +2501,49 @@ impl ViewerSession {
                 })),
             });
 
+            let mut direct_cs_seq: u32 = 0;
+            let mut direct_cs_tick = tokio::time::interval(Duration::from_millis(1000));
+            direct_cs_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            if qlink_media::perf_trace::is_enabled() {
+                direct_cs_seq = direct_cs_seq.wrapping_add(1);
+                let t1 = qlink_media::perf_trace::qpc_now_us();
+                let _ = dg_conn.send_datagram(ClockSyncDatagram::request(direct_cs_seq, t1).encode());
+            }
+
             loop {
                 tokio::select! {
+                    _ = direct_cs_tick.tick(), if qlink_media::perf_trace::is_enabled() => {
+                        direct_cs_seq = direct_cs_seq.wrapping_add(1);
+                        let t1 = qlink_media::perf_trace::qpc_now_us();
+                        let _ = dg_conn.send_datagram(ClockSyncDatagram::request(direct_cs_seq, t1).encode());
+                    }
                     dg = dg_conn.read_datagram() => {
                         let Ok(bytes) = dg else { break; };
+                        if let Some(cs) = ClockSyncDatagram::decode(bytes.clone()) {
+                            if cs.is_resp {
+                                let t4 = qlink_media::perf_trace::qpc_now_us();
+                                let t4_minus_t1 = t4.saturating_sub(cs.t1_us);
+                                let host_proc = cs.t3_us.saturating_sub(cs.t2_us);
+                                let rtt_us = t4_minus_t1.saturating_sub(host_proc);
+                                if qlink_media::perf_trace::is_enabled() {
+                                    qlink_media::perf_trace::record_stage(
+                                        qlink_media::perf_trace::ROLE_VIEWER,
+                                        qlink_media::perf_trace::PerfEventKind::ClockSync,
+                                        cs.seq,
+                                        cs.t1_us,
+                                        cs.t2_us,
+                                        rtt_us.min(u32::MAX as u64) as u32,
+                                        host_proc.min(u32::MAX as u64) as u32,
+                                        t4_minus_t1.min(u32::MAX as u64) as u32,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                    );
+                                }
+                            }
+                            continue;
+                        }
                         if let Some((ahdr, apayload)) = qlink_proto::media::AudioPacketHeader::decode(bytes.clone()) {
                             let _ = audio_tx.try_send(AudioDatagram {
                                 kind: ahdr.kind,

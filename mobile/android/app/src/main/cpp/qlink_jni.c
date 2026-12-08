@@ -731,6 +731,29 @@ JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeExportDiagnostics(
     return (jint)rc;
 }
 
+JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeSetStage7Capture(
+    JNIEnv *env, jclass cls, jboolean enabled, jboolean rawIp
+) {
+    (void)env; (void)cls;
+    return (jint)qlink_client_set_stage7_capture(enabled == JNI_TRUE, rawIp == JNI_TRUE);
+}
+
+JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeClearStage7Capture(
+    JNIEnv *env, jclass cls
+) {
+    (void)env; (void)cls;
+    return (jint)qlink_client_clear_stage7_capture();
+}
+
+JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeGetStage7Status(
+    JNIEnv *env, jclass cls
+) {
+    (void)cls;
+    char buf[2048];
+    int32_t n = qlink_client_get_stage7_status(buf, sizeof(buf));
+    return new_jstring_from_utf8(env, n > 0 ? buf : "{}");
+}
+
 JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeStartAutoTest(
     JNIEnv *env, jobject t, jlong h
 ) {

@@ -18,5 +18,6 @@ pub mod pacer;
 pub mod perf_trace;
 pub mod pipeline;
 pub mod sqc;
+pub mod stage7_log;
 pub mod telemetry;
 pub mod tuning;
