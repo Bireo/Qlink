@@ -198,6 +198,9 @@ impl VirtualDisplayManager {
             .map(|e| e.monitor_uid)
             .collect();
 
+        if req.refresh_hz == 0 {
+            req.refresh_hz = 60;
+        }
         let slot = match backend.add_monitor(&req, render_gpu.as_ref()) {
             Ok(s) => s,
             Err(e) => {

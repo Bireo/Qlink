@@ -154,6 +154,8 @@ class RemoteSessionController(
     var vddSoloActive by mutableStateOf(false)
     var selectedResolution by mutableStateOf("FOLLOW_HOST")
     var selectedScalePct by mutableIntStateOf(prefs.getInt("screen_scale_pct", 100))
+    /** 0 = inherit Host physical primary monitor's high refresh rate (default); otherwise explicit 60..240 Hz. */
+    var vddRefreshHz by mutableIntStateOf(prefs.getInt("vdd_refresh_hz", 0))
     var quickSwitchScreenInTopBar by mutableStateOf(prefs.getBoolean("quick_switch_screen", false))
     var adaptiveNotchAvoidance by mutableStateOf(prefs.getBoolean("adaptive_notch", true))
 
@@ -274,6 +276,7 @@ class RemoteSessionController(
             .putBoolean("smart_mouse", smartMouseEnabled)
             .putFloat("pointer_speed", pointerSpeed)
             .putInt("screen_scale_pct", selectedScalePct)
+            .putInt("vdd_refresh_hz", vddRefreshHz)
             .putFloat("km_opacity", keymapOpacity)
             .putFloat("km_scale", keymapScale)
             .putFloat("km_cam_sens", cameraSensitivity)
@@ -294,7 +297,8 @@ class RemoteSessionController(
             selectedScalePct
         }
         val hostScale = presetScale.coerceIn(50, 100)
-        val want444 = trueColor444 || (!customBitrateMode && qualityPreset == QualityPreset.ORIGINAL)
+        // Mobile MediaCodec hardware decoders are 4:2:0 (qlink-mobile-ffi reports hevc_444_decode=false).
+        val want444 = false
         // Send ONLY ONE atomic `QualityIntent` (eliminates duplicate `HostCommand(QUALITY)` double-IDR stutter).
         nativeClient.setQualityIntent(
             mode = qualityIntentMode.coerceIn(0, 3),
@@ -352,14 +356,23 @@ class RemoteSessionController(
         nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_SWITCH_DISPLAY, true, index.toString())
     }
 
-    fun createVirtualDisplay(widthPx: Int, heightPx: Int, refreshHz: Int, solo: Boolean) {
+    fun hostPhysicalRefreshHz(): Int {
+        val phys = displays.firstOrNull { !it.isVirtual && it.isPrimary && it.refreshHz >= 30 }
+            ?: displays.filter { !it.isVirtual && it.refreshHz >= 30 }.maxByOrNull { it.refreshHz }
+        return (phys?.refreshHz ?: 60).coerceIn(60, 240)
+    }
+
+    fun createVirtualDisplay(widthPx: Int, heightPx: Int, refreshHz: Int = vddRefreshHz, solo: Boolean) {
         val w = widthPx.coerceIn(1280, 3840) and 1.inv()
         val h = heightPx.coerceIn(720, 2160) and 1.inv()
-        val hz = refreshHz.coerceIn(60, 144)
+        // 0 = inherit Host physical monitor's high refresh rate (prevents locking 144/165/240Hz PCs to 60Hz!)
+        val reqHz = if (refreshHz <= 0) 0 else refreshHz.coerceIn(60, 240)
+        val displayHz = if (reqHz == 0) hostPhysicalRefreshHz() else reqHz
         val mode = if (solo) "solo" else "extend"
-        val payload = """{"width":$w,"height":$h,"refresh_hz":$hz,"scale_pct":150,"mode":"$mode","hdr":false,"auto_destroy_on_exit":true}"""
+        val payload = """{"width":$w,"height":$h,"refresh_hz":$reqHz,"scale_pct":150,"mode":"$mode","hdr":false,"auto_destroy_on_exit":true}"""
         nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_CREATE_VIRTUAL_DISPLAY, true, payload)
-        inlineToast = if (solo) "正在开启独占超级屏 (${w}×${h}@${hz}Hz)" else "正在创建扩展超级屏 (${w}×${h}@${hz}Hz)"
+        val hzLabel = if (reqHz == 0) "继承主机 ${displayHz}Hz" else "${reqHz}Hz"
+        inlineToast = if (solo) "正在开启独占超级屏 (${w}×${h} · $hzLabel)" else "正在创建扩展超级屏 (${w}×${h} · $hzLabel)"
     }
 
     fun destroyVirtualDisplays() {

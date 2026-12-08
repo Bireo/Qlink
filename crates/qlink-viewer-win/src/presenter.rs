@@ -45,11 +45,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2,
-    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
-    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGIFactory2, IDXGIFactory5, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2,
+    DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
+    DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 use windows::Win32::System::Threading::WaitForSingleObjectEx;
@@ -691,10 +691,27 @@ impl DedicatedPresenter {
             let factory2: IDXGIFactory2 = adapter.GetParent()?;
             let _ = factory2.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
-            // Use DWM-composed triple-buffered Waitable FLIP_DISCARD WITHOUT ALLOW_TEARING:
-            // eliminates windowed/borderless tearing & toolbar flicker while keeping <1ms present latency!
-            let allow_tearing = false;
-            let flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+            // Probe true DXGI_FEATURE_PRESENT_ALLOW_TEARING so toggling VSync OFF in LAN
+            // ultra-low-latency mode bypasses DWM VSync composition (saving 7-25ms glass-to-glass)
+            // while keeping VSync ON tear-free by default!
+            let allow_tearing = factory2
+                .cast::<IDXGIFactory5>()
+                .ok()
+                .map(|f5| {
+                    let mut supported: i32 = 0;
+                    f5.CheckFeatureSupport(
+                        DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                        (&mut supported as *mut i32).cast(),
+                        std::mem::size_of::<i32>() as u32,
+                    )
+                    .is_ok()
+                        && supported != 0
+                })
+                .unwrap_or(false);
+            let mut flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+            if allow_tearing {
+                flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32;
+            }
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: w,
                 Height: h,

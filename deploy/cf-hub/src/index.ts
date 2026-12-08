@@ -552,6 +552,8 @@ export class QlinkHubDO extends DurableObject<Env> {
   private getOnlineHosts(): Map<string, { ws: WebSocket; meta: WsMeta }> {
     const map = new Map<string, { ws: WebSocket; meta: WsMeta }>();
     for (const ws of this.ctx.getWebSockets()) {
+      // Skip CLOSING/CLOSED sockets so a retiring duplicate connection never overwrites a live host
+      if (ws.readyState !== 1) continue;
       const meta = ws.deserializeAttachment() as WsMeta | null;
       if (meta?.kind === "host" && meta.deviceId) {
         map.set(meta.deviceId, { ws, meta });
@@ -2572,6 +2574,12 @@ export class QlinkHubDO extends DurableObject<Env> {
       ws.close();
     } catch {}
   }
+
+  async webSocketError(ws: WebSocket): Promise<void> {
+    try {
+      ws.close(1011, "socket_error");
+    } catch {}
+  }
 }
 
 /**
@@ -2613,6 +2621,12 @@ export class QlinkRelayDO extends DurableObject<Env> {
   async webSocketClose(ws: WebSocket): Promise<void> {
     try {
       ws.close();
+    } catch {}
+  }
+
+  async webSocketError(ws: WebSocket): Promise<void> {
+    try {
+      ws.close(1011, "socket_error");
     } catch {}
   }
 }

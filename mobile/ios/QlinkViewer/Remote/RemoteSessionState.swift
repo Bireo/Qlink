@@ -179,6 +179,8 @@ final class RemoteSessionStore: ObservableObject {
     // Screen
     @Published var selectedResolution = "FOLLOW_HOST"
     @Published var selectedScalePct = 100
+    /// 0 = inherit Host physical primary monitor's high refresh rate (default); otherwise explicit 60..240 Hz.
+    @Published var vddRefreshHz: Int
     @Published var quickSwitchScreenInTopBar: Bool
     @Published var adaptiveNotchAvoidance: Bool
 
@@ -253,6 +255,7 @@ final class RemoteSessionStore: ObservableObject {
         pointerSpeed = ps >= 0.3 ? ps : 1.0
         let savedScale = defaults.integer(forKey: "qlink.screen.scale")
         selectedScalePct = savedScale > 0 ? savedScale : 100
+        vddRefreshHz = defaults.integer(forKey: "qlink.vdd.hz")
 
         let op = defaults.double(forKey: "qlink.km.opacity")
         keymapOpacity = op > 0.1 ? op : 0.78
@@ -337,6 +340,7 @@ final class RemoteSessionStore: ObservableObject {
         defaults.set(smartMouseEnabled, forKey: "qlink.smartmouse")
         defaults.set(pointerSpeed, forKey: "qlink.mouse.speed")
         defaults.set(selectedScalePct, forKey: "qlink.screen.scale")
+        defaults.set(vddRefreshHz, forKey: "qlink.vdd.hz")
         defaults.set(keymapOpacity, forKey: "qlink.km.opacity")
         defaults.set(keymapScale, forKey: "qlink.km.scale")
         defaults.set(cameraSensitivity, forKey: "qlink.km.camsens")
@@ -412,8 +416,15 @@ final class RemoteSessionStore: ObservableObject {
         bridge.sendHostCommand(action: QLINK_HOST_ACTION_SWITCH_DISPLAY, enabled: true, arg: "\(idx)")
     }
 
-    /// Creates a Qlink Virtual Super Display matched to this iOS device's native landscape pixels
-    /// and ProMotion refresh rate (with optional Dynamic Island/notch inset deduction).
+    func hostPhysicalRefreshHz(bridge: QlinkBridge) -> Int {
+        let phys = bridge.displays.first(where: { !$0.is_virtual && $0.is_primary && $0.refresh_hz >= 30 })
+            ?? bridge.displays.filter({ !$0.is_virtual && $0.refresh_hz >= 30 }).max(by: { $0.refresh_hz < $1.refresh_hz })
+        return max(60, min(240, Int(phys?.refresh_hz ?? 60)))
+    }
+
+    /// Creates a Qlink Virtual Super Display matched to this iOS device's native landscape pixels.
+    /// Defaults to `refresh_hz = 0` so Host inherits its physical primary monitor's high refresh rate
+    /// (e.g. 144/165/240Hz) instead of locking the remote PC to 60Hz; user can also pick an explicit Hz.
     func createVirtualDisplay(solo: Bool, bridge: QlinkBridge) {
         let native = UIScreen.main.nativeBounds
         var longSide = Int(max(native.width, native.height))
@@ -431,11 +442,13 @@ final class RemoteSessionStore: ObservableObject {
         }
         let w = max(1280, min(3840, longSide)) & ~1
         let h = max(720, min(2160, shortSide)) & ~1
-        let hz = max(60, min(120, UIScreen.main.maximumFramesPerSecond))
+        let reqHz = vddRefreshHz <= 0 ? 0 : max(60, min(240, vddRefreshHz))
+        let displayHz = reqHz == 0 ? hostPhysicalRefreshHz(bridge: bridge) : reqHz
         let modeStr = solo ? "solo" : "extend"
-        let payload = "{\"width\":\(w),\"height\":\(h),\"refresh_hz\":\(hz),\"scale_pct\":150,\"mode\":\"\(modeStr)\",\"hdr\":false,\"auto_destroy_on_exit\":true}"
+        let payload = "{\"width\":\(w),\"height\":\(h),\"refresh_hz\":\(reqHz),\"scale_pct\":150,\"mode\":\"\(modeStr)\",\"hdr\":false,\"auto_destroy_on_exit\":true}"
         bridge.sendHostCommand(action: QLINK_HOST_ACTION_CREATE_VIRTUAL_DISPLAY, enabled: true, arg: payload)
-        showTransientToast(solo ? "正在开启独占超级屏 (\(w)×\(h)@\(hz)Hz)" : "正在创建扩展超级屏 (\(w)×\(h)@\(hz)Hz)")
+        let hzLabel = reqHz == 0 ? "继承主机 \(displayHz)Hz" : "\(reqHz)Hz"
+        showTransientToast(solo ? "正在开启独占超级屏 (\(w)×\(h) · \(hzLabel))" : "正在创建扩展超级屏 (\(w)×\(h) · \(hzLabel))")
     }
 
     func destroyVirtualDisplays(bridge: QlinkBridge) {

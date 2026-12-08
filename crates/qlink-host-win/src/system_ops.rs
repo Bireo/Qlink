@@ -378,8 +378,35 @@ fn apply_exact_mode(dev_wide: &[u16], target_w: u32, target_h: u32, target_hz: O
     Ok((target_w, target_h))
 }
 
+/// Returns the Host's active physical primary display refresh rate (e.g. 144/165/240 Hz),
+/// falling back to the highest active physical monitor refresh rate or 60 Hz.
+pub fn primary_physical_refresh_hz() -> u32 {
+    let displays = enumerate_displays();
+    displays
+        .iter()
+        .find(|d| !d.is_virtual && d.is_primary && d.refresh_hz >= 30)
+        .or_else(|| {
+            displays
+                .iter()
+                .filter(|d| !d.is_virtual && d.refresh_hz >= 30)
+                .max_by_key(|d| d.refresh_hz)
+        })
+        .map(|d| d.refresh_hz.clamp(60, 240))
+        .unwrap_or(60)
+}
+
 #[cfg(windows)]
 pub fn apply_display_resolution(display_index: u32, width: u32, height: u32) -> Result<(u32, u32)> {
+    apply_display_resolution_with_hz(display_index, width, height, None)
+}
+
+#[cfg(windows)]
+pub fn apply_display_resolution_with_hz(
+    display_index: u32,
+    width: u32,
+    height: u32,
+    requested_hz: Option<u32>,
+) -> Result<(u32, u32)> {
     validate_wh(width, height)?;
     let displays = enumerate_displays();
     let target = displays
@@ -389,10 +416,17 @@ pub fn apply_display_resolution(display_index: u32, width: u32, height: u32) -> 
         .ok_or_else(|| anyhow!("no active display found"))?;
 
     // Save the monitor's original native mode on the very first change so restore NEVER fails.
-    if let Ok(mut orig) = original_modes_map().lock() {
-        orig.entry(target.device_name.clone())
+    let orig_hz = if let Ok(mut orig) = original_modes_map().lock() {
+        let entry = orig
+            .entry(target.device_name.clone())
             .or_insert((target.width, target.height, target.refresh_hz));
-    }
+        entry.2.max(target.refresh_hz)
+    } else {
+        target.refresh_hz
+    };
+    let prefer_hz = requested_hz
+        .filter(|&h| h >= 30)
+        .unwrap_or_else(|| orig_hz.max(60));
 
     let dev_wide: Vec<u16> = target
         .device_name
@@ -401,18 +435,42 @@ pub fn apply_display_resolution(display_index: u32, width: u32, height: u32) -> 
         .collect();
     let modes = enumerate_supported_modes_raw(&dev_wide);
 
-    // 1. Exact driver-supported mode with its highest valid refresh rate.
-    if let Some(&(mw, mh, mhz)) = modes.iter().find(|&&(w, h, _)| w == width && h == height) {
-        return apply_exact_mode(&dev_wide, mw, mh, Some(mhz))
+    // 1. Exact driver-supported mode: preserve original high refresh rate (or highest valid Hz)
+    //    so switching physical resolution NEVER drops a 144/165/240Hz host monitor down to 60Hz!
+    if let Some(&(mw, mh, max_hz)) = modes.iter().find(|&&(w, h, _)| w == width && h == height) {
+        let try_primary = if requested_hz.is_some() {
+            prefer_hz.min(max_hz)
+        } else if max_hz >= prefer_hz {
+            prefer_hz
+        } else {
+            max_hz
+        };
+        return apply_exact_mode(&dev_wide, mw, mh, Some(try_primary))
+            .or_else(|_| apply_exact_mode(&dev_wide, mw, mh, Some(max_hz)))
             .or_else(|_| apply_exact_mode(&dev_wide, mw, mh, None));
     }
 
-    // 2. Non-standard / phone aspect-ratio request (e.g. 2556x1179): try exact first (virtual VDD
-    //    drivers sometimes accept custom modes), otherwise smoothly snap to the closest driver mode!
-    if let Ok(applied) = apply_exact_mode(&dev_wide, width, height, None) {
+    // 2. Non-standard / phone aspect-ratio request (e.g. 2556x1179): ALWAYS try with preserved
+    //    high refresh rate (`Some(prefer_hz)`) BEFORE falling back to driver default!
+    if let Ok(applied) = apply_exact_mode(&dev_wide, width, height, Some(prefer_hz))
+        .or_else(|_| apply_exact_mode(&dev_wide, width, height, None))
+    {
         return Ok(applied);
     }
-    if let Some(&(bw, bh, bhz)) = modes.iter().min_by(|a, b| {
+    // Prefer driver modes that sustain the monitor's high refresh rate (>= min(prefer_hz, 120))
+    // so snapping never picks a 60Hz-only timing when a high-Hz mode is available.
+    let high_hz_floor = prefer_hz.min(120);
+    let high_hz_modes: Vec<(u32, u32, u32)> = modes
+        .iter()
+        .copied()
+        .filter(|&(_, _, hz)| hz >= high_hz_floor)
+        .collect();
+    let pool = if high_hz_modes.is_empty() {
+        &modes
+    } else {
+        &high_hz_modes
+    };
+    if let Some(&(bw, bh, bhz)) = pool.iter().min_by(|a, b| {
         let req_ar = width as f64 / height.max(1) as f64;
         let req_area = (width as f64) * (height as f64);
         let score = |m: &(u32, u32, u32)| -> f64 {
@@ -424,7 +482,9 @@ pub fn apply_display_resolution(display_index: u32, width: u32, height: u32) -> 
             .partial_cmp(&score(b))
             .unwrap_or(std::cmp::Ordering::Equal)
     }) {
-        return apply_exact_mode(&dev_wide, bw, bh, Some(bhz))
+        let pick_hz = if bhz >= prefer_hz { prefer_hz } else { bhz };
+        return apply_exact_mode(&dev_wide, bw, bh, Some(pick_hz))
+            .or_else(|_| apply_exact_mode(&dev_wide, bw, bh, Some(bhz)))
             .or_else(|_| apply_exact_mode(&dev_wide, bw, bh, None));
     }
     bail!("no compatible display mode found for {width}x{height}")
@@ -432,6 +492,17 @@ pub fn apply_display_resolution(display_index: u32, width: u32, height: u32) -> 
 
 #[cfg(not(windows))]
 pub fn apply_display_resolution(_display_index: u32, width: u32, height: u32) -> Result<(u32, u32)> {
+    validate_wh(width, height)?;
+    Ok((width, height))
+}
+
+#[cfg(not(windows))]
+pub fn apply_display_resolution_with_hz(
+    _display_index: u32,
+    width: u32,
+    height: u32,
+    _requested_hz: Option<u32>,
+) -> Result<(u32, u32)> {
     validate_wh(width, height)?;
     Ok((width, height))
 }

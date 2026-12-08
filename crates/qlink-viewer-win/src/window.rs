@@ -67,6 +67,7 @@ pub enum ViewerShortcutAction {
     SetQualityAuto,
     SetQualitySmooth,
     SetQualityHd,
+    SetQualityUhd,
     SetQualityOriginal,
     SetQuality4k,
     SetFps30,
@@ -453,6 +454,7 @@ mod win_impl {
         QualityAuto,
         QualitySmooth,
         QualityHd,
+        QualityUhd,
         QualityOriginal,
         Quality4k,
         ToggleVsync,
@@ -2203,6 +2205,7 @@ mod win_impl {
             UiHitId::QualityAuto => send_sc(ViewerShortcutAction::SetQualityAuto),
             UiHitId::QualitySmooth => send_sc(ViewerShortcutAction::SetQualitySmooth),
             UiHitId::QualityHd => send_sc(ViewerShortcutAction::SetQualityHd),
+            UiHitId::QualityUhd => send_sc(ViewerShortcutAction::SetQualityUhd),
             UiHitId::QualityOriginal => send_sc(ViewerShortcutAction::SetQualityOriginal),
             UiHitId::Quality4k => send_sc(ViewerShortcutAction::SetQuality4k),
             UiHitId::ToggleVsync => {
@@ -3894,15 +3897,16 @@ mod win_impl {
                                 }
                                 y += seg_h + 10.0 * s;
 
-                                // Quality Preset Segmented Bar (5-slot: 自动 / 流畅 / 高清 / 原画 / 4K)
+                                // Quality Preset Segmented Bar (6-slot: 自动 / 流畅 / 高清 / 超清 / 原画 / 4K)
                                 let q_seg_h = 44.0 * s;
                                 fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + q_seg_h), 10.0 * s, card_bg);
                                 let q_opts = [
                                     (UiHitId::QualityAuto, "自动", "智能", 0u8),
                                     (UiHitId::QualitySmooth, "流畅", "5M", 1u8),
-                                    (UiHitId::QualityHd, "高清", "16M", 2u8),
-                                    (UiHitId::QualityOriginal, "原画", "32M", 3u8),
-                                    (UiHitId::Quality4k, "4K", "45M", 4u8),
+                                    (UiHitId::QualityHd, "高清", "12M", 2u8),
+                                    (UiHitId::QualityUhd, "超清", "22M", 3u8),
+                                    (UiHitId::QualityOriginal, "原画", "35M", 4u8),
+                                    (UiHitId::Quality4k, "4K", "45M", 5u8),
                                 ];
                                 let qw_seg = (in_w - 6.0 * s) / q_opts.len() as f32;
                                 for (i, (id, lbl, sub, idx)) in q_opts.iter().enumerate() {

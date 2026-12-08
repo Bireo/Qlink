@@ -122,6 +122,15 @@ mod tests {
 
         assert!(CreateVirtualDisplayReq::parse_arg("320x240@60").is_err());
         assert!(CreateVirtualDisplayReq::parse_arg("7680x4320@240").is_err()); // Exceeds VRAM ceiling
+
+        // `refresh_hz: 0` inherits the Host physical monitor's high refresh rate (e.g. 165Hz)
+        let mut inherit_req = CreateVirtualDisplayReq::parse_arg(
+            r#"{"width":2556,"height":1179,"refresh_hz":0,"scale_pct":150,"mode":"extend"}"#,
+        )
+        .unwrap();
+        assert_eq!(inherit_req.refresh_hz, 0);
+        inherit_req.resolve_refresh_hz(165);
+        assert_eq!(inherit_req.refresh_hz, 165);
     }
 
     #[test]

@@ -1484,20 +1484,40 @@ async fn serve_peer(
     let idr_arbiter_tx = idr_arbiter.clone();
 
     // v2.0 Single-Owner Process-Wide CaptureRegistry & Dual-Rendition Fanout (I1/I2/I3/I6):
-    // First subscriber on `(0, tier)` spawns ONE capture+encode producer; subsequent Viewers
-    // attach zero-copy via `Arc<SharedEncodedFrame>` without spawning duplicate DXGI/NVENC sessions!
+    // - Controller owns `High` (up to 4K / 144fps / 50Mbps) with zero-copy single-capture path.
+    // - Concurrent secondary/viewer clients route to independent `Low` rendition (capped at
+    //   1080p60 / 10Mbps) sharing `High`'s VRAM ring so multi-device sessions NEVER interlock FPS/quality!
+    const LOW_RENDITION_MAX_W: u32 = 1920;
+    const LOW_RENDITION_MAX_H: u32 = 1080;
+    const LOW_RENDITION_MAX_FPS: u32 = 60;
+    const LOW_RENDITION_MAX_BITRATE_KBPS: u32 = 10_000;
+
     let mut active_tier = capture_registry::RenditionTier::High;
     let worker_route_lan = peer.path.route.is_lan();
     let worker_route_metered = peer.path.route.is_relay() || peer.path.hotspot_link;
     let (capture_sub_opt, mut producer_ctrl) = if !tools_only {
         let is_ctrl = initial_assigned_role == qlink_proto::control::SessionRole::Controller;
         let reg = capture_registry::CaptureRegistry::global();
-        let (tier, init_codec) = if is_ctrl {
-            (capture_registry::RenditionTier::High, VideoCodec::H264)
-        } else if let Some(high_codec) = reg.active_high_codec(0) {
-            (capture_registry::RenditionTier::High, high_codec)
+        let (tier, init_codec, tier_fps, tier_br, tier_mw, tier_mh) = if is_ctrl
+            || reg.subscriber_count(0, capture_registry::RenditionTier::High) == 0
+        {
+            (
+                capture_registry::RenditionTier::High,
+                VideoCodec::H264,
+                cfg.fps,
+                start_kbps,
+                cfg.max_width,
+                cfg.max_height,
+            )
         } else {
-            (capture_registry::RenditionTier::High, VideoCodec::H264)
+            (
+                capture_registry::RenditionTier::Low,
+                VideoCodec::H264,
+                cfg.fps.min(LOW_RENDITION_MAX_FPS),
+                start_kbps.min(LOW_RENDITION_MAX_BITRATE_KBPS),
+                cfg.max_width.min(LOW_RENDITION_MAX_W),
+                cfg.max_height.min(LOW_RENDITION_MAX_H),
+            )
         };
         active_tier = tier;
         match reg.subscribe_with_producer(
@@ -1508,10 +1528,10 @@ async fn serve_peer(
             is_ctrl,
             || {
                 capture_registry::VideoProducerControl::new(
-                    cfg.fps,
-                    start_kbps,
-                    cfg.max_width,
-                    cfg.max_height,
+                    tier_fps,
+                    tier_br,
+                    tier_mw,
+                    tier_mh,
                     cfg.auto_quality,
                     cfg.prefer_hw,
                     init_codec,
@@ -1667,7 +1687,6 @@ async fn serve_peer(
     } else {
         drop(clip_out_tx);
     }
-    let mut last_client_idr_req = Instant::now() - Duration::from_secs(2);
     let mut last_fps_step = Instant::now();
     let mut last_local_step_down = Instant::now() - Duration::from_secs(5);
     let init_host_qpath = peer.conn.stats().path;
@@ -1679,6 +1698,8 @@ async fn serve_peer(
     let mut host_dl_loss_pct: f32 = 0.0;
     let mut host_dl_loss_valid = false;
     let mut host_dl_base_rtt_ms: f64 = 0.0;
+    let mut host_dl_base_rtt_at = Instant::now();
+    let mut last_synced_route = peer.current_route();
     let mut fec_unrec_1s_win: std::collections::VecDeque<(Instant, u32)> =
         std::collections::VecDeque::with_capacity(8);
     let mut fec_boost_until: Option<Instant> = None;
@@ -1718,6 +1739,7 @@ async fn serve_peer(
         let mut backlog_drop_streak = 0u32;
         let mut last_local_backoff = Instant::now() - Duration::from_secs(5);
         let mut tx_base_rtt_ms: f64 = 0.0;
+        let mut tx_base_rtt_at = Instant::now();
         let mut high_q_since: Option<Instant> = None;
         loop {
             let ready = tokio::select! {
@@ -1787,12 +1809,16 @@ async fn serve_peer(
             // toward user_ceil once the queue drains!).
             let tx_rtt_ms = video_sender.rtt_ms();
             if tx_rtt_ms.is_finite() && tx_rtt_ms > 0.0 {
-                if tx_base_rtt_ms <= 0.0 || tx_rtt_ms < tx_base_rtt_ms {
+                // BBR-style 10s windowed minimum: prevents multi-second bufferbloat from poisoning
+                // `tx_base_rtt_ms` (previous per-frame 0.998 EMA absorbed 50% of queue growth in 2.4s!).
+                if tx_base_rtt_ms <= 0.0 || tx_rtt_ms <= tx_base_rtt_ms {
                     tx_base_rtt_ms = tx_rtt_ms;
-                } else if tx_rtt_ms < tx_base_rtt_ms * 1.5 && tx_base_rtt_ms < 600.0 {
-                    // Track physical base RTT up to 600ms (overseas/proxy/satellite) while never
-                    // letting multi-second congested queue RTTs poison `tx_base_rtt_ms`!
-                    tx_base_rtt_ms = (tx_base_rtt_ms * 0.998 + tx_rtt_ms * 0.002).min(600.0);
+                    tx_base_rtt_at = Instant::now();
+                } else if tx_base_rtt_at.elapsed() >= Duration::from_secs(10)
+                    && tx_rtt_ms < (tx_base_rtt_ms + 35.0).min(600.0)
+                {
+                    tx_base_rtt_ms = tx_rtt_ms.min(600.0);
+                    tx_base_rtt_at = Instant::now();
                 }
             }
             let tx_rtt_q = if tx_base_rtt_ms > 0.0 && tx_rtt_ms.is_finite() {
@@ -1925,6 +1951,11 @@ async fn serve_peer(
                     }
                 }
                 Ok(_) => {
+                    if meta.keyframe {
+                        if let Ok(mut a) = idr_arbiter_tx.lock() {
+                            a.on_idr_sent(tx_rtt_ms, Instant::now());
+                        }
+                    }
                     dropping = false;
                     dropping_since = None;
                     backlog_drop_streak = 0;
@@ -2351,7 +2382,7 @@ async fn serve_peer(
                                         || {
                                             capture_registry::VideoProducerControl::new(
                                                 cfg.fps.min(60),
-                                                start_kbps.min(6_000),
+                                                start_kbps.min(10_000),
                                                 cfg.max_width.min(1920),
                                                 cfg.max_height.min(1080),
                                                 true,
@@ -2688,6 +2719,10 @@ async fn serve_peer(
                                             );
                                             req.mode = qlink_vdd::VirtualDisplayMode::Extend;
                                         }
+                                        // Inherit Host physical primary monitor's high refresh rate when
+                                        // client requested `refresh_hz == 0` (mobile Super Display default).
+                                        let host_phys_hz = system_ops::primary_physical_refresh_hz();
+                                        req.resolve_refresh_hz(host_phys_hz);
                                         let created = tokio::task::spawn_blocking(move || {
                                             let outcome = qlink_vdd::VirtualDisplayManager::global()
                                                 .create_virtual_display(req)?;
@@ -2702,11 +2737,12 @@ async fn serve_peer(
                                                 .or_else(|| displays.iter().rev().find(|d| d.is_virtual))
                                                 .map(|d| d.index)
                                                 .unwrap_or(0);
-                                            // Ensure Windows applies requested exact mode on backends like Parsec VDD.
-                                            let _ = system_ops::apply_display_resolution(
+                                            // Ensure Windows applies requested exact mode + inherited high refresh rate!
+                                            let _ = system_ops::apply_display_resolution_with_hz(
                                                 new_idx,
                                                 outcome.display.width,
                                                 outcome.display.height,
+                                                Some(outcome.display.refresh_hz),
                                             );
                                             let fresh_displays = system_ops::enumerate_displays();
                                             let final_idx = fresh_displays
@@ -3140,17 +3176,21 @@ async fn serve_peer(
                         ) {
                             continue;
                         }
+                        let is_low_tier = active_tier == capture_registry::RenditionTier::Low;
                         if !session_perms.is_controller()
+                            && !is_low_tier
                             && capture_registry::CaptureRegistry::global().subscriber_count(0, active_tier) > 1
                         {
                             continue;
                         }
+                        let tier_max_fps = if is_low_tier { 60 } else { 144 };
+                        let tier_max_br = if is_low_tier { 10_000 } else { 50_000 };
                         let qi_mode = qi.mode.clamp(0, 3) as u8;
                         quality_intent_mode.store(qi_mode, Ordering::Release);
                         let is_auto = qi.manual_bitrate_kbps == 0;
                         let prev_auto = auto_quality_flag.swap(is_auto, Ordering::Release);
                         if qi.max_fps >= 15 {
-                            let mut f = qi.max_fps.clamp(15, 144);
+                            let mut f = qi.max_fps.clamp(15, tier_max_fps);
                             if qi_mode == qlink_proto::control::QualityIntentMode::PowerSave as u8 {
                                 f = f.min(30);
                             }
@@ -3166,27 +3206,30 @@ async fn serve_peer(
                         }
                         // Only enable HEVC 4:4:4 when explicitly requested by Viewer (`qi.allow_444 == true`).
                         // Never silently hijack 32M/45M 4:2:0 presets into 4:4:4!
-                        let auto_444 = qi.allow_444;
+                        let auto_444 = qi.allow_444 && !is_low_tier;
                         high_fidelity_mode.store(auto_444, Ordering::Relaxed);
                         user_allow_444.store(auto_444, Ordering::Relaxed);
-                        peer_hevc_444_decode.store(
-                            auto_444 && peer_hevc_444_cap.load(Ordering::Acquire),
-                            Ordering::Release,
-                        );
+                        let actual_444 = auto_444 && peer_hevc_444_cap.load(Ordering::Acquire);
+                        peer_hevc_444_decode.store(actual_444, Ordering::Release);
                         if !is_auto {
-                            let br = qi.manual_bitrate_kbps.clamp(1_000, 50_000);
+                            let raw_br = qi.manual_bitrate_kbps.clamp(1_000, tier_max_br);
+                            // Apply +35% chroma overhead when true HEVC 4:4:4 is active on desktop.
+                            let br = if actual_444 {
+                                (raw_br.saturating_mul(135) / 100).clamp(1_000, tier_max_br)
+                            } else {
+                                raw_br
+                            };
                             base_bitrate_kbps.store(br, Ordering::Relaxed);
                             user_bitrate_ceiling.store(br, Ordering::Relaxed);
-                            // On non-LAN startup (<3s), cap initial rate safely to <=4.5 Mbps (Relay <=3 Mbps)
-                            // so a saved 35M Original preset NEVER blasts 39 Mbps into a weak 5G uplink on frame 1!
-                            // Governor will ramp smoothly up to `user_bitrate_ceiling` as soon as the link proves clean.
+                            // On non-LAN startup (<3s), cap initial rate gently (P2P <=8 Mbps to unlock 2K
+                            // immediately without frame-1 burst collapse; Relay/Hotspot <=4 Mbps).
                             let is_startup_sync = peer.session_elapsed() < Duration::from_secs(3);
                             let init_br = if peer.path.route.is_lan() || !is_startup_sync {
                                 if peer.path.route.is_relay() { br.min(10_000) } else { br }
                             } else if peer.path.route.is_relay() || peer.path.hotspot_link {
-                                br.min(3_000)
+                                br.min(4_000)
                             } else {
-                                br.min(4_500)
+                                br.min(8_000)
                             };
                             target_bitrate.store(init_br, Ordering::Relaxed);
                             peer.on_manual_bitrate_change(init_br);
@@ -3283,8 +3326,13 @@ async fn serve_peer(
                         }
                     }
                     Some(ControlPayload::RequestIdr(_)) => {
-                        if last_client_idr_req.elapsed() >= Duration::from_millis(120) {
-                            last_client_idr_req = Instant::now();
+                        let allowed = idr_arbiter
+                            .lock()
+                            .ok()
+                            .is_some_and(|mut a| {
+                                a.request(qlink_media::idr::IdrReason::ViewerRequest, Instant::now())
+                            });
+                        if allowed {
                             force_idr_flag.store(true, Ordering::Release);
                             qlink_media::metrics::emit_decision_trace(
                                 qlink_media::metrics::ControllerSource::IdrLimiter,
@@ -3300,13 +3348,47 @@ async fn serve_peer(
                         }
                     }
                     Some(ControlPayload::Telemetry(t)) => {
+                        let live_route = peer.current_route();
+                        if live_route != last_synced_route {
+                            last_synced_route = live_route;
+                            let (idr_cls, sqc_cls, coord_cls) = if live_route.is_lan() {
+                                (
+                                    qlink_media::idr::IdrRouteClass::LanDirect,
+                                    qlink_media::sqc::SqcRouteKind::LanDirect,
+                                    qlink_media::link_coordinator::RouteBudgetKind::LanDirect,
+                                )
+                            } else if live_route.is_relay() {
+                                (
+                                    qlink_media::idr::IdrRouteClass::RelayBackup,
+                                    qlink_media::sqc::SqcRouteKind::RelayBackup,
+                                    qlink_media::link_coordinator::RouteBudgetKind::RelayBackup,
+                                )
+                            } else {
+                                (
+                                    qlink_media::idr::IdrRouteClass::DirectP2p,
+                                    qlink_media::sqc::SqcRouteKind::DirectP2p,
+                                    qlink_media::link_coordinator::RouteBudgetKind::DirectP2p,
+                                )
+                            };
+                            if let Ok(mut a) = idr_arbiter.lock() {
+                                a.set_route(idr_cls);
+                            }
+                            if let Ok(mut sqc) = net_sqc.lock() {
+                                sqc.set_route(sqc_cls);
+                            }
+                            if let Ok(mut coord) = viewer_link_coord.lock() {
+                                coord.set_route(coord_cls);
+                            }
+                            host_dl_base_rtt_ms = 0.0;
+                            host_dl_base_rtt_at = Instant::now();
+                        }
                         let cur_fps = target_fps.load(Ordering::Relaxed);
                         let fps_cap = user_fps_ceiling.load(Ordering::Relaxed);
                         let is_auto_q = auto_quality_flag.load(Ordering::Relaxed);
                         let user_ceil = user_bitrate_ceiling.load(Ordering::Relaxed);
                         let br_cap = if is_auto_q {
                             50_000 // route ceiling (LAN 40 / direct 24 / relay 12 Mbps) applied in HostPeer
-                        } else if peer.path.route.is_relay() {
+                        } else if live_route.is_relay() {
                             user_ceil.min(10_000)
                         } else {
                             user_ceil
@@ -3391,10 +3473,17 @@ async fn serve_peer(
                             host_dl_win_start = Instant::now();
                         }
                         if host_rtt_ms > 0.0 && host_rtt_ms.is_finite() {
-                            if host_dl_base_rtt_ms <= 0.0 || host_rtt_ms < host_dl_base_rtt_ms {
+                            // 10s windowed min baseline: only drifts upward on clean links so
+                            // sustained bufferbloat can never mask `rtt_queue_ms` congestion!
+                            if host_dl_base_rtt_ms <= 0.0 || host_rtt_ms <= host_dl_base_rtt_ms {
                                 host_dl_base_rtt_ms = host_rtt_ms;
-                            } else {
-                                host_dl_base_rtt_ms = host_dl_base_rtt_ms * 0.995 + host_rtt_ms * 0.005;
+                                host_dl_base_rtt_at = Instant::now();
+                            } else if host_dl_base_rtt_at.elapsed() >= Duration::from_secs(10)
+                                && host_dl_loss_pct < 1.0
+                                && host_rtt_ms < (host_dl_base_rtt_ms * 1.25).min(600.0)
+                            {
+                                host_dl_base_rtt_ms = host_rtt_ms.min(600.0);
+                                host_dl_base_rtt_at = Instant::now();
                             }
                         }
                         let viewer_dl_loss = if t.telemetry_schema_ver >= 2 {
@@ -3649,13 +3738,23 @@ async fn serve_peer(
                                 || rtt_queue_ms >= 120.0;
                             // Under real congestion (`raw_manual_severe`) or Relay, NEVER enforce a 3 Mbps floor
                             // that yanks a 1.2 Mbps congested link back up to 3 Mbps every second!
-                            let manual_floor = if peer.path.route.is_relay() || raw_manual_severe {
+                            let manual_floor = if live_route.is_relay() || raw_manual_severe {
                                 1_000
                             } else {
                                 (br_cap / 3).clamp(1_000, 3_000)
                             };
                             let min_allowed = if is_auto_q { 1_000 } else { manual_floor };
-                            let clamped = kbps.clamp(min_allowed, br_cap.max(1_000));
+                            // Enforce Total Wire Budget Invariant on congested WAN/Relay links:
+                            // carve heavy FEC parity (>=12%) out of the wire budget instead of
+                            // stacking +44..50% FEC on top of encoder bitrate!
+                            let active_fec = peer.current_fec_ratio().clamp(0.0, 0.50);
+                            let budget_adjusted = if !live_route.is_lan() && active_fec >= 0.12 {
+                                ((f64::from(kbps) / (1.0 + f64::from(active_fec))).round() as u32)
+                                    .max(min_allowed)
+                            } else {
+                                kbps
+                            };
+                            let clamped = budget_adjusted.clamp(min_allowed, br_cap.max(1_000));
                             manual_severe_streak = if raw_manual_severe {
                                 manual_severe_streak.saturating_add(1)
                             } else {
@@ -4171,18 +4270,20 @@ impl VramEncodeWorker {
                         );
                         let delta_ratio = new_br.abs_diff(last_bitrate) as f32
                             / last_bitrate.max(1) as f32;
-                        last_bitrate = new_br;
+                        // Native NVENC applies rate/QP/FPS in <1ms (`instant == true`).
+                        // Media Foundation MFTs (e.g. AMDh265Encoder) return S_OK while ignoring live bitrate
+                        // changes; keep `last_bitrate` at the ACTUAL applied MFT bitrate until a rebuild runs,
+                        // so deferred cooldowns or <30% incremental ramps never leave MFT permanently stuck!
+                        let need_mf_rebuild = br_changed
+                            && (!accepted || (!instant && delta_ratio >= 0.30))
+                            && last_bitrate_rebuild.elapsed() >= Duration::from_millis(3000);
+                        if instant || need_mf_rebuild {
+                            last_bitrate = new_br;
+                        }
                         last_min_qp = new_min_qp;
                         last_max_qp = new_max_qp;
                         last_enc_fps = cur_enc_fps;
                         last_tight_vbv = new_tight_vbv;
-                        // Native NVENC applies rate/QP/FPS in <1ms (`instant == true`).
-                        // Media Foundation MFTs (e.g. AMDh265Encoder) return S_OK while ignoring live bitrate
-                        // changes; rebuild cleanly with a 3.0s debounce and >=30% threshold so MFT rebuilds
-                        // never create a 1.5-second giant-IDR flood storm on weak 5G uplinks!
-                        let need_mf_rebuild = br_changed
-                            && (!accepted || (!instant && delta_ratio >= 0.30))
-                            && last_bitrate_rebuild.elapsed() >= Duration::from_millis(3000);
                         if need_mf_rebuild {
                             last_bitrate_rebuild = Instant::now();
                             needs_rebuild_for_enc.store(true, Ordering::Release);
@@ -4490,11 +4591,12 @@ fn run_shared_ring_low_encode_loop(
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 
     let (src_w, src_h) = shared_ring.dimensions();
+    // Low Rendition independent ceiling: up to 1080p @ 60fps / 10 Mbps, never interlocking High!
     let (enc_w, enc_h) = fit_dimensions(
         src_w,
         src_h,
-        ctrl.max_encode_w.load(Ordering::Relaxed).min(1280),
-        ctrl.max_encode_h.load(Ordering::Relaxed).min(720),
+        ctrl.max_encode_w.load(Ordering::Relaxed).min(1920),
+        ctrl.max_encode_h.load(Ordering::Relaxed).min(1080),
     );
     let dev = shared_ring.device().clone();
     let desc = D3D11_TEXTURE2D_DESC {
@@ -4526,10 +4628,14 @@ fn run_shared_ring_low_encode_loop(
     ) else {
         return;
     };
-    let init_fps = ctrl.target_fps.load(Ordering::Relaxed).clamp(15, 30);
-    let init_br = ctrl.target_bitrate.load(Ordering::Relaxed).clamp(800, 3_000);
+    let init_fps = ctrl.target_fps.load(Ordering::Relaxed).clamp(15, 60);
+    let init_br = ctrl.target_bitrate.load(Ordering::Relaxed).clamp(800, 10_000);
+    let low_codec = qlink_win_codec::codec::VideoCodecKind::from_wire_u8(
+        ctrl.negotiated_codec.load(Ordering::Acquire),
+    )
+    .unwrap_or(qlink_win_codec::codec::VideoCodecKind::H264);
     let Ok((mut encoder, applied_fps)) = open_negotiated_video_encoder(
-        qlink_win_codec::codec::VideoCodecKind::H264,
+        low_codec,
         enc_w,
         enc_h,
         init_fps,
@@ -4549,11 +4655,13 @@ fn run_shared_ring_low_encode_loop(
         height: enc_h,
         encoder_name: encoder.name().to_string(),
         encoder_hw: encoder.is_hardware(),
-        codec_name: "H.264".to_string(),
+        codec_name: encoder.codec().label().to_string(),
     });
 
     let mut nv12 = Vec::new();
     let mut last_seq = 0u64;
+    let mut last_br = init_br;
+    let mut last_fps = init_fps;
     let mut last_emit = Instant::now() - Duration::from_secs(1);
     while !ctrl.stop.load(Ordering::Acquire) {
         if !capture_reg.has_subscribers(disp_key, capture_registry::RenditionTier::Low) {
@@ -4563,7 +4671,13 @@ fn run_shared_ring_low_encode_loop(
             break;
         };
         let want_idr = ctrl.force_idr.swap(false, Ordering::AcqRel) || meta.force_idr;
-        let fps = ctrl.target_fps.load(Ordering::Relaxed).clamp(10, 30);
+        let fps = ctrl.target_fps.load(Ordering::Relaxed).clamp(10, 60);
+        let br = ctrl.target_bitrate.load(Ordering::Relaxed).clamp(800, 10_000);
+        if br != last_br || fps != last_fps {
+            let _ = encoder.set_rate_and_qp(br, 12, 34, fps, !route_is_lan);
+            last_br = br;
+            last_fps = fps;
+        }
         let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
         if seq == last_seq && !want_idr && last_emit.elapsed() < Duration::from_millis(120) {
             std::thread::sleep(Duration::from_millis(8));

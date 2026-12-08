@@ -23,7 +23,7 @@ on:
           - dev
 
 env:
-  RELEASE_VER: "2.1.0"
+  RELEASE_VER: "2.1.1"
   DEV_RELEASE_VER: "2.1.2"
   DEV_FILE_TAG: "2.1.2-dev"
   QLINK_CHANNEL: ${{ inputs.channel || 'prod' }}

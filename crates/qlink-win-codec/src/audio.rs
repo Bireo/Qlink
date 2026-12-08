@@ -219,6 +219,19 @@ mod wasapi {
         }
     }
 
+    fn float32_48k_stereo_format() -> WAVEFORMATEX {
+        let block_align = AUDIO_CHANNELS * 4;
+        WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_IEEE_FLOAT_TAG,
+            nChannels: AUDIO_CHANNELS,
+            nSamplesPerSec: AUDIO_SAMPLE_RATE,
+            nAvgBytesPerSec: AUDIO_SAMPLE_RATE * u32::from(block_align),
+            nBlockAlign: block_align,
+            wBitsPerSample: 32,
+            cbSize: 0,
+        }
+    }
+
     /// Resamples a contiguous stereo scratch buffer (including optional `prev` sample at index 0)
     /// into 48 kHz i16 stereo samples while preserving exact sub-sample phase across blocks.
     pub(super) fn resample_stereo_block(
@@ -352,17 +365,35 @@ mod wasapi {
             .recv_timeout(Duration::from_secs(2))
             .map_err(|_| anyhow!("ProcessLoopback activation timed out"))??;
 
-        let fmt = pcm_48k_stereo_format();
-        client
+        // Prefer 32-bit IEEE Float on Process Loopback so >0 dBFS Windows mixer peaks flow through
+        // our smooth tanh soft-limiter (`f32_to_i16`) instead of hard-clipping inside audiodg.exe!
+        let f32_fmt = float32_48k_stereo_format();
+        let encoding = if client
             .Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_LOOPBACK,
                 800_000, // 80ms shared ring buffer
                 0,
-                &fmt,
+                &f32_fmt,
                 None,
             )
-            .map_err(|e| anyhow!("ProcessLoopback IAudioClient::Initialize failed: {e}"))?;
+            .is_ok()
+        {
+            SampleEncoding::Float32
+        } else {
+            let fmt = pcm_48k_stereo_format();
+            client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    800_000, // 80ms shared ring buffer
+                    0,
+                    &fmt,
+                    None,
+                )
+                .map_err(|e| anyhow!("ProcessLoopback IAudioClient::Initialize failed: {e}"))?;
+            SampleEncoding::Int16
+        };
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
         Ok((
@@ -371,7 +402,7 @@ mod wasapi {
             NativeLoopbackFormat {
                 sample_rate: AUDIO_SAMPLE_RATE,
                 channels: AUDIO_CHANNELS as usize,
-                encoding: SampleEncoding::Int16,
+                encoding,
             },
         ))
     }
@@ -655,6 +686,16 @@ mod wasapi {
                     buffer_frames,
                     last_write_at: RefCell::new(std::time::Instant::now()),
                 })
+            }
+        }
+
+        /// Returns current queued playback duration inside the WASAPI hardware render ring (ms).
+        pub fn buffered_ms(&self) -> f64 {
+            unsafe {
+                self.client
+                    .GetCurrentPadding()
+                    .map(|p| f64::from(p) * 1000.0 / f64::from(AUDIO_SAMPLE_RATE))
+                    .unwrap_or(0.0)
             }
         }
 

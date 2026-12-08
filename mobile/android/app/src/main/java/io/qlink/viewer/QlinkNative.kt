@@ -183,6 +183,9 @@ class QlinkNative(identityPath: String?) {
     fun reportThermalState(level: Int) {
         if (isReady()) nativeReportThermalState(handle, level)
     }
+    fun notifyNetworkChanged() {
+        runCatching { nativeNotifyNetworkChanged() }
+    }
     fun requestCodecFallback(fromCodec: Int, toCodec: Int, reason: String) {
         if (isReady()) nativeRequestCodecFallback(handle, fromCodec, toCodec, reason)
     }
@@ -340,6 +343,7 @@ class QlinkNative(identityPath: String?) {
     private external fun nativeSetVideoCaps(handle: Long, codecMask: Int, maxWidth: Int, maxHeight: Int, maxFps: Int)
     private external fun nativeSetQualityIntent(handle: Long, mode: Int, manualBitrateKbps: Int, maxFps: Int, manualScalePct: Int, allow444: Boolean)
     private external fun nativeReportThermalState(handle: Long, level: Int)
+    private external fun nativeNotifyNetworkChanged()
     private external fun nativeRequestCodecFallback(handle: Long, fromCodec: Int, toCodec: Int, reason: String)
     private external fun nativeSendHostCommand(handle: Long, action: Int, enabled: Boolean, arg: String)
     private external fun nativeSendAnnotationStroke(handle: Long, strokeId: Long, colorArgb: Int, thickness: Float, pointsXy: FloatArray)

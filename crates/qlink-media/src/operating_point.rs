@@ -175,7 +175,7 @@ impl OperatingPointSelector {
 
     fn bpp_bounds(codec: VideoCodec, intent: QualityIntentMode, content: ContentClass) -> (f32, f32) {
         let (base_low, base_high) = match codec {
-            VideoCodec::H265 => (0.019, 0.036),
+            VideoCodec::H265 => (0.022, 0.040),
             VideoCodec::Av1 => (0.016, 0.032),
             _ => (0.038, 0.072), // H.264
         };

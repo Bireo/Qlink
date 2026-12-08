@@ -14,8 +14,8 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(8);
-const HEARTBEAT_TIMEOUT_MS: u64 = 20_000;
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+const HEARTBEAT_TIMEOUT_MS: u64 = 35_000;
 
 pub const MAGIC_WS_RELAY: u8 = 0x04;
 pub const WS_RELAY_HEADER_LEN: usize = 1 + 16;
@@ -28,12 +28,22 @@ const WS_RELAY_MAX_QUEUED_FRAMES: usize = 32;
 pub struct SignalSender {
     tx: mpsc::Sender<Vec<u8>>,
     out_cap: usize,
+    last_rx_ms: Arc<AtomicU64>,
 }
 
 impl SignalSender {
     pub(crate) fn from_channel(tx: mpsc::Sender<Vec<u8>>) -> Self {
         let out_cap = tx.max_capacity();
-        Self { tx, out_cap }
+        Self {
+            tx,
+            out_cap,
+            last_rx_ms: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Monotonic ms offset of the most recently received frame from the signaling server.
+    pub fn last_rx_ms(&self) -> u64 {
+        self.last_rx_ms.load(Ordering::Relaxed)
     }
 
     pub async fn send(&self, env: SignalEnvelope) -> Result<()> {
@@ -299,12 +309,18 @@ pub async fn connect_signaling(
     let started = Instant::now();
     let last_rx_ms = Arc::new(AtomicU64::new(0));
     let done = Arc::new(AtomicBool::new(false));
+    let (shutdown_tx, mut shutdown_rx_read) = tokio::sync::watch::channel(false);
 
-    // Writer task + periodic Ping
+    // Writer task + periodic Ping (Delay missed ticks so Modern Standby wakeups never burst pings)
+    let wr_done = done.clone();
+    let wr_shutdown = shutdown_tx.clone();
+    let mut wr_shutdown_rx = shutdown_tx.subscribe();
     let writer = tokio::spawn(async move {
         let mut ping_tick = tokio::time::interval(HEARTBEAT_INTERVAL);
+        ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                _ = wr_shutdown_rx.changed() => break,
                 _ = ping_tick.tick() => {
                     let ts_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
                     let env = SignalEnvelope::wrap(SignalBody::Ping(Ping { ts_ms }));
@@ -321,6 +337,9 @@ pub async fn connect_signaling(
                 }
             }
         }
+        // Propagate writer failure immediately to reader & watchdog instead of going silent for 35s
+        wr_done.store(true, Ordering::Release);
+        let _ = wr_shutdown.send(true);
     });
     let writer_abort = writer.abort_handle();
 
@@ -329,8 +348,15 @@ pub async fn connect_signaling(
     let rx_done = done.clone();
     let tx_evt_read = tx_evt.clone();
     let tx_pong = tx_out.clone();
+    let rd_shutdown = shutdown_tx.clone();
+    let rd_writer_abort = writer_abort.clone();
     let reader = tokio::spawn(async move {
-        while let Some(frame) = read.next().await {
+        loop {
+            let next_frame = tokio::select! {
+                _ = shutdown_rx_read.changed() => break,
+                f = read.next() => f,
+            };
+            let Some(frame) = next_frame else { break };
             match frame {
                 Ok(Message::Binary(data)) => {
                     rx_last.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
@@ -367,25 +393,31 @@ pub async fn connect_signaling(
                 }
             }
         }
-        rx_done.store(true, Ordering::Relaxed);
-        writer_abort.abort();
+        rx_done.store(true, Ordering::Release);
+        let _ = rd_shutdown.send(true);
+        rd_writer_abort.abort();
         let _ = tx_evt_read.send(SignalClientEvent::Disconnected).await;
     });
     let reader_abort = reader.abort_handle();
 
-    // Independent Half-Open TCP Watchdog
+    // Independent Half-Open TCP Watchdog: aborts BOTH reader and writer so dead TCP sockets never leak
     let wd_evt = tx_evt.clone();
+    let wd_last = last_rx_ms.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            if done.load(Ordering::Relaxed) || wd_evt.is_closed() {
+            if done.load(Ordering::Acquire) || wd_evt.is_closed() {
                 return;
             }
             let idle_ms = (started.elapsed().as_millis() as u64)
-                .saturating_sub(last_rx_ms.load(Ordering::Relaxed));
+                .saturating_sub(wd_last.load(Ordering::Relaxed));
             if idle_ms > HEARTBEAT_TIMEOUT_MS {
                 tracing::warn!(idle_ms, "signaling watchdog: half-open socket detected");
+                done.store(true, Ordering::Release);
+                let _ = shutdown_tx.send(true);
+                writer_abort.abort();
                 reader_abort.abort();
                 let _ = wd_evt.send(SignalClientEvent::Disconnected).await;
                 return;
@@ -397,6 +429,7 @@ pub async fn connect_signaling(
         SignalSender {
             tx: tx_out,
             out_cap: WS_OUT_CHANNEL_CAP,
+            last_rx_ms,
         },
         rx_evt,
     ))

@@ -658,14 +658,42 @@ struct IOSRemoteActionDrawerHost: View {
                             .buttonStyle(.plain)
                             RemoteRowDividerView()
                         }
-                        RemoteNavRowView(title: "分辨率", valueText: "\(activeDisp.width) × \(activeDisp.height)") { push(.screenResolution) }
+                        // Encoding scale FIRST (recommended): adapts stream size without touching Host physical resolution/Hz
+                        RemoteNavRowView(title: "编码缩放", valueText: store.selectedScalePct == 100 ? "推荐 100% · 保高刷" : "\(store.selectedScalePct)% · 不改物理屏") { push(.screenScale) }
                         RemoteRowDividerView()
-                        RemoteNavRowView(title: "缩放", valueText: store.selectedScalePct == 100 ? "(推荐 100%)" : "\(store.selectedScalePct)%") { push(.screenScale) }
+                        RemoteNavRowView(title: "物理分辨率", valueText: "\(activeDisp.width) × \(activeDisp.height)") { push(.screenResolution) }
                     }
                     .remoteCard()
 
                     RemoteSectionHeader(title: "虚拟超级屏 · \(bridge.vddStatus == "active" ? (bridge.vddSoloActive ? "独占熄屏中" : "运行中") : (bridge.vddStatus == "ready" ? "驱动就绪" : "需安装驱动"))")
                     VStack(spacing: 0) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            let hostHz = store.hostPhysicalRefreshHz(bridge: bridge)
+                            Text("超级屏刷新率（默认继承主机 \(hostHz)Hz）")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.white.opacity(0.78))
+                            HStack(spacing: 5) {
+                                ForEach([(0, "跟随电脑"), (60, "60"), (120, "120"), (144, "144"), (165, "165"), (240, "240")], id: \.0) { hz, lbl in
+                                    let sel = store.vddRefreshHz == hz
+                                    Button {
+                                        store.vddRefreshHz = hz
+                                        store.persist()
+                                    } label: {
+                                        Text(lbl)
+                                            .font(.system(size: 11.5, weight: sel ? .semibold : .regular))
+                                            .foregroundStyle(.white)
+                                            .frame(maxWidth: .infinity)
+                                            .frame(height: 28)
+                                            .background(sel ? RemotePalette.primaryBlue : Color.white.opacity(0.10))
+                                            .clipShape(RoundedRectangle(cornerRadius: 7))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        RemoteRowDividerView()
                         Button {
                             store.createVirtualDisplay(solo: false, bridge: bridge)
                         } label: {
@@ -676,7 +704,7 @@ struct IOSRemoteActionDrawerHost: View {
                                     Text("开启扩展虚拟超级屏")
                                         .font(.system(size: 14.5, weight: .medium))
                                         .foregroundStyle(.white)
-                                    Text("按本机分辨率与高刷 1:1 创建无黑边扩展屏")
+                                    Text("按本机分辨率与\(store.vddRefreshHz <= 0 ? "主机高刷" : "\(store.vddRefreshHz)Hz") 1:1 创建无黑边扩展屏")
                                         .font(.system(size: 11.5))
                                         .foregroundStyle(.white.opacity(0.62))
                                 }

@@ -2816,7 +2816,8 @@ private struct IOSProfileTab: View {
         switch prefQualityPreset {
         case 1: return "流畅"
         case 2: return "高清"
-        case 3: return "原画"
+        case 3: return "超清"
+        case 4: return "原画"
         default: return "自动"
         }
     }
@@ -3520,7 +3521,8 @@ private struct IOSProfileTab: View {
                                     Text("自动").tag(0)
                                     Text("流畅").tag(1)
                                     Text("高清").tag(2)
-                                    Text("原画").tag(3)
+                                    Text("超清").tag(3)
+                                    Text("原画").tag(4)
                                 }
                                 .pickerStyle(.segmented)
 
@@ -3534,10 +3536,7 @@ private struct IOSProfileTab: View {
                                 .pickerStyle(.segmented)
 
                                 Divider()
-                                Toggle("默认开启真彩模式 (4:4:4)", isOn: $prefTrueColor)
-                                    .font(.subheadline)
-                                    .tint(qBrandBlue)
-                                Text("预设将在下次发起远程控制时自动生效，会话内也可随时在工具栏调整。")
+                                Text("预设将在下次发起远程控制时自动生效（超清 22M / 原画 35M；iOS VideoToolbox 硬解采用 HEVC 4:2:0）。")
                                     .font(.caption)
                                     .foregroundStyle(qTextSecondary)
                             }

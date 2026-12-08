@@ -85,11 +85,11 @@ if ($isLab) {
 
 $distDir = if ($isLab) { Join-Path $root "dist-local-lab" } else { Join-Path $root "dist-release" }
 $prefix = if ($isLab) { "Qlink-Lab" } elseif ($isDev) { "Qlink-Dev" } else { "Qlink" }
-$portableDir = Join-Path $distDir "$prefix-Portable"
-New-Item -ItemType Directory -Force -Path $distDir, (Join-Path $portableDir "bin") | Out-Null
+$versionDir = Join-Path $distDir $versionTag
+New-Item -ItemType Directory -Force -Path $versionDir | Out-Null
 
 $targetBinDir = "$env:CARGO_TARGET_DIR\x86_64-pc-windows-gnu\release"
-$setupOutPath = Join-Path $distDir "${prefix}_${versionTag}_x64-setup.exe"
+$setupOutPath = Join-Path $versionDir "${prefix}_${versionTag}_x64-setup.exe"
 Write-Host "[5/5] Packing unified Windows Installer ($setupOutPath)..." -ForegroundColor Cyan
 
 & "$targetBinDir\qlink-sfx-packer.exe" `
@@ -102,30 +102,6 @@ Write-Host "[5/5] Packing unified Windows Installer ($setupOutPath)..." -Foregro
     --out "$setupOutPath"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Copy-Item -Force "$targetBinDir\qlink-desktop.exe" (Join-Path $distDir "$prefix.exe") -ErrorAction SilentlyContinue
-Copy-Item -Force "$targetBinDir\WebView2Loader.dll" (Join-Path $distDir "WebView2Loader.dll") -ErrorAction SilentlyContinue
-Copy-Item -Force "$targetBinDir\qlink-desktop.exe" (Join-Path $portableDir "$prefix.exe") -ErrorAction SilentlyContinue
-Copy-Item -Force "$targetBinDir\WebView2Loader.dll" (Join-Path $portableDir "WebView2Loader.dll") -ErrorAction SilentlyContinue
-Copy-Item -Force "$binDir\*" (Join-Path $portableDir "bin") -ErrorAction SilentlyContinue
-if (-not $isDev -and -not $isLab) {
-    Copy-Item -Force "$env:CARGO_TARGET_DIR\release\qlink-hub.exe" $distDir
-}
-
-# Auto-retention (QDisk/Qlink strict SemVer rule): keep ONLY latest + previous 1 version per platform & channel in dist-release
-function Get-SemVerSortKey([string]$fileName) {
-    if ($fileName -match '(\d+)\.(\d+)\.(\d+)') {
-        return ([int]$matches[1] * 1000000) + ([int]$matches[2] * 1000) + [int]$matches[3]
-    }
-    return 0
-}
-foreach ($pat in @("Qlink_*_x64-setup.exe", "Qlink-Dev_*_x64-setup.exe", "Qlink-Android-*.apk", "Qlink-Dev-Android-*.apk", "Qlink-iOS-*.ipa", "Qlink-Dev-iOS-*.ipa")) {
-    $matched = Get-ChildItem -Path $distDir -Filter $pat -File -ErrorAction SilentlyContinue |
-        Sort-Object @{ Expression = { Get-SemVerSortKey $_.Name }; Descending = $true }, @{ Expression = { $_.LastWriteTime }; Descending = $true }
-    if ($matched.Count -gt 2) {
-        $matched | Select-Object -Skip 2 | Remove-Item -Force
-    }
-}
-
 Write-Host ""
 Write-Host "Build complete ($channelLabel)! Unified Installer ready in: $setupOutPath" -ForegroundColor Green
-Get-ChildItem $distDir | Format-Table Name, Length, LastWriteTime
+Get-ChildItem $versionDir | Format-Table Name, Length, LastWriteTime

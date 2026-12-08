@@ -256,6 +256,9 @@ void qlink_client_set_quality_intent(
 /* Reports OS thermal severity (`0=Nominal, 1=Fair, 2=Serious, 3=Critical`) for adaptive power/FPS control. */
 void qlink_client_report_thermal_state(QlinkClient *client, uint32_t thermal_level);
 
+/* Notifies Rust netmon of an immediate OS network interface change (Wi-Fi <-> Cellular). */
+void qlink_client_notify_network_changed(void);
+
 /* Selects mobile Audio DSP backend (`0=SubbandAec3, 1=NativeHardwarePassthrough`). */
 void qlink_client_set_audio_dsp_mode(QlinkClient *client, uint32_t mode);
 

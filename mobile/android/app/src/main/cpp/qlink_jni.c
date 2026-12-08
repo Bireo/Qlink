@@ -232,6 +232,10 @@ JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeReportThermalState
     (void)e; (void)t;
     if (h) qlink_client_report_thermal_state((QlinkClient *)(uintptr_t)h, (uint32_t)level);
 }
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeNotifyNetworkChanged(JNIEnv *e, jobject t) {
+    (void)e; (void)t;
+    qlink_client_notify_network_changed();
+}
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeRequestCodecFallback(
     JNIEnv *env, jobject t, jlong h, jint fromCodec, jint toCodec, jstring jReason
 ) {

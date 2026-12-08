@@ -3,6 +3,8 @@ package io.qlink.viewer
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.os.Build
+import android.os.Process
 import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -20,6 +22,8 @@ class LowLatencyAudioPlayer {
     private var worker: Thread? = null
     @Volatile
     private var needsFadeIn = true
+    private var lastWriteNs: Long = 0L
+    private var lastUnderrunCount: Int = 0
 
     fun writePcm(sampleRate: Int, channels: Int, pcm: ShortArray) {
         if (pcm.isEmpty()) return
@@ -45,10 +49,13 @@ class LowLatencyAudioPlayer {
     }
 
     private fun playLoop() {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
         while (running.get()) {
             val chunk: PcmChunk? = synchronized(queueLock) {
                 while (running.get() && queue.isEmpty()) {
-                    needsFadeIn = true
+                    // Do NOT set needsFadeIn merely because the Kotlin queue drained between normal
+                    // 20ms packets: AudioTrack holds ~80ms in its hardware ring buffer, so setting
+                    // needsFadeIn here previously chopped 1ms out of EVERY 20ms packet (50Hz buzz).
                     try {
                         queueLock.wait(50)
                     } catch (_: InterruptedException) {
@@ -59,9 +66,24 @@ class LowLatencyAudioPlayer {
             }
             if (chunk == null) continue
             runCatching {
-                val t = track ?: createTrack(chunk.sampleRate, chunk.channels).also { track = it }
-                if (needsFadeIn) {
-                    needsFadeIn = false
+                val created = (track == null)
+                val t = track ?: createTrack(chunk.sampleRate, chunk.channels).also {
+                    track = it
+                    lastUnderrunCount = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) it.underrunCount else 0
+                }
+                val nowNs = System.nanoTime()
+                val genuineGap = lastWriteNs > 0L && (nowNs - lastWriteNs) >= 85_000_000L
+                val hwUnderrun = if (!created && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    val cur = t.underrunCount
+                    val happened = cur > lastUnderrunCount
+                    lastUnderrunCount = cur
+                    happened
+                } else {
+                    false
+                }
+                val applyFade = needsFadeIn || created || genuineGap || hwUnderrun
+                needsFadeIn = false
+                if (applyFade) {
                     val ch = maxOf(1, chunk.channels)
                     val rampFrames = minOf(48, chunk.pcm.size / ch)
                     for (i in 0 until rampFrames) {
@@ -75,11 +97,14 @@ class LowLatencyAudioPlayer {
                 // Use WRITE_BLOCKING on this dedicated playback thread so AudioTrack NEVER
                 // truncates half of a 20ms PCM chunk into digital tearing!
                 val written = t.write(chunk.pcm, 0, chunk.pcm.size, AudioTrack.WRITE_BLOCKING)
+                lastWriteNs = System.nanoTime()
                 if (written == AudioTrack.ERROR_DEAD_OBJECT) {
                     releaseTrack()
+                    needsFadeIn = true
                 }
             }.onFailure {
                 releaseTrack()
+                needsFadeIn = true
             }
         }
         releaseTrack()

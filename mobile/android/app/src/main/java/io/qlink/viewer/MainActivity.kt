@@ -784,6 +784,12 @@ private fun QlinkAndroidRoot(
                                     }
                                 }
                             }
+                            QlinkNative.STATE_CONNECTING -> {
+                                // Flip isConnected=false on automatic reconnect so LaunchedEffect(isConnected)
+                                // re-pushes user's UHD/Original quality & FPS preset once reconnected!
+                                isConnected = false
+                                sessionStatus = localizeDetail(detail)
+                            }
                             else -> {
                                 sessionStatus = localizeDetail(detail)
                             }
@@ -3839,7 +3845,8 @@ private fun ProfileTab(
     val prefQualityLabel = when (prefQualityIdx) {
         1 -> "流畅"
         2 -> "高清"
-        3 -> "原画"
+        3 -> "超清"
+        4 -> "原画"
         else -> "自动"
     }
 
@@ -4408,8 +4415,8 @@ private fun ProfileTab(
                                     verticalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
                                     Text("默认画质档位", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TextSecondary)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                                        listOf(0 to "自动", 1 to "流畅", 2 to "高清", 3 to "原画").forEach { (idx, lbl) ->
+                                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                                        listOf(0 to "自动", 1 to "流畅", 2 to "高清", 3 to "超清", 4 to "原画").forEach { (idx, lbl) ->
                                             val sel = prefQualityIdx == idx
                                             Surface(
                                                 onClick = {
@@ -4421,7 +4428,7 @@ private fun ProfileTab(
                                                 modifier = Modifier.weight(1f).height(36.dp),
                                             ) {
                                                 Box(contentAlignment = Alignment.Center) {
-                                                    Text(lbl, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = if (sel) Color.White else TextPrimary)
+                                                    Text(lbl, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = if (sel) Color.White else TextPrimary)
                                                 }
                                             }
                                         }
@@ -4448,18 +4455,11 @@ private fun ProfileTab(
                                     }
 
                                     HorizontalDivider(color = DividerGray)
-                                    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                        Text("默认开启真彩模式 (4:4:4)", fontSize = 14.5.sp, color = TextPrimary)
-                                        AppleCupertinoSwitch(
-                                            checked = prefTrueColor,
-                                            onCheckedChange = { v ->
-                                                prefTrueColor = v
-                                                remotePrefs.edit().putBoolean("true_color_444", v).apply()
-                                            },
-                                            inactiveTrackColor = Color(0xFFE2E5EC),
-                                        )
-                                    }
-                                    Text("预设将在下次发起远程控制时自动生效，会话内也可随时在工具栏调整。", fontSize = 12.sp, color = TextSecondary)
+                                    Text(
+                                        "预设将在下次发起远程控制时自动生效（超清 22M / 原画 35M；移动端硬解采用 HEVC 4:2:0）。",
+                                        fontSize = 12.sp,
+                                        color = TextSecondary,
+                                    )
                                 }
                             }
                         }

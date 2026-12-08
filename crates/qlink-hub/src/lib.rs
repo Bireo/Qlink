@@ -660,7 +660,10 @@ async fn blacklist_and_audit_middleware(
         // (while still enforcing manual/scanner/auth bans on unauthenticated or auth routes).
         let is_rate_ban = ban.reason.starts_with("rate_limited")
             || ban.reason.starts_with("ws_conn_limit");
-        if !(has_valid_account && is_rate_ban) {
+        // Signaling `/ws` authenticates via Ed25519 signature immediately after upgrade and has its
+        // own per-IP concurrent slot limit; exempting it from CGNAT rate-limit bans prevents a
+        // noisy carrier NAT neighbor from kicking logged-in desktop hosts offline.
+        if !((has_valid_account || path.ends_with("/ws")) && is_rate_ban) {
             return (
                 StatusCode::FORBIDDEN,
                 Json(serde_json::json!({
@@ -2502,12 +2505,16 @@ async fn ws_handler(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let ip = state.security.client_ip(Some(peer), &headers);
-    if state.security.check_banned(ip).is_some() {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "IP 已被封禁", "code": "ip_blacklisted" })),
-        )
-            .into_response();
+    if let Some(ban) = state.security.check_banned(ip) {
+        let is_rate_ban = ban.reason.starts_with("rate_limited")
+            || ban.reason.starts_with("ws_conn_limit");
+        if !is_rate_ban {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "IP 已被封禁", "code": "ip_blacklisted" })),
+            )
+                .into_response();
+        }
     }
     let Some(permit) = state.security.try_acquire_ws_slot(ip) else {
         state
@@ -2528,12 +2535,22 @@ async fn ws_handler(
 async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: WsIpPermit) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (tx, mut rx) = mpsc::channel::<WsOutFrame>(128);
+    // Dedicated high-priority heartbeat channel so WS relay backpressure can never drop/delay Pongs.
+    let (pong_tx, mut pong_rx) = mpsc::channel::<Vec<u8>>(32);
 
     let writer = tokio::spawn(async move {
         let mut ping_iv = tokio::time::interval(Duration::from_secs(35));
+        ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ping_iv.tick().await;
         loop {
             tokio::select! {
+                biased;
+                maybe_pong = pong_rx.recv() => {
+                    let Some(data) = maybe_pong else { break };
+                    if ws_tx.send(Message::Binary(data.into())).await.is_err() {
+                        break;
+                    }
+                }
                 maybe_frame = rx.recv() => {
                     let Some(frame) = maybe_frame else { break };
                     let data = match frame {
@@ -2561,6 +2578,10 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
     while let Ok(Some(Ok(frame))) =
         tokio::time::timeout(Duration::from_secs(90), ws_rx.next()).await
     {
+        // If writer already exited on TCP send error, tear down immediately instead of swallowing Pongs.
+        if tx.is_closed() || pong_tx.is_closed() {
+            break;
+        }
         let Message::Binary(bytes) = frame else {
             continue;
         };
@@ -2615,9 +2636,11 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
 
         match body {
             SignalBody::Ping(p) => {
-                let _ = tx.try_send(WsOutFrame::Signal(SignalEnvelope::wrap(SignalBody::Pong(
-                    Pong { ts_ms: p.ts_ms },
-                ))));
+                let bytes = SignalEnvelope::wrap(SignalBody::Pong(Pong { ts_ms: p.ts_ms }))
+                    .encode_to_vec();
+                if pong_tx.try_send(bytes).is_err() && pong_tx.is_closed() {
+                    break;
+                }
             }
             SignalBody::Pong(_) => {}
             SignalBody::RegisterHost(reg) => {

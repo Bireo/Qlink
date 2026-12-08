@@ -225,12 +225,32 @@ impl CreateVirtualDisplayReq {
     }
 
     pub fn validate_and_normalize(&mut self) -> Result<()> {
-        validate_mode_bounds(self.width, self.height, self.refresh_hz)?;
+        // `refresh_hz == 0` is a valid sentinel meaning "inherit Host physical primary monitor's high refresh rate".
+        let check_hz = if self.refresh_hz == 0 { 60 } else { self.refresh_hz };
+        validate_mode_bounds(self.width, self.height, check_hz)?;
         // Enforce even dimensions for NV12 / HEVC / H.264 hardware encoder compatibility.
         self.width &= !1;
         self.height &= !1;
         self.scale_pct = clamp_dpi_scale(self.scale_pct);
         Ok(())
+    }
+
+    /// Resolves `refresh_hz == 0` by inheriting the Host physical primary monitor's refresh rate
+    /// (clamped to `60..=240 Hz` and bounded by safe VRAM pixel throughput).
+    pub fn resolve_refresh_hz(&mut self, host_physical_hz: u32) {
+        if self.refresh_hz == 0 {
+            let mut target = host_physical_hz.clamp(60, MAX_REFRESH_HZ);
+            while target > 60 && validate_mode_bounds(self.width, self.height, target).is_err() {
+                target = match target {
+                    h if h > 165 => 165,
+                    h if h > 144 => 144,
+                    h if h > 120 => 120,
+                    h if h > 90 => 90,
+                    _ => 60,
+                };
+            }
+            self.refresh_hz = target;
+        }
     }
 }
 

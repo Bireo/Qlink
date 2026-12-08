@@ -693,22 +693,20 @@ private fun ScreenSubPage(
                     }
                     RemoteRowDivider()
                 }
-                RemoteNavRow("分辨率", valueText = curResText) { onPush(DrawerRoute.SCREEN_RESOLUTION) }
-                RemoteRowDivider()
-                RemoteNavRow("缩放", valueText = if (controller.selectedScalePct == 100) "(推荐 100%)" else "${controller.selectedScalePct}%") {
+                // Encoding scale FIRST (recommended): adapts stream size without touching Host physical resolution/Hz
+                RemoteNavRow("编码缩放", valueText = if (controller.selectedScalePct == 100) "推荐 100% · 保高刷" else "${controller.selectedScalePct}% · 不改物理屏") {
                     onPush(DrawerRoute.SCREEN_SCALE)
                 }
+                RemoteRowDivider()
+                RemoteNavRow("物理分辨率", valueText = curResText) { onPush(DrawerRoute.SCREEN_RESOLUTION) }
             }
 
             val ctx = androidx.compose.ui.platform.LocalContext.current
             val dm = ctx.resources.displayMetrics
             val devLong = maxOf(dm.widthPixels, dm.heightPixels)
             val devShort = minOf(dm.widthPixels, dm.heightPixels)
-            val devHz = runCatching {
-                if (android.os.Build.VERSION.SDK_INT >= 30) {
-                    ctx.display?.refreshRate?.toInt() ?: 60
-                } else 60
-            }.getOrDefault(60)
+            val hostPhysHz = controller.hostPhysicalRefreshHz()
+            val vddHzText = if (controller.vddRefreshHz <= 0) "继承主机 ${hostPhysHz}Hz" else "${controller.vddRefreshHz}Hz"
             val vddLabel = when {
                 controller.vddStatus == "active" && controller.vddSoloActive -> "虚拟超级屏 · 独占熄屏中"
                 controller.vddStatus == "active" -> "虚拟超级屏 · 运行中"
@@ -717,23 +715,47 @@ private fun ScreenSubPage(
             }
             RemoteSectionTitle(vddLabel)
             RemoteCardGroup {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { controller.createVirtualDisplay(devLong, devShort, devHz, solo = false) }
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("开启扩展虚拟超级屏", color = Color.White, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
-                        Text("按本机分辨率 (${devLong}×${devShort}@${devHz}Hz) 1:1 扩展无黑边", color = Color(0x99FFFFFF), fontSize = 11.5.sp)
+                Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)) {
+                    Text("超级屏刷新率（默认继承被控电脑高刷）", color = Color(0xCCFFFFFF), fontSize = 12.sp)
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                        listOf(0 to "跟随电脑", 60 to "60", 120 to "120", 144 to "144", 165 to "165", 240 to "240").forEach { (hz, lbl) ->
+                            val sel = controller.vddRefreshHz == hz
+                            Box(
+                                modifier = Modifier
+                                    .weight(if (hz == 0) 1.55f else 1f)
+                                    .height(30.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (sel) RemoteColors.PrimaryBlue else Color(0xFF282B33))
+                                    .clickable {
+                                        controller.vddRefreshHz = hz
+                                        controller.persist()
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(lbl, color = Color.White, fontSize = 11.5.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal)
+                            }
+                        }
                     }
                 }
                 RemoteRowDivider()
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { controller.createVirtualDisplay(devLong, devShort, devHz, solo = true) }
+                        .clickable { controller.createVirtualDisplay(devLong, devShort, controller.vddRefreshHz, solo = false) }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("开启扩展虚拟超级屏", color = Color.White, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
+                        Text("按本机分辨率 (${devLong}×${devShort} · $vddHzText) 1:1 扩展无黑边", color = Color(0x99FFFFFF), fontSize = 11.5.sp)
+                    }
+                }
+                RemoteRowDivider()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { controller.createVirtualDisplay(devLong, devShort, controller.vddRefreshHz, solo = true) }
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {

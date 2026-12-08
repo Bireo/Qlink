@@ -211,6 +211,9 @@ export default function App() {
   const [devicesLoaded, setDevicesLoaded] = useState(false);
   const [connectingId, setConnectingId] = useState<string | null>(null);
   const devicesSigRef = useRef<string>("");
+  const lastTokenRefreshAtRef = useRef<number>(0);
+  const hostStartInFlightRef = useRef<boolean>(false);
+  const refreshDevicesInFlightRef = useRef<boolean>(false);
   const localInfoSigRef = useRef<string>("");
 
   // Sidebar & collapsible groups
@@ -691,7 +694,14 @@ export default function App() {
     let refreshTimer: ReturnType<typeof setInterval> | null = null;
     let backoffMs = 3000;
 
-    async function trySilentRefresh(activeToken: string) {
+    async function trySilentRefresh(activeToken: string, force = false) {
+      // Guard against feedback loop: setToken() re-runs this effect, so skip rotation if
+      // already refreshed within the last 4 hours (unless driven by the 6h interval timer).
+      const nowMs = Date.now();
+      if (!force && nowMs - lastTokenRefreshAtRef.current < 4 * 3600 * 1000) {
+        return;
+      }
+      lastTokenRefreshAtRef.current = nowMs;
       try {
         const refreshed = await hubRefreshToken(prefs.hubHttp, activeToken);
         if (cancelled || !refreshed?.token || !refreshed?.user) return;
@@ -723,11 +733,14 @@ export default function App() {
         void native.saveAuthSession(token, res.user, prefs.hubHttp).catch(() => {});
         setUser(res.user);
         setAuthChecked(true);
-        void trySilentRefresh(token);
+        void trySilentRefresh(token, false);
       } catch (err: unknown) {
         if (cancelled) return;
         const status = (err as { status?: number })?.status;
-        if (status === 401 || status === 403) {
+        const code = (err as { code?: string })?.code || "";
+        // Only wipe credentials on genuine auth invalidation (401 without clock-skew code).
+        // Never wipe login on 403 (e.g. transient CGNAT IP rate-ban / proxy block)!
+        if (status === 401 && code !== "timestamp_expired") {
           localStorage.removeItem("qlink_token_v3");
           localStorage.removeItem("qlink_user_v3");
           void native.clearAuthSession().catch(() => {});
@@ -735,7 +748,7 @@ export default function App() {
           setUser(null);
           setAuthChecked(true);
         } else {
-          // Network/DNS not yet ready after Windows boot: preserve cached logged-in session and retry!
+          // Network/DNS/rate-limit not yet ready: preserve cached logged-in session and retry!
           setAuthChecked(true);
           const delay = backoffMs;
           backoffMs = Math.min(15000, Math.round(backoffMs * 1.6));
@@ -748,7 +761,7 @@ export default function App() {
     void verify();
     if (token) {
       refreshTimer = setInterval(() => {
-        if (!cancelled) void trySilentRefresh(token);
+        if (!cancelled) void trySilentRefresh(token, true);
       }, 6 * 3600 * 1000);
     }
     return () => {
@@ -768,10 +781,39 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  // Auto-bind this PC & start Host daemon on login
+  // Auto-start Host daemon independently of hubBindDevice so boot-time network hiccups never leave PC offline
+  useEffect(() => {
+    if (!user || !token || !localInfo || !prefs.allowHost) return;
+    if (localInfo.host_running || hostStartInFlightRef.current) return;
+    let active = true;
+    hostStartInFlightRef.current = true;
+    void (async () => {
+      try {
+        const latest = await native.getLocalDeviceInfo();
+        if (!active || latest.host_running) return;
+        await native.startHostDaemon(buildHostOpts(prefs, latest.assist_code));
+        if (!active) return;
+        await refreshLocalInfo();
+        pushNotice("本机被控服务已上线", "其他同账号设备或受邀伙伴现在可以连接本机", "success");
+      } catch (e: unknown) {
+        if (active) {
+          showToast(e instanceof Error ? e.message : "启动被控服务失败");
+        }
+      } finally {
+        hostStartInFlightRef.current = false;
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [user, token, localInfo?.device_id, localInfo?.host_running, prefs.hubHttp, prefs.allowHost]);
+
+  // Auto-bind this PC profile/metadata with automatic backoff retry on boot-time network delay
   useEffect(() => {
     if (!user || !token || !localInfo) return;
     let active = true;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let bindBackoffMs = 3000;
     async function syncSelf() {
       try {
         const hw = localProfile
@@ -793,26 +835,29 @@ export default function App() {
           hardware: hw,
           installed_apps: localInstalledApps.length > 0 ? localInstalledApps : undefined,
         });
-        if (prefs.allowHost && !localInfo!.host_running && active) {
-          await native.startHostDaemon(buildHostOpts(prefs, localInfo!.assist_code));
-          await refreshLocalInfo();
-          pushNotice("本机被控服务已上线", "其他同账号设备或受邀伙伴现在可以连接本机", "success");
-        }
       } catch (e: unknown) {
         if (active) {
-          showToast(e instanceof Error ? e.message : "设备同步失败");
+          showToast(e instanceof Error ? e.message : "设备同步失败，将自动重试");
+          const delay = bindBackoffMs;
+          bindBackoffMs = Math.min(20000, Math.round(bindBackoffMs * 1.8));
+          retryTimer = setTimeout(() => {
+            if (active) void syncSelf();
+          }, delay);
         }
       }
     }
     void syncSelf();
     return () => {
       active = false;
+      if (retryTimer) clearTimeout(retryTimer);
     };
   }, [user, token, localInfo?.device_id, prefs.hubHttp, prefs.allowHost, localProfile, localInstalledApps]);
 
   const refreshDevices = useCallback(
     async (withSpin = false) => {
       if (!token || !user) return;
+      if (!withSpin && refreshDevicesInFlightRef.current) return;
+      refreshDevicesInFlightRef.current = true;
       if (withSpin) setRefreshing(true);
       try {
         const res = await hubListMyDevices(prefs.hubHttp, token);
@@ -829,6 +874,7 @@ export default function App() {
       } catch {
         // silent poll
       } finally {
+        refreshDevicesInFlightRef.current = false;
         if (withSpin) setTimeout(() => setRefreshing(false), 380);
       }
     },

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write as _};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
@@ -154,7 +154,10 @@ struct AppState {
     identity_path: PathBuf,
     local_short_id: Mutex<String>,
     assist_code: Mutex<String>,
-    host_proc: Mutex<Option<Child>>,
+    host_proc: Arc<Mutex<Option<Child>>>,
+    host_desired: Arc<AtomicBool>,
+    host_gen: Arc<AtomicU64>,
+    host_last_opts: Arc<Mutex<Option<HostLaunchOptions>>>,
     incoming_sessions: Arc<Mutex<Vec<IncomingHostSession>>>,
     hub_proc: Mutex<Option<Child>>,
     viewer_procs: Mutex<std::collections::HashMap<String, Child>>,
@@ -261,7 +264,7 @@ fn security_devtool_triggered(app: AppHandle, reason: String) {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct HostLaunchOptions {
     hub_ws_url: String,
     assist_code: Option<String>,
@@ -2235,11 +2238,18 @@ fn stop_local_hub(state: State<'_, AppState>) {
     kill_child(&state.hub_proc);
 }
 
-#[tauri::command]
-fn start_host_daemon(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    opts: HostLaunchOptions,
+fn spawn_host_child_supervised(
+    app: &AppHandle,
+    identity_path: &PathBuf,
+    fallback_assist_code: &str,
+    host_proc: &Arc<Mutex<Option<Child>>>,
+    host_desired: &Arc<AtomicBool>,
+    host_gen: &Arc<AtomicU64>,
+    host_last_opts: &Arc<Mutex<Option<HostLaunchOptions>>>,
+    incoming_sessions: &Arc<Mutex<Vec<IncomingHostSession>>>,
+    opts: &HostLaunchOptions,
+    my_gen: u64,
+    restart_attempt: u32,
 ) -> Result<(), String> {
     let ws_url = validate_ws_url(&opts.hub_ws_url)?;
     let assist_code = validate_optional_assist_code(&opts.assist_code)?;
@@ -2248,14 +2258,14 @@ fn start_host_daemon(
         Some(raw) if !raw.trim().is_empty() => Some(ensure_safe_user_folder(raw)?),
         _ => None,
     };
-    kill_child(&state.host_proc);
+    kill_child(host_proc);
 
-    let bin = resolve_companion_bin(&app, "qlink-host-win")?;
+    let bin = resolve_companion_bin(app, "qlink-host-win")?;
     let mut cmd = hidden_cmd(&bin);
     cmd.arg("--hub-url")
         .arg(ws_url)
         .arg("--identity")
-        .arg(&state.identity_path)
+        .arg(identity_path)
         .arg("--fps")
         .arg(opts.fps.clamp(5, 144).to_string())
         .arg("--bitrate-kbps")
@@ -2263,12 +2273,8 @@ fn start_host_daemon(
 
     if let Some(code) = assist_code {
         cmd.arg("--assist-code").arg(code);
-    } else {
-        // Security: never leave Host open without an assist code
-        let fallback_code = lock_unpoisoned(&state.assist_code).clone();
-        if !fallback_code.is_empty() {
-            cmd.arg("--assist-code").arg(fallback_code);
-        }
+    } else if !fallback_assist_code.is_empty() {
+        cmd.arg("--assist-code").arg(fallback_assist_code);
     }
     if opts.auto_quality == Some(false) {
         cmd.arg("--no-auto-quality");
@@ -2337,11 +2343,18 @@ fn start_host_daemon(
         .spawn()
         .map_err(|e| format!("启动本机被控核心失败: {e}"))?;
     assign_child_to_kill_job(&child);
-    lock_unpoisoned(&state.incoming_sessions).clear();
+    lock_unpoisoned(incoming_sessions).clear();
     let _ = app.emit("host-incoming-sessions", Vec::<IncomingHostSession>::new());
+    let spawned_at = Instant::now();
     if let Some(stdout) = child.stdout.take() {
-        let sessions_arc = state.incoming_sessions.clone();
+        let sessions_arc = incoming_sessions.clone();
         let app_clone = app.clone();
+        let id_path = identity_path.clone();
+        let fallback_code = fallback_assist_code.to_string();
+        let hp_arc = host_proc.clone();
+        let desired_arc = host_desired.clone();
+        let gen_arc = host_gen.clone();
+        let opts_arc = host_last_opts.clone();
         std::thread::Builder::new()
             .name("qlink-host-stdout".into())
             .spawn(move || {
@@ -2362,15 +2375,80 @@ fn start_host_daemon(
                 }
                 lock_unpoisoned(&sessions_arc).clear();
                 let _ = app_clone.emit("host-incoming-sessions", Vec::<IncomingHostSession>::new());
+
+                // Automatic watchdog: if qlink-host-win.exe crashed or exited unexpectedly while
+                // still desired (and not superseded by a newer start/stop), respawn with backoff!
+                if !desired_arc.load(Ordering::Acquire) || gen_arc.load(Ordering::Acquire) != my_gen {
+                    return;
+                }
+                let next_attempt = if spawned_at.elapsed() >= Duration::from_secs(30) {
+                    0
+                } else {
+                    restart_attempt.saturating_add(1)
+                };
+                let backoff_ms: u64 = match next_attempt {
+                    0 => 1_500,
+                    1 => 3_000,
+                    2 => 6_000,
+                    _ => 15_000,
+                };
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                if !desired_arc.load(Ordering::Acquire) || gen_arc.load(Ordering::Acquire) != my_gen {
+                    return;
+                }
+                let Some(saved_opts) = lock_unpoisoned(&opts_arc).clone() else {
+                    return;
+                };
+                let new_gen = gen_arc.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                let _ = spawn_host_child_supervised(
+                    &app_clone,
+                    &id_path,
+                    &fallback_code,
+                    &hp_arc,
+                    &desired_arc,
+                    &gen_arc,
+                    &opts_arc,
+                    &sessions_arc,
+                    &saved_opts,
+                    new_gen,
+                    next_attempt,
+                );
             })
             .ok();
     }
-    *lock_unpoisoned(&state.host_proc) = Some(child);
+    *lock_unpoisoned(host_proc) = Some(child);
     Ok(())
 }
 
 #[tauri::command]
+fn start_host_daemon(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    opts: HostLaunchOptions,
+) -> Result<(), String> {
+    state.host_desired.store(true, Ordering::Release);
+    *lock_unpoisoned(&state.host_last_opts) = Some(opts.clone());
+    let my_gen = state.host_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let fallback_code = lock_unpoisoned(&state.assist_code).clone();
+    spawn_host_child_supervised(
+        &app,
+        &state.identity_path,
+        &fallback_code,
+        &state.host_proc,
+        &state.host_desired,
+        &state.host_gen,
+        &state.host_last_opts,
+        &state.incoming_sessions,
+        &opts,
+        my_gen,
+        0,
+    )
+}
+
+#[tauri::command]
 fn stop_host_daemon(app: AppHandle, state: State<'_, AppState>) {
+    state.host_desired.store(false, Ordering::Release);
+    state.host_gen.fetch_add(1, Ordering::AcqRel);
     kill_child(&state.host_proc);
     lock_unpoisoned(&state.incoming_sessions).clear();
     let _ = app.emit("host-incoming-sessions", Vec::<IncomingHostSession>::new());
@@ -4155,6 +4233,8 @@ fn commit_and_launch_update(
     }
 
     // Stop helper daemons & viewer windows so unified installer can overwrite cleanly without file locks
+    state.host_desired.store(false, Ordering::Release);
+    state.host_gen.fetch_add(1, Ordering::AcqRel);
     kill_child(&state.host_proc);
     kill_child(&state.hub_proc);
     {
@@ -4320,7 +4400,10 @@ pub fn run() {
         identity_path,
         local_short_id: Mutex::new(String::new()),
         assist_code: Mutex::new(assist_code),
-        host_proc: Mutex::new(None),
+        host_proc: Arc::new(Mutex::new(None)),
+        host_desired: Arc::new(AtomicBool::new(false)),
+        host_gen: Arc::new(AtomicU64::new(0)),
+        host_last_opts: Arc::new(Mutex::new(None)),
         incoming_sessions: Arc::new(Mutex::new(Vec::new())),
         hub_proc: Mutex::new(None),
         viewer_procs: Mutex::new(std::collections::HashMap::new()),
@@ -4464,6 +4547,8 @@ pub fn run() {
         if let RunEvent::Exit = event {
             apply_windows_prevent_sleep(false);
             let st = app_handle.state::<AppState>();
+            st.host_desired.store(false, Ordering::Release);
+            st.host_gen.fetch_add(1, Ordering::AcqRel);
             kill_child(&st.host_proc);
             kill_child(&st.hub_proc);
             let mut procs = lock_unpoisoned(&st.viewer_procs);

@@ -371,7 +371,13 @@ impl NvencEncoder {
         enc_config.rcParams.maxBitRate = max_bps;
         enc_config.rcParams.vbvBufferSize = vbv_buf;
         enc_config.rcParams.vbvInitialDelay = vbv_buf;
-        enc_config.rcParams.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
+        // Use zero-pass ULL single-pass encoding for high-FPS (>=90fps) or LAN high-bitrate
+        // (>=25 Mbps) streams to shave ~1-2ms off every frame toward single-digit LAN latency.
+        enc_config.rcParams.multiPass = if fps >= 90 || opts.bitrate_kbps >= 25_000 {
+            NV_ENC_MULTI_PASS_DISABLED
+        } else {
+            NV_ENC_TWO_PASS_QUARTER_RESOLUTION
+        };
         enc_config.rcParams.set_zero_reorder_delay(true);
         enc_config.rcParams.set_spatial_aq(opts.enable_spatial_aq, 6);
         enc_config.rcParams.set_qp_bounds(10, 34);

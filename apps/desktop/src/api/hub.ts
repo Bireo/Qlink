@@ -387,8 +387,15 @@ async function apiFetch<T>(
     headers["Authorization"] = `Bearer ${token}`;
   }
   let resp: Response;
+  const ac = !opts.signal && typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timeoutId = ac ? setTimeout(() => ac.abort(), 12_000) : null;
   try {
-    resp = await fetch(`${base}${path}`, { ...opts, method, headers });
+    resp = await fetch(`${base}${path}`, {
+      ...opts,
+      method,
+      headers,
+      signal: opts.signal ?? ac?.signal,
+    });
   } catch (err) {
     devRecord(
       "ERROR",
@@ -400,6 +407,8 @@ async function apiFetch<T>(
       traceId
     );
     throw err;
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
   }
   const data = await resp.json().catch(() => ({}));
 

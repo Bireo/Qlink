@@ -122,12 +122,12 @@ const QUALITY_INTENTS = [
   { id: "power_save", label: "省电模式", sub: "低功耗" },
 ] as const;
 
-// Aligned 1:1 with iOS/Android mobile presets — strictly controls quality/bitrate ONLY, NEVER modifies FPS!
+// Aligned 1:1 with iOS/Android mobile presets & Host QP/4K thresholds (18M UHD QP10, 28M Original 4K/QP8)
 const QUALITY_PRESETS = [
-  { id: "auto", label: "自动", sub: "--", autoQuality: true, bitrateKbps: 8000 },
-  { id: "hd", label: "高清", sub: "8M", autoQuality: false, bitrateKbps: 8000 },
-  { id: "uhd", label: "超清", sub: "14M", autoQuality: false, bitrateKbps: 14000 },
-  { id: "original", label: "原画", sub: "30M", autoQuality: false, bitrateKbps: 30000 },
+  { id: "auto", label: "自动", sub: "智能", autoQuality: true, bitrateKbps: 12000 },
+  { id: "hd", label: "高清", sub: "12M", autoQuality: false, bitrateKbps: 12000 },
+  { id: "uhd", label: "超清", sub: "22M", autoQuality: false, bitrateKbps: 22000 },
+  { id: "original", label: "原画", sub: "35M", autoQuality: false, bitrateKbps: 35000 },
 ] as const;
 
 const FPS_OPTIONS = [30, 60, 90, 120, 144] as const;

@@ -370,6 +370,7 @@ async fn main() -> Result<()> {
     let av_audio_pts_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let av_audio_wall_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let av_clock_origin = std::sync::Arc::new(qlink_media::av_sync::SessionClock::new());
+    let is_lan_route_live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     // Session-scoped Relay-Assisted P2P flag: starts false (always auto-resets on exit),
     // toggled live in Quality drawer. CLI `--force-relay` stays pure-relay unless toggled in UI.
@@ -399,10 +400,20 @@ async fn main() -> Result<()> {
         0u8
     } else if init_bitrate <= 6_000 {
         1u8
-    } else if init_bitrate >= 26_000 {
-        3u8
-    } else {
+    } else if init_bitrate <= 16_000 {
         2u8
+    } else if init_bitrate <= 27_000 {
+        3u8
+    } else if init_bitrate <= 40_000 {
+        4u8
+    } else {
+        5u8
+    };
+    let cli_intent_mode = match args.quality_intent.trim().to_ascii_lowercase().as_str() {
+        "office_text" => Some(qlink_proto::control::QualityIntentMode::OfficeText),
+        "gaming" => Some(qlink_proto::control::QualityIntentMode::Gaming),
+        "power_save" => Some(qlink_proto::control::QualityIntentMode::PowerSave),
+        _ => None,
     };
     let mut target_fps_sel = init_fps;
     let mut true_color_444 = false;
@@ -602,6 +613,7 @@ async fn main() -> Result<()> {
     let av_audio_pts_for_dec = av_audio_pts_us.clone();
     let av_audio_wall_for_dec = av_audio_wall_us.clone();
     let av_clock_for_dec = av_clock_origin.clone();
+    let is_lan_for_dec = is_lan_route_live.clone();
     #[cfg(windows)]
     let gui_for_dec = gui.clone();
     #[cfg(windows)]
@@ -855,7 +867,11 @@ async fn main() -> Result<()> {
                         // heavy presentation when lagging >45ms and a newer frame is already waiting.
                         let a_pts = av_audio_pts_for_dec.load(std::sync::atomic::Ordering::Relaxed);
                         let a_wall = av_audio_wall_for_dec.load(std::sync::atomic::Ordering::Relaxed);
-                        if a_pts > 0 && a_wall > 0 && last_video_pts_us > 0 {
+                        if !is_lan_for_dec.load(std::sync::atomic::Ordering::Relaxed)
+                            && a_pts > 0
+                            && a_wall > 0
+                            && last_video_pts_us > 0
+                        {
                             let now_wall = av_clock_for_dec.now_us();
                             let est_audio_us = a_pts.saturating_add(now_wall.saturating_sub(a_wall).min(80_000));
                             match qlink_media::av_sync::evaluate_av_sync(last_video_pts_us, est_audio_us) {
@@ -962,6 +978,10 @@ async fn main() -> Result<()> {
     };
 
     let is_relay_only = session.path.route.is_relay();
+    is_lan_route_live.store(
+        session.path.route.is_lan(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let route_label = if relay_assist_session && !is_relay_only {
         format!("{} (中转辅助)", session.path.route.label())
     } else {
@@ -1300,51 +1320,84 @@ async fn main() -> Result<()> {
                     let mut drift_resampler = qlink_media::av_sync::DriftAdaptiveResampler::new();
                     let mut resampled_buf = Vec::<i16>::with_capacity(2048);
                     let mut sync_anchor: Option<(u64, u64)> = None;
-                    while let Some(pkt) = audio_rx.blocking_recv() {
-                        let now = std::time::Instant::now();
-                        let playable = audio_rx_dec.push_packet(
-                            pkt.kind,
-                            pkt.seq,
-                            pkt.timestamp_48k,
-                            &pkt.payload,
-                            now,
-                        );
-                        drift_resampler.update_from_buffer_error_ms(audio_rx_dec.buffer_error_ms());
-                        if muted_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                            continue;
-                        }
-                        for chunk in playable {
-                            drift_resampler.process_stereo(&chunk, &mut resampled_buf);
-                            let _ = player.write_samples(&resampled_buf);
-                            if let Some(ref d) = dsp_for_play {
-                                let aec_n = qlink_media::audio_dsp::DSP_FRAME_SAMPLES_48K;
-                                for slice in resampled_buf.chunks_exact(aec_n * 2) {
-                                    let mono: Vec<i16> = slice
-                                        .chunks_exact(2)
-                                        .map(|lr| ((i32::from(lr[0]) + i32::from(lr[1])) / 2) as i16)
-                                        .collect();
-                                    let _ = d.try_feed_render_ref(mono);
+                    let mut last_ts_48k: u32 = 0;
+                    let Ok(rt_aud) = tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .build()
+                    else {
+                        return;
+                    };
+                    rt_aud.block_on(async move {
+                        let mut drain_tick =
+                            tokio::time::interval(std::time::Duration::from_millis(20));
+                        drain_tick
+                            .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        loop {
+                            let (playable, pkt_ts) = tokio::select! {
+                                maybe = audio_rx.recv() => {
+                                    let Some(pkt) = maybe else { break; };
+                                    last_ts_48k = pkt.timestamp_48k;
+                                    let now = std::time::Instant::now();
+                                    let frames = audio_rx_dec.push_packet(
+                                        pkt.kind,
+                                        pkt.seq,
+                                        pkt.timestamp_48k,
+                                        &pkt.payload,
+                                        now,
+                                    );
+                                    (frames, pkt.timestamp_48k)
+                                }
+                                _ = drain_tick.tick(), if audio_rx_dec.buffered() > 0 => {
+                                    let frames = audio_rx_dec.drain_ready(std::time::Instant::now());
+                                    (frames, last_ts_48k)
+                                }
+                            };
+                            if muted_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                                continue;
+                            }
+                            // Measure TRUE WASAPI render ring occupancy against the ~45ms target
+                            // cushion (instead of `OrderedAudioReceiver::buffer_error_ms()` which
+                            // is permanently negative after draining in-order frames and previously
+                            // pegged the resampler at -500 ppm!).
+                            if !playable.is_empty() {
+                                let render_buf_ms = player.buffered_ms();
+                                if render_buf_ms > 5.0 {
+                                    drift_resampler.update_from_buffer_error_ms(render_buf_ms - 45.0);
                                 }
                             }
-                            let wall_us = av_clk_play.now_us();
-                            let media_us = qlink_media::av_sync::SessionClock::samples_48k_to_us(
-                                u64::from(pkt.timestamp_48k),
-                            );
-                            let (wall0, media0) = *sync_anchor.get_or_insert((wall_us, media_us));
-                            let rel_audio_us = media_us.saturating_sub(media0);
-                            av_pts_pub.store(rel_audio_us, std::sync::atomic::Ordering::Relaxed);
-                            av_wall_pub.store(wall_us, std::sync::atomic::Ordering::Relaxed);
-                            if matches!(
-                                qlink_media::av_sync::evaluate_av_sync(
-                                    wall_us.saturating_sub(wall0),
-                                    rel_audio_us
-                                ),
-                                qlink_media::av_sync::AvSyncAction::ResyncClock
-                            ) {
-                                sync_anchor = Some((wall_us, media_us));
+                            for chunk in playable {
+                                drift_resampler.process_stereo(&chunk, &mut resampled_buf);
+                                let _ = player.write_samples(&resampled_buf);
+                                if let Some(ref d) = dsp_for_play {
+                                    let aec_n = qlink_media::audio_dsp::DSP_FRAME_SAMPLES_48K;
+                                    for slice in resampled_buf.chunks_exact(aec_n * 2) {
+                                        let mono: Vec<i16> = slice
+                                            .chunks_exact(2)
+                                            .map(|lr| ((i32::from(lr[0]) + i32::from(lr[1])) / 2) as i16)
+                                            .collect();
+                                        let _ = d.try_feed_render_ref(mono);
+                                    }
+                                }
+                                let wall_us = av_clk_play.now_us();
+                                let media_us = qlink_media::av_sync::SessionClock::samples_48k_to_us(
+                                    u64::from(pkt_ts),
+                                );
+                                let (wall0, media0) = *sync_anchor.get_or_insert((wall_us, media_us));
+                                let rel_audio_us = media_us.saturating_sub(media0);
+                                av_pts_pub.store(rel_audio_us, std::sync::atomic::Ordering::Relaxed);
+                                av_wall_pub.store(wall_us, std::sync::atomic::Ordering::Relaxed);
+                                if matches!(
+                                    qlink_media::av_sync::evaluate_av_sync(
+                                        wall_us.saturating_sub(wall0),
+                                        rel_audio_us
+                                    ),
+                                    qlink_media::av_sync::AvSyncAction::ResyncClock
+                                ) {
+                                    sync_anchor = Some((wall_us, media_us));
+                                }
                             }
                         }
-                    }
+                    });
                 }
                 #[cfg(not(windows))]
                 let _ = (&mut audio_rx, muted_flag, dsp_for_play);
@@ -1467,8 +1520,8 @@ async fn main() -> Result<()> {
     };
 
     /// Unified PC-to-PC quality/FPS/scale/chroma control dispatch.
-    /// Sends ONE coherent `QualityIntent` (without silently forcing `PowerSave` 30fps or `OfficeText` 60fps
-    /// clamps on Smooth/HD presets!) plus legacy `HostCommand` fallback for older Hosts.
+    /// Sends ONE authoritative `QualityIntent` so 4:4:4 bitrate boost and UHD/Original QP tiers
+    /// (18M->QP10, 28M->4K/QP8) take effect cleanly without Gaming QP14 clamping or double-message clobber!
     async fn send_viewer_quality(
         sess: &ViewerSession,
         quality_idx: u8,
@@ -1476,36 +1529,27 @@ async fn main() -> Result<()> {
         init_bitrate: u32,
         true_color_444: bool,
         scale_pct: u32,
+        cli_intent: Option<qlink_proto::control::QualityIntentMode>,
     ) {
         let (auto_i, br) = match quality_idx {
             1 => (0, 5_000),
-            2 => (0, 16_000),
-            3 => (0, init_bitrate.max(32_000)),
-            4 => (0, 45_000),
+            2 => (0, 12_000),
+            3 => (0, 22_000),
+            4 => (0, init_bitrate.max(35_000)),
+            5 => (0, 45_000),
             _ => (1, init_bitrate),
         };
         let sc = scale_pct.clamp(50, 100);
-        let chroma = if true_color_444 { "444" } else { "420" };
-        let quality_arg = format!(
-            "quality:auto={},fps={},bitrate={},chroma={},scale={}",
-            auto_i, target_fps, br, chroma, sc
-        );
-        let _ = sess
-            .send_control(ControlPayload::HostCommand(qlink_proto::control::HostCommand {
-                action: qlink_proto::control::HostActionKind::Unspecified as i32,
-                enabled: true,
-                arg: quality_arg,
-            }))
-            .await;
-        // NEVER map Smooth/HD to PowerSave (30fps clamp) or OfficeText (60fps clamp) so explicit
-        // 90/120/144 FPS selections ALWAYS take effect immediately!
-        let intent_mode = match std::env::var("QLINK_QUALITY_INTENT").ok().as_deref() {
-            Some("office_text") => qlink_proto::control::QualityIntentMode::OfficeText,
-            Some("gaming") => qlink_proto::control::QualityIntentMode::Gaming,
-            Some("power_save") => qlink_proto::control::QualityIntentMode::PowerSave,
-            _ if quality_idx >= 3 || target_fps > 60 => qlink_proto::control::QualityIntentMode::Gaming,
-            _ => qlink_proto::control::QualityIntentMode::Auto,
-        };
+        // Honor explicit user intent (CLI --quality-intent or env); default to Auto so UHD (22M)
+        // and Original (35M/45M) unlock sharper min_qp=10/8 instead of being forced into Gaming QP14!
+        let intent_mode = cli_intent.unwrap_or_else(|| {
+            match std::env::var("QLINK_QUALITY_INTENT").ok().as_deref() {
+                Some("office_text") => qlink_proto::control::QualityIntentMode::OfficeText,
+                Some("gaming") => qlink_proto::control::QualityIntentMode::Gaming,
+                Some("power_save") => qlink_proto::control::QualityIntentMode::PowerSave,
+                _ => qlink_proto::control::QualityIntentMode::Auto,
+            }
+        });
         let _ = sess
             .send_control(ControlPayload::QualityIntent(
                 qlink_proto::control::QualityIntent {
@@ -1528,6 +1572,7 @@ async fn main() -> Result<()> {
         init_bitrate: u32,
         true_color_444: bool,
         scale_pct: u32,
+        cli_intent: Option<qlink_proto::control::QualityIntentMode>,
         privacy_active: bool,
         privacy_wallpaper: &str,
         host_muted: bool,
@@ -1540,7 +1585,7 @@ async fn main() -> Result<()> {
                 arg: String::new(),
             }))
             .await;
-        send_viewer_quality(sess, quality_idx, target_fps, init_bitrate, true_color_444, scale_pct).await;
+        send_viewer_quality(sess, quality_idx, target_fps, init_bitrate, true_color_444, scale_pct, cli_intent).await;
         if privacy_active {
             let _ = sess
                 .send_control(ControlPayload::HostCommand(qlink_proto::control::HostCommand {
@@ -2081,14 +2126,16 @@ async fn main() -> Result<()> {
                     ViewerShortcutAction::SetQualityAuto
                     | ViewerShortcutAction::SetQualitySmooth
                     | ViewerShortcutAction::SetQualityHd
+                    | ViewerShortcutAction::SetQualityUhd
                     | ViewerShortcutAction::SetQualityOriginal
                     | ViewerShortcutAction::SetQuality4k => {
                         let (idx, default_scale, label) = match act {
                             ViewerShortcutAction::SetQualityAuto => (0, 100, "自动"),
                             ViewerShortcutAction::SetQualitySmooth => (1, 75, "流畅 5M"),
-                            ViewerShortcutAction::SetQualityHd => (2, 100, "高清 16M"),
-                            ViewerShortcutAction::SetQualityOriginal => (3, 100, "原画 32M"),
-                            _ => (4, 100, "4K 45M"),
+                            ViewerShortcutAction::SetQualityHd => (2, 100, "高清 12M"),
+                            ViewerShortcutAction::SetQualityUhd => (3, 100, "超清 22M"),
+                            ViewerShortcutAction::SetQualityOriginal => (4, 100, "原画 35M"),
+                            _ => (5, 100, "4K 45M"),
                         };
                         quality_idx = idx;
                         scale_pct_sel = default_scale;
@@ -2099,6 +2146,7 @@ async fn main() -> Result<()> {
                             init_bitrate,
                             true_color_444,
                             scale_pct_sel,
+                            cli_intent_mode,
                         )
                         .await;
                         #[cfg(windows)]
@@ -2125,6 +2173,7 @@ async fn main() -> Result<()> {
                             init_bitrate,
                             true_color_444,
                             scale_pct_sel,
+                            cli_intent_mode,
                         )
                         .await;
                         #[cfg(windows)]
@@ -2147,6 +2196,7 @@ async fn main() -> Result<()> {
                             init_bitrate,
                             true_color_444,
                             scale_pct_sel,
+                            cli_intent_mode,
                         )
                         .await;
                         #[cfg(windows)]
@@ -2189,6 +2239,7 @@ async fn main() -> Result<()> {
                             init_bitrate,
                             true_color_444,
                             scale_pct_sel,
+                            cli_intent_mode,
                         )
                         .await;
                         #[cfg(windows)]
@@ -2514,6 +2565,7 @@ async fn main() -> Result<()> {
                                 init_bitrate,
                                 true_color_444,
                                 scale_pct_sel,
+                                cli_intent_mode,
                                 host_privacy_active,
                                 &host_privacy_wallpaper,
                                 host_muted_active,

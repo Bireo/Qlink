@@ -72,11 +72,30 @@ impl HostPeerCloseHandle {
     }
 }
 
+fn route_to_u8(r: RouteKind) -> u8 {
+    match r {
+        RouteKind::LanDirect => 0,
+        RouteKind::Ipv6Direct => 1,
+        RouteKind::Ipv4P2p => 2,
+        RouteKind::RelayBackup => 3,
+    }
+}
+
+fn route_from_u8(v: u8) -> RouteKind {
+    match v {
+        0 => RouteKind::LanDirect,
+        1 => RouteKind::Ipv6Direct,
+        2 => RouteKind::Ipv4P2p,
+        _ => RouteKind::RelayBackup,
+    }
+}
+
 pub struct HostPeer {
     pub session_id: String,
     pub viewer_device_id: String,
     pub same_account: bool,
     pub path: WonPath,
+    live_route: Arc<std::sync::atomic::AtomicU8>,
     pub conn: quinn::Connection,
     _endpoint: quinn::Endpoint,
     _mux: MuxHandle,
@@ -206,7 +225,7 @@ impl HostAudioSender {
 pub struct HostVideoSender {
     conn: quinn::Connection,
     fec_ratio: Arc<Mutex<f32>>,
-    route: RouteKind,
+    live_route: Arc<std::sync::atomic::AtomicU8>,
     hotspot_link: bool,
     pacing_bitrate_kbps: Arc<AtomicU32>,
     pacing_fps: Arc<AtomicU32>,
@@ -243,8 +262,12 @@ impl HostVideoSender {
         self.conn.rtt().as_secs_f64() * 1000.0
     }
 
+    pub fn current_route(&self) -> RouteKind {
+        route_from_u8(self.live_route.load(AtomicOrdering::Acquire))
+    }
+
     pub fn is_lan(&self) -> bool {
-        self.route == RouteKind::LanDirect
+        self.current_route() == RouteKind::LanDirect
     }
 
     /// Bytes queued in the QUIC datagram send buffer beyond which delta frames are dropped whole
@@ -256,7 +279,14 @@ impl HostVideoSender {
         let kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
         let fps = self.pacing_fps.load(AtomicOrdering::Relaxed);
         let last_idr = self.last_idr_state.lock().ok().and_then(|g| *g);
-        compute_backlog_limit(self.route, self.hotspot_link, kbps, fps, last_idr, Instant::now())
+        compute_backlog_limit(
+            self.current_route(),
+            self.hotspot_link,
+            kbps,
+            fps,
+            last_idr,
+            Instant::now(),
+        )
     }
 
     /// Returns `Ok(0)` when the frame was skipped (send backlog or PMTU dip); caller must force an IDR.
@@ -276,11 +306,12 @@ impl HostVideoSender {
         if self.conn.close_reason().is_some() {
             return Err(anyhow!("QUIC connection closed"));
         }
+        let route = self.current_route();
         let queued = self.queued_bytes();
         let limit = self.backlog_limit();
         // Gate both delta frames and runaway IDR floods, while keeping keyframe headroom well
         // above 48 KiB (160-384 KiB on P2P) so 1080p/1440p recovery IDRs never permanently deadlock!
-        let keyframe_limit = compute_keyframe_backlog_limit(self.route, self.hotspot_link, limit);
+        let keyframe_limit = compute_keyframe_backlog_limit(route, self.hotspot_link, limit);
         if (!meta.keyframe && queued > limit) || (meta.keyframe && queued > keyframe_limit) {
             qlink_media::metrics::emit_decision_trace(
                 qlink_media::metrics::ControllerSource::BacklogGate,
@@ -303,7 +334,7 @@ impl HostVideoSender {
         }
         let base_ratio = *self.fec_ratio.lock().unwrap_or_else(|e| e.into_inner());
         let ratio = if meta.keyframe {
-            if self.route == RouteKind::LanDirect && base_ratio < 0.01 {
+            if route == RouteKind::LanDirect && base_ratio < 0.01 {
                 // Clean LAN: lightweight 8% IDR FEC cuts keyframe encode & transmit time by ~3-5ms
                 0.08
             } else {
@@ -332,8 +363,8 @@ impl HostVideoSender {
         // On non-LAN P2P links, always route the first 2.5s through MicroPacer with a smooth
         // ramp-up cap (3.5 Mbps -> target bitrate) so initial IDR + FEC frames never flood
         // home-router / 5G uplink buffers into a 1000ms+ startup latency spike!
-        let is_relay = self.route == RouteKind::RelayBackup;
-        let startup_pacing = self.route != RouteKind::LanDirect && elapsed_ms < 800;
+        let is_relay = route == RouteKind::RelayBackup;
+        let startup_pacing = route != RouteKind::LanDirect && elapsed_ms < 800;
         // Fast zero-sleep path (M4 + Burst-4 Bypass):
         // - LAN direct up to 36 shards (~45 KiB); larger 2K/4K LAN IDRs use 1.5-4.0ms light pacer
         //   dispersion to eliminate Wi-Fi / consumer-switch microburst tail drops!
@@ -341,7 +372,7 @@ impl HostVideoSender {
         // - Any non-relay P2P tiny P-frame (<= 4 shards, ~4-5 KiB) bypasses MicroPacer sleep when
         //   the queue is empty, shaving 4-10ms of thread-wakeup & pacing jitter off normal frames!
         let low_rtt_direct = self.pacer.is_queue_empty()
-            && ((self.route == RouteKind::LanDirect
+            && ((route == RouteKind::LanDirect
                 && count <= qlink_media::pacer::LAN_DIRECT_BURST_SHARDS)
                 || (!is_relay
                     && !startup_pacing
@@ -385,7 +416,7 @@ impl HostVideoSender {
                 shards,
                 wire_kbps,
                 rtt_ms,
-                self.route == RouteKind::LanDirect,
+                route == RouteKind::LanDirect,
                 is_relay,
             ) == qlink_media::pacer::EnqueueOutcome::DroppedOverflow
             {
@@ -420,7 +451,7 @@ impl HostPeer {
         HostVideoSender {
             conn: self.conn.clone(),
             fec_ratio: self.fec_ratio.clone(),
-            route: self.path.route,
+            live_route: self.live_route.clone(),
             hotspot_link: self.path.hotspot_link,
             pacing_bitrate_kbps: self.pacing_bitrate_kbps.clone(),
             pacing_fps: self.pacing_fps.clone(),
@@ -429,6 +460,10 @@ impl HostPeer {
             pacer: self.pacer.clone(),
             max_shard_payload: self.max_shard_payload.clone(),
         }
+    }
+
+    pub fn current_route(&self) -> RouteKind {
+        route_from_u8(self.live_route.load(AtomicOrdering::Acquire))
     }
 
     pub fn mux_handle(&self) -> MuxHandle {
@@ -454,7 +489,7 @@ impl HostPeer {
     }
 
     pub fn is_lan(&self) -> bool {
-        self.path.route == RouteKind::LanDirect
+        self.current_route() == RouteKind::LanDirect
     }
 
     /// Returns the shared live 16-bit capability mask enforced by this peer's datagram receiver.
@@ -718,7 +753,7 @@ impl HostPeer {
         ceiling_fps: u32,
         is_auto: bool,
     ) -> GovernorDecision {
-        let route = self.path.route;
+        let route = self.current_route();
         let effective_ceiling = if is_auto {
             let route_ceiling = auto_ceiling_for(
                 route == RouteKind::LanDirect,
@@ -800,14 +835,36 @@ pub async fn run_host_agent(
     cfg: HostAgentConfig,
     peer_tx: mpsc::Sender<HostPeer>,
 ) -> Result<()> {
+    let mut attempt: u32 = 0;
     loop {
+        if peer_tx.is_closed() {
+            return Ok(());
+        }
+        let started = Instant::now();
         match run_host_once(&identity, &cfg, &peer_tx).await {
-            Ok(()) => return Ok(()),
+            Ok(()) if peer_tx.is_closed() => return Ok(()),
+            Ok(()) => {
+                // Unexpected clean EOF of signaling channel while Host is still alive -> reconnect!
+                tracing::warn!("Host signaling stream ended unexpectedly; reconnecting");
+            }
             Err(e) => {
-                tracing::warn!(error = %e, "Host signaling disconnected; reconnecting in 1.2s");
-                tokio::time::sleep(Duration::from_millis(1200)).await;
+                tracing::warn!(error = %e, "Host signaling disconnected; reconnecting");
             }
         }
+        if started.elapsed() >= Duration::from_secs(30) {
+            attempt = 0;
+        }
+        let base_ms: u64 = match attempt {
+            0 => 1_500,
+            1 => 3_000,
+            2 => 6_000,
+            3 => 12_000,
+            _ => 20_000,
+        };
+        attempt = attempt.saturating_add(1);
+        let jitter_pct = (rand::random::<u8>() % 41) as i64 - 20; // ±20% jitter
+        let delay_ms = ((base_ms as i64) * (100 + jitter_pct) / 100).max(800) as u64;
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
     }
 }
 
@@ -845,7 +902,57 @@ async fn run_host_once(
     let trickle_routes: Arc<Mutex<HashMap<String, mpsc::Sender<TrickleUpdate>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
-    while let Some(evt) = sig_rx.recv().await {
+    let mut netmon_rx = qlink_net::netmon::subscribe_network_changes();
+    let mut net_probe_deadline: Option<(tokio::time::Instant, u64)> = None;
+
+    loop {
+        let probe_sleep = async {
+            if let Some((dl, _)) = net_probe_deadline {
+                tokio::time::sleep_until(dl).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let evt = tokio::select! {
+            maybe = sig_rx.recv() => match maybe {
+                Some(e) => e,
+                None => return Err(anyhow!("signaling receiver closed")),
+            },
+            res = netmon_rx.recv() => {
+                if let Ok(nc) = res {
+                    // OS network/interface switch or Modern Standby resume: actively ping the
+                    // signaling socket and force fast reconnect in 3.5s if no Pong arrives.
+                    let before_rx = sig_tx.last_rx_ms();
+                    let ts_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    let _ = sig_tx
+                        .send(SignalEnvelope::wrap(SignalBody::Ping(
+                            qlink_proto::signaling::Ping { ts_ms },
+                        )))
+                        .await;
+                    tracing::info!(
+                        seq = nc.seq,
+                        source = ?nc.source,
+                        "Host netmon detected interface change; probing signaling liveness"
+                    );
+                    net_probe_deadline = Some((
+                        tokio::time::Instant::now() + Duration::from_millis(3500),
+                        before_rx,
+                    ));
+                }
+                continue;
+            }
+            _ = probe_sleep => {
+                if let Some((_, before_rx)) = net_probe_deadline.take() {
+                    if sig_tx.last_rx_ms() == before_rx {
+                        return Err(anyhow!("signaling dead after OS network/power change"));
+                    }
+                }
+                continue;
+            }
+        };
         match evt {
             SignalClientEvent::Disconnected => return Err(anyhow!("signaling closed")),
             SignalClientEvent::WsRelayDatagram { session_id, data } => {
@@ -942,7 +1049,6 @@ async fn run_host_once(
             },
         }
     }
-    Ok(())
 }
 
 fn is_vpn_fake_ip(sa: &SocketAddr) -> bool {
@@ -1562,6 +1668,8 @@ async fn accept_peer_session(
     let ctrl_discrete_seq = discrete_seq.clone();
     let ctrl_mux = mux_handle.clone();
     let ctrl_gov = governor.clone();
+    let live_route = Arc::new(std::sync::atomic::AtomicU8::new(route_to_u8(won.route)));
+    let ctrl_live_route = live_route.clone();
     tokio::spawn(async move {
         while let Ok(Some(msg)) = read_control(&mut ctrl_recv).await {
             if matches!(msg.payload, Some(ControlPayload::RequestIdr(_))) {
@@ -1646,6 +1754,15 @@ async fn accept_peer_session(
                     let overlap = Duration::from_millis(sw.overlap_ms.clamp(50, 500) as u64);
                     let _ = ctrl_mux
                         .switch_alias_with_dual_send(PhysicalTarget::Direct(peer_addr), overlap);
+                    // Atomically update live RouteKind so HostVideoSender, Governor, NetSqc,
+                    // IdrArbiter & LinkCoordinator immediately unlock P2P/LAN ceilings on promotion!
+                    let promoted_route = match sw.route_kind {
+                        0 => RouteKind::LanDirect,
+                        1 => RouteKind::Ipv6Direct,
+                        2 => RouteKind::Ipv4P2p,
+                        _ => RouteKind::RelayBackup,
+                    };
+                    ctrl_live_route.store(route_to_u8(promoted_route), AtomicOrdering::Release);
                     if let Ok(mut g) = ctrl_gov.lock() {
                         g.on_path_switched(sw.route_kind == 0, sw.route_kind <= 2);
                     }
@@ -1704,6 +1821,7 @@ async fn accept_peer_session(
         viewer_device_id: req.viewer_device_id,
         same_account: req.same_account,
         path: won,
+        live_route,
         conn,
         _endpoint: endpoint,
         _mux: mux_handle,
@@ -2089,6 +2207,7 @@ async fn accept_direct_lan_connection(
             rtt_ms: conn.rtt().as_secs_f64() * 1000.0,
             hotspot_link: false,
         },
+        live_route: Arc::new(std::sync::atomic::AtomicU8::new(route_to_u8(RouteKind::LanDirect))),
         conn,
         _endpoint: endpoint,
         _mux: mux_handle,

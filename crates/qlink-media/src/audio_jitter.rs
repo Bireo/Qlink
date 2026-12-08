@@ -7,7 +7,8 @@
 //! silence is what makes a lost packet audible as a click.
 
 use crate::audio::{
-    decode_stereo_adpcm, AudioXorFecDecoder, OpusStereoDecoder, AUDIO_FRAME_SAMPLES,
+    decode_stereo_adpcm, AudioXorFecDecoder, OpusStereoDecoder, AUDIO_FEC_GROUP_SIZE,
+    AUDIO_FRAME_SAMPLES,
 };
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -208,12 +209,18 @@ pub struct OrderedAudioReceiver {
     depth: Duration,
     first_push: Option<Instant>,
     last_play_at: Option<Instant>,
+    /// Wall-clock instant when the current missing `next_seq` gap was first observed.
+    gap_since: Option<Instant>,
+    /// True once Opus packets are flowing so gap waits allow 4-packet XOR-FEC parity to arrive.
+    opus_stream: bool,
     conceal_run: u32,
     opus_dec: Option<OpusStereoDecoder>,
     opus_fec: AudioXorFecDecoder,
     fallback_pcm: Vec<i16>,
     last_arrival: Option<(Instant, u32)>,
     jitter_ms: f64,
+    fec_recovered_frames: u64,
+    plc_frames: u64,
 }
 
 impl Default for OrderedAudioReceiver {
@@ -230,17 +237,29 @@ impl OrderedAudioReceiver {
             depth: Duration::from_millis(u64::from(FRAME_MS)),
             first_push: None,
             last_play_at: None,
+            gap_since: None,
+            opus_stream: false,
             conceal_run: 0,
             opus_dec: OpusStereoDecoder::new().ok(),
             opus_fec: AudioXorFecDecoder::new(),
             fallback_pcm: vec![0; FRAME_SAMPLES],
             last_arrival: None,
             jitter_ms: 0.0,
+            fec_recovered_frames: 0,
+            plc_frames: 0,
         }
     }
 
     pub fn buffered(&self) -> usize {
         self.frames.len()
+    }
+
+    pub fn fec_recovered_frames(&self) -> u64 {
+        self.fec_recovered_frames
+    }
+
+    pub fn plc_frames(&self) -> u64 {
+        self.plc_frames
     }
 
     /// Signed jitter-buffer fill error (`actual_buffered_ms - target_depth_ms`) for M3 drift resampling.
@@ -274,6 +293,7 @@ impl OrderedAudioReceiver {
             if d >= RESYNC_GAP {
                 self.next_seq = Some(seq);
                 self.frames.clear();
+                self.gap_since = None;
                 self.conceal_run = 0;
                 if let Ok(fresh) = OpusStereoDecoder::new() {
                     self.opus_dec = Some(fresh);
@@ -300,14 +320,28 @@ impl OrderedAudioReceiver {
         now: Instant,
     ) -> Vec<Vec<i16>> {
         if kind == qlink_proto::media::MEDIA_AUDIO_OPUS_FEC {
+            self.opus_stream = true;
             if let Some((rec_seq, rec_payload)) = self.opus_fec.push_parity(payload) {
+                let not_late = self
+                    .next_seq
+                    .is_none_or(|exp| rec_seq.wrapping_sub(exp) < 0x8000_0000);
+                if not_late && !self.frames.contains_key(&rec_seq) {
+                    self.fec_recovered_frames = self.fec_recovered_frames.saturating_add(1);
+                }
                 self.insert_encoded(rec_seq, EncodedFrame::Opus(rec_payload), now);
             }
             return self.drain_ready(now);
         }
         if kind == qlink_proto::media::MEDIA_AUDIO_OPUS {
+            self.opus_stream = true;
             self.observe_arrival(ts_48k, now);
             if let Some((rec_seq, rec_payload)) = self.opus_fec.push_data(seq, payload) {
+                let not_late = self
+                    .next_seq
+                    .is_none_or(|exp| rec_seq.wrapping_sub(exp) < 0x8000_0000);
+                if not_late && !self.frames.contains_key(&rec_seq) {
+                    self.fec_recovered_frames = self.fec_recovered_frames.saturating_add(1);
+                }
                 self.insert_encoded(rec_seq, EncodedFrame::Opus(rec_payload), now);
             }
             self.insert_encoded(seq, EncodedFrame::Opus(payload.to_vec()), now);
@@ -347,6 +381,7 @@ impl OrderedAudioReceiver {
                 if let Some(pcm) = decoded {
                     self.fallback_pcm = pcm.clone();
                     self.last_play_at = Some(now);
+                    self.gap_since = None;
                     self.conceal_run = 0;
                     out.push(pcm);
                 }
@@ -356,24 +391,48 @@ impl OrderedAudioReceiver {
             let Some((&newest, _)) = self.frames.iter().next_back() else {
                 break;
             };
-            let waited = u64::from(newest.wrapping_sub(expect)) * u64::from(FRAME_MS);
-            if Duration::from_millis(waited) < self.depth {
-                break;
-            }
+            let gap_span = newest.wrapping_sub(expect);
+            let gap_start = *self.gap_since.get_or_insert(now);
             let pause_elapsed = self
                 .last_play_at
-                .is_some_and(|t| now.saturating_duration_since(t) >= CONCEAL_MAX_WALL);
+                .is_some_and(|t| gap_start.saturating_duration_since(t) >= CONCEAL_MAX_WALL);
             if pause_elapsed {
                 let Some((&earliest, _)) = self.frames.iter().next() else {
                     break;
                 };
                 self.next_seq = Some(earliest);
+                self.gap_since = None;
+                if self.conceal_run > 0 {
+                    if let Ok(fresh) = OpusStereoDecoder::new() {
+                        self.opus_dec = Some(fresh);
+                    }
+                }
                 self.conceal_run = 0;
                 continue;
+            }
+            // Wait by real wall-clock time since this gap was first noticed (0ms extra latency when
+            // packets arrive in order). Previously, comparing `(newest - expect) * 20ms >= depth(20ms)`
+            // concealed immediately on ANY 1-packet UDP reorder and discarded 0-RTT XOR-FEC parity!
+            let wall_waited = now.saturating_duration_since(gap_start);
+            let seq_waited = Duration::from_millis(u64::from(gap_span) * u64::from(FRAME_MS));
+            // Give reordered datagrams >= 35ms grace; give Opus 4-packet XOR-FEC parity up to 65ms
+            // while the gap is still inside one FEC group (slots 0..3 -> parity arrives <= 60ms after slot 0).
+            let min_grace_ms = if self.opus_stream && (gap_span as usize) < AUDIO_FEC_GROUP_SIZE {
+                65
+            } else {
+                35
+            };
+            let wait_budget = self.depth.max(Duration::from_millis(min_grace_ms));
+            if self.conceal_run == 0
+                && wall_waited < wait_budget
+                && seq_waited < Duration::from_millis(120)
+            {
+                break;
             }
             if self.conceal_run >= MAX_CONCEAL_RUN {
                 self.frames.retain(|&k, _| k.wrapping_sub(newest) < 0x8000_0000);
                 self.next_seq = Some(newest);
+                self.gap_since = None;
                 self.conceal_run = 0;
                 continue;
             }
@@ -391,6 +450,7 @@ impl OrderedAudioReceiver {
                 });
             self.fallback_pcm = plc_pcm.clone();
             self.conceal_run = self.conceal_run.saturating_add(1);
+            self.plc_frames = self.plc_frames.saturating_add(1);
             out.push(plc_pcm);
             self.next_seq = Some(expect.wrapping_add(1));
         }
@@ -550,11 +610,97 @@ mod tests {
         }
         out.extend(rx.drain_ready(t0 + Duration::from_millis(200)));
         assert_eq!(out.len(), 8, "all 8 slots (including XOR-FEC and Opus PLC) must output cleanly");
+        assert_eq!(
+            rx.fec_recovered_frames(),
+            1,
+            "seq 2 must be genuinely recovered by XOR-FEC parity instead of prematurely concealed"
+        );
+        assert_eq!(
+            rx.plc_frames(),
+            1,
+            "only unrecoverable seq 5 should trigger Opus PLC"
+        );
         for chunk in &out {
             assert_eq!(chunk.len(), FRAME_SAMPLES);
             let sat = chunk.iter().filter(|&&s| s.unsigned_abs() >= 32700).count();
             assert_eq!(sat, 0, "ordered Opus decode + PLC must not clip");
         }
+    }
+
+    #[test]
+    fn ordered_receiver_tolerates_udp_reordering_and_recovers_slot0_via_xor_fec() {
+        let mut enc = crate::audio::OpusStereoEncoder::new().unwrap();
+        let mut fec_enc = crate::audio::AudioXorFecEncoder::new();
+        let mut rx = OrderedAudioReceiver::new();
+        let t0 = Instant::now();
+
+        let mut packets = Vec::new();
+        let mut parity_group1 = None;
+        for seq in 0..8u32 {
+            let mut pcm = Vec::with_capacity(FRAME_SAMPLES);
+            for i in 0..AUDIO_FRAME_SAMPLES {
+                let t = ((seq as usize) * AUDIO_FRAME_SAMPLES + i) as f32 / 48_000.0;
+                let s = ((t * 520.0 * std::f32::consts::TAU).sin() * 18_000.0) as i16;
+                pcm.push(s);
+                pcm.push(s);
+            }
+            let pkt = enc.encode_packet(&pcm).unwrap();
+            if let Some(p) = fec_enc.push(seq, &pkt) {
+                if seq == 7 {
+                    parity_group1 = Some(p);
+                }
+            }
+            packets.push(pkt);
+        }
+
+        // Group 0: seq 0, 1 arrive in order, then seq 3 arrives 5ms BEFORE seq 2 (UDP reordering!)
+        let mut out = Vec::new();
+        out.extend(rx.push_packet(qlink_proto::media::MEDIA_AUDIO_OPUS, 0, 0, &packets[0], t0));
+        out.extend(rx.push_packet(
+            qlink_proto::media::MEDIA_AUDIO_OPUS,
+            1,
+            960,
+            &packets[1],
+            t0 + Duration::from_millis(20),
+        ));
+        out.extend(rx.push_packet(
+            qlink_proto::media::MEDIA_AUDIO_OPUS,
+            3,
+            2880,
+            &packets[3],
+            t0 + Duration::from_millis(40),
+        ));
+        out.extend(rx.push_packet(
+            qlink_proto::media::MEDIA_AUDIO_OPUS,
+            2,
+            1920,
+            &packets[2],
+            t0 + Duration::from_millis(45),
+        ));
+        assert_eq!(out.len(), 4, "all 4 frames must play in order after 5ms UDP reorder");
+        assert_eq!(rx.plc_frames(), 0, "5ms UDP reorder must NOT trigger false PLC");
+
+        // Group 1: drop slot-0 (seq 4) permanently; seq 5 (+20ms), seq 6 (+40ms), seq 7 + parity (+60ms)
+        for seq in [5u32, 6, 7] {
+            let at = t0 + Duration::from_millis(u64::from(seq) * 20);
+            out.extend(rx.push_packet(
+                qlink_proto::media::MEDIA_AUDIO_OPUS,
+                seq,
+                seq * AUDIO_FRAME_SAMPLES as u32,
+                &packets[seq as usize],
+                at,
+            ));
+        }
+        out.extend(rx.push_packet(
+            qlink_proto::media::MEDIA_AUDIO_OPUS_FEC,
+            7,
+            7 * AUDIO_FRAME_SAMPLES as u32,
+            &parity_group1.unwrap(),
+            t0 + Duration::from_millis(142),
+        ));
+        assert_eq!(out.len(), 8, "slot-0 loss must be recovered bit-exact by group parity");
+        assert_eq!(rx.fec_recovered_frames(), 1, "seq 4 must be recovered by XOR-FEC");
+        assert_eq!(rx.plc_frames(), 0, "recoverable slot-0 loss must incur zero PLC");
     }
 
     #[test]
