@@ -4237,7 +4237,7 @@ fn begin_update_download(file_name: String) -> Result<String, String> {
 fn append_update_chunk(file_name: String, chunk_base64: String) -> Result<u64, String> {
     use base64::Engine as _;
     use std::io::Write as _;
-    if !file_name.starts_with("Qlink_")
+    if (!file_name.starts_with("Qlink_") && !file_name.starts_with("Qlink-Dev_"))
         || !file_name.ends_with(".exe")
         || !file_name
             .chars()
@@ -4457,6 +4457,24 @@ fn verify_windows_authenticode(path: &std::path::Path, require_signed: bool) -> 
     }
 }
 
+/// Self-consistent Authenticode requirement for OTA & A/B rollback:
+/// - Debug builds: opt-in via `QLINK_REQUIRE_AUTHENTICODE=1`.
+/// - Release builds: fail-closed (`true`) whenever the currently running binary itself carries a
+///   valid trusted Authenticode signature (blocks signed -> unsigned downgrade attacks). When the
+///   running binary itself is unsigned (e.g. Dev channel / pre-EV-cert builds), `WinVerifyTrust`
+///   still runs with `require_signed = false` so any forged/corrupted signature is ALWAYS rejected
+///   while clean unsigned builds are verified via mandatory HTTPS + exact SHA-256 (+ Ed25519 root key).
+fn should_require_authenticode() -> bool {
+    if cfg!(debug_assertions) {
+        return std::env::var("QLINK_REQUIRE_AUTHENTICODE")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    }
+    std::env::current_exe()
+        .ok()
+        .is_some_and(|exe| verify_windows_authenticode(&exe, true).is_ok())
+}
+
 #[tauri::command]
 fn rollback_to_previous_version(app: AppHandle) -> Result<String, String> {
     use sha2::{Digest as _, Sha256};
@@ -4498,7 +4516,7 @@ fn rollback_to_previous_version(app: AppHandle) -> Result<String, String> {
     if !actual_backup_sha.eq_ignore_ascii_case(expected_backup_sha) {
         return Err("回滚备份文件 SHA-256 校验失败，已拒绝回滚".into());
     }
-    let require_auth = !cfg!(debug_assertions);
+    let require_auth = should_require_authenticode();
     verify_windows_authenticode(&backup_canon, require_auth)?;
 
     #[cfg(windows)]
@@ -4572,7 +4590,7 @@ fn commit_and_launch_update(
     manifest_sig_hex: Option<String>,
 ) -> Result<(), String> {
     use sha2::{Digest as _, Sha256};
-    if !file_name.starts_with("Qlink_")
+    if (!file_name.starts_with("Qlink_") && !file_name.starts_with("Qlink-Dev_"))
         || !file_name.ends_with(".exe")
         || !file_name
             .chars()
@@ -4644,14 +4662,8 @@ fn commit_and_launch_update(
             return Err("更新清单离线 Ed25519 签名验证失败，已删除可疑安装包".into());
         }
     }
-    // SEC-10 Supply-Chain Gate 2: Fail-Closed Windows Authenticode verification in release builds.
-    let require_authenticode = if cfg!(debug_assertions) {
-        std::env::var("QLINK_REQUIRE_AUTHENTICODE")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    } else {
-        true
-    };
+    // SEC-10 Supply-Chain Gate 2: Windows Authenticode verification (fail-closed parity with current_exe).
+    let require_authenticode = should_require_authenticode();
     if let Err(reason) = verify_windows_authenticode(&target, require_authenticode) {
         let _ = std::fs::remove_file(&target);
         return Err(reason);
@@ -4688,7 +4700,10 @@ fn commit_and_launch_update(
         qlink_net::identity::harden_windows_private_path(&rollback_meta, false);
     }
 
-    // Stop helper daemons & viewer windows so unified installer can overwrite cleanly without file locks
+    // Stop helper daemons & viewer windows so unified installer can overwrite cleanly without file locks.
+    // Signal supervisor stop BEFORE killing host_proc so it never respawns mid-update!
+    state.host_manual_stop.store(true, Ordering::Release);
+    state.host_generation.fetch_add(1, Ordering::AcqRel);
     kill_child(&state.host_proc);
     kill_child(&state.hub_proc);
     {
