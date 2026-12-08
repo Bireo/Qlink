@@ -16,8 +16,8 @@ pub mod terminal;
 
 use anyhow::Result;
 use qlink_proto::capability::{
-    cap_bit_name, caps_allow, sanitize_caps, CAP_ALL_KNOWN, CAP_FILE_DOWNLOAD, CAP_FILE_UPLOAD,
-    CAP_PORT_FORWARD, CAP_TERMINAL, CAP_VIEW,
+    cap_bit_name, caps_allow, sanitize_caps, CAP_ALL_KNOWN, CAP_CONTROL, CAP_FILE_DOWNLOAD,
+    CAP_FILE_UPLOAD, CAP_PORT_FORWARD, CAP_SYSTEM_AUDIO, CAP_TERMINAL, CAP_VIEW,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -100,6 +100,8 @@ pub struct SessionToolPermissions {
     file_tools: AtomicBool,
     /// Authoritative 16-bit granted capability mask (`CAP_*`).
     caps: AtomicU32,
+    /// M-01: Immutable Host-local policy ceiling mask; role promotion/updates can NEVER exceed this.
+    ceiling_mask: AtomicU32,
     /// Monotonic capability grant epoch (starts at 1, increments on every grant/revocation).
     epoch: AtomicU64,
     /// Optional external atomic mask mirror (e.g. `HostPeer` datagram loop).
@@ -135,6 +137,7 @@ impl SessionToolPermissions {
             is_controller: AtomicBool::new(is_controller),
             file_tools: AtomicBool::new(false),
             caps: AtomicU32::new(clean),
+            ceiling_mask: AtomicU32::new(CAP_ALL_KNOWN),
             epoch: AtomicU64::new(1),
             external_mask: RwLock::new(None),
             device_id: RwLock::new(device_id.into()),
@@ -162,6 +165,28 @@ impl SessionToolPermissions {
     #[inline]
     pub fn caps(&self) -> u32 {
         sanitize_caps(self.caps.load(Ordering::Acquire))
+    }
+
+    /// Sets the Host-local policy ceiling for this session (`M-01`). Subsequent capability
+    /// updates and role promotions (`set_controller(true)`) are strictly intersected with this mask.
+    pub fn set_ceiling_mask(&self, ceiling: u32) {
+        let clean = sanitize_caps(ceiling);
+        self.ceiling_mask.store(clean, Ordering::Release);
+        let cur = self.caps();
+        if (cur & !clean) != 0 {
+            let is_ctrl = self.is_controller() && caps_allow(clean, CAP_CONTROL);
+            self.update_capabilities(cur & clean, is_ctrl);
+        }
+    }
+
+    #[inline]
+    pub fn ceiling_mask(&self) -> u32 {
+        sanitize_caps(self.ceiling_mask.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub fn can_claim_control(&self) -> bool {
+        !self.is_file_tools() && caps_allow(self.ceiling_mask(), CAP_CONTROL)
     }
 
     #[inline]
@@ -201,9 +226,11 @@ impl SessionToolPermissions {
     /// datagram mask, and wakes all waiters so ONLY streams losing their capability terminate.
     /// Returns `(new_epoch, revoked_bits)`.
     pub fn update_capabilities(&self, new_caps: u32, is_controller: bool) -> (u64, u32) {
-        let clean = sanitize_caps(new_caps);
+        let ceiling = self.ceiling_mask();
+        let clean = sanitize_caps(new_caps) & ceiling;
+        let effective_controller = is_controller && caps_allow(ceiling, CAP_CONTROL);
         let prev = sanitize_caps(self.caps.swap(clean, Ordering::AcqRel));
-        self.is_controller.store(is_controller, Ordering::Release);
+        self.is_controller.store(effective_controller, Ordering::Release);
         let new_epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
         if let Ok(g) = self.external_mask.read() {
             if let Some(ref ext) = *g {
@@ -259,22 +286,25 @@ impl SessionToolPermissions {
     }
 
     pub fn set_controller(&self, controller: bool) {
-        let prev = self.is_controller.swap(controller, Ordering::AcqRel);
-        let next_caps = if controller {
-            CAP_ALL_KNOWN
+        let ceiling = self.ceiling_mask();
+        let effective_controller = controller && !self.is_file_tools() && caps_allow(ceiling, CAP_CONTROL);
+        let prev = self.is_controller.swap(effective_controller, Ordering::AcqRel);
+        let next_caps = if effective_controller {
+            CAP_ALL_KNOWN & ceiling
         } else if self.is_file_tools() {
-            CAP_FILE_DOWNLOAD | CAP_FILE_UPLOAD
+            (CAP_FILE_DOWNLOAD | CAP_FILE_UPLOAD) & ceiling
         } else {
-            CAP_VIEW | CAP_FILE_DOWNLOAD
+            (CAP_VIEW | CAP_SYSTEM_AUDIO | CAP_FILE_DOWNLOAD) & ceiling
         };
-        self.caps.store(sanitize_caps(next_caps), Ordering::Release);
+        let clean = sanitize_caps(next_caps);
+        self.caps.store(clean, Ordering::Release);
         self.epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(g) = self.external_mask.read() {
             if let Some(ref ext) = *g {
-                ext.store(sanitize_caps(next_caps), Ordering::Release);
+                ext.store(clean, Ordering::Release);
             }
         }
-        if prev && !controller {
+        if prev && !effective_controller {
             // Immediately interrupt all in-flight controller-only tool streams (Upload/Terminal/PortForward)!
             self.revoke_notify.notify_waiters();
         }
@@ -414,6 +444,7 @@ pub fn spawn_host_tool_dispatcher_with_input(
 
 /// Unified Host auxiliary Bi-Stream dispatcher forwarding tools (`0x01..0x03`), high-priority
 /// input (`STREAM_INPUT_V2 = 0x04`), and ordered tear-free audio (`STREAM_AUDIO_V2 = 0x05`).
+/// QLK-051: Enforces per-type concurrency semaphores (`0x04/0x05` single-active) and 5s first-byte timeout.
 pub fn spawn_host_tool_dispatcher_with_media(
     conn: quinn::Connection,
     ctx: Arc<ToolHostContext>,
@@ -425,6 +456,15 @@ pub fn spawn_host_tool_dispatcher_with_media(
     >,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let relaxed = std::env::var("QLINK_BI_STREAM_LIMITS_RELAXED")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let handshake_sem = Arc::new(tokio::sync::Semaphore::new(if relaxed { 64 } else { 32 }));
+        let pf_sem = Arc::new(tokio::sync::Semaphore::new(if relaxed { 64 } else { 32 }));
+        let term_sem = Arc::new(tokio::sync::Semaphore::new(if relaxed { 16 } else { 4 }));
+        let file_sem = Arc::new(tokio::sync::Semaphore::new(if relaxed { 48 } else { 24 }));
+        let input_v2_sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let audio_v2_sem = Arc::new(tokio::sync::Semaphore::new(1));
+
         loop {
             let (mut send, mut recv) = match conn.accept_bi().await {
                 Ok(pair) => pair,
@@ -433,17 +473,43 @@ pub fn spawn_host_tool_dispatcher_with_media(
                     break;
                 }
             };
+            let Ok(hs_permit) = handshake_sem.clone().try_acquire_owned() else {
+                tracing::warn!("Rejected QUIC bi-stream: pending discriminator concurrency cap reached");
+                continue;
+            };
             let ctx = ctx.clone();
             let on_input = on_input_stream.clone();
             let on_audio = on_audio_stream.clone();
+            let pf_sem = pf_sem.clone();
+            let term_sem = term_sem.clone();
+            let file_sem = file_sem.clone();
+            let input_v2_sem = input_v2_sem.clone();
+            let audio_v2_sem = audio_v2_sem.clone();
             tokio::spawn(async move {
                 let mut kind = [0u8; 1];
-                if let Err(e) = recv.read_exact(&mut kind).await {
-                    tracing::debug!(error = %e, "failed to read QUIC tool stream discriminator");
-                    return;
+                let read_res = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    recv.read_exact(&mut kind),
+                )
+                .await;
+                drop(hs_permit);
+                match read_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        tracing::debug!(error = %e, "failed to read QUIC tool stream discriminator");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::warn!("Timed out waiting for QUIC bi-stream discriminator (Slowloris guard)");
+                        return;
+                    }
                 }
                 let res: Result<()> = match kind[0] {
                     STREAM_PORT_FORWARD => {
+                        let Ok(_permit) = pf_sem.try_acquire_owned() else {
+                            let _ = port_forward::write_connect_err(&mut send, "port-forward concurrency limit reached").await;
+                            return;
+                        };
                         let _ = send.set_priority(-5);
                         if ctx.reject_bulk_on_interactive {
                             let _ = port_forward::write_connect_err(&mut send, "bulk streams require qlink-bulk/2 connection").await;
@@ -471,6 +537,10 @@ pub fn spawn_host_tool_dispatcher_with_media(
                         }
                     }
                     STREAM_TERMINAL => {
+                        let Ok(_permit) = term_sem.try_acquire_owned() else {
+                            let _ = terminal::write_error_frame(&mut send, "terminal concurrency limit reached").await;
+                            return;
+                        };
                         let _ = send.set_priority(-2);
                         if ctx.reject_bulk_on_interactive {
                             let _ = terminal::write_error_frame(&mut send, "bulk streams require qlink-bulk/2 connection").await;
@@ -514,6 +584,10 @@ pub fn spawn_host_tool_dispatcher_with_media(
                         }
                     }
                     STREAM_FILE_TRANSFER => {
+                        let Ok(_permit) = file_sem.try_acquire_owned() else {
+                            let _ = file_transfer::write_error_response(&mut send, "file transfer concurrency limit reached").await;
+                            return;
+                        };
                         // R8: Bulk file transfer runs at lowest QUIC stream priority (-10).
                         let _ = send.set_priority(-10);
                         if ctx.reject_bulk_on_interactive {
@@ -534,8 +608,22 @@ pub fn spawn_host_tool_dispatcher_with_media(
                         .await
                     }
                     STREAM_INPUT_V2 => {
-                        // R8: Dedicated v2.2 Input Bi-Stream runs at highest QUIC stream priority (+10).
+                        // R8 + SEC-06: Dedicated v2.2 Input Bi-Stream runs at highest QUIC priority (+10),
+                        // gated by CAP_CONTROL / CAP_GAMEPAD so `view_only` peers cannot inject input.
                         let _ = send.set_priority(10);
+                        let allowed = ctx.session_perms.as_deref().is_none_or(|p| {
+                            p.is_controller()
+                                && (p.has_cap(qlink_proto::capability::CAP_CONTROL)
+                                    || p.has_cap(qlink_proto::capability::CAP_GAMEPAD))
+                        });
+                        if !allowed {
+                            tracing::warn!("Rejected STREAM_INPUT_V2 (0x04): missing CAP_CONTROL/CAP_GAMEPAD");
+                            return;
+                        }
+                        let Ok(_single_permit) = input_v2_sem.try_acquire_owned() else {
+                            tracing::warn!("Rejected duplicate STREAM_INPUT_V2 (0x04): single-active limit");
+                            return;
+                        };
                         if let Some(handler) = on_input {
                             handler(send, recv);
                         }
@@ -544,6 +632,10 @@ pub fn spawn_host_tool_dispatcher_with_media(
                     STREAM_AUDIO_V2 => {
                         // Dedicated v2.3 Ordered Audio Bi-Stream runs at high QUIC stream priority (+8).
                         let _ = send.set_priority(8);
+                        let Ok(_single_permit) = audio_v2_sem.try_acquire_owned() else {
+                            tracing::warn!("Rejected duplicate STREAM_AUDIO_V2 (0x05): single-active limit");
+                            return;
+                        };
                         if let Some(handler) = on_audio {
                             handler(send, recv);
                         }
@@ -575,5 +667,32 @@ mod permission_tests {
         assert!(!perms.is_controller(), "file-tools must never hold control");
         perms.set_file_tools(false);
         assert!(!perms.can_upload(), "revoking file-tools restores download-only");
+    }
+
+    #[test]
+    fn set_controller_respects_ceiling_mask_and_blocks_escalation() {
+        use qlink_proto::capability::{
+            CAP_CONTROL, CAP_FILE_DOWNLOAD, CAP_PORT_FORWARD, CAP_TERMINAL, CAP_VIEW,
+        };
+        // ViewOnly ceiling: cannot claim control or gain CAP_CONTROL/CAP_TERMINAL/CAP_PORT_FORWARD.
+        let view_only = SessionToolPermissions::new(false);
+        view_only.set_ceiling_mask(CAP_VIEW);
+        assert!(!view_only.can_claim_control());
+        view_only.set_controller(true);
+        assert!(!view_only.is_controller());
+        assert!(view_only.has_cap(CAP_VIEW));
+        assert!(!view_only.has_cap(CAP_CONTROL));
+        assert!(!view_only.has_cap(CAP_TERMINAL));
+        assert!(!view_only.has_cap(CAP_PORT_FORWARD));
+
+        // Support ceiling (CAP_VIEW | CAP_CONTROL | CAP_FILE_DOWNLOAD): claiming control stays within ceiling.
+        let support = SessionToolPermissions::new(false);
+        support.set_ceiling_mask(CAP_VIEW | CAP_CONTROL | CAP_FILE_DOWNLOAD);
+        assert!(support.can_claim_control());
+        support.set_controller(true);
+        assert!(support.is_controller());
+        assert!(support.has_cap(CAP_CONTROL));
+        assert!(!support.has_cap(CAP_TERMINAL), "ceiling must strip CAP_TERMINAL");
+        assert!(!support.has_cap(CAP_PORT_FORWARD), "ceiling must strip CAP_PORT_FORWARD");
     }
 }

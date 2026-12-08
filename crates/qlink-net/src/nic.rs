@@ -147,7 +147,29 @@ pub fn gather_physical_gateways() -> Vec<Ipv4Addr> {
         }
         out
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let mut out = Vec::new();
+        if let Ok(content) = std::fs::read_to_string("/proc/net/route") {
+            for line in content.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 4 && cols[1] == "00000000" {
+                    let iface = cols[0];
+                    if !is_physical_interface(iface) {
+                        continue;
+                    }
+                    if let Ok(gw_raw) = u32::from_str_radix(cols[2], 16) {
+                        let gw = Ipv4Addr::from(gw_raw.to_ne_bytes());
+                        if gw.is_private() && !is_filtered_virtual_v4(gw) && !out.contains(&gw) {
+                            out.push(gw);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Vec::new()
     }
@@ -438,6 +460,51 @@ pub fn decide_tun_bypass_if_index(routes: &[(Ipv4Addr, u32, u32)]) -> Option<u32
         Some(physical[0])
     } else {
         None
+    }
+}
+
+/// QLK-022: Explicit enterprise-safe opt-in policy for bypassing TUN/VPN interfaces.
+///
+/// By default TUN bypass is disabled so Qlink never silently bypasses corporate VPN policies.
+/// Users who intentionally run Clash/Mihomo TUN and want zero-TUN direct P2P can opt in via
+/// `QLINK_ALLOW_TUN_BYPASS=1` (or explicit settings toggle).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TunBypassPolicy {
+    DisabledByDefault,
+    ExplicitlyDisabled,
+    ExplicitlyEnabled,
+}
+
+impl TunBypassPolicy {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some(v)
+                if v == "1"
+                    || v.eq_ignore_ascii_case("true")
+                    || v.eq_ignore_ascii_case("yes")
+                    || v.eq_ignore_ascii_case("on") =>
+            {
+                Self::ExplicitlyEnabled
+            }
+            Some(v)
+                if v == "0"
+                    || v.eq_ignore_ascii_case("false")
+                    || v.eq_ignore_ascii_case("no")
+                    || v.eq_ignore_ascii_case("off") =>
+            {
+                Self::ExplicitlyDisabled
+            }
+            _ => Self::DisabledByDefault,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        let raw = std::env::var("QLINK_ALLOW_TUN_BYPASS").ok();
+        Self::parse(raw.as_deref())
+    }
+
+    pub fn is_allowed(self) -> bool {
+        self == Self::ExplicitlyEnabled
     }
 }
 
@@ -739,6 +806,16 @@ mod tests {
             None,
             "multi-NIC: pinning could break LAN direct on the other NIC"
         );
+    }
+
+    #[test]
+    fn qlk022_tun_bypass_policy_requires_explicit_opt_in() {
+        assert!(!TunBypassPolicy::parse(None).is_allowed());
+        assert_eq!(TunBypassPolicy::parse(None), TunBypassPolicy::DisabledByDefault);
+        assert!(!TunBypassPolicy::parse(Some("0")).is_allowed());
+        assert!(!TunBypassPolicy::parse(Some("false")).is_allowed());
+        assert!(TunBypassPolicy::parse(Some("1")).is_allowed());
+        assert!(TunBypassPolicy::parse(Some("true")).is_allowed());
     }
 
     #[test]

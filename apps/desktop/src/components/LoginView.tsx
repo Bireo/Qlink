@@ -64,7 +64,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const [totpCode, setTotpCode] = useState("");
   const [needTotp, setNeedTotp] = useState(false);
   const [showPw, setShowPw] = useState(false);
-  const [agreed, setAgreed] = useState(true);
+  const [agreed, setAgreed] = useState(false);
   const [cooldown, setCooldown] = useState(0);
   const [busy, setBusy] = useState(false);
   const [sendingOtp, setSendingOtp] = useState(false);
@@ -682,10 +682,11 @@ export const LoginView: React.FC<LoginViewProps> = ({
                 </>
               ) : (
                 <>
-                  <p>Qlink 高度重视您的数据安全与个人隐私，坚持最小化收集原则。</p>
-                  <p><strong>1. 账号信息</strong>：仅在您登录与验证身份时收集邮箱及加密后的密码摘要，用于账号鉴权与设备绑定。</p>
-                  <p><strong>2. 远程会话数据</strong>：屏幕画面、音频、键鼠指令与文件传输均采用端到端安全通道传输，服务器不留存任何屏幕画面或剪贴板明文。</p>
-                  <p><strong>3. 权限控制</strong>：您可随时在「安全设置」中解绑设备、关闭被控服务或注销会话。</p>
+                  <p>Qlink 高度重视您的数据安全与个人隐私，坚持数据最小化与明示授权原则。</p>
+                  <p><strong>1. 账号与设备信息</strong>：登录与绑定设备时仅收集必要的账号标识（手机号/邮箱及单向哈希凭证）、设备 ID、主机名、系统类型与硬件规格，用于身份鉴权与设备列表展示。</p>
+                  <p><strong>2. 可选同步与遥测（默认关闭）</strong>：桌面壁纸缩略图、已安装应用快捷方式及匿名连接路由诊断遥测均默认关闭，您可在「设置 → 安全与隐私」中随时按需开启或关闭。</p>
+                  <p><strong>3. 远程会话数据</strong>：屏幕画面、音频、键鼠指令与文件传输均采用 QUIC TLS 端到端安全通道传输，服务器不留存任何屏幕画面或剪贴板明文。</p>
+                  <p><strong>4. 您的权利</strong>：您可随时在「安全设置」中解绑设备、吊销活跃会话、导出账号数据或永久注销账号。</p>
                 </>
               )}
             </div>

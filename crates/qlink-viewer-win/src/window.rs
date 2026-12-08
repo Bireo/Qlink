@@ -121,6 +121,7 @@ pub struct ViewerUiState {
     pub vdd_status: String,
     pub vdd_backend: String,
     pub vdd_solo_active: bool,
+    pub degradation_notice: String,
     pub quality_idx: u8, // 0=自动, 1=流畅, 2=高清, 3=原画
     pub target_fps: u32, // 30, 60, 90, 120, 144
     pub true_color_444: bool,
@@ -930,6 +931,27 @@ mod win_impl {
             if w == 0 || h == 0 {
                 return false;
             }
+            // M-14: Recover automatically when DedicatedPresenter exits after GPU TDR / sleep resume.
+            if self.presenter.as_ref().is_some_and(|p| !p.is_active()) {
+                tracing::warn!("Dedicated D3D11 presenter inactive (device lost / sleep resume); rebuilding renderer");
+                self.invalidate_device();
+                let device_removed = self
+                    .shared_d3d11
+                    .as_ref()
+                    .is_some_and(|dev| unsafe { dev.device().GetDeviceRemovedReason().is_err() });
+                if device_removed {
+                    match qlink_win_codec::mf_h264::create_shared_video_d3d11_device() {
+                        Ok(fresh) => {
+                            tracing::info!("Rebuilt SharedD3d11Device after GPU device removal");
+                            self.shared_d3d11 = Some(fresh);
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "Failed to rebuild SharedD3d11Device; falling back to D2D HwndRenderTarget");
+                            self.shared_d3d11 = None;
+                        }
+                    }
+                }
+            }
             unsafe {
                 if self.d2d_dc.is_none() && self.rt.is_none() {
                     if !self.try_init_dxgi_target(hwnd, w, h) {
@@ -1349,7 +1371,28 @@ mod win_impl {
 
         /// Zero-copy VRAM presentation: submits decoded `GpuDecodedSurface` (`Nv12` SRV or `Bgra`)
         /// directly to the dedicated MMCSS D3D11 Presentation Thread (0ms `WM_PAINT` wait!).
+        #[allow(dead_code)]
         pub fn present_gpu(&self, surface: GpuDecodedSurface) {
+            self.present_gpu_meta(surface, false, false);
+        }
+
+        #[allow(dead_code)]
+        pub fn present_gpu_meta(
+            &self,
+            surface: GpuDecodedSurface,
+            is_keyframe: bool,
+            is_static_keepalive: bool,
+        ) {
+            self.present_gpu_meta_fid(surface, is_keyframe, is_static_keepalive, 0);
+        }
+
+        pub fn present_gpu_meta_fid(
+            &self,
+            surface: GpuDecodedSurface,
+            is_keyframe: bool,
+            is_static_keepalive: bool,
+            frame_id: u32,
+        ) {
             let scale_fill = self
                 .state
                 .interact
@@ -1369,7 +1412,13 @@ mod win_impl {
             let submitted_to_presenter = if let Ok(slot) = self.state.presenter_submit.lock() {
                 if let Some(ref pres) = *slot {
                     if pres.is_active() {
-                        pres.submit_gpu_surface(surface, scale_fill);
+                        pres.submit_gpu_surface_meta_fid(
+                            surface,
+                            scale_fill,
+                            is_keyframe,
+                            is_static_keepalive,
+                            frame_id,
+                        );
                         true
                     } else {
                         false
@@ -1396,6 +1445,29 @@ mod win_impl {
         /// Swaps a newly decoded BGRA frame into the dedicated presenter (or legacy buffer),
         /// returning the previous `Vec<u8>` for zero-allocation recycling.
         pub fn present_recycle(&self, width: u32, height: u32, bgra: Vec<u8>) -> Option<Vec<u8>> {
+            self.present_recycle_meta(width, height, bgra, false, false)
+        }
+
+        pub fn present_recycle_meta(
+            &self,
+            width: u32,
+            height: u32,
+            bgra: Vec<u8>,
+            is_keyframe: bool,
+            is_static_keepalive: bool,
+        ) -> Option<Vec<u8>> {
+            self.present_recycle_meta_fid(width, height, bgra, is_keyframe, is_static_keepalive, 0)
+        }
+
+        pub fn present_recycle_meta_fid(
+            &self,
+            width: u32,
+            height: u32,
+            bgra: Vec<u8>,
+            is_keyframe: bool,
+            is_static_keepalive: bool,
+            frame_id: u32,
+        ) -> Option<Vec<u8>> {
             let scale_fill = self
                 .state
                 .interact
@@ -1410,7 +1482,15 @@ mod win_impl {
                             fb.width = width;
                             fb.height = height;
                         }
-                        let old = pres.submit_cpu_bgra(width, height, bgra, scale_fill);
+                        let old = pres.submit_cpu_bgra_meta_fid(
+                            width,
+                            height,
+                            bgra,
+                            scale_fill,
+                            is_keyframe,
+                            is_static_keepalive,
+                            frame_id,
+                        );
                         if !was_has_frame {
                             let h = self.state.hwnd.load(Ordering::Acquire);
                             if h != 0 {
@@ -1616,6 +1696,9 @@ mod win_impl {
                     ui.vdd_backend = g.vdd_backend.clone();
                     ui.vdd_solo_active = g.vdd_solo_active;
                 }
+                if ui.degradation_notice.is_empty() {
+                    ui.degradation_notice = g.degradation_notice.clone();
+                }
                 *g = ui;
             }
             let h = self.state.hwnd.load(Ordering::Acquire);
@@ -1631,6 +1714,21 @@ mod win_impl {
                 g.vdd_status = status;
                 g.vdd_backend = backend;
                 g.vdd_solo_active = solo_active;
+            }
+            let h = self.state.hwnd.load(Ordering::Acquire);
+            if h != 0 {
+                unsafe {
+                    let _ = PostMessageW(HWND(h as *mut _), WM_APP_UI_SYNC, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+
+        pub fn update_degradation_notice(&self, notice: String) {
+            if let Ok(mut g) = self.state.ui_state.lock() {
+                if g.degradation_notice == notice {
+                    return;
+                }
+                g.degradation_notice = notice;
             }
             let h = self.state.hwnd.load(Ordering::Acquire);
             if h != 0 {
@@ -3177,19 +3275,28 @@ mod win_impl {
                         rgba(255, 159, 10, 1.0)
                     };
                     if ov.hud_compact {
-                        let hw = if relay_warn { 196.0 * s } else { 144.0 * s };
+                        let has_deg = !ui.degradation_notice.is_empty();
+                        let hw = if relay_warn {
+                            196.0 * s
+                        } else if has_deg {
+                            232.0 * s
+                        } else {
+                            144.0 * s
+                        };
                         let hh = 26.0 * s;
                         let hrc = d2d_rect(m, m, m + hw, m + hh);
                         fill_rrect(&rt, &brush, hrc, hh * 0.5, hud_bg);
-                        stroke_rrect(&rt, &brush, hrc, hh * 0.5, border_col, if relay_warn { 1.2 * s } else { 0.85 * s });
+                        stroke_rrect(&rt, &brush, hrc, hh * 0.5, border_col, if relay_warn || has_deg { 1.2 * s } else { 0.85 * s });
                         brush.SetColor(&dot_col);
                         rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt(hrc.left + 12.0 * s, hrc.top + hh * 0.5), radiusX: 3.4 * s, radiusY: 3.4 * s }, &brush);
                         let txt = if relay_warn {
                             format!("纯中转 · {:.0}ms · {:.0}fps", ui.rtt_ms, ui.fps)
+                        } else if has_deg {
+                            ui.degradation_notice.clone()
                         } else {
                             format!("{:.0}ms · {:.0}fps", ui.rtt_ms, ui.fps)
                         };
-                        let txt_col = if relay_warn { rgba(255, 214, 10, 0.98) } else { rgba(242, 246, 255, 0.94) };
+                        let txt_col = if relay_warn || has_deg { rgba(255, 214, 10, 0.98) } else { rgba(242, 246, 255, 0.94) };
                         draw_text(&rt, &brush, &fonts.mono, &txt, d2d_rect(hrc.left + 21.0 * s, hrc.top, hrc.right - 8.0 * s, hrc.bottom), txt_col, DWRITE_TEXT_ALIGNMENT_LEADING);
                         ov.hud_rect = hrc;
                         ov.hit_boxes.push(HitBox { rect: hrc, id: UiHitId::HudToggleCompact });
@@ -3206,6 +3313,9 @@ mod win_impl {
                         let mut lines: Vec<String> = Vec::with_capacity(7);
                         if relay_warn {
                             lines.push("⚠ 纯服务器中转数据".to_string());
+                        }
+                        if !ui.degradation_notice.is_empty() {
+                            lines.push(format!("⚠ {}", ui.degradation_notice));
                         }
                         lines.push(format!("{} · {}", format_duration(ui.elapsed_secs), route_str));
                         lines.push(format!("{:.0} fps · {}", ui.fps, rate_str));

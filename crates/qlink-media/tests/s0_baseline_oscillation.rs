@@ -446,6 +446,381 @@ fn run_legacy_control_simulation(
     (summary, wall_elapsed_ms)
 }
 
+/// Stage 0 converged single-writer control simulation (`NetSqc` + `IdrArbiter`, QLK-034).
+/// Runs the exact same link profile & deterministic PRNG as `run_legacy_control_simulation`,
+/// routing both telemetry and send-side backlog pressure through `NetSqc` as the sole
+/// bitrate/FEC writer and gating all IDR requests through `IdrArbiter`.
+fn run_sqc_converged_simulation(
+    profile: LinkProfile,
+    enable_decision_recorder: bool,
+    emit_traces: bool,
+) -> (BaselineSummary, f64) {
+    use qlink_media::idr::{IdrArbiter, IdrReason, IdrRouteClass};
+    use qlink_media::sqc::{NetSqc, SqcRouteKind, TelemetrySampleV2};
+    use qlink_media::tuning::TuningProfile;
+
+    set_decision_log_enabled(emit_traces);
+
+    let mut rng = Rng64::new(0x514C_494E_4B53_3031);
+    let mut rec = DecisionRecorder::with_conflict_window(enable_decision_recorder, Duration::from_secs(1));
+
+    let sqc_route = if profile.is_lan {
+        SqcRouteKind::LanDirect
+    } else {
+        SqcRouteKind::DirectP2p
+    };
+    let idr_route = if profile.is_lan {
+        IdrRouteClass::LanDirect
+    } else {
+        IdrRouteClass::DirectP2p
+    };
+    let tuning = TuningProfile::default();
+    let mut sqc = NetSqc::new(sqc_route, profile.start_kbps, tuning.clone());
+    let mut idr = IdrArbiter::new(idr_route, tuning);
+
+    let mut cur_kbps = NetSqc::video_bitrate_for_budget(profile.start_kbps, sqc.current_fec_ratio());
+    let cur_fps = profile.fps;
+    let mut fec_ratio: f32 = sqc.current_fec_ratio();
+    let mut force_idr = true;
+    let mut dropping = false;
+    let mut backlog_drop_streak: u32 = 0;
+    let mut clean_pframes_since_drop: u32 = 0;
+
+    let mut last_idr_state: Option<(u64, usize)> = None;
+    let mut queued_bytes: usize = 0;
+    let mut router_queued_bytes: usize = 0;
+    let mut sent_in_tel_window: u32 = 0;
+    let mut lost_in_tel_window: u32 = 0;
+    let mut unrec_in_tel_window: u32 = 0;
+    let mut delivered_bytes_in_tel_window: usize = 0;
+    let mut broken_chain = false;
+
+    let frame_step_us: u64 = 1_000_000 / u64::from(profile.fps.max(1));
+    let total_frames = profile.duration_secs * u64::from(profile.fps);
+    let sim_origin = Instant::now();
+    let wall_start = Instant::now();
+
+    for frame_idx in 0..total_frames {
+        let now_us = frame_idx * frame_step_us;
+        let sim_now = sim_origin + Duration::from_micros(now_us);
+
+        let drain_bytes = ((profile.cap_kbps as f64) * 125.0 * (frame_step_us as f64 / 1_000_000.0)) as usize;
+        let drained_from_quic = queued_bytes.min(drain_bytes);
+        queued_bytes = queued_bytes.saturating_sub(drained_from_quic);
+
+        router_queued_bytes = router_queued_bytes.saturating_add(drained_from_quic);
+        let router_drained = router_queued_bytes.min(drain_bytes);
+        router_queued_bytes = router_queued_bytes.saturating_sub(router_drained);
+        let router_tail_drop = if router_queued_bytes > profile.router_queue_bytes {
+            let overflow = router_queued_bytes - profile.router_queue_bytes;
+            router_queued_bytes = profile.router_queue_bytes;
+            overflow
+        } else {
+            0
+        };
+
+        let queue_delay_ms =
+            ((queued_bytes + router_queued_bytes) as f64) * 8.0 / (profile.cap_kbps.max(1) as f64);
+        let jitter = (rng.next_f64() * 2.0 - 1.0) * profile.jitter_ms;
+        let rtt_ms = (profile.base_rtt_ms + queue_delay_ms + jitter).max(0.5);
+
+        let is_keyframe = force_idr;
+        if force_idr {
+            force_idr = false;
+        }
+
+        if dropping && !is_keyframe {
+            if idr.request_for_role(IdrReason::ViewerRequest, true, sim_now) {
+                force_idr = true;
+                rec.record_at(
+                    now_us,
+                    ControllerSource::IdrLimiter,
+                    DecisionParam::IdrRequested,
+                    0.0,
+                    1.0,
+                    "sqc_idr_arbiter_stall_request",
+                    DecisionContext {
+                        rtt_ms,
+                        loss_percent: profile.loss_percent,
+                        queued_bytes,
+                        backlog_limit: legacy_backlog_limit(
+                            profile.is_lan,
+                            cur_kbps,
+                            cur_fps,
+                            last_idr_state,
+                            now_us,
+                        ),
+                    },
+                );
+            }
+            rec.record_frame_sample(cur_kbps, 0.0, true);
+            continue;
+        }
+
+        // Send-side pressure routed exclusively through `NetSqc` (single authoritative writer).
+        if !profile.is_lan && (rtt_ms >= 300.0 || backlog_drop_streak >= 2) {
+            let dec = sqc.on_send_pressure(rtt_ms, backlog_drop_streak, sim_now);
+            let next_br = dec.video_bitrate_kbps.clamp(1_000, cur_kbps.max(1_000));
+            if next_br < cur_kbps {
+                let ctx = DecisionContext {
+                    rtt_ms,
+                    loss_percent: profile.loss_percent,
+                    queued_bytes,
+                    backlog_limit: legacy_backlog_limit(profile.is_lan, cur_kbps, cur_fps, last_idr_state, now_us),
+                };
+                rec.record_at(
+                    now_us,
+                    ControllerSource::Governor,
+                    DecisionParam::BitrateKbps,
+                    f64::from(cur_kbps),
+                    f64::from(next_br),
+                    dec.reason,
+                    ctx,
+                );
+                emit_decision_trace(
+                    ControllerSource::Governor,
+                    DecisionParam::BitrateKbps,
+                    f64::from(cur_kbps),
+                    f64::from(next_br),
+                    dec.reason,
+                    ctx,
+                );
+                cur_kbps = next_br;
+                backlog_drop_streak = 0;
+            }
+        }
+
+        let avg_p_bytes = ((cur_kbps as f64) * 125.0 / (cur_fps.max(1) as f64)).max(1_200.0);
+        let eff_fec = if is_keyframe {
+            if profile.is_lan && fec_ratio < 0.01 {
+                0.08
+            } else {
+                fec_ratio.max(0.18)
+            }
+        } else {
+            fec_ratio
+        };
+        let scene_mult = if is_keyframe {
+            8.0
+        } else if frame_idx % 90 < 15 {
+            1.45
+        } else {
+            0.95
+        };
+        let wire_bytes = (avg_p_bytes * scene_mult * (1.0 + f64::from(eff_fec))) as usize;
+
+        let limit = legacy_backlog_limit(profile.is_lan, cur_kbps, cur_fps, last_idr_state, now_us);
+        let kf_limit = legacy_keyframe_backlog_limit(profile.is_lan, limit);
+
+        let ctx = DecisionContext {
+            rtt_ms,
+            loss_percent: profile.loss_percent,
+            queued_bytes,
+            backlog_limit: if is_keyframe { kf_limit } else { limit },
+        };
+
+        if (!is_keyframe && queued_bytes > limit) || (is_keyframe && queued_bytes > kf_limit) {
+            dropping = true;
+            clean_pframes_since_drop = 0;
+            backlog_drop_streak = backlog_drop_streak.saturating_add(1);
+            rec.record_at(
+                now_us,
+                ControllerSource::BacklogGate,
+                DecisionParam::FrameDropped,
+                if is_keyframe { 1.0 } else { 0.0 },
+                queued_bytes as f64,
+                "backlog_exceeded",
+                ctx,
+            );
+            emit_decision_trace(
+                ControllerSource::BacklogGate,
+                DecisionParam::FrameDropped,
+                if is_keyframe { 1.0 } else { 0.0 },
+                queued_bytes as f64,
+                "backlog_exceeded",
+                ctx,
+            );
+
+            if idr.request_for_role(IdrReason::BacklogDrop, true, sim_now) {
+                force_idr = true;
+                rec.record_at(
+                    now_us,
+                    ControllerSource::IdrLimiter,
+                    DecisionParam::IdrRequested,
+                    0.0,
+                    idr.cooldown().as_millis() as f64,
+                    "sqc_backlog_drop_idr",
+                    ctx,
+                );
+            }
+            // Mirror production `main.rs:2144-2164`: route sustained backlog streak through sole `NetSqc`.
+            if !profile.is_lan && backlog_drop_streak >= 2 {
+                let dec = sqc.on_send_pressure(rtt_ms, backlog_drop_streak, sim_now);
+                let next_br = dec.video_bitrate_kbps.clamp(1_000, cur_kbps.max(1_000));
+                if next_br < cur_kbps {
+                    rec.record_at(
+                        now_us,
+                        ControllerSource::Governor,
+                        DecisionParam::BitrateKbps,
+                        f64::from(cur_kbps),
+                        f64::from(next_br),
+                        dec.reason,
+                        ctx,
+                    );
+                    emit_decision_trace(
+                        ControllerSource::Governor,
+                        DecisionParam::BitrateKbps,
+                        f64::from(cur_kbps),
+                        f64::from(next_br),
+                        dec.reason,
+                        ctx,
+                    );
+                    cur_kbps = next_br;
+                    backlog_drop_streak = 0;
+                }
+            }
+            rec.record_frame_sample(cur_kbps, 0.0, true);
+        } else {
+            dropping = false;
+            // Mirror production `main.rs:2172-2177`: require >=15 clean P-frames before clearing streak.
+            if !is_keyframe {
+                clean_pframes_since_drop = clean_pframes_since_drop.saturating_add(1);
+                if clean_pframes_since_drop >= 15 {
+                    backlog_drop_streak = 0;
+                }
+            }
+            queued_bytes = queued_bytes.saturating_add(wire_bytes);
+            sent_in_tel_window += 1;
+            delivered_bytes_in_tel_window = delivered_bytes_in_tel_window.saturating_add(wire_bytes);
+
+            if is_keyframe {
+                last_idr_state = Some((now_us, wire_bytes));
+                broken_chain = false;
+                idr.on_idr_sent(rtt_ms, sim_now);
+                rec.record_at(
+                    now_us,
+                    ControllerSource::IdrLimiter,
+                    DecisionParam::IdrEmitted,
+                    0.0,
+                    wire_bytes as f64,
+                    "idr_sent_paced",
+                    ctx,
+                );
+            }
+
+            let random_loss_hit = (rng.next_f64() * 100.0) < f64::from(profile.loss_percent);
+            let unrecovered_loss = router_tail_drop > 0
+                || (random_loss_hit && (rng.next_f64() > f64::from(eff_fec).min(0.65)));
+
+            if unrecovered_loss {
+                lost_in_tel_window += 1;
+                unrec_in_tel_window += 1;
+                broken_chain = true;
+                if idr.request_for_role(IdrReason::ViewerRequest, true, sim_now) {
+                    force_idr = true;
+                    rec.record_at(
+                        now_us,
+                        ControllerSource::IdrLimiter,
+                        DecisionParam::IdrRequested,
+                        0.0,
+                        1.0,
+                        "sqc_viewer_request_idr",
+                        ctx,
+                    );
+                }
+                rec.record_frame_sample(cur_kbps, 0.0, true);
+            } else if broken_chain {
+                // Mirror real `FecDecoder` (`need_idr = true` while reference chain is broken):
+                // re-ask `IdrArbiter` so recovery fires cleanly once cooldown elapses instead of stalling.
+                if idr.request_for_role(IdrReason::ViewerRequest, true, sim_now) {
+                    force_idr = true;
+                    rec.record_at(
+                        now_us,
+                        ControllerSource::IdrLimiter,
+                        DecisionParam::IdrRequested,
+                        0.0,
+                        1.0,
+                        "sqc_broken_chain_recovery_idr",
+                        ctx,
+                    );
+                }
+                rec.record_frame_sample(cur_kbps, 0.0, true);
+            } else {
+                let frame_lat_ms = 6.0 + (rtt_ms * 0.5);
+                rec.record_frame_sample(cur_kbps, frame_lat_ms, false);
+            }
+        }
+
+        // 1 Hz Telemetry tick driving sole authoritative `NetSqc`.
+        if frame_idx > 0 && frame_idx % u64::from(profile.fps) == 0 {
+            let observed_loss = if sent_in_tel_window > 0 {
+                (lost_in_tel_window as f32) * 100.0 / (sent_in_tel_window as f32)
+            } else {
+                profile.loss_percent
+            };
+            let unrec_cnt = unrec_in_tel_window;
+            let actual_kbps = ((delivered_bytes_in_tel_window as u64) * 8 / 1000) as u32;
+            sent_in_tel_window = 0;
+            lost_in_tel_window = 0;
+            unrec_in_tel_window = 0;
+            delivered_bytes_in_tel_window = 0;
+
+            let route_ceil = if profile.is_lan { 40_000 } else { 24_000 };
+            let dec = sqc.on_telemetry(
+                TelemetrySampleV2 {
+                    transport_loss_pct: observed_loss,
+                    fec_unrec_frames: unrec_cnt,
+                    local_drop_frames: 0,
+                    rtt_ms,
+                    actual_bitrate_kbps: actual_kbps.max(500),
+                    bitrate_ceiling_kbps: route_ceil,
+                },
+                sim_now,
+            );
+            let tel_ctx = DecisionContext {
+                rtt_ms,
+                loss_percent: observed_loss,
+                queued_bytes,
+                backlog_limit: limit,
+            };
+            if (dec.fec_ratio - fec_ratio).abs() >= 0.005 {
+                rec.record_at(
+                    now_us,
+                    ControllerSource::Governor,
+                    DecisionParam::FecRatio,
+                    f64::from(fec_ratio),
+                    f64::from(dec.fec_ratio),
+                    "sqc_authoritative_fec_update",
+                    tel_ctx,
+                );
+                fec_ratio = dec.fec_ratio;
+            }
+            let clamped = dec.video_bitrate_kbps.clamp(1_000, route_ceil);
+            if clamped != cur_kbps {
+                rec.record_at(
+                    now_us,
+                    ControllerSource::Governor,
+                    DecisionParam::BitrateKbps,
+                    f64::from(cur_kbps),
+                    f64::from(clamped),
+                    dec.reason,
+                    tel_ctx,
+                );
+                cur_kbps = clamped;
+            }
+        }
+    }
+
+    let wall_elapsed_ms = wall_start.elapsed().as_secs_f64() * 1000.0;
+    let summary = rec.summarize(profile.name, profile.duration_secs as f64);
+    (summary, wall_elapsed_ms)
+}
+
+fn s0_use_legacy_sim() -> bool {
+    std::env::var("QLINK_S0_LEGACY_SIM")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 fn maybe_write_json(filename: &str, json: &str) {
     if let Ok(dir) = std::env::var("QLINK_S0_OUT_DIR") {
         let path = PathBuf::from(dir).join(filename);
@@ -471,27 +846,47 @@ fn s0_reproduce_weak_net_oscillation_and_multi_writer_conflict() {
         duration_secs: 30,
     };
 
-    let (summary, _) = run_legacy_control_simulation(profile, true, false);
+    let (legacy_summary, _) = run_legacy_control_simulation(profile, true, false);
+    let (summary, _) = if s0_use_legacy_sim() {
+        (legacy_summary.clone(), 0.0)
+    } else {
+        run_sqc_converged_simulation(profile, true, false)
+    };
     let json = summary.to_json_pretty();
-    println!("\n[S0 BASELINE - WEAK NET]\n{json}\n");
+    println!(
+        "\n[S0 BASELINE - WEAK NET (converged vs legacy: conflicts {} -> {}, drop_ratio {:.3}% -> {:.3}%, idr {} -> {})]\n{json}\n",
+        legacy_summary.multi_writer_conflicts,
+        summary.multi_writer_conflicts,
+        legacy_summary.drop_ratio_percent,
+        summary.drop_ratio_percent,
+        legacy_summary.idr_emitted,
+        summary.idr_emitted,
+    );
     maybe_write_json("weak_net_baseline.json", &json);
 
-    // S0 must actually observe legacy oscillation: elevated IDR churn & multi-writer events.
-    assert!(
-        summary.idr_emitted >= 10,
-        "expected weak-net baseline to reproduce IDR churn, got {}",
-        summary.idr_emitted
-    );
-    assert!(
-        summary.total_decision_events > 20,
-        "expected structured decision events, got {}",
-        summary.total_decision_events
-    );
-    assert!(
-        summary.writes_by_source.len() >= 2,
-        "expected multiple legacy controllers writing in baseline, got {:?}",
-        summary.writes_by_source
-    );
+    if s0_use_legacy_sim() {
+        assert!(summary.idr_emitted >= 10);
+        assert!(summary.writes_by_source.len() >= 2);
+    } else {
+        // Stage 0 exit gate (QLK-034): zero multi-writer conflicts & significant drop reduction vs legacy!
+        assert_eq!(
+            summary.multi_writer_conflicts, 0,
+            "Stage 0 converged NetSqc must eliminate all multi-writer conflicts, got {}",
+            summary.multi_writer_conflicts
+        );
+        assert!(
+            summary.drop_ratio_percent < legacy_summary.drop_ratio_percent,
+            "Stage 0 converged drop_ratio ({:.3}%) must improve over legacy ({:.3}%)",
+            summary.drop_ratio_percent,
+            legacy_summary.drop_ratio_percent
+        );
+        assert!(
+            summary.idr_emitted < legacy_summary.idr_emitted,
+            "Stage 0 converged IDR count ({}) must improve over legacy ({})",
+            summary.idr_emitted,
+            legacy_summary.idr_emitted
+        );
+    }
 }
 
 #[test]
@@ -509,11 +904,16 @@ fn s0_lan_normal_baseline() {
         duration_secs: 15,
     };
 
-    let (summary, _) = run_legacy_control_simulation(profile, true, false);
+    let (summary, _) = if s0_use_legacy_sim() {
+        run_legacy_control_simulation(profile, true, false)
+    } else {
+        run_sqc_converged_simulation(profile, true, false)
+    };
     let json = summary.to_json_pretty();
     println!("\n[S0 BASELINE - LAN NORMAL]\n{json}\n");
     maybe_write_json("lan_baseline.json", &json);
 
+    assert_eq!(summary.multi_writer_conflicts, 0);
     assert_eq!(summary.dropped_frames, 0, "clean LAN baseline should drop 0 frames");
     assert!(
         summary.latency_ms.p95 < 15.0,
@@ -537,8 +937,16 @@ fn s0_logging_toggle_distribution_equivalence() {
         duration_secs: 30,
     };
 
-    let (off_sum, off_ms) = run_legacy_control_simulation(profile, false, false);
-    let (on_sum, on_ms) = run_legacy_control_simulation(profile, true, true);
+    let (off_sum, off_ms) = if s0_use_legacy_sim() {
+        run_legacy_control_simulation(profile, false, false)
+    } else {
+        run_sqc_converged_simulation(profile, false, false)
+    };
+    let (on_sum, on_ms) = if s0_use_legacy_sim() {
+        run_legacy_control_simulation(profile, true, true)
+    } else {
+        run_sqc_converged_simulation(profile, true, true)
+    };
     set_decision_log_enabled(false);
 
     // Zero behavioral drift: bitrate & latency distributions must match identically.

@@ -90,8 +90,9 @@ pub fn default_backup_path() -> PathBuf {
     #[cfg(windows)]
     {
         if let Ok(pd) = std::env::var("ProgramData") {
-            let dir = PathBuf::from(pd).join("Qlink");
+            let dir = PathBuf::from(pd).join("Qlink").join("secure");
             if std::fs::create_dir_all(&dir).is_ok() {
+                harden_ccd_path(&dir, true);
                 let probe = dir.join(".vdd_write_probe");
                 if std::fs::write(&probe, b"ok").is_ok() {
                     let _ = std::fs::remove_file(&probe);
@@ -107,6 +108,77 @@ pub fn default_backup_path() -> PathBuf {
     }
     std::env::temp_dir().join("qlink_display_topology_backup.json")
 }
+
+fn is_qlink_secure_dir(dir: &std::path::Path) -> bool {
+    let lower = dir.to_string_lossy().to_ascii_lowercase();
+    lower.contains("\\qlink\\secure") || lower.contains("/qlink/secure")
+}
+
+#[cfg(windows)]
+fn is_ccd_elevated() -> bool {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct TokenElevation {
+        token_is_elevated: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h: *mut c_void) -> i32;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(proc_h: *mut c_void, access: u32, tok: *mut *mut c_void) -> i32;
+        fn GetTokenInformation(
+            tok: *mut c_void,
+            class: u32,
+            info: *mut c_void,
+            len: u32,
+            ret_len: *mut u32,
+        ) -> i32;
+    }
+    let mut tok: *mut c_void = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), 0x0008, &mut tok) } == 0 || tok.is_null() {
+        return false;
+    }
+    let mut elev = TokenElevation { token_is_elevated: 0 };
+    let mut ret_len = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            tok,
+            20,
+            (&mut elev as *mut TokenElevation).cast(),
+            std::mem::size_of::<TokenElevation>() as u32,
+            &mut ret_len,
+        )
+    };
+    unsafe { CloseHandle(tok); }
+    ok != 0 && elev.token_is_elevated != 0
+}
+
+#[cfg(windows)]
+fn harden_ccd_path(path: &std::path::Path, is_dir: bool) {
+    use std::os::windows::process::CommandExt;
+    if !is_ccd_elevated() {
+        return;
+    }
+    if is_dir && !is_qlink_secure_dir(path) {
+        return;
+    }
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let sys_grant = if is_dir { "*S-1-5-18:(OI)(CI)F" } else { "*S-1-5-18:F" };
+    let adm_grant = if is_dir { "*S-1-5-32-544:(OI)(CI)F" } else { "*S-1-5-32-544:F" };
+    let _ = std::process::Command::new("icacls")
+        .creation_flags(CREATE_NO_WINDOW)
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r", sys_grant, "/grant:r", adm_grant, "/Q"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+#[cfg(not(windows))]
+fn harden_ccd_path(_path: &std::path::Path, _is_dir: bool) {}
 
 impl CcdTopologyGuard {
     pub fn new(backup_path: PathBuf) -> Self {
@@ -128,11 +200,17 @@ impl CcdTopologyGuard {
     pub fn write_backup_to_disk(&self, backup: &SavedTopologyBackup) -> Result<()> {
         if let Some(parent) = self.backup_path.parent() {
             let _ = std::fs::create_dir_all(parent);
+            if is_qlink_secure_dir(parent) {
+                harden_ccd_path(parent, true);
+            }
         }
         let tmp = self.backup_path.with_extension("json.tmp");
         let bytes = serde_json::to_vec_pretty(backup)?;
         std::fs::write(&tmp, bytes)?;
         std::fs::rename(&tmp, &self.backup_path)?;
+        if self.backup_path.parent().is_some_and(is_qlink_secure_dir) {
+            harden_ccd_path(&self.backup_path, false);
+        }
         Ok(())
     }
 

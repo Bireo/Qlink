@@ -223,6 +223,18 @@ struct HardAuxEvent {
     nonce: [u8; 8],
 }
 
+/// QLK-013: Verifies that `target_ip` is a routable public IPv4 AND shares a `/24` prefix with at
+/// least one session-observed peer public IPv4 (prevents third-party UDP reflection/spray abuse).
+pub fn is_allowed_spray_target(target_ip: Ipv4Addr, observed_public_v4s: &[Ipv4Addr]) -> bool {
+    if !crate::upnp::is_routable_public_v4(target_ip) || observed_public_v4s.is_empty() {
+        return false;
+    }
+    let prefix = &target_ip.octets()[..3];
+    observed_public_v4s
+        .iter()
+        .any(|obs| crate::upnp::is_routable_public_v4(*obs) && &obs.octets()[..3] == prefix)
+}
+
 /// Hard-NAT side background runner: opens `cfg.hard_sockets` (default 256) auxiliary sockets
 /// smoothly paced at `cfg.pacing_pps`, punches `easy_targets`, and on `cfg.confirm_wins`
 /// consecutive verified HMAC replies promotes the winning socket into `mux.promote_direct_socket`
@@ -232,11 +244,36 @@ pub async fn run_bg_birthday_hard_opener(
     probe_key: [u8; 32],
     easy_targets: Vec<SocketAddr>,
     cfg: BgBirthdayConfig,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Option<BirthdayWin> {
+    run_bg_birthday_hard_opener_inner(mux, probe_key, easy_targets, cfg, cancel_rx, false).await
+}
+
+#[cfg(any(test, feature = "loopback-test"))]
+pub async fn run_bg_birthday_hard_opener_loopback_test(
+    mux: MuxHandle,
+    probe_key: [u8; 32],
+    easy_targets: Vec<SocketAddr>,
+    cfg: BgBirthdayConfig,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Option<BirthdayWin> {
+    run_bg_birthday_hard_opener_inner(mux, probe_key, easy_targets, cfg, cancel_rx, true).await
+}
+
+async fn run_bg_birthday_hard_opener_inner(
+    mux: MuxHandle,
+    probe_key: [u8; 32],
+    easy_targets: Vec<SocketAddr>,
+    cfg: BgBirthdayConfig,
     mut cancel_rx: Option<watch::Receiver<bool>>,
+    allow_loopback_for_test: bool,
 ) -> Option<BirthdayWin> {
     let targets: Vec<SocketAddr> = easy_targets
         .into_iter()
-        .filter(is_sane_probe_target)
+        .filter(|a| {
+            is_sane_probe_target(a)
+                || (allow_loopback_for_test && a.ip().is_loopback() && a.port() >= 1024)
+        })
         .take(4)
         .collect();
     if targets.is_empty() || cfg.hard_sockets == 0 {
@@ -248,8 +285,17 @@ pub async fn run_bg_birthday_hard_opener(
     let bypass_if = mux.tun_bypass_if_index();
     let (ev_tx, mut ev_rx) = mpsc::channel::<HardAuxEvent>(256);
 
+    struct AbortHandlesOnDrop(Vec<tokio::task::JoinHandle<()>>);
+    impl Drop for AbortHandlesOnDrop {
+        fn drop(&mut self) {
+            for h in self.0.drain(..) {
+                h.abort();
+            }
+        }
+    }
+
     let mut sockets: Vec<Arc<UdpSocket>> = Vec::with_capacity(cfg.hard_sockets);
-    let mut reader_handles = Vec::with_capacity(cfg.hard_sockets);
+    let mut reader_handles = AbortHandlesOnDrop(Vec::with_capacity(cfg.hard_sockets));
     let mut pending: HashMap<[u8; 8], (usize, Instant)> = HashMap::new();
     let mut probes_sent = 0usize;
 
@@ -278,7 +324,7 @@ pub async fn run_bg_birthday_hard_opener(
 
             let r_sock = sock.clone();
             let r_tx = ev_tx.clone();
-            reader_handles.push(tokio::spawn(async move {
+            reader_handles.0.push(tokio::spawn(async move {
                 let mut buf = [0u8; 256];
                 loop {
                     match r_sock.recv_from(&mut buf).await {
@@ -416,9 +462,7 @@ pub async fn run_bg_birthday_hard_opener(
     }
 
     // Abort all aux reader tasks cleanly before promoting the winning socket
-    for h in reader_handles {
-        h.abort();
-    }
+    drop(reader_handles);
     tokio::task::yield_now().await;
 
     let (win_idx, peer_addr, rtt_ms) = confirmed_winner?;
@@ -501,7 +545,40 @@ async fn handle_hard_event(
 /// CGNAT), then smoothly sprays `cfg.easy_spray_ports` distinct ports across `1024..=65535` at
 /// `cfg.pacing_pps` from `mux`'s direct/primary socket until `cfg.confirm_wins` consecutive HMAC
 /// replies confirm a bidirectional direct path.
+///
+/// QLK-013: Strictly enforces `is_allowed_spray_target(hard_ip, observed_public_v4s)` (same `/24`
+/// observed public IPv4 only, rejecting loopback/metadata/private/arbitrary third-party IPs and
+/// privileged `< 1024` ports).
+#[allow(clippy::too_many_arguments)]
 pub async fn run_bg_birthday_easy_sprayer(
+    mux: MuxHandle,
+    probe_rx: &mut mpsc::Receiver<DemuxPacket>,
+    probe_key: [u8; 32],
+    hard_ip: Ipv4Addr,
+    observed_public_v4s: &[Ipv4Addr],
+    anchor_ports: &[u16],
+    stride_hint: Option<i32>,
+    cfg: BgBirthdayConfig,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Option<BirthdayWin> {
+    run_bg_birthday_easy_sprayer_inner(
+        mux,
+        probe_rx,
+        probe_key,
+        hard_ip,
+        observed_public_v4s,
+        anchor_ports,
+        stride_hint,
+        cfg,
+        cancel_rx,
+        false,
+    )
+    .await
+}
+
+#[cfg(any(test, feature = "loopback-test"))]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_bg_birthday_easy_sprayer_loopback_test(
     mux: MuxHandle,
     probe_rx: &mut mpsc::Receiver<DemuxPacket>,
     probe_key: [u8; 32],
@@ -509,8 +586,46 @@ pub async fn run_bg_birthday_easy_sprayer(
     anchor_ports: &[u16],
     stride_hint: Option<i32>,
     cfg: BgBirthdayConfig,
-    mut cancel_rx: Option<watch::Receiver<bool>>,
+    cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Option<BirthdayWin> {
+    run_bg_birthday_easy_sprayer_inner(
+        mux,
+        probe_rx,
+        probe_key,
+        hard_ip,
+        &[hard_ip],
+        anchor_ports,
+        stride_hint,
+        cfg,
+        cancel_rx,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_bg_birthday_easy_sprayer_inner(
+    mux: MuxHandle,
+    probe_rx: &mut mpsc::Receiver<DemuxPacket>,
+    probe_key: [u8; 32],
+    hard_ip: Ipv4Addr,
+    observed_public_v4s: &[Ipv4Addr],
+    anchor_ports: &[u16],
+    stride_hint: Option<i32>,
+    cfg: BgBirthdayConfig,
+    mut cancel_rx: Option<watch::Receiver<bool>>,
+    allow_loopback_for_test: bool,
+) -> Option<BirthdayWin> {
+    let target_ok = is_allowed_spray_target(hard_ip, observed_public_v4s)
+        || (allow_loopback_for_test && hard_ip.is_loopback());
+    if !target_ok {
+        tracing::warn!(
+            target_ip = %hard_ip,
+            observed_count = observed_public_v4s.len(),
+            "QLK-013: Rejected EasySprayer target outside same-/24 observed public IPv4 allowlist"
+        );
+        return None;
+    }
     let started = Instant::now();
     let deadline = tokio::time::Instant::now() + cfg.timeout;
 
@@ -523,7 +638,7 @@ pub async fn run_bg_birthday_easy_sprayer(
     let mut queue: Vec<SocketAddr> = Vec::with_capacity(cfg.easy_spray_ports + 128);
     let anchor_sas: Vec<SocketAddr> = anchor_ports
         .iter()
-        .filter(|&&p| p != 0)
+        .filter(|&&p| p >= 1024)
         .map(|&p| SocketAddr::new(IpAddr::V4(hard_ip), p))
         .collect();
     for &sa in &anchor_sas {
@@ -611,6 +726,14 @@ pub async fn run_bg_birthday_easy_sprayer(
                 }
                 pkt = probe_rx.recv() => {
                     let Some(pkt) = pkt else { return None };
+                    let from_ok = (is_sane_probe_target(&pkt.from)
+                        && matches!(pkt.from.ip(), IpAddr::V4(v4) if is_allowed_spray_target(v4, observed_public_v4s)))
+                        || (allow_loopback_for_test
+                            && pkt.from.ip().is_loopback()
+                            && pkt.from.port() >= 1024);
+                    if !from_ok {
+                        continue;
+                    }
                     let Some((kind, nonce)) = verify_probe(&pkt.data, &probe_key) else {
                         continue;
                     };
@@ -747,14 +870,14 @@ mod tests {
 
         // Spawn HardOpener (Host) & EasySprayer (Viewer) concurrently
         let h_mux_c = h_mux.clone();
-        let hard_fut = run_bg_birthday_hard_opener(
+        let hard_fut = run_bg_birthday_hard_opener_loopback_test(
             h_mux_c,
             probe_key,
             vec![v_easy_addr],
             cfg_hard,
             None,
         );
-        let easy_fut = run_bg_birthday_easy_sprayer(
+        let easy_fut = run_bg_birthday_easy_sprayer_loopback_test(
             v_mux.clone(),
             &mut v_ch.probe_rx,
             probe_key,
@@ -774,5 +897,38 @@ mod tests {
             h_relay_orig,
             "relay_slot must remain completely intact!"
         );
+    }
+
+    #[tokio::test]
+    async fn qlk013_easy_sprayer_rejects_loopback_metadata_and_cross_slash24() {
+        let obs = [Ipv4Addr::new(114, 242, 10, 20)];
+        // Same /24 public IPv4 allowed
+        assert!(is_allowed_spray_target(Ipv4Addr::new(114, 242, 10, 99), &obs));
+        // Different /24 public IPv4 rejected
+        assert!(!is_allowed_spray_target(Ipv4Addr::new(114, 242, 11, 20), &obs));
+        // Loopback, metadata, CGNAT, RFC1918, Fake-IP rejected
+        assert!(!is_allowed_spray_target(Ipv4Addr::LOCALHOST, &[Ipv4Addr::LOCALHOST]));
+        assert!(!is_allowed_spray_target(Ipv4Addr::new(169, 254, 169, 254), &[Ipv4Addr::new(169, 254, 169, 254)]));
+        assert!(!is_allowed_spray_target(Ipv4Addr::new(100, 100, 100, 200), &[Ipv4Addr::new(100, 100, 100, 200)]));
+        assert!(!is_allowed_spray_target(Ipv4Addr::new(192, 168, 1, 10), &[Ipv4Addr::new(192, 168, 1, 10)]));
+        assert!(!is_allowed_spray_target(Ipv4Addr::new(114, 242, 10, 20), &[]));
+
+        let (_sock, mux, mut ch) = bind_mux_socket(0).unwrap();
+        let res = run_bg_birthday_easy_sprayer(
+            mux,
+            &mut ch.probe_rx,
+            [0x33; 32],
+            Ipv4Addr::new(1, 1, 1, 1),
+            &obs,
+            &[53, 80, 443],
+            None,
+            BgBirthdayConfig {
+                timeout: Duration::from_millis(150),
+                ..BgBirthdayConfig::default()
+            },
+            None,
+        )
+        .await;
+        assert!(res.is_none(), "cross-/24 spray target must be rejected immediately");
     }
 }

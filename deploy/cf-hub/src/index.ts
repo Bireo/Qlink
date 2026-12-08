@@ -20,6 +20,7 @@ import {
   getBytesField,
   getStringField,
   getVarintField,
+  hasDuplicateSingularFields,
   isConnectRequestForceRelay,
   parseFields,
   stampConnectRequestSameAccount,
@@ -323,13 +324,20 @@ export default {
 export class QlinkHubDO extends DurableObject<Env> {
   private sql: SqlStorage;
   private serverSecret: Uint8Array;
+  // M-05: In-memory caches to eliminate per-packet SQLite reads and O(N) socket attachment scans.
+  private allowPureRelayCache: boolean | null = null;
+  private hostWsCache = new Map<string, { ws: WebSocket; meta: WsMeta }>();
+  private viewerWsCache = new Map<string, { ws: WebSocket; meta: WsMeta }>();
+  private relayRateWindow = new Map<string, { windowStartMs: number; bytes: number }>();
 
   private getAllowPureRelay(): boolean {
+    if (this.allowPureRelayCache !== null) return this.allowPureRelayCache;
     const row = this.sql
       .exec(`SELECT v FROM meta WHERE k = 'allow_pure_relay'`)
       .toArray()[0] as { v: string } | undefined;
-    if (!row) return true;
-    return row.v !== "false" && row.v !== "0";
+    const val = !row ? true : row.v !== "false" && row.v !== "0";
+    this.allowPureRelayCache = val;
+    return val;
   }
 
   private setAllowPureRelay(allow: boolean): boolean {
@@ -337,6 +345,7 @@ export class QlinkHubDO extends DurableObject<Env> {
       `INSERT OR REPLACE INTO meta (k, v) VALUES ('allow_pure_relay', ?)`,
       allow ? "true" : "false"
     );
+    this.allowPureRelayCache = allow;
     return allow;
   }
 
@@ -549,25 +558,55 @@ export class QlinkHubDO extends DurableObject<Env> {
     return null;
   }
 
-  private getOnlineHosts(): Map<string, { ws: WebSocket; meta: WsMeta }> {
-    const map = new Map<string, { ws: WebSocket; meta: WsMeta }>();
+  private rebuildWsCaches(): void {
+    this.hostWsCache.clear();
+    this.viewerWsCache.clear();
     for (const ws of this.ctx.getWebSockets()) {
       const meta = ws.deserializeAttachment() as WsMeta | null;
       if (meta?.kind === "host" && meta.deviceId) {
-        map.set(meta.deviceId, { ws, meta });
+        this.hostWsCache.set(meta.deviceId, { ws, meta });
+      } else if (meta?.kind === "viewer" && meta.sessionId) {
+        this.viewerWsCache.set(meta.sessionId, { ws, meta });
       }
     }
-    return map;
+  }
+
+  private getOnlineHosts(): Map<string, { ws: WebSocket; meta: WsMeta }> {
+    this.rebuildWsCaches();
+    return new Map(this.hostWsCache);
+  }
+
+  private getHostFast(deviceId: string): { ws: WebSocket; meta: WsMeta } | undefined {
+    const hit = this.hostWsCache.get(deviceId);
+    if (hit && hit.ws.readyState === WebSocket.OPEN) return hit;
+    this.rebuildWsCaches();
+    return this.hostWsCache.get(deviceId);
   }
 
   private findViewerBySession(sessionId: string): { ws: WebSocket; meta: WsMeta } | null {
-    for (const ws of this.ctx.getWebSockets()) {
-      const meta = ws.deserializeAttachment() as WsMeta | null;
-      if (meta?.kind === "viewer" && meta.sessionId === sessionId) {
-        return { ws, meta };
+    const hit = this.viewerWsCache.get(sessionId);
+    if (hit && hit.ws.readyState === WebSocket.OPEN) return hit;
+    this.rebuildWsCaches();
+    return this.viewerWsCache.get(sessionId) ?? null;
+  }
+
+  private allowRelayBytes(sessionId: string, byteLen: number): boolean {
+    // M-05: Per-session 50 Mbps (~6.25 MB/s) cap on DO WS relay fast path.
+    const MAX_BYTES_PER_SEC = 6_250_000;
+    const now = Date.now();
+    let st = this.relayRateWindow.get(sessionId);
+    if (!st || now - st.windowStartMs >= 1000) {
+      if (this.relayRateWindow.size > 1024) {
+        for (const [k, v] of this.relayRateWindow) {
+          if (now - v.windowStartMs > 10_000) this.relayRateWindow.delete(k);
+        }
       }
+      st = { windowStartMs: now, bytes: byteLen };
+      this.relayRateWindow.set(sessionId, st);
+      return true;
     }
-    return null;
+    st.bytes += byteLen;
+    return st.bytes <= MAX_BYTES_PER_SEC;
   }
 
   private resolveTargetDeviceId(input: string): string {
@@ -2020,9 +2059,45 @@ export class QlinkHubDO extends DurableObject<Env> {
         wallpaper_b64?: string;
         hardware?: Record<string, unknown>;
         installed_apps?: unknown[];
+        public_key_hex?: string;
+        bind_timestamp?: number;
+        bind_signature_hex?: string;
       };
       const deviceId = (body.device_id || "").trim().slice(0, 64);
       if (!deviceId) return jsonResp({ error: "device_id 不能为空" }, 400);
+
+      // SEC-03: Require target device Ed25519 Proof-of-Possession (PoP) via signed headers or body PoP.
+      const hdrSig = (request.headers.get("x-qlink-signature") || "").trim();
+      const hdrDevId = (request.headers.get("x-qlink-device-id") || "").trim();
+      const hdrPubHex = (request.headers.get("x-qlink-pubkey") || "").trim();
+      let headerPopOk = false;
+      if (hdrSig && hdrDevId === deviceId && hdrPubHex.length === 64) {
+        const hdrPk = fromHex(hdrPubHex);
+        if (hdrPk.length === 32 && deriveDeviceIdFromPubkey(hdrPk) === deviceId) {
+          headerPopOk = true;
+        }
+      }
+      let bodyPopOk = false;
+      if (!headerPopOk && body.public_key_hex && typeof body.bind_timestamp === "number" && body.bind_signature_hex) {
+        const nowSec = Math.floor(Date.now() / 1000);
+        const pkBytes = fromHex(body.public_key_hex.trim());
+        const sigBytes = fromHex(body.bind_signature_hex.trim());
+        if (
+          Math.abs(nowSec - body.bind_timestamp) <= 300 &&
+          pkBytes.length === 32 &&
+          sigBytes.length === 64 &&
+          deriveDeviceIdFromPubkey(pkBytes) === deviceId
+        ) {
+          const popMsg = new TextEncoder().encode(`QLINK-BIND-V1\n${user.id}\n${deviceId}\n${body.bind_timestamp}`);
+          bodyPopOk = await verifyEd25519Signature(pkBytes, popMsg, sigBytes);
+        }
+      }
+      if (!headerPopOk && !bodyPopOk) {
+        return jsonResp(
+          { error: "设备绑定缺少目标设备 Ed25519 私钥持有证明 (PoP)", code: "device_pop_required" },
+          403
+        );
+      }
 
       const existing = this.sql
         .exec(`SELECT * FROM devices WHERE device_id = ?`, deviceId)
@@ -2367,22 +2442,27 @@ export class QlinkHubDO extends DurableObject<Env> {
     if (raw.length > 17 && raw[0] === 0x04) {
       if (!this.getAllowPureRelay()) return;
       const sessionId = td.decode(raw.subarray(1, 17));
+      if (!this.allowRelayBytes(sessionId, raw.byteLength)) return;
       const senderMeta = ws.deserializeAttachment() as WsMeta | null;
       if (!senderMeta) return;
       if (senderMeta.kind === "viewer") {
         if (senderMeta.sessionId !== sessionId || !senderMeta.targetDeviceId) return;
-        const host = this.getOnlineHosts().get(senderMeta.targetDeviceId);
+        const host = this.getHostFast(senderMeta.targetDeviceId);
         if (host) {
           try {
             host.ws.send(raw);
-          } catch {}
+          } catch {
+            this.hostWsCache.delete(senderMeta.targetDeviceId);
+          }
         }
       } else if (senderMeta.kind === "host" && senderMeta.deviceId) {
         const viewer = this.findViewerBySession(sessionId);
         if (viewer && viewer.meta.targetDeviceId === senderMeta.deviceId) {
           try {
             viewer.ws.send(raw);
-          } catch {}
+          } catch {
+            this.viewerWsCache.delete(sessionId);
+          }
         }
       }
       return;
@@ -2468,6 +2548,11 @@ export class QlinkHubDO extends DurableObject<Env> {
         case 3: {
           // ConnectRequest — supports BOTH permanent `QL-...` ID AND 9-digit `842602123` short_id!
           const f = parseFields(body.bytes);
+          // SEC-05: Reject duplicate singular tags to defeat protobuf parser-differential smuggling.
+          if (hasDuplicateSingularFields(f, [1, 2, 3, 4, 6, 7, 8, 9, 10, 11])) {
+            ws.send(encodeConnectReject("", "非法重复协议字段"));
+            return;
+          }
           const sessionId = getStringField(f, 1);
           const rawTargetId = getStringField(f, 2);
           const targetId = this.resolveTargetDeviceId(rawTargetId);

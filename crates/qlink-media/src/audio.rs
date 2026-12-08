@@ -351,6 +351,9 @@ impl AudioXorFecEncoder {
     }
 }
 
+/// Maximum raw Opus/audio payload accepted by XOR-FEC decoder (QLK-052).
+pub const MAX_AUDIO_FEC_PACKET_BYTES: usize = 4096;
+
 /// 0-RTT XOR-parity FEC decoder for Opus audio datagrams.
 #[derive(Default)]
 pub struct AudioXorFecDecoder {
@@ -368,6 +371,9 @@ impl AudioXorFecDecoder {
     /// Records a received raw Opus data packet and returns any missing `(seq, recovered_payload)`
     /// that can now be reconstructed from a buffered parity packet.
     pub fn push_data(&mut self, seq: u32, payload: &[u8]) -> Option<(u32, Vec<u8>)> {
+        if payload.len() > MAX_AUDIO_FEC_PACKET_BYTES {
+            return None;
+        }
         self.recent.entry(seq).or_insert_with(|| payload.to_vec());
         while self.recent.len() > 32 {
             let Some(&oldest) = self.recent.keys().next() else {
@@ -380,7 +386,9 @@ impl AudioXorFecDecoder {
 
     /// Feeds one `MEDIA_AUDIO_OPUS_FEC` (`0x28`) parity payload and immediately attempts 0-RTT recovery.
     pub fn push_parity(&mut self, fec_payload: &[u8]) -> Option<(u32, Vec<u8>)> {
-        if fec_payload.len() < AUDIO_FEC_HEADER_LEN {
+        if fec_payload.len() < AUDIO_FEC_HEADER_LEN
+            || fec_payload.len() > AUDIO_FEC_HEADER_LEN + MAX_AUDIO_FEC_PACKET_BYTES
+        {
             return None;
         }
         let base_seq = u32::from_be_bytes([
@@ -394,6 +402,9 @@ impl AudioXorFecDecoder {
             return None;
         }
         let xor_len = u16::from_be_bytes([fec_payload[5], fec_payload[6]]);
+        if usize::from(xor_len) > MAX_AUDIO_FEC_PACKET_BYTES {
+            return None;
+        }
         let xor_bytes = fec_payload[AUDIO_FEC_HEADER_LEN..].to_vec();
         self.parity.insert(base_seq, (group_len, xor_len, xor_bytes));
         while self.parity.len() > 8 {
@@ -444,7 +455,7 @@ impl AudioXorFecDecoder {
                     }
                 }
                 let final_len = usize::from(rec_len);
-                if final_len > 0 && final_len <= rec.len() {
+                if final_len > 0 && final_len <= MAX_AUDIO_FEC_PACKET_BYTES && final_len <= rec.len() {
                     rec.truncate(final_len);
                     recovered = Some((target_seq, rec));
                 }
@@ -654,5 +665,21 @@ mod tests {
         assert_eq!(saturated, 0, "CELT Opus must not saturate/clip 27k peak signal");
         assert!(max_abs <= 31_500, "unexpected peak overshoot: {max_abs}");
         assert!(mean.abs() < 80.0, "unexpected DC bias in Opus output: {mean:.1}");
+    }
+
+    #[test]
+    fn qlk052_audio_fec_rejects_oversized_payloads() {
+        let mut fec_dec = AudioXorFecDecoder::new();
+        let huge_data = vec![0x55u8; MAX_AUDIO_FEC_PACKET_BYTES + 1];
+        assert!(fec_dec.push_data(1, &huge_data).is_none());
+        let mut huge_parity = vec![0u8; AUDIO_FEC_HEADER_LEN + MAX_AUDIO_FEC_PACKET_BYTES + 1];
+        huge_parity[4] = 4;
+        assert!(fec_dec.push_parity(&huge_parity).is_none());
+        let mut bad_xor_len = vec![0u8; AUDIO_FEC_HEADER_LEN + 64];
+        bad_xor_len[4] = 4;
+        let bad = ((MAX_AUDIO_FEC_PACKET_BYTES + 10) as u16).to_be_bytes();
+        bad_xor_len[5] = bad[0];
+        bad_xor_len[6] = bad[1];
+        assert!(fec_dec.push_parity(&bad_xor_len).is_none());
     }
 }

@@ -466,17 +466,23 @@ struct RemoteDesktopView: View {
         if refreshing { return }
         refreshing = true
         defer { refreshing = false }
-        let bindKey = "\(authToken)|\(bridge.localDeviceId)"
-        if bridge.localDeviceId.hasPrefix("QL-"), boundSessionKey != bindKey {
+        let accountId = currentUser?.id ?? ""
+        let bindKey = "\(authToken)|\(bridge.localDeviceId)|\(accountId)"
+        if bridge.localDeviceId.hasPrefix("QL-"), !accountId.isEmpty, boundSessionKey != bindKey {
             // Claim `boundSessionKey` immediately before awaiting so concurrent login/task refreshes
             // never fire duplicate `POST /api/devices/bind` requests within 150ms!
             boundSessionKey = bindKey
-            await HubAccountClient.bindDevice(
+            let pop = bridge.signBindDevicePop(accountId: accountId)
+            let ok = await HubAccountClient.bindDevice(
                 hubHttp: hubHttp,
                 token: authToken,
                 deviceId: bridge.localDeviceId,
-                hostname: UIDevice.current.name
+                hostname: UIDevice.current.name,
+                popFields: pop
             )
+            if !ok {
+                boundSessionKey = ""
+            }
         }
         do {
             let now = Date()

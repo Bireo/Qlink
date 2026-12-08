@@ -10,18 +10,41 @@ use qlink_proto::control::{CursorShape, QualityIntentMode, VideoCodec};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-#[cfg(test)]
-use std::time::Duration;
-use std::time::Instant;
-use tokio::sync::{broadcast, mpsc, watch};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, watch};
 
 pub const MAX_ACTIVE_RENDITIONS: usize = 2;
 pub const MAX_CONCURRENT_VIEWERS: usize = 4;
-#[cfg(test)]
 pub const CAPTURE_GRACE_PERIOD: Duration = Duration::from_secs(10);
-#[cfg(test)]
 pub const RENDITION_GRACE_PERIOD: Duration = Duration::from_secs(5);
-const SUBSCRIBER_QUEUE_CAP: usize = 4;
+
+/// Feature flag `QLINK_S6_RESOURCE_REAP` (default ON; set `=0` to disable Stage 6 periodic resource reaping).
+pub fn resource_reap_enabled() -> bool {
+    std::env::var("QLINK_S6_RESOURCE_REAP")
+        .map(|v| {
+            let t = v.trim();
+            t != "0" && !t.eq_ignore_ascii_case("false")
+        })
+        .unwrap_or(true)
+}
+const SUBSCRIBER_QUEUE_CAP_LEGACY: usize = 4;
+const SUBSCRIBER_QUEUE_CAP_S2: usize = 3;
+
+/// Feature flag `QLINK_S2_QUEUE_BACKPRESSURE` (default ON; set `=0` to revert to legacy queue depth & no pre-encode skip).
+pub fn queue_backpressure_enabled() -> bool {
+    std::env::var("QLINK_S2_QUEUE_BACKPRESSURE")
+        .map(|v| {
+            let t = v.trim();
+            t != "0" && !t.eq_ignore_ascii_case("false")
+        })
+        .unwrap_or(true)
+}
+
+fn epoch_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ActiveStreamState {
@@ -55,6 +78,8 @@ pub struct VideoProducerControl {
     pub target_min_qp: Arc<AtomicU32>,
     pub target_max_qp: Arc<AtomicU32>,
     pub tight_vbv: Arc<AtomicBool>,
+    /// Live link cleanliness published by `NetSqc` so `EncodeSqc` never upscales during active loss/congestion.
+    pub link_clean: Arc<AtomicBool>,
     pub user_scale_pct: Arc<AtomicU32>,
     pub show_native_cursor: Arc<AtomicBool>,
     pub peer_hw_cursor_passthrough: Arc<AtomicBool>,
@@ -66,6 +91,16 @@ pub struct VideoProducerControl {
     pub stream_state_tx: watch::Sender<ActiveStreamState>,
     pub cursor_tx: broadcast::Sender<CursorShape>,
     pub frame_seq: Arc<AtomicU32>,
+    /// Stage 2 S2.2: Pre-encode backpressure signal from Controller (`0=ok, 1=mild, 2=heavy`).
+    pub tx_backpressure_level: Arc<AtomicU8>,
+    /// Stage 2 S2.1: Last authorized interactive input timestamp (epoch ms) for instant static-wake.
+    pub last_input_epoch_ms: Arc<AtomicU64>,
+    /// Stage 3: Live content class (`0=Static, 1=OfficeText, 2=Motion`) fed to encoder preset/QP/AQ.
+    pub content_hint: Arc<AtomicU8>,
+    /// Stage 3: Explicit weak-net quality degradation policy notice propagated to Viewer HUD.
+    pub degradation_notice: Arc<Mutex<String>>,
+    /// Process-wide per-rendition IDR arbiter shared by all subscribers (QLK-033).
+    pub idr_arbiter: Arc<Mutex<qlink_media::idr::IdrArbiter>>,
 }
 
 impl VideoProducerControl {
@@ -111,6 +146,7 @@ impl VideoProducerControl {
             target_min_qp: Arc::new(AtomicU32::new(10)),
             target_max_qp: Arc::new(AtomicU32::new(34)),
             tight_vbv: Arc::new(AtomicBool::new(false)),
+            link_clean: Arc::new(AtomicBool::new(true)),
             user_scale_pct: Arc::new(AtomicU32::new(100)),
             show_native_cursor: Arc::new(AtomicBool::new(true)),
             peer_hw_cursor_passthrough: Arc::new(AtomicBool::new(false)),
@@ -122,7 +158,64 @@ impl VideoProducerControl {
             stream_state_tx,
             cursor_tx,
             frame_seq: Arc::new(AtomicU32::new(1)),
+            tx_backpressure_level: Arc::new(AtomicU8::new(0)),
+            last_input_epoch_ms: Arc::new(AtomicU64::new(0)),
+            content_hint: Arc::new(AtomicU8::new(1)), // OfficeText default
+            degradation_notice: Arc::new(Mutex::new(String::new())),
+            idr_arbiter: Arc::new(Mutex::new(qlink_media::idr::IdrArbiter::new(
+                qlink_media::idr::IdrRouteClass::DirectP2p,
+                qlink_media::tuning::TuningProfile::load_from_env(),
+            ))),
         })
+    }
+
+    /// Requests a keyframe through this rendition's shared `IdrArbiter` (QLK-033).
+    /// Non-Controller viewers are globally throttled (`>= 1500ms` cooldown) so concurrent
+    /// read-only sessions cannot induce IDR storms on the shared `High` rendition.
+    pub fn request_idr_guarded(
+        &self,
+        is_controller: bool,
+        reason: qlink_media::idr::IdrReason,
+        now: Instant,
+    ) -> bool {
+        static DISABLE_ARBITER: OnceLock<bool> = OnceLock::new();
+        let disabled = *DISABLE_ARBITER.get_or_init(|| {
+            std::env::var("QLINK_DISABLE_VIEWER_IDR_ARBITER")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        });
+        if disabled {
+            self.force_idr.store(true, Ordering::Release);
+            return true;
+        }
+        let allowed = self
+            .idr_arbiter
+            .lock()
+            .ok()
+            .is_some_and(|mut a| a.request_for_role(reason, is_controller, now));
+        if allowed {
+            self.force_idr.store(true, Ordering::Release);
+        }
+        allowed
+    }
+
+    pub fn notify_idr_emitted(&self, rtt_ms: f64, now: Instant) {
+        if let Ok(mut a) = self.idr_arbiter.lock() {
+            a.on_idr_sent(rtt_ms, now);
+        }
+    }
+
+    /// Lock-free interactive input signal for Stage 2 S2.1 instant static-screen wake.
+    #[inline]
+    pub fn mark_input_activity(&self) {
+        self.last_input_epoch_ms
+            .store(epoch_ms_now(), Ordering::Relaxed);
+    }
+
+    /// Returns `true` if authorized remote input occurred within `window_ms`.
+    #[inline]
+    pub fn input_active_within_ms(&self, window_ms: u64) -> bool {
+        let last = self.last_input_epoch_ms.load(Ordering::Relaxed);
+        last > 0 && epoch_ms_now().saturating_sub(last) <= window_ms
     }
 }
 
@@ -130,6 +223,15 @@ impl VideoProducerControl {
 pub enum RenditionTier {
     High,
     Low,
+}
+
+/// Feature switch for `QLK-032` automatic heterogeneous Viewer tier migration on HEVC/4:4:4
+/// upgrade (default `true`; set `QLINK_TIER_AUTO_MIGRATE=0` for instant rollback).
+pub fn tier_auto_migrate_enabled() -> bool {
+    !matches!(
+        std::env::var("QLINK_TIER_AUTO_MIGRATE").as_deref(),
+        Ok("0") | Ok("false") | Ok("FALSE")
+    )
 }
 
 /// Zero-copy read-only encoded frame fanned out via `Arc` to all subscribers of a rendition.
@@ -149,16 +251,20 @@ pub struct SharedEncodedFrame {
 
 #[derive(Clone)]
 pub struct SubscriberSender {
-    pub tx: mpsc::Sender<Arc<SharedEncodedFrame>>,
+    pub tx: Arc<qlink_media::pipeline::FrameQueueTx<Arc<SharedEncodedFrame>>>,
     pub dropped_frames: Arc<AtomicU64>,
     pub needs_idr: Arc<AtomicBool>,
+    pub is_controller: Arc<AtomicBool>,
+    pub supports_hevc: Arc<AtomicBool>,
+    pub supports_hevc_444: Arc<AtomicBool>,
+    pub migrate_tx: Option<tokio::sync::mpsc::UnboundedSender<RenditionTier>>,
 }
 
 pub struct SubscriptionHandle {
     pub session_id: String,
     pub display_index: u32,
     pub tier: RenditionTier,
-    pub rx: mpsc::Receiver<Arc<SharedEncodedFrame>>,
+    pub rx: qlink_media::pipeline::FrameQueueRx<Arc<SharedEncodedFrame>>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub dropped_frames: Arc<AtomicU64>,
     registry: Arc<CaptureRegistry>,
@@ -173,6 +279,7 @@ impl Drop for SubscriptionHandle {
 
 struct RenditionState {
     codec: VideoCodec,
+    chroma_444: bool,
     direct_consumer: bool,
     subscribers: HashMap<String, SubscriberSender>,
     producer: Option<Arc<VideoProducerControl>>,
@@ -266,16 +373,28 @@ impl CaptureRegistry {
         GLOBAL.get_or_init(|| Arc::new(CaptureRegistry::new())).clone()
     }
 
-    /// Selects `High` or `Low` rendition for an incoming viewer:
+    /// Selects `High` or `Low` rendition for an incoming viewer (`QLK-032`):
     /// - Controller always gets `High`.
     /// - Legacy H.264-only viewers joining an active HEVC/AV1 `High` session route to `Low` (H.264)
     ///   so they NEVER drag down the `High` rendition's codec or sharpness!
-    #[cfg(test)]
     pub fn choose_tier_for_viewer(
         &self,
         display_index: u32,
         is_controller: bool,
         viewer_supports_hevc: bool,
+    ) -> (RenditionTier, VideoCodec) {
+        self.choose_tier_for_viewer_caps(display_index, is_controller, viewer_supports_hevc, false)
+    }
+
+    /// Capability-aware `High` / `Low` rendition selector (`QLK-032`):
+    /// handles both HEVC/AV1 codec mismatch AND HEVC 4:4:4 chroma mismatch while letting
+    /// compatible viewers share `High` zero-copy.
+    pub fn choose_tier_for_viewer_caps(
+        &self,
+        display_index: u32,
+        is_controller: bool,
+        viewer_supports_hevc: bool,
+        viewer_supports_444: bool,
     ) -> (RenditionTier, VideoCodec) {
         if is_controller {
             let codec = if viewer_supports_hevc {
@@ -286,16 +405,29 @@ impl CaptureRegistry {
             return (RenditionTier::High, codec);
         }
         let g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
-        let high_is_hevc = g
+        let high_state = g
             .get(&display_index)
             .and_then(|d| d.renditions.get(&RenditionTier::High))
-            .is_some_and(|r| r.codec == VideoCodec::H265 || r.codec == VideoCodec::Av1);
-        if high_is_hevc && !viewer_supports_hevc {
-            (RenditionTier::Low, VideoCodec::H264)
-        } else if viewer_supports_hevc {
-            (RenditionTier::High, VideoCodec::H265)
-        } else {
-            (RenditionTier::Low, VideoCodec::H264)
+            .map(|r| (r.codec, r.chroma_444));
+        match high_state {
+            Some((high_codec, high_444)) => {
+                let codec_incompatible =
+                    matches!(high_codec, VideoCodec::H265 | VideoCodec::Av1) && !viewer_supports_hevc;
+                let chroma_incompatible = high_444 && !viewer_supports_444;
+                if codec_incompatible || chroma_incompatible {
+                    (RenditionTier::Low, VideoCodec::H264)
+                } else {
+                    (RenditionTier::High, high_codec)
+                }
+            }
+            None => {
+                let codec = if viewer_supports_hevc {
+                    VideoCodec::H265
+                } else {
+                    VideoCodec::H264
+                };
+                (RenditionTier::High, codec)
+            }
         }
     }
 
@@ -342,6 +474,7 @@ impl CaptureRegistry {
                 tier,
                 RenditionState {
                     codec,
+                    chroma_444: false,
                     direct_consumer,
                     subscribers: HashMap::new(),
                     producer: None,
@@ -350,16 +483,25 @@ impl CaptureRegistry {
             );
         }
 
-        let (tx, rx) = mpsc::channel(SUBSCRIBER_QUEUE_CAP);
+        let q_cap = if queue_backpressure_enabled() {
+            SUBSCRIBER_QUEUE_CAP_S2
+        } else {
+            SUBSCRIBER_QUEUE_CAP_LEGACY
+        };
+        let (tx, rx) = qlink_media::pipeline::frame_queue(q_cap);
         let dropped_frames = Arc::new(AtomicU64::new(0));
         let rend = entry.renditions.get_mut(&tier).unwrap();
         rend.last_empty_at = None;
         rend.subscribers.insert(
             session_id.clone(),
             SubscriberSender {
-                tx,
+                tx: Arc::new(tx),
                 dropped_frames: dropped_frames.clone(),
                 needs_idr: Arc::new(AtomicBool::new(true)),
+                is_controller: Arc::new(AtomicBool::new(_is_controller)),
+                supports_hevc: Arc::new(AtomicBool::new(false)),
+                supports_hevc_444: Arc::new(AtomicBool::new(false)),
+                migrate_tx: None,
             },
         );
 
@@ -420,6 +562,7 @@ impl CaptureRegistry {
                 tier,
                 RenditionState {
                     codec,
+                    chroma_444: false,
                     direct_consumer,
                     subscribers: HashMap::new(),
                     producer: None,
@@ -428,16 +571,25 @@ impl CaptureRegistry {
             );
         }
 
-        let (tx, rx) = mpsc::channel(SUBSCRIBER_QUEUE_CAP);
+        let q_cap = if queue_backpressure_enabled() {
+            SUBSCRIBER_QUEUE_CAP_S2
+        } else {
+            SUBSCRIBER_QUEUE_CAP_LEGACY
+        };
+        let (tx, rx) = qlink_media::pipeline::frame_queue(q_cap);
         let dropped_frames = Arc::new(AtomicU64::new(0));
         let rend = entry.renditions.get_mut(&tier).unwrap();
         rend.last_empty_at = None;
         rend.subscribers.insert(
             session_id.clone(),
             SubscriberSender {
-                tx,
+                tx: Arc::new(tx),
                 dropped_frames: dropped_frames.clone(),
                 needs_idr: Arc::new(AtomicBool::new(true)),
+                is_controller: Arc::new(AtomicBool::new(_is_controller)),
+                supports_hevc: Arc::new(AtomicBool::new(false)),
+                supports_hevc_444: Arc::new(AtomicBool::new(false)),
+                migrate_tx: None,
             },
         );
         let (ctrl, should_spawn) = if let Some(existing) = rend.producer.as_ref() {
@@ -473,6 +625,93 @@ impl CaptureRegistry {
         self.subscriber_count(display_index, tier) > 0
     }
 
+    pub fn attach_migration_channel(
+        &self,
+        display_index: u32,
+        tier: RenditionTier,
+        session_id: &str,
+        tx: tokio::sync::mpsc::UnboundedSender<RenditionTier>,
+    ) {
+        let mut g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sub) = g
+            .get_mut(&display_index)
+            .and_then(|d| d.renditions.get_mut(&tier))
+            .and_then(|r| r.subscribers.get_mut(session_id))
+        {
+            sub.migrate_tx = Some(tx);
+        }
+    }
+
+    pub fn update_subscriber_caps(
+        &self,
+        display_index: u32,
+        tier: RenditionTier,
+        session_id: &str,
+        is_controller: bool,
+        supports_hevc: bool,
+        supports_hevc_444: bool,
+    ) {
+        let g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sub) = g
+            .get(&display_index)
+            .and_then(|d| d.renditions.get(&tier))
+            .and_then(|r| r.subscribers.get(session_id))
+        {
+            sub.is_controller.store(is_controller, Ordering::Release);
+            sub.supports_hevc.store(supports_hevc, Ordering::Release);
+            sub.supports_hevc_444
+                .store(supports_hevc_444, Ordering::Release);
+        }
+    }
+
+    /// Updates `High`'s live codec / 4:4:4 state and notifies all incompatible existing non-controller
+    /// subscribers on `High` to migrate to `RenditionTier::Low` (`QLK-032`).
+    pub fn upgrade_high_and_notify_incompatible(
+        &self,
+        display_index: u32,
+        new_codec: VideoCodec,
+        new_chroma_444: bool,
+        exempt_session_id: &str,
+    ) -> Vec<String> {
+        let mut notify_list: Vec<(String, tokio::sync::mpsc::UnboundedSender<RenditionTier>)> =
+            Vec::new();
+        {
+            let mut g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rend) = g
+                .get_mut(&display_index)
+                .and_then(|d| d.renditions.get_mut(&RenditionTier::High))
+            {
+                rend.codec = new_codec;
+                rend.chroma_444 = new_chroma_444;
+                if tier_auto_migrate_enabled() {
+                    let needs_hevc = matches!(new_codec, VideoCodec::H265 | VideoCodec::Av1);
+                    for (sid, sub) in &rend.subscribers {
+                        if sid == exempt_session_id || sub.is_controller.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let hevc_mismatch =
+                            needs_hevc && !sub.supports_hevc.load(Ordering::Acquire);
+                        let chroma_mismatch =
+                            new_chroma_444 && !sub.supports_hevc_444.load(Ordering::Acquire);
+                        if hevc_mismatch || chroma_mismatch {
+                            if let Some(ref tx) = sub.migrate_tx {
+                                notify_list.push((sid.clone(), tx.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut migrated = Vec::with_capacity(notify_list.len());
+        for (sid, tx) in notify_list {
+            if tx.send(RenditionTier::Low).is_ok() {
+                migrated.push(sid);
+            }
+        }
+        migrated
+    }
+
+    #[allow(dead_code)]
     pub fn update_rendition_codec(
         &self,
         display_index: u32,
@@ -579,14 +818,23 @@ impl CaptureRegistry {
                 }
                 sub.needs_idr.store(false, Ordering::Release);
             }
-            match sub.tx.try_send(frame.clone()) {
-                Ok(()) => delivered += 1,
-                Err(mpsc::error::TrySendError::Full(_)) => {
+            // Keyframe-priority bounded eviction (Stage 2 S2.2): keyframes unconditionally evict
+            // stale queued P-frames instead of getting rejected by `Full`, and never block encoding!
+            match sub.tx.push(frame.clone(), frame.keyframe) {
+                qlink_media::pipeline::PushOutcome::Queued { superseded } => {
+                    if superseded > 0 {
+                        sub.dropped_frames
+                            .fetch_add(superseded as u64, Ordering::Relaxed);
+                    }
+                    delivered += 1;
+                }
+                qlink_media::pipeline::PushOutcome::Overflow => {
                     sub.dropped_frames.fetch_add(1, Ordering::Relaxed);
                     sub.needs_idr.store(true, Ordering::Release);
                     dropped += 1;
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => {}
+                qlink_media::pipeline::PushOutcome::WaitingForIdr
+                | qlink_media::pipeline::PushOutcome::Closed => {}
             }
         }
         (delivered, dropped)
@@ -610,7 +858,7 @@ impl CaptureRegistry {
     }
 
     /// Reaps empty renditions past `RENDITION_GRACE_PERIOD` and idle display captures past `CAPTURE_GRACE_PERIOD`.
-    #[cfg(test)]
+    /// Stage 6 (QLK-055): Enabled in production builds and signals any orphaned producer to stop cleanly.
     pub fn reap_expired(&self, now: Instant) -> (usize, usize) {
         let mut g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
         let mut reaped_rend = 0usize;
@@ -618,17 +866,34 @@ impl CaptureRegistry {
         for entry in g.values_mut() {
             let before = entry.renditions.len();
             entry.renditions.retain(|_, r| {
-                !r.subscribers.is_empty()
+                let keep = !r.subscribers.is_empty()
                     || r.last_empty_at
-                        .is_none_or(|t| now.saturating_duration_since(t) < RENDITION_GRACE_PERIOD)
+                        .is_none_or(|t| now.saturating_duration_since(t) < RENDITION_GRACE_PERIOD);
+                if !keep {
+                    if let Some(ref prod) = r.producer {
+                        prod.stop.store(true, Ordering::Release);
+                    }
+                }
+                keep
             });
-            reaped_rend += before - entry.renditions.len();
+            let removed = before - entry.renditions.len();
+            reaped_rend += removed;
+            if entry.renditions.is_empty() {
+                entry.shared_vram_ring = None;
+                if entry.last_empty_at.is_none() {
+                    entry.last_empty_at = Some(now);
+                }
+            }
         }
         let before_d = g.len();
         g.retain(|_, d| {
-            !d.renditions.is_empty()
+            let keep = !d.renditions.is_empty()
                 || d.last_empty_at
-                    .is_none_or(|t| now.saturating_duration_since(t) < CAPTURE_GRACE_PERIOD)
+                    .is_none_or(|t| now.saturating_duration_since(t) < CAPTURE_GRACE_PERIOD);
+            if !keep {
+                d.shared_vram_ring = None;
+            }
+            keep
         });
         reaped_disp += before_d - g.len();
         (reaped_disp, reaped_rend)
@@ -746,5 +1011,125 @@ mod tests {
         drop(sub2);
         assert!(reg.release_producer_if_empty(0, RenditionTier::High, &ctrl1));
         assert_eq!(reg.snapshot().active_displays, 0);
+    }
+
+    #[test]
+    fn stage2_s22_full_queue_keyframe_evicts_stale_non_keyframes_without_blocking() {
+        let reg = Arc::new(CaptureRegistry::new());
+        let mut sub = reg
+            .subscribe(0, RenditionTier::High, VideoCodec::H264, "s2-1".into(), true)
+            .unwrap();
+        let make_frame = |fid: u32, keyframe: bool| {
+            Arc::new(SharedEncodedFrame {
+                frame_id: fid,
+                codec: VideoCodec::H264 as u8,
+                keyframe,
+                data: Arc::from(b"nalu".as_slice()),
+                encoded_at: Instant::now(),
+                capture_started: Instant::now(),
+                cap_delta_10us: 5,
+                enc_delta_10us: 10,
+                extra_flags: 0,
+            })
+        };
+        // Fill subscriber queue to capacity with IDR + P-frames
+        assert_eq!(reg.fanout_frame(0, RenditionTier::High, make_frame(1, true)), (1, 0));
+        assert_eq!(reg.fanout_frame(0, RenditionTier::High, make_frame(2, false)), (1, 0));
+        assert_eq!(reg.fanout_frame(0, RenditionTier::High, make_frame(3, false)), (1, 0));
+        // Incoming recovery keyframe MUST evict stale non-keyframes and enqueue immediately (never Full!)
+        assert_eq!(reg.fanout_frame(0, RenditionTier::High, make_frame(4, true)), (1, 0));
+        let got = sub.rx.try_recv().expect("keyframe must supersede stale queue");
+        assert_eq!(got.frame_id, 4);
+        assert!(got.keyframe);
+        assert!(sub.dropped_frames.load(Ordering::Relaxed) >= 3);
+    }
+
+    #[test]
+    fn qlk032_h264_viewer_first_then_hevc_controller_auto_migrates_to_low() {
+        let reg = Arc::new(CaptureRegistry::new());
+        // 1. H.264-only Viewer joins first and attaches to High(H.264)
+        let (_v_sub, _v_ctrl, v_spawn) = reg
+            .subscribe_with_producer(
+                0,
+                RenditionTier::High,
+                VideoCodec::H264,
+                "viewer-h264".into(),
+                false,
+                || VideoProducerControl::new(60, 8000, 1920, 1080, true, true, VideoCodec::H264),
+            )
+            .unwrap();
+        assert!(v_spawn);
+        let (mig_tx, mut mig_rx) = tokio::sync::mpsc::unbounded_channel();
+        reg.attach_migration_channel(0, RenditionTier::High, "viewer-h264", mig_tx);
+        reg.update_subscriber_caps(0, RenditionTier::High, "viewer-h264", false, false, false);
+
+        // 2. HEVC Controller joins later on High and upgrades High -> H265
+        let (_c_sub, _c_ctrl, c_spawn) = reg
+            .subscribe_with_producer(
+                0,
+                RenditionTier::High,
+                VideoCodec::H265,
+                "ctrl-hevc".into(),
+                true,
+                || unreachable!("High producer already running"),
+            )
+            .unwrap();
+        assert!(!c_spawn);
+        reg.update_subscriber_caps(0, RenditionTier::High, "ctrl-hevc", true, true, false);
+
+        let migrated = reg.upgrade_high_and_notify_incompatible(0, VideoCodec::H265, false, "ctrl-hevc");
+        assert_eq!(migrated, vec!["viewer-h264".to_string()]);
+        assert_eq!(mig_rx.try_recv().ok(), Some(RenditionTier::Low));
+
+        // 3. Newly joining H.264-only viewer chooses Low(H.264); HEVC viewer shares High(H265)
+        assert_eq!(
+            reg.choose_tier_for_viewer_caps(0, false, false, false),
+            (RenditionTier::Low, VideoCodec::H264)
+        );
+        assert_eq!(
+            reg.choose_tier_for_viewer_caps(0, false, true, false),
+            (RenditionTier::High, VideoCodec::H265)
+        );
+    }
+
+    #[test]
+    fn qlk032_444_upgrade_migrates_non444_hevc_viewer_to_low() {
+        let reg = Arc::new(CaptureRegistry::new());
+        let (_c_sub, _c_ctrl, _) = reg
+            .subscribe_with_producer(
+                0,
+                RenditionTier::High,
+                VideoCodec::H265,
+                "ctrl-444".into(),
+                true,
+                || VideoProducerControl::new(60, 12000, 1920, 1080, true, true, VideoCodec::H265),
+            )
+            .unwrap();
+        let (_v_sub, _v_ctrl, _) = reg
+            .subscribe_with_producer(
+                0,
+                RenditionTier::High,
+                VideoCodec::H265,
+                "viewer-hevc420".into(),
+                false,
+                || unreachable!(),
+            )
+            .unwrap();
+        let (mig_tx, mut mig_rx) = tokio::sync::mpsc::unbounded_channel();
+        reg.attach_migration_channel(0, RenditionTier::High, "viewer-hevc420", mig_tx);
+        reg.update_subscriber_caps(0, RenditionTier::High, "viewer-hevc420", false, true, false);
+
+        // Controller toggles HEVC 4:4:4 -> 4:2:0-only viewer MUST migrate to Low(H.264)!
+        let migrated = reg.upgrade_high_and_notify_incompatible(0, VideoCodec::H265, true, "ctrl-444");
+        assert_eq!(migrated, vec!["viewer-hevc420".to_string()]);
+        assert_eq!(mig_rx.try_recv().ok(), Some(RenditionTier::Low));
+        assert_eq!(
+            reg.choose_tier_for_viewer_caps(0, false, true, false),
+            (RenditionTier::Low, VideoCodec::H264)
+        );
+        assert_eq!(
+            reg.choose_tier_for_viewer_caps(0, false, true, true),
+            (RenditionTier::High, VideoCodec::H265)
+        );
     }
 }

@@ -102,7 +102,14 @@ pub fn preflight_disk_space(dir: &Path, required_bytes: u64) -> Result<()> {
 }
 
 const CHUNK_SIZE: usize = 256 * 1024;
+/// Maximum Host-side JSON request header size (64 KiB, QLK-051 Slowloris memory guard).
+pub const MAX_REQUEST_JSON_HEADER_BYTES: usize = 64 * 1024;
+/// Maximum Client-side JSON response size (supports large `DirList` replies).
 const MAX_JSON_HEADER_BYTES: usize = 4 * 1024 * 1024;
+/// Timeout for reading a Host-side request JSON header (QLK-051 Slowloris guard).
+const REQUEST_HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Timeout for reading a Client-side response JSON header.
+const RESPONSE_HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -184,16 +191,30 @@ async fn write_json_frame<T: Serialize>(send: &mut quinn::SendStream, val: &T) -
     Ok(())
 }
 
+async fn read_json_frame_bounded<T: for<'de> Deserialize<'de>>(
+    recv: &mut quinn::RecvStream,
+    max_bytes: usize,
+    timeout: std::time::Duration,
+) -> Result<T> {
+    tokio::time::timeout(timeout, async {
+        let mut len_buf = [0u8; 4];
+        recv.read_exact(&mut len_buf).await?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > max_bytes {
+            return Err(anyhow!(
+                "invalid file JSON header length: {len} (max {max_bytes})"
+            ));
+        }
+        let mut buf = vec![0u8; len];
+        recv.read_exact(&mut buf).await?;
+        Ok(serde_json::from_slice(&buf)?)
+    })
+    .await
+    .map_err(|_| anyhow!("timed out reading file JSON header ({timeout:?})"))?
+}
+
 async fn read_json_frame<T: for<'de> Deserialize<'de>>(recv: &mut quinn::RecvStream) -> Result<T> {
-    let mut len_buf = [0u8; 4];
-    recv.read_exact(&mut len_buf).await?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_JSON_HEADER_BYTES {
-        return Err(anyhow!("invalid file JSON header length: {len}"));
-    }
-    let mut buf = vec![0u8; len];
-    recv.read_exact(&mut buf).await?;
-    Ok(serde_json::from_slice(&buf)?)
+    read_json_frame_bounded(recv, MAX_JSON_HEADER_BYTES, RESPONSE_HEADER_READ_TIMEOUT).await
 }
 
 pub(crate) async fn write_error_response(send: &mut quinn::SendStream, msg: &str) -> Result<()> {
@@ -238,9 +259,64 @@ fn is_windows_reserved_name(segment: &str) -> bool {
     )
 }
 
+/// SEC-07: Verifies an already-opened file handle's canonical OS path remains strictly
+/// inside `file_root`, eliminating NTFS Junction/Symlink TOCTOU races between check and open.
+fn verify_opened_file_within_root(file: &std::fs::File, file_root: Option<&Path>) -> Result<()> {
+    let Some(root) = file_root else {
+        return Ok(());
+    };
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|e| anyhow!("file_root canonicalize failed: {e}"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFinalPathNameByHandleW(
+                h_file: *mut std::ffi::c_void,
+                lpsz_file_path: *mut u16,
+                cch_file_path: u32,
+                dw_flags: u32,
+            ) -> u32;
+        }
+        let handle = file.as_raw_handle();
+        let mut buf = vec![0u16; 1024];
+        let n = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
+        if n == 0 || (n as usize) >= buf.len() {
+            return Err(anyhow!("failed to verify opened handle path"));
+        }
+        let final_path = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n as usize]));
+        if !final_path.starts_with(&canon_root) {
+            return Err(anyhow!("opened file escaped file_root via reparse/junction (TOCTOU blocked)"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (file, canon_root);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn is_reparse_point(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    std::fs::symlink_metadata(path)
+        .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
 /// Resolves `requested` path, enforcing strict `root` containment when `file_root` is configured.
 /// Hardened against `../`, `..\`, UNC (`\\host\share`), absolute paths, reserved Windows device names,
-/// NUL bytes, and symlink/junction escapes (`FILE-05`, `FILE-06`, `VIEW-03`).
+/// NTFS Alternate Data Streams (`:ads`), trailing dots/spaces, NUL bytes, and symlink/junction escapes.
 /// Supports friendly mobile shortcuts (`""`, `"DESKTOP"`, `"DOWNLOADS"`, `"DOCUMENTS"`, `"~"`).
 pub fn resolve_host_path(requested: &str, file_root: Option<&Path>) -> Result<PathBuf> {
     if requested.contains('\0') {
@@ -248,20 +324,37 @@ pub fn resolve_host_path(requested: &str, file_root: Option<&Path>) -> Result<Pa
     }
     let trimmed = requested.trim();
     if let Some(root) = file_root {
+        if requested.ends_with(' ')
+            || (trimmed != "."
+                && !trimmed.ends_with("/.")
+                && !trimmed.ends_with("\\.")
+                && trimmed.ends_with('.'))
+        {
+            return Err(anyhow!("trailing space or dot in path rejected"));
+        }
         // Reject UNC paths (`\\server\share` / `//server/share`) and absolute drive/root prefixes
         if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
             return Err(anyhow!("UNC path outside file_root rejected"));
         }
-        // Reject URL-encoded traversal attempts (`%2e%2e`, `%2f`, `%5c`)
+        // Reject URL-encoded traversal attempts (`%2e%2e`, `%2f`, `%5c`) and NTFS ADS (`:`)
         let lower = trimmed.to_ascii_lowercase();
         if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
             return Err(anyhow!("encoded path traversal rejected"));
+        }
+        if trimmed.contains(':') {
+            return Err(anyhow!("NTFS ADS / drive colon inside file_root rejected"));
         }
         let mut rel = PathBuf::new();
         for comp in Path::new(trimmed).components() {
             match comp {
                 Component::Normal(p) => {
                     let s = p.to_string_lossy();
+                    if s.contains(':') {
+                        return Err(anyhow!("NTFS alternate data stream rejected: {s}"));
+                    }
+                    if s.ends_with('.') || s.ends_with(' ') || s.chars().any(|c| c.is_control()) {
+                        return Err(anyhow!("invalid trailing dot/space or control char rejected: {s}"));
+                    }
                     if is_windows_reserved_name(&s) {
                         return Err(anyhow!("Windows reserved device filename rejected: {s}"));
                     }
@@ -277,6 +370,16 @@ pub fn resolve_host_path(requested: &str, file_root: Option<&Path>) -> Result<Pa
             }
         }
         let candidate = root.join(&rel);
+        // Reject symlinks/junctions at every existing prefix along `root -> candidate`
+        let mut cur = root.to_path_buf();
+        for comp in rel.components() {
+            if let Component::Normal(seg) = comp {
+                cur.push(seg);
+                if is_reparse_point(&cur) {
+                    return Err(anyhow!("symlink/junction component inside file_root rejected"));
+                }
+            }
+        }
         // Canonicalize root and deepest existing ancestor to defeat symlinks & NTFS junctions!
         if let Ok(canon_root) = std::fs::canonicalize(root) {
             let mut probe = candidate.as_path();
@@ -484,7 +587,12 @@ pub async fn handle_host_stream_with_perms_paced(
     perms: Option<&crate::SessionToolPermissions>,
     bulk_pacer: Option<&crate::BulkPaceFn>,
 ) -> Result<()> {
-    let req: FileRequest = read_json_frame(&mut recv).await?;
+    let req: FileRequest = read_json_frame_bounded(
+        &mut recv,
+        MAX_REQUEST_JSON_HEADER_BYTES,
+        REQUEST_HEADER_READ_TIMEOUT,
+    )
+    .await?;
     match req {
         FileRequest::ListDir { path } => {
             if let Some(p) = perms {
@@ -626,6 +734,12 @@ pub async fn handle_host_stream_with_perms_paced(
                 Ok(f) => f,
                 Err(e) => return write_error_response(&mut send, &format!("open failed: {e}")).await,
             };
+            if let Ok(std_ref) = file.try_clone().await {
+                let std_file = std_ref.into_std().await;
+                if let Err(e) = verify_opened_file_within_root(&std_file, file_root) {
+                    return write_error_response(&mut send, &e.to_string()).await;
+                }
+            }
             let meta = file.metadata().await?;
             let total_size = meta.len();
             if offset > total_size {
@@ -744,6 +858,16 @@ pub async fn handle_host_stream_with_perms_paced(
                 Ok(f) => f,
                 Err(e) => return write_error_response(&mut send, &format!("open for write failed: {e}")).await,
             };
+            if let Ok(std_ref) = file.try_clone().await {
+                let std_file = std_ref.into_std().await;
+                if let Err(e) = verify_opened_file_within_root(&std_file, file_root) {
+                    drop(file);
+                    if use_staging {
+                        let _ = fs::remove_file(&write_path).await;
+                    }
+                    return write_error_response(&mut send, &e.to_string()).await;
+                }
+            }
             if offset > 0 {
                 file.seek(SeekFrom::Start(offset)).await?;
             }
@@ -1428,6 +1552,12 @@ mod tests {
             root.join("sub").join("file.bin")
         );
         assert!(resolve_host_path("../../escape.txt", Some(root)).is_err());
+        // SEC-07 Red-team: NTFS ADS, trailing dot/space, and reserved device names MUST fail closed
+        assert!(resolve_host_path("note.txt:ads", Some(root)).is_err());
+        assert!(resolve_host_path("secret.txt::$DATA", Some(root)).is_err());
+        assert!(resolve_host_path("sub/trailing.", Some(root)).is_err());
+        assert!(resolve_host_path("sub/trailing ", Some(root)).is_err());
+        assert!(resolve_host_path("CON.txt", Some(root)).is_err());
     }
 
     #[tokio::test]

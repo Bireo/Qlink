@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write as _};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
@@ -154,7 +154,9 @@ struct AppState {
     identity_path: PathBuf,
     local_short_id: Mutex<String>,
     assist_code: Mutex<String>,
-    host_proc: Mutex<Option<Child>>,
+    host_proc: Arc<Mutex<Option<Child>>>,
+    host_manual_stop: Arc<AtomicBool>,
+    host_generation: Arc<AtomicU64>,
     incoming_sessions: Arc<Mutex<Vec<IncomingHostSession>>>,
     hub_proc: Mutex<Option<Child>>,
     viewer_procs: Mutex<std::collections::HashMap<String, Child>>,
@@ -261,7 +263,7 @@ fn security_devtool_triggered(app: AppHandle, reason: String) {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct HostLaunchOptions {
     hub_ws_url: String,
     assist_code: Option<String>,
@@ -282,6 +284,7 @@ struct HostLaunchOptions {
     download_dir: Option<String>,
     proxy_url: Option<String>,
     auto_headless_vdd: Option<bool>,
+    disable_telemetry: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -308,6 +311,7 @@ struct ViewerLaunchOptions {
     bitrate_kbps: Option<u32>,
     auto_quality: Option<bool>,
     quality_intent: Option<String>,
+    disable_telemetry: Option<bool>,
 }
 
 /// Process-lifetime Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so daemon sidecars
@@ -401,9 +405,42 @@ struct RemoteDirEntry {
 }
 
 fn default_identity_path() -> PathBuf {
-    directories::ProjectDirs::from("io", "qlink", APP_DIR_NAME)
+    let legacy = directories::ProjectDirs::from("io", "qlink", APP_DIR_NAME)
         .map(|d| d.config_dir().join("host-identity.json"))
-        .unwrap_or_else(|| PathBuf::from("qlink-host-identity.json"))
+        .unwrap_or_else(|| PathBuf::from("qlink-host-identity.json"));
+    // SEC-08: When elevated on Windows, store host identity & assist code inside ACL-hardened
+    // `%ProgramData%\Qlink\secure\<app>` (SYSTEM + Administrators only) and migrate legacy files.
+    if let Some(sec_dir) = qlink_net::identity::elevated_secure_program_data_dir(APP_DIR_NAME) {
+        let target = sec_dir.join("host-identity.json");
+        if !target.exists() && legacy.exists() {
+            if std::fs::copy(&legacy, &target).is_ok() {
+                qlink_net::identity::harden_windows_private_path(&target, false);
+                let _ = std::fs::remove_file(&legacy);
+            }
+        }
+        let legacy_code = legacy.with_file_name("assist-code.txt");
+        let target_code = sec_dir.join("assist-code.txt");
+        if !target_code.exists() && legacy_code.exists() {
+            if std::fs::copy(&legacy_code, &target_code).is_ok() {
+                qlink_net::identity::harden_windows_private_path(&target_code, false);
+                let _ = std::fs::remove_file(&legacy_code);
+            }
+        }
+        return target;
+    }
+    legacy
+}
+
+/// SEC-09: Protected staging/rollback directory (never shared `%TEMP%` when elevated).
+fn secure_updates_dir() -> PathBuf {
+    if let Some(sec_dir) = qlink_net::identity::elevated_secure_program_data_dir(UPDATES_DIR_NAME) {
+        return sec_dir;
+    }
+    let dir = directories::ProjectDirs::from("io", "qlink", APP_DIR_NAME)
+        .map(|d| d.data_local_dir().join(UPDATES_DIR_NAME))
+        .unwrap_or_else(|| std::env::temp_dir().join(UPDATES_DIR_NAME));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
 fn default_hub_data_path() -> PathBuf {
@@ -434,6 +471,56 @@ fn kill_child(slot: &Mutex<Option<Child>>) {
     }
 }
 
+/// M-14: Requests graceful Host teardown (`shutdown` IPC so physical displays/resolutions/audio restore cleanly)
+/// and falls back to `kill()` only if the process does not exit within 1200 ms.
+fn graceful_stop_host_child(slot: &Mutex<Option<Child>>) {
+    let mut child_opt = lock_unpoisoned(slot).take();
+    let Some(mut child) = child_opt.take() else {
+        return;
+    };
+    if matches!(child.try_wait(), Ok(None)) {
+        if let Some(stdin) = child.stdin.as_mut() {
+            let _ = stdin.write_all(b"{\"type\":\"shutdown\"}\n");
+            let _ = stdin.flush();
+        }
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < deadline {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn crashes_dir() -> PathBuf {
+    let dir = directories::ProjectDirs::from("io", "qlink", APP_DIR_NAME)
+        .map(|d| d.data_local_dir().join("crashes"))
+        .unwrap_or_else(|| std::env::temp_dir().join("qlink-crashes"));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn install_desktop_crash_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let dir = crashes_dir();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".into());
+        let body = format!("ts={ts}\ncomponent=qlink-desktop\nlocation={loc}\ninfo={info}\n");
+        let _ = std::fs::write(dir.join(format!("desktop-panic-{ts}.log")), body);
+        prev(info);
+    }));
+}
+
 fn resolve_companion_bin(app: &AppHandle, base_name: &str) -> Result<PathBuf, String> {
     let file_name = if cfg!(windows) && !base_name.ends_with(".exe") {
         format!("{base_name}.exe")
@@ -452,12 +539,12 @@ fn resolve_companion_bin(app: &AppHandle, base_name: &str) -> Result<PathBuf, St
             candidates.push(dir.join(&file_name));
         }
     }
+    // M-02: Never trust external `CARGO_TARGET_DIR` or developer-local drive paths in release builds!
+    #[cfg(debug_assertions)]
     if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
         candidates.push(PathBuf::from(&target_dir).join("release").join(&file_name));
         candidates.push(PathBuf::from(&target_dir).join("debug").join(&file_name));
     }
-    candidates.push(PathBuf::from(r"D:\Tool\qlink-target\release").join(&file_name));
-    candidates.push(PathBuf::from(r"D:\Tool\qlink-target\debug").join(&file_name));
 
     for path in candidates {
         if path.exists() {
@@ -677,18 +764,12 @@ fn launch_local_desktop_app(target: String) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let path = std::path::Path::new(trimmed);
-        if path.exists() {
-            Command::new(path)
-                .spawn()
-                .map_err(|e| format!("启动应用失败: {e}"))?;
-            return Ok(());
+        // M-02: Never fall back to `cmd.exe /C start` shell execution.
+        if !path.is_file() {
+            return Err("目标应用文件不存在或不可直接启动".into());
         }
-        Command::new("cmd.exe")
-            .args(["/C", "start", "", trimmed])
-            .creation_flags(CREATE_NO_WINDOW)
+        Command::new(path)
             .spawn()
             .map_err(|e| format!("启动应用失败: {e}"))?;
         Ok(())
@@ -795,10 +876,12 @@ fn persist_assist_code(code: &str) {
     let path = assist_code_path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
+        qlink_net::identity::harden_windows_private_path(dir, true);
     }
     let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, code).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
+        qlink_net::identity::harden_windows_private_path(&path, false);
     }
 }
 
@@ -2235,12 +2318,12 @@ fn stop_local_hub(state: State<'_, AppState>) {
     kill_child(&state.hub_proc);
 }
 
-#[tauri::command]
-fn start_host_daemon(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    opts: HostLaunchOptions,
-) -> Result<(), String> {
+fn build_host_command(
+    bin: &PathBuf,
+    identity_path: &PathBuf,
+    fallback_assist_code: &str,
+    opts: &HostLaunchOptions,
+) -> Result<Command, String> {
     let ws_url = validate_ws_url(&opts.hub_ws_url)?;
     let assist_code = validate_optional_assist_code(&opts.assist_code)?;
     let proxy_url = validate_optional_proxy_url(&opts.proxy_url)?;
@@ -2248,14 +2331,12 @@ fn start_host_daemon(
         Some(raw) if !raw.trim().is_empty() => Some(ensure_safe_user_folder(raw)?),
         _ => None,
     };
-    kill_child(&state.host_proc);
 
-    let bin = resolve_companion_bin(&app, "qlink-host-win")?;
-    let mut cmd = hidden_cmd(&bin);
+    let mut cmd = hidden_cmd(bin);
     cmd.arg("--hub-url")
         .arg(ws_url)
         .arg("--identity")
-        .arg(&state.identity_path)
+        .arg(identity_path)
         .arg("--fps")
         .arg(opts.fps.clamp(5, 144).to_string())
         .arg("--bitrate-kbps")
@@ -2263,12 +2344,8 @@ fn start_host_daemon(
 
     if let Some(code) = assist_code {
         cmd.arg("--assist-code").arg(code);
-    } else {
-        // Security: never leave Host open without an assist code
-        let fallback_code = lock_unpoisoned(&state.assist_code).clone();
-        if !fallback_code.is_empty() {
-            cmd.arg("--assist-code").arg(fallback_code);
-        }
+    } else if !fallback_assist_code.is_empty() {
+        cmd.arg("--assist-code").arg(fallback_assist_code);
     }
     if opts.auto_quality == Some(false) {
         cmd.arg("--no-auto-quality");
@@ -2318,11 +2395,27 @@ fn start_host_daemon(
     if opts.file_transfer == Some(false) {
         cmd.arg("--no-file-transfer");
     }
+    // SEC-07: Always scope elevated `qlink-host-win` file transfer to an explicit `--file-root`
+    let effective_file_root = download_dir.clone().unwrap_or_else(|| {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .map(|h| {
+                let dl = h.join("Downloads");
+                if dl.exists() { dl } else { h }
+            })
+            .unwrap_or_else(|| std::env::temp_dir().join("QlinkFiles"))
+    });
+    let _ = std::fs::create_dir_all(&effective_file_root);
+    cmd.arg("--file-root").arg(&effective_file_root);
     if let Some(dir_pb) = download_dir {
         cmd.env("QLINK_DOWNLOAD_DIR", dir_pb);
     }
     if let Some(proxy) = proxy_url {
         cmd.env("QLINK_PROXY_URL", proxy);
+    }
+    if opts.disable_telemetry.unwrap_or(false) {
+        cmd.env("QLINK_DISABLE_TELEMETRY", "1");
     }
     if ENABLE_DEV_TELEMETRY {
         cmd.env("QLINK_CHANNEL", CHANNEL_STR);
@@ -2331,7 +2424,24 @@ fn start_host_daemon(
 
     cmd.arg("--ipc-stdin")
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped());
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(cmd)
+}
+
+#[tauri::command]
+fn start_host_daemon(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    opts: HostLaunchOptions,
+) -> Result<(), String> {
+    state.host_manual_stop.store(false, Ordering::Release);
+    let my_gen = state.host_generation.fetch_add(1, Ordering::AcqRel) + 1;
+    graceful_stop_host_child(&state.host_proc);
+
+    let bin = resolve_companion_bin(&app, "qlink-host-win")?;
+    let fallback_code = lock_unpoisoned(&state.assist_code).clone();
+    let mut cmd = build_host_command(&bin, &state.identity_path, &fallback_code, &opts)?;
 
     let mut child = cmd
         .spawn()
@@ -2339,39 +2449,167 @@ fn start_host_daemon(
     assign_child_to_kill_job(&child);
     lock_unpoisoned(&state.incoming_sessions).clear();
     let _ = app.emit("host-incoming-sessions", Vec::<IncomingHostSession>::new());
-    if let Some(stdout) = child.stdout.take() {
-        let sessions_arc = state.incoming_sessions.clone();
-        let app_clone = app.clone();
-        std::thread::Builder::new()
-            .name("qlink-host-stdout".into())
-            .spawn(move || {
-                use std::io::BufRead;
-                for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
-                    if let Some(payload) = line.strip_prefix("QLINK_HOST_EVENT:") {
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) {
-                            if val.get("type").and_then(|t| t.as_str()) == Some("sessions") {
-                                if let Some(arr) = val.get("sessions") {
-                                    if let Ok(list) = serde_json::from_value::<Vec<IncomingHostSession>>(arr.clone()) {
-                                        *lock_unpoisoned(&sessions_arc) = list.clone();
-                                        let _ = app_clone.emit("host-incoming-sessions", list);
+
+    let stdout_opt = child.stdout.take();
+    let stderr_opt = child.stderr.take();
+    *lock_unpoisoned(&state.host_proc) = Some(child);
+
+    // M-12: Host stdout reader + stderr capture + bounded crash supervisor auto-restart.
+    let sessions_arc = state.incoming_sessions.clone();
+    let host_proc_arc = state.host_proc.clone();
+    let manual_stop_arc = state.host_manual_stop.clone();
+    let gen_arc = state.host_generation.clone();
+    let identity_path = state.identity_path.clone();
+    let app_clone = app.clone();
+    let opts_clone = opts;
+
+    std::thread::Builder::new()
+        .name("qlink-host-supervisor".into())
+        .spawn(move || {
+            let mut cur_stdout = stdout_opt;
+            let mut cur_stderr = stderr_opt;
+            let mut restart_window_start = Instant::now();
+            let mut restarts_in_window: u32 = 0;
+
+            loop {
+                let stderr_tail = Arc::new(Mutex::new(String::new()));
+                let stderr_handle = cur_stderr.take().map(|stderr| {
+                    let tail_ref = stderr_tail.clone();
+                    std::thread::Builder::new()
+                        .name("qlink-host-stderr".into())
+                        .spawn(move || {
+                            use std::io::Read;
+                            let mut buf = [0u8; 1024];
+                            let mut r = stderr;
+                            let mut ring = String::new();
+                            while let Ok(n) = r.read(&mut buf) {
+                                if n == 0 {
+                                    break;
+                                }
+                                ring.push_str(&String::from_utf8_lossy(&buf[..n]));
+                                if ring.len() > 4096 {
+                                    let mut cut = ring.len() - 4096;
+                                    while cut < ring.len() && !ring.is_char_boundary(cut) {
+                                        cut += 1;
+                                    }
+                                    ring.drain(..cut);
+                                }
+                            }
+                            *lock_unpoisoned(&tail_ref) = ring;
+                        })
+                        .ok()
+                });
+
+                if let Some(stdout) = cur_stdout.take() {
+                    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                        if let Some(payload) = line.strip_prefix("QLINK_HOST_EVENT:") {
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) {
+                                if val.get("type").and_then(|t| t.as_str()) == Some("sessions") {
+                                    if let Some(arr) = val.get("sessions") {
+                                        if let Ok(list) = serde_json::from_value::<Vec<IncomingHostSession>>(arr.clone()) {
+                                            *lock_unpoisoned(&sessions_arc) = list.clone();
+                                            let _ = app_clone.emit("host-incoming-sessions", list);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
+                if let Some(Some(h)) = stderr_handle {
+                    let _ = h.join();
+                }
+
                 lock_unpoisoned(&sessions_arc).clear();
                 let _ = app_clone.emit("host-incoming-sessions", Vec::<IncomingHostSession>::new());
-            })
-            .ok();
-    }
-    *lock_unpoisoned(&state.host_proc) = Some(child);
+
+                if manual_stop_arc.load(Ordering::Acquire) || gen_arc.load(Ordering::Acquire) != my_gen {
+                    break;
+                }
+
+                let exit_code = {
+                    let mut guard = lock_unpoisoned(&host_proc_arc);
+                    if let Some(ch) = guard.as_mut() {
+                        match ch.try_wait() {
+                            Ok(Some(status)) => {
+                                *guard = None;
+                                status.code()
+                            }
+                            Ok(None) => None,
+                            Err(_) => {
+                                *guard = None;
+                                Some(-1)
+                            }
+                        }
+                    } else {
+                        Some(0)
+                    }
+                };
+                if exit_code == Some(0) {
+                    break;
+                }
+
+                let tail = lock_unpoisoned(&stderr_tail).clone();
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let _ = std::fs::write(
+                    crashes_dir().join(format!("host-exit-{ts}.log")),
+                    format!("ts={ts}\nexit_code={exit_code:?}\nstderr_tail:\n{tail}\n"),
+                );
+
+                if restart_window_start.elapsed() > Duration::from_secs(60) {
+                    restart_window_start = Instant::now();
+                    restarts_in_window = 0;
+                }
+                if restarts_in_window >= 3 {
+                    let _ = app_clone.emit(
+                        "host-crashed",
+                        serde_json::json!({ "restarted": false, "exit_code": exit_code }),
+                    );
+                    break;
+                }
+                restarts_in_window += 1;
+                let backoff_secs = (1u64 << (restarts_in_window - 1)).min(6);
+                let _ = app_clone.emit(
+                    "host-crashed",
+                    serde_json::json!({ "restarted": true, "attempt": restarts_in_window, "backoff_secs": backoff_secs }),
+                );
+                std::thread::sleep(Duration::from_secs(backoff_secs));
+                if manual_stop_arc.load(Ordering::Acquire) || gen_arc.load(Ordering::Acquire) != my_gen {
+                    break;
+                }
+
+                let Ok(mut next_cmd) = build_host_command(&bin, &identity_path, &fallback_code, &opts_clone) else {
+                    break;
+                };
+                match next_cmd.spawn() {
+                    Ok(mut next_child) => {
+                        assign_child_to_kill_job(&next_child);
+                        cur_stdout = next_child.stdout.take();
+                        cur_stderr = next_child.stderr.take();
+                        let mut guard = lock_unpoisoned(&host_proc_arc);
+                        if manual_stop_arc.load(Ordering::Acquire) || gen_arc.load(Ordering::Acquire) != my_gen {
+                            let _ = next_child.kill();
+                            let _ = next_child.wait();
+                            break;
+                        }
+                        *guard = Some(next_child);
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .ok();
     Ok(())
 }
 
 #[tauri::command]
 fn stop_host_daemon(app: AppHandle, state: State<'_, AppState>) {
-    kill_child(&state.host_proc);
+    state.host_manual_stop.store(true, Ordering::Release);
+    state.host_generation.fetch_add(1, Ordering::AcqRel);
+    graceful_stop_host_child(&state.host_proc);
     lock_unpoisoned(&state.incoming_sessions).clear();
     let _ = app.emit("host-incoming-sessions", Vec::<IncomingHostSession>::new());
 }
@@ -2608,6 +2846,9 @@ fn launch_viewer(
     }
     if let Some(proxy) = proxy_url {
         cmd.env("QLINK_PROXY_URL", proxy);
+    }
+    if opts.disable_telemetry.unwrap_or(false) {
+        cmd.env("QLINK_DISABLE_TELEMETRY", "1");
     }
     if ENABLE_DEV_TELEMETRY {
         cmd.env("QLINK_CHANNEL", CHANNEL_STR);
@@ -3735,10 +3976,11 @@ fn begin_update_download(file_name: String) -> Result<String, String> {
     {
         return Err("无效的安装包文件名".into());
     }
-    let dir = std::env::temp_dir().join(UPDATES_DIR_NAME);
+    let dir = secure_updates_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
     let target = dir.join(trimmed);
     std::fs::File::create(&target).map_err(|e| format!("创建临时安装包失败: {e}"))?;
+    qlink_net::identity::harden_windows_private_path(&target, false);
     Ok(trimmed.to_string())
 }
 
@@ -3757,7 +3999,7 @@ fn append_update_chunk(file_name: String, chunk_base64: String) -> Result<u64, S
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(chunk_base64.trim())
         .map_err(|_| "更新数据块解码失败".to_string())?;
-    let target = std::env::temp_dir().join(UPDATES_DIR_NAME).join(&file_name);
+    let target = secure_updates_dir().join(&file_name);
     let mut f = std::fs::OpenOptions::new()
         .append(true)
         .open(&target)
@@ -3968,6 +4210,7 @@ fn verify_windows_authenticode(path: &std::path::Path, require_signed: bool) -> 
 
 #[tauri::command]
 fn rollback_to_previous_version(app: AppHandle) -> Result<String, String> {
+    use sha2::{Digest as _, Sha256};
     let slot = get_rollback_slot().ok_or_else(|| "当前没有可回滚的备份版本".to_string())?;
     let backup = slot
         .get("backup_exe")
@@ -3975,38 +4218,55 @@ fn rollback_to_previous_version(app: AppHandle) -> Result<String, String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "未找到旧版本备份文件".to_string())?;
-    let prev_exe = slot
-        .get("previous_exe")
+    let expected_backup_sha = slot
+        .get("backup_sha256")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "未找到目标安装路径".to_string())?;
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| "回滚元数据缺少合法 SHA-256 摘要，已拒绝回滚".to_string())?;
     let prev_ver = slot
         .get("previous_version")
         .and_then(|v| v.as_str())
         .unwrap_or("previous")
         .to_string();
-    let backup_pb = PathBuf::from(backup);
-    if !backup_pb.exists() {
-        return Err("备份文件已不存在，无法回滚".into());
+
+    // SEC-09: Enforce strict containment inside protected `secure_updates_dir()/backup`,
+    // match destination strictly to `current_exe()`, verify SHA-256 and Authenticode before execution!
+    let updates_dir = secure_updates_dir();
+    let backup_root = std::fs::canonicalize(updates_dir.join("backup"))
+        .map_err(|_| "回滚备份目录无效".to_string())?;
+    let backup_canon = std::fs::canonicalize(PathBuf::from(backup))
+        .map_err(|_| "备份文件已不存在，无法回滚".to_string())?;
+    if !backup_canon.starts_with(&backup_root) {
+        return Err("备份文件路径越界，已拒绝执行回滚".into());
     }
+    let current_exe = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map_err(|e| format!("无法解析当前程序路径: {e}"))?;
+    let backup_bytes = std::fs::read(&backup_canon)
+        .map_err(|e| format!("读取备份文件失败: {e}"))?;
+    let actual_backup_sha = hex::encode(Sha256::digest(&backup_bytes));
+    if !actual_backup_sha.eq_ignore_ascii_case(expected_backup_sha) {
+        return Err("回滚备份文件 SHA-256 校验失败，已拒绝回滚".into());
+    }
+    let require_auth = !cfg!(debug_assertions);
+    verify_windows_authenticode(&backup_canon, require_auth)?;
+
     #[cfg(windows)]
     {
-        // Spawn a detached PowerShell swapper that waits for this process to exit, atomically
-        // restores the backed-up previous exe, clears rollback-slot.json, and relaunches it.
         let pid = std::process::id();
-        let slot_path = std::env::temp_dir()
-            .join(UPDATES_DIR_NAME)
-            .join("rollback-slot.json");
+        let slot_path = updates_dir.join("rollback-slot.json");
+        let backup_str = backup_canon.to_string_lossy().to_string();
+        let dest_str = current_exe.to_string_lossy().to_string();
         let ps = format!(
             "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 300; \
              Copy-Item -LiteralPath '{}' -Destination '{}' -Force; \
              Remove-Item -LiteralPath '{}' -Force -ErrorAction SilentlyContinue; \
              Start-Process -FilePath '{}'",
-            backup.replace('\'', "''"),
-            prev_exe.replace('\'', "''"),
+            backup_str.replace('\'', "''"),
+            dest_str.replace('\'', "''"),
             slot_path.to_string_lossy().replace('\'', "''"),
-            prev_exe.replace('\'', "''"),
+            dest_str.replace('\'', "''"),
         );
         let mut cmd = Command::new("powershell");
         cmd.creation_flags(CREATE_NO_WINDOW)
@@ -4020,24 +4280,20 @@ fn rollback_to_previous_version(app: AppHandle) -> Result<String, String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = (app, prev_exe);
+        let _ = (app, current_exe);
     }
     Ok(prev_ver)
 }
 
 #[tauri::command]
 fn get_rollback_slot() -> Option<serde_json::Value> {
-    let path = std::env::temp_dir()
-        .join(UPDATES_DIR_NAME)
-        .join("rollback-slot.json");
+    let path = secure_updates_dir().join("rollback-slot.json");
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
 fn reconcile_rollback_slot_on_startup() {
-    let path = std::env::temp_dir()
-        .join(UPDATES_DIR_NAME)
-        .join("rollback-slot.json");
+    let path = secure_updates_dir().join("rollback-slot.json");
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return;
     };
@@ -4050,7 +4306,7 @@ fn reconcile_rollback_slot_on_startup() {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
-    if target_ver == env!("CARGO_PKG_VERSION") {
+    if target_ver == APP_VERSION || target_ver == env!("CARGO_PKG_VERSION") {
         let _ = std::fs::remove_file(&path);
     }
 }
@@ -4075,28 +4331,44 @@ fn commit_and_launch_update(
     {
         return Err("无效的安装包文件名".into());
     }
-    let target = std::env::temp_dir().join(UPDATES_DIR_NAME).join(&file_name);
+    let updates_dir = secure_updates_dir();
+    let target = updates_dir.join(&file_name);
     let bytes = std::fs::read(&target).map_err(|e| format!("读取安装包失败: {e}"))?;
     if bytes.len() < 100_000 {
         let _ = std::fs::remove_file(&target);
         return Err("下载的安装包不完整，请重试".into());
     }
-    let actual_sha = hex::encode(Sha256::digest(&bytes));
-    if let Some(exp) = expected_sha256
+    // SEC-10: Fail-Closed SHA-256 requirement — never accept empty/missing checksum!
+    let exp = expected_sha256
         .as_deref()
         .map(str::trim)
-        .filter(|s| s.len() == 64)
-    {
-        if !actual_sha.eq_ignore_ascii_case(exp) {
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| {
             let _ = std::fs::remove_file(&target);
-            return Err("安装包 SHA-256 校验失败，已中止更新".into());
-        }
+            "更新清单缺少有效 SHA-256 摘要，已拒绝执行（Fail-Closed）".to_string()
+        })?;
+    let actual_sha = hex::encode(Sha256::digest(&bytes));
+    if !actual_sha.eq_ignore_ascii_case(exp) {
+        let _ = std::fs::remove_file(&target);
+        return Err("安装包 SHA-256 校验失败，已中止更新".into());
     }
-    // v2.0 Supply-Chain Gate 1: verify offline Ed25519 root signature whenever embedded or env pubkey is set.
-    let configured_root_pk = std::env::var("QLINK_UPDATE_ROOT_PUBKEY")
-        .ok()
+    // SEC-10 / SEC-16 Supply-Chain Gate 1: Compile-time embedded root pubkey ALWAYS takes precedence;
+    // runtime env var override is restricted strictly to debug builds!
+    let configured_root_pk = option_env!("QLINK_UPDATE_ROOT_PUBKEY")
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| option_env!("QLINK_UPDATE_ROOT_PUBKEY").map(|s| s.to_string()));
+        .map(|s| s.to_string())
+        .or_else(|| {
+            #[cfg(debug_assertions)]
+            {
+                std::env::var("QLINK_UPDATE_ROOT_PUBKEY")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                None
+            }
+        });
     if let Some(pk_hex) = configured_root_pk {
         let pk_bytes = hex::decode(pk_hex.trim())
             .ok()
@@ -4123,35 +4395,48 @@ fn commit_and_launch_update(
             return Err("更新清单离线 Ed25519 签名验证失败，已删除可疑安装包".into());
         }
     }
-    // v2.0 Supply-Chain Gate 2: Windows Authenticode verification (`WinVerifyTrust`).
-    // Rejects tampered/revoked signatures unconditionally; rejects unsigned binaries when strict mode is enabled.
-    let require_authenticode = std::env::var("QLINK_REQUIRE_AUTHENTICODE")
-        .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    // SEC-10 Supply-Chain Gate 2: Fail-Closed Windows Authenticode verification in release builds.
+    let require_authenticode = if cfg!(debug_assertions) {
+        std::env::var("QLINK_REQUIRE_AUTHENTICODE")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    } else {
+        true
+    };
     if let Err(reason) = verify_windows_authenticode(&target, require_authenticode) {
         let _ = std::fs::remove_file(&target);
         return Err(reason);
     }
-    // Record real A/B rollback slot + backup current binary so failed upgrades can restore cleanly.
+    // Record real A/B rollback slot + backup current binary inside ACL-hardened `secure_updates_dir()`.
     if let Ok(exe_path) = std::env::current_exe() {
-        let updates_dir = std::env::temp_dir().join(UPDATES_DIR_NAME);
-        let backup_dir = updates_dir.join("backup").join(env!("CARGO_PKG_VERSION"));
+        let backup_dir = updates_dir.join("backup").join(APP_VERSION);
         let _ = std::fs::create_dir_all(&backup_dir);
+        qlink_net::identity::harden_windows_private_path(&backup_dir, true);
         let backup_exe = backup_dir.join("Qlink.exe");
-        let backup_ok = std::fs::copy(&exe_path, &backup_exe).is_ok();
+        let backup_sha = if std::fs::copy(&exe_path, &backup_exe).is_ok() {
+            qlink_net::identity::harden_windows_private_path(&backup_exe, false);
+            std::fs::read(&backup_exe)
+                .ok()
+                .map(|b| hex::encode(Sha256::digest(&b)))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let rollback_meta = updates_dir.join("rollback-slot.json");
         let _ = std::fs::write(
             &rollback_meta,
             serde_json::json!({
                 "previous_exe": exe_path.to_string_lossy(),
-                "backup_exe": if backup_ok { backup_exe.to_string_lossy().to_string() } else { String::new() },
-                "previous_version": env!("CARGO_PKG_VERSION"),
+                "backup_exe": if !backup_sha.is_empty() { backup_exe.to_string_lossy().to_string() } else { String::new() },
+                "backup_sha256": backup_sha,
+                "previous_version": APP_VERSION,
                 "target_version": manifest_version.as_deref().unwrap_or(""),
                 "target_installer": file_name,
                 "target_sha256": actual_sha,
             })
             .to_string(),
         );
+        qlink_net::identity::harden_windows_private_path(&rollback_meta, false);
     }
 
     // Stop helper daemons & viewer windows so unified installer can overwrite cleanly without file locks
@@ -4298,6 +4583,7 @@ fn emergency_restore_vdd() -> Result<(), String> {
 }
 
 pub fn run() {
+    install_desktop_crash_panic_hook();
     let started_silently = std::env::args().any(|a| {
         matches!(
             a.as_str(),
@@ -4320,7 +4606,9 @@ pub fn run() {
         identity_path,
         local_short_id: Mutex::new(String::new()),
         assist_code: Mutex::new(assist_code),
-        host_proc: Mutex::new(None),
+        host_proc: Arc::new(Mutex::new(None)),
+        host_manual_stop: Arc::new(AtomicBool::new(false)),
+        host_generation: Arc::new(AtomicU64::new(0)),
         incoming_sessions: Arc::new(Mutex::new(Vec::new())),
         hub_proc: Mutex::new(None),
         viewer_procs: Mutex::new(std::collections::HashMap::new()),
@@ -4464,7 +4752,9 @@ pub fn run() {
         if let RunEvent::Exit = event {
             apply_windows_prevent_sleep(false);
             let st = app_handle.state::<AppState>();
-            kill_child(&st.host_proc);
+            st.host_manual_stop.store(true, Ordering::Release);
+            st.host_generation.fetch_add(1, Ordering::AcqRel);
+            graceful_stop_host_child(&st.host_proc);
             kill_child(&st.hub_proc);
             let mut procs = lock_unpoisoned(&st.viewer_procs);
             for (_, mut ch) in procs.drain() {

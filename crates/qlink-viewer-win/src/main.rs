@@ -182,8 +182,31 @@ fn default_identity_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("qlink-viewer-identity.json"))
 }
 
+fn install_viewer_crash_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(base) = directories::ProjectDirs::from("io", "qlink", "Qlink") {
+            let dir = base.data_local_dir().join("crashes");
+            let _ = std::fs::create_dir_all(&dir);
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let path = dir.join(format!("viewer-panic-{ts}.log"));
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown".into());
+            let body = format!("ts={ts}\ncomponent=qlink-viewer-win\nlocation={loc}\ninfo={info}\n");
+            let _ = std::fs::write(path, body);
+        }
+        prev(info);
+    }));
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    install_viewer_crash_panic_hook();
     enable_dpi_and_timer_precision();
 
     tracing_subscriber::fmt()
@@ -588,8 +611,13 @@ async fn main() -> Result<()> {
     drop(fast_wheel_tx);
     drop(shortcut_tx);
 
-    // Dedicated OS thread for GPU DXVA Media Foundation H.264 decoding with 4-slot keyframe-priority queue
-    let (dec_in_tx, mut dec_in_rx) = qlink_media::pipeline::frame_queue::<ReconstructedFrame>(4);
+    // Dedicated OS thread for GPU DXVA Media Foundation decoding with bounded low-latency queue
+    // (default 3 slots + BatchDecodeScheduler 8u/4u/4ms; rollback via `QLINK_LEGACY_DECODE_QUEUE=1`).
+    let legacy_decode_queue = std::env::var("QLINK_LEGACY_DECODE_QUEUE")
+        .map(|v| v.trim() == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let (dec_in_tx, mut dec_in_rx) =
+        qlink_media::pipeline::frame_queue::<ReconstructedFrame>(if legacy_decode_queue { 4 } else { 3 });
     let (idr_req_tx, mut idr_req_rx) = mpsc::channel::<u32>(8);
     let (hud_res_tx, mut hud_res_rx) = mpsc::channel::<(u32, u32)>(8);
     let dec_ms_tenths = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -622,12 +650,19 @@ async fn main() -> Result<()> {
                         None
                     }
                 };
-            let mut scheduler = BatchDecodeScheduler::<ReconstructedFrame>::default();
+            let mut scheduler = if legacy_decode_queue {
+                BatchDecodeScheduler::<ReconstructedFrame>::default()
+            } else {
+                BatchDecodeScheduler::<ReconstructedFrame>::with_limits(8, 4, Duration::from_millis(4))
+            };
+            #[cfg(windows)]
+            let av_waiter = qlink_win_codec::timer::HiResWaiter::new();
             let mut waiting_keyframe = true;
             let mut last_kf_idr_req = Instant::now() - Duration::from_secs(2);
             let mut fed_since_output: u32 = 0;
             let mut last_output_at = Instant::now();
             let mut zero_copy_stalls: u32 = 0;
+            let mut zero_copy_reprobe_attempts: u32 = 0;
             let mut force_cpu_decode = false;
             let mut last_size = (0u32, 0u32);
             let mut video_pts_origin: Option<u32> = None;
@@ -640,12 +675,35 @@ async fn main() -> Result<()> {
                 tracing::error!("Failed to build decode wakeup runtime");
                 return;
             };
-            while let Some(first) = rt_dec.block_on(dec_in_rx.recv()) {
+            loop {
+                let first = if scheduler.is_empty() {
+                    match rt_dec.block_on(dec_in_rx.recv()) {
+                        Some(f) => Some(f),
+                        None => break,
+                    }
+                } else {
+                    match dec_in_rx.try_recv() {
+                        Ok(f) => Some(f),
+                        Err(qlink_media::pipeline::TryRecvError::Empty) => None,
+                        Err(qlink_media::pipeline::TryRecvError::Disconnected) => None,
+                    }
+                };
                 if decoder_reset_for_dec.swap(false, std::sync::atomic::Ordering::AcqRel) {
                     waiting_keyframe = true;
                     fed_since_output = 0;
                     last_output_at = Instant::now();
                     scheduler.clear();
+                    // Stage 2 S2.4: Allow bounded re-probe of DXVA zero-copy on session reconnect
+                    // so a transient driver stall doesn't lock the viewer onto CPU memcpy forever.
+                    if force_cpu_decode
+                        && qlink_media::pipeline::vsync_render_opt_enabled()
+                        && zero_copy_reprobe_attempts < 2
+                    {
+                        zero_copy_reprobe_attempts += 1;
+                        force_cpu_decode = false;
+                        zero_copy_stalls = 0;
+                        decoder = None;
+                    }
                     #[cfg(windows)]
                     if let Some(dec) = decoder.as_mut() {
                         dec.flush();
@@ -668,7 +726,9 @@ async fn main() -> Result<()> {
                         overflowed = true;
                     }
                 };
-                push_checked(first);
+                if let Some(f) = first {
+                    push_checked(f);
+                }
                 while let Ok(more) = dec_in_rx.try_recv() {
                     push_checked(more);
                 }
@@ -738,6 +798,11 @@ async fn main() -> Result<()> {
                             last_output_at = Instant::now();
                         }
                         let dec_t0 = Instant::now();
+                        let dec_in_qpc = if qlink_media::perf_trace::is_enabled() {
+                            qlink_media::perf_trace::qpc_now_us()
+                        } else {
+                            0
+                        };
                         let raw_pts = if unit.session_clock_us != 0 {
                             unit.session_clock_us
                         } else {
@@ -746,6 +811,9 @@ async fn main() -> Result<()> {
                         let v0 = *video_pts_origin.get_or_insert(raw_pts);
                         last_video_pts_us = u64::from(raw_pts.wrapping_sub(v0));
                         let frame_flags = unit.flags;
+                        let is_static_keepalive =
+                            (frame_flags & qlink_proto::media::FLAG_STATIC_KEEPALIVE) != 0;
+                        let is_keyframe = unit.keyframe;
                         let cursor_omitted = (frame_flags & qlink_proto::media::FLAG_CURSOR_OMITTED) != 0;
                         if let Some(ref w) = gui_for_dec {
                             w.set_host_cursor_omitted(cursor_omitted);
@@ -793,12 +861,18 @@ async fn main() -> Result<()> {
                         } else {
                             match dec.decode_annex_b_with_recycle(&unit.data, unit.rtp_ts_90k, &mut recycle_bgra) {
                                 Ok(pics) => {
-                                    let ms_tenths = (dec_t0.elapsed().as_secs_f64() * 10_000.0)
-                                        .round()
-                                        .clamp(1.0, 5000.0) as u32;
+                                    let dec_ms = dec_t0.elapsed().as_secs_f32() * 1000.0;
+                                    let ms_tenths = (dec_ms * 10.0).round().clamp(1.0, 5000.0) as u32;
                                     let prev = dec_ms_tenths_for_dec.load(std::sync::atomic::Ordering::Relaxed);
                                     let smooth = if prev == 0 { ms_tenths } else { (prev * 3 + ms_tenths) / 4 };
                                     dec_ms_tenths_for_dec.store(smooth, std::sync::atomic::Ordering::Relaxed);
+                                    if let Ok(slot) = latency_slot_for_dec.lock() {
+                                        if let Some(ref lt) = *slot {
+                                            if let Ok(mut g) = lt.lock() {
+                                                g.record_decode_ms(dec_ms);
+                                            }
+                                        }
+                                    }
                                     pics.into_iter().last().map(qlink_win_codec::mf_h264::DecodedOutput::Cpu)
                                 }
                                 Err(e) => {
@@ -812,7 +886,37 @@ async fn main() -> Result<()> {
                             }
                         };
 
-                        if decoded_opt.is_some() {
+                        if let Some(ref out_ref) = decoded_opt {
+                            if qlink_media::perf_trace::is_enabled() {
+                                let dec_out_qpc = qlink_media::perf_trace::qpc_now_us();
+                                let dec_us = dec_out_qpc.saturating_sub(dec_in_qpc).min(u32::MAX as u64) as u32;
+                                // Stage 2 S2.4: Explicitly tag zero-copy decode-to-display path in trace:
+                                // bit2 = NV12 SRV zero-copy, bit3 = GPU VideoProcessorBlt BGRA, 0 = CPU fallback.
+                                let (zc_mode, zc_flags): (u32, u16) = match out_ref {
+                                    qlink_win_codec::mf_h264::DecodedOutput::Gpu(s) => match s.format {
+                                        qlink_win_codec::mf_h264::GpuSurfaceFormat::Nv12 => (2, 1 << 2),
+                                        qlink_win_codec::mf_h264::GpuSurfaceFormat::Bgra => (1, 1 << 3),
+                                    },
+                                    qlink_win_codec::mf_h264::DecodedOutput::Cpu(_) => (0, 0),
+                                };
+                                let fl = u16::from(is_keyframe)
+                                    | (u16::from(is_static_keepalive) << 1)
+                                    | zc_flags;
+                                qlink_media::perf_trace::record_stage(
+                                    qlink_media::perf_trace::ROLE_VIEWER,
+                                    qlink_media::perf_trace::PerfEventKind::DecodeOut,
+                                    unit.frame_id,
+                                    dec_out_qpc,
+                                    dec_in_qpc,
+                                    dec_us,
+                                    zc_mode,
+                                    0,
+                                    0,
+                                    0,
+                                    fl,
+                                    u32::from(incoming_codec.to_wire_u8()),
+                                );
+                            }
                             fed_since_output = 0;
                             zero_copy_stalls = 0;
                             last_output_at = Instant::now();
@@ -848,10 +952,11 @@ async fn main() -> Result<()> {
                                 }
                             }
                         }
-                        decoded_opt
+                        decoded_opt.map(|o| (o, unit.frame_id, is_keyframe, is_static_keepalive))
                     });
-                    if let Some(out) = newest {
-                        // A/V Phase Gate (±45ms): hold slightly if video runs ahead of audio, or skip
+                    if let Some((out, out_frame_id, out_keyframe, out_static_keepalive)) = newest {
+                        // A/V Phase Gate (±45ms): hold lightly with HiResWaiter only when no newer
+                        // frame is waiting (capped <=8ms so decode thread never stalls), or skip
                         // heavy presentation when lagging >45ms and a newer frame is already waiting.
                         let a_pts = av_audio_pts_for_dec.load(std::sync::atomic::Ordering::Relaxed);
                         let a_wall = av_audio_wall_for_dec.load(std::sync::atomic::Ordering::Relaxed);
@@ -859,10 +964,12 @@ async fn main() -> Result<()> {
                             let now_wall = av_clock_for_dec.now_us();
                             let est_audio_us = a_pts.saturating_add(now_wall.saturating_sub(a_wall).min(80_000));
                             match qlink_media::av_sync::evaluate_av_sync(last_video_pts_us, est_audio_us) {
-                                qlink_media::av_sync::AvSyncAction::HoldVideoMs(hold_ms) => {
-                                    let clamped_ms = hold_ms.min(16);
+                                qlink_media::av_sync::AvSyncAction::HoldVideoMs(hold_ms)
+                                    if dec_in_rx.is_empty() && scheduler.is_empty() =>
+                                {
+                                    let clamped_ms = hold_ms.min(8);
                                     if clamped_ms >= 2 {
-                                        std::thread::sleep(Duration::from_millis(u64::from(clamped_ms)));
+                                        av_waiter.sleep_for(Duration::from_millis(u64::from(clamped_ms)));
                                     }
                                 }
                                 qlink_media::av_sync::AvSyncAction::DropLateVideo
@@ -884,12 +991,19 @@ async fn main() -> Result<()> {
                         match out {
                             qlink_win_codec::mf_h264::DecodedOutput::Gpu(surf) => {
                                 if let Some(ref w) = gui_for_dec {
-                                    w.present_gpu(surf);
+                                    w.present_gpu_meta_fid(surf, out_keyframe, out_static_keepalive, out_frame_id);
                                 }
                             }
                             qlink_win_codec::mf_h264::DecodedOutput::Cpu(pic) => {
                                 if let Some(ref w) = gui_for_dec {
-                                    if let Some(old_buf) = w.present_recycle(pic.width, pic.height, pic.bgra) {
+                                    if let Some(old_buf) = w.present_recycle_meta_fid(
+                                        pic.width,
+                                        pic.height,
+                                        pic.bgra,
+                                        out_keyframe,
+                                        out_static_keepalive,
+                                        out_frame_id,
+                                    ) {
                                         recycle_bgra = Some(old_buf);
                                     }
                                 } else {
@@ -937,14 +1051,24 @@ async fn main() -> Result<()> {
                     Ok(s) => s,
                     Err(e) => {
                         if reconnect_attempts > 0 && reconnect_attempts < 6 {
-                            reconnect_attempts += 1;
-                            #[cfg(windows)]
-                            if let Some(ref w) = gui {
-                                w.clear_frame_for_reconnect(format!("网络切换/波动，正在自动重连 ({reconnect_attempts}/6)..."));
+                            let err_low = e.to_string().to_ascii_lowercase();
+                            let non_retryable = err_low.contains("rejected")
+                                || err_low.contains("unauthorized")
+                                || err_low.contains("forbidden")
+                                || err_low.contains("403")
+                                || err_low.contains("401");
+                            if !non_retryable {
+                                reconnect_attempts += 1;
+                                #[cfg(windows)]
+                                if let Some(ref w) = gui {
+                                    w.clear_frame_for_reconnect(format!("网络切换/波动，正在自动重连 ({reconnect_attempts}/6)..."));
+                                }
+                                // M-15: Jittered exponential backoff (~0.6s -> 1.2s -> 2.4s -> 4.8s -> 8s)
+                                let base_ms = (600u64.saturating_mul(1u64 << (reconnect_attempts as u32).saturating_sub(1).min(4))).min(8_000);
+                                let jitter = 75 + (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_nanos() as u64 % 51);
+                                tokio::time::sleep(Duration::from_millis((base_ms * jitter) / 100)).await;
+                                continue 'session_loop;
                             }
-                            let wait_ms = if reconnect_attempts <= 2 { 450 } else { 900 };
-                            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                            continue 'session_loop;
                         }
                         #[cfg(windows)]
                         if let Some(ref w) = gui {
@@ -1653,6 +1777,10 @@ async fn main() -> Result<()> {
 
     loop {
         tokio::select! {
+            // Input-first deterministic scheduling (Module B): interactive mouse/keyboard/wheel
+            // branches sit ahead of `video_rx.recv()` and `hud_tick` so 60-144fps video traffic
+            // never delays user input dispatch.
+            biased;
             _ = &mut closed_rx, if !args.headless => {
                 tracing::info!("Viewer window closed by user");
                 user_closed_window = true;
@@ -2565,6 +2693,10 @@ async fn main() -> Result<()> {
                                 host_display_count = arr.len() as u32;
                             }
                         }
+                        #[cfg(windows)]
+                        if let Some(ref w) = gui {
+                            w.update_degradation_notice(st.degradation_notice.clone());
+                        }
                         if !st.vdd_status.is_empty() {
                             #[cfg(windows)]
                             if let Some(ref w) = gui {
@@ -2636,6 +2768,10 @@ async fn main() -> Result<()> {
                     let loss_pct = f64::from(nm.transport_loss_percent);
                     let qpath = session.conn.stats().path;
                     let rx_fps = frames as f64 / secs;
+                    let lat_snap = session_latency
+                        .lock()
+                        .map(|lt| lt.snapshot())
+                        .unwrap_or_default();
                     let viewer_snap = serde_json::json!({
                         "route": session.path.route.label(),
                         "path_epoch": session.path_epoch(),
@@ -2645,6 +2781,14 @@ async fn main() -> Result<()> {
                         "frame_delay_ms": frame_delay,
                         "fps": fps,
                         "rx_fps": rx_fps,
+                        "fps_p5": lat_snap.fps_p5,
+                        "fps_p1": lat_snap.fps_p1,
+                        "frame_interval_p50_ms": lat_snap.frame_interval_p50_ms,
+                        "frame_interval_p95_ms": lat_snap.frame_interval_p95_ms,
+                        "frame_interval_p99_ms": lat_snap.frame_interval_p99_ms,
+                        "present_jitter_p99_ms": lat_snap.present_jitter_p99_ms,
+                        "stall_ratio_pct": lat_snap.stall_ratio_pct,
+                        "long_frame_pct": lat_snap.long_frame_pct,
                         "mbps": mbps,
                         "transport_loss_pct": loss_pct,
                         "fec_unrec_pct": nm.fec_unrecoverable_percent,
@@ -2762,12 +2906,16 @@ async fn main() -> Result<()> {
         .map(|r| r.to_string())
         .unwrap_or_default();
     let host_kicked = close_reason_str.contains("disconnected by host")
-        || close_reason_str.contains("kicked");
+        || close_reason_str.contains("kicked")
+        || close_reason_str.contains("replaced by newer session");
+    let replaced_by_newer = close_reason_str.contains("replaced by newer session");
     session.close();
     #[cfg(windows)]
     if let Some(ref w) = gui {
         w.unlock_mouse_if_locked();
-        if host_kicked {
+        if replaced_by_newer {
+            w.show_nudge_pill("当前会话已被新连接接管");
+        } else if host_kicked {
             w.show_nudge_pill("被控端已主动断开远控");
         }
     }
@@ -2789,8 +2937,9 @@ async fn main() -> Result<()> {
         if let Some(ref w) = gui {
             w.clear_frame_for_reconnect(format!("网络切换或连接中断，正在自动重连 ({reconnect_attempts}/6)..."));
         }
-        let wait_ms = if reconnect_attempts <= 2 { 350 } else { 800 };
-        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        let base_ms = (600u64.saturating_mul(1u64 << (reconnect_attempts as u32).saturating_sub(1).min(4))).min(8_000);
+        let jitter = 75 + (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_nanos() as u64 % 51);
+        tokio::time::sleep(Duration::from_millis((base_ms * jitter) / 100)).await;
         continue 'session_loop;
     }
 

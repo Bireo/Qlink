@@ -15,9 +15,9 @@
 use qlink_proto::control::{ControlRoleRequest, ControlRoleUpdate, SessionRole};
 use qlink_tools::SessionToolPermissions;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
@@ -644,15 +644,16 @@ impl HostSessionHub {
             let caller_role = caller.role;
             let caller_tools_only = caller.tools_only;
 
-            // File-transfer (tools) sessions are permanently read-only viewers: they may never
-            // claim the controller lease, regardless of what they request.
-            if caller_tools_only && req.claim {
+            // File-transfer (tools) sessions and sessions under non-control presets (`ViewOnly`/`FileOnly`)
+            // may never claim the controller lease, regardless of what they request (`M-01`).
+            if (caller_tools_only || !caller.perms.can_claim_control()) && req.claim {
                 self.rejected_forgeries.fetch_add(1, Ordering::AcqRel);
                 tracing::warn!(
                     session = %session_id,
-                    "Rejected controller claim from file-transfer-only session"
+                    tools_only = caller_tools_only,
+                    "Rejected controller claim disallowed by session capability ceiling (M-01)"
                 );
-                return Err("file-transfer session cannot claim controller role".into());
+                return Err("session capability policy does not allow claiming controller role".into());
             }
 
             // 1. Replay / stale epoch protection (`VIEW-07`)
@@ -806,13 +807,42 @@ impl HostSessionHub {
     }
 }
 
-/// Shared multi-viewer voice mixer (`VIEW-04`, `COMBO-03`):
-/// safely mixes concurrent 48kHz stereo PCM frames from multiple Viewers/Controllers with
-/// soft saturation clamping (zero clipping/distortion, single shared WASAPI output device!).
+/// Maximum buffered 20ms PCM frames per active microphone stream (`QLK-041`: 8 * 20ms = 160ms cap).
+pub const VOICE_STREAM_QUEUE_CAP: usize = 8;
+/// Mixer cadence matching standard 48kHz 20ms voice packets (960 stereo frames = 1920 i16 samples).
+pub const VOICE_MIX_TICK: Duration = Duration::from_millis(20);
+/// Idle stream retention before automatic cleanup (prevents unbounded map growth).
+pub const VOICE_STREAM_IDLE_REAP: Duration = Duration::from_secs(5);
+
+/// Feature switch for `QLK-041` real per-stream 20ms voice mixing (default `true`; set
+/// `QLINK_VOICE_REAL_MIXER=0` for instant rollback to the legacy single-queue path).
+pub fn voice_real_mixer_enabled() -> bool {
+    !matches!(
+        std::env::var("QLINK_VOICE_REAL_MIXER").as_deref(),
+        Ok("0") | Ok("false") | Ok("FALSE")
+    )
+}
+
+struct VoiceStreamQueue {
+    frames: VecDeque<Vec<i16>>,
+    last_active: Instant,
+}
+
+struct MixerInner {
+    streams: HashMap<String, VoiceStreamQueue>,
+    worker_started: bool,
+}
+
+/// Shared multi-viewer voice mixer (`VIEW-04`, `COMBO-03`, `QLK-041`):
+/// maintains an independent bounded 8-frame queue per active mic stream and runs a 20ms
+/// mixing thread calling `mix_pcm_slices`, eliminating 1.28s serial slow-motion & starvation.
 pub struct MultiVoiceMixer {
+    inner: Arc<(Mutex<MixerInner>, Condvar)>,
     #[cfg(windows)]
-    tx: Mutex<Option<std::sync::mpsc::SyncSender<Vec<i16>>>>,
-    mixed_frames: AtomicU64,
+    legacy_tx: Mutex<Option<std::sync::mpsc::SyncSender<Vec<i16>>>>,
+    mixed_frames: Arc<AtomicU64>,
+    dropped_frames: AtomicU64,
+    headless: bool,
 }
 
 impl Default for MultiVoiceMixer {
@@ -823,10 +853,28 @@ impl Default for MultiVoiceMixer {
 
 impl MultiVoiceMixer {
     pub fn new() -> Self {
+        Self::with_mode(false)
+    }
+
+    #[cfg(test)]
+    pub fn new_headless() -> Self {
+        Self::with_mode(true)
+    }
+
+    fn with_mode(headless: bool) -> Self {
         Self {
+            inner: Arc::new((
+                Mutex::new(MixerInner {
+                    streams: HashMap::new(),
+                    worker_started: false,
+                }),
+                Condvar::new(),
+            )),
             #[cfg(windows)]
-            tx: Mutex::new(None),
-            mixed_frames: AtomicU64::new(0),
+            legacy_tx: Mutex::new(None),
+            mixed_frames: Arc::new(AtomicU64::new(0)),
+            dropped_frames: AtomicU64::new(0),
+            headless,
         }
     }
 
@@ -836,7 +884,6 @@ impl MultiVoiceMixer {
     }
 
     /// Mixes multiple PCM slices with soft saturation clamping (`i16::MIN..=i16::MAX`), zero clipping wrap-around.
-    #[allow(dead_code)]
     pub fn mix_pcm_slices(inputs: &[&[i16]]) -> Vec<i16> {
         let max_len = inputs.iter().map(|s| s.len()).max().unwrap_or(0);
         if max_len == 0 {
@@ -853,28 +900,141 @@ impl MultiVoiceMixer {
             .collect()
     }
 
-    /// Submits one decoded 48kHz stereo PCM frame to the shared Host WASAPI playback thread.
+    /// Submits one decoded 48kHz stereo PCM frame under the default stream key.
+    #[allow(dead_code)]
     pub fn submit_pcm(&self, pcm: &[i16]) {
+        self.submit_pcm_for("default", pcm);
+    }
+
+    /// Submits one decoded 48kHz stereo PCM frame for a specific viewer/controller session.
+    pub fn submit_pcm_for(&self, session_id: &str, pcm: &[i16]) {
         if pcm.is_empty() {
             return;
         }
-        self.mixed_frames.fetch_add(1, Ordering::Relaxed);
         let scaled: Vec<i16> = pcm
             .iter()
             .map(|&s| ((s as i32 * 7) / 8).clamp(i16::MIN as i32, i16::MAX as i32) as i16)
             .collect();
 
+        if !self.headless && !voice_real_mixer_enabled() {
+            self.submit_pcm_legacy(scaled);
+            return;
+        }
+
+        let now = Instant::now();
+        let (lock, cvar) = &*self.inner;
+        let should_spawn = {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = g
+                .streams
+                .entry(session_id.to_string())
+                .or_insert_with(|| VoiceStreamQueue {
+                    frames: VecDeque::with_capacity(VOICE_STREAM_QUEUE_CAP),
+                    last_active: now,
+                });
+            entry.last_active = now;
+            if entry.frames.len() >= VOICE_STREAM_QUEUE_CAP {
+                entry.frames.pop_front();
+                self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+            }
+            entry.frames.push_back(scaled);
+            cvar.notify_one();
+            if !self.headless && !g.worker_started {
+                g.worker_started = true;
+                true
+            } else {
+                false
+            }
+        };
+
+        #[cfg(windows)]
+        if should_spawn {
+            let inner_bg = self.inner.clone();
+            let mixed_bg = self.mixed_frames.clone();
+            let _ = std::thread::Builder::new()
+                .name("qlink-voice-mixer".into())
+                .spawn(move || {
+                    let mut player: Option<qlink_win_codec::audio::WasapiPlayer> = None;
+                    let waiter = qlink_win_codec::timer::HiResWaiter::new();
+                    let (lock, cvar) = &*inner_bg;
+                    let mut next_tick: Option<Instant> = None;
+                    loop {
+                        let now = Instant::now();
+                        let popped = {
+                            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            // Sleep with zero CPU burn while all streams are idle; reap stale entries.
+                            loop {
+                                g.streams.retain(|_, q| {
+                                    !q.frames.is_empty()
+                                        || now.saturating_duration_since(q.last_active)
+                                            < VOICE_STREAM_IDLE_REAP
+                                });
+                                let has_any = g.streams.values().any(|q| !q.frames.is_empty());
+                                if has_any {
+                                    break;
+                                }
+                                next_tick = None;
+                                let (guard, _) = cvar
+                                    .wait_timeout(g, VOICE_STREAM_IDLE_REAP)
+                                    .unwrap_or_else(|e| e.into_inner());
+                                g = guard;
+                                let wake_now = Instant::now();
+                                g.streams.retain(|_, q| {
+                                    !q.frames.is_empty()
+                                        || wake_now.saturating_duration_since(q.last_active)
+                                            < VOICE_STREAM_IDLE_REAP
+                                });
+                                if g.streams.values().any(|q| !q.frames.is_empty()) {
+                                    break;
+                                }
+                            }
+                            Self::pop_one_per_stream_locked(&mut g, Instant::now())
+                        };
+
+                        if let Some(mixed) = Self::mix_popped(popped, &mixed_bg) {
+                            if player.is_none() {
+                                player = qlink_win_codec::audio::WasapiPlayer::open().ok();
+                            }
+                            if let Some(ref p) = player {
+                                let _ = p.write_samples(&mixed);
+                            }
+                        }
+
+                        let after = Instant::now();
+                        let target = match next_tick {
+                            Some(t) => {
+                                let advanced = t + VOICE_MIX_TICK;
+                                // Re-anchor if stalled > 2 ticks to prevent catch-up bursts.
+                                if after.saturating_duration_since(advanced) > VOICE_MIX_TICK * 2 {
+                                    after + VOICE_MIX_TICK
+                                } else {
+                                    advanced
+                                }
+                            }
+                            None => after + VOICE_MIX_TICK,
+                        };
+                        next_tick = Some(target);
+                        if let Some(rem) = target.checked_duration_since(after) {
+                            waiter.sleep_for(rem);
+                        }
+                    }
+                });
+        }
+        #[cfg(not(windows))]
+        let _ = should_spawn;
+    }
+
+    fn submit_pcm_legacy(&self, scaled: Vec<i16>) {
+        self.mixed_frames.fetch_add(1, Ordering::Relaxed);
         #[cfg(windows)]
         {
-            let mut g = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = self.legacy_tx.lock().unwrap_or_else(|e| e.into_inner());
             if g.is_none() {
                 let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<i16>>(64);
                 std::thread::Builder::new()
-                    .name("qlink-voice-mixer".into())
+                    .name("qlink-voice-mixer-legacy".into())
                     .spawn(move || {
                         let mut player: Option<qlink_win_codec::audio::WasapiPlayer> = None;
-                        // Strict 1-to-1 sequential voice playback: NEVER sum consecutive 20ms frames
-                        // from the same speaker on top of each other (which shredded mic audio!).
                         while let Ok(frame) = rx.recv() {
                             if player.is_none() {
                                 player = qlink_win_codec::audio::WasapiPlayer::open().ok();
@@ -893,6 +1053,72 @@ impl MultiVoiceMixer {
         }
         #[cfg(not(windows))]
         let _ = scaled;
+    }
+
+    fn pop_one_per_stream_locked(g: &mut MixerInner, now: Instant) -> Vec<Vec<i16>> {
+        g.streams.retain(|_, q| {
+            !q.frames.is_empty()
+                || now.saturating_duration_since(q.last_active) < VOICE_STREAM_IDLE_REAP
+        });
+        let mut popped = Vec::with_capacity(g.streams.len());
+        for q in g.streams.values_mut() {
+            if let Some(frame) = q.frames.pop_front() {
+                popped.push(frame);
+            }
+        }
+        popped
+    }
+
+    fn mix_popped(popped: Vec<Vec<i16>>, counter: &AtomicU64) -> Option<Vec<i16>> {
+        if popped.is_empty() {
+            return None;
+        }
+        counter.fetch_add(1, Ordering::Relaxed);
+        if popped.len() == 1 {
+            return popped.into_iter().next();
+        }
+        let slices: Vec<&[i16]> = popped.iter().map(Vec::as_slice).collect();
+        Some(Self::mix_pcm_slices(&slices))
+    }
+
+    /// Executes one deterministic 20ms mixing tick (pops at most 1 frame per active stream
+    /// and invokes `mix_pcm_slices`). Used by tests and diagnostics.
+    #[allow(dead_code)]
+    pub fn tick_mix_once(&self, now: Instant) -> Option<Vec<i16>> {
+        let (lock, _) = &*self.inner;
+        let popped = {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            Self::pop_one_per_stream_locked(&mut g, now)
+        };
+        Self::mix_popped(popped, &self.mixed_frames)
+    }
+
+    /// Removes a disconnected session's voice queue immediately.
+    pub fn remove_session(&self, session_id: &str) {
+        let (lock, _) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.streams.remove(session_id);
+    }
+
+    #[allow(dead_code)]
+    pub fn active_stream_count(&self) -> usize {
+        let (lock, _) = &*self.inner;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).streams.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn stream_queue_len(&self, session_id: &str) -> usize {
+        let (lock, _) = &*self.inner;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .streams
+            .get(session_id)
+            .map_or(0, |q| q.frames.len())
+    }
+
+    #[allow(dead_code)]
+    pub fn dropped_frame_count(&self) -> u64 {
+        self.dropped_frames.load(Ordering::Relaxed)
     }
 
     #[allow(dead_code)]
@@ -1054,6 +1280,53 @@ mod tests {
         let mixed = MultiVoiceMixer::mix_pcm_slices(&[&a, &b]);
         assert_eq!(mixed.len(), 160);
         assert!(mixed.iter().all(|&s| s == i16::MAX));
+    }
+
+    #[test]
+    fn qlk041_concurrent_speakers_real_mix_no_slowmo_no_starvation() {
+        let mixer = MultiVoiceMixer::new_headless();
+        let now = Instant::now();
+        // Simulate 3 concurrent speakers each producing 100 frames (2.0s at 50fps).
+        // Real 20ms mixing MUST produce exactly 100 mixed frames (1:1 real-time, zero 1.28s slow-mo)
+        // with every speaker's energy present in every tick and per-stream queue bounded <= 8.
+        let mut total_mixed = 0usize;
+        for tick in 0..100 {
+            let f1 = vec![1_600i16; 160]; // scaled 7/8 -> 1400
+            let f2 = vec![3_200i16; 160]; // scaled 7/8 -> 2800
+            let f3 = vec![-800i16; 160]; // scaled 7/8 -> -700
+            mixer.submit_pcm_for("speaker-1", &f1);
+            mixer.submit_pcm_for("speaker-2", &f2);
+            mixer.submit_pcm_for("speaker-3", &f3);
+            assert!(mixer.stream_queue_len("speaker-1") <= VOICE_STREAM_QUEUE_CAP);
+            assert!(mixer.stream_queue_len("speaker-2") <= VOICE_STREAM_QUEUE_CAP);
+            assert!(mixer.stream_queue_len("speaker-3") <= VOICE_STREAM_QUEUE_CAP);
+
+            let out = mixer
+                .tick_mix_once(now + Duration::from_millis(20 * tick))
+                .expect("every 20ms tick must output a mixed frame");
+            assert_eq!(out.len(), 160);
+            // 1400 + 2800 - 700 = 3500 -> confirms all 3 speakers were genuinely mixed!
+            assert!(out.iter().all(|&s| s == 3_500));
+            total_mixed += 1;
+        }
+        assert_eq!(total_mixed, 100);
+        assert_eq!(mixer.mixed_frame_count(), 100);
+        assert_eq!(mixer.dropped_frame_count(), 0);
+        assert!(mixer.tick_mix_once(now + Duration::from_secs(3)).is_none());
+
+        // Per-stream burst > 8 frames must cap at VOICE_STREAM_QUEUE_CAP (8) without starving others.
+        for _ in 0..20 {
+            mixer.submit_pcm_for("burst-speaker", &[800i16; 160]);
+        }
+        assert_eq!(mixer.stream_queue_len("burst-speaker"), VOICE_STREAM_QUEUE_CAP);
+        assert_eq!(mixer.dropped_frame_count(), 12);
+
+        // Disconnected/silent stream cleanup prevents QLK-055 leak.
+        mixer.remove_session("burst-speaker");
+        assert_eq!(mixer.stream_queue_len("burst-speaker"), 0);
+        let after_idle = Instant::now() + VOICE_STREAM_IDLE_REAP + Duration::from_secs(1);
+        assert!(mixer.tick_mix_once(after_idle).is_none());
+        assert_eq!(mixer.active_stream_count(), 0);
     }
 
     #[test]

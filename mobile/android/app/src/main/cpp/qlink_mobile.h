@@ -315,6 +315,17 @@ void qlink_client_record_decode_present(
     float present_ms
 );
 
+/* Notifies Rust `netmon` of an OS network interface/route change (Wi-Fi <-> 5G roaming). */
+void qlink_client_notify_network_changed(void);
+
+/* Signs an Ed25519 Proof-of-Possession JSON payload for `/api/devices/bind`. */
+int32_t qlink_client_sign_bind_device_json(
+    const QlinkClient *client,
+    const char *account_id_utf8,
+    char *out_buf,
+    size_t out_cap
+);
+
 /* Disconnects the active session (keeps `QlinkClient` reusable). */
 void qlink_client_disconnect(QlinkClient *client);
 

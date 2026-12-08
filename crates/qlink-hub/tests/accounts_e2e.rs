@@ -90,24 +90,53 @@ async fn e2e_account_login_device_binding_and_same_account_zero_friction_control
 
     let host_id = DeviceIdentity::generate();
     let phone_id = DeviceIdentity::generate();
+    let owner_uid = reg["user"]["id"].as_str().unwrap().to_string();
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
 
-    // 3. Bind both Windows Host & iPhone Viewer to the same account
+    // SEC-03 Red-Team: unsigned /api/devices/bind MUST be rejected with 403
+    let unsigned_bind = serde_json::json!({
+        "device_id": host_id.device_id,
+        "hostname": "Hijack-PC",
+        "os_name": "windows"
+    })
+    .to_string();
+    let (st_unauth, _) = http_json(bound.ws_addr, "POST", "/api/devices/bind", Some(&unsigned_bind), Some(&token)).await;
+    assert_eq!(st_unauth, 403, "unsigned bind MUST fail closed with 403");
+
+    // 3. Bind both Windows Host & iPhone Viewer to the same account with Ed25519 PoP
+    let host_pop = host_id.sign(
+        qlink_net::identity::canonical_bind_device_message(&owner_uid, &host_id.device_id, now_ts)
+            .as_bytes(),
+    );
     let bind_host_body = serde_json::json!({
         "device_id": host_id.device_id,
         "hostname": "Home-PC",
         "os_name": "windows",
         "alias": "书房主力机",
-        "mac_address": "AA:BB:CC:DD:EE:FF"
+        "mac_address": "AA:BB:CC:DD:EE:FF",
+        "public_key_hex": hex::encode(host_id.public_key_bytes()),
+        "bind_timestamp": now_ts,
+        "bind_signature_hex": hex::encode(host_pop)
     })
     .to_string();
     let (st, _) = http_json(bound.ws_addr, "POST", "/api/devices/bind", Some(&bind_host_body), Some(&token)).await;
     assert_eq!(st, 200);
 
+    let phone_pop = phone_id.sign(
+        qlink_net::identity::canonical_bind_device_message(&owner_uid, &phone_id.device_id, now_ts)
+            .as_bytes(),
+    );
     let bind_phone_body = serde_json::json!({
         "device_id": phone_id.device_id,
         "hostname": "iPhone 16 Pro",
         "os_name": "ios",
-        "allow_control": false
+        "allow_control": false,
+        "public_key_hex": hex::encode(phone_id.public_key_bytes()),
+        "bind_timestamp": now_ts,
+        "bind_signature_hex": hex::encode(phone_pop)
     })
     .to_string();
     let (st, _) = http_json(bound.ws_addr, "POST", "/api/devices/bind", Some(&bind_phone_body), Some(&phone_token)).await;
@@ -218,16 +247,28 @@ async fn red_team_email_only_otp_anti_self_control_and_strict_one_to_one_zero_ba
     let sneaky_c = DeviceIdentity::generate();
     let host_d = DeviceIdentity::generate();
 
+    let guard_uid = reg_resp["user"]["id"].as_str().unwrap().to_string();
+    let guard_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     for (dev, name, os) in [
         (&host_a, "Host-A", "windows"),
         (&ctrl_b, "iPhone-B", "ios"),
         (&sneaky_c, "Sneaky-C", "windows"),
         (&host_d, "Host-D", "windows"),
     ] {
+        let pop_sig = dev.sign(
+            qlink_net::identity::canonical_bind_device_message(&guard_uid, &dev.device_id, guard_ts)
+                .as_bytes(),
+        );
         let bind_body = serde_json::json!({
             "device_id": dev.device_id,
             "hostname": name,
-            "os_name": os
+            "os_name": os,
+            "public_key_hex": hex::encode(dev.public_key_bytes()),
+            "bind_timestamp": guard_ts,
+            "bind_signature_hex": hex::encode(pop_sig)
         })
         .to_string();
         let (st, b) = http_json(bound.ws_addr, "POST", "/api/devices/bind", Some(&bind_body), Some(&token)).await;
@@ -403,4 +444,101 @@ async fn red_team_email_only_otp_anti_self_control_and_strict_one_to_one_zero_ba
     assert_eq!(st_after, 200, "after host force_disconnect, another device must be able to acquire lease");
 
     host_task.abort();
+}
+
+#[tokio::test]
+async fn cross_account_control_session_idor_blocked_and_account_delete_export() {
+    let (bound, _hub) = start_hub_with_store(
+        HubArgs {
+            ws_bind: "127.0.0.1:0".parse().unwrap(),
+            stun_bind: "127.0.0.1:0".parse().unwrap(),
+            relay_bind: "127.0.0.1:0".parse().unwrap(),
+            public_host: "127.0.0.1".into(),
+            relay_max_mbps: 100,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Register Alice (owner) and Bob (attacker)
+    let (_, reg_a) = http_json(
+        bound.ws_addr,
+        "POST",
+        "/api/auth/register",
+        Some(r#"{"username":"alice_idor@qlink.io","password":"Password123!"}"#),
+        None,
+    )
+    .await;
+    let tok_a = reg_a["token"].as_str().unwrap().to_string();
+    let uid_a = reg_a["user"]["id"].as_str().unwrap().to_string();
+
+    let (_, reg_b) = http_json(
+        bound.ws_addr,
+        "POST",
+        "/api/auth/register",
+        Some(r#"{"username":"bob_idor@qlink.io","password":"Password123!"}"#),
+        None,
+    )
+    .await;
+    let tok_b = reg_b["token"].as_str().unwrap().to_string();
+
+    let host_a = DeviceIdentity::generate();
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let msg = qlink_net::identity::canonical_bind_device_message(&uid_a, &host_a.device_id, now_ts);
+    let sig_hex = hex::encode(host_a.sign(msg.as_bytes()));
+    let bind_body = serde_json::json!({
+        "device_id": host_a.device_id,
+        "hostname": "Alice-PC",
+        "os_name": "windows",
+        "allow_control": true,
+        "public_key_hex": hex::encode(host_a.public_key_bytes()),
+        "bind_timestamp": now_ts,
+        "bind_signature_hex": sig_hex,
+    })
+    .to_string();
+    let (st_bind, _) = http_json(bound.ws_addr, "POST", "/api/devices/bind", Some(&bind_body), Some(&tok_a)).await;
+    assert_eq!(st_bind, 200);
+
+    // M-19: Bob MUST NOT be able to spoof `controller_device_id == host_a` to force_disconnect Alice's device!
+    let evil_kick = serde_json::json!({
+        "action": "force_disconnect",
+        "controller_device_id": host_a.device_id,
+        "controller_name": "Evil-Bob"
+    })
+    .to_string();
+    let (st_evil_kick, _) = http_json(
+        bound.ws_addr,
+        "POST",
+        &format!("/api/devices/{}/control-session", host_a.device_id),
+        Some(&evil_kick),
+        Some(&tok_b),
+    )
+    .await;
+    assert_eq!(st_evil_kick, 403, "cross-account force_disconnect must return 403");
+
+    // M-19: Bob MUST NOT be able to nudge Alice's device!
+    let (st_evil_nudge, _) = http_json(
+        bound.ws_addr,
+        "POST",
+        &format!("/api/devices/{}/nudge", host_a.device_id),
+        Some(r#"{"from_device_id":"QL-EVIL-BOB-9999","from_name":"Bob"}"#),
+        Some(&tok_b),
+    )
+    .await;
+    assert_eq!(st_evil_nudge, 403, "cross-account nudge must return 403");
+
+    // M-10: Alice can export her account data and permanently delete her account
+    let (st_exp, exp_body) = http_json(bound.ws_addr, "GET", "/api/account/export", None, Some(&tok_a)).await;
+    assert_eq!(st_exp, 200, "export must succeed: {exp_body}");
+    assert_eq!(exp_body["devices"].as_array().map(|v| v.len()), Some(1));
+
+    let (st_del, _) = http_json(bound.ws_addr, "DELETE", "/api/account", None, Some(&tok_a)).await;
+    assert_eq!(st_del, 200, "account deletion must succeed");
+
+    let (st_me_after, _) = http_json(bound.ws_addr, "GET", "/api/auth/me", None, Some(&tok_a)).await;
+    assert_eq!(st_me_after, 401, "deleted account token must be rejected");
 }

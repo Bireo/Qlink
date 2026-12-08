@@ -87,6 +87,11 @@ class QlinkNative(identityPath: String?) {
         fun exportDiagnosticsZip(outPath: String, sliceOnly: Boolean): Int =
             if (nativeLoaded) runCatching { nativeExportDiagnostics(0L, outPath, sliceOnly) }.getOrDefault(-1) else -1
 
+        fun notifyNetworkChanged() {
+            if (nativeLoaded) runCatching { nativeNotifyNetworkChanged() }
+        }
+
+        @JvmStatic private external fun nativeNotifyNetworkChanged()
         @JvmStatic private external fun nativeInitDevLog(handle: Long, logDir: String, platform: String, isDev: Boolean): Int
         @JvmStatic private external fun nativeLogEvent(
             handle: Long,
@@ -113,6 +118,9 @@ class QlinkNative(identityPath: String?) {
     fun isReady(): Boolean = nativeLoaded && handle != 0L
 
     fun deviceId(): String = if (isReady()) runCatching { nativeDeviceId(handle) }.getOrDefault("") else ""
+
+    fun signBindDeviceJson(accountId: String): String =
+        if (isReady() && accountId.isNotBlank()) runCatching { nativeSignBindDeviceJson(handle, accountId.trim()) }.getOrDefault("") else ""
 
     fun setAssistCode(code: String?) {
         if (isReady()) runCatching { nativeSetAssistCode(handle, code?.trim()?.takeIf { it.isNotEmpty() }) }
@@ -323,6 +331,7 @@ class QlinkNative(identityPath: String?) {
 
     private external fun nativeCreate(idPath: String?): Long
     private external fun nativeDeviceId(handle: Long): String
+    private external fun nativeSignBindDeviceJson(handle: Long, accountId: String): String
     private external fun nativeSetAssistCode(handle: Long, code: String?)
     private external fun nativeSetAllowPureRelay(handle: Long, allow: Boolean)
     private external fun nativeSubmitAssistCode(handle: Long, code: String): Int

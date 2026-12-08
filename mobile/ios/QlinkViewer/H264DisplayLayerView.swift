@@ -220,7 +220,7 @@ final class H264DisplayLayerController {
             generation &+= 1
             pendingUnits.removeAll(keepingCapacity: true)
             admissionNeedsKeyframe = false
-        } else if admissionNeedsKeyframe || pendingUnits.count >= 16 {
+        } else if admissionNeedsKeyframe || pendingUnits.count >= 6 {
             if !admissionNeedsKeyframe {
                 generation &+= 1
                 pendingUnits.removeAll(keepingCapacity: true)

@@ -323,6 +323,7 @@ pub async fn connect_signaling(
         }
     });
     let writer_abort = writer.abort_handle();
+    let wd_writer_abort = writer_abort.clone();
 
     // Reader task
     let rx_last = last_rx_ms.clone();
@@ -331,6 +332,9 @@ pub async fn connect_signaling(
     let tx_pong = tx_out.clone();
     let reader = tokio::spawn(async move {
         while let Some(frame) = read.next().await {
+            if tx_evt_read.is_closed() {
+                break;
+            }
             match frame {
                 Ok(Message::Binary(data)) => {
                     rx_last.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
@@ -380,6 +384,9 @@ pub async fn connect_signaling(
         loop {
             tick.tick().await;
             if done.load(Ordering::Relaxed) || wd_evt.is_closed() {
+                // M-06: Caller dropped SignalSender/Receiver; abort both WS tasks so TCP/TLS socket closes immediately.
+                reader_abort.abort();
+                wd_writer_abort.abort();
                 return;
             }
             let idle_ms = (started.elapsed().as_millis() as u64)
@@ -387,6 +394,7 @@ pub async fn connect_signaling(
             if idle_ms > HEARTBEAT_TIMEOUT_MS {
                 tracing::warn!(idle_ms, "signaling watchdog: half-open socket detected");
                 reader_abort.abort();
+                wd_writer_abort.abort();
                 let _ = wd_evt.send(SignalClientEvent::Disconnected).await;
                 return;
             }

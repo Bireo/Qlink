@@ -138,42 +138,33 @@ object AppUpdater {
     internal fun resolveAssetUrl(rawUrl: String, baseHttp: String, version: String): String {
         val base = HubAccountClient.normalizeHttp(baseHttp)
         val trimmed = rawUrl.trim()
-        return when {
-            trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
+        val resolved = when {
+            trimmed.startsWith("https://") -> trimmed
+            trimmed.startsWith("http://") -> throw IllegalArgumentException("安全限制：更新下载仅允许 HTTPS 协议")
             trimmed.startsWith("/") -> "$base$trimmed"
             trimmed.isNotEmpty() -> "$base/$trimmed"
             else -> "$base/downloads/Qlink-Android-$version.apk"
         }
+        if (!resolved.startsWith("https://")) {
+            throw IllegalArgumentException("安全限制：更新下载仅允许 HTTPS 协议")
+        }
+        return resolved
     }
 
     suspend fun fetchLatestUpdate(hubHttp: String): UpdateManifest = withContext(Dispatchers.IO) {
         val base = HubAccountClient.normalizeHttp(hubHttp)
+        if (!base.startsWith("https://")) {
+            throw IllegalStateException("安全限制：仅支持通过 HTTPS 检查更新")
+        }
         val endpoint = if (BuildConfig.IS_DEV_CHANNEL) "/api/update/dev" else "/api/update/latest"
-        // Primary: /api/update/dev (dev channel) or /api/update/latest (prod channel)
-        runCatching {
-            val text = httpGetText("$base$endpoint")
-            parseManifestJson(text, base)?.let { return@withContext it }
+        val text = httpGetText("$base$endpoint")
+        val manifest = parseManifestJson(text, base)
+            ?: throw IllegalStateException("服务器未返回有效的签名更新清单")
+        val sha = manifest.android?.sha256?.trim().orEmpty()
+        if (sha.length != 64 || !sha.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+            throw IllegalStateException("更新清单缺少有效 SHA-256 摘要，已拒绝更新（Fail-Closed）")
         }
-        if (BuildConfig.IS_DEV_CHANNEL) {
-            return@withContext UpdateManifest(version = "", notes = "当前无 Dev 通道新版本", mandatory = false, android = null)
-        }
-        // Fallback (prod only): /health -> latest_client_version
-        val healthText = httpGetText("$base/health")
-        val hObj = JSONObject(healthText)
-        val ver = hObj.optString("latest_client_version", "").trim()
-        if (ver.isEmpty()) {
-            throw IllegalStateException("服务器未返回有效版本信息")
-        }
-        UpdateManifest(
-            version = ver,
-            notes = "性能优化与稳定性提升",
-            mandatory = false,
-            android = UpdatePlatformAsset(
-                url = "$base/downloads/Qlink-Android-$ver.apk",
-                sha256 = "",
-                size = 0L,
-            ),
-        )
+        manifest
     }
 
     private fun httpGetText(urlStr: String): String {
@@ -318,9 +309,10 @@ object AppUpdater {
                 onState(UpdateDownloadState.Verifying)
                 val actualHash = computeSha256Hex(partFile)
                 val expectedHash = asset.sha256.trim()
-                if (expectedHash.isNotEmpty() && !actualHash.equals(expectedHash, ignoreCase = true)) {
+                // SEC-10: Fail-Closed — require non-empty valid 64-hex SHA-256 before installing APK.
+                if (expectedHash.length != 64 || !actualHash.equals(expectedHash, ignoreCase = true)) {
                     runCatching { partFile.delete() }
-                    throw IllegalStateException("安装包 SHA-256 校验失败，请重试下载")
+                    throw IllegalStateException("安装包 SHA-256 校验失败或摘要缺失，已中止更新")
                 }
 
                 if (finalFile.exists()) runCatching { finalFile.delete() }

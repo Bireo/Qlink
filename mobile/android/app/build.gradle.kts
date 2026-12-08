@@ -34,10 +34,20 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Use persistent release keystore when configured so in-app APK updates overwrite cleanly;
-            // otherwise fall back to debug key so local/CI builds remain immediately installable.
+            // SEC-10: Never silently fall back to debug keystore for prodRelease builds.
             val relCfg = signingConfigs.getByName("release")
-            signingConfig = if (relCfg.storeFile != null) relCfg else signingConfigs.getByName("debug")
+            val wantsProdRelease = gradle.startParameter.taskNames.any {
+                it.contains("ProdRelease", ignoreCase = true) && !it.contains("Test", ignoreCase = true)
+            }
+            if (relCfg.storeFile != null) {
+                signingConfig = relCfg
+            } else if (wantsProdRelease) {
+                throw org.gradle.api.GradleException(
+                    "SEC-10: Missing QLINK_ANDROID_KEYSTORE_PATH for prodRelease build; refusing debug signing fallback."
+                )
+            } else {
+                signingConfig = signingConfigs.getByName("debug")
+            }
         }
     }
 

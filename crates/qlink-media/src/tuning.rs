@@ -3,6 +3,38 @@
 //! Eliminates scattered magic constants across capture, encoder, pacer, governor, and IDR limiter.
 //! Supports zero-dependency runtime overrides via `QLINK_TUNING_JSON` (e.g. `{"lan_startup_4k_kbps":14000}`).
 
+/// Configurable weak-net degradation priority order (Stage 4 S4.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DegradeOrder {
+    /// Default general weak-net order: Bitrate -> Resolution -> FPS.
+    BitrateResolutionFps,
+    /// Crispness-first order (Office/Text): Bitrate -> FPS -> Resolution.
+    BitrateFpsResolution,
+    /// Lock resolution & FPS, adapt bitrate/QP only.
+    BitrateOnly,
+}
+
+impl DegradeOrder {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+            "bitrate_res_fps" | "bitrate_resolution_fps" | "res_first" => {
+                Some(Self::BitrateResolutionFps)
+            }
+            "bitrate_fps_res" | "bitrate_fps_resolution" | "fps_first" => {
+                Some(Self::BitrateFpsResolution)
+            }
+            "bitrate_only" | "bitrate" => Some(Self::BitrateOnly),
+            _ => None,
+        }
+    }
+
+    pub fn from_env() -> Option<Self> {
+        std::env::var("QLINK_DEGRADE_ORDER")
+            .ok()
+            .and_then(|v| Self::parse(&v))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TuningProfile {
     // LAN startup & burst smoothing
@@ -24,10 +56,19 @@ pub struct TuningProfile {
     pub wan_loss_backoff_factor: f32,
     pub ramp_up_utilization_floor: f32,
 
+    // Stage 4 weak-net adaptive degradation & recovery tuning
+    pub degrade_order: DegradeOrder,
+    pub degrade_down_dwell_ms: u64,
+    pub degrade_up_dwell_ms: u64,
+    pub degrade_cooldown_ms: u64,
+    pub fast_recovery_hold_ms: u64,
+
     // IDR cooldowns by route class (ms)
     pub idr_cooldown_lan_ms: u64,
     pub idr_cooldown_p2p_ms: u64,
     pub idr_cooldown_relay_ms: u64,
+    /// Global cooldown (ms) for read-only non-Controller Viewer IDR requests on shared renditions (QLK-033).
+    pub idr_cooldown_non_controller_ms: u64,
 }
 
 impl Default for TuningProfile {
@@ -48,9 +89,15 @@ impl Default for TuningProfile {
             lan_gentle_backoff_factor: 0.82,
             wan_loss_backoff_factor: 0.72,
             ramp_up_utilization_floor: 0.55,
+            degrade_order: DegradeOrder::BitrateResolutionFps,
+            degrade_down_dwell_ms: 1200,
+            degrade_up_dwell_ms: 6000,
+            degrade_cooldown_ms: 2500,
+            fast_recovery_hold_ms: 900,
             idr_cooldown_lan_ms: 150,
             idr_cooldown_p2p_ms: 350,
             idr_cooldown_relay_ms: 600,
+            idr_cooldown_non_controller_ms: 1500,
         }
     }
 }
@@ -78,21 +125,32 @@ impl TuningProfile {
                 "lan_loss_threshold_pct" => if let Ok(x) = val.parse() { p.lan_loss_threshold_pct = x; },
                 "lan_gentle_backoff_factor" => if let Ok(x) = val.parse() { p.lan_gentle_backoff_factor = x; },
                 "wan_loss_backoff_factor" => if let Ok(x) = val.parse() { p.wan_loss_backoff_factor = x; },
+                "degrade_order" => if let Some(o) = DegradeOrder::parse(val) { p.degrade_order = o; },
+                "degrade_down_dwell_ms" => if let Ok(x) = val.parse::<u64>() { p.degrade_down_dwell_ms = x.clamp(400, 10_000); },
+                "degrade_up_dwell_ms" => if let Ok(x) = val.parse::<u64>() { p.degrade_up_dwell_ms = x.clamp(2_000, 20_000); },
+                "degrade_cooldown_ms" => if let Ok(x) = val.parse::<u64>() { p.degrade_cooldown_ms = x.clamp(1_000, 15_000); },
+                "fast_recovery_hold_ms" => if let Ok(x) = val.parse::<u64>() { p.fast_recovery_hold_ms = x.clamp(500, 5_000); },
                 "idr_cooldown_lan_ms" => if let Ok(x) = val.parse() { p.idr_cooldown_lan_ms = x; },
                 "idr_cooldown_p2p_ms" => if let Ok(x) = val.parse() { p.idr_cooldown_p2p_ms = x; },
                 "idr_cooldown_relay_ms" => if let Ok(x) = val.parse() { p.idr_cooldown_relay_ms = x; },
+                "idr_cooldown_non_controller_ms" => if let Ok(x) = val.parse() { p.idr_cooldown_non_controller_ms = x; },
                 _ => {}
             }
         }
         p
     }
 
-    /// Loads default tuning profile and merges any JSON overrides from `QLINK_TUNING_JSON`.
+    /// Loads default tuning profile and merges any JSON overrides from `QLINK_TUNING_JSON`
+    /// plus `QLINK_DEGRADE_ORDER` if set.
     pub fn load_from_env() -> Self {
-        let Ok(raw) = std::env::var("QLINK_TUNING_JSON") else {
-            return Self::default();
+        let mut p = match std::env::var("QLINK_TUNING_JSON") {
+            Ok(raw) => Self::from_json_overrides(&raw),
+            Err(_) => Self::default(),
         };
-        Self::from_json_overrides(&raw)
+        if let Some(order) = DegradeOrder::from_env() {
+            p.degrade_order = order;
+        }
+        p
     }
 
     /// Resolution-tiered LAN Auto startup bitrate (replaces blind 20 Mbps LAN cold-start).

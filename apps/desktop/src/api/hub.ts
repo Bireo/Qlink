@@ -133,6 +133,8 @@ export interface NetworkDiagReport {
   overlay_policy_enabled: boolean;
   phone_hotspot?: string | null;
   tun_bypass_if_index?: number | null;
+  tun_bypass_policy_allowed?: boolean;
+  tun_bypass_notice?: string;
   p2p_verdict: string;
   recommendations: string[];
 }
@@ -171,6 +173,7 @@ export interface ViewerLaunchOptions {
   bitrate_kbps?: number;
   auto_quality?: boolean;
   quality_intent?: string;
+  disable_telemetry?: boolean;
 }
 
 export interface HostLaunchOptions {
@@ -193,6 +196,7 @@ export interface HostLaunchOptions {
   download_dir?: string;
   proxy_url?: string;
   auto_headless_vdd?: boolean;
+  disable_telemetry?: boolean;
 }
 
 export interface VddStatusSnapshot {
@@ -740,6 +744,14 @@ export async function hubTotpDisable(
 
 export async function hubLogoutAll(hubHttp: string, token: string): Promise<{ ok: boolean }> {
   return apiFetch(hubHttp, "/api/auth/logout-all", { method: "POST" }, token);
+}
+
+export async function hubDeleteAccount(hubHttp: string, token: string): Promise<{ ok: boolean }> {
+  return apiFetch(hubHttp, "/api/account", { method: "DELETE" }, token);
+}
+
+export async function hubExportAccount(hubHttp: string, token: string): Promise<Record<string, unknown>> {
+  return apiFetch(hubHttp, "/api/account/export", { method: "GET" }, token);
 }
 
 export async function hubQrCreate(

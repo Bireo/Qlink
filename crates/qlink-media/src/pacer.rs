@@ -24,6 +24,35 @@ pub const DEFAULT_RING_MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PACED_QUEUE_SHARDS: usize = 512;
 /// Minimum per-shard retransmission cooldown to prevent duplicate NACK amplification.
 const SHARD_NACK_COOLDOWN: Duration = Duration::from_millis(12);
+/// Hard cap on `high_prio_nack` queue depth so NACK floods never cause OOM or starve video (QLK-050).
+pub const MAX_HIGH_PRIO_NACK_SHARDS: usize = 32;
+/// Maximum shards returned per single 14-byte `0x24` NACK datagram (cuts 48-shard blast radius by 12x).
+pub const MAX_NACK_SHARDS_PER_PKT: usize = 4;
+/// Sliding per-session NACK rate-limit window and shard budget (QLK-050).
+pub const NACK_RATE_WINDOW: Duration = Duration::from_millis(100);
+pub const MAX_NACK_SHARDS_PER_WINDOW: usize = 8;
+/// Host-side R9 RTT threshold above which P-frame NACKs are strictly rejected (QLK-050).
+pub const NACK_PFRAME_MAX_RTT_MS: f64 = 40.0;
+/// Maximum consecutive NACK shards emitted before yielding to any due regular video shard.
+const MAX_CONSECUTIVE_NACK_BEFORE_YIELD: u8 = 2;
+
+fn nack_policy_legacy_enabled() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        std::env::var("QLINK_NACK_POLICY_LEGACY")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
+/// Feature flag `QLINK_S2_SMOOTH_PACER` (default ON; set `=0` to revert to legacy 1..5ms P-frame bursts).
+pub fn smooth_pacer_enabled() -> bool {
+    std::env::var("QLINK_S2_SMOOTH_PACER")
+        .map(|v| {
+            let t = v.trim();
+            t != "0" && !t.eq_ignore_ascii_case("false")
+        })
+        .unwrap_or(true)
+}
 
 #[derive(Clone)]
 struct CachedShard {
@@ -133,14 +162,30 @@ impl RetransmitRing {
         self.frames.insert(frame_id, cached);
     }
 
-    /// Resolves missing shards for a `0x24` NACK datagram, enforcing per-shard resend cooldown.
+    /// Resolves missing shards for a `0x24` NACK datagram, enforcing per-shard cooldown and per-packet cap.
     pub fn lookup_nack(&mut self, nack: &NackShardsDatagram, now: Instant) -> Vec<Bytes> {
+        self.lookup_nack_capped(nack, now, MAX_NACK_SHARDS_PER_PKT)
+    }
+
+    /// Resolves up to `max_shards` missing shards for a `0x24` NACK datagram (QLK-050).
+    pub fn lookup_nack_capped(
+        &mut self,
+        nack: &NackShardsDatagram,
+        now: Instant,
+        max_shards: usize,
+    ) -> Vec<Bytes> {
         self.evict_expired(now);
+        if max_shards == 0 {
+            return Vec::new();
+        }
         let Some(frame) = self.frames.get_mut(&nack.frame_id) else {
             return Vec::new();
         };
         let mut out = Vec::new();
         for idx in nack.missing_indices() {
+            if out.len() >= max_shards {
+                break;
+            }
             let Some(slot) = frame.shards.get_mut(idx as usize) else {
                 continue;
             };
@@ -170,14 +215,21 @@ pub struct PacerStats {
     pub frames_enqueued: u64,
     pub shards_sent: u64,
     pub nack_shards_sent: u64,
+    pub nack_rejected_policy: u64,
+    pub nack_dropped_quota: u64,
     pub lan_bypass_frames: u64,
     pub dropped_queue_overflow: u64,
+    pub evicted_whole_frames: u64,
 }
 
 struct PacedShard {
+    frame_id: u32,
     payload: Bytes,
     release_at: Instant,
     is_keyframe: bool,
+    shard_idx: u16,
+    total_shards: u16,
+    is_lan: bool,
 }
 
 struct PacerShared {
@@ -185,6 +237,12 @@ struct PacerShared {
     high_prio_nack: VecDeque<Bytes>,
     paced_queue: VecDeque<PacedShard>,
     last_release_at: Option<Instant>,
+    wire_kbps_hint: u32,
+    pacing_fps_hint: u32,
+    nack_window_start: Instant,
+    nack_window_shards: usize,
+    next_nack_release_at: Option<Instant>,
+    consecutive_nack_burst: u8,
     retransmit_ring: RetransmitRing,
     stats: PacerStats,
 }
@@ -218,9 +276,15 @@ impl MicroPacer {
         let shared = Arc::new((
             Mutex::new(PacerShared {
                 shutdown: false,
-                high_prio_nack: VecDeque::with_capacity(64),
+                high_prio_nack: VecDeque::with_capacity(MAX_HIGH_PRIO_NACK_SHARDS),
                 paced_queue: VecDeque::with_capacity(MAX_PACED_QUEUE_SHARDS),
                 last_release_at: None,
+                wire_kbps_hint: 0,
+                pacing_fps_hint: 60,
+                nack_window_start: Instant::now(),
+                nack_window_shards: 0,
+                next_nack_release_at: None,
+                consecutive_nack_burst: 0,
                 retransmit_ring: RetransmitRing::default(),
                 stats: PacerStats::default(),
             }),
@@ -279,6 +343,40 @@ impl MicroPacer {
             raw_ms.clamp(1.0, 5.0)
         };
         Duration::from_secs_f64(clamped_ms / 1000.0)
+    }
+
+    /// Stage 2 S2.3: NetSqc bandwidth-estimated smooth dispersion window.
+    /// Spreads non-LAN P-frames across up to 80% of one frame interval at ~1.10x estimated wire rate
+    /// instead of bursting in 1..5ms (which caused 6-9x instant oversubscription on weak routers).
+    pub fn compute_spread_window_smooth(
+        total_bytes: usize,
+        wire_kbps: u32,
+        fps: u32,
+        is_keyframe: bool,
+        is_relay: bool,
+    ) -> Duration {
+        let target_bps = (wire_kbps.max(1_000) as f64) * 1000.0 * 1.10;
+        let raw_ms = (total_bytes as f64 * 8.0) / target_bps * 1000.0;
+        let frame_iv_ms = 1000.0 / (fps.clamp(15, 144) as f64);
+        let clamped_ms = if is_keyframe {
+            if is_relay {
+                raw_ms.clamp(4.0, 120.0)
+            } else {
+                raw_ms.clamp(3.0, 45.0)
+            }
+        } else {
+            let max_p_ms = (frame_iv_ms * 0.80).clamp(4.0, 26.0);
+            raw_ms.clamp(1.0, max_p_ms)
+        };
+        Duration::from_secs_f64(clamped_ms / 1000.0)
+    }
+
+    /// Updates target frame rate hint so smooth pacing scales dispersion to the active frame interval.
+    pub fn set_fps_hint(&self, fps: u32) {
+        let (lock, _) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            st.pacing_fps_hint = fps.clamp(15, 144);
+        }
     }
 
     /// Light 1.5-4.0ms LAN dispersion window for large frames (`> LAN_DIRECT_BURST_SHARDS`).
@@ -353,6 +451,7 @@ impl MicroPacer {
         let mut outcome = EnqueueOutcome::Queued;
         let direct_send_shards: Option<Vec<Bytes>> = {
             let mut st = lock.lock().unwrap();
+            st.wire_kbps_hint = wire_kbps;
             st.retransmit_ring
                 .insert_frame(frame_id, is_keyframe, &shards, rtt_ms, now);
             st.stats.frames_enqueued += 1;
@@ -364,10 +463,20 @@ impl MicroPacer {
                 Some(shards)
             } else {
                 let total_bytes: usize = shards.iter().map(|s| s.len()).sum();
+                let smooth_on = smooth_pacer_enabled();
+                let fps_hint = st.pacing_fps_hint.clamp(15, 144);
                 let spread = if shards.len() <= 1 || low_rtt_bypass {
                     Duration::ZERO
                 } else if is_lan {
                     Self::compute_lan_light_spread_window(shards.len())
+                } else if smooth_on {
+                    Self::compute_spread_window_smooth(
+                        total_bytes,
+                        wire_kbps,
+                        fps_hint,
+                        is_keyframe,
+                        is_relay,
+                    )
                 } else {
                     Self::compute_spread_window_for_route(total_bytes, wire_kbps, is_keyframe, is_relay)
                 };
@@ -376,9 +485,20 @@ impl MicroPacer {
                 } else {
                     Duration::ZERO
                 };
-                // Keep consecutive-frame anchor tight (+3ms) so P2P frames never pile up into 100ms+ queuing.
+                // Smooth cross-frame token-bucket carry: prevent stacking new P-frames on top of an
+                // in-flight IDR tail while still bounding max carry to <=0.9 frame intervals.
+                let max_carry_ms = if smooth_on && !is_lan {
+                    let frame_iv_ms = 1000.0 / (fps_hint as f64);
+                    if is_keyframe {
+                        12u64
+                    } else {
+                        ((frame_iv_ms * 0.90).round() as u64).clamp(6, 28)
+                    }
+                } else {
+                    3u64
+                };
                 let base = match st.last_release_at {
-                    Some(prev) if prev > now => prev.min(now + Duration::from_millis(3)),
+                    Some(prev) if prev > now => prev.min(now + Duration::from_millis(max_carry_ms)),
                     _ => now,
                 };
 
@@ -405,29 +525,51 @@ impl MicroPacer {
                     }
                 }
 
-                // Bound queue depth: drop oldest non-keyframe shards on extreme overload.
+                // Bound queue depth with ATOMIC WHOLE-FRAME EVICTION: never slice a queued P-frame
+                // in half (partial frames waste weak-net bandwidth and always fail FEC reassembly!).
                 let needed = st.paced_queue.len() + shards.len();
                 if needed > MAX_PACED_QUEUE_SHARDS {
-                    let excess = needed - MAX_PACED_QUEUE_SHARDS;
-                    let mut dropped = 0usize;
-                    while dropped < excess {
-                        if let Some(front) = st.paced_queue.front() {
-                            if front.is_keyframe && !is_keyframe {
-                                break;
-                            }
-                        }
-                        if st.paced_queue.pop_front().is_some() {
-                            dropped += 1;
-                            st.stats.dropped_queue_overflow += 1;
-                        } else {
+                    while st.paced_queue.len() + shards.len() > MAX_PACED_QUEUE_SHARDS {
+                        let Some(front) = st.paced_queue.front() else {
+                            break;
+                        };
+                        if front.is_keyframe && !is_keyframe {
                             break;
                         }
+                        let victim_fid = front.frame_id;
+                        let mut evicted_shards = 0usize;
+                        while st
+                            .paced_queue
+                            .front()
+                            .is_some_and(|s| s.frame_id == victim_fid)
+                        {
+                            st.paced_queue.pop_front();
+                            evicted_shards += 1;
+                        }
+                        if evicted_shards == 0 {
+                            break;
+                        }
+                        st.stats.dropped_queue_overflow += evicted_shards as u64;
+                        st.stats.evicted_whole_frames += 1;
+                        crate::metrics::emit_decision_trace(
+                            crate::metrics::ControllerSource::MicroPacer,
+                            crate::metrics::DecisionParam::PacerFrameDropped,
+                            f64::from(victim_fid),
+                            evicted_shards as f64,
+                            "pacer_atomic_whole_frame_evict",
+                            crate::metrics::DecisionContext {
+                                rtt_ms,
+                                queued_bytes: st.paced_queue.len(),
+                                backlog_limit: MAX_PACED_QUEUE_SHARDS,
+                                ..Default::default()
+                            },
+                        );
                     }
                     // If protected keyframes at the head prevented evicting enough room, drop the
-                    // incoming P-frame rather than letting the queue blow past MAX_PACED_QUEUE_SHARDS
-                    // and inflate tail latency behind an in-flight IDR.
+                    // incoming P-frame atomically rather than blowing past MAX_PACED_QUEUE_SHARDS.
                     if !is_keyframe && st.paced_queue.len() + shards.len() > MAX_PACED_QUEUE_SHARDS {
                         st.stats.dropped_queue_overflow += shards.len() as u64;
+                        st.stats.evicted_whole_frames += 1;
                         crate::metrics::emit_decision_trace(
                             crate::metrics::ControllerSource::MicroPacer,
                             crate::metrics::DecisionParam::PacerFrameDropped,
@@ -447,13 +589,18 @@ impl MicroPacer {
                 }
 
                 let mut last_ts = base;
+                let total_shards = shards.len().min(u16::MAX as usize) as u16;
                 for (i, payload) in shards.into_iter().enumerate() {
                     let release_at = base + step.saturating_mul(i as u32);
                     last_ts = release_at;
                     st.paced_queue.push_back(PacedShard {
+                        frame_id,
                         payload,
                         release_at,
                         is_keyframe,
+                        shard_idx: i.min(u16::MAX as usize) as u16,
+                        total_shards,
+                        is_lan,
                     });
                 }
                 st.last_release_at = Some(last_ts + step);
@@ -464,8 +611,43 @@ impl MicroPacer {
 
         // Direct 0-sleep fast path outside mutex lock!
         if let Some(fast_shards) = direct_send_shards {
+            let trace_on = crate::perf_trace::is_enabled();
+            let total_n = fast_shards.len() as u32;
+            let flags = u16::from(is_lan) | (u16::from(is_keyframe) << 1);
+            if trace_on {
+                crate::perf_trace::record_stage(
+                    crate::perf_trace::ROLE_HOST,
+                    crate::perf_trace::PerfEventKind::SendFirst,
+                    frame_id,
+                    crate::perf_trace::qpc_now_us(),
+                    0,
+                    total_n,
+                    0,
+                    0,
+                    0,
+                    0,
+                    flags,
+                    0,
+                );
+            }
             for shard in fast_shards {
                 (self.sink)(shard);
+            }
+            if trace_on {
+                crate::perf_trace::record_stage(
+                    crate::perf_trace::ROLE_HOST,
+                    crate::perf_trace::PerfEventKind::SendLast,
+                    frame_id,
+                    crate::perf_trace::qpc_now_us(),
+                    0,
+                    total_n,
+                    0,
+                    0,
+                    0,
+                    0,
+                    flags,
+                    0,
+                );
             }
         }
         outcome
@@ -493,15 +675,57 @@ impl MicroPacer {
         st.stats.shards_sent += shards.len() as u64;
     }
 
-    /// Handles an incoming 14-byte `0x24` `NackShardsDatagram`.
-    /// Queues matching cached shards into the highest-priority preemption queue (0 sleep).
+    /// Handles an incoming 14-byte `0x24` `NackShardsDatagram` (default low-RTT direct context).
     pub fn handle_nack(&self, nack: NackShardsDatagram) -> usize {
+        self.handle_nack_with_policy(nack, 1.0, false)
+    }
+
+    /// Handles an incoming 14-byte `0x24` `NackShardsDatagram` with Host R9 gating, per-session
+    /// sliding-window rate limit, and hard `MAX_HIGH_PRIO_NACK_SHARDS` queue cap (QLK-050).
+    pub fn handle_nack_with_policy(
+        &self,
+        nack: NackShardsDatagram,
+        rtt_ms: f64,
+        is_relay: bool,
+    ) -> usize {
         let now = Instant::now();
         let (lock, cv) = &*self.shared;
         let mut st = lock.lock().unwrap();
-        let shards = st.retransmit_ring.lookup_nack(&nack, now);
+        let legacy = nack_policy_legacy_enabled();
+
+        if !legacy
+            && !nack.is_keyframe()
+            && (is_relay || !rtt_ms.is_finite() || rtt_ms >= NACK_PFRAME_MAX_RTT_MS)
+        {
+            st.stats.nack_rejected_policy += 1;
+            return 0;
+        }
+
+        let queue_rem = MAX_HIGH_PRIO_NACK_SHARDS.saturating_sub(st.high_prio_nack.len());
+        if queue_rem == 0 {
+            st.stats.nack_dropped_quota += 1;
+            return 0;
+        }
+
+        let budget = if legacy {
+            queue_rem
+        } else {
+            if now.saturating_duration_since(st.nack_window_start) >= NACK_RATE_WINDOW {
+                st.nack_window_start = now;
+                st.nack_window_shards = 0;
+            }
+            let win_rem = MAX_NACK_SHARDS_PER_WINDOW.saturating_sub(st.nack_window_shards);
+            if win_rem == 0 {
+                st.stats.nack_dropped_quota += 1;
+                return 0;
+            }
+            MAX_NACK_SHARDS_PER_PKT.min(win_rem).min(queue_rem)
+        };
+
+        let shards = st.retransmit_ring.lookup_nack_capped(&nack, now, budget);
         let count = shards.len();
         if count > 0 {
+            st.nack_window_shards = st.nack_window_shards.saturating_add(count);
             crate::metrics::emit_decision_trace(
                 crate::metrics::ControllerSource::MicroPacer,
                 crate::metrics::DecisionParam::NackPreempted,
@@ -509,6 +733,7 @@ impl MicroPacer {
                 count as f64,
                 "nack_shard_preemption",
                 crate::metrics::DecisionContext {
+                    rtt_ms,
                     queued_bytes: st.high_prio_nack.len(),
                     ..Default::default()
                 },
@@ -566,22 +791,67 @@ fn pacer_thread_main(shared: Arc<(Mutex<PacerShared>, Condvar)>, sink: DatagramS
         let next_action = {
             let mut st = lock.lock().unwrap();
             loop {
-                // 1. Highest priority: preempt regular pacing immediately for NACK retransmits!
-                if let Some(nack_pkt) = st.high_prio_nack.pop_front() {
-                    st.stats.nack_shards_sent += 1;
-                    st.stats.shards_sent += 1;
-                    break PacerAction::SendNow(nack_pkt);
+                let now = Instant::now();
+                let video_due = st.paced_queue.front().is_some_and(|f| now >= f.release_at);
+
+                // 1. Fair high-priority NACK preemption counted against pacing budget (QLK-050):
+                //    yield after MAX_CONSECUTIVE_NACK_BEFORE_YIELD if a regular video shard is due.
+                if !st.high_prio_nack.is_empty()
+                    && !(video_due && st.consecutive_nack_burst >= MAX_CONSECUTIVE_NACK_BEFORE_YIELD)
+                {
+                    let nack_ready = st.next_nack_release_at.is_none_or(|t| now >= t);
+                    if nack_ready {
+                        let nack_pkt = st.high_prio_nack.pop_front().unwrap();
+                        let wire_kbps = st.wire_kbps_hint;
+                        if wire_kbps > 0 && wire_kbps < 30_000 {
+                            let spacing_us = ((nack_pkt.len() as u64) * 8_000
+                                / u64::from(wire_kbps.max(2_000)))
+                                .clamp(100, 3_000);
+                            st.next_nack_release_at = Some(now + Duration::from_micros(spacing_us));
+                        } else {
+                            st.next_nack_release_at = None;
+                        }
+                        st.consecutive_nack_burst = st.consecutive_nack_burst.saturating_add(1);
+                        st.stats.nack_shards_sent += 1;
+                        st.stats.shards_sent += 1;
+                        break PacerAction::SendNow(nack_pkt);
+                    }
+                    if !video_due {
+                        let nack_due = st.next_nack_release_at.unwrap();
+                        let earliest = st
+                            .paced_queue
+                            .front()
+                            .map_or(nack_due, |f| f.release_at.min(nack_due));
+                        let wait_for = earliest.saturating_duration_since(now);
+                        if wait_for <= Duration::from_micros(1500) {
+                            break PacerAction::WaitUntil(earliest);
+                        }
+                        let (guard, _) = cv
+                            .wait_timeout(st, wait_for.saturating_sub(Duration::from_micros(600)))
+                            .unwrap();
+                        st = guard;
+                        continue;
+                    }
                 }
                 if st.shutdown {
                     break PacerAction::Exit;
                 }
                 // 2. Check next scheduled video shard.
                 if let Some(front) = st.paced_queue.front() {
-                    let now = Instant::now();
                     if now >= front.release_at {
                         let item = st.paced_queue.pop_front().unwrap();
+                        let q_len = st.paced_queue.len() as u32;
+                        st.consecutive_nack_burst = 0;
                         st.stats.shards_sent += 1;
-                        break PacerAction::SendNow(item.payload);
+                        break PacerAction::SendVideo {
+                            payload: item.payload,
+                            frame_id: item.frame_id,
+                            shard_idx: item.shard_idx,
+                            total_shards: item.total_shards,
+                            is_keyframe: item.is_keyframe,
+                            is_lan: item.is_lan,
+                            queued_shards: q_len,
+                        };
                     }
                     let wait_for = front.release_at.saturating_duration_since(now);
                     // For short waits (<= 1.5ms), release lock and use HiResWaiter to avoid OS condvar jitter;
@@ -603,6 +873,51 @@ fn pacer_thread_main(shared: Arc<(Mutex<PacerShared>, Condvar)>, sink: DatagramS
         match next_action {
             PacerAction::Exit => break,
             PacerAction::SendNow(pkt) => (sink)(pkt),
+            PacerAction::SendVideo {
+                payload,
+                frame_id,
+                shard_idx,
+                total_shards,
+                is_keyframe,
+                is_lan,
+                queued_shards,
+            } => {
+                let trace_on = crate::perf_trace::is_enabled();
+                let flags = u16::from(is_lan) | (u16::from(is_keyframe) << 1);
+                if trace_on && shard_idx == 0 {
+                    crate::perf_trace::record_stage(
+                        crate::perf_trace::ROLE_HOST,
+                        crate::perf_trace::PerfEventKind::SendFirst,
+                        frame_id,
+                        crate::perf_trace::qpc_now_us(),
+                        0,
+                        u32::from(total_shards),
+                        0,
+                        0,
+                        queued_shards,
+                        0,
+                        flags,
+                        0,
+                    );
+                }
+                (sink)(payload);
+                if trace_on && (shard_idx.saturating_add(1) >= total_shards) {
+                    crate::perf_trace::record_stage(
+                        crate::perf_trace::ROLE_HOST,
+                        crate::perf_trace::PerfEventKind::SendLast,
+                        frame_id,
+                        crate::perf_trace::qpc_now_us(),
+                        0,
+                        u32::from(total_shards),
+                        0,
+                        0,
+                        queued_shards,
+                        0,
+                        flags,
+                        0,
+                    );
+                }
+            }
             PacerAction::WaitUntil(deadline) => {
                 waiter.wait_until(deadline);
             }
@@ -613,6 +928,15 @@ fn pacer_thread_main(shared: Arc<(Mutex<PacerShared>, Condvar)>, sink: DatagramS
 enum PacerAction {
     Exit,
     SendNow(Bytes),
+    SendVideo {
+        payload: Bytes,
+        frame_id: u32,
+        shard_idx: u16,
+        total_shards: u16,
+        is_keyframe: bool,
+        is_lan: bool,
+        queued_shards: u32,
+    },
     WaitUntil(Instant),
 }
 
@@ -875,5 +1199,92 @@ mod tests {
             1,
             "250ms RTT P-frame shard must remain cached past 220ms for 0x24 NACK recovery"
         );
+    }
+
+    #[test]
+    fn qlk050_host_r9_rejects_high_rtt_and_relay_pframe_nacks() {
+        let pacer = MicroPacer::new(Arc::new(|_| {}));
+        let pf_shards: Vec<Bytes> = (0..8u8).map(|i| Bytes::from(vec![i; 1100])).collect();
+        let kf_shards: Vec<Bytes> = (0..8u8).map(|i| Bytes::from(vec![i; 1100])).collect();
+        pacer.enqueue_frame(10, false, pf_shards, 8_000, 50.0, false);
+        pacer.enqueue_frame(11, true, kf_shards, 8_000, 50.0, false);
+
+        let p_nack = NackShardsDatagram::from_missing_indices(10, false, &[0, 1, 2, 3]).unwrap();
+        // RTT >= 40ms P-frame NACK MUST be rejected on Host
+        assert_eq!(pacer.handle_nack_with_policy(p_nack, 45.0, false), 0);
+        // Relay path P-frame NACK MUST be rejected even at low RTT
+        assert_eq!(pacer.handle_nack_with_policy(p_nack, 15.0, true), 0);
+        assert_eq!(pacer.stats().nack_rejected_policy, 2);
+
+        // Keyframe NACK at RTT 50ms is still allowed (capped to MAX_NACK_SHARDS_PER_PKT)
+        let k_nack = NackShardsDatagram::from_missing_indices(11, true, &[0, 1, 2, 3, 4, 5]).unwrap();
+        let accepted = pacer.handle_nack_with_policy(k_nack, 50.0, false);
+        assert!(accepted >= 1 && accepted <= MAX_NACK_SHARDS_PER_PKT);
+    }
+
+    #[test]
+    fn qlk050_nack_queue_cap_and_flood_amplification_bounded() {
+        let sent_bytes = Arc::new(AtomicUsize::new(0));
+        let sb = sent_bytes.clone();
+        let pacer = MicroPacer::new(Arc::new(move |b: Bytes| {
+            sb.fetch_add(b.len(), Ordering::Relaxed);
+        }));
+        // Populate 10 frames x 48 shards in RetransmitRing (1100B each).
+        for fid in 1..=10u32 {
+            let shards: Vec<Bytes> = (0..48u8).map(|i| Bytes::from(vec![i; 1100])).collect();
+            pacer.record_lan_fast_frame(fid, true, &shards, 10.0);
+        }
+        // Flood 200 x 14-byte all-ones 48-bit NACK datagrams (2800B total request).
+        let flood_pkts = 200usize;
+        let mut total_accepted = 0usize;
+        for i in 0..flood_pkts {
+            let nack = NackShardsDatagram {
+                frame_id: (i as u32 % 10) + 1,
+                base_shard: 0,
+                missing_mask_48: (1u64 << 48) - 1,
+                flags: qlink_proto::media::NACK_FLAG_KEYFRAME,
+            };
+            let n = pacer.handle_nack_with_policy(nack, 10.0, false);
+            assert!(n <= MAX_NACK_SHARDS_PER_PKT);
+            total_accepted += n;
+        }
+        assert!(
+            total_accepted <= MAX_NACK_SHARDS_PER_WINDOW,
+            "100ms window must cap burst NACKs to <= {}, got {total_accepted}",
+            MAX_NACK_SHARDS_PER_WINDOW
+        );
+        // Amplification over 200-packet flood (2800B in) must stay <= 10x (<= 28,000B out vs 10MB+ legacy!).
+        let req_bytes = flood_pkts * qlink_proto::media::NACK_SHARDS_LEN;
+        let amp = (total_accepted * 1100) as f64 / (req_bytes as f64);
+        assert!(
+            amp <= 10.0,
+            "NACK flood amplification must stay <= 10x, got {amp:.2}x (accepted={total_accepted})"
+        );
+        assert!(pacer.stats().nack_dropped_quota > 0);
+    }
+
+    #[test]
+    fn stage2_s23_smooth_spread_scales_to_frame_interval_and_preserves_lan_fast_path() {
+        // 8 Mbps WAN, 60fps (~16.67ms frame), 14KB P-frame:
+        // Legacy route spread clamps P-frames to <= 5ms (22 Mbps burst!).
+        // Smooth S2.3 spread disperses over ~12.7ms (<= 0.80 * 16.67ms = 13.3ms), eliminating router burst spikes!
+        let legacy = MicroPacer::compute_spread_window_for_route(14_000, 8_000, false, false);
+        let smooth = MicroPacer::compute_spread_window_smooth(14_000, 8_000, 60, false, false);
+        assert!(legacy <= Duration::from_millis(5));
+        assert!(
+            smooth >= Duration::from_millis(10) && smooth <= Duration::from_millis(14),
+            "smooth 60fps P-frame spread should fill ~70-80% of frame interval, got {:?}",
+            smooth
+        );
+        // 30fps weak link (33.3ms frame) allows up to 26ms smooth spread.
+        let smooth_30 = MicroPacer::compute_spread_window_smooth(14_000, 4_000, 30, false, false);
+        assert!(
+            smooth_30 >= Duration::from_millis(22) && smooth_30 <= Duration::from_millis(26),
+            "smooth 30fps P-frame spread should scale up to <=26ms, got {:?}",
+            smooth_30
+        );
+        // Direct P2P keyframe stays strictly bounded <= 45ms so latency never balloons.
+        let smooth_kf = MicroPacer::compute_spread_window_smooth(80_000, 8_000, 60, true, false);
+        assert!(smooth_kf <= Duration::from_millis(45));
     }
 }

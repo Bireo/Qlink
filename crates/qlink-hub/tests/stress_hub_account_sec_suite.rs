@@ -238,8 +238,18 @@ async fn stress_acc_01_to_06_and_sec_token_qr_lease_concurrency() {
     .await;
     assert_ne!(st_replay, 200, "foreign user must NOT hijack/replay confirmed QR!");
 
-    // ACC-04 & SEC-06: Bind device under Owner, verify Foreign CANNOT unbind or control-lease it
+    // ACC-04 & SEC-06: Bind device under Owner (with Ed25519 PoP), verify Foreign CANNOT hijack or unbind it
     let host_id = DeviceIdentity::generate();
+    let (_, me_a) = http_json(bound.ws_addr, "GET", "/api/auth/me", None, Some(&token_a1)).await;
+    let uid_a = me_a["user"]["id"].as_str().unwrap().to_string();
+    let bind_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let bind_sig = host_id.sign(
+        qlink_net::identity::canonical_bind_device_message(&uid_a, &host_id.device_id, bind_ts)
+            .as_bytes(),
+    );
     let (st, _) = http_json(
         bound.ws_addr,
         "POST",
@@ -248,7 +258,10 @@ async fn stress_acc_01_to_06_and_sec_token_qr_lease_concurrency() {
             "device_id": host_id.device_id,
             "hostname": "LeaseHost",
             "os_name": "windows",
-            "alias": "OwnerPC"
+            "alias": "OwnerPC",
+            "public_key_hex": hex::encode(host_id.public_key_bytes()),
+            "bind_timestamp": bind_ts,
+            "bind_signature_hex": hex::encode(bind_sig)
         }).to_string()),
         Some(&token_a1),
     )

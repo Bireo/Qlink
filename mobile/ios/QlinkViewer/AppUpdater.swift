@@ -193,24 +193,29 @@ final class AppUpdateManager: ObservableObject {
         let base = HubAccountClient.normalizeHttp(hubHttp ?? activeHubHttp)
         let m = manifest ?? pendingManifest
         let raw = (m?.ios?.url ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if raw.hasPrefix("http://") || raw.hasPrefix("https://") {
-            return URL(string: raw)
+        let candidate: String
+        if raw.hasPrefix("https://") {
+            candidate = raw
+        } else if raw.hasPrefix("http://") {
+            // SEC-10: Reject plaintext HTTP update asset URLs.
+            return nil
+        } else if raw.hasPrefix("/") {
+            candidate = base + raw
+        } else if !raw.isEmpty {
+            candidate = "\(base)/\(raw)"
+        } else {
+            let ver = m?.version ?? currentVersion
+            candidate = "\(base)/downloads/Qlink-iOS-\(ver).ipa"
         }
-        if raw.hasPrefix("/") {
-            return URL(string: base + raw)
-        }
-        if !raw.isEmpty {
-            return URL(string: "\(base)/\(raw)")
-        }
-        let ver = m?.version ?? currentVersion
-        return URL(string: "\(base)/downloads/Qlink-iOS-\(ver).ipa")
+        guard candidate.hasPrefix("https://") else { return nil }
+        return URL(string: candidate)
     }
 
     func resolvedAltStoreSourceURLString(for manifest: UpdateManifest? = nil, hubHttp: String? = nil) -> String {
         let base = HubAccountClient.normalizeHttp(hubHttp ?? activeHubHttp)
         let raw = (manifest?.ios?.altstore_source_url ?? pendingManifest?.ios?.altstore_source_url ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if raw.hasPrefix("http://") || raw.hasPrefix("https://") {
+        if raw.hasPrefix("https://") {
             return raw
         }
         if raw.hasPrefix("/") {
@@ -398,14 +403,17 @@ final class AppUpdateManager: ObservableObject {
                 }
                 return
             }
-            if !expectedSha.isEmpty {
-                guard let actualSha = Self.computeSha256Hex(fileURL: partFile),
-                      actualSha.caseInsensitiveCompare(expectedSha) == .orderedSame else {
-                    await MainActor.run {
-                        self?.downloadPhase = .failed("IPA 完整性校验失败（SHA-256 不匹配），请重试下载")
-                    }
-                    return
+            // SEC-10: Fail-Closed — require a valid 64-hex SHA-256 checksum on every IPA download.
+            let validHex = expectedSha.count == 64 && expectedSha.unicodeScalars.allSatisfy {
+                CharacterSet(charactersIn: "0123456789abcdefABCDEF").contains($0)
+            }
+            guard validHex,
+                  let actualSha = Self.computeSha256Hex(fileURL: partFile),
+                  actualSha.caseInsensitiveCompare(expectedSha) == .orderedSame else {
+                await MainActor.run {
+                    self?.downloadPhase = .failed("IPA 完整性校验失败（缺少有效 SHA-256 或摘要不匹配），已拒绝安装")
                 }
+                return
             }
             do {
                 if fm.fileExists(atPath: finalFile.path) {

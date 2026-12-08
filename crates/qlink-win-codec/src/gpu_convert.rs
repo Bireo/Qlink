@@ -429,31 +429,59 @@ impl GpuConverter {
             let context = device.GetImmediateContext()?;
             let vd: ID3D11VideoDevice = device.cast()?;
             let video: ID3D11VideoContext = context.cast()?;
-            let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                InputFrameRate: DXGI_RATIONAL {
-                    Numerator: 60,
-                    Denominator: 1,
-                },
-                InputWidth: sw,
-                InputHeight: sh,
-                OutputFrameRate: DXGI_RATIONAL {
-                    Numerator: 60,
-                    Denominator: 1,
-                },
-                OutputWidth: dw,
-                OutputHeight: dh,
-                Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
-            };
-            let enumerator = vd.CreateVideoProcessorEnumerator(&desc)?;
-            ensure!(
-                enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM)? & 1 != 0,
-                "BGRA video input unsupported"
-            );
-            ensure!(
-                enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_NV12)? & 2 != 0,
-                "NV12 video output unsupported"
-            );
+            // Stage 3: Use OPTIMAL_QUALITY when scaling (`sw != dw || sh != dh`) to preserve crisp
+            // UI text edges instead of fast low-tap OPTIMAL_SPEED; keep OPTIMAL_SPEED on 1:1 CSC!
+            let usage_candidates: &[D3D11_VIDEO_USAGE] =
+                if (sw != dw || sh != dh) && crate::color::unified_color_scale_enabled() {
+                    &[
+                        D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
+                        D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                        D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+                    ]
+                } else {
+                    &[D3D11_VIDEO_USAGE_OPTIMAL_SPEED]
+                };
+            let mut chosen_enum = None;
+            let mut last_enum_err = None;
+            for &usage in usage_candidates {
+                let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                    InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                    InputFrameRate: DXGI_RATIONAL {
+                        Numerator: 60,
+                        Denominator: 1,
+                    },
+                    InputWidth: sw,
+                    InputHeight: sh,
+                    OutputFrameRate: DXGI_RATIONAL {
+                        Numerator: 60,
+                        Denominator: 1,
+                    },
+                    OutputWidth: dw,
+                    OutputHeight: dh,
+                    Usage: usage,
+                };
+                match vd.CreateVideoProcessorEnumerator(&desc) {
+                    Ok(e) => {
+                        let ok_in = e.CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM)
+                            .map(|f| f & 1 != 0)
+                            .unwrap_or(false);
+                        let ok_out = e.CheckVideoProcessorFormat(DXGI_FORMAT_NV12)
+                            .map(|f| f & 2 != 0)
+                            .unwrap_or(false);
+                        if ok_in && ok_out {
+                            chosen_enum = Some(e);
+                            break;
+                        }
+                    }
+                    Err(err) => last_enum_err = Some(err),
+                }
+            }
+            let enumerator = chosen_enum.ok_or_else(|| {
+                anyhow!(
+                    "BGRA->NV12 D3D11 video processor unavailable: {:?}",
+                    last_enum_err
+                )
+            })?;
             let processor = vd.CreateVideoProcessor(&enumerator, 0)?;
 
             let make_bgra_default = |w, h| -> Result<ID3D11Texture2D> {

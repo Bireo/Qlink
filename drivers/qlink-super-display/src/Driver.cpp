@@ -295,6 +295,7 @@ private:
 
 struct MonitorSlot {
     bool inUse{false};
+    uint64_t generation{0};
     uint32_t slotId{0};
     uint32_t edidSerial{0};
     uint32_t width{1920};
@@ -314,6 +315,7 @@ struct MonitorContext {
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MonitorContext, GetMonitorContext);
 
 struct AdapterContext {
+    bool constructed{false};
     WDFDEVICE wdfDevice{nullptr};
     IDDCX_ADAPTER adapter{nullptr};
     LUID preferredRenderLuid{};
@@ -322,6 +324,21 @@ struct AdapterContext {
     std::array<MonitorSlot, QLINK_VDD_MAX_MONITORS> slots{};
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(AdapterContext, GetAdapterContext);
+
+struct DetachedSlotResources {
+    std::unique_ptr<SwapChainProcessor> processor;
+    IDDCX_MONITOR monitor{nullptr};
+};
+
+// Stage 6 (QLK-048): Always join SwapChainProcessor and depart IddCx monitor OUTSIDE `ctx->lock`
+// so synchronous/re-entrant IddCx callbacks (`EvtMonitorUnassignSwapChain`, etc.) cannot deadlock.
+void FinalizeDetachedSlot(DetachedSlotResources& res) {
+    res.processor.reset();
+    if (res.monitor) {
+        IddCxMonitorDeparture(res.monitor);
+        res.monitor = nullptr;
+    }
+}
 
 // Apply requested Render GPU LUID on Windows 10 2004+ / Win11 (IddCx 1.6+).
 void TrySetRenderAdapter(IDDCX_ADAPTER adapter, LUID luid) {
@@ -336,44 +353,84 @@ void TrySetRenderAdapter(IDDCX_ADAPTER adapter, LUID luid) {
 #endif
 }
 
-NTSTATUS DepartSlotLocked(AdapterContext* ctx, uint32_t slotIdx) {
+// Stage 6 (QLK-048): Extracts slot ownership under `ctx->lock` without blocking or calling IddCx.
+// Caller MUST release `ctx->lock` and invoke `FinalizeDetachedSlot(out)` outside the lock.
+NTSTATUS DepartSlotLocked(AdapterContext* ctx, uint32_t slotIdx, DetachedSlotResources& out) {
     if (slotIdx >= QLINK_VDD_MAX_MONITORS) return STATUS_INVALID_PARAMETER;
     auto& slot = ctx->slots[slotIdx];
     if (!slot.inUse) return STATUS_SUCCESS;
-    slot.processor.reset();
-    if (slot.monitor) {
-        IddCxMonitorDeparture(slot.monitor);
-        slot.monitor = nullptr;
-    }
+    out.processor = std::move(slot.processor);
+    out.monitor = slot.monitor;
+    slot.monitor = nullptr;
     slot.inUse = false;
     slot.ownerFile = nullptr;
+    ++slot.generation;
     return STATUS_SUCCESS;
 }
 
 NTSTATUS EvtMonitorAssignSwapChain(IDDCX_MONITOR monitor, const IDARG_IN_SETSWAPCHAIN* inArgs) {
     auto* mctx = GetMonitorContext(monitor);
     auto* actx = mctx->adapterCtx;
-    std::lock_guard<std::mutex> guard(actx->lock);
-    auto& slot = actx->slots[mctx->slotId];
-    slot.processor.reset();
+
+    std::unique_ptr<SwapChainProcessor> oldProcessor;
+    LUID targetLuid{};
+    uint32_t refreshHz = 60;
+    uint64_t expectedGen = 0;
+    bool slotActive = false;
+    {
+        std::lock_guard<std::mutex> guard(actx->lock);
+        auto& slot = actx->slots[mctx->slotId];
+        oldProcessor = std::move(slot.processor);
+        slotActive = slot.inUse;
+        expectedGen = slot.generation;
+        refreshHz = slot.refreshHz;
+        targetLuid = (slot.renderLuid.LowPart != 0 || slot.renderLuid.HighPart != 0)
+            ? slot.renderLuid
+            : inArgs->RenderAdapterLuid;
+    }
+
+    // Destroy previous SwapChainProcessor (`m_thread.join()` + `WdfObjectDelete`) outside `actx->lock`.
+    oldProcessor.reset();
+    if (!slotActive) {
+        return STATUS_DEVICE_NOT_READY;
+    }
 
     auto d3d = std::make_shared<Direct3DDevice>();
-    LUID targetLuid = (slot.renderLuid.LowPart != 0 || slot.renderLuid.HighPart != 0)
-        ? slot.renderLuid
-        : inArgs->RenderAdapterLuid;
     if (FAILED(d3d->Init(targetLuid))) {
         return STATUS_GRAPHICS_ADAPTER_CHAIN_NOT_READY;
     }
-    slot.processor = std::make_unique<SwapChainProcessor>(
-        inArgs->hSwapChain, std::move(d3d), inArgs->hNextSurfaceAvailable, slot.refreshHz);
+    auto newProcessor = std::make_unique<SwapChainProcessor>(
+        inArgs->hSwapChain, std::move(d3d), inArgs->hNextSurfaceAvailable, refreshHz);
+
+    std::unique_ptr<SwapChainProcessor> displaced;
+    bool installed = false;
+    {
+        std::lock_guard<std::mutex> guard(actx->lock);
+        auto& slot = actx->slots[mctx->slotId];
+        if (slot.inUse && slot.generation == expectedGen) {
+            displaced = std::move(slot.processor);
+            slot.processor = std::move(newProcessor);
+            installed = true;
+        }
+    }
+    displaced.reset();
+    if (!installed) {
+        newProcessor.reset();
+        return STATUS_DEVICE_NOT_READY;
+    }
     return STATUS_SUCCESS;
 }
 
 NTSTATUS EvtMonitorUnassignSwapChain(IDDCX_MONITOR monitor) {
     auto* mctx = GetMonitorContext(monitor);
     auto* actx = mctx->adapterCtx;
-    std::lock_guard<std::mutex> guard(actx->lock);
-    actx->slots[mctx->slotId].processor.reset();
+    std::unique_ptr<SwapChainProcessor> oldProcessor;
+    {
+        std::lock_guard<std::mutex> guard(actx->lock);
+        oldProcessor = std::move(actx->slots[mctx->slotId].processor);
+    }
+    // Join SwapChainProcessor thread outside `actx->lock`.
+    oldProcessor.reset();
     return STATUS_SUCCESS;
 }
 
@@ -463,9 +520,18 @@ NTSTATUS EvtMonitorQueryTargetModes(
     return STATUS_SUCCESS;
 }
 
-NTSTATUS ArriveMonitorLocked(AdapterContext* ctx, uint32_t slotIdx) {
-    auto& slot = ctx->slots[slotIdx];
-    auto edid = SynthesizeQlinkEdid(slot.width, slot.height, slot.refreshHz, slot.edidSerial);
+// Stage 6 (QLK-048): Create & arrive monitor OUTSIDE `ctx->lock` because `IddCxMonitorArrival`
+// synchronously triggers `EvtMonitorGetDefaultModes`/`EvtMonitorQueryTargetModes` which acquire `ctx->lock`.
+NTSTATUS ArriveMonitorUnlocked(
+    AdapterContext* ctx,
+    IDDCX_ADAPTER adapter,
+    uint32_t slotIdx,
+    uint32_t width,
+    uint32_t height,
+    uint32_t refreshHz,
+    uint32_t edidSerial,
+    IDDCX_MONITOR& outMonitor) {
+    auto edid = SynthesizeQlinkEdid(width, height, refreshHz, edidSerial);
 
     WDF_OBJECT_ATTRIBUTES attr;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, MonitorContext);
@@ -485,7 +551,7 @@ NTSTATUS ArriveMonitorLocked(AdapterContext* ctx, uint32_t slotIdx) {
     createIn.pMonitorInfo = &info;
 
     IDARG_OUT_MONITORCREATE createOut{};
-    NTSTATUS status = IddCxMonitorCreate(ctx->adapter, &createIn, &createOut);
+    NTSTATUS status = IddCxMonitorCreate(adapter, &createIn, &createOut);
     if (!NT_SUCCESS(status)) return status;
 
     auto* mctx = GetMonitorContext(createOut.MonitorObject);
@@ -499,7 +565,7 @@ NTSTATUS ArriveMonitorLocked(AdapterContext* ctx, uint32_t slotIdx) {
         return status;
     }
 
-    slot.monitor = createOut.MonitorObject;
+    outMonitor = createOut.MonitorObject;
     return STATUS_SUCCESS;
 }
 
@@ -508,11 +574,20 @@ NTSTATUS ArriveMonitorLocked(AdapterContext* ctx, uint32_t slotIdx) {
 VOID EvtFileClose(WDFFILEOBJECT fileObj) {
     WDFDEVICE device = WdfFileObjectGetDevice(fileObj);
     auto* ctx = GetAdapterContext(device);
-    std::lock_guard<std::mutex> guard(ctx->lock);
-    for (uint32_t i = 0; i < QLINK_VDD_MAX_MONITORS; ++i) {
-        if (ctx->slots[i].inUse && ctx->slots[i].ownerFile == fileObj) {
-            DepartSlotLocked(ctx, i);
+    std::array<DetachedSlotResources, QLINK_VDD_MAX_MONITORS> detached{};
+    size_t count = 0;
+    {
+        std::lock_guard<std::mutex> guard(ctx->lock);
+        for (uint32_t i = 0; i < QLINK_VDD_MAX_MONITORS; ++i) {
+            if (ctx->slots[i].inUse && ctx->slots[i].ownerFile == fileObj) {
+                if (NT_SUCCESS(DepartSlotLocked(ctx, i, detached[count]))) {
+                    ++count;
+                }
+            }
         }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        FinalizeDetachedSlot(detached[i]);
     }
 }
 
@@ -558,40 +633,69 @@ VOID EvtIoDeviceControl(
             if (in->abi_version != QLINK_VDD_ABI_VERSION || !ValidateModeBounds(in->width, in->height, in->refresh_hz)) {
                 status = STATUS_INVALID_PARAMETER;
             } else {
-                std::lock_guard<std::mutex> guard(ctx->lock);
                 uint32_t freeIdx = QLINK_VDD_MAX_MONITORS;
-                for (uint32_t i = 0; i < QLINK_VDD_MAX_MONITORS; ++i) {
-                    if (!ctx->slots[i].inUse) { freeIdx = i; break; }
-                }
-                if (freeIdx == QLINK_VDD_MAX_MONITORS) {
-                    status = STATUS_INSUFFICIENT_RESOURCES;
-                } else {
-                    LUID reqLuid{};
-                    reqLuid.LowPart = in->render_luid_low;
-                    reqLuid.HighPart = in->render_luid_high;
-                    TrySetRenderAdapter(ctx->adapter, reqLuid);
-
-                    auto& slot = ctx->slots[freeIdx];
-                    slot.inUse = true;
-                    slot.slotId = freeIdx;
-                    slot.edidSerial = ctx->nextSerial.fetch_add(1);
-                    slot.width = in->width;
-                    slot.height = in->height;
-                    slot.refreshHz = in->refresh_hz;
-                    slot.hdr10 = (in->hdr10 != 0);
-                    slot.renderLuid = reqLuid;
-                    slot.ownerFile = fileObj;
-
-                    status = ArriveMonitorLocked(ctx, freeIdx);
-                    if (NT_SUCCESS(status)) {
-                        out->slot_id = freeIdx;
-                        out->edid_serial = slot.edidSerial;
-                        out->bound_luid_low = reqLuid.LowPart;
-                        out->bound_luid_high = reqLuid.HighPart;
-                        bytesWritten = sizeof(*out);
+                IDDCX_ADAPTER adapter = nullptr;
+                LUID reqLuid{};
+                uint32_t serial = 0;
+                uint64_t expectedGen = 0;
+                {
+                    std::lock_guard<std::mutex> guard(ctx->lock);
+                    for (uint32_t i = 0; i < QLINK_VDD_MAX_MONITORS; ++i) {
+                        if (!ctx->slots[i].inUse) { freeIdx = i; break; }
+                    }
+                    if (freeIdx == QLINK_VDD_MAX_MONITORS) {
+                        status = STATUS_INSUFFICIENT_RESOURCES;
                     } else {
-                        slot.inUse = false;
-                        slot.ownerFile = nullptr;
+                        reqLuid.LowPart = in->render_luid_low;
+                        reqLuid.HighPart = in->render_luid_high;
+                        adapter = ctx->adapter;
+
+                        auto& slot = ctx->slots[freeIdx];
+                        slot.inUse = true;
+                        ++slot.generation;
+                        expectedGen = slot.generation;
+                        slot.slotId = freeIdx;
+                        serial = ctx->nextSerial.fetch_add(1);
+                        slot.edidSerial = serial;
+                        slot.width = in->width;
+                        slot.height = in->height;
+                        slot.refreshHz = in->refresh_hz;
+                        slot.hdr10 = (in->hdr10 != 0);
+                        slot.renderLuid = reqLuid;
+                        slot.ownerFile = fileObj;
+                        slot.monitor = nullptr;
+                    }
+                }
+                if (freeIdx < QLINK_VDD_MAX_MONITORS) {
+                    TrySetRenderAdapter(adapter, reqLuid);
+                    IDDCX_MONITOR createdMonitor = nullptr;
+                    status = ArriveMonitorUnlocked(
+                        ctx, adapter, freeIdx, in->width, in->height, in->refresh_hz, serial, createdMonitor);
+
+                    bool racedDepart = false;
+                    {
+                        std::lock_guard<std::mutex> guard(ctx->lock);
+                        auto& slot = ctx->slots[freeIdx];
+                        if (NT_SUCCESS(status)) {
+                            if (slot.inUse && slot.generation == expectedGen) {
+                                slot.monitor = createdMonitor;
+                                out->slot_id = freeIdx;
+                                out->edid_serial = serial;
+                                out->bound_luid_low = reqLuid.LowPart;
+                                out->bound_luid_high = reqLuid.HighPart;
+                                bytesWritten = sizeof(*out);
+                            } else {
+                                racedDepart = true;
+                                status = STATUS_CANCELLED;
+                            }
+                        } else if (slot.generation == expectedGen) {
+                            slot.inUse = false;
+                            slot.ownerFile = nullptr;
+                            ++slot.generation;
+                        }
+                    }
+                    if (racedDepart && createdMonitor) {
+                        IddCxMonitorDeparture(createdMonitor);
                     }
                 }
             }
@@ -608,24 +712,31 @@ VOID EvtIoDeviceControl(
                 !ValidateModeBounds(in->width, in->height, in->refresh_hz)) {
                 status = STATUS_INVALID_PARAMETER;
             } else {
-                std::lock_guard<std::mutex> guard(ctx->lock);
-                auto& slot = ctx->slots[in->slot_id];
-                if (!slot.inUse || !slot.monitor) {
-                    status = STATUS_NOT_FOUND;
-                } else {
-                    slot.width = in->width;
-                    slot.height = in->height;
-                    slot.refreshHz = in->refresh_hz;
-                    slot.hdr10 = (in->hdr10 != 0);
+                IDDCX_MONITOR monToUpdate = nullptr;
+                IDDCX_TARGET_MODE mode{};
+                {
+                    std::lock_guard<std::mutex> guard(ctx->lock);
+                    auto& slot = ctx->slots[in->slot_id];
+                    if (!slot.inUse || !slot.monitor) {
+                        status = STATUS_NOT_FOUND;
+                    } else {
+                        slot.width = in->width;
+                        slot.height = in->height;
+                        slot.refreshHz = in->refresh_hz;
+                        slot.hdr10 = (in->hdr10 != 0);
+                        monToUpdate = slot.monitor;
+                        mode = BuildTargetMode(slot.width, slot.height, slot.refreshHz);
+                    }
+                }
+                if (monToUpdate) {
                     IDARG_IN_OPM_CONFIGURE_PROTECTED_OUTPUT unused{};
                     (void)unused;
-                    // Ask IddCx to re-query target modes so Windows immediately exposes the new mode.
+                    // Ask IddCx to re-query target modes outside `ctx->lock` to prevent re-entrant deadlock.
                     IDARG_IN_UPDATEMODES updateArgs{};
                     updateArgs.Reason = IDDCX_UPDATE_MODES_REASON_CONFIGURATION_CHANGED;
-                    IDDCX_TARGET_MODE mode = BuildTargetMode(slot.width, slot.height, slot.refreshHz);
                     updateArgs.TargetModeCount = 1;
                     updateArgs.pTargetModes = &mode;
-                    status = IddCxMonitorUpdateModes(slot.monitor, &updateArgs);
+                    status = IddCxMonitorUpdateModes(monToUpdate, &updateArgs);
                 }
             }
         }
@@ -639,18 +750,30 @@ VOID EvtIoDeviceControl(
             if (in->abi_version != QLINK_VDD_ABI_VERSION) {
                 status = STATUS_INVALID_PARAMETER;
             } else {
-                std::lock_guard<std::mutex> guard(ctx->lock);
-                if (in->slot_id == QLINK_VDD_SLOT_ALL) {
-                    for (uint32_t i = 0; i < QLINK_VDD_MAX_MONITORS; ++i) {
-                        if (ctx->slots[i].inUse && ctx->slots[i].ownerFile == fileObj) {
-                            DepartSlotLocked(ctx, i);
+                std::array<DetachedSlotResources, QLINK_VDD_MAX_MONITORS> detached{};
+                size_t count = 0;
+                {
+                    std::lock_guard<std::mutex> guard(ctx->lock);
+                    if (in->slot_id == QLINK_VDD_SLOT_ALL) {
+                        for (uint32_t i = 0; i < QLINK_VDD_MAX_MONITORS; ++i) {
+                            if (ctx->slots[i].inUse && ctx->slots[i].ownerFile == fileObj) {
+                                if (NT_SUCCESS(DepartSlotLocked(ctx, i, detached[count]))) {
+                                    ++count;
+                                }
+                            }
                         }
+                        status = STATUS_SUCCESS;
+                    } else if (in->slot_id < QLINK_VDD_MAX_MONITORS) {
+                        status = DepartSlotLocked(ctx, in->slot_id, detached[0]);
+                        if (NT_SUCCESS(status)) {
+                            count = 1;
+                        }
+                    } else {
+                        status = STATUS_INVALID_PARAMETER;
                     }
-                    status = STATUS_SUCCESS;
-                } else if (in->slot_id < QLINK_VDD_MAX_MONITORS) {
-                    status = DepartSlotLocked(ctx, in->slot_id);
-                } else {
-                    status = STATUS_INVALID_PARAMETER;
+                }
+                for (size_t i = 0; i < count; ++i) {
+                    FinalizeDetachedSlot(detached[i]);
                 }
             }
         }
@@ -706,6 +829,31 @@ NTSTATUS EvtDeviceD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE) {
     return status;
 }
 
+// Stage 6 (QLK-048): Deterministic WDF device cleanup — departs remaining monitors/threads
+// outside `ctx->lock` and explicitly destructs the placement-new `AdapterContext`.
+VOID EvtAdapterContextCleanup(WDFOBJECT deviceObj) {
+    auto* ctx = GetAdapterContext(deviceObj);
+    if (!ctx || !ctx->constructed) return;
+
+    std::array<DetachedSlotResources, QLINK_VDD_MAX_MONITORS> detached{};
+    size_t count = 0;
+    {
+        std::lock_guard<std::mutex> guard(ctx->lock);
+        for (uint32_t i = 0; i < QLINK_VDD_MAX_MONITORS; ++i) {
+            if (ctx->slots[i].inUse) {
+                if (NT_SUCCESS(DepartSlotLocked(ctx, i, detached[count]))) {
+                    ++count;
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        FinalizeDetachedSlot(detached[i]);
+    }
+    ctx->constructed = false;
+    ctx->~AdapterContext();
+}
+
 NTSTATUS EvtDeviceAdd(WDFDRIVER, PWDFDEVICE_INIT deviceInit) {
     WDF_PNPPOWER_EVENT_CALLBACKS pnp{};
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
@@ -731,6 +879,7 @@ NTSTATUS EvtDeviceAdd(WDFDRIVER, PWDFDEVICE_INIT deviceInit) {
 
     WDF_OBJECT_ATTRIBUTES attr{};
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, AdapterContext);
+    attr.EvtCleanupCallback = EvtAdapterContextCleanup;
 
     WDFDEVICE device = nullptr;
     status = WdfDeviceCreate(&deviceInit, &attr, &device);
@@ -741,6 +890,7 @@ NTSTATUS EvtDeviceAdd(WDFDRIVER, PWDFDEVICE_INIT deviceInit) {
 
     auto* ctx = GetAdapterContext(device);
     new (ctx) AdapterContext();
+    ctx->constructed = true;
     ctx->wdfDevice = device;
 
     WDF_IO_QUEUE_CONFIG qcfg{};

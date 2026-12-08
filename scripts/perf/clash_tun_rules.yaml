@@ -1,0 +1,45 @@
+# Qlink Stage 1 Isolated Clash / Mihomo TUN Test Profile
+# Strictly for isolated QA test machines — NEVER put real credentials or production secrets here.
+# Modes controlled by clash_tun_profile.ps1:
+#   - tun_fakeip_direct : TUN enabled (Fake-IP 198.18.0.1/16) with DIRECT rules so Qlink TUN-bypass & P2P can be verified
+#   - tun_force_proxy   : TUN enabled forcing UDP/QUIC via isolated local test proxy node (for worst-case TUN regression)
+
+mixed-port: 17890
+allow-lan: false
+mode: rule
+log-level: warning
+ipv6: true
+
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+
+tun:
+  enable: true
+  stack: system
+  auto-route: true
+  auto-detect-interface: true
+  dns-hijack:
+    - any:53
+  mtu: 1500
+  strict-route: false
+
+proxies: []
+
+proxy-groups:
+  - name: QLINK_TEST_POLICY
+    type: select
+    proxies:
+      - DIRECT
+
+rules:
+  # Keep loopback and local LAN strictly DIRECT
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - MATCH,QLINK_TEST_POLICY

@@ -519,6 +519,18 @@ export function loadSafePrefs(storageGet: (key: string) => string | null): Prefs
         Boolean(parsed.clientLockEnabled) &&
         typeof parsed.clientLockPinHash === "string" &&
         parsed.clientLockPinHash.startsWith("v1:"),
+      shareInstalledApps:
+        typeof parsed.shareInstalledApps === "boolean"
+          ? parsed.shareInstalledApps
+          : DEFAULT_PREFS.shareInstalledApps,
+      shareWallpaper:
+        typeof parsed.shareWallpaper === "boolean"
+          ? parsed.shareWallpaper
+          : DEFAULT_PREFS.shareWallpaper,
+      allowAnonymousTelemetry:
+        typeof parsed.allowAnonymousTelemetry === "boolean"
+          ? parsed.allowAnonymousTelemetry
+          : DEFAULT_PREFS.allowAnonymousTelemetry,
       downloadDir:
         typeof parsed.downloadDir === "string" && validateLocalDirPath(parsed.downloadDir).ok
           ? parsed.downloadDir.trim()

@@ -46,8 +46,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2,
-    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+    DXGI_FRAME_STATISTICS, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
@@ -485,6 +485,17 @@ impl SinglePassShaderPipeline {
         let vr_h = (video_rect_px[3] - video_rect_px[1]).max(1.0);
         let exact_1to1 = (vr_w - src_w as f32).abs() < 1.5 && (vr_h - src_h as f32).abs() < 1.5;
 
+        // Stage 3: Avoid double-resampling halo/ringing when upscaling an already Host-downscaled
+        // stream (>1.15x upscale) by capping CAS sharpness gently while preserving Lanczos-2 edges.
+        let upscaling_ratio = (vr_w / src_w.max(1) as f32).max(vr_h / src_h.max(1) as f32);
+        let eff_cas = if upscaling_ratio > 1.15
+            && qlink_win_codec::color::unified_color_scale_enabled()
+        {
+            cas_sharpness.clamp(0.0, 0.30)
+        } else {
+            cas_sharpness.clamp(0.0, 1.0)
+        };
+
         let constants = PresentConstants {
             video_rect: [
                 video_rect_px[0] / dw_f,
@@ -501,7 +512,7 @@ impl SinglePassShaderPipeline {
             dst_and_cas: [
                 dw_f,
                 dh_f,
-                cas_sharpness.clamp(0.0, 1.0),
+                eff_cas,
                 if exact_1to1 { 0.0 } else { 1.0 },
             ],
             flags: [
@@ -598,6 +609,9 @@ struct PresentShared {
     has_cpu_uploaded: bool,
     scale_fill: bool,
     cas_sharpness: f32,
+    frame_is_keyframe: bool,
+    frame_is_static_keepalive: bool,
+    frame_id: u32,
     frame_seq: u64,
     ui_seq: u64,
     has_ui_layer: bool,
@@ -620,24 +634,80 @@ impl PresenterSubmitHandle {
         self.active.load(Ordering::Acquire)
     }
 
+    #[allow(dead_code)]
     pub fn submit_gpu_surface(&self, surface: GpuDecodedSurface, scale_fill: bool) {
+        self.submit_gpu_surface_meta(surface, scale_fill, false, false);
+    }
+
+    #[allow(dead_code)]
+    pub fn submit_gpu_surface_meta(
+        &self,
+        surface: GpuDecodedSurface,
+        scale_fill: bool,
+        is_keyframe: bool,
+        is_static_keepalive: bool,
+    ) {
+        self.submit_gpu_surface_meta_fid(surface, scale_fill, is_keyframe, is_static_keepalive, 0);
+    }
+
+    pub fn submit_gpu_surface_meta_fid(
+        &self,
+        surface: GpuDecodedSurface,
+        scale_fill: bool,
+        is_keyframe: bool,
+        is_static_keepalive: bool,
+        frame_id: u32,
+    ) {
         let (lock, cv) = &*self.shared;
         if let Ok(mut st) = lock.lock() {
             st.gpu_surface = Some(surface);
             st.cpu_bgra = None;
             st.has_cpu_uploaded = false;
             st.scale_fill = scale_fill;
+            st.frame_is_keyframe = is_keyframe;
+            st.frame_is_static_keepalive = is_static_keepalive;
+            st.frame_id = frame_id;
             st.frame_seq = st.frame_seq.wrapping_add(1);
             cv.notify_one();
         }
     }
 
+    #[allow(dead_code)]
     pub fn submit_cpu_bgra(&self, width: u32, height: u32, bgra: Vec<u8>, scale_fill: bool) -> Option<Vec<u8>> {
+        self.submit_cpu_bgra_meta(width, height, bgra, scale_fill, false, false)
+    }
+
+    #[allow(dead_code)]
+    pub fn submit_cpu_bgra_meta(
+        &self,
+        width: u32,
+        height: u32,
+        bgra: Vec<u8>,
+        scale_fill: bool,
+        is_keyframe: bool,
+        is_static_keepalive: bool,
+    ) -> Option<Vec<u8>> {
+        self.submit_cpu_bgra_meta_fid(width, height, bgra, scale_fill, is_keyframe, is_static_keepalive, 0)
+    }
+
+    pub fn submit_cpu_bgra_meta_fid(
+        &self,
+        width: u32,
+        height: u32,
+        bgra: Vec<u8>,
+        scale_fill: bool,
+        is_keyframe: bool,
+        is_static_keepalive: bool,
+        frame_id: u32,
+    ) -> Option<Vec<u8>> {
         let (lock, cv) = &*self.shared;
         if let Ok(mut st) = lock.lock() {
             let old = st.cpu_bgra.replace((width, height, bgra)).map(|(_, _, b)| b);
             st.gpu_surface = None;
             st.scale_fill = scale_fill;
+            st.frame_is_keyframe = is_keyframe;
+            st.frame_is_static_keepalive = is_static_keepalive;
+            st.frame_id = frame_id;
             st.frame_seq = st.frame_seq.wrapping_add(1);
             cv.notify_one();
             return old;
@@ -738,6 +808,9 @@ impl DedicatedPresenter {
             has_cpu_uploaded: false,
             scale_fill: false,
             cas_sharpness: 0.35,
+            frame_is_keyframe: false,
+            frame_is_static_keepalive: false,
+            frame_id: 0,
             frame_seq: 0,
             ui_seq: 0,
             has_ui_layer: false,
@@ -1034,10 +1107,43 @@ impl DedicatedPresenter {
         let mut last_frame_seq = 0u64;
         let mut last_ui_seq = 0u64;
         let mut last_present_at: Option<Instant> = None;
-        let mut ema_interval_ms: f32 = 0.0;
+        let mut last_vblank_at: Option<Instant> = None;
+        let est_vblank_period = {
+            let mut timing = windows::Win32::Graphics::Dwm::DWM_TIMING_INFO {
+                cbSize: std::mem::size_of::<windows::Win32::Graphics::Dwm::DWM_TIMING_INFO>() as u32,
+                ..Default::default()
+            };
+            let period_us = if unsafe {
+                windows::Win32::Graphics::Dwm::DwmGetCompositionTimingInfo(HWND::default(), &mut timing)
+            }
+            .is_ok()
+                && timing.qpcRefreshPeriod > 0
+            {
+                qlink_media::perf_trace::qpc_ticks_to_us(timing.qpcRefreshPeriod as i64)
+                    .clamp(3_500, 20_000)
+            } else {
+                16_667
+            };
+            Duration::from_micros(period_us)
+        };
+        let mut pacer = qlink_media::pipeline::RenderPacer::default();
+        let pacer_enabled = std::env::var("QLINK_RENDER_PACER")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true);
+        let vsync_opt_enabled = qlink_media::pipeline::vsync_render_opt_enabled();
+        let hi_res_waiter = qlink_win_codec::timer::HiResWaiter::new();
 
         loop {
-            let (waitable_handle, allow_tearing, vsync_now, closed) = {
+            let (
+                waitable_handle,
+                allow_tearing,
+                vsync_now,
+                closed,
+                pending_video_delta,
+                pending_kf,
+                pending_keepalive,
+                net_arrival_jitter_ms,
+            ) = {
                 let (lock, cv) = &*shared;
                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                 while st.frame_seq == last_frame_seq && st.ui_seq == last_ui_seq && !st.closed {
@@ -1046,10 +1152,75 @@ impl DedicatedPresenter {
                         .unwrap_or_else(|e| e.into_inner());
                     st = g;
                 }
-                (st.waitable_handle, st.allow_tearing, st.vsync_enabled, st.closed)
+                // Stage 2 S2.4: During active video presentation, coalesce pure UI-only repaints
+                // briefly (<=4ms) so they merge into the next video shader pass instead of stealing
+                // a VBlank slot from an imminent decoded video frame.
+                if vsync_opt_enabled
+                    && !st.closed
+                    && st.vsync_enabled
+                    && st.frame_seq == last_frame_seq
+                    && st.ui_seq != last_ui_seq
+                    && last_present_at.is_some_and(|t| t.elapsed() < Duration::from_millis(12))
+                {
+                    let (g, _) = cv
+                        .wait_timeout(st, Duration::from_millis(4))
+                        .unwrap_or_else(|e| e.into_inner());
+                    st = g;
+                }
+                let delta = st.frame_seq.wrapping_sub(last_frame_seq);
+                let net_jitter = st
+                    .latency
+                    .as_ref()
+                    .and_then(|l| l.try_lock().ok().map(|lt| lt.net_arrival_jitter_ms()))
+                    .unwrap_or(0.0);
+                (
+                    st.waitable_handle,
+                    st.allow_tearing,
+                    st.vsync_enabled,
+                    st.closed,
+                    delta,
+                    st.frame_is_keyframe,
+                    st.frame_is_static_keepalive,
+                    net_jitter,
+                )
             };
             if closed {
                 break;
+            }
+
+            // Adaptive arrival-jitter render pacing & jitter buffer (Module B + Stage 2 S2.4 + Stage 4 S4.4):
+            // smooths Wi-Fi/5G/P2P burst clumps outside all locks without ever sleeping across a VBlank!
+            if pacer_enabled && pending_video_delta > 0 {
+                pacer.set_network_jitter_ms(net_arrival_jitter_ms);
+                let now_pace = Instant::now();
+                let queued_depth = pending_video_delta.saturating_sub(1) as usize;
+                let hold = if vsync_opt_enabled && vsync_now {
+                    let next_vb = last_vblank_at.map(|mut vb| {
+                        while vb <= now_pace {
+                            vb += est_vblank_period;
+                        }
+                        vb
+                    });
+                    pacer.plan_hold_vsync(
+                        now_pace,
+                        queued_depth,
+                        pending_kf,
+                        pending_keepalive,
+                        next_vb,
+                        Some(est_vblank_period),
+                        Duration::from_millis(2),
+                    )
+                } else {
+                    pacer.plan_hold(
+                        now_pace,
+                        queued_depth,
+                        pending_kf,
+                        pending_keepalive,
+                    )
+                };
+                if !hold.is_zero() {
+                    hi_res_waiter.sleep_for(hold);
+                }
             }
 
             // When VSync (`Present(1, 0)`) is enabled, DXGI Present itself paces cleanly to the
@@ -1094,6 +1265,9 @@ impl DedicatedPresenter {
                 let tearing = st.allow_tearing;
                 let vsync_enabled = st.vsync_enabled;
                 let has_cpu = st.has_cpu_uploaded;
+                let frame_is_keyframe = st.frame_is_keyframe;
+                let frame_is_static_keepalive = st.frame_is_static_keepalive;
+                let cur_frame_id = st.frame_id;
                 let latency = st.latency.clone();
                 (
                     is_video_update,
@@ -1108,6 +1282,9 @@ impl DedicatedPresenter {
                     tearing,
                     vsync_enabled,
                     has_cpu,
+                    frame_is_keyframe,
+                    frame_is_static_keepalive,
+                    cur_frame_id,
                     latency,
                 )
             };
@@ -1125,8 +1302,13 @@ impl DedicatedPresenter {
                 tearing,
                 vsync_enabled,
                 mut has_cpu_uploaded,
+                frame_is_keyframe,
+                frame_is_static_keepalive,
+                cur_frame_id,
                 lat_opt,
             ) = snapshot;
+            let trace_on = qlink_media::perf_trace::is_enabled();
+            let render_begin_qpc = if trace_on { qlink_media::perf_trace::qpc_now_us() } else { 0 };
 
             let mut presented_video = false;
             let present_ok = if let Some(ref rtv) = backbuffer_rtv {
@@ -1190,6 +1372,21 @@ impl DedicatedPresenter {
             } else {
                 true
             };
+            // Release backbuffer RTV strictly BEFORE releasing `_swap_guard` so concurrent
+            // `WM_SIZE -> ResizeBuffers` can NEVER fail with DXGI_ERROR_INVALID_CALL.
+            let present_done_at = Instant::now();
+            let present_ms = present_done_at.saturating_duration_since(t0).as_secs_f32() * 1000.0;
+            drop(backbuffer_rtv);
+            let mut fstats = DXGI_FRAME_STATISTICS::default();
+            // Only query DXGI GetFrameStatistics when perf tracing is active (avoids DWM IPC
+            // 2-5ms tail stalls on AMD/Intel DXGI drivers during steady 120fps presentation).
+            let stats_valid = if present_ok && presented_video && trace_on {
+                unsafe { swap_chain.GetFrameStatistics(&mut fstats) }.is_ok()
+                    && fstats.SyncQPCTime > 0
+            } else {
+                false
+            };
+            drop(swap_chain);
             drop(_swap_guard);
 
             if !present_ok {
@@ -1199,30 +1396,63 @@ impl DedicatedPresenter {
             }
 
             if presented_video {
-                let now = Instant::now();
-                let present_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                let jitter_opt = if let Some(prev) = last_present_at {
-                    let dt_ms = now.saturating_duration_since(prev).as_secs_f32() * 1000.0;
-                    if dt_ms < 80.0 {
-                        if ema_interval_ms <= 0.0 {
-                            ema_interval_ms = dt_ms;
-                            None
-                        } else {
-                            let j = (dt_ms - ema_interval_ms).abs();
-                            ema_interval_ms = ema_interval_ms * 0.75 + dt_ms * 0.25;
-                            Some(j)
-                        }
+                let now = present_done_at;
+                // Stage 2 S2.4: Present(1, 0) returns aligned to VBlank completion; update phase at zero syscall cost.
+                if vsync_enabled {
+                    last_vblank_at = Some(now);
+                }
+                if trace_on {
+                    let render_submit_qpc = qlink_media::perf_trace::qpc_now_us();
+                    let render_us = render_submit_qpc.saturating_sub(render_begin_qpc).min(u32::MAX as u64) as u32;
+                    let fl = u16::from(vsync_enabled)
+                        | (u16::from(frame_is_static_keepalive) << 1)
+                        | (u16::from(frame_is_keyframe) << 2);
+                    qlink_media::perf_trace::record_stage(
+                        qlink_media::perf_trace::ROLE_VIEWER,
+                        qlink_media::perf_trace::PerfEventKind::RenderSubmit,
+                        cur_frame_id,
+                        render_submit_qpc,
+                        render_begin_qpc,
+                        render_us,
+                        pending_video_delta.saturating_sub(1).min(u32::MAX as u64) as u32,
+                        0,
+                        0,
+                        0,
+                        fl,
+                        0,
+                    );
+                    let (disp_qpc, present_cnt, sync_cnt, stats_ok) = if stats_valid {
+                        (
+                            qlink_media::perf_trace::qpc_ticks_to_us(fstats.SyncQPCTime),
+                            fstats.PresentCount,
+                            fstats.SyncRefreshCount,
+                            1u16,
+                        )
                     } else {
-                        ema_interval_ms = 0.0;
-                        None
-                    }
-                } else {
-                    None
-                };
+                        (render_submit_qpc, 0, 0, 0u16)
+                    };
+                    qlink_media::perf_trace::record_stage(
+                        qlink_media::perf_trace::ROLE_VIEWER,
+                        qlink_media::perf_trace::PerfEventKind::DisplayScanout,
+                        cur_frame_id,
+                        disp_qpc,
+                        render_submit_qpc,
+                        sync_cnt,
+                        present_cnt,
+                        0,
+                        0,
+                        0,
+                        fl | (stats_ok << 3),
+                        0,
+                    );
+                }
+                let dt_opt = last_present_at
+                    .map(|prev| now.saturating_duration_since(prev).as_secs_f32() * 1000.0);
                 last_present_at = Some(now);
+                pacer.record_presented(now);
                 if let Some(lt) = lat_opt {
                     if let Ok(mut g) = lt.lock() {
-                        g.record_present_ms(present_ms, jitter_opt);
+                        g.record_present_frame(present_ms, dt_opt, None, frame_is_static_keepalive);
                     }
                 }
             }

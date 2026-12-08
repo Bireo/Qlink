@@ -71,6 +71,12 @@ qlink-advanced = { path = "crates/qlink-advanced" }
 qlink-vdd = { path = "crates/qlink-vdd" }
 qlink-win-codec = { path = "crates/qlink-win-codec" }
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
 [profile.dev.package.mousiki]
 opt-level = 2
 debug-assertions = false

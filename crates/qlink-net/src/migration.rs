@@ -247,19 +247,46 @@ impl PathMigrationController {
     /// while extending the rescue threshold to `max(cfg, 1400ms)` on WAN/IPv6/5G links (`rtt_ms >= 25ms`)
     /// so normal cellular/wireless jitter spikes never falsely trip unilateral Relay failover.
     pub fn evaluate_health_with_rtt(&mut self, mux: &MuxHandle, rtt_ms: f64) -> MigrationAction {
+        self.evaluate_health_with_net(mux, rtt_ms, 0.0)
+    }
+
+    /// Stage 4 S4.6: RTT + network-arrival-jitter aware blackhole health evaluation.
+    /// Prevents 80ms P2P/Wi-Fi jitter bursts from falsely flipping a healthy direct path onto Relay,
+    /// while preserving fast unilateral fallback (`<= 2.2s`) and MBB reconnect (`<= 3.8s`) on real blackholes.
+    pub fn evaluate_health_with_net(
+        &mut self,
+        mux: &MuxHandle,
+        rtt_ms: f64,
+        net_jitter_ms: f64,
+    ) -> MigrationAction {
         let Some(alias) = mux.alias_snapshot() else {
             return MigrationAction::None;
         };
         let silent_ms = alias.unanswered_tx_ms;
         let base_rescue_ms = self.cfg.blackhole_rescue_after.as_millis() as u64;
         let wan_extended = rtt_ms.is_finite() && rtt_ms >= 25.0;
-        let rescue_after_ms = if wan_extended {
+        let mut rescue_after_ms = if wan_extended {
             base_rescue_ms.max(1400)
         } else {
             base_rescue_ms
         };
+        let s4_enabled = std::env::var("QLINK_S4_WEAKNET_ADAPT")
+            .map(|v| {
+                let t = v.trim();
+                t != "0" && !t.eq_ignore_ascii_case("false")
+            })
+            .unwrap_or(true);
+        if s4_enabled && net_jitter_ms.is_finite() && net_jitter_ms >= 10.0 {
+            let rtt_clean = if rtt_ms.is_finite() && rtt_ms > 0.0 {
+                rtt_ms
+            } else {
+                0.0
+            };
+            let jitter_floor = (rtt_clean * 4.0 + net_jitter_ms.min(250.0) * 6.0).round() as u64;
+            rescue_after_ms = rescue_after_ms.max(jitter_floor).clamp(400, 2200);
+        }
         let cfg_mbb_ms = self.cfg.make_before_break_after.as_millis() as u64;
-        let mbb_after_ms = if wan_extended {
+        let mbb_after_ms = if wan_extended || rescue_after_ms > base_rescue_ms {
             cfg_mbb_ms.max(rescue_after_ms.saturating_add(1600))
         } else {
             cfg_mbb_ms
@@ -552,5 +579,38 @@ mod tests {
         assert!(g.record_instability_at("QL-PEER-1", t0 + Duration::from_secs(10)));
         assert!(g.is_safe_mode_at("QL-PEER-1", t0 + Duration::from_secs(11)));
         assert!(!g.is_safe_mode_at("QL-PEER-1", t0 + Duration::from_secs(620)));
+    }
+
+    #[tokio::test]
+    async fn stage4_jitter_aware_blackhole_guard_prevents_false_relay_flip() {
+        let (_mux_sock, mux, _ch) = bind_mux_socket(0).unwrap();
+        let relay = RelayRoute {
+            server_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 44499),
+            session_token: [0xCD; 16],
+            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+        };
+        let p2p_addr: SocketAddr = "127.0.0.1:44501".parse().unwrap();
+        mux.set_logical_peer_alias(
+            RELAY_VIRTUAL_PEER_V4,
+            PhysicalTarget::Direct(p2p_addr),
+            Some(relay),
+        );
+        let mut ctrl = PathMigrationController::new(PathMigrationConfig {
+            blackhole_rescue_after: Duration::from_millis(40),
+            make_before_break_after: Duration::from_millis(120),
+            ..Default::default()
+        });
+        mux.mark_outbound_tx();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Under 80ms measured arrival jitter, a brief 60ms unanswered window MUST NOT falsely flip to Relay!
+        assert_eq!(
+            ctrl.evaluate_health_with_net(&mux, 20.0, 80.0),
+            MigrationAction::None
+        );
+        // Clean 0ms jitter with 40ms threshold still rescues promptly.
+        assert!(matches!(
+            ctrl.evaluate_health_with_net(&mux, 5.0, 0.0),
+            MigrationAction::UnilateralRelayRescue { .. }
+        ));
     }
 }

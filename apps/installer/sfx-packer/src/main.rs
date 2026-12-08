@@ -73,7 +73,7 @@ fn run() -> Result<(), String> {
         ("qlink-setup-ui.exe".to_string(), ui_exe_path),
         ("WebView2Loader.dll".to_string(), webview_dll_path.clone()),
     ];
-    let (boot_gz, _boot_uncomp, _boot_sha) = pack_files_to_tar_gz(&boot_items)?;
+    let (boot_gz, _boot_uncomp, boot_sha) = pack_files_to_tar_gz(&boot_items)?;
 
     let mut app_items = vec![
         ("Qlink.exe".to_string(), app_exe_path),
@@ -97,6 +97,7 @@ fn run() -> Result<(), String> {
         version: version.clone(),
         app_uncompressed_bytes: app_uncomp,
         app_sha256: app_sha,
+        boot_sha256: boot_sha,
         is_uninstaller: false,
     };
     let meta_bytes =

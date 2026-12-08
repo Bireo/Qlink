@@ -44,6 +44,14 @@ class AppUpdaterTest {
             "https://hub.example.com/downloads/Qlink-Android-1.2.0.apk",
             AppUpdater.resolveAssetUrl("", "https://hub.example.com", "1.2.0"),
         )
+        // SEC-10: Plaintext http:// asset URLs must be rejected
+        var rejectedHttp = false
+        try {
+            AppUpdater.resolveAssetUrl("http://evil.example.com/app.apk", "https://hub.example.com", "1.2.0")
+        } catch (_: IllegalArgumentException) {
+            rejectedHttp = true
+        }
+        assertTrue("HTTP update URL must be rejected", rejectedHttp)
     }
 
     @Test

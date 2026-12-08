@@ -36,6 +36,8 @@ pub struct NetworkDiagReport {
     pub overlay_policy_enabled: bool,
     pub phone_hotspot: Option<String>,
     pub tun_bypass_if_index: Option<u32>,
+    pub tun_bypass_policy_allowed: bool,
+    pub tun_bypass_notice: String,
     pub p2p_verdict: String,
     pub recommendations: Vec<String>,
 }
@@ -94,13 +96,7 @@ impl NetworkDiagReport {
             "  手机热点链路  : {}\n",
             self.phone_hotspot.as_deref().unwrap_or("否（非热点网络）")
         ));
-        s.push_str(&format!(
-            "  TUN 旁路直出  : {}\n",
-            match self.tun_bypass_if_index {
-                Some(idx) => format!("已绕过 Clash/Mihomo TUN（锁定物理网卡 #{idx}，直连物理 IPv4/IPv6）"),
-                None => "无需旁路（无 TUN 劫持或已开启 Overlay 白名单）".into(),
-            }
-        ));
+        s.push_str(&format!("  TUN 旁路直出  : {}\n", self.tun_bypass_notice));
         s.push_str("------------------------------------------------------------\n");
         s.push_str(&format!("  STUN 多点探测 ({} 个响应):\n", self.stun_results.len()));
         if self.stun_results.is_empty() {
@@ -126,7 +122,18 @@ impl NetworkDiagReport {
 /// Runs a complete standalone P2P network diagnostic using a temporary QUIC-compatible Mux socket.
 pub async fn run_network_diagnostics(stun_override: Option<SocketAddr>) -> Result<NetworkDiagReport> {
     let (mux_sock, mux_handle, mut channels) = bind_mux_socket(0)?;
+    let tun_bypass_policy_allowed = nic::TunBypassPolicy::from_env().is_allowed();
+    let tun_candidate_if = nic::tun_bypass_if_index();
     let tun_bypass_if_index = mux_handle.enable_tun_bypass();
+    let tun_bypass_notice = match (tun_bypass_if_index, tun_candidate_if, tun_bypass_policy_allowed) {
+        (Some(idx), _, _) => format!(
+            "已显式开启并绕过 TUN（锁定物理网卡 #{idx}，QLINK_ALLOW_TUN_BYPASS=1）"
+        ),
+        (None, Some(idx), false) => format!(
+            "检测到 TUN/VPN 劫持默认路由（候选物理网卡 #{idx}），出于企业网络策略安全默认未旁路；如需绕过代理直连 P2P 请显式设置 QLINK_ALLOW_TUN_BYPASS=1"
+        ),
+        _ => "无需旁路（未检测到单一物理网卡 TUN 劫持或已开启 Overlay 白名单）".into(),
+    };
     // Drive MuxUdpSocket::poll_recv via an ephemeral quinn Endpoint so STUN responses demux identically to production.
     let endpoint = quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
@@ -221,6 +228,8 @@ pub async fn run_network_diagnostics(stun_override: Option<SocketAddr>) -> Resul
         overlay_policy_enabled,
         phone_hotspot,
         tun_bypass_if_index,
+        tun_bypass_policy_allowed,
+        tun_bypass_notice,
         p2p_verdict,
         recommendations,
     })
@@ -306,6 +315,28 @@ pub struct ConnectTelemetryReport {
     pub total_ms: u32,
     pub success: bool,
     pub fail_reason: Option<String>,
+    #[serde(default)]
+    pub candidate_gather_ms: u32,
+    #[serde(default)]
+    pub first_frame_ms: u32,
+    #[serde(default)]
+    pub disconnect_count: u32,
+    #[serde(default)]
+    pub reconnect_count: u32,
+    #[serde(default)]
+    pub reconnect_ms: u32,
+    #[serde(default)]
+    pub path_switch_count: u32,
+    #[serde(default)]
+    pub stun_ms: u32,
+    #[serde(default)]
+    pub last_rx_gap_ms: u64,
+    #[serde(default)]
+    pub last_tx_gap_ms: u64,
+    #[serde(default)]
+    pub nat_timeout_suspected: bool,
+    #[serde(default)]
+    pub migration_recovery_ms: u32,
 }
 
 /// Maps `ws(s)://host[:port]/.../ws` -> `(is_tls, host, port, "/.../api/telemetry/connect")`.
@@ -346,7 +377,17 @@ pub fn parse_telemetry_endpoint(hub_ws_url: &str) -> Option<(bool, String, u16, 
 }
 
 /// Fire-and-forget POST of anonymous connection telemetry (2s hard cap, errors silently ignored).
+/// Respects `QLINK_DISABLE_TELEMETRY=1` opt-out for user privacy compliance (M-10).
 pub fn report_connect_telemetry_async(hub_ws_url: &str, report: ConnectTelemetryReport) {
+    if std::env::var("QLINK_DISABLE_TELEMETRY")
+        .ok()
+        .is_some_and(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes") || t.eq_ignore_ascii_case("on")
+        })
+    {
+        return;
+    }
     let Some((is_tls, host, port, path)) = parse_telemetry_endpoint(hub_ws_url) else {
         return;
     };

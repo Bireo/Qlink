@@ -243,14 +243,61 @@ fn run() -> Result<(), String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let temp_dir = env::temp_dir().join(format!("QlinkSetup-{pid}-{ts}"));
-    fs::create_dir_all(&temp_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+    // SEC-09: Extract elevated setup UI into an ACL-hardened `%ProgramData%\Qlink\secure\setup-*`
+    // directory (SYSTEM + Administrators only) instead of shared user-writable `%TEMP%`, and
+    // enforce non-empty `boot_sha256` integrity verification before execution.
+    let expected_boot_sha = meta.boot_sha256.trim();
+    if expected_boot_sha.len() != 64 || !expected_boot_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("安装包缺少有效的引导组件 SHA-256 校验值，已拒绝执行".into());
+    }
+    let temp_dir = {
+        #[cfg(windows)]
+        {
+            if is_process_elevated() {
+                if let Some(pd) = env::var_os("ProgramData") {
+                    let base = PathBuf::from(pd).join("Qlink").join("secure");
+                    let _ = fs::create_dir_all(&base);
+                    let d = base.join(format!("QlinkSetup-{pid}-{ts}"));
+                    fs::create_dir_all(&d).map_err(|e| format!("创建受保护解压目录失败: {e}"))?;
+                    let _ = Command::new("icacls")
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .arg(&d)
+                        .args([
+                            "/inheritance:r",
+                            "/grant:r",
+                            "*S-1-5-18:(OI)(CI)F",
+                            "/grant:r",
+                            "*S-1-5-32-544:(OI)(CI)F",
+                            "/Q",
+                        ])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                    d
+                } else {
+                    let d = env::temp_dir().join(format!("QlinkSetup-{pid}-{ts}"));
+                    fs::create_dir_all(&d).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+                    d
+                }
+            } else {
+                let d = env::temp_dir().join(format!("QlinkSetup-{pid}-{ts}"));
+                fs::create_dir_all(&d).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+                d
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let d = env::temp_dir().join(format!("QlinkSetup-{pid}-{ts}"));
+            fs::create_dir_all(&d).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+            d
+        }
+    };
 
     let extract_res = extract_tar_gz_section(
         &self_exe,
         footer.boot_offset,
         footer.boot_len,
-        None,
+        Some(expected_boot_sha),
         &temp_dir,
         0,
         |_, _, _| {},

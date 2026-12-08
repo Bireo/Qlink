@@ -5,7 +5,11 @@
 //! compatible with Windows, Android MediaCodec, and iOS VideoToolbox.
 
 use crate::codec::{ensure_hevc_idr_has_param_sets, VideoCodecKind, VideoDecoder, VideoEncoder};
-use crate::color::{align_even, bgra_to_nv12, nv12_to_bgra};
+use crate::color::{
+    align_even, bgra_to_nv12, bgra_to_nv12_bt709, nv12_to_bgra, nv12_to_bgra_bt709,
+    unified_color_scale_enabled,
+};
+use crate::gpu_convert::ColorSpaceMode;
 use anyhow::{anyhow, Result};
 use std::sync::Once;
 use windows::core::{Interface, GUID, VARIANT};
@@ -30,10 +34,10 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
-    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_AYUV, DXGI_FORMAT_B8G8R8A8_UNORM,
-    DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_RATIONAL,
-    DXGI_SAMPLE_DESC,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+    DXGI_FORMAT_AYUV, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8_UNORM,
+    DXGI_FORMAT_R8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::*;
@@ -484,7 +488,16 @@ impl MfH264Encoder {
         let out_subtype = codec.mf_subtype();
 
         unsafe {
-            let mut hw_acts = if prefer_hardware {
+            let forced_vendor = crate::codec::perf_forced_encoder_vendor();
+            let eff_prefer_hw = if forced_vendor == Some("sw") { false } else { prefer_hardware };
+            let eff_allow_sw = if forced_vendor == Some("sw") {
+                true
+            } else if matches!(forced_vendor, Some("nvidia" | "amd" | "intel")) {
+                false
+            } else {
+                allow_software_fallback
+            };
+            let mut hw_acts = if eff_prefer_hw {
                 enumerate_mft_activations(
                     MFT_CATEGORY_VIDEO_ENCODER,
                     MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
@@ -494,6 +507,9 @@ impl MfH264Encoder {
             } else {
                 Vec::new()
             };
+            if let Some(fv) = forced_vendor.filter(|v| *v != "sw") {
+                hw_acts.retain(|(_, name)| mft_vendor_tag(name) == Some(fv));
+            }
             // Prioritize hardware MFTs matching the capture adapter vendor so zero-copy VRAM
             // encoding is chosen first on hybrid-GPU laptops (e.g. AMD iGPU display + AMF).
             if let Some(sv) = shared_vendor {
@@ -505,7 +521,7 @@ impl MfH264Encoder {
                 .map(|(mft, name, is_async)| (mft, name, is_async, true));
             // Do not even enumerate software until every hardware candidate has failed (and only if allowed).
             let software = std::iter::once_with(move || {
-                if !allow_software_fallback && prefer_hardware {
+                if !eff_allow_sw && eff_prefer_hw {
                     return Vec::new();
                 }
                 find_and_activate_mft(
@@ -865,15 +881,27 @@ impl MfH264Encoder {
         src_stride: usize,
         force_idr: bool,
     ) -> Result<Vec<EncodedPacket>> {
-        bgra_to_nv12(
-            bgra,
-            src_w,
-            src_h,
-            src_stride,
-            self.width,
-            self.height,
-            &mut self.nv12_buf,
-        );
+        if unified_color_scale_enabled() {
+            bgra_to_nv12_bt709(
+                bgra,
+                src_w,
+                src_h,
+                src_stride,
+                self.width,
+                self.height,
+                &mut self.nv12_buf,
+            );
+        } else {
+            bgra_to_nv12(
+                bgra,
+                src_w,
+                src_h,
+                src_stride,
+                self.width,
+                self.height,
+                &mut self.nv12_buf,
+            );
+        }
         let sample = unsafe { Self::build_memory_sample(&self.nv12_buf)? };
         self.encode_sample(sample, force_idr)
     }
@@ -1412,6 +1440,7 @@ struct GpuNv12ToBgra {
     src_h: u32,
     dst_w: u32,
     dst_h: u32,
+    color_space: ColorSpaceMode,
 }
 
 impl GpuNv12ToBgra {
@@ -1422,7 +1451,7 @@ impl GpuNv12ToBgra {
         src_h: u32,
         dst_w: u32,
         dst_h: u32,
-        bt709: bool,
+        color_space: ColorSpaceMode,
     ) -> Result<Self> {
         let video_dev: ID3D11VideoDevice = dev.cast()?;
         let video_ctx: ID3D11VideoContext = ctx.cast()?;
@@ -1447,15 +1476,12 @@ impl GpuNv12ToBgra {
         video_ctx.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
 
         if let Ok(vc1) = video_ctx.cast::<ID3D11VideoContext1>() {
-            vc1.VideoProcessorSetStreamColorSpace1(
-                &processor,
-                0,
-                if bt709 {
-                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
-                } else {
-                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601
-                },
-            );
+            let in_cs = match color_space {
+                ColorSpaceMode::Bt709Full => DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+                ColorSpaceMode::Bt709Studio => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                ColorSpaceMode::Bt601Studio => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
+            };
+            vc1.VideoProcessorSetStreamColorSpace1(&processor, 0, in_cs);
             vc1.VideoProcessorSetOutputColorSpace1(
                 &processor,
                 DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -1524,6 +1550,7 @@ impl GpuNv12ToBgra {
             src_h,
             dst_w,
             dst_h,
+            color_space,
         })
     }
 
@@ -1626,6 +1653,96 @@ impl GpuNv12ToBgra {
     }
 }
 
+/// Hard decoder resolution ceiling (8K UHD, QLK-052) preventing malformed SPS OOM.
+pub const MAX_DECODE_WIDTH: u32 = 7680;
+pub const MAX_DECODE_HEIGHT: u32 = 4320;
+/// Macroblock-aligned coded height ceiling (8K + 32px alignment slack).
+pub const MAX_DECODE_CODED_HEIGHT: u32 = 4352;
+const DEFAULT_MAX_STREAM_CHANGES_PER_SEC: u32 = 8;
+
+/// Validates decoded video dimensions against the hard 8K ceiling (QLK-052).
+pub fn validate_decode_dimensions(width: u32, height: u32, coded_height: u32) -> Result<()> {
+    if width == 0
+        || height == 0
+        || width > MAX_DECODE_WIDTH
+        || height > MAX_DECODE_HEIGHT
+        || coded_height < height
+        || coded_height > MAX_DECODE_CODED_HEIGHT
+    {
+        return Err(anyhow!(
+            "decoder dimensions out of bounds: {width}x{height} (coded_h={coded_height}, max {}x{})",
+            MAX_DECODE_WIDTH,
+            MAX_DECODE_HEIGHT
+        ));
+    }
+    Ok(())
+}
+
+/// Checked NV12 plane byte layout `(uv_offset, total_bytes)` preventing Lock2D integer overflow (QLK-052).
+pub fn checked_nv12_buffer_bytes(
+    stride: usize,
+    width: u32,
+    height: u32,
+    coded_height: u32,
+) -> Option<(usize, usize)> {
+    validate_decode_dimensions(width, height, coded_height).ok()?;
+    if stride < width as usize || stride > (MAX_DECODE_WIDTH as usize) * 8 {
+        return None;
+    }
+    let ch = coded_height as usize;
+    let uv_off = stride.checked_mul(ch)?;
+    let uv_rows = ch.div_ceil(2);
+    let uv_bytes = stride.checked_mul(uv_rows)?;
+    let total = uv_off.checked_add(uv_bytes)?;
+    Some((uv_off, total))
+}
+
+/// Checked AYUV 4:4:4 plane byte length preventing Lock2D integer overflow (QLK-052).
+pub fn checked_ayuv_buffer_bytes(stride: usize, width: u32, height: u32) -> Option<usize> {
+    validate_decode_dimensions(width, height, height).ok()?;
+    let min_row = (width as usize).checked_mul(4)?;
+    if stride < min_row || stride > (MAX_DECODE_WIDTH as usize) * 16 {
+        return None;
+    }
+    stride.checked_mul(height as usize)
+}
+
+struct StreamChangeThrottle {
+    window_start: std::time::Instant,
+    count: u32,
+    max_per_sec: u32,
+}
+
+impl StreamChangeThrottle {
+    fn new() -> Self {
+        static MAX_PER_SEC: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let max_per_sec = *MAX_PER_SEC.get_or_init(|| {
+            std::env::var("QLINK_DECODE_STREAM_CHANGE_MAX_PER_SEC")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .map(|n| n.clamp(2, 64))
+                .unwrap_or(DEFAULT_MAX_STREAM_CHANGES_PER_SEC)
+        });
+        Self {
+            window_start: std::time::Instant::now(),
+            count: 0,
+            max_per_sec,
+        }
+    }
+
+    fn allow(&mut self, now: std::time::Instant) -> bool {
+        if now.saturating_duration_since(self.window_start) >= std::time::Duration::from_secs(1) {
+            self.window_start = now;
+            self.count = 0;
+        }
+        if self.count >= self.max_per_sec {
+            return false;
+        }
+        self.count = self.count.saturating_add(1);
+        true
+    }
+}
+
 /// Low-latency Windows Media Foundation H.264 Decoder (DXVA/D3D11 GPU Hardware -> CPU fallback).
 pub struct MfH264Decoder {
     mft: IMFTransform,
@@ -1646,6 +1763,7 @@ pub struct MfH264Decoder {
     out_buf_size: u32,
     mft_provides_samples: bool,
     is_ayuv: bool,
+    stream_change_throttle: StreamChangeThrottle,
 }
 
 impl MfH264Decoder {
@@ -1839,6 +1957,7 @@ impl MfH264Decoder {
             out_buf_size: 1920 * 1088 * 3 / 2,
             mft_provides_samples: false,
             is_ayuv: false,
+            stream_change_throttle: StreamChangeThrottle::new(),
         };
         dec.select_nv12_output()?;
         dec.mft
@@ -1872,12 +1991,14 @@ impl MfH264Decoder {
             .ok_or_else(|| anyhow!("Video decoder did not offer NV12 or AYUV output"))?;
         self.is_ayuv = is_ayuv;
 
-        self.mft.SetOutputType(0, &mt, 0)?;
+        let mut next_w = self.width;
+        let mut next_h = self.height;
+        let mut next_coded_h = self.coded_height;
         if let Ok(packed) = mt.GetUINT64(&MF_MT_FRAME_SIZE) {
             let (w, h) = unpack_u64(packed);
-            self.width = w;
-            self.height = h;
-            self.coded_height = h;
+            next_w = w;
+            next_h = h;
+            next_coded_h = h;
         }
         // Macroblock alignment pads 1080->1088, 180->192; read exact display aperture!
         let mut area = MFVideoArea::default();
@@ -1891,14 +2012,23 @@ impl MfH264Decoder {
             && area.Area.cx > 0
             && area.Area.cy > 0
         {
-            self.width = area.Area.cx as u32;
-            self.height = area.Area.cy as u32;
+            next_w = area.Area.cx as u32;
+            next_h = area.Area.cy as u32;
         }
+        if next_w > 0 || next_h > 0 {
+            let effective_coded_h = next_coded_h.max(next_h);
+            validate_decode_dimensions(next_w, next_h, effective_coded_h)?;
+            next_coded_h = effective_coded_h;
+        }
+        self.mft.SetOutputType(0, &mt, 0)?;
+        self.width = next_w;
+        self.height = next_h;
+        self.coded_height = next_coded_h;
         let default_stride = mt
             .GetUINT32(&MF_MT_DEFAULT_STRIDE)
             .map(|s| (s as i32).unsigned_abs() as usize)
             .unwrap_or(if is_ayuv {
-                (self.width as usize) * 4
+                (self.width as usize).saturating_mul(4)
             } else {
                 self.width as usize
             });
@@ -1907,12 +2037,24 @@ impl MfH264Decoder {
         self.mft_provides_samples =
             (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0
                 || (info.dwFlags & (MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32)) != 0;
-        let min_bytes = if is_ayuv {
-            self.stride * self.coded_height.max(self.height) as usize
+        let min_bytes: usize = if self.width == 0 || self.height == 0 {
+            0
+        } else if is_ayuv {
+            checked_ayuv_buffer_bytes(self.stride, self.width, self.height)
+                .ok_or_else(|| anyhow!("AYUV output buffer size overflow"))?
         } else {
-            self.stride * self.coded_height.max(self.height) as usize * 3 / 2
+            checked_nv12_buffer_bytes(
+                self.stride,
+                self.width,
+                self.height,
+                self.coded_height.max(self.height),
+            )
+            .map(|(_, total)| total)
+            .ok_or_else(|| anyhow!("NV12 output buffer size overflow"))?
         };
-        self.out_buf_size = info.cbSize.max(min_bytes as u32);
+        let min_bytes_u32 = u32::try_from(min_bytes)
+            .map_err(|_| anyhow!("decoder output buffer exceeds u32::MAX"))?;
+        self.out_buf_size = info.cbSize.max(min_bytes_u32);
         Ok(())
     }
 
@@ -2019,6 +2161,16 @@ impl MfH264Decoder {
                     samples.push(s);
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    if !self
+                        .stream_change_throttle
+                        .allow(std::time::Instant::now())
+                    {
+                        tracing::warn!(
+                            max_per_sec = self.stream_change_throttle.max_per_sec,
+                            "Throttled excessive MF_E_TRANSFORM_STREAM_CHANGE events (QLK-052)"
+                        );
+                        return Err(anyhow!("decoder STREAM_CHANGE rate limit exceeded"));
+                    }
                     self.select_nv12_output()?;
                     continue;
                 }
@@ -2084,14 +2236,22 @@ impl MfH264Decoder {
         }
 
         // Legacy fallback path: 3-slot BGRA ring via ID3D11VideoProcessor
+        let desired_cs = if unified_color_scale_enabled()
+            || td.Format == DXGI_FORMAT_AYUV
+            || self.codec != VideoCodecKind::H264
+        {
+            ColorSpaceMode::Bt709Studio
+        } else {
+            ColorSpaceMode::Bt601Studio
+        };
         let need_rebuild = self.gpu_nv12_to_bgra.as_ref().is_none_or(|c| {
             c.src_w != td.Width
                 || c.src_h != td.Height
                 || c.dst_w != self.width
                 || c.dst_h != self.height
+                || c.color_space != desired_cs
         });
         if need_rebuild {
-            let use_bt709 = td.Format == DXGI_FORMAT_AYUV || self.codec != VideoCodecKind::H264;
             self.gpu_nv12_to_bgra = GpuNv12ToBgra::new(
                 dev,
                 ctx,
@@ -2099,7 +2259,7 @@ impl MfH264Decoder {
                 td.Height,
                 self.width,
                 self.height,
-                use_bt709,
+                desired_cs,
             )
             .ok();
         }
@@ -2126,7 +2286,11 @@ impl MfH264Decoder {
         if self.width == 0 || self.height == 0 {
             return Ok(None);
         }
-        let needed = (self.width as usize) * (self.height as usize) * 4;
+        validate_decode_dimensions(self.width, self.height, self.coded_height.max(self.height))?;
+        let needed = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| anyhow!("decoded BGRA buffer size overflow"))?;
         let take_bgra = |recycle: &mut Option<Vec<u8>>| -> Vec<u8> {
             let mut v = recycle.take().unwrap_or_else(|| Vec::with_capacity(needed));
             v.clear();
@@ -2151,14 +2315,22 @@ impl MfH264Decoder {
                         if let Ok(subres) = dxgi_buf.GetSubresourceIndex() {
                             let mut td = D3D11_TEXTURE2D_DESC::default();
                             tex.GetDesc(&mut td);
+                            let desired_cs = if unified_color_scale_enabled()
+                                || td.Format == DXGI_FORMAT_AYUV
+                                || self.codec != VideoCodecKind::H264
+                            {
+                                ColorSpaceMode::Bt709Studio
+                            } else {
+                                ColorSpaceMode::Bt601Studio
+                            };
                             let need_rebuild = self.gpu_nv12_to_bgra.as_ref().is_none_or(|c| {
                                 c.src_w != td.Width
                                     || c.src_h != td.Height
                                     || c.dst_w != self.width
                                     || c.dst_h != self.height
+                                    || c.color_space != desired_cs
                             });
                             if need_rebuild {
-                                let use_bt709 = td.Format == DXGI_FORMAT_AYUV || self.codec != VideoCodecKind::H264;
                                 self.gpu_nv12_to_bgra = GpuNv12ToBgra::new(
                                     dev,
                                     ctx,
@@ -2166,7 +2338,7 @@ impl MfH264Decoder {
                                     td.Height,
                                     self.width,
                                     self.height,
-                                    use_bt709,
+                                    desired_cs,
                                 )
                                 .ok();
                             }
@@ -2192,7 +2364,6 @@ impl MfH264Decoder {
 
         // Software / non-DXGI fallback (supports both NV12 4:2:0 and AYUV 4:4:4 cleanly!)
         let buf = sample.ConvertToContiguousBuffer()?;
-        let coded_h = self.coded_height.max(self.height) as usize;
         if self.is_ayuv {
             // AYUV memory layout per pixel (4 bytes): [V, U, Y, A] (BT.709 Studio)
             let convert_ayuv_rows = |src: &[u8], stride: usize, w: u32, h: u32, out: &mut Vec<u8>| {
@@ -2219,8 +2390,13 @@ impl MfH264Decoder {
                 let mut pitch = 0i32;
                 if buf2d.Lock2D(&mut scan0, &mut pitch).is_ok() {
                     let stride = pitch.unsigned_abs() as usize;
-                    if stride >= (self.width as usize) * 4 {
-                        let slice = std::slice::from_raw_parts(scan0, stride * (self.height as usize));
+                    let total_opt = if !scan0.is_null() && pitch != 0 {
+                        checked_ayuv_buffer_bytes(stride, self.width, self.height)
+                    } else {
+                        None
+                    };
+                    if let Some(total) = total_opt {
+                        let slice = std::slice::from_raw_parts(scan0, total);
                         let mut bgra = take_bgra(recycle);
                         convert_ayuv_rows(slice, stride, self.width, self.height, &mut bgra);
                         let _ = buf2d.Unlock2D();
@@ -2236,9 +2412,11 @@ impl MfH264Decoder {
             let mut ptr = std::ptr::null_mut();
             let mut cur_len = 0u32;
             buf.Lock(&mut ptr, None, Some(&mut cur_len))?;
-            let stride = self.stride.max((self.width as usize) * 4);
+            let stride = self.stride.max((self.width as usize).saturating_mul(4));
             let slice = std::slice::from_raw_parts(ptr, cur_len as usize);
-            if stride * (self.height as usize) <= slice.len() {
+            if checked_ayuv_buffer_bytes(stride, self.width, self.height)
+                .is_some_and(|total| total <= slice.len())
+            {
                 let mut bgra = take_bgra(recycle);
                 convert_ayuv_rows(slice, stride, self.width, self.height, &mut bgra);
                 buf.Unlock()?;
@@ -2257,17 +2435,32 @@ impl MfH264Decoder {
             let mut pitch = 0i32;
             if buf2d.Lock2D(&mut scan0, &mut pitch).is_ok() {
                 let stride = pitch.unsigned_abs() as usize;
-                let total = stride * coded_h * 3 / 2;
-                let slice = std::slice::from_raw_parts(scan0, total);
-                let uv_off = stride * coded_h;
-                let mut bgra = take_bgra(recycle);
-                nv12_to_bgra(slice, self.width, self.height, stride, uv_off, &mut bgra);
+                let layout = if !scan0.is_null() && pitch != 0 {
+                    checked_nv12_buffer_bytes(
+                        stride,
+                        self.width,
+                        self.height,
+                        self.coded_height.max(self.height),
+                    )
+                } else {
+                    None
+                };
+                if let Some((uv_off, total)) = layout {
+                    let slice = std::slice::from_raw_parts(scan0, total);
+                    let mut bgra = take_bgra(recycle);
+                    if unified_color_scale_enabled() {
+                        nv12_to_bgra_bt709(slice, self.width, self.height, stride, uv_off, &mut bgra);
+                    } else {
+                        nv12_to_bgra(slice, self.width, self.height, stride, uv_off, &mut bgra);
+                    }
+                    let _ = buf2d.Unlock2D();
+                    return Ok(Some(DecodedFrame {
+                        width: self.width,
+                        height: self.height,
+                        bgra,
+                    }));
+                }
                 let _ = buf2d.Unlock2D();
-                return Ok(Some(DecodedFrame {
-                    width: self.width,
-                    height: self.height,
-                    bgra,
-                }));
             }
         }
         let mut ptr = std::ptr::null_mut();
@@ -2275,16 +2468,29 @@ impl MfH264Decoder {
         buf.Lock(&mut ptr, None, Some(&mut cur_len))?;
         let slice = std::slice::from_raw_parts(ptr, cur_len as usize);
         let stride = self.stride.max(self.width as usize);
-        let uv_off = stride * coded_h;
-        if uv_off + stride * (self.height as usize / 2) <= slice.len() {
-            let mut bgra = take_bgra(recycle);
-            nv12_to_bgra(slice, self.width, self.height, stride, uv_off, &mut bgra);
-            buf.Unlock()?;
-            return Ok(Some(DecodedFrame {
-                width: self.width,
-                height: self.height,
-                bgra,
-            }));
+        if let Some((uv_off, _)) = checked_nv12_buffer_bytes(
+            stride,
+            self.width,
+            self.height,
+            self.coded_height.max(self.height),
+        ) {
+            let uv_needed = stride
+                .checked_mul(self.height as usize / 2)
+                .and_then(|v| uv_off.checked_add(v));
+            if uv_needed.is_some_and(|need| need <= slice.len()) {
+                let mut bgra = take_bgra(recycle);
+                if unified_color_scale_enabled() {
+                    nv12_to_bgra_bt709(slice, self.width, self.height, stride, uv_off, &mut bgra);
+                } else {
+                    nv12_to_bgra(slice, self.width, self.height, stride, uv_off, &mut bgra);
+                }
+                buf.Unlock()?;
+                return Ok(Some(DecodedFrame {
+                    width: self.width,
+                    height: self.height,
+                    bgra,
+                }));
+            }
         }
         buf.Unlock()?;
         let _ = E_NOTIMPL;
@@ -2320,6 +2526,24 @@ impl VideoEncoder for MfH264Encoder {
 
     fn set_bitrate_kbps(&self, bitrate_kbps: u32) -> bool {
         MfH264Encoder::set_bitrate_kbps(self, bitrate_kbps)
+    }
+
+    fn set_content_hint(&self, hint: crate::codec::EncoderContentHint) {
+        if matches!(
+            std::env::var("QLINK_CONTENT_ADAPTIVE_ENC").as_deref(),
+            Ok("0") | Ok("false") | Ok("FALSE")
+        ) {
+            return;
+        }
+        // Keep low-latency zero-B-frame invariant intact while nudging QualityVsSpeed:
+        // OfficeText/Static -> 45 (sharper text macroblocks), Motion -> 25 (lower encode latency).
+        let qvs = match hint {
+            crate::codec::EncoderContentHint::Static
+            | crate::codec::EncoderContentHint::OfficeText => 45,
+            crate::codec::EncoderContentHint::Motion => 25,
+        };
+        try_set_codec_u32(&self.mft, &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, qvs);
+        try_set_codec_u32(&self.mft, &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, 0);
     }
 
     fn encode_d3d11_texture(
@@ -2861,5 +3085,39 @@ mod tests {
         );
         let p720 = last_720.unwrap();
         assert_eq!((p720.width, p720.height), (1280, 720));
+    }
+
+    #[test]
+    fn qlk052_decode_8k_bounds_checked_mul_and_stream_change_throttle() {
+        assert!(validate_decode_dimensions(7680, 4320, 4320).is_ok());
+        assert!(validate_decode_dimensions(7680, 4320, 4352).is_ok());
+        // >8K malformed SPS dimensions MUST be rejected
+        assert!(validate_decode_dimensions(7681, 4320, 4320).is_err());
+        assert!(validate_decode_dimensions(15360, 8640, 8640).is_err());
+        assert!(validate_decode_dimensions(0, 1080, 1080).is_err());
+        assert!(validate_decode_dimensions(1920, 1080, 1072).is_err());
+
+        // Lock2D checked_mul bounds
+        assert_eq!(
+            checked_nv12_buffer_bytes(1920, 1920, 1080, 1088),
+            Some((1920 * 1088, 1920 * 1088 + 1920 * 544))
+        );
+        assert!(checked_nv12_buffer_bytes(usize::MAX, 1920, 1080, 1088).is_none());
+        assert!(checked_nv12_buffer_bytes(100, 1920, 1080, 1088).is_none());
+        assert!(checked_ayuv_buffer_bytes(usize::MAX, 1920, 1080).is_none());
+        assert!(checked_ayuv_buffer_bytes(1920 * 2, 1920, 1080).is_none());
+
+        // STREAM_CHANGE throttle allows up to max_per_sec in a 1s window then throttles
+        let mut throttle = StreamChangeThrottle {
+            window_start: std::time::Instant::now(),
+            count: 0,
+            max_per_sec: 8,
+        };
+        let t0 = throttle.window_start;
+        for i in 0..8 {
+            assert!(throttle.allow(t0 + std::time::Duration::from_millis(i * 50)));
+        }
+        assert!(!throttle.allow(t0 + std::time::Duration::from_millis(500)));
+        assert!(throttle.allow(t0 + std::time::Duration::from_millis(1050)));
     }
 }

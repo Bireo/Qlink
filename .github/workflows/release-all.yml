@@ -67,6 +67,9 @@ jobs:
             echo "$ANDROID_KEYSTORE_B64" | base64 -d > /tmp/qlink-release.jks
             export QLINK_ANDROID_KEYSTORE_PATH="/tmp/qlink-release.jks"
             echo "Using persistent release keystore for seamless in-app APK upgrades."
+          elif [ "$QLINK_CHANNEL" = "prod" ]; then
+            echo "ERROR (SEC-10): ANDROID_KEYSTORE_B64 is required for prod release APK!"
+            exit 1
           fi
           if [ "$QLINK_CHANNEL" = "dev" ]; then
             FLAVOR_CAP="Dev"

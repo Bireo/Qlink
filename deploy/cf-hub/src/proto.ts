@@ -96,24 +96,42 @@ export function parseFields(buf: Uint8Array): RawField[] {
 }
 
 export function getStringField(fields: RawField[], num: number): string {
+  // SEC-05: Match Protobuf wire spec / Rust `prost` last-one-wins semantics.
+  let out = "";
   for (const f of fields) {
-    if (f.fieldNum === num && f.bytes) return td.decode(f.bytes);
+    if (f.fieldNum === num && f.bytes) out = td.decode(f.bytes);
   }
-  return "";
+  return out;
 }
 
 export function getBytesField(fields: RawField[], num: number): Uint8Array {
+  let out = new Uint8Array(0);
   for (const f of fields) {
-    if (f.fieldNum === num && f.bytes) return f.bytes;
+    if (f.fieldNum === num && f.bytes) out = f.bytes;
   }
-  return new Uint8Array(0);
+  return out;
 }
 
 export function getVarintField(fields: RawField[], num: number): bigint {
+  let out = 0n;
   for (const f of fields) {
-    if (f.fieldNum === num && f.varint !== undefined) return f.varint;
+    if (f.fieldNum === num && f.varint !== undefined) out = f.varint;
   }
-  return 0n;
+  return out;
+}
+
+/**
+ * SEC-05: Detects duplicate occurrences of singular protobuf tags to prevent parser-differential smuggling.
+ */
+export function hasDuplicateSingularFields(fields: RawField[], singularTags: number[]): boolean {
+  const seen = new Set<number>();
+  const singularSet = new Set<number>(singularTags);
+  for (const f of fields) {
+    if (!singularSet.has(f.fieldNum)) continue;
+    if (seen.has(f.fieldNum)) return true;
+    seen.add(f.fieldNum);
+  }
+  return false;
 }
 
 export function wrapEnvelope(bodyTag: number, bodyBytes: Uint8Array): Uint8Array {
@@ -160,15 +178,31 @@ export function encodeHostGrantEcho(sessionId: string, hostPublicKey: Uint8Array
 }
 
 /**
- * Strips any client-spoofed tag 9 (`same_account`) from a raw ConnectRequest
- * and authoritatively appends `same_account = true` when verified by Hub.
+ * Strips any client-spoofed tag 9 (`same_account`), deduplicates singular ConnectRequest tags
+ * using last-one-wins canonicalization (SEC-05), and authoritatively appends `same_account = true`
+ * when verified by Hub.
  */
 export function stampConnectRequestSameAccount(
   rawReqBytes: Uint8Array,
   sameAccount: boolean
 ): Uint8Array {
-  const fields = parseFields(rawReqBytes).filter((f) => f.fieldNum !== 9);
-  const kept = fields.map((f) => f.rawSlice);
+  const SINGULAR_CONNECT_TAGS = new Set([1, 2, 3, 4, 6, 7, 8, 9, 10, 11]);
+  const parsed = parseFields(rawReqBytes).filter((f) => f.fieldNum !== 9);
+  const lastIndexByTag = new Map<number, number>();
+  for (let i = 0; i < parsed.length; i++) {
+    const tag = parsed[i].fieldNum;
+    if (SINGULAR_CONNECT_TAGS.has(tag)) {
+      lastIndexByTag.set(tag, i);
+    }
+  }
+  const kept: Uint8Array[] = [];
+  for (let i = 0; i < parsed.length; i++) {
+    const f = parsed[i];
+    if (SINGULAR_CONNECT_TAGS.has(f.fieldNum) && lastIndexByTag.get(f.fieldNum) !== i) {
+      continue;
+    }
+    kept.push(f.rawSlice);
+  }
   if (sameAccount) {
     kept.push(fieldVarint(9, 1));
   }

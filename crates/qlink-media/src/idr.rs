@@ -29,6 +29,7 @@ pub struct IdrArbiter {
     route: IdrRouteClass,
     tuning: TuningProfile,
     last_granted_at: Option<Instant>,
+    last_non_controller_granted_at: Option<Instant>,
     inflight_idr_until: Option<Instant>,
     granted_total: u64,
     suppressed_total: u64,
@@ -40,6 +41,7 @@ impl IdrArbiter {
             route,
             tuning,
             last_granted_at: None,
+            last_non_controller_granted_at: None,
             inflight_idr_until: None,
             granted_total: 0,
             suppressed_total: 0,
@@ -57,6 +59,11 @@ impl IdrArbiter {
             IdrRouteClass::RelayBackup => self.tuning.idr_cooldown_relay_ms,
         };
         Duration::from_millis(ms)
+    }
+
+    /// Global cooldown enforced on read-only non-Controller viewers sharing a rendition (QLK-033).
+    pub fn non_controller_cooldown(&self) -> Duration {
+        Duration::from_millis(self.tuning.idr_cooldown_non_controller_ms.max(120))
     }
 
     /// Notifies the arbiter that a keyframe was just emitted onto the wire so duplicate requests
@@ -91,6 +98,35 @@ impl IdrArbiter {
         true
     }
 
+    /// Role-aware global IDR arbitration (QLK-033):
+    /// - `is_controller == true`: uses normal low-latency route cooldown (`150/350/600ms`).
+    /// - `is_controller == false`: enforces global `>= 1500ms` cooldown (`<= 0.67/s`) across ALL
+    ///   read-only Viewers sharing the rendition so concurrent Viewers cannot cause IDR storms.
+    pub fn request_for_role(&mut self, reason: IdrReason, is_controller: bool, now: Instant) -> bool {
+        if is_controller {
+            return self.request(reason, now);
+        }
+        if self.inflight_idr_until.is_some_and(|u| now < u) {
+            self.suppressed_total += 1;
+            return false;
+        }
+        let cd = self.non_controller_cooldown();
+        if self
+            .last_non_controller_granted_at
+            .is_some_and(|t| now.saturating_duration_since(t) < cd)
+            || self
+                .last_granted_at
+                .is_some_and(|t| now.saturating_duration_since(t) < cd)
+        {
+            self.suppressed_total += 1;
+            return false;
+        }
+        self.last_non_controller_granted_at = Some(now);
+        self.last_granted_at = Some(now);
+        self.granted_total += 1;
+        true
+    }
+
     pub fn stats(&self) -> (u64, u64) {
         (self.granted_total, self.suppressed_total)
     }
@@ -113,5 +149,37 @@ mod tests {
         // Reconfigure always passes immediately
         assert!(arb.request(IdrReason::Reconfigure, t0 + Duration::from_millis(370)));
         assert_eq!(arb.stats(), (3, 2));
+    }
+
+    #[test]
+    fn qlk033_non_controller_viewer_storm_capped_to_0_67_per_sec() {
+        let t0 = Instant::now();
+        let mut arb = IdrArbiter::new(IdrRouteClass::LanDirect, TuningProfile::default());
+        // Simulate 3 read-only Viewers hammering RequestIdr every 120ms across 9.0 seconds (~225 reqs).
+        let mut granted_viewers = 0u64;
+        for step in 0..75u64 {
+            let base = t0 + Duration::from_millis(step * 120);
+            for viewer in 0..3u64 {
+                if arb.request_for_role(
+                    IdrReason::ViewerRequest,
+                    false,
+                    base + Duration::from_millis(viewer * 10),
+                ) {
+                    granted_viewers += 1;
+                }
+            }
+        }
+        // Over 9s with >=1500ms global cooldown, max possible grants = 6 (<= 0.67/s vs ~25/s legacy!).
+        let rate_per_sec = (granted_viewers as f64) / 9.0;
+        assert!(
+            granted_viewers <= 6 && rate_per_sec <= 0.67,
+            "non-Controller IDR storm not capped: granted={granted_viewers}, rate={rate_per_sec:.3}/s"
+        );
+        // Controller recovery remains unaffected by viewer cooldown (only normal 150ms LAN cooldown).
+        assert!(arb.request_for_role(
+            IdrReason::ViewerRequest,
+            true,
+            t0 + Duration::from_millis(9_500),
+        ));
     }
 }

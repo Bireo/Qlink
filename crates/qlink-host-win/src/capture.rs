@@ -126,6 +126,13 @@ impl WinCapturer {
         }
     }
 
+    pub fn last_move_ratio(&self) -> f32 {
+        match self {
+            Self::Dxgi(d) => d.last_move_ratio,
+            Self::Wgc(_) | Self::Gdi(_) => 0.0,
+        }
+    }
+
     /// Acquires the next desktop frame into CPU BGRA (fallback path).
     pub fn acquire_next(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
         match self {
@@ -148,7 +155,9 @@ pub struct DxgiCapturer {
     pub width: u32,
     pub height: u32,
     pub last_damage_ratio: f32,
+    pub last_move_ratio: f32,
     dirty_rect_buf: Vec<windows::Win32::Foundation::RECT>,
+    move_rect_buf: Vec<windows::Win32::Graphics::Dxgi::DXGI_OUTDUPL_MOVE_RECT>,
 }
 
 #[cfg(windows)]
@@ -324,7 +333,9 @@ impl DxgiCapturer {
                 width,
                 height,
                 last_damage_ratio: 0.0,
+                last_move_ratio: 0.0,
                 dirty_rect_buf: Vec::with_capacity(64),
+                move_rect_buf: Vec::with_capacity(32),
             })
         }
     }
@@ -388,7 +399,7 @@ impl DxgiCapturer {
         timeout_ms: u32,
         ring: &qlink_win_codec::vram_ring::VramInputRing,
         hdr_converter: &qlink_win_codec::gpu_convert::GpuConverter,
-        meta: qlink_win_codec::vram_ring::CapturedSlotMeta,
+        mut meta: qlink_win_codec::vram_ring::CapturedSlotMeta,
     ) -> Result<DxgiAcquireOutcome> {
         use windows::core::Interface;
         use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
@@ -417,9 +428,45 @@ impl DxgiCapturer {
                     && ring.has_published_frame()
                 {
                     self.last_damage_ratio = 0.0;
+                    self.last_move_ratio = 0.0;
                     return Ok(DxgiAcquireOutcome::PointerOnly);
                 }
-                let damage_ratio = if info.TotalMetadataBufferSize > 0 {
+                let total_px = u64::from(self.width.max(1)) * u64::from(self.height.max(1));
+                let capture_opt = qlink_media::pipeline::capture_opt_enabled();
+                let (damage_ratio, move_ratio, has_pixel_change) = if info.TotalMetadataBufferSize > 0 {
+                    // 1) Collect MoveRects (scroll / window drag) for accurate ContentProbe & damage union
+                    let mut move_px: u64 = 0;
+                    let mut got_move_meta = false;
+                    if capture_opt {
+                        let move_sz = std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>() as u32;
+                        let max_moves = (info.TotalMetadataBufferSize / move_sz.max(1)).clamp(1, 256) as usize;
+                        if self.move_rect_buf.len() < max_moves {
+                            self.move_rect_buf.resize(max_moves, DXGI_OUTDUPL_MOVE_RECT::default());
+                        }
+                        let mbuf_bytes = (self.move_rect_buf.len() * move_sz as usize) as u32;
+                        let mut mreq_bytes = 0u32;
+                        if self
+                            .duplication
+                            .GetFrameMoveRects(
+                                mbuf_bytes,
+                                self.move_rect_buf.as_mut_ptr(),
+                                &mut mreq_bytes,
+                            )
+                            .is_ok()
+                        {
+                            got_move_meta = true;
+                            let mcount = (mreq_bytes as usize / move_sz as usize)
+                                .min(self.move_rect_buf.len());
+                            for m in &self.move_rect_buf[..mcount] {
+                                let r = m.DestinationRect;
+                                let w = (r.right - r.left).max(0) as u64;
+                                let h = (r.bottom - r.top).max(0) as u64;
+                                move_px = move_px.saturating_add(w.saturating_mul(h));
+                            }
+                        }
+                    }
+
+                    // 2) Collect DirtyRects
                     let rect_sz = std::mem::size_of::<windows::Win32::Foundation::RECT>() as u32;
                     let max_rects = (info.TotalMetadataBufferSize / rect_sz).clamp(1, 512) as usize;
                     if self.dirty_rect_buf.len() < max_rects {
@@ -427,35 +474,70 @@ impl DxgiCapturer {
                     }
                     let buf_bytes = (self.dirty_rect_buf.len() * rect_sz as usize) as u32;
                     let mut req_bytes = 0u32;
-                    if self
+                    let mut dirty_px: u64 = 0;
+                    let got_dirty_meta = self
                         .duplication
                         .GetFrameDirtyRects(
                             buf_bytes,
                             self.dirty_rect_buf.as_mut_ptr(),
                             &mut req_bytes,
                         )
-                        .is_ok()
-                        && req_bytes > 0
-                    {
+                        .is_ok();
+                    if got_dirty_meta && req_bytes > 0 {
                         let count = (req_bytes as usize / rect_sz as usize)
                             .min(self.dirty_rect_buf.len());
-                        let mut dirty_px: u64 = 0;
                         for r in &self.dirty_rect_buf[..count] {
                             let w = (r.right - r.left).max(0) as u64;
                             let h = (r.bottom - r.top).max(0) as u64;
                             dirty_px = dirty_px.saturating_add(w.saturating_mul(h));
                         }
-                        let total_px = u64::from(self.width.max(1)) * u64::from(self.height.max(1));
-                        (dirty_px as f32 / total_px as f32).clamp(0.0, 1.0)
+                    }
+
+                    let mv_r = (move_px as f32 / total_px as f32).clamp(0.0, 1.0);
+                    if got_dirty_meta || got_move_meta {
+                        let union_px = dirty_px.saturating_add(move_px);
+                        let dmg_r = (union_px as f32 / total_px as f32).clamp(0.0, 1.0);
+                        (dmg_r, mv_r, union_px > 0)
                     } else {
-                        0.25
+                        (0.25, mv_r, true)
                     }
                 } else {
-                    0.25
+                    (0.25, 0.0, info.AccumulatedFrames > 0)
                 };
                 self.last_damage_ratio = damage_ratio;
+                self.last_move_ratio = move_ratio;
+                // Stage 2 S2.1: If DWM reported metadata with 0 dirty & 0 move pixels and we already
+                // hold a published desktop frame, treat as static (PointerOnly) to enable idle downclock.
+                if capture_opt && !has_pixel_change && ring.has_published_frame() {
+                    return Ok(DxgiAcquireOutcome::PointerOnly);
+                }
                 let resource = resource.ok_or_else(|| anyhow!("missing desktop resource"))?;
                 let tex: ID3D11Texture2D = resource.cast()?;
+                let cap_us = meta.capture_started.elapsed().as_micros() as u64;
+                meta.cap_delta_10us = qlink_proto::media::us_to_10us(cap_us);
+                if qlink_media::perf_trace::is_enabled() {
+                    let t_done_us = qlink_media::perf_trace::qpc_now_us();
+                    let t_cap_qpc_us = if info.LastPresentTime > 0 {
+                        qlink_media::perf_trace::qpc_ticks_to_us(info.LastPresentTime)
+                    } else {
+                        t_done_us.saturating_sub(cap_us)
+                    };
+                    let damage_bps = (damage_ratio.clamp(0.0, 1.0) * 10_000.0) as u32;
+                    qlink_media::perf_trace::record_stage(
+                        qlink_media::perf_trace::ROLE_HOST,
+                        qlink_media::perf_trace::PerfEventKind::Capture,
+                        0,
+                        t_done_us,
+                        t_cap_qpc_us,
+                        cap_us.min(u32::MAX as u64) as u32,
+                        damage_bps,
+                        0,
+                        0,
+                        0,
+                        u16::from(meta.extra_flags),
+                        1,
+                    );
+                }
                 ring.publish_with_hdr_fallback(&tex, hdr_converter, 240.0, meta)?;
                 Ok(DxgiAcquireOutcome::Updated)
             })();
@@ -845,7 +927,7 @@ impl WgcCapturer {
         timeout_ms: u32,
         ring: &qlink_win_codec::vram_ring::VramInputRing,
         hdr_converter: &qlink_win_codec::gpu_convert::GpuConverter,
-        meta: qlink_win_codec::vram_ring::CapturedSlotMeta,
+        mut meta: qlink_win_codec::vram_ring::CapturedSlotMeta,
     ) -> Result<DxgiAcquireOutcome> {
         use windows::core::Interface;
         use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
@@ -873,6 +955,25 @@ impl WgcCapturer {
                 .GetInterface()
                 .map_err(|e| anyhow!("WGC GetInterface<ID3D11Texture2D> failed: {e}"))?
         };
+        let cap_us = meta.capture_started.elapsed().as_micros() as u64;
+        meta.cap_delta_10us = qlink_proto::media::us_to_10us(cap_us);
+        if qlink_media::perf_trace::is_enabled() {
+            let t_done_us = qlink_media::perf_trace::qpc_now_us();
+            qlink_media::perf_trace::record_stage(
+                qlink_media::perf_trace::ROLE_HOST,
+                qlink_media::perf_trace::PerfEventKind::Capture,
+                0,
+                t_done_us,
+                t_done_us.saturating_sub(cap_us),
+                cap_us.min(u32::MAX as u64) as u32,
+                0,
+                0,
+                0,
+                0,
+                u16::from(meta.extra_flags),
+                2,
+            );
+        }
         ring.publish_with_hdr_fallback(&tex, hdr_converter, 240.0, meta)?;
         Ok(DxgiAcquireOutcome::Updated)
     }

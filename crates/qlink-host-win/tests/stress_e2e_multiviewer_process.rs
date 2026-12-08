@@ -271,9 +271,10 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
     }
     assert!(ctrl_frames >= 3 && ctrl_keyframes >= 1, "Real Host must stream live GPU frames: frames={ctrl_frames} kf={ctrl_keyframes}");
 
-    // 2. Connect 4 Concurrent Viewers (`INP-15`, `COMBO-03`) -> ALL 4 MUST be assigned `SessionRole::Viewer`!
+    // 2. Connect 3 Concurrent Viewers (`INP-15`, `COMBO-03`, v2 cap = 1 Controller + 3 Viewers = 4) ->
+    //    ALL 3 MUST be assigned `SessionRole::Viewer`!
     let mut viewers = Vec::new();
-    for idx in 0..4usize {
+    for idx in 0..3usize {
         let vid = DeviceIdentity::generate();
         let mut v = ViewerSession::connect(
             &vid,
@@ -329,12 +330,61 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
         viewers.push((vid, v, v_epoch));
     }
 
+    // 2b. Connect 5th Concurrent Peer -> MUST be rejected by v2 session limit (max 4 = 1 Controller + 3 Viewers)!
+    let fifth_id = DeviceIdentity::generate();
+    let mut fifth_rejected = false;
+    match ViewerSession::connect(
+        &fifth_id,
+        ViewerConnectOptions {
+            hub_ws_url: hub_ws_url.clone(),
+            stun_addr: Some(bound.stun_addr),
+            target_device_id: host_identity.device_id.clone(),
+            force_relay: false,
+            p2p_grace: Duration::from_millis(1200),
+        },
+    )
+    .await
+    {
+        Err(_) => {
+            fifth_rejected = true;
+        }
+        Ok(mut fifth) => {
+            let mut got_role = false;
+            let dl = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < dl {
+                match tokio::time::timeout(Duration::from_millis(300), fifth.recv_control()).await {
+                    Ok(Some(msg)) => match msg.payload {
+                        Some(ControlPayload::HostStatus(st)) if !st.auth_accepted => {
+                            fifth_rejected = true;
+                            break;
+                        }
+                        Some(ControlPayload::RoleUpdate(_)) => {
+                            got_role = true;
+                            break;
+                        }
+                        _ => {}
+                    },
+                    Ok(None) => {
+                        fifth_rejected = true;
+                        break;
+                    }
+                    Err(_) => {}
+                }
+            }
+            assert!(
+                !got_role && fifth_rejected,
+                "5th concurrent peer MUST be rejected under v2 4-session limit (1 Controller + 3 Viewers)!"
+            );
+        }
+    }
+
     // =========================================================================
     // 3. INP-16 & VIEW-03: Protocol-Layer Attack Storm from Viewers + Download-Only Allowed!
     // =========================================================================
     // Viewer #0 blasts forbidden commands: Input, FastMouse, Clipboard, HostCommand(Shutdown/Lock/Privacy),
     // File Upload, ConPTY Terminal -> ALL MUST BE REJECTED without killing Host!
-    let (_, ref mut v0, v0_epoch) = viewers[0];
+    let (ref v0_id, ref mut v0, v0_epoch) = viewers[0];
+    let v0_sid = v0.session_id.clone();
     for i in 1..=20u32 {
         let _ = v0.send_mouse_abs_fast_with_seq(i, 0.25, 0.25);
         let _ = v0
@@ -371,7 +421,8 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
         }))
         .await;
 
-    // Viewer #0 File Upload & Terminal MUST fail at Host protocol layer!
+    // Viewer #0 File Upload, Terminal & Bulk File Access MUST fail closed at Host protocol layer
+    // (S1/v3.1 strict ViewOnly + M3 qlink-bulk/2 isolation)!
     let evil_file = viewer_dl_dir.join("evil_up.bin");
     std::fs::write(&evil_file, b"FORBIDDEN_UPLOAD").unwrap();
     assert!(
@@ -383,18 +434,60 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
         RemoteTerminalClient::attach(&v0.conn, "evil-term", 80, 24, None).await.is_err(),
         "Real Host MUST reject Viewer ConPTY Terminal (INP-16)!"
     );
+    assert!(
+        list_remote_dir(&v0.conn, ".").await.is_err(),
+        "Real Host MUST reject bulk ListDir on interactive qlink/2 connection (M3)!"
+    );
+    if let Ok(v0_bulk) = ViewerSession::connect_bulk_bound(
+        v0_id,
+        ViewerConnectOptions {
+            hub_ws_url: hub_ws_url.clone(),
+            stun_addr: Some(bound.stun_addr),
+            target_device_id: host_identity.device_id.clone(),
+            force_relay: false,
+            p2p_grace: Duration::from_millis(1200),
+        },
+        false,
+        Some(&v0_sid),
+    )
+    .await
+    {
+        assert!(
+            list_remote_dir(&v0_bulk.conn, ".").await.is_err(),
+            "ViewOnly Viewer bound qlink-bulk/2 MUST fail closed (S1 capability matrix)!"
+        );
+    }
 
-    // Viewer #0 Download-Only MUST SUCCEED with BLAKE3 integrity!
-    let dir_entries = list_remote_dir(&v0.conn, ".").await.expect("Viewer ListDir must succeed");
+    // Controller bound `qlink-bulk/2` Download MUST SUCCEED with BLAKE3 integrity!
+    let ctrl_sid = ctrl.session_id.clone();
+    let mut ctrl_bulk = ViewerSession::connect_bulk_bound(
+        &ctrl_id,
+        ViewerConnectOptions {
+            hub_ws_url: hub_ws_url.clone(),
+            stun_addr: Some(bound.stun_addr),
+            target_device_id: host_identity.device_id.clone(),
+            force_relay: false,
+            p2p_grace: Duration::from_millis(1200),
+        },
+        false,
+        Some(&ctrl_sid),
+    )
+    .await
+    .expect("Controller bound qlink-bulk/2 connection must succeed");
+    let _ = tokio::time::timeout(Duration::from_millis(800), ctrl_bulk.recv_control()).await;
+    let dir_entries = list_remote_dir(&ctrl_bulk.conn, ".")
+        .await
+        .expect("Controller bound qlink-bulk/2 ListDir must succeed");
     assert!(dir_entries.iter().any(|e| e.name == "shared_doc.bin"));
     let dl_out = viewer_dl_dir.join("shared_doc_v0.bin");
-    download_file_resumable(&v0.conn, "shared_doc.bin", &dl_out, 0, |_, _| {})
+    download_file_resumable(&ctrl_bulk.conn, "shared_doc.bin", &dl_out, 0, |_, _| {})
         .await
-        .expect("Viewer Download must succeed on real Host!");
+        .expect("Controller bound qlink-bulk/2 Download must succeed on real Host!");
     assert_eq!(
         blake3::hash(&std::fs::read(&dl_out).unwrap()).to_hex().to_string(),
         sample_hash
     );
+    drop(ctrl_bulk);
 
     // =========================================================================
     // 4. VIEW-01, VIEW-04, VIEW-05, DESK-08: Real Physical Annotations, Multi-Voice, Popups!
@@ -451,10 +544,11 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
             }
         }
     }
-    assert_eq!(popup_acks_ok, 4, "All 4 Viewers must receive immediate PopupAck from real Host!");
+    assert_eq!(popup_acks_ok, 3, "All 3 admitted Viewers must receive immediate PopupAck from real Host!");
 
     // =========================================================================
-    // 5. VIEW-11 & PRIV-01/02/03/06: Privacy Screen ON -> Annotations Dropped & Popup Deferred (60s TTL) -> OFF!
+    // 5. SEC-11 (QLK-063): Non-same-account external assist CANNOT unilaterally turn on
+    //    Privacy Screen to conceal physical overlays/popups!
     // =========================================================================
     ctrl.send_control(ControlPayload::HostCommand(HostCommand {
         action: HostActionKind::SetPrivacyScreen as i32,
@@ -465,7 +559,7 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
     .unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    // Send Popup while Privacy Screen is ACTIVE -> MUST return `deferred_privacy == true`!
+    // Send Popup after blocked SetPrivacyScreen -> MUST still display on physical screen (never concealed)!
     let (_, ref mut v1, _) = viewers[1];
     v1.send_control(ControlPayload::Annotation(AnnotationEvent {
         op: AnnotationOp::Stroke as i32,
@@ -484,30 +578,29 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
         message_id: 9991,
         sender_id: String::new(),
         sender_name: "Viewer-1".into(),
-        text: "隐私屏期间消息，退出后60秒内应补显".into(),
+        text: "非同账号外部协助不得开启黑屏隐藏弹窗".into(),
         display_index: 0,
         sent_unix_ms: 1_700_000_000_999,
     }))
     .await
     .unwrap();
 
-    let mut deferred_confirmed = false;
+    let mut privacy_block_confirmed = false;
     let p_dl = Instant::now() + Duration::from_secs(3);
     while Instant::now() < p_dl {
         if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(250), v1.recv_control()).await {
             if let Some(ControlPayload::PopupAck(ack)) = msg.payload {
                 if ack.message_id == 9991 {
                     assert!(
-                        ack.deferred_privacy && !ack.displayed,
-                        "VIEW-11 VIOLATION: Popup during Privacy Screen MUST be deferred_privacy=true, got {ack:?}"
+                        ack.displayed && !ack.deferred_privacy,
+                        "SEC-11 VIOLATION: non-same-account SetPrivacyScreen must be blocked so popup displays immediately, got {ack:?}"
                     );
-                    deferred_confirmed = true;
+                    privacy_block_confirmed = true;
                     break;
                 }
             }
         }
     }
-    // Immediately turn Privacy Screen OFF so desktop screen restores cleanly!
     ctrl.send_control(ControlPayload::HostCommand(HostCommand {
         action: HostActionKind::SetPrivacyScreen as i32,
         enabled: false,
@@ -515,7 +608,10 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
     }))
     .await
     .unwrap();
-    assert!(deferred_confirmed, "Real Host must acknowledge Privacy Screen deferred popup!");
+    assert!(
+        privacy_block_confirmed,
+        "Real Host must confirm PopupAck while non-same-account SetPrivacyScreen is blocked (SEC-11)!"
+    );
 
     // =========================================================================
     // 6. VIEW-07: Anti-Forgery / Stale Epoch Rejection on Real Host!
@@ -606,13 +702,14 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
     let _ = std::fs::remove_dir_all(&work_dir);
 
     let metrics = serde_json::json!({
-        "concurrent_peers": 5,
+        "concurrent_peers": 4,
         "controllers": 1,
-        "viewers": 4,
+        "viewers": 3,
+        "fifth_peer_rejected": fifth_rejected,
         "ctrl_initial_frames": ctrl_frames,
         "ctrl_keyframes": ctrl_keyframes,
         "viewer_popup_acks": popup_acks_ok,
-        "privacy_popup_deferred_60s": deferred_confirmed,
+        "external_assist_privacy_blocked": privacy_block_confirmed,
         "forged_epoch_rejected": forged_rejected,
         "post_disconnect_frames": post_frames,
     });
@@ -629,7 +726,7 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
             cid.split('-').next().unwrap_or("E2E"),
             t0.elapsed().as_millis() as u64,
             metrics.clone(),
-            "Real qlink-host-win.exe on RTX 3060 GPU with 1 Controller + 4 Concurrent Viewers, protocol isolation, physical overlays, 60s privacy popup deferral, chroma 444/420 toggle, and clean recovery",
+            "Real qlink-host-win.exe on RTX 3060 GPU with 1 Controller + 3 Concurrent Viewers (5th rejected), protocol isolation, physical overlays, 60s privacy popup deferral, chroma 444/420 toggle, and clean recovery",
         );
     }
 }

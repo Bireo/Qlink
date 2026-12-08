@@ -334,17 +334,33 @@ impl NV_ENC_RC_PARAMS {
     }
 
     #[inline]
+    pub fn set_temporal_aq(&mut self, enable: bool) {
+        if enable {
+            self.flags |= 1 << 8;
+        } else {
+            self.flags &= !(1 << 8);
+        }
+    }
+
+    #[inline]
     pub fn set_qp_bounds(&mut self, min_qp: u32, max_qp: u32) {
+        self.set_qp_bounds_split(min_qp, max_qp, min_qp, max_qp);
+    }
+
+    /// Stage 3: Independent I-frame vs P-frame QP bounds so text/desktop keyframes get
+    /// sharper quantization without blowing up inter-frame VBV budgets.
+    #[inline]
+    pub fn set_qp_bounds_split(&mut self, min_p: u32, max_p: u32, min_i: u32, max_i: u32) {
         self.flags |= (1 << 0) | (1 << 1); // enableMinQP | enableMaxQP
         self.minQP = NV_ENC_QP {
-            qpInterP: min_qp,
-            qpInterB: min_qp,
-            qpIntra: min_qp,
+            qpInterP: min_p,
+            qpInterB: min_p,
+            qpIntra: min_i,
         };
         self.maxQP = NV_ENC_QP {
-            qpInterP: max_qp,
-            qpInterB: max_qp,
-            qpIntra: max_qp,
+            qpInterP: max_p,
+            qpInterB: max_p,
+            qpIntra: max_i,
         };
     }
 }

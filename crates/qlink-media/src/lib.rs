@@ -15,6 +15,7 @@ pub mod link_coordinator;
 pub mod metrics;
 pub mod operating_point;
 pub mod pacer;
+pub mod perf_trace;
 pub mod pipeline;
 pub mod sqc;
 pub mod telemetry;

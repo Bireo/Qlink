@@ -167,6 +167,7 @@ function buildHostOpts(p: Prefs, assistCode?: string): HostLaunchOptions {
     download_dir: p.downloadDir || undefined,
     proxy_url: buildSafeProxyUrl(p.proxy),
     auto_headless_vdd: p.autoHeadlessVdd,
+    disable_telemetry: !p.allowAnonymousTelemetry,
   };
 }
 
@@ -186,20 +187,11 @@ export default function App() {
       ? window.matchMedia("(prefers-color-scheme: dark)").matches
       : false
   );
-  const [token, setToken] = useState<string>(() => localStorage.getItem("qlink_token_v3") || "");
-  const [user, setUser] = useState<AccountUser | null>(() => {
-    try {
-      const savedTok = localStorage.getItem("qlink_token_v3") || "";
-      const rawUser = localStorage.getItem("qlink_user_v3");
-      if (!savedTok || !rawUser) return null;
-      const parsed = JSON.parse(rawUser) as AccountUser;
-      return parsed && typeof parsed.id === "string" && typeof parsed.username === "string"
-        ? parsed
-        : null;
-    } catch {
-      return null;
-    }
-  });
+  // M-21: Keep session token strictly in memory + OS DPAPI keystore (never persist plaintext token in localStorage).
+  const [token, setToken] = useState<string>("");
+  const [user, setUser] = useState<AccountUser | null>(null);
+  const devicesPollInFlightRef = useRef<boolean>(false);
+  const incomingPollInFlightRef = useRef<boolean>(false);
   const [authHydrated, setAuthHydrated] = useState(false);
   const [authChecked, setAuthChecked] = useState(false);
   const [bootSplashVisible, setBootSplashVisible] = useState(true);
@@ -658,19 +650,26 @@ export default function App() {
     let cancelled = false;
     async function hydrate() {
       try {
+        // M-21: Migrate/scrub any legacy plaintext token from localStorage.
+        const legacyTok = localStorage.getItem("qlink_token_v3") || "";
+        if (legacyTok) {
+          localStorage.removeItem("qlink_token_v3");
+        }
         const saved = await native.loadAuthSession().catch(() => null);
         if (cancelled) return;
         if (saved && saved.token && saved.user) {
-          const curTok = localStorage.getItem("qlink_token_v3") || "";
-          if (!curTok) {
-            localStorage.setItem("qlink_token_v3", saved.token);
-            localStorage.setItem("qlink_user_v3", JSON.stringify(saved.user));
-            setToken(saved.token);
-            setUser(saved.user);
-          } else if (!user) {
-            localStorage.setItem("qlink_user_v3", JSON.stringify(saved.user));
-            setUser(saved.user);
-          }
+          setToken(saved.token);
+          setUser(saved.user);
+        } else if (legacyTok) {
+          try {
+            const rawUser = localStorage.getItem("qlink_user_v3");
+            const parsed = rawUser ? (JSON.parse(rawUser) as AccountUser) : null;
+            if (parsed && typeof parsed.id === "string") {
+              setToken(legacyTok);
+              setUser(parsed);
+              void native.saveAuthSession(legacyTok, parsed, prefsRef.current.hubHttp).catch(() => {});
+            }
+          } catch {}
         }
       } finally {
         if (!cancelled) setAuthHydrated(true);
@@ -695,7 +694,6 @@ export default function App() {
       try {
         const refreshed = await hubRefreshToken(prefs.hubHttp, activeToken);
         if (cancelled || !refreshed?.token || !refreshed?.user) return;
-        localStorage.setItem("qlink_token_v3", refreshed.token);
         localStorage.setItem("qlink_user_v3", JSON.stringify(refreshed.user));
         void native.saveAuthSession(refreshed.token, refreshed.user, prefs.hubHttp).catch(() => {});
         setUser(refreshed.user);
@@ -789,9 +787,12 @@ export default function App() {
           hostname: localInfo!.hostname,
           os_name: localInfo!.os_name,
           allow_control: prefs.allowHost,
-          wallpaper_b64: localProfile?.wallpaper_b64 || undefined,
+          wallpaper_b64: prefs.shareWallpaper ? localProfile?.wallpaper_b64 || undefined : undefined,
           hardware: hw,
-          installed_apps: localInstalledApps.length > 0 ? localInstalledApps : undefined,
+          installed_apps:
+            prefs.shareInstalledApps && localInstalledApps.length > 0
+              ? localInstalledApps
+              : undefined,
         });
         if (prefs.allowHost && !localInfo!.host_running && active) {
           await native.startHostDaemon(buildHostOpts(prefs, localInfo!.assist_code));
@@ -808,11 +809,23 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [user, token, localInfo?.device_id, prefs.hubHttp, prefs.allowHost, localProfile, localInstalledApps]);
+  }, [
+    user,
+    token,
+    localInfo?.device_id,
+    prefs.hubHttp,
+    prefs.allowHost,
+    prefs.shareWallpaper,
+    prefs.shareInstalledApps,
+    localProfile,
+    localInstalledApps,
+  ]);
 
   const refreshDevices = useCallback(
     async (withSpin = false) => {
       if (!token || !user) return;
+      if (!withSpin && devicesPollInFlightRef.current) return;
+      devicesPollInFlightRef.current = true;
       if (withSpin) setRefreshing(true);
       try {
         const res = await hubListMyDevices(prefs.hubHttp, token);
@@ -829,6 +842,7 @@ export default function App() {
       } catch {
         // silent poll
       } finally {
+        devicesPollInFlightRef.current = false;
         if (withSpin) setTimeout(() => setRefreshing(false), 380);
       }
     },
@@ -911,12 +925,17 @@ export default function App() {
         .catch(() => {});
     }
     const iv = setInterval(() => {
+      if (incomingPollInFlightRef.current) return;
+      incomingPollInFlightRef.current = true;
       void native
         .getIncomingHostSessions()
         .then((list) => {
           if (!disposed) setIncomingHostSessions(list);
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          incomingPollInFlightRef.current = false;
+        });
     }, 2500);
     return () => {
       disposed = true;
@@ -1263,7 +1282,7 @@ export default function App() {
 
   const handleAuthSuccess = useCallback(
     (newToken: string, newUser: AccountUser) => {
-      localStorage.setItem("qlink_token_v3", newToken);
+      localStorage.removeItem("qlink_token_v3");
       localStorage.setItem("qlink_user_v3", JSON.stringify(newUser));
       void native.saveAuthSession(newToken, newUser, prefsRef.current.hubHttp).catch(() => {});
       setToken(newToken);
@@ -1412,6 +1431,7 @@ export default function App() {
         bitrate_kbps: prefs.bitrateKbps,
         auto_quality: prefs.autoQuality,
         quality_intent: prefs.qualityIntent,
+        disable_telemetry: !prefs.allowAnonymousTelemetry,
       });
       const modeLabel = opts?.viewOnly
         ? "观看模式"
@@ -3206,7 +3226,7 @@ export default function App() {
                         .catch(() => {});
                     }
                     if (nextToken) {
-                      localStorage.setItem("qlink_token_v3", nextToken);
+                      localStorage.removeItem("qlink_token_v3");
                       setToken(nextToken);
                     }
                   }}

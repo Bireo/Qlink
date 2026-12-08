@@ -39,6 +39,7 @@ import {
   AccountUser,
   DEFAULT_HUB_HTTP,
   hubChangePassword,
+  hubDeleteAccount,
   hubHealth,
   HubHealth,
   hubLatestUpdate,
@@ -202,6 +203,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [showSessions, setShowSessions] = useState(false);
   const [sessionsList, setSessionsList] = useState<AccountSessionInfo[]>([]);
   const [sessionsBusy, setSessionsBusy] = useState(false);
+  const [confirmDeleteAccount, setConfirmDeleteAccount] = useState(false);
+  const [deleteAccountBusy, setDeleteAccountBusy] = useState(false);
 
   // Keyboard states
   const [recordingLocalOnly, setRecordingLocalOnly] = useState(false);
@@ -1933,6 +1936,73 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
               <div className="set-item">
                 <div className="set-item-left">
+                  <span className="set-icon">
+                    <Shield size={17} />
+                  </span>
+                  <div className="set-meta">
+                    <div className="set-title">同步桌面壁纸缩略图</div>
+                    <div className="set-sub">开启后将本机桌面壁纸缩略图上传至账号设备卡片（默认关闭）</div>
+                  </div>
+                </div>
+                <div className="set-item-right">
+                  <span className="switch-state">{prefs.shareWallpaper ? "开" : "关"}</span>
+                  <button
+                    className={`switch ${prefs.shareWallpaper ? "on" : ""}`}
+                    onClick={() => void onUpdatePrefs({ shareWallpaper: !prefs.shareWallpaper })}
+                    aria-label="同步桌面壁纸缩略图"
+                  />
+                </div>
+              </div>
+
+              <div className="set-item">
+                <div className="set-item-left">
+                  <span className="set-icon">
+                    <Shield size={17} />
+                  </span>
+                  <div className="set-meta">
+                    <div className="set-title">同步已安装桌面应用列表</div>
+                    <div className="set-sub">开启后允许远程快捷启动列表读取本机已安装应用（默认关闭）</div>
+                  </div>
+                </div>
+                <div className="set-item-right">
+                  <span className="switch-state">{prefs.shareInstalledApps ? "开" : "关"}</span>
+                  <button
+                    className={`switch ${prefs.shareInstalledApps ? "on" : ""}`}
+                    onClick={() =>
+                      void onUpdatePrefs({ shareInstalledApps: !prefs.shareInstalledApps })
+                    }
+                    aria-label="同步已安装桌面应用列表"
+                  />
+                </div>
+              </div>
+
+              <div className="set-item">
+                <div className="set-item-left">
+                  <span className="set-icon">
+                    <Activity size={17} />
+                  </span>
+                  <div className="set-meta">
+                    <div className="set-title">匿名连接路由诊断遥测</div>
+                    <div className="set-sub">开启后仅上报脱敏后的 NAT/路由成功率与延迟统计（默认关闭）</div>
+                  </div>
+                </div>
+                <div className="set-item-right">
+                  <span className="switch-state">{prefs.allowAnonymousTelemetry ? "开" : "关"}</span>
+                  <button
+                    className={`switch ${prefs.allowAnonymousTelemetry ? "on" : ""}`}
+                    onClick={() =>
+                      void onUpdatePrefs(
+                        { allowAnonymousTelemetry: !prefs.allowAnonymousTelemetry },
+                        true
+                      )
+                    }
+                    aria-label="匿名连接路由诊断遥测"
+                  />
+                </div>
+              </div>
+
+              <div className="set-item">
+                <div className="set-item-left">
                   <span className="set-icon" style={{ color: "var(--red)" }}>
                     <Shield size={17} />
                   </span>
@@ -1954,6 +2024,55 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 >
                   全部退出
                 </button>
+              </div>
+
+              <div className="set-item">
+                <div className="set-item-left">
+                  <span className="set-icon" style={{ color: "var(--red)" }}>
+                    <Trash2 size={17} />
+                  </span>
+                  <div className="set-meta">
+                    <div className="set-title">永久注销账号</div>
+                    <div className="set-sub">删除账号信息、解绑所有设备并立即吊销全部登录凭证（不可恢复）</div>
+                  </div>
+                </div>
+                {!confirmDeleteAccount ? (
+                  <button
+                    className="btn btn-sm btn-danger"
+                    onClick={() => setConfirmDeleteAccount(true)}
+                  >
+                    注销账号
+                  </button>
+                ) : (
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button
+                      className="btn btn-sm"
+                      disabled={deleteAccountBusy}
+                      onClick={() => setConfirmDeleteAccount(false)}
+                    >
+                      取消
+                    </button>
+                    <button
+                      className="btn btn-sm btn-danger"
+                      disabled={deleteAccountBusy}
+                      onClick={async () => {
+                        setDeleteAccountBusy(true);
+                        try {
+                          await hubDeleteAccount(prefs.hubHttp, token);
+                          onToast("账号已永久注销");
+                          onLoggedOut();
+                        } catch (e: unknown) {
+                          onToast(e instanceof Error ? e.message : "注销失败");
+                          setConfirmDeleteAccount(false);
+                        } finally {
+                          setDeleteAccountBusy(false);
+                        }
+                      }}
+                    >
+                      {deleteAccountBusy ? "注销中..." : "确认永久注销"}
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           </div>

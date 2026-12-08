@@ -358,3 +358,69 @@ async fn mobile_ffi_hello_advertises_h264_only_and_opus_audio() {
     }
     host_task.abort();
 }
+
+#[test]
+fn mobile_ffi_bind_device_pop_verifies_against_hub_verifier() {
+    use std::ffi::{CStr, CString};
+    unsafe {
+        let client = qlink_client_create(std::ptr::null());
+        assert!(!client.is_null());
+
+        let mut id_buf = [0i8; 64];
+        let id_len = qlink_client_device_id(client, id_buf.as_mut_ptr(), id_buf.len());
+        assert!(id_len > 0);
+        let device_id = CStr::from_ptr(id_buf.as_ptr()).to_str().unwrap().to_string();
+
+        let account_id = CString::new("acc-mobile-pop-test").unwrap();
+        let mut pop_buf = [0i8; 512];
+        let pop_len = qlink_client_sign_bind_device_json(
+            client,
+            account_id.as_ptr(),
+            pop_buf.as_mut_ptr(),
+            pop_buf.len(),
+        );
+        assert!(pop_len > 0, "sign_bind_device_json must return positive JSON length");
+        let pop_json = CStr::from_ptr(pop_buf.as_ptr()).to_str().unwrap();
+        let v: serde_json::Value = serde_json::from_str(pop_json).unwrap();
+        let pk_hex = v["public_key_hex"].as_str().unwrap();
+        let ts = v["bind_timestamp"].as_u64().unwrap();
+        let sig_hex = v["bind_signature_hex"].as_str().unwrap();
+
+        let decode_hex = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let pk_bytes = decode_hex(pk_hex);
+        let sig_bytes = decode_hex(sig_hex);
+
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(
+            qlink_net::identity::verify_bind_device_pop(
+                "acc-mobile-pop-test",
+                &device_id,
+                &pk_bytes,
+                ts,
+                &sig_bytes,
+                now_unix,
+            ),
+            "mobile FFI bind PoP must pass Hub Ed25519 verification"
+        );
+
+        // Wrong account_id must fail verification
+        assert!(!qlink_net::identity::verify_bind_device_pop(
+            "acc-other",
+            &device_id,
+            &pk_bytes,
+            ts,
+            &sig_bytes,
+            now_unix,
+        ));
+
+        qlink_client_destroy(client);
+    }
+}

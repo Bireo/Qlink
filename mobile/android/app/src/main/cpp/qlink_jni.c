@@ -1,4 +1,5 @@
 #include <jni.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,46 +55,114 @@ static void clear_exception(JNIEnv *env) {
     }
 }
 
+/* Converts standard UTF-8 (including 4-byte supplementary Emoji >= U+10000) into UTF-16
+ * and creates a Java String via NewString, avoiding ART CheckJNI aborts on NewStringUTF. */
+static jstring new_jstring_from_utf8(JNIEnv *env, const char *utf8) {
+    if (!env) return NULL;
+    if (!utf8 || utf8[0] == '\0') {
+        jstring empty = (*env)->NewString(env, (const jchar *)"", 0);
+        if (!empty) clear_exception(env);
+        return empty;
+    }
+    size_t byte_len = strlen(utf8);
+    if (byte_len > (size_t)(INT_MAX / 2)) {
+        byte_len = (size_t)(INT_MAX / 2);
+    }
+    /* Worst-case UTF-16 code units <= byte_len (ASCII=1:1, 2/3-byte=1 unit, 4-byte=2 units). */
+    jchar stack_buf[512];
+    jchar *u16 = stack_buf;
+    if (byte_len > (sizeof(stack_buf) / sizeof(stack_buf[0]))) {
+        u16 = (jchar *)malloc(byte_len * sizeof(jchar));
+        if (!u16) return NULL;
+    }
+    size_t i = 0;
+    jsize out_len = 0;
+    const unsigned char *s = (const unsigned char *)utf8;
+    while (i < byte_len) {
+        unsigned char b0 = s[i];
+        uint32_t cp = 0xFFFD;
+        if (b0 < 0x80) {
+            cp = b0;
+            i += 1;
+        } else if ((b0 & 0xE0) == 0xC0 && i + 1 < byte_len && (s[i + 1] & 0xC0) == 0x80) {
+            uint32_t v = ((uint32_t)(b0 & 0x1F) << 6) | (uint32_t)(s[i + 1] & 0x3F);
+            cp = (v >= 0x80) ? v : 0xFFFD;
+            i += 2;
+        } else if ((b0 & 0xF0) == 0xE0 && i + 2 < byte_len && (s[i + 1] & 0xC0) == 0x80 && (s[i + 2] & 0xC0) == 0x80) {
+            uint32_t v = ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(s[i + 1] & 0x3F) << 6) | (uint32_t)(s[i + 2] & 0x3F);
+            cp = (v >= 0x800 && !(v >= 0xD800 && v <= 0xDFFF)) ? v : 0xFFFD;
+            i += 3;
+        } else if ((b0 & 0xF8) == 0xF0 && i + 3 < byte_len && (s[i + 1] & 0xC0) == 0x80 && (s[i + 2] & 0xC0) == 0x80 && (s[i + 3] & 0xC0) == 0x80) {
+            uint32_t v = ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(s[i + 1] & 0x3F) << 12) | ((uint32_t)(s[i + 2] & 0x3F) << 6) | (uint32_t)(s[i + 3] & 0x3F);
+            cp = (v >= 0x10000 && v <= 0x10FFFF) ? v : 0xFFFD;
+            i += 4;
+        } else {
+            i += 1;
+        }
+        if (cp <= 0xFFFF) {
+            u16[out_len++] = (jchar)cp;
+        } else {
+            cp -= 0x10000;
+            u16[out_len++] = (jchar)(0xD800 + (cp >> 10));
+            u16[out_len++] = (jchar)(0xDC00 + (cp & 0x3FF));
+        }
+    }
+    jstring res = (*env)->NewString(env, u16, out_len);
+    if (!res) {
+        clear_exception(env);
+    }
+    if (u16 != stack_buf) {
+        free(u16);
+    }
+    return res;
+}
+
 static void c_on_state(void *ud, int32_t code, const char *route, const char *detail) {
     AndroidCallbackCtx *ctx = (AndroidCallbackCtx *)ud;
     if (!ctx || !ctx->listener_global || !ctx->on_state_mid) return;
     JNIEnv *env = attach_env_cached(ctx->vm);
     if (!env) return;
-    jstring jroute = (*env)->NewStringUTF(env, route ? route : "");
-    jstring jdetail = (*env)->NewStringUTF(env, detail ? detail : "");
-    (*env)->CallVoidMethod(env, ctx->listener_global, ctx->on_state_mid, code, jroute, jdetail);
-    clear_exception(env);
+    jstring jroute = new_jstring_from_utf8(env, route ? route : "");
+    jstring jdetail = new_jstring_from_utf8(env, detail ? detail : "");
+    if (jroute && jdetail) {
+        (*env)->CallVoidMethod(env, ctx->listener_global, ctx->on_state_mid, code, jroute, jdetail);
+        clear_exception(env);
+    }
     if (jroute) (*env)->DeleteLocalRef(env, jroute);
     if (jdetail) (*env)->DeleteLocalRef(env, jdetail);
 }
 
 static void c_on_video(void *ud, uint8_t codec, bool kf, uint32_t fid, uint32_t ts, const uint8_t *data, size_t len) {
     AndroidCallbackCtx *ctx = (AndroidCallbackCtx *)ud;
-    if (!ctx || !ctx->listener_global || !ctx->on_video_mid || !data || len == 0) return;
+    if (!ctx || !ctx->listener_global || !ctx->on_video_mid || !data || len == 0 || len > (size_t)INT_MAX) return;
     JNIEnv *env = attach_env_cached(ctx->vm);
     if (!env) return;
     jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
-    if (arr) {
-        (*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte *)data);
-        (*env)->CallVoidMethod(env, ctx->listener_global, ctx->on_video_mid,
-            (jint)codec, (jboolean)kf, (jint)fid, (jint)ts, arr);
+    if (!arr) {
         clear_exception(env);
-        (*env)->DeleteLocalRef(env, arr);
+        return;
     }
+    (*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte *)data);
+    (*env)->CallVoidMethod(env, ctx->listener_global, ctx->on_video_mid,
+        (jint)codec, (jboolean)kf, (jint)fid, (jint)ts, arr);
+    clear_exception(env);
+    (*env)->DeleteLocalRef(env, arr);
 }
 
 static void c_on_audio(void *ud, uint32_t sr, uint16_t ch, const int16_t *pcm, size_t count) {
     AndroidCallbackCtx *ctx = (AndroidCallbackCtx *)ud;
-    if (!ctx || !ctx->listener_global || !ctx->on_audio_mid || !pcm || count == 0) return;
+    if (!ctx || !ctx->listener_global || !ctx->on_audio_mid || !pcm || count == 0 || count > (size_t)INT_MAX) return;
     JNIEnv *env = attach_env_cached(ctx->vm);
     if (!env) return;
     jshortArray arr = (*env)->NewShortArray(env, (jsize)count);
-    if (arr) {
-        (*env)->SetShortArrayRegion(env, arr, 0, (jsize)count, (const jshort *)pcm);
-        (*env)->CallVoidMethod(env, ctx->listener_global, ctx->on_audio_mid, (jint)sr, (jint)ch, arr);
+    if (!arr) {
         clear_exception(env);
-        (*env)->DeleteLocalRef(env, arr);
+        return;
     }
+    (*env)->SetShortArrayRegion(env, arr, 0, (jsize)count, (const jshort *)pcm);
+    (*env)->CallVoidMethod(env, ctx->listener_global, ctx->on_audio_mid, (jint)sr, (jint)ch, arr);
+    clear_exception(env);
+    (*env)->DeleteLocalRef(env, arr);
 }
 
 static void c_on_telemetry(void *ud, float rtt, float fps, float kbps, uint32_t fec, int32_t route) {
@@ -110,7 +179,7 @@ static void c_on_event_json(void *ud, const char *json) {
     if (!ctx || !ctx->listener_global || !ctx->on_event_json_mid || !json) return;
     JNIEnv *env = attach_env_cached(ctx->vm);
     if (!env) return;
-    jstring jjson = (*env)->NewStringUTF(env, json);
+    jstring jjson = new_jstring_from_utf8(env, json);
     if (jjson) {
         (*env)->CallVoidMethod(env, ctx->listener_global, ctx->on_event_json_mid, jjson);
         clear_exception(env);
@@ -132,7 +201,33 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeDeviceId(JNIEnv
     if (handle != 0) {
         qlink_client_device_id((const QlinkClient *)(uintptr_t)handle, buf, sizeof(buf));
     }
-    return (*env)->NewStringUTF(env, buf);
+    return new_jstring_from_utf8(env, buf);
+}
+
+JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeSignBindDeviceJson(
+    JNIEnv *env, jobject thiz, jlong handle, jstring jAccountId
+) {
+    (void)thiz;
+    if (!handle || !jAccountId) return new_jstring_from_utf8(env, "");
+    const char *account_id = (*env)->GetStringUTFChars(env, jAccountId, NULL);
+    if (!account_id) {
+        clear_exception(env);
+        return new_jstring_from_utf8(env, "");
+    }
+    char buf[512] = {0};
+    int32_t n = qlink_client_sign_bind_device_json(
+        (const QlinkClient *)(uintptr_t)handle, account_id, buf, sizeof(buf)
+    );
+    (*env)->ReleaseStringUTFChars(env, jAccountId, account_id);
+    return new_jstring_from_utf8(env, n > 0 ? buf : "");
+}
+
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeNotifyNetworkChanged(
+    JNIEnv *env, jclass cls
+) {
+    (void)env;
+    (void)cls;
+    qlink_client_notify_network_changed();
 }
 
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSetAssistCode(JNIEnv *env, jobject thiz, jlong handle, jstring jCode) {
@@ -159,6 +254,15 @@ JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeSubmitAssistCode(J
     return rc;
 }
 
+static void destroy_callback_ctx(JNIEnv *env, AndroidCallbackCtx *ctx) {
+    if (!ctx) return;
+    if (ctx->listener_global && env) {
+        (*env)->DeleteGlobalRef(env, ctx->listener_global);
+        ctx->listener_global = NULL;
+    }
+    free(ctx);
+}
+
 JNIEXPORT jlong JNICALL Java_io_qlink_viewer_QlinkNative_nativeConnect(
     JNIEnv *env, jobject thiz, jlong handle, jstring hubUrl, jstring targetId, jstring stunAddr, jboolean forceRelay, jboolean relayAssist, jobject listener
 ) {
@@ -166,9 +270,23 @@ JNIEXPORT jlong JNICALL Java_io_qlink_viewer_QlinkNative_nativeConnect(
     if (handle == 0 || !hubUrl || !targetId || !listener) return 0;
     AndroidCallbackCtx *ctx = (AndroidCallbackCtx *)calloc(1, sizeof(AndroidCallbackCtx));
     if (!ctx) return 0;
-    (*env)->GetJavaVM(env, &ctx->vm);
+    if ((*env)->GetJavaVM(env, &ctx->vm) != JNI_OK || !ctx->vm) {
+        destroy_callback_ctx(env, ctx);
+        clear_exception(env);
+        return 0;
+    }
     ctx->listener_global = (*env)->NewGlobalRef(env, listener);
+    if (!ctx->listener_global) {
+        destroy_callback_ctx(env, ctx);
+        clear_exception(env);
+        return 0;
+    }
     jclass cls = (*env)->GetObjectClass(env, listener);
+    if (!cls) {
+        destroy_callback_ctx(env, ctx);
+        clear_exception(env);
+        return 0;
+    }
     ctx->on_state_mid = (*env)->GetMethodID(env, cls, "onState", "(ILjava/lang/String;Ljava/lang/String;)V");
     ctx->on_video_mid = (*env)->GetMethodID(env, cls, "onVideoFrame", "(IZII[B)V");
     ctx->on_audio_mid = (*env)->GetMethodID(env, cls, "onAudioPcm", "(II[S)V");
@@ -180,14 +298,32 @@ JNIEXPORT jlong JNICALL Java_io_qlink_viewer_QlinkNative_nativeConnect(
     const char *c_hub = (*env)->GetStringUTFChars(env, hubUrl, NULL);
     const char *c_target = (*env)->GetStringUTFChars(env, targetId, NULL);
     const char *c_stun = stunAddr ? (*env)->GetStringUTFChars(env, stunAddr, NULL) : NULL;
+    if (!c_hub || !c_target || (stunAddr && !c_stun)) {
+        if (c_hub) (*env)->ReleaseStringUTFChars(env, hubUrl, c_hub);
+        if (c_target) (*env)->ReleaseStringUTFChars(env, targetId, c_target);
+        if (c_stun) (*env)->ReleaseStringUTFChars(env, stunAddr, c_stun);
+        destroy_callback_ctx(env, ctx);
+        clear_exception(env);
+        return 0;
+    }
 
-    qlink_client_set_event_callback((QlinkClient *)(uintptr_t)handle, ctx, c_on_event_json);
+    QlinkClient *client = (QlinkClient *)(uintptr_t)handle;
+    qlink_client_set_event_callback(client, ctx, c_on_event_json);
     QlinkCallbacks cbs = { ctx, c_on_state, c_on_video, c_on_audio, c_on_telemetry };
-    qlink_client_connect_ex((QlinkClient *)(uintptr_t)handle, c_hub, c_target, c_stun, forceRelay == JNI_TRUE, relayAssist == JNI_TRUE, cbs);
+    int32_t rc = qlink_client_connect_ex(
+        client, c_hub, c_target, c_stun, forceRelay == JNI_TRUE, relayAssist == JNI_TRUE, cbs
+    );
 
     (*env)->ReleaseStringUTFChars(env, hubUrl, c_hub);
     (*env)->ReleaseStringUTFChars(env, targetId, c_target);
     if (c_stun) (*env)->ReleaseStringUTFChars(env, stunAddr, c_stun);
+
+    // Stage 6 (QLK-053): If connect_ex fails, clear event_cb and release ctx + GlobalRef immediately!
+    if (rc != 0) {
+        qlink_client_set_event_callback(client, NULL, NULL);
+        destroy_callback_ctx(env, ctx);
+        return 0;
+    }
     return (jlong)(uintptr_t)ctx;
 }
 
@@ -425,13 +561,13 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileList(
             (QlinkClient *)(uintptr_t)h, hub, target, path, forceRelay == JNI_TRUE, buf, cap
         );
         if (rc >= 0) {
-            result = (*env)->NewStringUTF(env, buf);
+            result = new_jstring_from_utf8(env, buf);
         } else {
             char escaped[896];
             json_escape_string(buf[0] ? buf : "list failed", escaped, sizeof(escaped));
             char err[1024];
             snprintf(err, sizeof(err), "{\"error\":\"%s\"}", escaped);
-            result = (*env)->NewStringUTF(env, err);
+            result = new_jstring_from_utf8(env, err);
         }
         free(buf);
     } else {
@@ -502,10 +638,7 @@ JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeDisconnect(JNIEnv 
     }
     if (ctxPtr != 0) {
         AndroidCallbackCtx *ctx = (AndroidCallbackCtx *)(uintptr_t)ctxPtr;
-        if (ctx->listener_global) {
-            (*env)->DeleteGlobalRef(env, ctx->listener_global);
-        }
-        free(ctx);
+        destroy_callback_ctx(env, ctx);
     }
 }
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeDestroy(JNIEnv *e, jobject t, jlong h) {
@@ -573,7 +706,7 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativePollDiagEvents(
     int32_t n = qlink_client_poll_diag_events(
         (QlinkClient *)(uintptr_t)h, (uint64_t)(sinceSeq < 0 ? 0 : sinceSeq), buf, cap
     );
-    jstring res = (*env)->NewStringUTF(env, n > 0 ? buf : "{}");
+    jstring res = new_jstring_from_utf8(env, n > 0 ? buf : "{}");
     free(buf);
     return res;
 }
@@ -622,7 +755,7 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeAutoTestStatus(
     char *buf = (char *)calloc(1, cap);
     if (!buf) return (*env)->NewStringUTF(env, "{}");
     int32_t n = qlink_client_auto_test_status((QlinkClient *)(uintptr_t)h, buf, cap);
-    jstring res = (*env)->NewStringUTF(env, n > 0 ? buf : "{}");
+    jstring res = new_jstring_from_utf8(env, n > 0 ? buf : "{}");
     free(buf);
     return res;
 }

@@ -217,6 +217,24 @@ pub fn ensure_hevc_idr_has_param_sets(
     (bytes, is_kf)
 }
 
+/// Stage 3 content hint propagated from Host `ContentProbe` to hardware/software encoders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderContentHint {
+    Static = 0,
+    OfficeText = 1,
+    Motion = 2,
+}
+
+impl EncoderContentHint {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Static,
+            2 => Self::Motion,
+            _ => Self::OfficeText,
+        }
+    }
+}
+
 /// Unified hardware/software video encoder abstraction (Phase 3A MF H.264/HEVC/AV1 + Phase 3B Native NVENC).
 pub trait VideoEncoder: Send {
     fn codec(&self) -> VideoCodecKind;
@@ -262,6 +280,10 @@ pub trait VideoEncoder: Send {
         let _ = (min_qp, max_qp, fps, tight_vbv);
         self.set_bitrate_kbps(bitrate_kbps)
     }
+
+    /// Stage 3: Propagates live content class (`Static / OfficeText / Motion`) so encoders
+    /// prioritize I-frame/spatial edge clarity for text and temporal fluidity for video/scrolling.
+    fn set_content_hint(&self, _hint: EncoderContentHint) {}
     fn encode_d3d11_texture(
         &mut self,
         nv12_tex: &ID3D11Texture2D,
@@ -515,6 +537,19 @@ pub fn should_enable_intra_refresh(
 /// 2. On ANY error (non-NVIDIA GPU, Optimus iGPU, missing DLL, session limit, AV1), falls back in
 ///    **0ms** to Phase 3A Windows Media Foundation (`AV1 -> HEVC -> H.264`)!
 #[allow(clippy::too_many_arguments)]
+/// Stage 1 test-only encoder vendor selector (`QLINK_PERF_FORCE_VENDOR=nvenc|amf|qsv|sw`).
+/// Unset in production -> returns `None` with zero behavior change.
+pub(crate) fn perf_forced_encoder_vendor() -> Option<&'static str> {
+    let raw = std::env::var("QLINK_PERF_FORCE_VENDOR").ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "nvenc" | "nvidia" => Some("nvidia"),
+        "amf" | "amd" | "radeon" => Some("amd"),
+        "qsv" | "intel" => Some("intel"),
+        "sw" | "software" | "cpu" => Some("sw"),
+        _ => None,
+    }
+}
+
 pub fn open_best_video_encoder_phase3b(
     preferred: VideoCodecKind,
     width: u32,
@@ -528,8 +563,26 @@ pub fn open_best_video_encoder_phase3b(
     enable_intra_refresh: bool,
     full_range_bt709: bool,
 ) -> Result<(Box<dyn VideoEncoder>, u32)> {
+    let forced_vendor = perf_forced_encoder_vendor();
+    let effective_prefer_hw = if forced_vendor == Some("sw") {
+        false
+    } else {
+        prefer_hardware
+    };
+    let effective_allow_sw = if forced_vendor == Some("sw") {
+        true
+    } else if matches!(forced_vendor, Some("nvidia" | "amd" | "intel")) {
+        false
+    } else {
+        allow_sw_fallback
+    };
+    let allow_native_nvenc = matches!(forced_vendor, None | Some("nvidia"));
+
     // 1. Isolated Native NVENC attempt (NVIDIA D3D11 adapter only — R13 Optimus guard!)
-    if prefer_hardware && matches!(preferred, VideoCodecKind::Hevc | VideoCodecKind::H264) {
+    if effective_prefer_hw
+        && allow_native_nvenc
+        && matches!(preferred, VideoCodecKind::Hevc | VideoCodecKind::H264)
+    {
         if let Some(dev) = shared_d3d11 {
             if crate::nvenc::is_nvidia_d3d11_device(dev) {
                 let chroma = if enable_hevc_444 && preferred == VideoCodecKind::Hevc {
@@ -598,14 +651,14 @@ pub fn open_best_video_encoder_phase3b(
     let mut last_err = anyhow::anyhow!("no suitable video encoder found");
     for &codec in chain {
         for &candidate_fps in &fps_ladder {
-            let sw_ok = allow_sw_fallback && codec == VideoCodecKind::H264;
+            let sw_ok = effective_allow_sw && codec == VideoCodecKind::H264;
             match MfH264Encoder::new_for_codec_opts(
                 codec,
                 width,
                 height,
                 candidate_fps,
                 bitrate_kbps,
-                prefer_hardware,
+                effective_prefer_hw,
                 shared_d3d11,
                 sw_ok,
             ) {

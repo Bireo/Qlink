@@ -17,6 +17,8 @@ pub struct SfxMeta {
     pub version: String,
     pub app_uncompressed_bytes: u64,
     pub app_sha256: String,
+    #[serde(default)]
+    pub boot_sha256: String,
     pub is_uninstaller: bool,
 }
 
@@ -251,6 +253,7 @@ pub fn write_uninstaller_from_setup(
         version: meta.version,
         app_uncompressed_bytes: 0,
         app_sha256: String::new(),
+        boot_sha256: meta.boot_sha256,
         is_uninstaller: true,
     };
     let meta_bytes =

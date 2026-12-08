@@ -431,6 +431,10 @@ pub struct HostStatus {
     /// True when Solo Virtual Display (Hardware Privacy Mode) is currently active on the Host.
     #[prost(bool, tag = "29")]
     pub vdd_solo_active: bool,
+    /// Stage 3: Explicit user-perceivable weak-net quality degradation policy notice
+    /// (empty when running at full requested resolution & FPS).
+    #[prost(string, tag = "30")]
+    pub degradation_notice: String,
 }
 
 /// Authoritative per-session role enforced at the Host protocol layer (`INP-15`, `INP-16`, `VIEW-01..12`).

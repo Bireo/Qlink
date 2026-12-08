@@ -440,16 +440,31 @@ object HubAccountClient {
         request(hubHttp, "POST", "/api/auth/qr/cancel", JSONObject().put("qr_id", cleanId), token)
     }
 
-    suspend fun bindDevice(hubHttp: String, token: String, deviceId: String, hostname: String) {
+    suspend fun bindDevice(
+        hubHttp: String,
+        token: String,
+        deviceId: String,
+        hostname: String,
+        popJson: String? = null,
+    ) {
+        val body = JSONObject()
+            .put("device_id", deviceId)
+            .put("hostname", hostname)
+            .put("os_name", "android")
+            .put("allow_control", false)
+        if (!popJson.isNullOrBlank()) {
+            runCatching {
+                val pop = JSONObject(popJson)
+                pop.optString("public_key_hex").takeIf { it.isNotBlank() }?.let { body.put("public_key_hex", it) }
+                if (pop.has("bind_timestamp")) body.put("bind_timestamp", pop.optLong("bind_timestamp"))
+                pop.optString("bind_signature_hex").takeIf { it.isNotBlank() }?.let { body.put("bind_signature_hex", it) }
+            }
+        }
         request(
             hubHttp,
             "POST",
             "/api/devices/bind",
-            JSONObject()
-                .put("device_id", deviceId)
-                .put("hostname", hostname)
-                .put("os_name", "android")
-                .put("allow_control", false),
+            body,
             token,
         )
     }

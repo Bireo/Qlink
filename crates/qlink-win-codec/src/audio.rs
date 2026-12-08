@@ -58,7 +58,8 @@ mod wasapi {
     use std::cell::RefCell;
     use windows::Win32::Media::Audio::*;
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_MULTITHREADED,
     };
 
     const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
@@ -794,11 +795,12 @@ mod wasapi {
     /// and guarantees automatic restoration to its exact original state on `Drop`.
     /// Tracks dynamic default-device switches (e.g. headphones plugged in after Host start).
     pub struct LocalSpeakerMuteGuard {
-        endpoint: windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume,
+        endpoint: Option<windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume>,
         device_id: String,
         original_muted: bool,
         currently_muted: bool,
         restore_on_drop: bool,
+        com_initialized: bool,
     }
 
     impl LocalSpeakerMuteGuard {
@@ -816,15 +818,33 @@ mod wasapi {
 
         pub fn acquire(initial_mute: bool) -> Result<Self> {
             unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                let (endpoint, device_id) = Self::open_default_endpoint()?;
-                let original_muted = endpoint.GetMute()?.as_bool();
+                let com_initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+                let (endpoint, device_id) = match Self::open_default_endpoint() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if com_initialized {
+                            CoUninitialize();
+                        }
+                        return Err(e);
+                    }
+                };
+                let original_muted = match endpoint.GetMute() {
+                    Ok(b) => b.as_bool(),
+                    Err(e) => {
+                        drop(endpoint);
+                        if com_initialized {
+                            CoUninitialize();
+                        }
+                        return Err(e.into());
+                    }
+                };
                 let mut guard = Self {
-                    endpoint,
+                    endpoint: Some(endpoint),
                     device_id,
                     original_muted,
                     currently_muted: original_muted,
                     restore_on_drop: true,
+                    com_initialized,
                 };
                 if initial_mute {
                     guard.set_muted(true)?;
@@ -839,14 +859,18 @@ mod wasapi {
                 if let Ok((cur_ep, cur_id)) = Self::open_default_endpoint() {
                     if cur_id != self.device_id {
                         if self.currently_muted {
-                            let _ = self.endpoint.SetMute(self.original_muted, std::ptr::null());
+                            if let Some(ref ep) = self.endpoint {
+                                let _ = ep.SetMute(self.original_muted, std::ptr::null());
+                            }
                         }
                         self.original_muted = cur_ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
-                        self.endpoint = cur_ep;
+                        self.endpoint = Some(cur_ep);
                         self.device_id = cur_id;
                     }
                 }
-                self.endpoint.SetMute(mute, std::ptr::null())?;
+                if let Some(ref ep) = self.endpoint {
+                    ep.SetMute(mute, std::ptr::null())?;
+                }
                 self.currently_muted = mute;
                 Ok(())
             }
@@ -863,9 +887,16 @@ mod wasapi {
 
     impl Drop for LocalSpeakerMuteGuard {
         fn drop(&mut self) {
-            if self.restore_on_drop {
-                unsafe {
-                    let _ = self.endpoint.SetMute(self.original_muted, std::ptr::null());
+            unsafe {
+                if self.restore_on_drop {
+                    if let Some(ref ep) = self.endpoint {
+                        let _ = ep.SetMute(self.original_muted, std::ptr::null());
+                    }
+                }
+                // Drop COM interface pointer BEFORE CoUninitialize to prevent apartment/handle leaks!
+                self.endpoint = None;
+                if self.com_initialized {
+                    CoUninitialize();
                 }
             }
         }

@@ -65,6 +65,140 @@ struct StoredIdentity {
     device_id: String,
 }
 
+/// SEC-08: Checks whether the current Windows process holds an elevated Administrator/SYSTEM token.
+pub fn is_process_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        #[repr(C)]
+        struct TokenElevation {
+            token_is_elevated: u32,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn CloseHandle(h: *mut c_void) -> i32;
+        }
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn OpenProcessToken(proc_h: *mut c_void, access: u32, tok: *mut *mut c_void) -> i32;
+            fn GetTokenInformation(
+                tok: *mut c_void,
+                class: u32,
+                info: *mut c_void,
+                len: u32,
+                ret_len: *mut u32,
+            ) -> i32;
+        }
+        const TOKEN_QUERY: u32 = 0x0008;
+        const TOKEN_ELEVATION_CLASS: u32 = 20;
+        let mut tok: *mut c_void = std::ptr::null_mut();
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) };
+        if ok == 0 || tok.is_null() {
+            return false;
+        }
+        let mut elev = TokenElevation {
+            token_is_elevated: 0,
+        };
+        let mut ret_len = 0u32;
+        let info_ok = unsafe {
+            GetTokenInformation(
+                tok,
+                TOKEN_ELEVATION_CLASS,
+                (&mut elev as *mut TokenElevation).cast(),
+                std::mem::size_of::<TokenElevation>() as u32,
+                &mut ret_len,
+            )
+        };
+        unsafe {
+            CloseHandle(tok);
+        }
+        info_ok != 0 && elev.token_is_elevated != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// SEC-08 / SEC-09: Applies strict Windows DACL (`SYSTEM` + `Administrators` only when elevated,
+/// stripping inherited `Users` write/read access) so low-privileged local malware cannot read
+/// `host-identity.json` / `assist-code.txt` or tamper with rollback/update staging files.
+pub fn harden_windows_private_path(path: &Path, is_dir: bool) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if !is_process_elevated() {
+            return;
+        }
+        // Safety guard: never strip ACL inheritance on shared OS directories such as %TEMP%.
+        if is_dir {
+            let lower = path.to_string_lossy().to_ascii_lowercase();
+            let is_qlink_owned = lower.contains("\\qlink")
+                || lower.contains("/qlink")
+                || lower.contains("qlinkupdates");
+            if !is_qlink_owned || path == std::env::temp_dir() {
+                return;
+            }
+        }
+        let sys_grant = if is_dir {
+            "*S-1-5-18:(OI)(CI)F"
+        } else {
+            "*S-1-5-18:F"
+        };
+        let adm_grant = if is_dir {
+            "*S-1-5-32-544:(OI)(CI)F"
+        } else {
+            "*S-1-5-32-544:F"
+        };
+        let _ = std::process::Command::new("icacls")
+            .creation_flags(CREATE_NO_WINDOW)
+            .arg(path)
+            .args([
+                "/inheritance:r",
+                "/grant:r",
+                sys_grant,
+                "/grant:r",
+                adm_grant,
+                "/Q",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, is_dir);
+    }
+}
+
+/// SEC-08 / SEC-09: Returns an ACL-hardened `%ProgramData%\Qlink\secure\<subdir>` directory when
+/// running elevated on Windows; returns `None` when non-elevated or non-Windows.
+pub fn elevated_secure_program_data_dir(subdir: &str) -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        if !is_process_elevated() {
+            return None;
+        }
+        let pd = std::env::var_os("ProgramData")?;
+        let dir = std::path::PathBuf::from(pd)
+            .join("Qlink")
+            .join("secure")
+            .join(subdir);
+        if std::fs::create_dir_all(&dir).is_ok() {
+            harden_windows_private_path(&dir, true);
+            return Some(dir);
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = subdir;
+        None
+    }
+}
+
 impl DeviceIdentity {
     pub fn generate() -> Self {
         let signing_key = SigningKey::generate(&mut OsRng);
@@ -86,6 +220,10 @@ impl DeviceIdentity {
                 .map_err(|_| anyhow!("invalid Ed25519 secret key length"))?;
             let signing_key = SigningKey::from_bytes(&arr);
             let device_id = derive_device_id(signing_key.verifying_key().as_bytes());
+            if let Some(parent) = path.parent() {
+                harden_windows_private_path(parent, true);
+            }
+            harden_windows_private_path(path, false);
             return Ok(Self {
                 signing_key,
                 device_id,
@@ -95,12 +233,14 @@ impl DeviceIdentity {
         let id = Self::generate();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
+            harden_windows_private_path(parent, true);
         }
         let stored = StoredIdentity {
             secret_key_hex: hex::encode(id.signing_key.to_bytes()),
             device_id: id.device_id.clone(),
         };
         std::fs::write(path, serde_json::to_string_pretty(&stored)?)?;
+        harden_windows_private_path(path, false);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -406,18 +546,118 @@ pub fn verify_signed_update_manifest(
     verify_ed25519(root_pubkey_32, msg.as_bytes(), &sig_bytes)
 }
 
-/// Extracts the 32-byte raw Ed25519 public key from a DER X.509 certificate by finding the
-/// RFC 8410 Ed25519 SubjectPublicKeyInfo header (`30 2a 30 05 06 03 2b 65 70 03 21 00` + 32 bytes).
+/// Canonical message signed by a device's Ed25519 private key to prove possession (PoP)
+/// before binding `device_id` to an owner account (`SEC-03`).
+pub fn canonical_bind_device_message(account_id: &str, device_id: &str, timestamp_unix: u64) -> String {
+    format!(
+        "QLINK-BIND-V1\n{}\n{}\n{}",
+        account_id.trim(),
+        device_id.trim(),
+        timestamp_unix
+    )
+}
+
+/// Verifies a device's Ed25519 Proof-of-Possession (PoP) signature for `/api/devices/bind`.
+pub fn verify_bind_device_pop(
+    account_id: &str,
+    device_id: &str,
+    pubkey_bytes: &[u8],
+    timestamp_unix: u64,
+    signature_bytes: &[u8],
+    now_unix: u64,
+) -> bool {
+    if pubkey_bytes.len() != 32 || signature_bytes.len() != 64 {
+        return false;
+    }
+    if now_unix.abs_diff(timestamp_unix) > 300 {
+        return false;
+    }
+    if derive_device_id(pubkey_bytes) != device_id.trim() {
+        return false;
+    }
+    let msg = canonical_bind_device_message(account_id, device_id, timestamp_unix);
+    verify_ed25519(pubkey_bytes, msg.as_bytes(), signature_bytes)
+}
+
+/// Minimal strict ASN.1 DER TLV reader returning `(tag, full_tlv, value_bytes, remaining)`.
+/// Rejects indefinite lengths, non-minimal lengths, and out-of-bounds slices.
+fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
+    let &tag = input.first()?;
+    let &len_byte = input.get(1)?;
+    let (hdr_len, val_len) = if (len_byte & 0x80) == 0 {
+        (2usize, len_byte as usize)
+    } else {
+        let num_octets = (len_byte & 0x7f) as usize;
+        // Reject indefinite length (0) and lengths exceeding 4 octets
+        if num_octets == 0 || num_octets > 4 {
+            return None;
+        }
+        let len_octets = input.get(2..2 + num_octets)?;
+        // Enforce minimal DER length encoding (no leading zero byte, length >= 128)
+        if len_octets[0] == 0 {
+            return None;
+        }
+        let mut val_len = 0usize;
+        for &b in len_octets {
+            val_len = (val_len << 8) | (b as usize);
+        }
+        if val_len < 128 {
+            return None;
+        }
+        (2 + num_octets, val_len)
+    };
+    let end = hdr_len.checked_add(val_len)?;
+    if end > input.len() {
+        return None;
+    }
+    Some((tag, &input[..end], &input[hdr_len..end], &input[end..]))
+}
+
+/// Extracts the 32-byte raw Ed25519 public key strictly from the ASN.1 DER X.509
+/// `Certificate.tbsCertificate.subjectPublicKeyInfo` field (RFC 5280 / RFC 8410).
+/// Never scans arbitrary certificate bytes so Subject/Issuer DN smuggling cannot bypass pinning.
 pub fn extract_ed25519_pubkey_from_cert(cert_der: &[u8]) -> Option<[u8; 32]> {
     const SPKI_HEADER: [u8; 12] = [
         0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
     ];
-    let pos = cert_der
-        .windows(SPKI_HEADER.len())
-        .position(|w| w == SPKI_HEADER)?;
-    let start = pos + SPKI_HEADER.len();
-    let end = start + 32;
-    cert_der.get(start..end)?.try_into().ok()
+    // Outer Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    let (cert_tag, _, cert_val, cert_rem) = read_der_tlv(cert_der)?;
+    if cert_tag != 0x30 || !cert_rem.is_empty() {
+        return None;
+    }
+    // TBSCertificate ::= SEQUENCE
+    let (tbs_tag, _, mut cursor, _) = read_der_tlv(cert_val)?;
+    if tbs_tag != 0x30 {
+        return None;
+    }
+    // Optional [0] EXPLICIT version
+    if cursor.first() == Some(&0xa0) {
+        let (_, _, _, rest) = read_der_tlv(cursor)?;
+        cursor = rest;
+    }
+    // serialNumber (INTEGER 0x02)
+    let (tag, _, _, rest) = read_der_tlv(cursor)?;
+    if tag != 0x02 {
+        return None;
+    }
+    cursor = rest;
+    // signature (SEQUENCE 0x30), issuer (SEQUENCE 0x30), validity (SEQUENCE 0x30), subject (SEQUENCE 0x30)
+    for _ in 0..4 {
+        let (seq_tag, _, _, rest) = read_der_tlv(cursor)?;
+        if seq_tag != 0x30 {
+            return None;
+        }
+        cursor = rest;
+    }
+    // subjectPublicKeyInfo (SEQUENCE 0x30)
+    let (spki_tag, spki_tlv, _, _) = read_der_tlv(cursor)?;
+    if spki_tag != 0x30 || spki_tlv.len() != SPKI_HEADER.len() + 32 {
+        return None;
+    }
+    if &spki_tlv[..SPKI_HEADER.len()] != SPKI_HEADER {
+        return None;
+    }
+    spki_tlv[SPKI_HEADER.len()..].try_into().ok()
 }
 
 /// Extracts the 32-byte raw Ed25519 public key from a connected QUIC peer's TLS certificate.
@@ -557,6 +797,71 @@ mod tests {
         let extracted = extract_ed25519_pubkey_from_cert(cert.as_ref()).unwrap();
         assert_eq!(extracted, id.public_key_bytes());
         assert!(id.device_id.starts_with("QL-"));
+    }
+
+    #[test]
+    fn rejects_subject_dn_spki_smuggling_in_pinned_verifier() {
+        const SPKI_HEADER: [u8; 12] = [
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        let victim = DeviceIdentity::generate();
+        let attacker = DeviceIdentity::generate();
+
+        // Craft an attacker-signed cert whose Subject DN embeds SPKI_HEADER || victim_pk BEFORE real SPKI.
+        let mut smuggled = Vec::with_capacity(44);
+        smuggled.extend_from_slice(&SPKI_HEADER);
+        smuggled.extend_from_slice(&victim.public_key_bytes());
+
+        const ED25519_PKCS8_PREFIX: [u8; 16] = [
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+            0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+        ];
+        let mut pkcs8 = Vec::with_capacity(48);
+        pkcs8.extend_from_slice(&ED25519_PKCS8_PREFIX);
+        pkcs8.extend_from_slice(&attacker.signing_key.to_bytes());
+        let kp = KeyPair::from_pkcs8_der_and_sign_algo(
+            &PrivatePkcs8KeyDer::from(pkcs8),
+            &PKCS_ED25519,
+        )
+        .unwrap();
+
+        let mut params = CertificateParams::new(vec!["qlink.local".into()]).unwrap();
+        let mut dn = rcgen::DistinguishedName::new();
+        dn.push(
+            rcgen::DnType::CustomDnType(vec![2, 5, 4, 13]),
+            rcgen::DnValue::Ia5String(
+                // Embed raw smuggled bytes via Octet/Raw or UTF8-safe check; also test direct DER injection below
+                rcgen::Ia5String::try_from("smuggle-probe".to_string()).unwrap(),
+            ),
+        );
+        params.distinguished_name = dn;
+        let base_cert = params.self_signed(&kp).unwrap();
+        // Inject raw smuggled bytes into a minimal valid DER Certificate wrapping TBSCertificate
+        // where SerialNumber carries `SPKI_HEADER || victim_pk` right before Issuer/Subject/real SPKI.
+        let base_der = base_cert.der().as_ref();
+        // Also verify rcgen-generated cert with serial_number carrying smuggled bytes directly!
+        let mut params2 = CertificateParams::new(vec!["qlink.local".into()]).unwrap();
+        params2.serial_number = Some(rcgen::SerialNumber::from_slice(&smuggled));
+        let forged_cert = params2.self_signed(&kp).unwrap();
+        let forged_der = CertificateDer::from(forged_cert.der().to_vec());
+
+        // Confirm the smuggled SPKI_HEADER || victim_pk bytes truly appear in the DER before real SPKI!
+        assert!(
+            forged_der.as_ref().windows(smuggled.len()).any(|w| w == smuggled.as_slice()),
+            "test fixture must contain smuggled SPKI bytes inside SerialNumber"
+        );
+        // Strict ASN.1 parser MUST extract attacker's real SPKI, NOT victim's smuggled bytes.
+        let extracted = extract_ed25519_pubkey_from_cert(forged_der.as_ref()).unwrap();
+        assert_eq!(extracted, attacker.public_key_bytes());
+        assert_ne!(extracted, victim.public_key_bytes());
+
+        // Pinned verifier expecting victim MUST reject the forged cert!
+        let verifier = PinnedEd25519Verifier {
+            expected_pubkey: Some(victim.public_key_bytes()),
+            provider: Arc::new(rustls::crypto::ring::default_provider()),
+        };
+        assert!(verifier.check_cert(&forged_der).is_err());
+        assert!(extract_ed25519_pubkey_from_cert(base_der).unwrap() == attacker.public_key_bytes());
     }
 
     #[tokio::test]

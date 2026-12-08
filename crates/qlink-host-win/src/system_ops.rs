@@ -100,17 +100,42 @@ fn validate_wh(w: u32, h: u32) -> Result<()> {
     Ok(())
 }
 
-/// Validates a quick-launch target against command-injection metacharacters.
+/// SEC-08: Strict allowlist for remote `LaunchApp` targets.
+/// Blocks shells (`cmd`, `powershell`, `pwsh`), script hosts, arbitrary paths, and UNC shares.
 pub fn validate_launch_target(target: &str) -> Result<String> {
     let trimmed = target.trim();
-    if trimmed.is_empty() || trimmed.len() > 512 {
+    if trimmed.is_empty() || trimmed.len() > 128 {
         bail!("launch target empty or too long");
     }
-    const FORBIDDEN: &[char] = &['&', '|', ';', '<', '>', '`', '$', '\n', '\r', '\0'];
-    if trimmed.chars().any(|c| FORBIDDEN.contains(&c)) {
-        bail!("launch target contains forbidden shell metacharacters");
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("launch target contains whitespace or control chars");
     }
-    Ok(trimmed.to_string())
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(page) = lower.strip_prefix("ms-settings:") {
+        if page.len() <= 64
+            && page.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
+            return Ok(format!("ms-settings:{page}"));
+        }
+        bail!("unsupported ms-settings URI: {trimmed}");
+    }
+    const ALLOWED_SYSTEM_APPS: &[&str] = &[
+        "notepad.exe",
+        "calc.exe",
+        "mspaint.exe",
+        "explorer.exe",
+        "taskmgr.exe",
+        "snippingtool.exe",
+        "control.exe",
+        "write.exe",
+        "charmap.exe",
+        "magnify.exe",
+        "osk.exe",
+    ];
+    if ALLOWED_SYSTEM_APPS.contains(&lower.as_str()) {
+        return Ok(lower);
+    }
+    bail!("launch target not in safe system allowlist: {trimmed}")
 }
 
 #[cfg(windows)]
@@ -659,9 +684,16 @@ mod tests {
 
     #[test]
     fn launch_target_blocks_shell_injection() {
-        assert!(validate_launch_target(r"C:\Windows\notepad.exe").is_ok());
+        // SEC-08 strict allowlist: only predefined safe GUI utilities & ms-settings:* allowed
+        assert!(validate_launch_target("notepad.exe").is_ok());
         assert!(validate_launch_target("calc.exe").is_ok());
         assert!(validate_launch_target("ms-settings:").is_ok());
+        assert!(validate_launch_target("ms-settings:display").is_ok());
+        // Shells, arbitrary paths, UNC shares, and injection chars MUST be rejected
+        assert!(validate_launch_target("cmd.exe").is_err());
+        assert!(validate_launch_target("powershell.exe").is_err());
+        assert!(validate_launch_target(r"C:\Windows\System32\cmd.exe").is_err());
+        assert!(validate_launch_target(r"\\attacker\share\evil.exe").is_err());
         assert!(validate_launch_target("calc.exe & whoami").is_err());
         assert!(validate_launch_target("cmd.exe; del /f").is_err());
         assert!(validate_launch_target("foo|bar").is_err());

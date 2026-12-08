@@ -475,6 +475,56 @@ pub unsafe extern "C" fn qlink_client_create(identity_path_utf8: *const c_char) 
     }))
 }
 
+/// M-07 / SEC-03: Signs a canonical `/api/devices/bind` Proof-of-Possession JSON payload
+/// (`{"public_key_hex":"...","bind_timestamp":...,"bind_signature_hex":"..."}`) using the
+/// mobile client's Ed25519 device identity. Returns written length (>0) or -1 on error.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_sign_bind_device_json(
+    client: *const QlinkClient,
+    account_id_utf8: *const c_char,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    if client.is_null() || out_buf.is_null() || out_cap < 16 {
+        return -1;
+    }
+    let client = &*client;
+    let Some(account_id) = read_c_str(account_id_utf8).filter(|s| !s.trim().is_empty()) else {
+        return -1;
+    };
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let msg = qlink_net::identity::canonical_bind_device_message(
+        account_id.trim(),
+        &client.identity.device_id,
+        ts,
+    );
+    let sig = client.identity.sign(msg.as_bytes());
+    let encode_hex = |bytes: &[u8]| -> String {
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    };
+    let json = serde_json::json!({
+        "public_key_hex": encode_hex(&client.identity.public_key_bytes()),
+        "bind_timestamp": ts,
+        "bind_signature_hex": encode_hex(&sig),
+    })
+    .to_string();
+    let bytes = json.as_bytes();
+    if bytes.len() + 1 > out_cap {
+        return -1;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, bytes.len());
+    *out_buf.add(bytes.len()) = 0;
+    bytes.len() as i32
+}
+
 /// M3 OS network change hook for Android (`ConnectivityManager.NetworkCallback`) and
 /// iOS (`NWPathMonitor`): immediately wakes Qlink's `netmon` watcher and invalidates relay netcheck cache.
 #[no_mangle]
@@ -702,7 +752,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     &task_cb,
                     QLINK_STATE_CONNECTING,
                     "",
-                    &format!("网络波动，正在自动重连 ({reconnect_attempts}/2)..."),
+                    &format!("网络波动，正在自动重连 ({reconnect_attempts}/5)..."),
                 );
             }
 
@@ -730,11 +780,21 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let mut session = match session {
                 Ok(s) => s,
                 Err(e) => {
-                    if reconnect_attempts > 0 && reconnect_attempts < 2
+                    let err_low = e.to_string().to_ascii_lowercase();
+                    let non_retryable = err_low.contains("rejected")
+                        || err_low.contains("unauthorized")
+                        || err_low.contains("forbidden")
+                        || err_low.contains("403")
+                        || err_low.contains("401");
+                    if !non_retryable
+                        && reconnect_attempts > 0
+                        && reconnect_attempts < 5
                         && !user_disconnected.load(std::sync::atomic::Ordering::Acquire)
                     {
                         reconnect_attempts += 1;
-                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        let base_ms = (500u64.saturating_mul(1u64 << (reconnect_attempts as u32).saturating_sub(1).min(4))).min(8_000);
+                        let jitter = 75 + (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_nanos() as u64 % 51);
+                        tokio::time::sleep(Duration::from_millis((base_ms * jitter) / 100)).await;
                         continue;
                     }
                     emit_state(&task_cb, QLINK_STATE_ERROR, "", &e.to_string());
@@ -1440,8 +1500,10 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 .close_reason()
                 .map(|r| r.to_string())
                 .unwrap_or_default();
+            let replaced_by_newer = close_reason_str.contains("replaced by newer session");
             let host_kicked = close_reason_str.contains("disconnected by host")
-                || close_reason_str.contains("kicked");
+                || close_reason_str.contains("kicked")
+                || replaced_by_newer;
             session.close();
 
             if host_kicked {
@@ -1449,7 +1511,11 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     &task_cb,
                     QLINK_STATE_DISCONNECTED,
                     last_route_label,
-                    "被控端已主动断开远控",
+                    if replaced_by_newer {
+                        "当前会话已被新连接接管"
+                    } else {
+                        "被控端已主动断开远控"
+                    },
                 );
                 return;
             }
@@ -1460,8 +1526,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 break;
             }
             reconnect_attempts += 1;
-            let wait_ms = if reconnect_attempts <= 2 { 350 } else { 800 };
-            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            let base_ms = (500u64.saturating_mul(1u64 << (reconnect_attempts as u32).saturating_sub(1).min(4))).min(8_000);
+            let jitter = 75 + (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_nanos() as u64 % 51);
+            tokio::time::sleep(Duration::from_millis((base_ms * jitter) / 100)).await;
         }
 
         emit_state(&task_cb, QLINK_STATE_DISCONNECTED, last_route_label, "Closed");

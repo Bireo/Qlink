@@ -61,7 +61,8 @@ class H264SurfaceDecoder(
 
     private val queueLock = Object()
     private val codecFlushLock = Object()
-    private val pendingQueue = KeyframeQueue<QueuedFrame>(6)
+    // Bounded 3-slot queue (~50ms max @ 60fps; prevents stacking behind Rust's FrameQueue)
+    private val pendingQueue = KeyframeQueue<QueuedFrame>(3)
     private val running = AtomicBoolean(false)
     private val surfaceReleased = AtomicBoolean(false)
     private var workerThread: Thread? = null
@@ -317,7 +318,8 @@ class H264SurfaceDecoder(
 
             val firstIdx = synchronized(codecFlushLock) {
                 if (!running.get() || Thread.currentThread().isInterrupted) return
-                runCatching { mc.dequeueOutputBuffer(info, 4_000) }.getOrDefault(-1)
+                // 1.5ms poll timeout cuts worst-case flush()/teardownCodec() lock wait by >60%
+                runCatching { mc.dequeueOutputBuffer(info, 1_500) }.getOrDefault(-1)
             }
             if (firstIdx >= 0) {
                 // Drain any additional ready outputs and render ONLY the newest decoded frame immediately!
@@ -358,7 +360,8 @@ class H264SurfaceDecoder(
                 val afterRenderNs = System.nanoTime()
                 if (matchedSubmitNs > 0L && decodedNowNs >= matchedSubmitNs) {
                     val decMs = ((decodedNowNs - matchedSubmitNs) / 1_000_000.0).toFloat().coerceIn(0.1f, 200f)
-                    val presentMs = (((afterRenderNs - renderStartNs) / 1_000_000.0).toFloat() + 4.0f).coerceIn(0.2f, 100f)
+                    // Report actual surface handoff latency without synthetic +4.0ms bias
+                    val presentMs = ((afterRenderNs - renderStartNs) / 1_000_000.0).toFloat().coerceIn(0.1f, 100f)
                     onDecodePresent?.invoke(decMs, presentMs)
                 }
                 if (!notifiedFirstFrame) {

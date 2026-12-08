@@ -7,6 +7,9 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.graphics.Color as AndroidColor
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.os.Build
 import android.os.Bundle
 import android.os.VibrationEffect
@@ -245,6 +248,9 @@ class MainActivity : ComponentActivity() {
         else -> 0
     }
 
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -255,6 +261,40 @@ class MainActivity : ComponentActivity() {
 
         val idFile = File(filesDir, "qlink-android-identity.json")
         nativeClient = QlinkNative(idFile.absolutePath)
+        runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                var seenInitial = false
+                var lastLinkFingerprint = ""
+                var lastNotifyElapsedMs = 0L
+                val cb = object : ConnectivityManager.NetworkCallback() {
+                    private fun notifyDebounced() {
+                        val nowMs = android.os.SystemClock.elapsedRealtime()
+                        if (nowMs - lastNotifyElapsedMs >= 250L) {
+                            lastNotifyElapsedMs = nowMs
+                            QlinkNative.notifyNetworkChanged()
+                        }
+                    }
+                    override fun onAvailable(network: Network) {
+                        if (seenInitial) notifyDebounced() else seenInitial = true
+                    }
+                    override fun onLost(network: Network) {
+                        notifyDebounced()
+                    }
+                    // Stage 5.4: Detect same-SSID AP roaming, DHCP IPv4 renewal, and IPv6 prefix changes.
+                    override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                        val fp = "${linkProperties.interfaceName}|${linkProperties.linkAddresses.joinToString(",") { it.address.hostAddress ?: "" }}"
+                        if (lastLinkFingerprint.isNotEmpty() && fp != lastLinkFingerprint) {
+                            notifyDebounced()
+                        }
+                        lastLinkFingerprint = fp
+                    }
+                }
+                cm.registerDefaultNetworkCallback(cb)
+                connectivityManager = cm
+                networkCallback = cb
+            }
+        }
         DevTelemetry.init(this)
         val probedCaps = CodecCapabilityProbe.probe(this)
         nativeClient.setVideoCaps(
@@ -295,6 +335,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        runCatching {
+            networkCallback?.let { connectivityManager?.unregisterNetworkCallback(it) }
+        }
+        networkCallback = null
+        connectivityManager = null
         audioPlayer.release()
         nativeClient.destroy()
     }
@@ -455,9 +500,12 @@ private fun QlinkAndroidRoot(
         scope.launch {
             if (!silent) refreshing = true
             runCatching {
-                val bindKey = "$authToken|$localDeviceId"
-                if (localDeviceId.startsWith("QL-") && boundSessionKey != bindKey) {
-                    runCatching { HubAccountClient.bindDevice(hubHttp, authToken, localDeviceId, deviceModelName) }
+                val accountId = currentUser?.id?.takeIf { it.isNotBlank() }
+                    ?: prefs.getString("user_id", "").orEmpty().trim()
+                val bindKey = "$authToken|$localDeviceId|$accountId"
+                if (localDeviceId.startsWith("QL-") && accountId.isNotBlank() && boundSessionKey != bindKey) {
+                    val popJson = nativeClient.signBindDeviceJson(accountId).takeIf { it.isNotBlank() }
+                    runCatching { HubAccountClient.bindDevice(hubHttp, authToken, localDeviceId, deviceModelName, popJson) }
                         .onSuccess { boundSessionKey = bindKey }
                 }
                 HubAccountClient.listMyDevices(hubHttp, authToken)

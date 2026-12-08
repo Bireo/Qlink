@@ -1,0 +1,83 @@
+name: CI Gate
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  header-and-rust-linux:
+    name: Rust Core & Hub Tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify 3-way qlink_mobile.h SHA-256 identity
+        run: |
+          H1=$(sha256sum crates/qlink-mobile-ffi/include/qlink_mobile.h | awk '{print $1}')
+          H2=$(sha256sum mobile/ios/QlinkCore/qlink_mobile.h | awk '{print $1}')
+          H3=$(sha256sum mobile/android/app/src/main/cpp/qlink_mobile.h | awk '{print $1}')
+          echo "Rust:    $H1"
+          echo "iOS:     $H2"
+          echo "Android: $H3"
+          test "$H1" = "$H2" && test "$H1" = "$H3"
+
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run core, net, tools, hub, and mobile-ffi tests
+        run: |
+          cargo test --locked -p qlink-proto -p qlink-net -p qlink-media -p qlink-advanced -p qlink-tools -p qlink-hub -p qlink-core -p qlink-mobile-ffi -- --test-threads=1
+          cargo test --locked -p qlink-tools --test s1_capability_matrix_security --release -- --test-threads=1
+
+  rust-windows:
+    name: Windows Host, Viewer & Tauri Check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check Windows crates and Tauri shell
+        run: |
+          cargo check --locked --workspace
+          cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --bins
+          cargo test --locked -p qlink-host-win --bin qlink-host-win -- --test-threads=1
+          cargo test --locked -p qlink-viewer-win --bin qlink-viewer-win -- --test-threads=1
+
+  desktop-and-cf-hub:
+    name: Desktop UI, Security Tests & CF-Hub Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Build and test Desktop frontend
+        run: |
+          npm --prefix apps/desktop ci
+          npm --prefix apps/desktop run build
+          npm --prefix apps/desktop run test:security
+
+      - name: Verify CF-Hub TypeScript syntax & proto helpers
+        run: |
+          node --experimental-strip-types -e "import('./deploy/cf-hub/src/proto.ts').then(m => { if (typeof m.encodeServerMessage !== 'function') process.exit(1); console.log('cf-hub proto.ts OK'); })"
+
+  security-audit:
+    name: Cargo Dependency Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

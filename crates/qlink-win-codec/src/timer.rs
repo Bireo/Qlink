@@ -14,7 +14,7 @@ use windows::Win32::System::Threading::{
     SetProcessInformation, SetThreadPriority, SetWaitableTimer, WaitForSingleObject,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
-    THREAD_PRIORITY_ABOVE_NORMAL, TIMER_ALL_ACCESS,
+    THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, TIMER_ALL_ACCESS,
 };
 
 /// `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` (Windows 11 22H2+ SDK constant = 0x4).
@@ -54,6 +54,15 @@ pub fn disable_win11_timer_and_power_throttling() {
 pub fn boost_media_thread_priority() {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
+/// Elevates interactive input-injection threads to `THREAD_PRIORITY_HIGHEST` (strictly below
+/// `TIME_CRITICAL` so OS `audiodg.exe` real-time audio deadlines are never preempted, while
+/// still preempting media capture/encode/UI threads under heavy CPU contention).
+pub fn boost_input_thread_priority() {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
 }
 

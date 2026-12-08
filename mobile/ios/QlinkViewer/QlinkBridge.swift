@@ -59,6 +59,36 @@ struct PortForwardEntry: Identifiable, Equatable {
     var id: UInt16 { localPort }
 }
 
+/// Stage 6 (QLK-053): Heap-allocated weak indirection box passed as `user_data` to Rust C-ABI
+/// callbacks so `QlinkBridge.deinit` can never trigger Use-After-Free on in-flight callbacks.
+private final class WeakBridgeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var _bridge: QlinkBridge?
+
+    init() {
+        self._bridge = nil
+    }
+
+    func attach(_ bridge: QlinkBridge) {
+        lock.lock()
+        _bridge = bridge
+        lock.unlock()
+    }
+
+    func resolve() -> QlinkBridge? {
+        lock.lock()
+        let b = _bridge
+        lock.unlock()
+        return b
+    }
+
+    func invalidate() {
+        lock.lock()
+        _bridge = nil
+        lock.unlock()
+    }
+}
+
 /// Thread-safe holder for high-frequency media callbacks invoked directly from Rust Tokio threads.
 private final class MediaCallbackBox: @unchecked Sendable {
     private let lock = NSLock()
@@ -142,6 +172,9 @@ final class QlinkBridge: ObservableObject {
 
     private var handle: OpaquePointer?
     private nonisolated let mediaCallbacks = MediaCallbackBox()
+    private nonisolated let callbackBox: WeakBridgeBox
+    private nonisolated let callbackBoxPtr: UnsafeMutableRawPointer
+    private var thermalObserver: NSObjectProtocol?
     private var lastTelemetryExAt: Date = .distantPast
     private let ffiControlQueue = DispatchQueue(label: "io.qlink.ios.ffi.lifecycle", qos: .userInitiated)
     private let pathMonitor = NWPathMonitor()
@@ -168,7 +201,26 @@ final class QlinkBridge: ObservableObject {
         }
     }
 
+    func signBindDevicePop(accountId: String) -> [String: Any]? {
+        let trimmed = accountId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let h = handle else { return nil }
+        var buf = [CChar](repeating: 0, count: 512)
+        let n = trimmed.withCString { cAcc in
+            qlink_client_sign_bind_device_json(h, cAcc, &buf, buf.count)
+        }
+        guard n > 0 else { return nil }
+        let jsonStr = String(cString: buf)
+        guard let data = jsonStr.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return obj
+    }
+
     init() {
+        let box = WeakBridgeBox()
+        self.callbackBox = box
+        self.callbackBoxPtr = Unmanaged.passRetained(box).toOpaque()
         DevTelemetry.start()
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
         if let dir {
@@ -178,6 +230,7 @@ final class QlinkBridge: ObservableObject {
         } else {
             self.handle = qlink_client_create(nil)
         }
+        box.attach(self)
         if let h = self.handle {
             self.mediaCallbacks.rawHandle = h
             self.videoController.onDecodePresent = { [weak self] decMs, presentMs in
@@ -201,7 +254,7 @@ final class QlinkBridge: ObservableObject {
             let maxFps = UInt32(max(60, min(120, UIScreen.main.maximumFramesPerSecond)))
             qlink_client_set_video_caps(h, codecMask, longEdge, shortEdge, maxFps)
             reportCurrentThermalState()
-            NotificationCenter.default.addObserver(
+            self.thermalObserver = NotificationCenter.default.addObserver(
                 forName: ProcessInfo.thermalStateDidChangeNotification,
                 object: nil,
                 queue: .main
@@ -224,13 +277,14 @@ final class QlinkBridge: ObservableObject {
     }
 
     private func registerEventCallback(_ h: OpaquePointer) {
-        let ud = Unmanaged.passUnretained(self).toOpaque()
+        let ud = self.callbackBoxPtr
         qlink_client_set_event_callback(h, ud) { ud, jsonPtr in
             guard let ud, let jsonPtr else { return }
-            let bridge = Unmanaged<QlinkBridge>.fromOpaque(ud).takeUnretainedValue()
+            let box = Unmanaged<WeakBridgeBox>.fromOpaque(ud).takeUnretainedValue()
+            guard let bridge = box.resolve() else { return }
             let raw = String(cString: jsonPtr)
-            Task { @MainActor in
-                bridge.handleEventJson(raw)
+            Task { @MainActor [weak bridge] in
+                bridge?.handleEventJson(raw)
             }
         }
     }
@@ -386,12 +440,13 @@ final class QlinkBridge: ObservableObject {
         statusText = "正在连接服务器..."
         audioEngine.resetForNewSession()
         videoController.resetForNewSession()
-        let ud = Unmanaged.passUnretained(self).toOpaque()
+        let ud = self.callbackBoxPtr
         let cbs = QlinkCallbacks(
             user_data: ud,
             on_state: { ud, code, routePtr, detailPtr in
                 guard let ud else { return }
-                let bridge = Unmanaged<QlinkBridge>.fromOpaque(ud).takeUnretainedValue()
+                let box = Unmanaged<WeakBridgeBox>.fromOpaque(ud).takeUnretainedValue()
+                guard let bridge = box.resolve() else { return }
                 let route = routePtr.map { String(cString: $0) } ?? ""
                 let detail = detailPtr.map { String(cString: $0) } ?? ""
                 if code == QLINK_STATE_CONNECTING || code == QLINK_STATE_DISCONNECTED || code == QLINK_STATE_ERROR {
@@ -400,7 +455,8 @@ final class QlinkBridge: ObservableObject {
                         bridge.videoController.resetForNewSession()
                     }
                 }
-                Task { @MainActor in
+                Task { @MainActor [weak bridge] in
+                    guard let bridge else { return }
                     switch code {
                     case QLINK_STATE_CONNECTING:
                         bridge.isConnected = false
@@ -429,20 +485,23 @@ final class QlinkBridge: ObservableObject {
             },
             on_video_frame: { ud, codec, keyframe, _fid, ts90k, ptr, len in
                 guard let ud, let ptr, len > 0 else { return }
-                let bridge = Unmanaged<QlinkBridge>.fromOpaque(ud).takeUnretainedValue()
+                let box = Unmanaged<WeakBridgeBox>.fromOpaque(ud).takeUnretainedValue()
+                guard let bridge = box.resolve() else { return }
                 let data = Data(bytes: ptr, count: len)
                 bridge.mediaCallbacks.lastVideoFrameAt = Date()
                 bridge.mediaCallbacks.onVideoFrame?(codec, keyframe, ts90k, data)
             },
             on_audio_pcm: { ud, sr, ch, ptr, count in
                 guard let ud, let ptr, count > 0 else { return }
-                let bridge = Unmanaged<QlinkBridge>.fromOpaque(ud).takeUnretainedValue()
+                let box = Unmanaged<WeakBridgeBox>.fromOpaque(ud).takeUnretainedValue()
+                guard let bridge = box.resolve() else { return }
                 let samples = Array(UnsafeBufferPointer(start: ptr, count: count))
                 bridge.mediaCallbacks.onAudioPcm?(sr, ch, samples)
             },
             on_telemetry: { ud, rtt, fps, kbps, fec, routeCode in
                 guard let ud else { return }
-                let bridge = Unmanaged<QlinkBridge>.fromOpaque(ud).takeUnretainedValue()
+                let box = Unmanaged<WeakBridgeBox>.fromOpaque(ud).takeUnretainedValue()
+                guard let bridge = box.resolve() else { return }
                 let r: String
                 let isRelay = (routeCode == QLINK_ROUTE_RELAY_BACKUP)
                 switch routeCode {
@@ -451,7 +510,8 @@ final class QlinkBridge: ObservableObject {
                 case QLINK_ROUTE_IPV4_P2P: r = "IPv4 P2P"
                 default: r = "纯中转 (Relay)"
                 }
-                Task { @MainActor in
+                Task { @MainActor [weak bridge] in
+                    guard let bridge else { return }
                     // Coalesce into a single struct assignment (and yield to telemetry_ex when fresh)
                     // so SwiftUI never re-renders 6x per 500ms tick!
                     guard Date().timeIntervalSince(bridge.lastTelemetryExAt) > 1.2 else { return }
@@ -468,15 +528,16 @@ final class QlinkBridge: ObservableObject {
                 }
             }
         )
+        let evtUd = self.callbackBoxPtr
         ffiControlQueue.async { [weak self] in
-            guard let self else { return }
-            let evtUd = Unmanaged.passUnretained(self).toOpaque()
+            guard self != nil else { return }
             qlink_client_set_event_callback(h, evtUd) { ud, jsonPtr in
                 guard let ud, let jsonPtr else { return }
-                let bridge = Unmanaged<QlinkBridge>.fromOpaque(ud).takeUnretainedValue()
+                let box = Unmanaged<WeakBridgeBox>.fromOpaque(ud).takeUnretainedValue()
+                guard let bridge = box.resolve() else { return }
                 let raw = String(cString: jsonPtr)
-                Task { @MainActor in
-                    bridge.handleEventJson(raw)
+                Task { @MainActor [weak bridge] in
+                    bridge?.handleEventJson(raw)
                 }
             }
             hubUrl.withCString { cHub in
@@ -871,6 +932,10 @@ final class QlinkBridge: ObservableObject {
     }
 
     deinit {
+        callbackBox.invalidate()
+        if let obs = thermalObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
         pathMonitor.cancel()
         mediaCallbacks.rawHandle = nil
         if let h = handle {
@@ -879,5 +944,8 @@ final class QlinkBridge: ObservableObject {
                 qlink_client_destroy(h)
             }
         }
+        // Safe to release only after `qlink_client_destroy` has synchronously drained
+        // `event_cb.write()` and `live_cb.lock()` inside `qlink-mobile-ffi`.
+        Unmanaged<WeakBridgeBox>.fromOpaque(callbackBoxPtr).release()
     }
 }

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Qlink Lab",
+  "identifier": "io.qlink.desktop.lab",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Qlink Lab 内测实验版",
+        "width": 920,
+        "height": 680,
+        "minWidth": 920,
+        "minHeight": 680,
+        "maxWidth": 920,
+        "maxHeight": 680,
+        "center": true,
+        "resizable": false,
+        "maximizable": false,
+        "fullscreen": false,
+        "decorations": false,
+        "shadow": false,
+        "visible": false,
+        "backgroundColor": "#fafbfd"
+      }
+    ]
+  }
+}

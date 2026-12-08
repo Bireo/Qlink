@@ -82,6 +82,20 @@ pub fn validate_same_lan_gateway_host(url_host: &str, responder_ip: Ipv4Addr) ->
         .is_ok_and(|parsed| parsed == responder_ip)
 }
 
+/// QLK-022: Strictly validates that both the SSDP responder AND the UPnP URL host match a known
+/// physical default gateway IPv4 from `nic::gather_physical_gateways()`.
+/// Prevents arbitrary rogue LAN hosts (same RFC1918 subnet, non-gateway) from spoofing SSDP/IGD.
+pub fn validate_physical_gateway_host(
+    url_host: &str,
+    responder_ip: Ipv4Addr,
+    physical_gateways: &[Ipv4Addr],
+) -> bool {
+    if physical_gateways.is_empty() || !physical_gateways.contains(&responder_ip) {
+        return false;
+    }
+    validate_same_lan_gateway_host(url_host, responder_ip)
+}
+
 /// Discovers a local UPnP Internet Gateway Device and requests a UDP port mapping for `local_port`.
 ///
 /// Safe to call unconditionally: strictly bounded by `timeout`, never panics, and returns `None`
@@ -106,7 +120,12 @@ pub async fn discover_and_map_udp(
 }
 
 async fn discover_and_map_inner(local_port: u16, lease_secs: u32) -> Option<UpnpMapping> {
-    let locations = ssdp_discover(Duration::from_millis(320)).await;
+    let gateways = nic::gather_physical_gateways();
+    if gateways.is_empty() {
+        tracing::debug!("UPnP discovery skipped: no physical default gateway discovered");
+        return None;
+    }
+    let locations = ssdp_discover(&gateways, Duration::from_millis(320)).await;
     if locations.is_empty() {
         return None;
     }
@@ -115,11 +134,11 @@ async fn discover_and_map_inner(local_port: u16, lease_secs: u32) -> Option<Upnp
         let Some((host, port, path)) = parse_http_url(&loc) else {
             continue;
         };
-        if !validate_same_lan_gateway_host(&host, responder_ip) {
+        if !validate_physical_gateway_host(&host, responder_ip, &gateways) {
             tracing::debug!(
                 location = %loc,
                 responder = %responder_ip,
-                "Rejected UPnP LOCATION pointing outside SSDP responder private IP"
+                "Rejected UPnP LOCATION outside verified physical default gateways"
             );
             continue;
         }
@@ -130,11 +149,11 @@ async fn discover_and_map_inner(local_port: u16, lease_secs: u32) -> Option<Upnp
             continue;
         };
 
-        // Honor optional <URLBase> only if it stays pinned to the exact same private responder IP
+        // Honor optional <URLBase> only if it stays pinned to the exact same verified physical gateway IP
         let base_for_resolve = extract_xml_tag(&xml, "URLBase")
             .filter(|ub| {
                 parse_http_url(ub)
-                    .is_some_and(|(h, _, _)| validate_same_lan_gateway_host(&h, responder_ip))
+                    .is_some_and(|(h, _, _)| validate_physical_gateway_host(&h, responder_ip, &gateways))
             })
             .unwrap_or_else(|| loc.clone());
 
@@ -142,7 +161,7 @@ async fn discover_and_map_inner(local_port: u16, lease_secs: u32) -> Option<Upnp
         let Some((ctrl_host, ctrl_port, ctrl_path)) = parse_http_url(&full_control) else {
             continue;
         };
-        if !validate_same_lan_gateway_host(&ctrl_host, responder_ip) {
+        if !validate_physical_gateway_host(&ctrl_host, responder_ip, &gateways) {
             continue;
         }
         let Some(local_ip) = local_v4_facing(&ctrl_host, ctrl_port) else {
@@ -207,11 +226,13 @@ async fn discover_and_map_inner(local_port: u16, lease_secs: u32) -> Option<Upnp
     None
 }
 
-async fn ssdp_discover(timeout: Duration) -> Vec<(Ipv4Addr, String)> {
+async fn ssdp_discover(gateways: &[Ipv4Addr], timeout: Duration) -> Vec<(Ipv4Addr, String)> {
+    if gateways.is_empty() {
+        return Vec::new();
+    }
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
         return Vec::new();
     };
-    let gateways = nic::gather_physical_gateways();
 
     for st in IGD_SEARCH_TARGETS {
         let req = format!(
@@ -225,7 +246,7 @@ async fn ssdp_discover(timeout: Duration) -> Vec<(Ipv4Addr, String)> {
             .send_to(req.as_bytes(), SocketAddr::V4(SSDP_MULTICAST))
             .await;
         // Also unicast directly to physical default gateways in case Wi-Fi/firewall filters multicast
-        for gw in &gateways {
+        for gw in gateways {
             let _ = sock
                 .send_to(req.as_bytes(), SocketAddr::new(IpAddr::V4(*gw), 1900))
                 .await;
@@ -245,13 +266,16 @@ async fn ssdp_discover(timeout: Duration) -> Vec<(Ipv4Addr, String)> {
                 let IpAddr::V4(resp_v4) = from.ip() else {
                     continue;
                 };
-                if !resp_v4.is_private() || nic::is_filtered_virtual_v4(resp_v4) {
+                if !gateways.contains(&resp_v4)
+                    || !resp_v4.is_private()
+                    || nic::is_filtered_virtual_v4(resp_v4)
+                {
                     continue;
                 }
                 if let Ok(text) = std::str::from_utf8(&buf[..n]) {
                     if let Some(loc) = parse_ssdp_location(text) {
                         if !parse_http_url(&loc).is_some_and(|(host, _, _)| {
-                            validate_same_lan_gateway_host(&host, resp_v4)
+                            validate_physical_gateway_host(&host, resp_v4, gateways)
                         }) {
                             continue;
                         }
@@ -596,6 +620,18 @@ mod tests {
             "169.254.169.254",
             Ipv4Addr::new(169, 254, 169, 254)
         ));
+    }
+
+    #[test]
+    fn qlk022_rejects_non_gateway_rogue_lan_ssdp_responders() {
+        let gws = [Ipv4Addr::new(192, 168, 1, 1)];
+        assert!(validate_physical_gateway_host("192.168.1.1", Ipv4Addr::new(192, 168, 1, 1), &gws));
+        // Rogue LAN peer on the same /24 subnet claiming to be an IGD MUST be rejected
+        assert!(!validate_physical_gateway_host("192.168.1.200", Ipv4Addr::new(192, 168, 1, 200), &gws));
+        // Empty gateway list must fail closed
+        assert!(!validate_physical_gateway_host("192.168.1.1", Ipv4Addr::new(192, 168, 1, 1), &[]));
+        // Host mismatch still rejected
+        assert!(!validate_physical_gateway_host("127.0.0.1", Ipv4Addr::new(192, 168, 1, 1), &gws));
     }
 
     #[test]

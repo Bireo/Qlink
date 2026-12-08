@@ -127,6 +127,10 @@ export interface Prefs {
   dismissAddDeviceBanner: boolean;
   clientLockEnabled: boolean;
   clientLockPinHash: string; // salted SHA-256 "salt:hex", NEVER plaintext
+  // M-10: Opt-in data minimization privacy controls (all default false)
+  shareInstalledApps: boolean;
+  shareWallpaper: boolean;
+  allowAnonymousTelemetry: boolean;
   localOnlyShortcuts: string[][];
   functionShortcuts: Record<string, string[]>;
   macKeyMapping: MacKeyMapping;
@@ -210,6 +214,9 @@ export const DEFAULT_PREFS: Prefs = {
   dismissAddDeviceBanner: false,
   clientLockEnabled: false,
   clientLockPinHash: "",
+  shareInstalledApps: false,
+  shareWallpaper: false,
+  allowAnonymousTelemetry: false,
   localOnlyShortcuts: [],
   functionShortcuts: buildDefaultFunctionShortcuts(),
   macKeyMapping: { ...DEFAULT_MAC_KEY_MAPPING },

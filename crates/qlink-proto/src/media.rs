@@ -27,7 +27,7 @@ pub const MEDIA_INPUT_DISCRETE: u8 = 0x27;
 /// 0-RTT XOR-parity FEC datagram covering a group of 4 consecutive `MEDIA_AUDIO_OPUS` packets.
 pub const MEDIA_AUDIO_OPUS_FEC: u8 = 0x28;
 
-/// Flags for `VideoShardHeader` (`0x10` uses bits 0..1; `0x11` additionally uses bits 2..5).
+/// Flags for `VideoShardHeader` (`0x10` uses bits 0..1; `0x11` additionally uses bits 2..6).
 pub const FLAG_KEYFRAME: u8 = 0x01;
 pub const FLAG_NEW_FRAME: u8 = 0x02;
 /// BT.709 Full Range (0..255) instead of BT.709 Studio Range (16..235).
@@ -38,6 +38,9 @@ pub const FLAG_CHROMA_444: u8 = 0x08;
 pub const FLAG_INTRA_REFRESH: u8 = 0x10;
 /// Host omitted cursor from the video frame; Viewer must render native HW cursor passthrough.
 pub const FLAG_CURSOR_OMITTED: u8 = 0x20;
+/// Frame is a Host static-desktop keepalive heartbeat (not an active motion update);
+/// Viewer telemetry uses this to separate idle gaps from genuine active-motion stutters.
+pub const FLAG_STATIC_KEEPALIVE: u8 = 0x40;
 
 /// Fixed 22-byte v1 header carried by `0x10` Video FEC shard datagrams (100% mobile-compatible):
 /// `[0] kind (0x10)`
@@ -176,6 +179,10 @@ impl VideoShardHeader {
 
     pub fn is_bt709_full(&self) -> bool {
         self.flags & FLAG_BT709_FULL != 0
+    }
+
+    pub fn is_static_keepalive(&self) -> bool {
+        self.flags & FLAG_STATIC_KEEPALIVE != 0
     }
 }
 

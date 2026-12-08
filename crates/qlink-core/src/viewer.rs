@@ -296,13 +296,17 @@ impl ViewerSession {
             None => "111.206.174.2:3478".parse().ok(),
         };
 
+        let gather_started = Instant::now();
         let (instant_candidates, local_ips) = gather_instant_candidates(mux_handle.local_addr().port());
+        let candidate_gather_ms = gather_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
 
         let mut probe_key = [0u8; 32];
         let mut sid_bytes = [0u8; 8];
         rand::thread_rng().fill_bytes(&mut probe_key);
         rand::thread_rng().fill_bytes(&mut sid_bytes);
         let session_id = hex::encode(sid_bytes);
+        // QLK-037: Arm session probe_key on MuxHandle for authenticated 0x03 rescue verification.
+        mux_handle.set_probe_key(probe_key);
 
         // Pre-arm WebSocket Relay Tunnel fallback on the exact same signaling WS only when allowed!
         if allow_pure_relay {
@@ -386,6 +390,7 @@ impl ViewerSession {
         };
 
         let (remote_trickle_tx, remote_trickle_rx) = mpsc::channel::<TrickleUpdate>(64);
+        let remote_nat_hint = Arc::new(AtomicU32::new(0));
 
         // Wait for ConnectResponse from Hub / Host (buffering early Trickle & WS relay packets!)
         let resp = tokio::time::timeout(Duration::from_secs(10), async {
@@ -396,7 +401,11 @@ impl ViewerSession {
                             return Ok(r);
                         }
                         Some(SignalBody::CandidateTrickle(t)) if t.session_id == session_id => {
-                            let _ = remote_trickle_tx.try_send(TrickleUpdate::from_proto(t));
+                            let upd = TrickleUpdate::from_proto(t);
+                            if let Some(n) = upd.nat_hint {
+                                remote_nat_hint.store(n.to_hint(), Ordering::Relaxed);
+                            }
+                            let _ = remote_trickle_tx.try_send(upd);
                         }
                         _ => {}
                     },
@@ -465,7 +474,17 @@ impl ViewerSession {
             }
         });
 
-        // P1: CF-First independent WS relay pre-dial (zero Aliyun data bandwidth; 900ms fast-fail -> Aliyun UDP).
+        // P1 + Stage 5.1: CF-First independent WS relay pre-dial.
+        // When `QLINK_S5_ASYNC_RELAY_PREDIAL` is enabled (default), dial CF WS relay asynchronously
+        // after a 250ms head-start for direct LAN/P2P so fast direct connections pay 0ms TLS wait
+        // and 0 relay requests, instead of blocking every connect for up to 900ms!
+        let async_relay_predial = std::env::var("QLINK_S5_ASYNC_RELAY_PREDIAL")
+            .ok()
+            .map(|v| {
+                let t = v.trim();
+                t != "0" && !t.eq_ignore_ascii_case("false")
+            })
+            .unwrap_or(true);
         let signal_ws_backup = allow_pure_relay.then(|| {
             let mut sid16 = [0u8; 16];
             sid16.copy_from_slice(session_id.as_bytes());
@@ -476,7 +495,7 @@ impl ViewerSession {
             }
         });
         let cf_relay_slot: Arc<Mutex<Option<CfRelayHandle>>> = Arc::new(Mutex::new(None));
-        let mut cf_relay_connected = false;
+        let cf_relay_connected_flag = Arc::new(AtomicBool::new(false));
         let cf_relay_url = if allow_pure_relay {
             resp.relay_grant
                 .as_ref()
@@ -485,36 +504,81 @@ impl ViewerSession {
         } else {
             None
         };
+        let mut cf_predial_handle: Option<tokio::task::JoinHandle<()>> = None;
         if let Some(ref cf_url) = cf_relay_url {
-            match connect_cf_ws_relay(
-                cf_url,
-                'v',
-                Duration::from_millis(900),
-                mux_handle.ws_inbound_sender(),
-            )
-            .await
-            {
-                Ok(cf_handle) => {
-                    let mut sid16 = [0u8; 16];
-                    sid16.copy_from_slice(session_id.as_bytes());
-                    mux_handle.set_ws_relay(Some(WsRelayRoute {
-                        sig_tx: cf_handle.sender.clone(),
-                        session_id_16: sid16,
-                        virtual_peer: RELAY_VIRTUAL_PEER_V4,
-                    }));
-                    *cf_relay_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cf_handle);
-                    cf_relay_connected = true;
-                    tracing::info!("Armed CF-First independent WS relay (Aliyun UDP kept as backup)");
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "CF WS relay pre-dial failed; Aliyun UDP relay remains ready");
+            if async_relay_predial && !opts.force_relay {
+                let bg_url = cf_url.clone();
+                let bg_mux = mux_handle.clone();
+                let bg_sid = session_id.clone();
+                let bg_slot = cf_relay_slot.clone();
+                let bg_flag = cf_relay_connected_flag.clone();
+                cf_predial_handle = Some(tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    match connect_cf_ws_relay(
+                        &bg_url,
+                        'v',
+                        Duration::from_millis(900),
+                        bg_mux.ws_inbound_sender(),
+                    )
+                    .await
+                    {
+                        Ok(cf_handle) => {
+                            let mut sid16 = [0u8; 16];
+                            sid16.copy_from_slice(bg_sid.as_bytes());
+                            bg_mux.set_ws_relay(Some(WsRelayRoute {
+                                sig_tx: cf_handle.sender.clone(),
+                                session_id_16: sid16,
+                                virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                            }));
+                            *bg_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cf_handle);
+                            bg_flag.store(true, Ordering::Release);
+                            tracing::info!("Armed async CF-First independent WS relay in background");
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "Async CF WS relay pre-dial failed; Aliyun UDP relay remains ready");
+                        }
+                    }
+                }));
+            } else {
+                match connect_cf_ws_relay(
+                    cf_url,
+                    'v',
+                    Duration::from_millis(900),
+                    mux_handle.ws_inbound_sender(),
+                )
+                .await
+                {
+                    Ok(cf_handle) => {
+                        let mut sid16 = [0u8; 16];
+                        sid16.copy_from_slice(session_id.as_bytes());
+                        mux_handle.set_ws_relay(Some(WsRelayRoute {
+                            sig_tx: cf_handle.sender.clone(),
+                            session_id_16: sid16,
+                            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                        }));
+                        *cf_relay_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cf_handle);
+                        cf_relay_connected_flag.store(true, Ordering::Release);
+                        tracing::info!("Armed CF-First independent WS relay (Aliyun UDP kept as backup)");
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "CF WS relay pre-dial failed; Aliyun UDP relay remains ready");
+                    }
                 }
             }
         }
 
         // Dual-mode fast-connect vs Plan-1 conservative downgrade (StabilityGuard):
         let safe_mode_plan1 = stability_guard().is_safe_mode(&opts.target_device_id);
-        let effective_grace = if cf_relay_connected && !opts.force_relay {
+        let cf_ready_now = cf_relay_connected_flag.load(Ordering::Acquire);
+        let effective_grace = if async_relay_predial && !opts.force_relay {
+            // Stage 5.1: Preserve a real P2P punching grace window (>=800ms) instead of crushing
+            // direct convergence down to 180ms just because a relay URL exists.
+            if relay_assist {
+                opts.p2p_grace.max(Duration::from_millis(4500))
+            } else {
+                opts.p2p_grace.max(Duration::from_millis(800))
+            }
+        } else if cf_ready_now && !opts.force_relay {
             if safe_mode_plan1 {
                 opts.p2p_grace.min(Duration::from_millis(800))
             } else {
@@ -553,6 +617,14 @@ impl ViewerSession {
         )
         .await?;
         let race_ms = race_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        if let Some(h) = cf_predial_handle.take() {
+            if won.route != RouteKind::RelayBackup {
+                h.abort();
+            } else {
+                let _ = tokio::time::timeout(Duration::from_millis(300), h).await;
+            }
+        }
+        let cf_relay_connected = cf_relay_connected_flag.load(Ordering::Acquire);
         if won.route == RouteKind::LanDirect {
             if let Some(ref h) = local_trickle_abort {
                 h.abort();
@@ -920,9 +992,16 @@ impl ViewerSession {
         let _ = ctrl_send.set_priority(0);
         let (out_tx, mut out_rx) = mpsc::channel::<ControlMessage>(256);
         let (in_tx, in_rx) = mpsc::channel::<ControlMessage>(128);
-        // 6-slot keyframe-priority receiver queue: absorbs brief decode/OS scheduler jitter without
-        // triggering false IDR storms, while fresh keyframes still evict stale frames immediately.
-        let (video_tx, video_rx) = qlink_media::pipeline::frame_queue::<ReconstructedFrame>(12);
+        // Bounded keyframe-priority receiver queue (default 4 slots ~= 67ms @ 60fps, matching direct path):
+        // avoids 12+4+64 multi-stage queue stacking while absorbing 5G/Wi-Fi microbursts without false IDR storms.
+        // Rollback override: `QLINK_VIEWER_RX_QUEUE_CAP=12`.
+        let rx_queue_cap = std::env::var("QLINK_VIEWER_RX_QUEUE_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|v| v.clamp(2, 24))
+            .unwrap_or(4);
+        let (video_tx, video_rx) =
+            qlink_media::pipeline::frame_queue::<ReconstructedFrame>(rx_queue_cap);
         let (audio_tx, audio_rx) = mpsc::channel::<AudioDatagram>(32);
         let latency = Arc::new(Mutex::new(SegmentedLatencyTracker::default()));
 
@@ -1039,7 +1118,8 @@ impl ViewerSession {
                 migration_ctrl.set_config(PathMigrationConfig::lan());
             }
             let mono_origin = Instant::now();
-            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            // 5ms expire/NACK cadence halves tail-loss detection lag (was 10ms) with minimal CPU cost
+            let mut tick = tokio::time::interval(Duration::from_millis(5));
             let mut last_fb = Instant::now();
             let mut last_idr_req = Instant::now();
             let mut last_frame_rx_at = Instant::now();
@@ -1082,8 +1162,28 @@ impl ViewerSession {
                 tokio::select! {
                     dg = dg_conn.read_datagram() => {
                         let bytes = match dg {
-                            Ok(bytes) => bytes,
-                            Err(_) => break,
+                            Ok(bytes) => {
+                                // QLK-037: Sync AEAD-verified QUIC frame progress into MuxHandle.
+                                let _ = dg_mux.sync_quic_aead_rx(
+                                    qlink_net::mux::quic_aead_decrypted_frame_count(&dg_conn.stats()),
+                                );
+                                bytes
+                            }
+                            Err(err) => {
+                                let gap = dg_mux.disconnect_gap_snapshot();
+                                tracing::warn!(
+                                    error = %err,
+                                    last_rx_gap_ms = gap.last_rx_gap_ms,
+                                    last_tx_gap_ms = gap.last_tx_gap_ms,
+                                    unanswered_tx_ms = gap.unanswered_tx_ms,
+                                    last_direct_pong_gap_ms = ?gap.last_direct_pong_gap_ms,
+                                    active_route = gap.active_route,
+                                    switch_count = gap.switch_count,
+                                    nat_timeout_suspected = gap.nat_timeout_suspected,
+                                    "Stage 5.2 Viewer disconnect gap snapshot"
+                                );
+                                break;
+                            }
                         };
                         if let Some((ahdr, apayload)) = qlink_proto::media::AudioPacketHeader::decode(bytes.clone()) {
                             // Bounded try_send: drop stale audio packet rather than stalling video!
@@ -1120,6 +1220,27 @@ impl ViewerSession {
                             }
                             last_frame_id = frame.frame_id;
                             frames_in_window += 1;
+                            if qlink_media::perf_trace::is_enabled() {
+                                let now_us = qlink_media::perf_trace::qpc_now_us();
+                                let fec_span_us = (frame.fec_span_ms.max(0.0) * 1000.0) as u64;
+                                let rtt_us = (dg_conn.rtt().as_micros()).min(u32::MAX as u128) as u32;
+                                let fl = u16::from(frame.keyframe)
+                                    | (u16::from(frame.flags & qlink_proto::media::FLAG_STATIC_KEEPALIVE != 0) << 1);
+                                qlink_media::perf_trace::record_stage(
+                                    qlink_media::perf_trace::ROLE_VIEWER,
+                                    qlink_media::perf_trace::PerfEventKind::RecvComplete,
+                                    frame.frame_id,
+                                    now_us,
+                                    fec_span_us,
+                                    rtt_us,
+                                    out.fec_recovered_shards,
+                                    0,
+                                    0,
+                                    0,
+                                    fl,
+                                    u32::from(frame.codec),
+                                );
+                            }
                             {
                                 let recv_mono_low = (mono_origin.elapsed().as_millis() & 0xFFFF) as u16;
                                 let rtt_ms = dg_conn.rtt().as_secs_f32() * 1000.0;
@@ -1174,17 +1295,26 @@ impl ViewerSession {
                         }
                     }
                     _ = tick.tick() => {
-                        decoder.set_rtt_ms(dg_conn.rtt().as_secs_f64() * 1000.0);
+                        // QLK-037: Keep AEAD frame counter fresh even when only ACK/stream frames arrive.
+                        let _ = dg_mux.sync_quic_aead_rx(
+                            qlink_net::mux::quic_aead_decrypted_frame_count(&dg_conn.stats()),
+                        );
+                        let jitter_now = dg_latency
+                            .lock()
+                            .map(|lt| f64::from(lt.net_arrival_jitter_ms()))
+                            .unwrap_or(0.0);
+                        let cur_rtt_ms = dg_conn.rtt().as_secs_f64() * 1000.0;
+                        decoder.set_network_conditions(
+                            cur_rtt_ms,
+                            jitter_now,
+                        );
                         let out = decoder.expire(Instant::now());
                         for nack in out.nack_requests {
                             let _ = dg_conn.send_datagram(nack.encode());
                         }
-                        // Phase 2.2: RTT-adaptive blackhole self-rescue watchdog:
-                        // - Low-RTT LAN/loopback (<25ms): rapid 400ms unilateral Relay rescue.
-                        // - WAN/IPv6/5G (>=25ms): 1400ms jitter allowance so wireless hiccups never
-                        //   falsely flip healthy Direct IPv6 onto Relay!
-                        let cur_rtt_ms = dg_conn.rtt().as_secs_f64() * 1000.0;
-                        match migration_ctrl.evaluate_health_with_rtt(&dg_mux, cur_rtt_ms) {
+                        // Phase 2.2 + Stage 4 S4.6: RTT & network-jitter adaptive blackhole self-rescue watchdog:
+                        // prevents 80ms P2P/Wi-Fi jitter bursts from falsely flipping Direct onto Relay.
+                        match migration_ctrl.evaluate_health_with_net(&dg_mux, cur_rtt_ms, jitter_now) {
                             MigrationAction::UnilateralRelayRescue { relay, epoch } => {
                                 if stability_guard().record_instability(&dg_target_id) {
                                     migration_ctrl.set_config(PathMigrationConfig::safe_plan1());
@@ -1214,6 +1344,22 @@ impl ViewerSession {
                                     silent_ms,
                                     "Sustained >3s path silence (network switch / blackhole): closing stale QUIC socket to trigger immediate auto-reconnect"
                                 );
+                                if qlink_media::perf_trace::is_enabled() {
+                                    qlink_media::perf_trace::record_stage(
+                                        qlink_media::perf_trace::ROLE_VIEWER,
+                                        qlink_media::perf_trace::PerfEventKind::ConnEvent,
+                                        0,
+                                        qlink_media::perf_trace::qpc_now_us(),
+                                        0,
+                                        1,
+                                        silent_ms.min(u32::MAX as u64) as u32,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                    );
+                                }
                                 dg_conn.close(2u32.into(), b"network switch blackhole reconnect");
                                 break;
                             }
@@ -1425,12 +1571,35 @@ impl ViewerSession {
             "{:?}",
             NatType::from_hint(local_nat_hint.load(Ordering::Relaxed))
         );
+        let remote_nat_str = format!(
+            "{:?}",
+            NatType::from_hint(remote_nat_hint.load(Ordering::Relaxed))
+        );
+        if qlink_media::perf_trace::is_enabled() {
+            let nat_pair = (u32::from(qlink_media::perf_trace::nat_label_to_code(&local_nat_str)) << 8)
+                | u32::from(qlink_media::perf_trace::nat_label_to_code(&remote_nat_str));
+            let r_code = u32::from(qlink_media::perf_trace::route_label_to_code(&initial_route_tag));
+            qlink_media::perf_trace::record_stage(
+                qlink_media::perf_trace::ROLE_VIEWER,
+                qlink_media::perf_trace::PerfEventKind::ConnectStage,
+                0,
+                qlink_media::perf_trace::qpc_now_us(),
+                u64::from(total_ms),
+                candidate_gather_ms,
+                signaling_ms,
+                race_ms,
+                quic_ms,
+                nat_pair,
+                1,
+                r_code,
+            );
+        }
         qlink_net::diag::report_connect_telemetry_async(
             &opts.hub_ws_url,
             qlink_net::diag::ConnectTelemetryReport {
                 platform: std::env::consts::OS.to_string(),
                 local_nat: local_nat_str.clone(),
-                remote_nat: "Unknown".to_string(),
+                remote_nat: remote_nat_str.clone(),
                 mode: mode_tag.clone(),
                 initial_route: initial_route_tag.clone(),
                 final_route: initial_route_tag.clone(),
@@ -1442,6 +1611,8 @@ impl ViewerSession {
                 total_ms,
                 success: true,
                 fail_reason: None,
+                candidate_gather_ms,
+                ..Default::default()
             },
         );
 
@@ -1462,6 +1633,7 @@ impl ViewerSession {
             let prom_init_route = initial_route_tag.clone();
             let prom_mode = mode_tag.clone();
             let prom_local_nat = local_nat_str.clone();
+            let prom_remote_nat = remote_nat_str.clone();
             let prom_local_nat_atomic = local_nat_hint.clone();
             let prom_target_id = opts.target_device_id.clone();
             Some(
@@ -1562,6 +1734,8 @@ impl ViewerSession {
                                         round_seed,
                                         ..BgBirthdayConfig::default()
                                     };
+                                    let observed_public_v4s: Vec<std::net::Ipv4Addr> =
+                                        v4_ports_by_ip.keys().copied().collect();
                                     let bg_win = match my_role {
                                         BirthdayRole::EasySprayer | BirthdayRole::DualStride => {
                                             run_bg_birthday_easy_sprayer(
@@ -1569,6 +1743,7 @@ impl ViewerSession {
                                                 rx,
                                                 probe_key,
                                                 hard_ip,
+                                                &observed_public_v4s,
                                                 anchor_ports,
                                                 None,
                                                 cfg,
@@ -1636,12 +1811,29 @@ impl ViewerSession {
                                 overlap_ms,
                                 "Coordinated Background Relay -> P2P hot promotion succeeded!"
                             );
+                            if qlink_media::perf_trace::is_enabled() {
+                                let final_tag = if route_kind == 0 { "lan" } else { "ipv4_p2p" };
+                                qlink_media::perf_trace::record_stage(
+                                    qlink_media::perf_trace::ROLE_VIEWER,
+                                    qlink_media::perf_trace::PerfEventKind::ConnEvent,
+                                    0,
+                                    qlink_media::perf_trace::qpc_now_us(),
+                                    0,
+                                    3,
+                                    u32::from(qlink_media::perf_trace::route_label_to_code(&prom_init_route)),
+                                    u32::from(qlink_media::perf_trace::route_label_to_code(final_tag)),
+                                    0,
+                                    0,
+                                    1,
+                                    u32::from(route_kind),
+                                );
+                            }
                             qlink_net::diag::report_connect_telemetry_async(
                                 &prom_hub_url,
                                 qlink_net::diag::ConnectTelemetryReport {
                                     platform: std::env::consts::OS.to_string(),
                                     local_nat: prom_local_nat.clone(),
-                                    remote_nat: "Unknown".to_string(),
+                                    remote_nat: prom_remote_nat.clone(),
                                     mode: prom_mode.clone(),
                                     initial_route: prom_init_route.clone(),
                                     final_route: if route_kind == 0 { "lan" } else { "ipv4_p2p" }.into(),
@@ -1653,6 +1845,9 @@ impl ViewerSession {
                                     total_ms,
                                     success: true,
                                     fail_reason: None,
+                                    candidate_gather_ms,
+                                    path_switch_count: 1,
+                                    ..Default::default()
                                 },
                             );
                             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1668,31 +1863,230 @@ impl ViewerSession {
             None
         };
 
-        // M3 Active Disco 3s keepalive + OS netmon network-change handler (Wi-Fi <-> 5G roaming).
+        // Stage 5.2 / 5.3 / 5.4: Live DiscoTracker keepalive + 3D path quality probing + fast netmon migration.
         let disco_netmon_handle = {
             let dn_mux = mux_handle.clone();
             let dn_ctrl_tx = out_tx.clone();
             let dn_nat_atomic = local_nat_hint.clone();
             let dn_is_loopback = is_loopback_hub;
+            let dn_conn = conn.clone();
+            let dn_probe_slot = probe_rx_slot.clone();
+            let dn_alt_cands = remote_direct_candidates.clone();
+            let dn_net_metrics = net_metrics.clone();
+            let dn_path_epoch = path_epoch.clone();
+            let dn_initial_route = won.route;
+            let dn_initial_rtt = won.rtt_ms;
+            let dn_hotspot = won.hotspot_link;
+            let dn_safe_plan1 = safe_mode_plan1;
             Some(
                 tokio::spawn(async move {
+                    let path_quality_enabled = std::env::var("QLINK_S5_PATH_QUALITY")
+                        .ok()
+                        .map(|v| {
+                            let t = v.trim();
+                            t != "0" && !t.eq_ignore_ascii_case("false")
+                        })
+                        .unwrap_or(true);
+                    let fast_migration_enabled = std::env::var("QLINK_S5_FAST_MIGRATION")
+                        .ok()
+                        .map(|v| {
+                            let t = v.trim();
+                            t != "0" && !t.eq_ignore_ascii_case("false")
+                        })
+                        .unwrap_or(true);
+                    let keepalive_aligned = std::env::var("QLINK_S5_NAT_KEEPALIVE")
+                        .ok()
+                        .map(|v| {
+                            let t = v.trim();
+                            t != "0" && !t.eq_ignore_ascii_case("false")
+                        })
+                        .unwrap_or(true);
+
+                    let profile = if !keepalive_aligned {
+                        qlink_net::disco::DiscoProfile::default()
+                    } else if dn_safe_plan1 {
+                        qlink_net::disco::DiscoProfile::safe_plan1()
+                    } else if dn_initial_route == RouteKind::LanDirect {
+                        qlink_net::disco::DiscoProfile::lan()
+                    } else if dn_hotspot
+                        || NatType::from_hint(dn_nat_atomic.load(Ordering::Relaxed)).is_symmetric()
+                    {
+                        qlink_net::disco::DiscoProfile::aggressive_nat()
+                    } else {
+                        qlink_net::disco::DiscoProfile::wan_p2p()
+                    };
+
+                    let mut disco = qlink_net::disco::DiscoTracker::with_profile(Instant::now(), profile);
+                    if let Some(alias) = dn_mux.alias_snapshot() {
+                        if let PhysicalTarget::Direct(peer) = alias.active {
+                            disco.set_active_direct(peer, dn_initial_rtt, Instant::now());
+                        }
+                    }
+
                     let mut net_rx = qlink_net::netmon::subscribe_network_changes();
-                    let mut hb_tick =
-                        tokio::time::interval(qlink_net::disco::DISCO_HEARTBEAT_INTERVAL);
-                    hb_tick.tick().await;
+                    let mut poll_tick = tokio::time::interval(Duration::from_millis(250));
+                    poll_tick.tick().await;
+                    let mut quality_ticks: u32 = 0;
+                    // Stage 5.4: `(net_change_started_at, baseline_aead_frames)` for <=1.5s verify / <=3s recovery.
+                    let mut pending_net_migration: Option<(Instant, u64)> = None;
+
                     loop {
                         tokio::select! {
-                            _ = hb_tick.tick() => {
-                                if let Some(alias) = dn_mux.alias_snapshot() {
-                                    if let PhysicalTarget::Direct(peer) = alias.active {
-                                        let mut nonce = [0u8; 8];
-                                        rand::thread_rng().fill_bytes(&mut nonce);
-                                        let ping = qlink_net::connector::build_probe(
-                                            qlink_net::migration::PROBE_KIND_PING,
-                                            nonce,
-                                            &probe_key,
+                            _ = dn_conn.closed() => break,
+                            _ = poll_tick.tick() => {
+                                let now = Instant::now();
+                                let cur_aead = qlink_net::mux::quic_aead_decrypted_frame_count(&dn_conn.stats());
+                                let _ = dn_mux.sync_quic_aead_rx(cur_aead);
+
+                                // 1) Drain incoming Disco PONGs / PINGs whenever `probe_rx_slot` is not held by bg_promoter
+                                let mut got_fresh_pong = false;
+                                if let Ok(mut guard) = dn_probe_slot.try_lock() {
+                                    if let Some(rx) = guard.as_mut() {
+                                        while let Ok(pkt) = rx.try_recv() {
+                                            let action = disco
+                                                .handle_packet(&dn_mux, &probe_key, pkt.from, &pkt.data)
+                                                .await;
+                                            if disco.active_direct() == Some(pkt.from) {
+                                                dn_mux.record_direct_pong();
+                                                got_fresh_pong = true;
+                                            }
+                                            if path_quality_enabled {
+                                                match action {
+                                                    qlink_net::disco::DiscoAction::SwitchToBetter {
+                                                        new_addr,
+                                                        new_rtt_ms,
+                                                        old_rtt_ms,
+                                                    } => {
+                                                        let overlap = Duration::from_millis(200);
+                                                        let epoch = dn_mux.switch_alias_with_dual_send(
+                                                            PhysicalTarget::Direct(new_addr),
+                                                            overlap,
+                                                        );
+                                                        let route_kind = match new_addr {
+                                                            SocketAddr::V4(v4) if v4.ip().is_private() || v4.ip().is_loopback() => 0,
+                                                            _ => 2,
+                                                        };
+                                                        let _ = dn_ctrl_tx
+                                                            .try_send(ControlMessage {
+                                                                seq: 0,
+                                                                ts_ms: now_ms(),
+                                                                payload: Some(ControlPayload::SwitchPath(SwitchPath {
+                                                                    epoch,
+                                                                    route_kind,
+                                                                    peer_addr: new_addr.to_string(),
+                                                                    overlap_ms: 200,
+                                                                })),
+                                                            });
+                                                        dn_path_epoch.fetch_add(1, Ordering::AcqRel);
+                                                        tracing::info!(
+                                                            %new_addr,
+                                                            new_rtt_ms = format!("{new_rtt_ms:.1}"),
+                                                            old_rtt_ms = format!("{old_rtt_ms:.1}"),
+                                                            "Stage 5.3 Disco switched to faster direct path with hysteresis"
+                                                        );
+                                                    }
+                                                    qlink_net::disco::DiscoAction::ProbeAlternatives => {
+                                                        for &cand in dn_alt_cands.iter().take(6) {
+                                                            if Some(cand) != disco.active_direct() {
+                                                                let _ = disco.send_ping(&dn_mux, &probe_key, cand).await;
+                                                            }
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // 2) Stage 5.4: Check fast network-change migration verification window (1.5s cap)
+                                if let Some((changed_at, baseline_aead)) = pending_net_migration {
+                                    if cur_aead > baseline_aead || got_fresh_pong {
+                                        let recovery_ms = changed_at.elapsed().as_millis() as u64;
+                                        pending_net_migration = None;
+                                        tracing::info!(
+                                            recovery_ms,
+                                            "Stage 5.4: Network switch migrated seamlessly over rebound UDP socket (0 reconnects)"
                                         );
-                                        let _ = dn_mux.send_raw(&ping, peer).await;
+                                    } else if changed_at.elapsed() >= Duration::from_millis(1500) {
+                                        let gap = dn_mux.disconnect_gap_snapshot();
+                                        tracing::warn!(
+                                            elapsed_ms = changed_at.elapsed().as_millis() as u64,
+                                            last_rx_gap_ms = gap.last_rx_gap_ms,
+                                            "Stage 5.4: Rebound socket saw no peer reply within 1.5s after network change; closing stale QUIC to trigger <=3s fast rebuild"
+                                        );
+                                        dn_conn.close(3u32.into(), b"netmon fast migration rebuild");
+                                        break;
+                                    }
+                                }
+
+                                // 3) Sync active direct address & run Disco keepalive + 3D quality checks
+                                if let Some(alias) = dn_mux.alias_snapshot() {
+                                    match alias.active {
+                                        PhysicalTarget::Direct(peer) => {
+                                            if disco.active_direct() != Some(peer) {
+                                                let rtt = dn_conn.rtt().as_secs_f64() * 1000.0;
+                                                disco.set_active_direct(peer, rtt, now);
+                                            }
+                                            match disco.poll_due(now) {
+                                                qlink_net::disco::DiscoAction::SendHeartbeat(target) => {
+                                                    let _ = disco.send_ping(&dn_mux, &probe_key, target).await;
+                                                }
+                                                qlink_net::disco::DiscoAction::ProbeAlternatives if path_quality_enabled => {
+                                                    for &cand in dn_alt_cands.iter().take(6) {
+                                                        if cand != peer {
+                                                            let _ = disco.send_ping(&dn_mux, &probe_key, cand).await;
+                                                        }
+                                                    }
+                                                }
+                                                qlink_net::disco::DiscoAction::TrustExpired { stale_addr, silent_ms } => {
+                                                    tracing::warn!(
+                                                        %stale_addr,
+                                                        silent_ms,
+                                                        "Stage 5.2/5.3: Disco direct heartbeat trust expired; probing alternative direct candidates"
+                                                    );
+                                                    for &cand in dn_alt_cands.iter().take(6) {
+                                                        let _ = disco.send_ping(&dn_mux, &probe_key, cand).await;
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                            quality_ticks = quality_ticks.wrapping_add(1);
+                                            if path_quality_enabled && quality_ticks % 4 == 0 {
+                                                let qpath = dn_conn.stats().path;
+                                                let rtt_s = dn_conn.rtt().as_secs_f64().max(0.001);
+                                                let est_bw_kbps = (qpath.cwnd as f64 * 8.0) / (rtt_s * 1000.0);
+                                                let loss_pct = dn_net_metrics
+                                                    .lock()
+                                                    .map(|m| f64::from(m.transport_loss_percent))
+                                                    .unwrap_or(0.0);
+                                                if let qlink_net::disco::DiscoAction::QualityDegraded {
+                                                    active_addr,
+                                                    rtt_ms,
+                                                    loss_pct,
+                                                    est_bw_kbps,
+                                                } = disco.update_transport_quality(rtt_s * 1000.0, loss_pct, est_bw_kbps, now)
+                                                {
+                                                    tracing::warn!(
+                                                        %active_addr,
+                                                        rtt_ms = format!("{rtt_ms:.1}"),
+                                                        loss_pct = format!("{loss_pct:.1}"),
+                                                        est_bw_kbps = format!("{est_bw_kbps:.0}"),
+                                                        "Stage 5.3: Direct path sustained quality degradation; probing alternative direct paths"
+                                                    );
+                                                    for &cand in dn_alt_cands.iter().take(6) {
+                                                        if cand != active_addr {
+                                                            let _ = disco.send_ping(&dn_mux, &probe_key, cand).await;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        _ => {
+                                            if disco.active_direct().is_some() {
+                                                disco.clear_active_direct();
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1703,16 +2097,33 @@ impl ViewerSession {
                                 tracing::info!(
                                     seq = ev.seq,
                                     ?ev.source,
-                                    "Viewer netmon: network interface changed; refreshing TUN bypass & pushing CandidateUpdate"
+                                    fast_migration = fast_migration_enabled,
+                                    "Viewer netmon: network interface changed; rebinding socket & probing direct migration"
                                 );
                                 qlink_net::netcheck::invalidate_netcheck_cache();
-                                let _ = dn_mux.enable_tun_bypass();
+                                qlink_net::connector::invalidate_stun_pool_cache();
+                                if fast_migration_enabled {
+                                    if let Err(e) = dn_mux.rebind_for_network_change() {
+                                        tracing::warn!(error = %e, "Stage 5.4: UDP socket rebind failed; refreshing TUN bypass");
+                                        let _ = dn_mux.enable_tun_bypass();
+                                    }
+                                    let baseline_aead = qlink_net::mux::quic_aead_decrypted_frame_count(&dn_conn.stats());
+                                    pending_net_migration = Some((Instant::now(), baseline_aead));
+                                } else {
+                                    let _ = dn_mux.enable_tun_bypass();
+                                }
                                 // Re-register armed UDP Relay on new uplink so rescue path stays hot
                                 if let Some(alias) = dn_mux.alias_snapshot() {
                                     if let Some(relay) = alias.armed_relay {
                                         let _ = dn_mux
                                             .register_with_relay(relay.server_addr, relay.session_token)
                                             .await;
+                                    }
+                                    // Immediately burst 3 authenticated PINGs to known direct peer on new socket
+                                    if let Some(direct_peer) = alias.known_direct {
+                                        for _ in 0..3 {
+                                            let _ = disco.send_ping(&dn_mux, &probe_key, direct_peer).await;
+                                        }
                                     }
                                 }
                                 let (fresh_cands, _) =
@@ -1726,7 +2137,7 @@ impl ViewerSession {
                                     }
                                 }
                                 let _ = dn_ctrl_tx
-                                    .send(ControlMessage {
+                                    .try_send(ControlMessage {
                                         seq: 0,
                                         ts_ms: now_ms(),
                                         payload: Some(ControlPayload::CandidateUpdate(
@@ -1736,8 +2147,7 @@ impl ViewerSession {
                                                 network_changed: true,
                                             },
                                         )),
-                                    })
-                                    .await;
+                                    });
                             }
                         }
                     }
@@ -1959,7 +2369,8 @@ impl ViewerSession {
             let mut decoder = FecDecoder::new();
             decoder.set_rtt_ms(dg_conn.rtt().as_secs_f64() * 1000.0);
             let mono_origin = Instant::now();
-            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            // 5ms expire/NACK cadence halves tail-loss detection lag (was 10ms) with minimal CPU cost
+            let mut tick = tokio::time::interval(Duration::from_millis(5));
             let mut last_idr_req = Instant::now();
             let mut last_frame_id: u32 = 0;
 
@@ -2023,7 +2434,14 @@ impl ViewerSession {
                         }
                     }
                     _ = tick.tick() => {
-                        decoder.set_rtt_ms(dg_conn.rtt().as_secs_f64() * 1000.0);
+                        let jitter_now = dg_latency
+                            .lock()
+                            .map(|lt| f64::from(lt.net_arrival_jitter_ms()))
+                            .unwrap_or(0.0);
+                        decoder.set_network_conditions(
+                            dg_conn.rtt().as_secs_f64() * 1000.0,
+                            jitter_now,
+                        );
                         let out = decoder.expire(Instant::now());
                         for nack in out.nack_requests {
                             let _ = dg_conn.send_datagram(nack.encode());

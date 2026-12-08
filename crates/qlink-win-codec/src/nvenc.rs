@@ -177,6 +177,7 @@ struct NvencReconfigState {
     current_max_qp: u32,
     current_fps: u32,
     current_tight_vbv: bool,
+    current_content_hint: crate::codec::EncoderContentHint,
 }
 
 unsafe impl Send for NvencReconfigState {}
@@ -517,6 +518,7 @@ impl NvencEncoder {
                 current_max_qp: 34,
                 current_fps: fps,
                 current_tight_vbv: false,
+                current_content_hint: crate::codec::EncoderContentHint::OfficeText,
             }),
             codec: opts.codec,
             chroma: opts.chroma,
@@ -775,6 +777,121 @@ impl NvencEncoder {
         }
         encode_res
     }
+
+    fn apply_rc_reconfigure(
+        &self,
+        bitrate_kbps: u32,
+        min_qp: u32,
+        max_qp: u32,
+        fps: u32,
+        tight_vbv: bool,
+        hint_override: Option<crate::codec::EncoderContentHint>,
+    ) -> bool {
+        let Some(reconf_fn) = self.fns.nvEncReconfigureEncoder else {
+            return false;
+        };
+        let Ok(mut st_guard) = self.reconfig.lock() else {
+            return false;
+        };
+        let clamped_kbps = bitrate_kbps.clamp(500, 150_000);
+        let clamped_min_qp = min_qp.clamp(4, 46);
+        let clamped_max_qp = max_qp.clamp(clamped_min_qp, 51);
+        let clamped_fps = fps.clamp(5, 240);
+        let next_hint = hint_override.unwrap_or(st_guard.current_content_hint);
+        if clamped_kbps == st_guard.current_bitrate_kbps
+            && clamped_min_qp == st_guard.current_min_qp
+            && clamped_max_qp == st_guard.current_max_qp
+            && clamped_fps == st_guard.current_fps
+            && tight_vbv == st_guard.current_tight_vbv
+            && next_hint == st_guard.current_content_hint
+        {
+            return true;
+        }
+        let avg_bps = clamped_kbps.saturating_mul(1000);
+        let max_bps = (avg_bps / 4).saturating_mul(5).min(150_000_000).max(avg_bps);
+        let vbv_buf = if tight_vbv {
+            ((avg_bps / clamped_fps.max(30)).saturating_mul(2)).clamp(128_000, 4_000_000)
+        } else {
+            (avg_bps / 4).clamp(128_000, 16_000_000)
+        };
+        st_guard.enc_config.rcParams.averageBitRate = avg_bps;
+        st_guard.enc_config.rcParams.maxBitRate = max_bps;
+        st_guard.enc_config.rcParams.vbvBufferSize = vbv_buf;
+        st_guard.enc_config.rcParams.vbvInitialDelay = vbv_buf;
+        let adaptive = !matches!(
+            std::env::var("QLINK_CONTENT_ADAPTIVE_ENC").as_deref(),
+            Ok("0") | Ok("false") | Ok("FALSE")
+        );
+        if adaptive {
+            match next_hint {
+                crate::codec::EncoderContentHint::Static
+                | crate::codec::EncoderContentHint::OfficeText => {
+                    let min_i = clamped_min_qp.saturating_sub(2).max(4);
+                    let max_i = clamped_max_qp.saturating_sub(4).max(min_i);
+                    st_guard
+                        .enc_config
+                        .rcParams
+                        .set_qp_bounds_split(clamped_min_qp, clamped_max_qp, min_i, max_i);
+                    st_guard
+                        .enc_config
+                        .rcParams
+                        .set_spatial_aq(self.spatial_aq_active, 8);
+                    st_guard.enc_config.rcParams.set_temporal_aq(false);
+                    st_guard.enc_config.rcParams.lowDelayKeyFrameScale = 2;
+                }
+                crate::codec::EncoderContentHint::Motion => {
+                    st_guard.enc_config.rcParams.set_qp_bounds_split(
+                        clamped_min_qp,
+                        clamped_max_qp,
+                        clamped_min_qp,
+                        clamped_max_qp,
+                    );
+                    st_guard
+                        .enc_config
+                        .rcParams
+                        .set_spatial_aq(self.spatial_aq_active, 5);
+                    st_guard.enc_config.rcParams.set_temporal_aq(true);
+                    st_guard.enc_config.rcParams.lowDelayKeyFrameScale = 1;
+                }
+            }
+        } else {
+            st_guard
+                .enc_config
+                .rcParams
+                .set_qp_bounds(clamped_min_qp, clamped_max_qp);
+        }
+        st_guard.enc_config.frameIntervalP = 1; // Always enforce zero B-frames!
+        st_guard.init_params.frameRateNum = clamped_fps;
+        let cfg_ptr: *mut NV_ENC_CONFIG = (&mut *st_guard.enc_config) as *mut NV_ENC_CONFIG;
+        st_guard.init_params.encodeConfig = cfg_ptr;
+
+        let mut reconf = NV_ENC_RECONFIGURE_PARAMS {
+            version: NV_ENC_RECONFIGURE_PARAMS_VER,
+            reInitEncodeParams: st_guard.init_params,
+            flags: 0,
+        };
+        let rc = unsafe { reconf_fn(self.encoder, &mut reconf) };
+        if rc == NV_ENC_SUCCESS {
+            st_guard.current_bitrate_kbps = clamped_kbps;
+            st_guard.current_min_qp = clamped_min_qp;
+            st_guard.current_max_qp = clamped_max_qp;
+            st_guard.current_fps = clamped_fps;
+            st_guard.current_tight_vbv = tight_vbv;
+            st_guard.current_content_hint = next_hint;
+            true
+        } else {
+            tracing::warn!(
+                status = status_name(rc),
+                code = rc,
+                bitrate_kbps = clamped_kbps,
+                min_qp = clamped_min_qp,
+                max_qp = clamped_max_qp,
+                fps = clamped_fps,
+                "nvEncReconfigureEncoder rejected rate/QP/content change"
+            );
+            false
+        }
+    }
 }
 
 impl VideoEncoder for NvencEncoder {
@@ -828,68 +945,26 @@ impl VideoEncoder for NvencEncoder {
         fps: u32,
         tight_vbv: bool,
     ) -> bool {
-        let Some(reconf_fn) = self.fns.nvEncReconfigureEncoder else {
-            return false;
-        };
-        let Ok(mut st_guard) = self.reconfig.lock() else {
-            return false;
-        };
-        let clamped_kbps = bitrate_kbps.clamp(500, 150_000);
-        let clamped_min_qp = min_qp.clamp(4, 46);
-        let clamped_max_qp = max_qp.clamp(clamped_min_qp, 51);
-        let clamped_fps = fps.clamp(5, 240);
-        if clamped_kbps == st_guard.current_bitrate_kbps
-            && clamped_min_qp == st_guard.current_min_qp
-            && clamped_max_qp == st_guard.current_max_qp
-            && clamped_fps == st_guard.current_fps
-            && tight_vbv == st_guard.current_tight_vbv
-        {
-            return true;
-        }
-        let avg_bps = clamped_kbps.saturating_mul(1000);
-        let max_bps = (avg_bps / 4).saturating_mul(5).min(150_000_000).max(avg_bps);
-        // Gaming intent uses tight 2-frame VBV to cap burst jitter; Office/Auto uses 0.25s VBV for smooth quality.
-        let vbv_buf = if tight_vbv {
-            ((avg_bps / clamped_fps.max(30)).saturating_mul(2)).clamp(128_000, 4_000_000)
-        } else {
-            (avg_bps / 4).clamp(128_000, 16_000_000)
-        };
-        st_guard.enc_config.rcParams.averageBitRate = avg_bps;
-        st_guard.enc_config.rcParams.maxBitRate = max_bps;
-        st_guard.enc_config.rcParams.vbvBufferSize = vbv_buf;
-        st_guard.enc_config.rcParams.vbvInitialDelay = vbv_buf;
-        st_guard.enc_config.rcParams.set_qp_bounds(clamped_min_qp, clamped_max_qp);
-        st_guard.init_params.frameRateNum = clamped_fps;
-        let cfg_ptr: *mut NV_ENC_CONFIG = (&mut *st_guard.enc_config) as *mut NV_ENC_CONFIG;
-        st_guard.init_params.encodeConfig = cfg_ptr;
+        self.apply_rc_reconfigure(bitrate_kbps, min_qp, max_qp, fps, tight_vbv, None)
+    }
 
-        let mut reconf = NV_ENC_RECONFIGURE_PARAMS {
-            version: NV_ENC_RECONFIGURE_PARAMS_VER,
-            reInitEncodeParams: st_guard.init_params,
-            // bit 0 = resetEncoder = 0, bit 1 = forceIDR = 0:
-            // Seamless mid-GOP hardware rate-control/QP/FPS update WITHOUT invalidating DPB references!
-            flags: 0,
+    fn set_content_hint(&self, hint: crate::codec::EncoderContentHint) {
+        let cur = match self.reconfig.lock() {
+            Ok(g) => {
+                if g.current_content_hint == hint {
+                    return;
+                }
+                (
+                    g.current_bitrate_kbps,
+                    g.current_min_qp,
+                    g.current_max_qp,
+                    g.current_fps,
+                    g.current_tight_vbv,
+                )
+            }
+            Err(_) => return,
         };
-        let rc = unsafe { reconf_fn(self.encoder, &mut reconf) };
-        if rc == NV_ENC_SUCCESS {
-            st_guard.current_bitrate_kbps = clamped_kbps;
-            st_guard.current_min_qp = clamped_min_qp;
-            st_guard.current_max_qp = clamped_max_qp;
-            st_guard.current_fps = clamped_fps;
-            st_guard.current_tight_vbv = tight_vbv;
-            true
-        } else {
-            tracing::warn!(
-                status = status_name(rc),
-                code = rc,
-                bitrate_kbps = clamped_kbps,
-                min_qp = clamped_min_qp,
-                max_qp = clamped_max_qp,
-                fps = clamped_fps,
-                "nvEncReconfigureEncoder rejected rate/QP change"
-            );
-            false
-        }
+        let _ = self.apply_rc_reconfigure(cur.0, cur.1, cur.2, cur.3, cur.4, Some(hint));
     }
 
     /// M2 Hero Feature: Single-instance `< 2ms` live resolution + bitrate + QP hot-reconfigure

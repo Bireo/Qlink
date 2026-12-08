@@ -38,15 +38,41 @@ pub fn compute_scaled_cursor_dims(
     Some((sw, sh, shx, shy))
 }
 
+/// Hard dimension cap for software BGRA cursor scaling preventing integer overflow / OOM (QLK-052).
+const MAX_CURSOR_SCALE_DIM: u32 = 512;
+
 /// Bilinear-scales a premultiplied/straight BGRA cursor bitmap from `(sw, sh)` to `(dw, dh)`.
 pub fn scale_bgra_cursor(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
-    if sw == dw && sh == dh && src.len() >= (sw * sh * 4) as usize {
-        return src[..(sw * sh * 4) as usize].to_vec();
+    if sw == 0
+        || sh == 0
+        || dw == 0
+        || dh == 0
+        || sw > MAX_CURSOR_SCALE_DIM
+        || sh > MAX_CURSOR_SCALE_DIM
+        || dw > MAX_CURSOR_SCALE_DIM
+        || dh > MAX_CURSOR_SCALE_DIM
+    {
+        return Vec::new();
     }
-    let mut dst = vec![0u8; (dw * dh * 4) as usize];
-    if sw == 0 || sh == 0 || src.len() < (sw * sh * 4) as usize {
-        return dst;
+    let Some(src_len) = (sw as usize)
+        .checked_mul(sh as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+    let Some(dst_len) = (dw as usize)
+        .checked_mul(dh as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+    if src.len() < src_len {
+        return Vec::new();
     }
+    if sw == dw && sh == dh {
+        return src[..src_len].to_vec();
+    }
+    let mut dst = vec![0u8; dst_len];
     for y in 0..dh {
         let fy = (y as f32 + 0.5) * (sh as f32 / dh as f32) - 0.5;
         let y0 = (fy.floor() as i32).clamp(0, sh as i32 - 1) as u32;
@@ -449,5 +475,17 @@ mod tests {
                 assert!(matches!(hc, Some(Some(_))), "must build native HCURSOR #{id}");
             }
         }
+    }
+
+    #[test]
+    fn qlk052_scale_bgra_cursor_checked_mul_prevents_overflow() {
+        let small = vec![255u8; 4 * 4 * 4];
+        // Normal scale succeeds
+        assert_eq!(scale_bgra_cursor(&small, 4, 4, 8, 8).len(), 8 * 8 * 4);
+        // Overflowing / oversized cursor dimensions safely return empty without panic or OOM
+        assert!(scale_bgra_cursor(&small, 65536, 65536, 32, 32).is_empty());
+        assert!(scale_bgra_cursor(&small, 4, 4, 65536, 65536).is_empty());
+        assert!(scale_bgra_cursor(&small, 0, 4, 4, 4).is_empty());
+        assert!(scale_bgra_cursor(&small, 4, 4, 0, 4).is_empty());
     }
 }

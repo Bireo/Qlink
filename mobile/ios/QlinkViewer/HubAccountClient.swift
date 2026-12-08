@@ -406,18 +406,32 @@ enum HubAccountClient {
         )
     }
 
-    static func bindDevice(hubHttp: String, token: String, deviceId: String, hostname: String) async {
+    @discardableResult
+    static func bindDevice(
+        hubHttp: String,
+        token: String,
+        deviceId: String,
+        hostname: String,
+        popFields: [String: Any]? = nil
+    ) async -> Bool {
         struct Empty: Decodable {}
-        let _: Empty? = try? await request(
+        var body: [String: Any] = [
+            "device_id": deviceId,
+            "hostname": hostname,
+            "os_name": "ios",
+            "allow_control": false
+        ]
+        if let popFields {
+            if let pk = popFields["public_key_hex"] as? String { body["public_key_hex"] = pk }
+            if let ts = popFields["bind_timestamp"] { body["bind_timestamp"] = ts }
+            if let sig = popFields["bind_signature_hex"] as? String { body["bind_signature_hex"] = sig }
+        }
+        let resp: Empty? = try? await request(
             hubHttp: hubHttp, method: "POST", path: "/api/devices/bind",
-            body: [
-                "device_id": deviceId,
-                "hostname": hostname,
-                "os_name": "ios",
-                "allow_control": false
-            ],
+            body: body,
             token: token
         )
+        return resp != nil
     }
 
     private static func encodePathSegment(_ raw: String) -> String {
