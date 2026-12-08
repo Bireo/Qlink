@@ -1402,6 +1402,8 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 };
                                 coord.update_delta_rtt(est_bw, kbps_u32, f64::from(rtt_ms), Instant::now());
                             }
+                            let th_now = task_thermal.load(std::sync::atomic::Ordering::Relaxed);
+                            session.set_thermal_level(th_now);
                             let snap_payload = serde_json::json!({
                                 "type": "telemetry_ex",
                                 "session_id": session.session_id,
@@ -1453,11 +1455,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 "cwnd_bytes": qpath.cwnd,
                                 "congestion_events": qpath.congestion_events,
                                 "mtu": qpath.current_mtu,
-                                "thermal_level": {
-                                    let th = task_thermal.load(std::sync::atomic::Ordering::Relaxed);
-                                    session.set_thermal_level(th);
-                                    th
-                                },
+                                "thermal_level": th_now,
                             });
                             if let Ok(mut ls) = task_latest_snap.lock() {
                                 *ls = Some(snap_payload.clone());
