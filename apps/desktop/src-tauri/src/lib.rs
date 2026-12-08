@@ -2536,23 +2536,22 @@ fn start_host_daemon(
 
                 let exit_code = {
                     let mut guard = lock_unpoisoned(&host_proc_arc);
-                    if let Some(ch) = guard.as_mut() {
+                    if let Some(mut ch) = guard.take() {
                         match ch.try_wait() {
-                            Ok(Some(status)) => {
-                                *guard = None;
-                                status.code()
+                            Ok(Some(status)) => status.code(),
+                            Ok(None) => {
+                                // Ensure old daemon fully terminates before respawning to prevent
+                                // two `qlink-host-win` processes racing on the same device_id!
+                                let _ = ch.kill();
+                                ch.wait().ok().and_then(|s| s.code())
                             }
-                            Ok(None) => None,
-                            Err(_) => {
-                                *guard = None;
-                                Some(-1)
-                            }
+                            Err(_) => Some(-1),
                         }
                     } else {
-                        Some(0)
+                        Some(-1)
                     }
                 };
-                if exit_code == Some(0) {
+                if manual_stop_arc.load(Ordering::Acquire) || gen_arc.load(Ordering::Acquire) != my_gen {
                     break;
                 }
 
@@ -2566,22 +2565,21 @@ fn start_host_daemon(
                     format!("ts={ts}\nexit_code={exit_code:?}\nstderr_tail:\n{tail}\n"),
                 );
 
-                if restart_window_start.elapsed() > Duration::from_secs(60) {
+                if restart_window_start.elapsed() > Duration::from_secs(120) {
                     restart_window_start = Instant::now();
                     restarts_in_window = 0;
                 }
-                if restarts_in_window >= 3 {
-                    let _ = app_clone.emit(
-                        "host-crashed",
-                        serde_json::json!({ "restarted": false, "exit_code": exit_code }),
-                    );
-                    break;
-                }
-                restarts_in_window += 1;
-                let backoff_secs = (1u64 << (restarts_in_window - 1)).min(6);
+                restarts_in_window = restarts_in_window.saturating_add(1);
+                // Never permanently abandon host supervision on transient GPU TDR / wake bursts:
+                // escalate to capped 30s backoff so the PC ALWAYS self-heals back online!
+                let backoff_secs = if restarts_in_window <= 3 {
+                    (1u64 << (restarts_in_window - 1)).min(6)
+                } else {
+                    30
+                };
                 let _ = app_clone.emit(
                     "host-crashed",
-                    serde_json::json!({ "restarted": true, "attempt": restarts_in_window, "backoff_secs": backoff_secs }),
+                    serde_json::json!({ "restarted": true, "attempt": restarts_in_window, "backoff_secs": backoff_secs, "exit_code": exit_code }),
                 );
                 std::thread::sleep(Duration::from_secs(backoff_secs));
                 if manual_stop_arc.load(Ordering::Acquire) || gen_arc.load(Ordering::Acquire) != my_gen {

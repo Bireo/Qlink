@@ -2687,7 +2687,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <button
                       key={m.id}
                       className={`chip-btn quality-chip ${prefs.qualityIntent === m.id ? "active" : ""}`}
-                      onClick={() => void onUpdatePrefs({ qualityIntent: m.id }, true)}
+                      onClick={() => void onUpdatePrefs({ qualityIntent: m.id }, false)}
                     >
                       <span>{m.label}</span>
                       <span className="chip-sub">{m.sub}</span>
@@ -2708,7 +2708,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <button
                       key={f}
                       className={`chip-btn ${prefs.fps === f ? "active" : ""}`}
-                      onClick={() => void onUpdatePrefs({ fps: f }, true)}
+                      onClick={() => void onUpdatePrefs({ fps: f }, false)}
                     >
                       {f} FPS
                     </button>

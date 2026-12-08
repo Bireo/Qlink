@@ -725,7 +725,7 @@ export default function App() {
       } catch (err: unknown) {
         if (cancelled) return;
         const status = (err as { status?: number })?.status;
-        if (status === 401 || status === 403) {
+        if (status === 401) {
           localStorage.removeItem("qlink_token_v3");
           localStorage.removeItem("qlink_user_v3");
           void native.clearAuthSession().catch(() => {});

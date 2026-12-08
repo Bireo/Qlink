@@ -404,9 +404,9 @@ impl DeviceIdentity {
 const MEDIA_INITIAL_WINDOW: u64 = 96 * 1024;
 
 /// Shared QUIC datagram send buffer size (128 KiB).
-/// Two-tier admission control inside `HostVideoSender` / `MicroPacer` bounds video shards inside
-/// Quinn's un-evictable FIFO to <= 32–48 KiB on WAN, leaving ~80 KiB exclusively reserved for
-/// Opus audio datagrams, NACKs, and ClockSync so heavy video load NEVER causes audio tearing!
+/// Two-tier admission control inside `MicroPacer` / `HostVideoSender` bounds video shards inside
+/// Quinn's un-evictable FIFO to <= 16 KiB normal (<= 32 KiB NACK/IDR), leaving >= 96 KiB free
+/// so Opus audio datagrams, NACKs, and ClockSync experience <15ms HOL and are never evicted.
 pub const QUIC_DGRAM_SEND_BUF_BYTES: usize = 128 * 1024;
 
 /// Shared QUIC transport tuning for Host and Viewer.
@@ -431,6 +431,10 @@ fn low_latency_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportCo
     transport.mtu_discovery_config(None);
     transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
     transport.datagram_send_buffer_size(QUIC_DGRAM_SEND_BUF_BYTES);
+    // Host server shares this transport config across `qlink/2` and `qlink-bulk/2`; ensure bulk
+    // file uploads are never flow-control bottlenecked by Quinn's 1.25 MiB default stream window.
+    transport.receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
+    transport.stream_receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024));
     transport.congestion_controller_factory(Arc::new(crate::congestion::QlinkCcConfig::media(
         MEDIA_INITIAL_WINDOW,
     )));

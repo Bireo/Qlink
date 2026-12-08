@@ -532,6 +532,7 @@ impl ViewerSession {
                                 session_id_16: sid16,
                                 virtual_peer: RELAY_VIRTUAL_PEER_V4,
                             }));
+                            bg_mux.set_cf_ws_relay_active(true);
                             *bg_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cf_handle);
                             bg_flag.store(true, Ordering::Release);
                             tracing::info!("Armed async CF-First independent WS relay in background");
@@ -558,6 +559,7 @@ impl ViewerSession {
                             session_id_16: sid16,
                             virtual_peer: RELAY_VIRTUAL_PEER_V4,
                         }));
+                        mux_handle.set_cf_ws_relay_active(true);
                         *cf_relay_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cf_handle);
                         cf_relay_connected_flag.store(true, Ordering::Release);
                         tracing::info!("Armed CF-First independent WS relay (Aliyun UDP kept as backup)");
@@ -1079,6 +1081,11 @@ impl ViewerSession {
                         break;
                     }
                 }
+                // Control Stream 0 EOF/error must tear down the QUIC session cleanly
+                // instead of leaving datagram/input loops in split-brain state.
+                if aud_conn.close_reason().is_none() {
+                    aud_conn.close(3u32.into(), b"control stream closed");
+                }
             });
         }
 
@@ -1367,7 +1374,7 @@ impl ViewerSession {
                             // local decode drops or spamming duplicate IDRs on high-RTT links!
                             let keyframe = frame.keyframe;
                             match video_tx.push(frame, keyframe) {
-                                qlink_media::pipeline::PushOutcome::Closed => return,
+                                qlink_media::pipeline::PushOutcome::Closed => {}
                                 qlink_media::pipeline::PushOutcome::Queued { .. } => {}
                                 qlink_media::pipeline::PushOutcome::WaitingForIdr => {
                                     got_first_keyframe = false;
@@ -1502,7 +1509,7 @@ impl ViewerSession {
                             }
                             let keyframe = frame.keyframe;
                             match video_tx.push(frame, keyframe) {
-                                qlink_media::pipeline::PushOutcome::Closed => return,
+                                qlink_media::pipeline::PushOutcome::Closed => {}
                                 qlink_media::pipeline::PushOutcome::Queued { .. } => {}
                                 qlink_media::pipeline::PushOutcome::WaitingForIdr => {
                                     got_first_keyframe = false;
@@ -1743,13 +1750,12 @@ impl ViewerSession {
             },
         );
 
-        // Phase 2.2 + P1: Coordinated Background Relay -> P2P Promotion Engine.
+        // Phase 2.2 + P1 + v2.1.6: Coordinated Background Relay -> P2P Promotion Engine.
+        // Also stays dormant for initially-Direct sessions so a single UnilateralRelayRescue
+        // NEVER traps a Direct P2P/LAN session permanently on Relay!
         let path_epoch = Arc::new(AtomicU64::new(0));
         let path_epoch_prom = path_epoch.clone();
-        let bg_promoter_handle = if !opts.force_relay
-            && won.route == RouteKind::RelayBackup
-            && !remote_direct_candidates.is_empty()
-        {
+        let bg_promoter_handle = if !opts.force_relay && !remote_direct_candidates.is_empty() {
             let prom_mux = mux_handle.clone();
             let prom_rx_slot = probe_rx_slot.clone();
             let prom_ctrl_tx = out_tx.clone();
@@ -1763,6 +1769,7 @@ impl ViewerSession {
             let prom_remote_nat = remote_nat_str.clone();
             let prom_local_nat_atomic = local_nat_hint.clone();
             let prom_target_id = opts.target_device_id.clone();
+            let started_on_relay = won.route == RouteKind::RelayBackup;
             Some(
                 tokio::spawn(async move {
                     let mut ctrl = PathMigrationController::new(if safe_mode_plan1 {
@@ -1773,8 +1780,18 @@ impl ViewerSession {
                     let mut round_id: u64 = 0;
                     let mut birthday_failed_rounds: u32 = 0;
                     loop {
-                        let wait = if round_id == 0 && !safe_mode_plan1 {
+                        let on_direct_now = prom_mux.alias_snapshot().is_some_and(|a| {
+                            matches!(a.active, PhysicalTarget::Direct(_))
+                        });
+                        if on_direct_now {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            continue;
+                        }
+                        let wait = if round_id == 0 && !safe_mode_plan1 && started_on_relay {
                             Duration::from_secs(1)
+                        } else if round_id == 0 && !started_on_relay {
+                            // Rescued from Direct -> Relay: respect Host's >=10s dwell gate before re-promoting.
+                            Duration::from_secs(12)
                         } else {
                             ctrl.next_probe_interval()
                         };
@@ -2249,11 +2266,19 @@ impl ViewerSession {
                                 let on_ws_relay = dn_mux
                                     .alias_snapshot()
                                     .is_some_and(|a| matches!(a.active, PhysicalTarget::WsRelay));
-                                if on_ws_relay || gap_now.last_rx_gap_ms < 1500 {
+                                // QUIC keep_alive_interval is 2500ms, so on a static desktop
+                                // `last_rx_gap_ms` is routinely 1500..2500ms even on a 100% healthy link!
+                                // Only tear down the working UDP socket when we have genuine unanswered
+                                // outbound traffic OR >3200ms silence (exceeding keepalive + RTT).
+                                let path_healthy = on_ws_relay
+                                    || (gap_now.last_rx_gap_ms < 3200
+                                        && gap_now.unanswered_tx_ms < 1200);
+                                if path_healthy {
                                     tracing::info!(
                                         seq = ev.seq,
                                         on_ws_relay,
                                         last_rx_gap_ms = gap_now.last_rx_gap_ms,
+                                        unanswered_tx_ms = gap_now.unanswered_tx_ms,
                                         "Viewer netmon: active path still healthy; skipping destructive UDP rebind"
                                     );
                                 } else if fast_migration_enabled {
@@ -2504,8 +2529,8 @@ impl ViewerSession {
 
         let (out_tx, mut out_rx) = mpsc::channel::<ControlMessage>(256);
         let (in_tx, in_rx) = mpsc::channel::<ControlMessage>(128);
-        let (video_tx, video_rx) = qlink_media::pipeline::frame_queue::<ReconstructedFrame>(4);
-        let (audio_tx, audio_rx) = mpsc::channel::<AudioDatagram>(8);
+        let (video_tx, video_rx) = qlink_media::pipeline::frame_queue::<ReconstructedFrame>(24);
+        let (audio_tx, audio_rx) = mpsc::channel::<AudioDatagram>(32);
         let latency = Arc::new(Mutex::new(SegmentedLatencyTracker::default()));
 
         tokio::spawn(async move {
@@ -2625,11 +2650,22 @@ impl ViewerSession {
                                 );
                             }
                             let keyframe = frame.keyframe;
-                            if matches!(
-                                video_tx.push(frame, keyframe),
+                            match video_tx.push(frame, keyframe) {
                                 qlink_media::pipeline::PushOutcome::Closed
-                            ) {
-                                return;
+                                | qlink_media::pipeline::PushOutcome::Queued { .. } => {}
+                                qlink_media::pipeline::PushOutcome::WaitingForIdr
+                                | qlink_media::pipeline::PushOutcome::Overflow => {
+                                    if last_idr_req.elapsed() >= Duration::from_millis(80) {
+                                        last_idr_req = Instant::now();
+                                        let _ = fb_tx.try_send(ControlMessage {
+                                            seq: 0,
+                                            ts_ms: now_ms(),
+                                            payload: Some(ControlPayload::RequestIdr(RequestIdr {
+                                                last_received_frame_id: last_frame_id,
+                                            })),
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -2646,14 +2682,35 @@ impl ViewerSession {
                         for nack in out.nack_requests {
                             let _ = dg_conn.send_datagram(nack.encode());
                         }
+                        if out.need_idr && last_idr_req.elapsed() >= Duration::from_millis(80) {
+                            last_idr_req = Instant::now();
+                            let _ = fb_tx.try_send(ControlMessage {
+                                seq: 0,
+                                ts_ms: now_ms(),
+                                payload: Some(ControlPayload::RequestIdr(RequestIdr {
+                                    last_received_frame_id: last_frame_id,
+                                })),
+                            });
+                        }
                         for frame in out.completed {
                             last_frame_id = frame.frame_id;
                             let keyframe = frame.keyframe;
-                            if matches!(
-                                video_tx.push(frame, keyframe),
+                            match video_tx.push(frame, keyframe) {
                                 qlink_media::pipeline::PushOutcome::Closed
-                            ) {
-                                return;
+                                | qlink_media::pipeline::PushOutcome::Queued { .. } => {}
+                                qlink_media::pipeline::PushOutcome::WaitingForIdr
+                                | qlink_media::pipeline::PushOutcome::Overflow => {
+                                    if last_idr_req.elapsed() >= Duration::from_millis(80) {
+                                        last_idr_req = Instant::now();
+                                        let _ = fb_tx.try_send(ControlMessage {
+                                            seq: 0,
+                                            ts_ms: now_ms(),
+                                            payload: Some(ControlPayload::RequestIdr(RequestIdr {
+                                                last_received_frame_id: last_frame_id,
+                                            })),
+                                        });
+                                    }
+                                }
                             }
                         }
                     }

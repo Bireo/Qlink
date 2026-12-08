@@ -767,6 +767,32 @@ class H264SurfaceDecoder(
         }
     }
 
+    /**
+     * Resets decoder state cleanly between in-session reconnects without tearing down the
+     * TextureView/Surface, so `onFirstFrameRendered` fires again and never locks the UI on black overlay.
+     */
+    fun resetForNewSession() {
+        synchronized(queueLock) {
+            pendingQueue.clear()
+            waitingKeyframe = true
+            notifiedFirstFrame = false
+            hasReportedAspect = false
+            firstIdrSubmittedMs = 0L
+            hevcFallbackRequested = false
+            cachedVps = null
+            cachedSps = null
+            cachedPps = null
+            lastPtsUs = 0L
+            queueLock.notifyAll()
+        }
+        val mc = synchronized(queueLock) { codec }
+        if (mc != null) {
+            synchronized(codecFlushLock) {
+                runCatching { mc.flush() }
+            }
+        }
+    }
+
     fun stop() {
         running.set(false)
         synchronized(queueLock) {

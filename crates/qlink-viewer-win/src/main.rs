@@ -1094,12 +1094,17 @@ async fn main() -> Result<()> {
                     Ok(s) => s,
                     Err(e) => {
                         if reconnect_attempts > 0 && reconnect_attempts < 6 {
-                            let err_low = e.to_string().to_ascii_lowercase();
+                            let err_str = e.to_string();
+                            let err_low = err_str.to_ascii_lowercase();
                             let non_retryable = err_low.contains("rejected")
                                 || err_low.contains("unauthorized")
                                 || err_low.contains("forbidden")
                                 || err_low.contains("403")
-                                || err_low.contains("401");
+                                || err_low.contains("401")
+                                || err_low.contains("offline")
+                                || err_str.contains("维护中")
+                                || err_str.contains("中继已关闭")
+                                || err_str.contains("不在线");
                             if !non_retryable {
                                 reconnect_attempts += 1;
                                 #[cfg(windows)]
@@ -1670,7 +1675,6 @@ async fn main() -> Result<()> {
             Some("office_text") => qlink_proto::control::QualityIntentMode::OfficeText,
             Some("gaming") => qlink_proto::control::QualityIntentMode::Gaming,
             Some("power_save") => qlink_proto::control::QualityIntentMode::PowerSave,
-            _ if quality_idx >= 3 || target_fps > 60 => qlink_proto::control::QualityIntentMode::Gaming,
             _ => qlink_proto::control::QualityIntentMode::Auto,
         };
         let _ = sess

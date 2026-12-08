@@ -240,19 +240,27 @@ fun AndroidFileTransferScreen(
         loadDir(next)
     }
 
+    fun sanitizeBaseName(raw: String): String {
+        val base = raw.substringAfterLast('/').substringAfterLast('\\')
+            .replace("..", "_")
+            .trim()
+        return base.ifEmpty { "file_${System.currentTimeMillis()}" }
+    }
+
     fun downloadEntry(entry: RemoteFileEntry) {
         if (activeDeviceId.isBlank()) return
         scope.launch {
-            busyText = "正在下载 ${entry.name}..."
+            val safeName = sanitizeBaseName(entry.name)
+            busyText = "正在下载 $safeName..."
             val remote = joinWinPath(resolvedPath, entry.name)
-            val local = File(downloadsDir, entry.name)
+            val local = File(downloadsDir, safeName)
             val wsUrl = HubAccountClient.httpToWs(hubHttp)
             val res = withContext(Dispatchers.IO) {
                 nativeClient.fileDownload(wsUrl, activeDeviceId, remote, local.absolutePath, false)
             }
             res.onSuccess {
                 refreshLocalFiles()
-                onToast("已下载到 QlinkDownloads/${entry.name}")
+                onToast("已下载到 QlinkDownloads/$safeName")
             }.onFailure {
                 onToast("下载失败: ${it.message ?: "未知错误"}")
             }
@@ -263,17 +271,21 @@ fun AndroidFileTransferScreen(
     val uploadLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri == null || activeDeviceId.isBlank()) return@rememberLauncherForActivityResult
         scope.launch {
-            val name = queryDisplayName(ctx, uri) ?: "upload_${System.currentTimeMillis()}"
+            val name = sanitizeBaseName(queryDisplayName(ctx, uri) ?: "upload_${System.currentTimeMillis()}")
             busyText = "正在上传 $name..."
             val tmpFile = File(ctx.cacheDir, "up_${System.currentTimeMillis()}_$name")
             val copyOk = withContext(Dispatchers.IO) {
                 runCatching {
-                    ctx.contentResolver.openInputStream(uri)?.use { input ->
+                    val stream = ctx.contentResolver.openInputStream(uri)
+                        ?: throw IllegalStateException("无法打开所选文件")
+                    stream.use { input ->
                         tmpFile.outputStream().use { output -> input.copyTo(output) }
                     }
-                }.isSuccess
+                    true
+                }.getOrDefault(false)
             }
             if (!copyOk) {
+                tmpFile.delete()
                 busyText = null
                 onToast("读取本地文件失败")
                 return@launch
@@ -282,9 +294,11 @@ fun AndroidFileTransferScreen(
             val remoteTarget = joinWinPath(targetDir, name)
             val wsUrl = HubAccountClient.httpToWs(hubHttp)
             val res = withContext(Dispatchers.IO) {
-                val r = nativeClient.fileUpload(wsUrl, activeDeviceId, tmpFile.absolutePath, remoteTarget, false)
-                tmpFile.delete()
-                r
+                try {
+                    nativeClient.fileUpload(wsUrl, activeDeviceId, tmpFile.absolutePath, remoteTarget, false)
+                } finally {
+                    tmpFile.delete()
+                }
             }
             res.onSuccess {
                 onToast("已上传 $name")

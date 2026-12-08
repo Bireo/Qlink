@@ -822,11 +822,12 @@ impl NvencEncoder {
             std::env::var("QLINK_CONTENT_ADAPTIVE_ENC").as_deref(),
             Ok("0") | Ok("false") | Ok("FALSE")
         );
-        // Under constrained WAN bitrates or tight VBV, NVENC hardware `enableMaxQP` strictly
-        // overrides `averageBitRate`/`maxBitRate`/VBV and causes 3x-4.5x overshoot + 137-shard IDRs.
-        // Relax maxQP (up to 48-51) and suppress `max_i = max_qp - 4` / `lowDelayKeyFrameScale = 2`
-        // so NVENC obeys the real wire bitrate budget and keeps IDRs compact.
-        let low_br_constrained = clamped_kbps <= 4_500 || tight_vbv;
+        // Under genuinely low bitrates (<= 4.5 Mbps), NVENC hardware `enableMaxQP` strictly
+        // overrides `averageBitRate`/`maxBitRate`/VBV and causes 3x-4.5x overshoot.
+        // Do NOT tie this to `tight_vbv` (which is true on all non-LAN links!), otherwise
+        // `OfficeText` (max_qp=24) and `Original` (max_qp=28) are silently degraded to max_qp=48!
+        let _ = tight_vbv;
+        let low_br_constrained = clamped_kbps <= 4_500;
         let eff_max_qp = if clamped_kbps <= 2_000 {
             clamped_max_qp.max(51)
         } else if low_br_constrained {
@@ -1022,32 +1023,50 @@ impl VideoEncoder for NvencEncoder {
             } else {
                 ((avg_bps / st_guard.current_fps.max(30)).saturating_mul(3)).clamp(128_000, 4_000_000)
             };
-            st_guard.enc_config.rcParams.averageBitRate = avg_bps;
-            st_guard.enc_config.rcParams.maxBitRate = max_bps;
-            st_guard.enc_config.rcParams.vbvBufferSize = vbv_buf;
-            st_guard.enc_config.rcParams.vbvInitialDelay = vbv_buf;
-            if min_qp > 0 && max_qp >= min_qp {
-                st_guard.enc_config.rcParams.set_qp_bounds(min_qp.min(51), max_qp.min(51));
+            // Stage changes in local copies so a rejected `nvEncReconfigureEncoder` never poisons `st_guard`!
+            let mut next_enc_cfg = *st_guard.enc_config;
+            next_enc_cfg.rcParams.averageBitRate = avg_bps;
+            next_enc_cfg.rcParams.maxBitRate = max_bps;
+            next_enc_cfg.rcParams.vbvBufferSize = vbv_buf;
+            next_enc_cfg.rcParams.vbvInitialDelay = vbv_buf;
+            let eff_max_qp = if min_qp > 0 && max_qp >= min_qp {
+                let raw_max = max_qp.min(51);
+                if clamped_kbps <= 2_000 {
+                    raw_max.max(51)
+                } else if clamped_kbps <= 4_500 {
+                    raw_max.max(48)
+                } else {
+                    raw_max
+                }
+            } else {
+                0
+            };
+            if eff_max_qp > 0 {
+                next_enc_cfg.rcParams.set_qp_bounds(min_qp.min(51), eff_max_qp);
             }
-            st_guard.init_params.encodeWidth = width;
-            st_guard.init_params.encodeHeight = height;
-            st_guard.init_params.darWidth = width;
-            st_guard.init_params.darHeight = height;
-            let cfg_ptr: *mut NV_ENC_CONFIG = (&mut *st_guard.enc_config) as *mut NV_ENC_CONFIG;
-            st_guard.init_params.encodeConfig = cfg_ptr;
+            let mut next_init = st_guard.init_params;
+            next_init.encodeWidth = width;
+            next_init.encodeHeight = height;
+            next_init.darWidth = width;
+            next_init.darHeight = height;
+            next_init.encodeConfig = (&mut next_enc_cfg) as *mut NV_ENC_CONFIG;
 
             let mut reconf = NV_ENC_RECONFIGURE_PARAMS {
                 version: NV_ENC_RECONFIGURE_PARAMS_VER,
-                reInitEncodeParams: st_guard.init_params,
+                reInitEncodeParams: next_init,
                 // bit 0 = resetEncoder = 1, bit 1 = forceIDR = 1: clean new-resolution IDR!
                 flags: (1 << 0) | (1 << 1),
             };
             let rc = unsafe { reconf_fn(self.encoder, &mut reconf) };
             if rc == NV_ENC_SUCCESS {
+                *st_guard.enc_config = next_enc_cfg;
+                st_guard.init_params = next_init;
+                let cfg_ptr: *mut NV_ENC_CONFIG = (&mut *st_guard.enc_config) as *mut NV_ENC_CONFIG;
+                st_guard.init_params.encodeConfig = cfg_ptr;
                 st_guard.current_bitrate_kbps = clamped_kbps;
-                if min_qp > 0 && max_qp >= min_qp {
+                if eff_max_qp > 0 {
                     st_guard.current_min_qp = min_qp.min(51);
-                    st_guard.current_max_qp = max_qp.min(51);
+                    st_guard.current_max_qp = eff_max_qp;
                 }
                 true
             } else {

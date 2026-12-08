@@ -243,6 +243,8 @@ struct ActiveSession {
 
 struct CachedFileSession {
     target_device_id: String,
+    hub_ws_url: String,
+    force_relay: bool,
     bound_path_epoch: u64,
     session: ViewerSession,
 }
@@ -470,7 +472,7 @@ pub unsafe extern "C" fn qlink_client_create(identity_path_utf8: *const c_char) 
         auto_test_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         auto_test_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         auto_test_status: Arc::new(Mutex::new(
-            r#"{"running":false,"stage_idx":0,"stage_total":14,"stage_id":"","stage_name":"就绪","progress_pct":0}"#.to_string(),
+            r#"{"running":false,"stage_idx":0,"stage_total":10,"stage_id":"","stage_name":"就绪","progress_pct":0}"#.to_string(),
         )),
     }))
 }
@@ -1751,17 +1753,22 @@ pub unsafe extern "C" fn qlink_client_report_thermal_state(
     client
         .thermal_level
         .store(clamped, std::sync::atomic::Ordering::Release);
-    // Under Serious (2) or Critical (3) thermal pressure, automatically hint PowerSave mode
-    // AND fall back audio DSP to native platform hardware AEC to save mobile CPU power!
+    // Under Serious (2) or Critical (3) thermal pressure, fall back audio DSP to native hardware AEC
+    // to save mobile CPU power. At Serious (2), use Auto @ 60fps (do NOT send PowerSave which Host
+    // clamps to 30fps!); reserve PowerSave 30fps strictly for Critical (3).
     if clamped >= 2 {
         client
             .audio_dsp_mode
             .store(1, std::sync::atomic::Ordering::Release);
-        let cap_fps = if clamped >= 3 { 30 } else { 60 };
+        let (mode, cap_fps) = if clamped >= 3 {
+            (qlink_proto::control::QualityIntentMode::PowerSave as i32, 30)
+        } else {
+            (qlink_proto::control::QualityIntentMode::Auto as i32, 60)
+        };
         try_send_cmd(
             client,
             OutboundCmd::QualityIntent(qlink_proto::control::QualityIntent {
-                mode: qlink_proto::control::QualityIntentMode::PowerSave as i32,
+                mode,
                 manual_bitrate_kbps: 0,
                 max_fps: cap_fps,
                 manual_scale_pct: 100,
@@ -1910,7 +1917,10 @@ pub unsafe extern "C" fn qlink_client_get_stage7_status(
     })
     .to_string();
     let bytes = json.as_bytes();
-    let copy_len = bytes.len().min(out_cap - 1);
+    let mut copy_len = bytes.len().min(out_cap - 1);
+    while copy_len > 0 && !json.is_char_boundary(copy_len) {
+        copy_len -= 1;
+    }
     std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), copy_len);
     *out_buf.add(copy_len) = 0;
     copy_len as i32
@@ -2052,7 +2062,10 @@ pub unsafe extern "C" fn qlink_client_poll_diag_events(
     }
     let json = qlink_media::diagnostics::dev_telemetry().poll_since_json(since_seq, 200);
     let bytes = json.as_bytes();
-    let copy_len = bytes.len().min(out_cap - 1);
+    let mut copy_len = bytes.len().min(out_cap - 1);
+    while copy_len > 0 && !json.is_char_boundary(copy_len) {
+        copy_len -= 1;
+    }
     std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), copy_len);
     *out_buf.add(copy_len) = 0;
     copy_len as i32
@@ -2575,6 +2588,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             );
             let mut all_t2 = Vec::new();
             let mut tier_summaries = Vec::new();
+            let mut all_tiers_ok = true;
             for (label, br, scale, allow444) in [
                 ("smooth_5m", 5_000u32, 75u32, false),
                 ("hd_12m", 12_000, 100, false),
@@ -2583,17 +2597,27 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             ] {
                 if cancel_flag.load(Ordering::Acquire) { break; }
                 send_intent_ex(0, br, 60, scale, allow444);
+                // Let Host reconfigure and emit fresh 500ms telemetry snapshot before checking resolution lock!
+                tokio::time::sleep(Duration::from_millis(1000)).await;
                 let w = sample_window(5, true, &cancel_flag, &motion, &latest_snap).await;
                 let sub = summarize_autotest_stage(label, label, &w, serde_json::json!({"target_kbps":br,"scale":scale}));
+                if !sub.get("passed").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    all_tiers_ok = false;
+                }
                 tier_summaries.push(sub);
                 all_t2.extend(w);
             }
-            let rep = summarize_autotest_stage(
+            let mut rep = summarize_autotest_stage(
                 "T2_quality_ladder_full",
                 "五档画质全阶梯真实对比(5M→12M→22M→35M)",
                 &all_t2,
                 serde_json::json!({"tiers": tier_summaries}),
             );
+            if !all_tiers_ok {
+                if let Some(obj) = rep.as_object_mut() {
+                    obj.insert("passed".into(), serde_json::json!(false));
+                }
+            }
             let ok = rep.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
             qlink_media::diagnostics::dev_telemetry().emit(
                 if ok { "INFO" } else { "WARN" }, "CONNECTED", "autotest.stage", "stage_end",
@@ -2612,6 +2636,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             );
             let mut all_t3 = Vec::new();
             let mut intent_summaries = Vec::new();
+            let mut all_intents_ok = true;
             for (label, mode, br, fps) in [
                 ("office_60", 1i32, 20_000u32, 60u32),
                 ("gaming_120", 2, 25_000, 120),
@@ -2620,16 +2645,26 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             ] {
                 if cancel_flag.load(Ordering::Acquire) { break; }
                 send_intent_ex(mode, br, fps, 100, false);
+                tokio::time::sleep(Duration::from_millis(800)).await;
                 let w = sample_window(4, mode != 3, &cancel_flag, &motion, &latest_snap).await;
-                intent_summaries.push(summarize_autotest_stage(label, label, &w, serde_json::json!({"mode":mode,"fps":fps})));
+                let sub = summarize_autotest_stage(label, label, &w, serde_json::json!({"mode":mode,"fps":fps}));
+                if !sub.get("passed").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    all_intents_ok = false;
+                }
+                intent_summaries.push(sub);
                 all_t3.extend(w);
             }
-            let rep = summarize_autotest_stage(
+            let mut rep = summarize_autotest_stage(
                 "T3_scene_intents_fps",
                 "四大场景意图与帧率验证(办公/电竞120/省电30/智能)",
                 &all_t3,
                 serde_json::json!({"intents": intent_summaries}),
             );
+            if !all_intents_ok {
+                if let Some(obj) = rep.as_object_mut() {
+                    obj.insert("passed".into(), serde_json::json!(false));
+                }
+            }
             let ok = rep.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
             qlink_media::diagnostics::dev_telemetry().emit(
                 if ok { "INFO" } else { "WARN" }, "CONNECTED", "autotest.stage", "stage_end",
@@ -3032,9 +3067,10 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                 (Ok((conn, mode)), Some(remote_base)) => {
                     const BIG_SIZE: usize = 64 * 1024 * 1024; // 64 MiB!
                     let sep = if remote_base.ends_with('\\') || remote_base.ends_with('/') { "" } else { "\\" };
-                    let local_up = work_dir.join("qlink_at3_64m_up.bin");
-                    let local_dn = work_dir.join("qlink_at3_64m_dn.bin");
-                    let rpath = format!("{remote_base}{sep}qlink_at3_64m.bin");
+                    let run_tag = &run_id[run_id.len().saturating_sub(6)..];
+                    let local_up = work_dir.join(format!("qlink_at3_64m_up_{run_tag}.bin"));
+                    let local_dn = work_dir.join(format!("qlink_at3_64m_dn_{run_tag}.bin"));
+                    let rpath = format!("{remote_base}{sep}qlink_at3_64m_{run_tag}.bin");
                     let coord_c = link_coord.clone();
                     let is_bulk_alpn = qlink_net::identity::is_bulk_v2_connection(conn);
                     let pacer: qlink_tools::BulkPaceFn = Arc::new(move |bytes: usize| {
@@ -3076,7 +3112,13 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                     let mut dn_mbps = 0.0_f64;
                     let mut xfer_err = String::new();
 
-                    if let Err(e) = write_streaming_probe_file(&local_up, BIG_SIZE, 0x9C) {
+                    let up_path_for_write = local_up.clone();
+                    let write_res = tokio::task::spawn_blocking(move || {
+                        write_streaming_probe_file(&up_path_for_write, BIG_SIZE, 0x9C)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(std::io::Error::other(format!("spawn_blocking join: {e}"))));
+                    if let Err(e) = write_res {
                         xfer_err = format!("write_64m_err: {e}");
                     } else {
                         let up_t0 = Instant::now();
@@ -3091,6 +3133,8 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                             Ok(Err(e)) => xfer_err = format!("64m_up: {e}"),
                             Err(_) => xfer_err = "64m_up_timeout".into(),
                         }
+                        // Free 64 MiB flash immediately before starting download so peak disk usage stays 64 MiB!
+                        let _ = std::fs::remove_file(&local_up);
                         if up_ok && !cancel_flag.load(Ordering::Acquire) {
                             let _ = std::fs::remove_file(&local_dn);
                             let dn_t0 = Instant::now();
@@ -3101,13 +3145,17 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                                 Ok(Ok(rep)) => {
                                     dn_ok = rep.total_size as usize == BIG_SIZE;
                                     dn_mbps = (rep.total_size as f64 / (1024.0 * 1024.0)) / dn_t0.elapsed().as_secs_f64().max(0.001);
-                                    hash_match = verify_streaming_probe_file(&local_dn, BIG_SIZE, 0x9C);
+                                    let dn_path_for_verify = local_dn.clone();
+                                    hash_match = tokio::task::spawn_blocking(move || {
+                                        verify_streaming_probe_file(&dn_path_for_verify, BIG_SIZE, 0x9C)
+                                    })
+                                    .await
+                                    .unwrap_or(false);
                                 }
                                 Ok(Err(e)) => xfer_err = format!("64m_dn: {e}"),
                                 Err(_) => xfer_err = "64m_dn_timeout".into(),
                             }
                         }
-                        let _ = std::fs::remove_file(&local_up);
                         let _ = std::fs::remove_file(&local_dn);
                     }
                     sampler_stop.store(true, Ordering::Release);
@@ -3211,7 +3259,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                                     _ => break,
                                 }
                             }
-                            let _ = term.detach().await;
+                            let _ = term.kill().await;
                             serde_json::json!({
                                 "stage_id": "T8_pty_ime_flood_verify",
                                 "stage_name": "ConPTY高频刷屏+退格回车保序回环+清理压测文件",
@@ -3265,13 +3313,20 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             let bulk_bg_handle = if let (Ok((conn, _)), Some(remote_base)) = (&bulk_conn_res, &remote_cleanup_dir) {
                 let conn_c = conn.clone();
                 let sep = if remote_base.ends_with('\\') || remote_base.ends_with('/') { "" } else { "\\" };
-                let rpath = format!("{remote_base}{sep}qlink_at3_chaos16m.bin");
-                let local_p = work_dir.join("qlink_at3_chaos16m.bin");
+                let run_tag = &run_id[run_id.len().saturating_sub(6)..];
+                let rpath = format!("{remote_base}{sep}qlink_at3_chaos16m_{run_tag}.bin");
+                let local_p = work_dir.join(format!("qlink_at3_chaos16m_{run_tag}.bin"));
                 let coord_c = link_coord.clone();
                 let is_bulk_alpn = qlink_net::identity::is_bulk_v2_connection(&conn_c);
                 Some(tokio::spawn(async move {
                     const SZ: usize = 16 * 1024 * 1024;
-                    if write_streaming_probe_file(&local_p, SZ, 0xCC).is_err() {
+                    let lp_write = local_p.clone();
+                    let w_ok = tokio::task::spawn_blocking(move || {
+                        write_streaming_probe_file(&lp_write, SZ, 0xCC)
+                    })
+                    .await
+                    .is_ok_and(|r| r.is_ok());
+                    if !w_ok {
                         return (false, 0.0_f64);
                     }
                     let pacer: qlink_tools::BulkPaceFn = Arc::new(move |bytes: usize| {
@@ -3326,10 +3381,17 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                 }
             }
             let (bg_bulk_ok, bg_bulk_mbps) = match bulk_bg_handle {
-                Some(h) => h.await.unwrap_or((false, 0.0)),
+                Some(h) => {
+                    if cancel_flag.load(Ordering::Acquire) {
+                        h.abort();
+                        (false, 0.0)
+                    } else {
+                        h.await.unwrap_or((false, 0.0))
+                    }
+                }
                 None => (false, 0.0),
             };
-            // Clean up chaos16m remote file via quick ConPTY command if available
+            // Clean up all autotest remote probe & partial staging files via ConPTY, then kill PTY cleanly!
             if let (Ok((conn, _)), Some(remote_base)) = (&bulk_conn_res, &remote_cleanup_dir) {
                 let sep = if remote_base.ends_with('\\') || remote_base.ends_with('/') { "" } else { "\\" };
                 let pty_sid = format!("at3-cln-{}", &run_id[run_id.len().saturating_sub(6)..]);
@@ -3337,12 +3399,12 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                     Duration::from_secs(4),
                     qlink_tools::terminal::RemoteTerminalClient::attach(conn, &pty_sid, 80, 24, None),
                 ).await {
-                    // Use `cmd /c del` so cleanup succeeds under BOTH PowerShell and cmd.exe,
-                    // and allow enough time on high-RTT links before detaching the PTY.
-                    let cmd = format!("cmd /c del /f /q \"{remote_base}{sep}qlink_at3_*.bin\" 2>nul\r\n");
+                    let cmd = format!(
+                        "cmd /c del /f /q \"{remote_base}{sep}qlink_at3_*.bin\" \"{remote_base}{sep}*.qlink-part-*\" 2>nul\r\n"
+                    );
                     let _ = term.write_input(cmd.as_bytes()).await;
                     tokio::time::sleep(Duration::from_millis(800)).await;
-                    let _ = term.detach().await;
+                    let _ = term.kill().await;
                 }
             }
             let mut rep = summarize_autotest_stage(
@@ -3426,7 +3488,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
         update_status(
             TOTAL_STAGES,
             "DONE",
-            if cancelled { "已手动停止" } else { "14项全功能自测完成" },
+            if cancelled { "已手动停止" } else { "10项全功能极限自测完成" },
             false,
             Some(suite_summary),
         );
@@ -3479,7 +3541,10 @@ pub unsafe extern "C" fn qlink_client_auto_test_status(
         .map(|s| s.clone())
         .unwrap_or_else(|_| "{}".to_string());
     let bytes = json.as_bytes();
-    let copy_len = bytes.len().min(out_cap - 1);
+    let mut copy_len = bytes.len().min(out_cap - 1);
+    while copy_len > 0 && !json.is_char_boundary(copy_len) {
+        copy_len -= 1;
+    }
     std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), copy_len);
     *out_buf.add(copy_len) = 0;
     copy_len as i32
@@ -3611,7 +3676,11 @@ unsafe fn write_c_buf(out_buf: *mut c_char, out_cap: usize, text: &str) -> i32 {
         return -1;
     }
     let bytes = text.as_bytes();
-    let n = bytes.len().min(out_cap.saturating_sub(1));
+    let mut n = bytes.len().min(out_cap.saturating_sub(1));
+    // Never slice mid-UTF-8 codepoint (prevents Android ART CheckJNI NewStringUTF SIGABRT!).
+    while n > 0 && !text.is_char_boundary(n) {
+        n -= 1;
+    }
     std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, n);
     *out_buf.add(n) = 0;
     n as i32
@@ -3705,31 +3774,33 @@ async fn resolve_file_conn(
         })
         .unwrap_or((None, 0, None));
 
-    // 1. Reuse cached dedicated `qlink-bulk/2` (Cubic) file-transfer QUIC session if still alive
-    //    AND interactive path has NOT migrated (e.g. Relay -> P2P hot promotion rebuilds bulk on P2P!).
-    let mut cache = client.file_cache.lock().await;
-    if let Some(cached) = cache.as_ref() {
-        if cached.target_device_id == norm_target
-            && cached.session.conn.close_reason().is_none()
-            && cached.bound_path_epoch == active_path_epoch
-        {
-            return Ok(cached.session.conn.clone());
-        } else if cached.target_device_id == norm_target
-            && cached.bound_path_epoch != active_path_epoch
-        {
-            tracing::info!(
-                old_epoch = cached.bound_path_epoch,
-                new_epoch = active_path_epoch,
-                "Interactive path migrated; smoothly rebuilding qlink-bulk/2 over promoted path"
-            );
-            if let Some(old) = cache.take() {
-                old.session.conn.close(0u32.into(), b"bulk path migration");
+    // 1. Reuse cached dedicated `qlink-bulk/2` file-transfer QUIC session if still alive,
+    //    matching `(target, hub_ws_url, force_relay, path_epoch)` — NEVER hold `file_cache` mutex
+    //    across 15-20s network dials so concurrent disconnect/file/PTY calls never block or leak!
+    {
+        let mut cache = client.file_cache.lock().await;
+        if let Some(cached) = cache.as_ref() {
+            if cached.target_device_id == norm_target
+                && cached.hub_ws_url == hub_ws_url
+                && cached.force_relay == force_relay
+                && cached.session.conn.close_reason().is_none()
+                && cached.bound_path_epoch == active_path_epoch
+            {
+                return Ok(cached.session.conn.clone());
+            } else if cached.target_device_id == norm_target
+                && cached.bound_path_epoch != active_path_epoch
+            {
+                tracing::info!(
+                    old_epoch = cached.bound_path_epoch,
+                    new_epoch = active_path_epoch,
+                    "Interactive path migrated; smoothly rebuilding qlink-bulk/2 over promoted path"
+                );
+                let _ = cache.take();
             }
         }
     }
 
-    // 2. Establish a fresh isolated `qlink-bulk/2` (Cubic, tools_only=true) session (zero Host capture!)
-    //    and send Ed25519-signed `BindBulk` AFTER Host auth completes so capability upgrade is deterministic.
+    // 2. Establish a fresh isolated `qlink-bulk/2` session OUTSIDE `file_cache` lock.
     let allow_pure_relay = client
         .allow_pure_relay
         .load(std::sync::atomic::Ordering::Acquire);
@@ -3765,10 +3836,6 @@ async fn resolve_file_conn(
         }
     };
 
-    // The Host's first control message is deterministic: either `AuthChallenge` (code-gated
-    // third-party assist) or the initial `HostStatus` snapshot (same-account / already allowed).
-    // If a busy/minimal host does not service a second bulk peer within 4.0s and an active live
-    // connection already exists, gracefully fall back to `fallback_live_conn`.
     let preset_code = client.assist_code.lock().ok().and_then(|g| g.clone());
     let ctrl_wait = if fallback_live_conn.is_some() {
         Duration::from_millis(4000)
@@ -3793,25 +3860,35 @@ async fn resolve_file_conn(
                 anyhow::bail!("对方需要远程协助验证码，请先输入验证码后重试");
             };
             let resp = qlink_advanced::assist_auth::answer_challenge(&ch, &code);
-            session.send_control(ControlPayload::AuthResponse(resp)).await?;
-            let reply = tokio::time::timeout(Duration::from_secs(8), session.recv_control())
-                .await
-                .map_err(|_| anyhow::anyhow!("验证码校验超时"))?
-                .ok_or_else(|| anyhow::anyhow!("被控端已断开连接"))?;
+            if let Err(e) = session.send_control(ControlPayload::AuthResponse(resp)).await {
+                session.conn.close(0u32.into(), b"auth write failed");
+                return Err(e);
+            }
+            let reply = match tokio::time::timeout(Duration::from_secs(8), session.recv_control()).await {
+                Ok(Some(msg)) => msg,
+                Ok(None) => {
+                    session.conn.close(0u32.into(), b"auth closed");
+                    anyhow::bail!("被控端已断开连接");
+                }
+                Err(_) => {
+                    session.conn.close(0u32.into(), b"auth timeout");
+                    anyhow::bail!("验证码校验超时");
+                }
+            };
             if let Some(ControlPayload::HostStatus(st)) = reply.payload {
                 if !st.auth_accepted {
+                    session.conn.close(0u32.into(), b"auth rejected");
                     anyhow::bail!("Host rejected assistance code: {}", st.auth_message);
                 }
             }
         }
         Some(ControlPayload::HostStatus(st)) if !st.auth_accepted => {
+            session.conn.close(0u32.into(), b"auth rejected");
             anyhow::bail!("被控端拒绝连接: {}", st.auth_message);
         }
         _ => {}
     }
 
-    // M3: Bind this `qlink-bulk/2` session to the active primary interactive session's capability
-    // epoch via Ed25519 signature and wait for the Host's `HostStatus` acknowledgement barrier.
     if let Some(ref pid) = active_primary_sid {
         if session.send_bind_bulk(&client.identity, pid).await.is_ok() {
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -3830,8 +3907,24 @@ async fn resolve_file_conn(
     }
 
     let conn = session.conn.clone();
+    let mut cache = client.file_cache.lock().await;
+    // If another concurrent caller already cached a healthy matching session while we dialed,
+    // reuse theirs and close our duplicate cleanly so we never leak connections.
+    if let Some(existing) = cache.as_ref() {
+        if existing.target_device_id == norm_target
+            && existing.hub_ws_url == hub_ws_url
+            && existing.force_relay == force_relay
+            && existing.session.conn.close_reason().is_none()
+            && existing.bound_path_epoch == active_path_epoch
+        {
+            session.conn.close(0u32.into(), b"duplicate bulk dial");
+            return Ok(existing.session.conn.clone());
+        }
+    }
     *cache = Some(CachedFileSession {
         target_device_id: norm_target,
+        hub_ws_url: hub_ws_url.to_string(),
+        force_relay,
         bound_path_epoch: active_path_epoch,
         session,
     });
@@ -3852,9 +3945,9 @@ async fn invalidate_file_cache_if_matches(client: &QlinkClient, conn: &quinn::Co
     let mut cache = client.file_cache.lock().await;
     if let Some(cached) = cache.as_ref() {
         if cached.session.conn.stable_id() == conn.stable_id() {
-            if let Some(stale) = cache.take() {
-                stale.session.conn.close(0u32.into(), b"file session reset");
-            }
+            // Evict from cache so future calls redial, WITHOUT hard-closing `conn` if it is still
+            // alive (prevents a `file_list` timeout from killing concurrent in-flight 64MiB uploads!).
+            let _ = cache.take();
         }
     }
 }
@@ -4318,7 +4411,7 @@ pub unsafe extern "C" fn qlink_client_pty_open(
                             let _ = term.resize(c, r).await;
                         }
                         Some(PtyOutbound::Close) | None => {
-                            let _ = term.detach().await;
+                            let _ = term.kill().await;
                             break;
                         }
                     }

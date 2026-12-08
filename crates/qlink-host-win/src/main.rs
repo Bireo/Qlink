@@ -943,7 +943,7 @@ async fn main() -> Result<()> {
             args.same_account_only,
         ));
     }
-    Ok(())
+    Err(anyhow::anyhow!("host agent peer channel closed unexpectedly"))
 }
 
 /// Host-wide brute-force guard. `PendingChallenge` already locks a single session after 5
@@ -3678,6 +3678,7 @@ async fn serve_peer(
                                             }
                                             base_bitrate_kbps.store(route_init, Ordering::Relaxed);
                                             user_bitrate_ceiling.store(50_000, Ordering::Relaxed);
+                                            producer_ctrl.manual_bitrate_ceiling.store(0, Ordering::Relaxed);
                                             target_bitrate.store(route_init, Ordering::Relaxed);
                                             if use_legacy_governor {
                                                 peer.on_manual_bitrate_change(route_init);
@@ -3687,12 +3688,10 @@ async fn serve_peer(
                                     if let Some(f) = delta.fps {
                                         user_fps_ceiling.store(f, Ordering::Relaxed);
                                         target_fps.store(f, Ordering::Relaxed);
-                                        // Never let a stale PowerSave (30fps) or OfficeText (60fps) intent silently
+                                        // Never let a stale PowerSave (30fps) intent silently
                                         // clamp an explicit higher FPS selection back down!
                                         let cur_mode = quality_intent_mode.load(Ordering::Acquire);
-                                        if (cur_mode == qlink_proto::control::QualityIntentMode::PowerSave as u8 && f > 30)
-                                            || (cur_mode == qlink_proto::control::QualityIntentMode::OfficeText as u8 && f > 60)
-                                        {
+                                        if cur_mode == qlink_proto::control::QualityIntentMode::PowerSave as u8 && f > 30 {
                                             quality_intent_mode.store(
                                                 qlink_proto::control::QualityIntentMode::Auto as u8,
                                                 Ordering::Release,
@@ -4031,6 +4030,7 @@ async fn serve_peer(
                             );
                         } else {
                             user_bitrate_ceiling.store(50_000, Ordering::Relaxed);
+                            producer_ctrl.manual_bitrate_ceiling.store(0, Ordering::Relaxed);
                             // Only reset bitrate & Governor when transitioning FROM manual -> auto.
                             // If already in Auto mode (e.g. user only changed encode scale 100%->75%),
                             // keep the converged bitrate smoothly with zero stutter!
@@ -4633,9 +4633,7 @@ async fn serve_peer(
                                 && video_sender_ctrl.queued_bytes() < 24 * 1024;
                             let allow_manual_adapt = !is_auto_q
                                 && ((clamped < cur_br
-                                    && (manual_severe_streak >= 2
-                                        || sqc_congested
-                                        || peer.path.route.is_relay()))
+                                    && (manual_severe_streak >= 2 || sqc_congested))
                                     || (clamped > cur_br && cur_br < br_cap && link_clean_for_ramp));
                             if (is_auto_q && (clamped <= cur_br || link_clean_for_ramp)) || allow_manual_adapt {
                                 target_bitrate.store(clamped, Ordering::Relaxed);
@@ -4679,13 +4677,21 @@ async fn serve_peer(
                             // step UP more than once per 4 s: every FPS change rebuilds the encoder on MF,
                             // and a rebuild emits an IDR. An unthrottled ladder would trade a stutter for
                             // an IDR storm. Down-steps stay immediate because they relieve congestion.
+                            let stepping_up = next_fps > cur_fps;
+                            let stepping_down = next_fps < cur_fps;
+                            // In Manual mode: allow stepping DOWN on severe spikes, AND always allow
+                            // stepping BACK UP toward `fps_cap` once link recovers so Manual FPS never
+                            // gets permanently trapped at 24-30 FPS!
                             let allow = if is_auto_q {
                                 true
+                            } else if stepping_up {
+                                cur_fps < fps_cap
+                                    && !sqc_congested
+                                    && rtt_queue_ms < 55.0
+                                    && base_dl_loss < 4.5
                             } else {
                                 t.loss_percent >= 6.0 || rtt_queue_ms >= 120.0
                             };
-                            let stepping_up = next_fps > cur_fps;
-                            let stepping_down = next_fps < cur_fps;
                             let fps_up_cd = if s2_anti_osc {
                                 Duration::from_secs(6)
                             } else {
@@ -5486,15 +5492,15 @@ impl VramEncodeWorker {
                                 );
                                 if let Ok(fallback_enc) =
                                     qlink_win_codec::mf_h264::MfH264Encoder::new(
-                                        enc_w, enc_h, cur_fps, br_now, false,
+                                        cur_enc_w, cur_enc_h, cur_enc_fps, br_now, false,
                                     )
                                 {
-                                    let fb_fps = fallback_enc.fps.min(cur_fps);
+                                    let fb_fps = fallback_enc.fps.min(cur_enc_fps);
                                     let st = ActiveStreamState {
                                         fps: fb_fps,
                                         bitrate_kbps: br_now,
-                                        width: enc_w,
-                                        height: enc_h,
+                                        width: cur_enc_w,
+                                        height: cur_enc_h,
                                         encoder_name: fallback_enc.name.clone(),
                                         encoder_hw: fallback_enc.is_hardware,
                                         codec_name: fallback_enc.codec.label().to_string(),
@@ -6299,7 +6305,7 @@ fn run_win_capture_encode_loop(
                 capturer = capture::WinCapturer::Wgc(new_wgc);
                 capturer_replaced = true;
             } else {
-                dxgi_retry_interval = (dxgi_retry_interval * 3).min(Duration::from_secs(60));
+                dxgi_retry_interval = (dxgi_retry_interval * 2).min(Duration::from_secs(8));
             }
         } else if capturer.is_gdi() && last_gdi_res_check.elapsed() >= Duration::from_secs(3) {
             last_gdi_res_check = Instant::now();
@@ -6411,12 +6417,20 @@ fn run_win_capture_encode_loop(
                 !route_is_lan || intent == qlink_proto::control::QualityIntentMode::Gaming,
                 Ordering::Relaxed,
             );
-            // Always propagate ContentProbe hint (even in manual mode) so NVENC isn't stuck in Static.
+            // Fuse explicit scene intent (`OfficeText` / `Gaming`) with ContentProbe so scene presets
+            // genuinely govern NVENC AQ/QP/temporal-AQ instead of being overwritten by ContentProbe!
             let cur_content = content_probe.current();
-            let hint_u8 = match cur_content {
-                qlink_media::operating_point::ContentClass::Static => 0u8,
-                qlink_media::operating_point::ContentClass::OfficeText => 1u8,
-                qlink_media::operating_point::ContentClass::Motion => 2u8,
+            let hint_u8 = match intent {
+                qlink_proto::control::QualityIntentMode::OfficeText => match cur_content {
+                    qlink_media::operating_point::ContentClass::Static => 0u8,
+                    _ => 1u8,
+                },
+                qlink_proto::control::QualityIntentMode::Gaming => 2u8,
+                _ => match cur_content {
+                    qlink_media::operating_point::ContentClass::Static => 0u8,
+                    qlink_media::operating_point::ContentClass::OfficeText => 1u8,
+                    qlink_media::operating_point::ContentClass::Motion => 2u8,
+                },
             };
             ctrl.content_hint.store(hint_u8, Ordering::Relaxed);
             if let Some(ref enc) = fallback_encoder {
@@ -6425,10 +6439,11 @@ fn run_win_capture_encode_loop(
                 ));
             }
             // Strict priority rule (v2.1.6-dev):
-            // - ONLY Auto quality mode (`auto_quality == true && sc >= 100`) may adapt resolution via EncodeSqc.
+            // - ONLY Auto quality mode (`auto_quality == true`) adapts resolution via EncodeSqc
+            //   (respecting optional manual scale factor `sc` if < 100).
             // - Manual quality presets have highest priority and strictly lock resolution to the user's
             //   chosen tier (`manual_bitrate_ceiling`), eliminating 365x mid-session resize oscillation!
-            if auto_quality.load(Ordering::Relaxed) && sc >= 100 {
+            if auto_quality.load(Ordering::Relaxed) {
                 let s2_cap_opt = qlink_media::pipeline::capture_opt_enabled();
                 encode_sqc.set_recent_input_wake(
                     s2_cap_opt && ctrl.input_active_within_ms(1500),
@@ -6481,8 +6496,20 @@ fn run_win_capture_encode_loop(
                 if notice_changed {
                     stream_state_tx.send_modify(|_| {});
                 }
-                (op.width, op.height, op.fps)
+                if sc < 100 {
+                    let (sw, sh) = compute_scaled_dimensions(op.width, op.height, op.width, op.height, sc);
+                    (sw, sh, op.fps)
+                } else {
+                    (op.width, op.height, op.fps)
+                }
             } else {
+                // Clear any stale Auto-mode degradation HUD notice when entering Manual mode.
+                if let Ok(mut g) = ctrl.degradation_notice.lock() {
+                    if !g.is_empty() {
+                        g.clear();
+                        stream_state_tx.send_modify(|_| {});
+                    }
+                }
                 // Manual quality tiers + Scene Intent strictly lock resolution on `manual_ceil`
                 // (never dynamic `br_now`), so congestion never triggers mid-session encoder rebuilds!
                 let manual_ceil = ctrl.manual_bitrate_ceiling.load(Ordering::Relaxed).max(br_now);

@@ -26,6 +26,8 @@ final class H264DisplayLayerController {
     private var waitingForKeyframe: Bool = true
     private var hasNotifiedFirstFrame: Bool = false
     private var firstHevcIdrAt: Date?
+    private var hevcDecodeConfirmed: Bool = false
+    private var hevcFramesAfterIdr: Int = 0
     private var hevcFallbackSent: Bool = false
     private var hevcLayerFailCount: Int = 0
     private var hevcLayerFailWindowStart = Date.distantPast
@@ -138,7 +140,10 @@ final class H264DisplayLayerController {
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
             let now = CFAbsoluteTimeGetCurrent()
-            if now - self.lastFrameWallTime >= 1.0 {
+            self.stateLock.lock()
+            let lastT = self.lastFrameWallTime
+            self.stateLock.unlock()
+            if now - lastT >= 1.0 {
                 self.proMotionLink?.isPaused = true
             }
         }
@@ -264,6 +269,8 @@ final class H264DisplayLayerController {
                 waitingForKeyframe = true
                 hasNotifiedFirstFrame = false
                 firstHevcIdrAt = nil
+                hevcDecodeConfirmed = false
+                hevcFramesAfterIdr = 0
                 hevcFallbackSent = false
                 hevcLayerFailCount = 0
                 hevcLayerFailWindowStart = .distantPast
@@ -309,18 +316,18 @@ final class H264DisplayLayerController {
             formatDesc = nil
             waitingForKeyframe = true
             firstHevcIdrAt = nil
+            hevcDecodeConfirmed = false
+            hevcFramesAfterIdr = 0
             displayLayer.flush()
         }
 
         // HEVC watchdog & self-healing:
-        // - If HEVC has ALREADY displayed frames cleanly (`hasNotifiedFirstFrame == true`), a transient
-        //   `displayLayer.status == .failed` (e.g. Control Center, brief background, or 1 corrupt slice)
-        //   MUST flush + request IDR and stay on HEVC instead of permanently downgrading to H.264!
-        //   Only fall back to H.264 after >=3 consecutive failures within 5s (or 1.2s startup timeout).
+        // Confirm HEVC decode independently of optimistic first-enqueue (`hasNotifiedFirstFrame`),
+        // so silent VideoToolbox HEVC stalls ALWAYS fall back to H.264 after 1.2s!
         if isHevc && !hevcFallbackSent {
             let failedNow = (displayLayer.status == .failed)
-            let timedOut = (!hasNotifiedFirstFrame && firstHevcIdrAt != nil && Date().timeIntervalSince(firstHevcIdrAt!) >= 1.2)
-            if failedNow && hasNotifiedFirstFrame {
+            let timedOut = (!hevcDecodeConfirmed && firstHevcIdrAt != nil && Date().timeIntervalSince(firstHevcIdrAt!) >= 1.2)
+            if failedNow && hevcDecodeConfirmed {
                 let now = Date()
                 if now.timeIntervalSince(hevcLayerFailWindowStart) > 5.0 {
                     hevcLayerFailWindowStart = now
@@ -568,12 +575,21 @@ final class H264DisplayLayerController {
         let vsyncHalfMs: Float = 500.0 / activeHz
         let handoffMs = Float(max(0.0, (afterEnqueue - enqueueStart) * 1000.0))
         lastPresentAt = afterEnqueue
+        stateLock.lock()
         lastFrameWallTime = afterEnqueue
+        stateLock.unlock()
         onDecodePresent?(decMs, handoffMs + vsyncHalfMs * 0.5)
         if isIdr {
             waitingForKeyframe = false
             if isHevc && firstHevcIdrAt == nil {
                 firstHevcIdrAt = Date()
+                hevcFramesAfterIdr = 0
+            }
+        }
+        if isHevc && !hevcDecodeConfirmed && firstHevcIdrAt != nil {
+            hevcFramesAfterIdr += 1
+            if hevcFramesAfterIdr >= 2 && displayLayer.status == .rendering {
+                hevcDecodeConfirmed = true
             }
         }
         if !hasNotifiedFirstFrame {

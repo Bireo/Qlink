@@ -86,9 +86,11 @@ pub struct QlinkDelayCc {
     bw_win_start: Instant,
     bw_win_acked: u64,
     bw_est_bytes_per_sec: f64,
+    bw_est_fresh_at: Option<Instant>,
     // Rate-limit congestion / delay reductions to at most once per RTT
     last_loss_cut_at: Option<Instant>,
     last_delay_cut_at: Option<Instant>,
+    last_clean_rtt_at: Option<Instant>,
     wireless_loss_streak: u32,
 }
 
@@ -111,8 +113,10 @@ impl QlinkDelayCc {
             bw_win_start: now,
             bw_win_acked: 0,
             bw_est_bytes_per_sec: 0.0,
+            bw_est_fresh_at: None,
             last_loss_cut_at: None,
             last_delay_cut_at: None,
+            last_clean_rtt_at: None,
             wireless_loss_streak: 0,
         }
     }
@@ -170,56 +174,96 @@ impl QlinkDelayCc {
         &mut self,
         now: Instant,
         acked_bytes: u64,
+        app_limited: bool,
         sample: Duration,
         smoothed: Duration,
         rtt_min_hint: Duration,
     ) {
         self.last_rtt = Some(sample);
 
-        // Windowed min_rtt: adopt any lower RTT immediately; only refresh upward after 10s
-        // AND never let a multi-second bufferbloat spike poison the baseline.
-        let best_floor = if !rtt_min_hint.is_zero() {
-            smoothed.min(rtt_min_hint)
-        } else {
-            smoothed
-        };
+        // Windowed min_rtt: adopt any lower RTT immediately (`sample.min(smoothed)`), so Relay->LAN
+        // promotion drops baseline immediately. After 10s, only refresh upward when the link is NOT
+        // suffering severe cellular bufferbloat (> +60ms over prev_min or > 2x), preventing 200ms
+        // standing RLC queues from poisoning `min_rtt` while allowing genuine route step-ups (e.g.
+        // LAN 2ms -> Relay 45ms) to adapt once stable.
+        let mut lowest = sample.min(smoothed);
+        if !rtt_min_hint.is_zero() {
+            lowest = lowest.min(rtt_min_hint);
+        }
         match self.min_rtt {
             None => {
-                self.min_rtt = Some(best_floor.max(Duration::from_millis(1)));
+                self.min_rtt = Some(lowest.max(Duration::from_millis(1)));
                 self.min_rtt_at = now;
             }
             Some(prev_min) => {
-                if smoothed <= prev_min {
-                    self.min_rtt = Some(smoothed.max(Duration::from_millis(1)));
+                let candidate_down = sample.min(smoothed);
+                if candidate_down <= prev_min {
+                    self.min_rtt = Some(candidate_down.max(Duration::from_millis(1)));
                     self.min_rtt_at = now;
-                } else if now.saturating_duration_since(self.min_rtt_at) >= MIN_RTT_WINDOW
-                    && smoothed <= prev_min.saturating_mul(2).max(Duration::from_millis(250))
-                {
-                    self.min_rtt = Some(smoothed.max(Duration::from_millis(1)));
-                    self.min_rtt_at = now;
+                } else if now.saturating_duration_since(self.min_rtt_at) >= MIN_RTT_WINDOW {
+                    // Only adopt a higher baseline when either app-limited/low-cwnd (queue empty)
+                    // or the step-up is modest (genuine route change, not 200ms cellular bufferbloat).
+                    let queue_likely_empty = app_limited || self.cwnd <= self.min_cwnd_clean();
+                    let modest_shift = smoothed
+                        <= prev_min
+                            .saturating_add(Duration::from_millis(60))
+                            .min(prev_min.saturating_mul(2).max(Duration::from_millis(80)));
+                    if queue_likely_empty || modest_shift {
+                        self.min_rtt = Some(smoothed.max(Duration::from_millis(1)));
+                        self.min_rtt_at = now;
+                    }
                 }
             }
         }
 
-        // Sliding ACK delivery-rate sample
-        self.bw_win_acked = self.bw_win_acked.saturating_add(acked_bytes);
+        // Sliding ACK delivery-rate sample.
+        // CRITICAL: Never let `app_limited` static-desktop keepalives or >1s idle gaps decay
+        // `bw_est_bytes_per_sec` toward 0; otherwise the next post-idle jitter/loss collapses
+        // `cwnd` and `ssthresh` straight to `16 KiB`!
         let dt = now.saturating_duration_since(self.bw_win_start);
+        if dt > Duration::from_secs(1) {
+            self.bw_win_start = now;
+            self.bw_win_acked = acked_bytes;
+            return;
+        }
+        self.bw_win_acked = self.bw_win_acked.saturating_add(acked_bytes);
         let min_win = self
             .min_rtt
             .unwrap_or(BW_SAMPLE_MIN_WINDOW)
             .clamp(BW_SAMPLE_MIN_WINDOW, Duration::from_millis(250));
         if dt >= min_win && self.bw_win_acked > 0 {
             let inst_bps = (self.bw_win_acked as f64) / dt.as_secs_f64();
-            if self.bw_est_bytes_per_sec <= 0.0 {
-                self.bw_est_bytes_per_sec = inst_bps;
-            } else if inst_bps >= self.bw_est_bytes_per_sec {
-                self.bw_est_bytes_per_sec = self.bw_est_bytes_per_sec * 0.65 + inst_bps * 0.35;
+            if app_limited {
+                // Only revise upward during app-limited intervals; never decay downward.
+                if inst_bps > self.bw_est_bytes_per_sec {
+                    self.bw_est_bytes_per_sec = if self.bw_est_bytes_per_sec <= 0.0 {
+                        inst_bps
+                    } else {
+                        self.bw_est_bytes_per_sec * 0.65 + inst_bps * 0.35
+                    };
+                    self.bw_est_fresh_at = Some(now);
+                }
             } else {
-                self.bw_est_bytes_per_sec = self.bw_est_bytes_per_sec * 0.85 + inst_bps * 0.15;
+                if self.bw_est_bytes_per_sec <= 0.0 {
+                    self.bw_est_bytes_per_sec = inst_bps;
+                } else if inst_bps >= self.bw_est_bytes_per_sec {
+                    self.bw_est_bytes_per_sec = self.bw_est_bytes_per_sec * 0.65 + inst_bps * 0.35;
+                } else {
+                    self.bw_est_bytes_per_sec = self.bw_est_bytes_per_sec * 0.85 + inst_bps * 0.15;
+                }
+                self.bw_est_fresh_at = Some(now);
             }
             self.bw_win_start = now;
             self.bw_win_acked = 0;
         }
+    }
+
+    #[inline]
+    fn has_fresh_bw_est(&self, now: Instant) -> bool {
+        self.bw_est_bytes_per_sec > 0.0
+            && self
+                .bw_est_fresh_at
+                .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_secs(5))
     }
 
     pub(crate) fn on_ack_sample(
@@ -231,7 +275,14 @@ impl QlinkDelayCc {
         smoothed_rtt: Duration,
         min_rtt_hint: Duration,
     ) {
-        self.update_rtt_and_bw(now, bytes, conservative_rtt, smoothed_rtt, min_rtt_hint);
+        self.update_rtt_and_bw(
+            now,
+            bytes,
+            app_limited,
+            conservative_rtt,
+            smoothed_rtt,
+            min_rtt_hint,
+        );
         let delta_ms = self.delta_rtt_ms();
         let cooldown = self
             .min_rtt
@@ -250,25 +301,34 @@ impl QlinkDelayCc {
                 .is_none_or(|t| now.saturating_duration_since(t) >= cooldown);
             if cooled {
                 self.last_delay_cut_at = Some(now);
-                let bdp = self.bdp_bytes();
                 let target_factor = if delta_ms >= severe_thresh_ms {
                     0.65
                 } else {
                     0.85
                 };
-                let bdp_target = ((bdp as f64) * 1.10).round() as u64;
                 let shrunk = ((self.cwnd as f64) * target_factor).round() as u64;
                 let floor = self.min_cwnd_congested();
-                self.cwnd = shrunk.min(bdp_target.max(floor)).max(floor);
+                self.cwnd = if self.has_fresh_bw_est(now) {
+                    let bdp_target = ((self.bdp_bytes() as f64) * 1.10).round() as u64;
+                    shrunk.min(bdp_target.max(floor)).max(floor)
+                } else {
+                    shrunk.max(floor)
+                };
                 self.ssthresh = self.cwnd;
                 self.wireless_loss_streak = 0;
             }
             return;
         }
 
-        // Queue is clean -> decay wireless loss streak
+        // Queue is clean -> decay wireless loss streak at most once per RTT (not per packet!)
         if delta_ms < 20.0 {
-            self.wireless_loss_streak = self.wireless_loss_streak.saturating_sub(1);
+            let rtt_cooled = self
+                .last_clean_rtt_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= cooldown);
+            if rtt_cooled {
+                self.last_clean_rtt_at = Some(now);
+                self.wireless_loss_streak = self.wireless_loss_streak.saturating_sub(1);
+            }
         }
 
         if app_limited {
@@ -381,8 +441,12 @@ impl Controller for QlinkDelayCc {
                 QlinkCcDomain::Bulk => 0.70,
             };
             let cut = ((self.cwnd as f64) * factor).round() as u64;
-            let bdp_target = ((bdp as f64) * 0.90).round() as u64;
-            self.cwnd = cut.min(bdp_target.max(floor)).max(floor);
+            self.cwnd = if self.has_fresh_bw_est(now) {
+                let bdp_target = ((bdp as f64) * 0.90).round() as u64;
+                cut.min(bdp_target.max(floor)).max(floor)
+            } else {
+                cut.max(floor)
+            };
             self.ssthresh = self.cwnd;
         }
     }
@@ -538,5 +602,48 @@ mod tests {
 
         assert!(media.window() <= MEDIA_MAX_CWND_HARD);
         assert!(bulk.window() <= BULK_MAX_CWND_HARD);
+    }
+
+    #[test]
+    fn static_desktop_app_limited_idle_never_collapses_cwnd_to_16kb() {
+        let t0 = Instant::now();
+        let mut cc = QlinkDelayCc::new(QlinkCcDomain::Media, 96 * 1024, t0, 1200);
+
+        // Active 12 Mbps video (~1.5 MB/s -> BDP ~120 KB at 80ms)
+        for i in 1..=10 {
+            let now = t0 + Duration::from_millis(i * 100);
+            ack(&mut cc, now, 150_000, 80, 80);
+        }
+        let active_cwnd = cc.window();
+        assert!(active_cwnd >= 96 * 1024);
+
+        // Simulate 60 seconds of static desktop keepalives (small app_limited=true ACKs every 2.5s)
+        for k in 1..=24 {
+            let now = t0 + Duration::from_millis(1000 + k * 2500);
+            cc.on_ack_sample(
+                now,
+                64,
+                true,
+                Duration::from_millis(80),
+                Duration::from_millis(80),
+                Duration::from_millis(80),
+            );
+        }
+
+        // Now user scrolls and hits a single 45ms delay jitter -> must NOT collapse straight to 16 KiB!
+        let jitter_at = t0 + Duration::from_millis(62_000);
+        cc.on_ack_sample(
+            jitter_at,
+            4_800,
+            false,
+            Duration::from_millis(125),
+            Duration::from_millis(100),
+            Duration::from_millis(80),
+        );
+        assert!(
+            cc.window() >= 64 * 1024,
+            "post-idle single jitter must not collapse cwnd to 16KiB: got {}",
+            cc.window()
+        );
     }
 }

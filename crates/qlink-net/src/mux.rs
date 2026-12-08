@@ -26,7 +26,7 @@ use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -224,6 +224,7 @@ pub struct MuxHandle {
     direct_slot: Arc<RwLock<Option<SocketSlot>>>,
     relay: Arc<RwLock<Option<RelayRoute>>>,
     ws_relay: Arc<RwLock<Option<WsRelayRoute>>>,
+    cf_ws_active: Arc<AtomicBool>,
     peer_alias: Arc<RwLock<Option<PeerAliasState>>>,
     mux_origin: Instant,
     last_quic_rx_ms: Arc<AtomicU64>,
@@ -564,7 +565,18 @@ impl MuxHandle {
     }
 
     pub fn set_ws_relay(&self, route: Option<WsRelayRoute>) {
+        if route.is_none() {
+            self.cf_ws_active.store(false, Ordering::Release);
+        }
         *self.ws_relay.write().unwrap() = route;
+    }
+
+    pub fn set_cf_ws_relay_active(&self, active: bool) {
+        self.cf_ws_active.store(active, Ordering::Release);
+    }
+
+    pub fn has_cf_ws_relay(&self) -> bool {
+        self.cf_ws_active.load(Ordering::Acquire) && self.has_ws_relay()
     }
 
     pub fn has_ws_relay(&self) -> bool {
@@ -817,6 +829,7 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
     let direct_slot = Arc::new(RwLock::new(None));
     let relay = Arc::new(RwLock::new(None));
     let ws_relay = Arc::new(RwLock::new(None));
+    let cf_ws_active = Arc::new(AtomicBool::new(false));
     let peer_alias = Arc::new(RwLock::new(None));
     let mux_origin = Instant::now();
     let last_quic_rx_ms = Arc::new(AtomicU64::new(0));
@@ -837,6 +850,7 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
         direct_slot: direct_slot.clone(),
         relay: relay.clone(),
         ws_relay: ws_relay.clone(),
+        cf_ws_active,
         peer_alias: peer_alias.clone(),
         mux_origin,
         last_quic_rx_ms: last_quic_rx_ms.clone(),

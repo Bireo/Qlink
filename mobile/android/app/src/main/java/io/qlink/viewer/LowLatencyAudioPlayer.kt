@@ -3,6 +3,7 @@ package io.qlink.viewer
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.os.SystemClock
 import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -13,18 +14,29 @@ import java.util.concurrent.atomic.AtomicBoolean
 class LowLatencyAudioPlayer {
     private data class PcmChunk(val sampleRate: Int, val channels: Int, val pcm: ShortArray)
 
+    private val trackLock = Object()
     private var track: AudioTrack? = null
+    private var trackSampleRate: Int = 0
+    private var trackChannels: Int = 0
     private val queueLock = Object()
     private val queue = ArrayDeque<PcmChunk>(16)
     private val running = AtomicBoolean(false)
     private var worker: Thread? = null
     @Volatile
     private var needsFadeIn = true
+    @Volatile
+    private var lastWriteUptimeMs = 0L
 
     fun writePcm(sampleRate: Int, channels: Int, pcm: ShortArray) {
         if (pcm.isEmpty()) return
         ensureStarted()
+        val nowMs = SystemClock.elapsedRealtime()
         synchronized(queueLock) {
+            // Only ramp fade-in after genuine >=140ms silence or queue overflow drop (never on normal 20ms boundaries!)
+            if (lastWriteUptimeMs == 0L || nowMs - lastWriteUptimeMs >= 140L) {
+                needsFadeIn = true
+            }
+            lastWriteUptimeMs = nowMs
             // Keep at most ~280ms (14x 20ms chunks) queued so 5G jitter bursts never chop audio
             if (queue.size >= 14) {
                 queue.pollFirst()
@@ -48,7 +60,6 @@ class LowLatencyAudioPlayer {
         while (running.get()) {
             val chunk: PcmChunk? = synchronized(queueLock) {
                 while (running.get() && queue.isEmpty()) {
-                    needsFadeIn = true
                     try {
                         queueLock.wait(50)
                     } catch (_: InterruptedException) {
@@ -59,7 +70,19 @@ class LowLatencyAudioPlayer {
             }
             if (chunk == null) continue
             runCatching {
-                val t = track ?: createTrack(chunk.sampleRate, chunk.channels).also { track = it }
+                val t = synchronized(trackLock) {
+                    val cur = track
+                    if (cur != null && trackSampleRate == chunk.sampleRate && trackChannels == chunk.channels) {
+                        cur
+                    } else {
+                        releaseTrackLocked()
+                        createTrack(chunk.sampleRate, chunk.channels).also {
+                            track = it
+                            trackSampleRate = chunk.sampleRate
+                            trackChannels = chunk.channels
+                        }
+                    }
+                }
                 if (needsFadeIn) {
                     needsFadeIn = false
                     val ch = maxOf(1, chunk.channels)
@@ -75,14 +98,14 @@ class LowLatencyAudioPlayer {
                 // Use WRITE_BLOCKING on this dedicated playback thread so AudioTrack NEVER
                 // truncates half of a 20ms PCM chunk into digital tearing!
                 val written = t.write(chunk.pcm, 0, chunk.pcm.size, AudioTrack.WRITE_BLOCKING)
-                if (written == AudioTrack.ERROR_DEAD_OBJECT) {
-                    releaseTrack()
+                if (written == AudioTrack.ERROR_DEAD_OBJECT || written < 0) {
+                    synchronized(trackLock) { releaseTrackLocked() }
                 }
             }.onFailure {
-                releaseTrack()
+                synchronized(trackLock) { releaseTrackLocked() }
             }
         }
-        releaseTrack()
+        synchronized(trackLock) { releaseTrackLocked() }
     }
 
     private fun createTrack(sampleRate: Int, channels: Int): AudioTrack {
@@ -112,25 +135,38 @@ class LowLatencyAudioPlayer {
         return audio
     }
 
-    private fun releaseTrack() {
+    private fun releaseTrackLocked() {
         track?.let {
+            runCatching { it.pause() }
+            runCatching { it.flush() }
             runCatching { it.stop() }
             runCatching { it.release() }
         }
         track = null
+        trackSampleRate = 0
+        trackChannels = 0
     }
 
     fun release() {
         running.set(false)
+        lastWriteUptimeMs = 0L
         synchronized(queueLock) {
             queue.clear()
             queueLock.notifyAll()
         }
+        // Unblock any in-flight WRITE_BLOCKING call safely via pause/flush before joining worker.
+        synchronized(trackLock) {
+            track?.let {
+                runCatching { it.pause() }
+                runCatching { it.flush() }
+            }
+        }
         val t = worker
         worker = null
         if (t != null && t !== Thread.currentThread()) {
-            runCatching { t.join(150) }
+            t.interrupt()
+            runCatching { t.join(250) }
         }
-        releaseTrack()
+        synchronized(trackLock) { releaseTrackLocked() }
     }
 }

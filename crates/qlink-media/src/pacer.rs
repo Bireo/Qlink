@@ -22,17 +22,22 @@ pub const KEYFRAME_RETRANSMIT_TTL: Duration = Duration::from_millis(320);
 pub const DEFAULT_RING_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum queued regular video shards on LAN before evicting oldest whole frames.
 const MAX_PACED_QUEUE_SHARDS: usize = 512;
-/// Tighter WAN/5G paced queue cap (~96 shards ≈ 115 KiB) so slow links never accumulate multi-second stale queues.
-const WAN_MAX_PACED_QUEUE_SHARDS: usize = 96;
+/// WAN/5G paced queue cap (384 shards ≈ 430 KiB): comfortably holds a full 1080p/2K/4K IDR
+/// (~100-260 shards) plus 2-3 following P-frames while pacing so P1 never triggers a false IDR storm,
+/// while Quinn's own un-evictable FIFO stays <= 16-32 KiB via non-blocking `SendReadyCheck`.
+const WAN_MAX_PACED_QUEUE_SHARDS: usize = 384;
 /// Minimum per-shard retransmission cooldown to prevent duplicate NACK amplification.
 const SHARD_NACK_COOLDOWN: Duration = Duration::from_millis(12);
 /// Hard cap on `high_prio_nack` queue depth so NACK floods never cause OOM or starve video (QLK-050).
 pub const MAX_HIGH_PRIO_NACK_SHARDS: usize = 32;
-/// Maximum shards returned per single 14-byte `0x24` NACK datagram (cuts 48-shard blast radius by 12x).
+/// Maximum P-frame shards returned per single 14-byte `0x24` NACK datagram (cuts blast radius by 12x).
 pub const MAX_NACK_SHARDS_PER_PKT: usize = 4;
+/// Maximum IDR keyframe shards returned per single `0x24` NACK datagram (saves 1080p/2K IDRs under 5G bursts).
+pub const MAX_NACK_SHARDS_PER_PKT_KF: usize = 12;
 /// Sliding per-session NACK rate-limit window and shard budget (QLK-050).
 pub const NACK_RATE_WINDOW: Duration = Duration::from_millis(100);
 pub const MAX_NACK_SHARDS_PER_WINDOW: usize = 8;
+pub const MAX_NACK_SHARDS_PER_WINDOW_KF: usize = 24;
 /// Host-side R9 RTT threshold above which P-frame NACKs are strictly rejected (QLK-050).
 pub const NACK_PFRAME_MAX_RTT_MS: f64 = 40.0;
 /// Maximum consecutive NACK shards emitted before yielding to any due regular video shard.
@@ -252,6 +257,10 @@ struct PacerShared {
 /// Callback invoked by the Micro-Pacer to emit one QUIC datagram payload.
 pub type DatagramSink = Arc<dyn Fn(Bytes) + Send + Sync>;
 
+/// Non-blocking Quinn FIFO headroom predicate (`is_high_prio` = true for NACK / IDR, false for P-frame).
+/// Checked BEFORE popping a shard so backpressure NEVER drops mid-IDR/NACK shards or stalls on OS sleep!
+pub type SendReadyCheck = Arc<dyn Fn(bool) -> bool + Send + Sync>;
+
 /// Dedicated persistent OS Micro-Pacer thread with NACK preemption and bounded retransmit ring.
 pub struct MicroPacer {
     shared: Arc<(Mutex<PacerShared>, Condvar)>,
@@ -275,6 +284,12 @@ pub enum EnqueueOutcome {
 impl MicroPacer {
     /// Spawns one persistent elevated-priority OS thread that paces shards into `sink`.
     pub fn new(sink: DatagramSink) -> Self {
+        Self::new_with_backpressure(sink, None)
+    }
+
+    /// Spawns one persistent elevated-priority OS thread that paces shards into `sink` while
+    /// checking `can_send(is_high_prio)` BEFORE popping any shard (zero silent drops, shallow Quinn FIFO).
+    pub fn new_with_backpressure(sink: DatagramSink, can_send: Option<SendReadyCheck>) -> Self {
         let shared = Arc::new((
             Mutex::new(PacerShared {
                 shutdown: false,
@@ -296,13 +311,20 @@ impl MicroPacer {
         let worker_sink = sink.clone();
         let worker = std::thread::Builder::new()
             .name("qlink-micro-pacer".to_string())
-            .spawn(move || pacer_thread_main(worker_shared, worker_sink))
+            .spawn(move || pacer_thread_main(worker_shared, worker_sink, can_send))
             .expect("spawn qlink-micro-pacer OS thread");
         Self {
             shared,
             sink,
             worker: Some(worker),
         }
+    }
+
+    /// Approximate bytes currently queued inside `MicroPacer` waiting to enter Quinn's shallow FIFO.
+    pub fn queued_bytes_approx(&self) -> usize {
+        let (lock, _) = &*self.shared;
+        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.paced_queue.len().saturating_mul(1160)
     }
 
     /// Computes pacing dispersion span scaled to wire bitrate.
@@ -724,12 +746,17 @@ impl MicroPacer {
                 st.nack_window_start = now;
                 st.nack_window_shards = 0;
             }
-            let win_rem = MAX_NACK_SHARDS_PER_WINDOW.saturating_sub(st.nack_window_shards);
+            let (pkt_cap, win_cap) = if nack.is_keyframe() {
+                (MAX_NACK_SHARDS_PER_PKT_KF, MAX_NACK_SHARDS_PER_WINDOW_KF)
+            } else {
+                (MAX_NACK_SHARDS_PER_PKT, MAX_NACK_SHARDS_PER_WINDOW)
+            };
+            let win_rem = win_cap.saturating_sub(st.nack_window_shards);
             if win_rem == 0 {
                 st.stats.nack_dropped_quota += 1;
                 return 0;
             }
-            MAX_NACK_SHARDS_PER_PKT.min(win_rem).min(queue_rem)
+            pkt_cap.min(win_rem).min(queue_rem)
         };
 
         let shards = st.retransmit_ring.lookup_nack_capped(&nack, now, budget);
@@ -792,7 +819,11 @@ impl Drop for MicroPacer {
     }
 }
 
-fn pacer_thread_main(shared: Arc<(Mutex<PacerShared>, Condvar)>, sink: DatagramSink) {
+fn pacer_thread_main(
+    shared: Arc<(Mutex<PacerShared>, Condvar)>,
+    sink: DatagramSink,
+    can_send: Option<SendReadyCheck>,
+) {
     let mut waiter = HiResWaiter::new();
     waiter.elevate_current_thread();
 
@@ -801,6 +832,9 @@ fn pacer_thread_main(shared: Arc<(Mutex<PacerShared>, Condvar)>, sink: DatagramS
         let next_action = {
             let mut st = lock.lock().unwrap();
             loop {
+                if st.shutdown {
+                    break PacerAction::Exit;
+                }
                 let now = Instant::now();
                 let video_due = st.paced_queue.front().is_some_and(|f| now >= f.release_at);
 
@@ -811,6 +845,12 @@ fn pacer_thread_main(shared: Arc<(Mutex<PacerShared>, Condvar)>, sink: DatagramS
                 {
                     let nack_ready = st.next_nack_release_at.is_none_or(|t| now >= t);
                     if nack_ready {
+                        if let Some(ref check) = can_send {
+                            if !check(true) {
+                                // Quinn FIFO near video cap: leave NACK shard intact and wait 1ms via HiResWaiter!
+                                break PacerAction::WaitUntil(now + Duration::from_millis(1));
+                            }
+                        }
                         let nack_pkt = st.high_prio_nack.pop_front().unwrap();
                         let wire_kbps = st.wire_kbps_hint;
                         if wire_kbps > 0 && wire_kbps < 30_000 {
@@ -843,12 +883,16 @@ fn pacer_thread_main(shared: Arc<(Mutex<PacerShared>, Condvar)>, sink: DatagramS
                         continue;
                     }
                 }
-                if st.shutdown {
-                    break PacerAction::Exit;
-                }
                 // 2. Check next scheduled video shard.
                 if let Some(front) = st.paced_queue.front() {
                     if now >= front.release_at {
+                        if let Some(ref check) = can_send {
+                            if !check(front.is_keyframe) {
+                                // Keep Quinn FIFO shallow (<=16-32 KiB) so Opus audio always sees <15-30ms HOL,
+                                // WITHOUT popping or amputating any video shard!
+                                break PacerAction::WaitUntil(now + Duration::from_millis(1));
+                            }
+                        }
                         let item = st.paced_queue.pop_front().unwrap();
                         let q_len = st.paced_queue.len() as u32;
                         st.consecutive_nack_burst = 0;
@@ -1226,10 +1270,10 @@ mod tests {
         assert_eq!(pacer.handle_nack_with_policy(p_nack, 15.0, true), 0);
         assert_eq!(pacer.stats().nack_rejected_policy, 2);
 
-        // Keyframe NACK at RTT 50ms is still allowed (capped to MAX_NACK_SHARDS_PER_PKT)
+        // Keyframe NACK at RTT 50ms is still allowed (capped to MAX_NACK_SHARDS_PER_PKT_KF)
         let k_nack = NackShardsDatagram::from_missing_indices(11, true, &[0, 1, 2, 3, 4, 5]).unwrap();
         let accepted = pacer.handle_nack_with_policy(k_nack, 50.0, false);
-        assert!(accepted >= 1 && accepted <= MAX_NACK_SHARDS_PER_PKT);
+        assert!(accepted >= 1 && accepted <= MAX_NACK_SHARDS_PER_PKT_KF);
     }
 
     #[test]
@@ -1255,13 +1299,13 @@ mod tests {
                 flags: qlink_proto::media::NACK_FLAG_KEYFRAME,
             };
             let n = pacer.handle_nack_with_policy(nack, 10.0, false);
-            assert!(n <= MAX_NACK_SHARDS_PER_PKT);
+            assert!(n <= MAX_NACK_SHARDS_PER_PKT_KF);
             total_accepted += n;
         }
         assert!(
-            total_accepted <= MAX_NACK_SHARDS_PER_WINDOW,
-            "100ms window must cap burst NACKs to <= {}, got {total_accepted}",
-            MAX_NACK_SHARDS_PER_WINDOW
+            total_accepted <= MAX_NACK_SHARDS_PER_WINDOW_KF,
+            "100ms window must cap burst keyframe NACKs to <= {}, got {total_accepted}",
+            MAX_NACK_SHARDS_PER_WINDOW_KF
         );
         // Amplification over 200-packet flood (2800B in) must stay <= 10x (<= 28,000B out vs 10MB+ legacy!).
         let req_bytes = flood_pkts * qlink_proto::media::NACK_SHARDS_LEN;

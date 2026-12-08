@@ -15,7 +15,8 @@ use tokio_tungstenite::tungstenite::Message;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(6);
-const HEARTBEAT_TIMEOUT_MS: u64 = 45_000;
+const HEARTBEAT_TIMEOUT_MS: u64 = 24_000;
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub const MAGIC_WS_RELAY: u8 = 0x04;
 pub const WS_RELAY_HEADER_LEN: usize = 1 + 16;
@@ -300,26 +301,49 @@ pub async fn connect_signaling(
     let last_rx_ms = Arc::new(AtomicU64::new(0));
     let done = Arc::new(AtomicBool::new(false));
 
-    // Writer task + periodic Ping
+    // Writer task + periodic Ping (MissedTickBehavior::Skip prevents post-sleep burst kicks!)
+    let wr_done = done.clone();
+    let tx_evt_write = tx_evt.clone();
     let writer = tokio::spawn(async move {
         let mut ping_tick = tokio::time::interval(HEARTBEAT_INTERVAL);
+        ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = ping_tick.tick() => {
                     let ts_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
                     let env = SignalEnvelope::wrap(SignalBody::Ping(Ping { ts_ms }));
                     let bytes = env.encode_to_vec();
-                    if write.send(Message::Binary(bytes.into())).await.is_err() {
-                        break;
+                    match tokio::time::timeout(WS_WRITE_TIMEOUT, write.send(Message::Binary(bytes.into()))).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            tracing::warn!(error = %e, "signaling WS ping write error");
+                            break;
+                        }
+                        Err(_) => {
+                            tracing::warn!("signaling WS ping write timed out");
+                            break;
+                        }
                     }
                 }
                 msg = rx_out.recv() => {
                     let Some(bytes) = msg else { break };
-                    if write.send(Message::Binary(bytes.into())).await.is_err() {
-                        break;
+                    match tokio::time::timeout(WS_WRITE_TIMEOUT, write.send(Message::Binary(bytes.into()))).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            tracing::warn!(error = %e, "signaling WS write error");
+                            break;
+                        }
+                        Err(_) => {
+                            tracing::warn!("signaling WS write timed out");
+                            break;
+                        }
                     }
                 }
             }
+        }
+        // Never die silently while reader is still alive: signal watchdog to tear down immediately.
+        if !wr_done.swap(true, Ordering::AcqRel) {
+            let _ = tx_evt_write.send(SignalClientEvent::Disconnected).await;
         }
     });
     let writer_abort = writer.abort_handle();
@@ -332,7 +356,7 @@ pub async fn connect_signaling(
     let tx_pong = tx_out.clone();
     let reader = tokio::spawn(async move {
         while let Some(frame) = read.next().await {
-            if tx_evt_read.is_closed() {
+            if tx_evt_read.is_closed() || rx_done.load(Ordering::Acquire) {
                 break;
             }
             match frame {
@@ -365,6 +389,13 @@ pub async fn connect_signaling(
                         }
                     }
                 }
+                Ok(Message::Pong(_)) => {
+                    rx_last.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                }
+                Ok(Message::Ping(_)) => {
+                    // Do NOT feed the half-open watchdog on incoming RFC-6455 Ping alone;
+                    // only bidirectional Pong / application Binary traffic proves the writer works.
+                }
                 Ok(Message::Close(frame)) => {
                     tracing::warn!(?frame, "signaling WS closed by peer");
                     break;
@@ -373,14 +404,13 @@ pub async fn connect_signaling(
                     tracing::warn!(error = %e, "signaling WS read error");
                     break;
                 }
-                _ => {
-                    rx_last.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
-                }
+                _ => {}
             }
         }
-        rx_done.store(true, Ordering::Relaxed);
         writer_abort.abort();
-        let _ = tx_evt_read.send(SignalClientEvent::Disconnected).await;
+        if !rx_done.swap(true, Ordering::AcqRel) {
+            let _ = tx_evt_read.send(SignalClientEvent::Disconnected).await;
+        }
     });
     let reader_abort = reader.abort_handle();
 
@@ -388,10 +418,11 @@ pub async fn connect_signaling(
     let wd_evt = tx_evt.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
-            if done.load(Ordering::Relaxed) || wd_evt.is_closed() {
-                // M-06: Caller dropped SignalSender/Receiver; abort both WS tasks so TCP/TLS socket closes immediately.
+            if done.load(Ordering::Acquire) || wd_evt.is_closed() {
+                // M-06: Caller dropped SignalSender/Receiver or writer/reader exited; abort both WS tasks immediately.
                 reader_abort.abort();
                 wd_writer_abort.abort();
                 return;
@@ -402,7 +433,9 @@ pub async fn connect_signaling(
                 tracing::warn!(idle_ms, "signaling watchdog: half-open socket detected");
                 reader_abort.abort();
                 wd_writer_abort.abort();
-                let _ = wd_evt.send(SignalClientEvent::Disconnected).await;
+                if !done.swap(true, Ordering::AcqRel) {
+                    let _ = wd_evt.send(SignalClientEvent::Disconnected).await;
+                }
                 return;
             }
         }

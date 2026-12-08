@@ -754,6 +754,7 @@ private fun QlinkAndroidRoot(
             (activity as? MainActivity)?.remoteInputPassthroughActive = !viewOnly
             isConnected = false
             hasFirstVideoFrame = false
+            surfaceDecoderRef.get()?.resetForNewSession()
             remoteController.lastVideoFrameAtMs = 0L
             lastTelemetryExMs.set(0L)
             telemetry = TelemetryState(routeName = "连接中")
@@ -786,6 +787,12 @@ private fun QlinkAndroidRoot(
                     }
                     activity.runOnUiThread {
                         when (stateCode) {
+                            QlinkNative.STATE_CONNECTING -> {
+                                isConnected = false
+                                hasFirstVideoFrame = false
+                                surfaceDecoderRef.get()?.resetForNewSession()
+                                sessionStatus = localizeDetail(detail)
+                            }
                             QlinkNative.STATE_CONNECTED -> {
                                 isConnected = true
                                 val effRoute = route.ifBlank { "IPv4 P2P" }
@@ -801,6 +808,7 @@ private fun QlinkAndroidRoot(
                             QlinkNative.STATE_ERROR -> {
                                 isConnected = false
                                 hasFirstVideoFrame = false
+                                surfaceDecoderRef.get()?.resetForNewSession()
                                 sessionStatus = localizeDetail(detail)
                                 if (authToken.isNotBlank() && localDeviceId.isNotBlank()) {
                                     scope.launch {
@@ -818,6 +826,7 @@ private fun QlinkAndroidRoot(
                             QlinkNative.STATE_DISCONNECTED -> {
                                 isConnected = false
                                 hasFirstVideoFrame = false
+                                surfaceDecoderRef.get()?.resetForNewSession()
                                 sessionStatus = "连接已断开"
                                 if (authToken.isNotBlank() && localDeviceId.isNotBlank()) {
                                     scope.launch {

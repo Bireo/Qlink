@@ -18,6 +18,8 @@ final class LowLatencyAudioEngine {
     private var lastWriteUptime: TimeInterval = 0
     private var generation: UInt64 = 0
     private var interruptionObserver: NSObjectProtocol?
+    private var configChangeObserver: NSObjectProtocol?
+    private var routeChangeObserver: NSObjectProtocol?
 
     init() {
         interruptionObserver = NotificationCenter.default.addObserver(
@@ -42,10 +44,45 @@ final class LowLatencyAudioEngine {
                 }
             }
         }
+        configChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.audioQueue.async {
+                guard self.started else { return }
+                self.player.stop()
+                self.engine.stop()
+                self.started = false
+            }
+        }
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.audioQueue.async {
+                guard self.started else { return }
+                if !self.engine.isRunning {
+                    try? AVAudioSession.sharedInstance().setActive(true)
+                    if (try? self.engine.start()) != nil {
+                        self.player.play()
+                    }
+                }
+            }
+        }
     }
 
     deinit {
         if let obs = interruptionObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let obs = configChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let obs = routeChangeObserver {
             NotificationCenter.default.removeObserver(obs)
         }
     }
@@ -106,8 +143,10 @@ final class LowLatencyAudioEngine {
             guard validGen else { return }
 
             let chCount = max(1, min(2, Int(channels)))
-            if !self.started {
-                self.setupLocked(sampleRate: Double(sampleRate), channels: AVAudioChannelCount(chCount))
+            let wantSr = Double(sampleRate)
+            let wantCh = AVAudioChannelCount(chCount)
+            if !self.started || self.format?.sampleRate != wantSr || self.format?.channelCount != wantCh {
+                self.setupLocked(sampleRate: wantSr, channels: wantCh)
             }
             guard self.started, let fmt = self.format else {
                 self.decrementPending(expectedGen: enqueueGen)

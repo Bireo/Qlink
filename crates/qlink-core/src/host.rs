@@ -130,11 +130,26 @@ impl Drop for HostPeer {
     }
 }
 
-/// Reserved headroom inside `QUIC_DGRAM_SEND_BUF_BYTES` (128 KiB) exclusively protected for
-/// Opus audio datagrams (`0x20`/`0x28`), NACK (`0x24`), and ClockSync (`0x26`) on non-LAN links.
-/// Video shards are never admitted into this reserved slice, eliminating 388 KB video-induced
-/// FIFO starvation and audio tearing!
-const AUDIO_RESERVED_DGRAM_HEADROOM: usize = 48 * 1024;
+/// Shallow Quinn FIFO video-occupancy caps inside `QUIC_DGRAM_SEND_BUF_BYTES` (128 KiB).
+/// Checked non-blockingly by `MicroPacer` BEFORE popping shards:
+/// - WAN P-frames: max 16 KiB in Quinn FIFO (112 KiB free -> Audio HOL < 15-32ms!)
+/// - WAN NACK/IDR: max 32 KiB in Quinn FIFO (96 KiB strictly reserved for Opus Audio & ClockSync!)
+/// - LAN bursts:   min 24 KiB free for Audio/ClockSync even during 4K LAN IDR bursts.
+const WAN_QUINN_VIDEO_CAP_PFRAME: usize = 16 * 1024;
+const WAN_QUINN_VIDEO_CAP_HIGH_PRIO: usize = 32 * 1024;
+const LAN_AUDIO_RESERVED_DGRAM_HEADROOM: usize = 24 * 1024;
+
+#[inline]
+fn route_from_live_code(code: u32, fallback: RouteKind) -> RouteKind {
+    match code {
+        0 => RouteKind::LanDirect,
+        2 => RouteKind::RelayBackup,
+        _ if fallback == RouteKind::LanDirect || fallback == RouteKind::RelayBackup => {
+            RouteKind::Ipv4P2p
+        }
+        _ => fallback,
+    }
+}
 
 fn compute_backlog_limit(
     route: RouteKind,
@@ -144,38 +159,40 @@ fn compute_backlog_limit(
     last_idr: Option<(Instant, usize)>,
     now: Instant,
 ) -> usize {
+    // Total video backlog limit across Quinn's shallow FIFO (<=16-32 KiB) + MicroPacer's evictable queue.
     let base = if route == RouteKind::LanDirect {
-        96 * 1024
+        256 * 1024
     } else {
-        // Tight ~20 ms wire-rate P-frame backlog budget capped strictly below the 80 KiB
-        // video admission slice inside QUIC_DGRAM_SEND_BUF_BYTES (128 KiB - 48 KiB audio reserve).
-        let dynamic_20ms = ((kbps as usize).saturating_mul(20) / 8).clamp(24 * 1024, 48 * 1024);
+        // ~40ms wire-rate P-frame budget absorbs normal motion P-frames cleanly without hair-trigger
+        // IDR storms, while MicroPacer keeps Quinn's FIFO <=16 KiB so Audio never tears!
+        let dynamic_40ms = ((kbps as usize).saturating_mul(40) / 8).clamp(48 * 1024, 128 * 1024);
         match route {
-            RouteKind::RelayBackup => dynamic_20ms.min(40 * 1024),
-            _ if hotspot_link => dynamic_20ms.min(44 * 1024),
-            _ => dynamic_20ms,
+            RouteKind::RelayBackup => dynamic_40ms.min(96 * 1024),
+            _ if hotspot_link => dynamic_40ms.min(112 * 1024),
+            _ => dynamic_40ms,
         }
     };
     let fps_clamped = fps.clamp(15, 144) as u64;
     let frame_grace_ms = (2000 / fps_clamped).clamp(25, 65);
     let max_cap = match route {
-        RouteKind::LanDirect => 104 * 1024,
-        RouteKind::RelayBackup => 64 * 1024,
-        _ if hotspot_link => 68 * 1024,
-        _ => 72 * 1024,
+        RouteKind::LanDirect => 384 * 1024,
+        RouteKind::RelayBackup => 224 * 1024,
+        _ if hotspot_link => 256 * 1024,
+        _ => 288 * 1024,
     };
     if let Some((idr_at, idr_bytes)) = last_idr {
-        // Wire-drain-aware post-IDR grace bounded strictly below Audio's reserved headroom!
+        // Align post-IDR grace window with MicroPacer's WAN IDR spread (up to 420ms) so P1/P2
+        // never trigger a duplicate IDR while the first IDR is still smoothly draining!
         let drain_ms = ((idr_bytes as u64).saturating_mul(8) / u64::from(kbps.max(1_000)))
-            .saturating_add(15)
-            .clamp(frame_grace_ms, 240);
+            .saturating_add(25)
+            .clamp(frame_grace_ms, 420);
         let elapsed_ms = now.saturating_duration_since(idr_at).as_millis() as u64;
         if elapsed_ms <= drain_ms {
             let rem_frac = 1.0 - (elapsed_ms as f64 / drain_ms.max(1) as f64);
             let rem_idr = ((idr_bytes as f64) * rem_frac).round() as usize;
             return base
                 .saturating_add(rem_idr)
-                .max(base.saturating_add(16 * 1024))
+                .max(base.saturating_add(24 * 1024))
                 .min(max_cap);
         }
     }
@@ -184,10 +201,10 @@ fn compute_backlog_limit(
 
 fn compute_keyframe_backlog_limit(route: RouteKind, hotspot_link: bool, limit: usize) -> usize {
     match route {
-        RouteKind::LanDirect => 112 * 1024,
-        RouteKind::RelayBackup => limit.saturating_mul(2).clamp(56 * 1024, 72 * 1024),
-        _ if hotspot_link => limit.saturating_mul(2).clamp(64 * 1024, 76 * 1024),
-        _ => limit.saturating_mul(2).clamp(64 * 1024, 80 * 1024),
+        RouteKind::LanDirect => 512 * 1024,
+        RouteKind::RelayBackup => limit.saturating_mul(3).clamp(192 * 1024, 288 * 1024),
+        _ if hotspot_link => limit.saturating_mul(3).clamp(224 * 1024, 320 * 1024),
+        _ => limit.saturating_mul(3).clamp(256 * 1024, 384 * 1024),
     }
 }
 
@@ -235,6 +252,7 @@ pub struct HostVideoSender {
     fec_loss_bps: Arc<AtomicU32>,
     fec_congested: Arc<std::sync::atomic::AtomicBool>,
     route: RouteKind,
+    live_route_code: Arc<AtomicU32>,
     hotspot_link: bool,
     pacing_bitrate_kbps: Arc<AtomicU32>,
     pacing_fps: Arc<AtomicU32>,
@@ -269,9 +287,16 @@ impl HostVideoSender {
         self.max_shard_payload.load(AtomicOrdering::Relaxed)
     }
 
-    /// Current bytes queued inside `quinn`'s outgoing datagram send buffer.
+    /// Total queued video bytes across Quinn's shallow FIFO + `MicroPacer`'s evictable queue.
     pub fn queued_bytes(&self) -> usize {
-        QUIC_DGRAM_SEND_BUF_BYTES.saturating_sub(self.conn.datagram_send_buffer_space())
+        let quinn_q =
+            QUIC_DGRAM_SEND_BUF_BYTES.saturating_sub(self.conn.datagram_send_buffer_space());
+        quinn_q.saturating_add(self.pacer.queued_bytes_approx())
+    }
+
+    #[inline]
+    fn live_route(&self) -> RouteKind {
+        route_from_live_code(self.live_route_code.load(AtomicOrdering::Acquire), self.route)
     }
 
     /// Current smoothed QUIC path RTT in milliseconds measured directly by the Host endpoint.
@@ -280,23 +305,27 @@ impl HostVideoSender {
     }
 
     pub fn is_lan(&self) -> bool {
-        self.route == RouteKind::LanDirect
+        self.live_route() == RouteKind::LanDirect
     }
 
     pub fn path_switch_epoch(&self) -> u64 {
         self.path_switch_epoch.load(AtomicOrdering::Acquire)
     }
 
-    /// Bytes queued in the QUIC datagram send buffer beyond which delta frames are dropped whole
+    /// Bytes queued across Quinn + MicroPacer beyond which delta frames are dropped whole
     /// (the caller then forces an IDR).
-    ///
-    /// Includes a short post-IDR grace allowance (`<= 2` frame intervals) sized to the IDR just sent,
-    /// eliminating the self-oscillating "IDR fills backlog -> P1 dropped -> immediate new IDR" storm!
     pub fn backlog_limit(&self) -> usize {
         let kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
         let fps = self.pacing_fps.load(AtomicOrdering::Relaxed);
         let last_idr = self.last_idr_state.lock().ok().and_then(|g| *g);
-        compute_backlog_limit(self.route, self.hotspot_link, kbps, fps, last_idr, Instant::now())
+        compute_backlog_limit(
+            self.live_route(),
+            self.hotspot_link,
+            kbps,
+            fps,
+            last_idr,
+            Instant::now(),
+        )
     }
 
     /// Returns `Ok(0)` when the frame was skipped (send backlog or PMTU dip); caller must force an IDR.
@@ -316,11 +345,12 @@ impl HostVideoSender {
         if self.conn.close_reason().is_some() {
             return Err(anyhow!("QUIC connection closed"));
         }
+        let live_route = self.live_route();
         let queued = self.queued_bytes();
         let limit = self.backlog_limit();
         // Gate both delta frames and runaway IDR floods, while keeping keyframe headroom well
-        // above 48 KiB (160-384 KiB on P2P) so 1080p/1440p recovery IDRs never permanently deadlock!
-        let keyframe_limit = compute_keyframe_backlog_limit(self.route, self.hotspot_link, limit);
+        // above 48 KiB (192-384 KiB on WAN) so 1080p/1440p recovery IDRs never permanently deadlock!
+        let keyframe_limit = compute_keyframe_backlog_limit(live_route, self.hotspot_link, limit);
         if (!meta.keyframe && queued > limit) || (meta.keyframe && queued > keyframe_limit) {
             qlink_media::metrics::emit_decision_trace(
                 qlink_media::metrics::ControllerSource::BacklogGate,
@@ -343,7 +373,7 @@ impl HostVideoSender {
         }
         let base_ratio = *self.fec_ratio.lock().unwrap_or_else(|e| e.into_inner());
         let ratio = if meta.keyframe {
-            if self.route == RouteKind::LanDirect && base_ratio < 0.01 {
+            if live_route == RouteKind::LanDirect && base_ratio < 0.01 {
                 // Clean LAN: lightweight 8% IDR FEC cuts keyframe encode & transmit time by ~3-5ms
                 0.08
             } else {
@@ -383,19 +413,21 @@ impl HostVideoSender {
         // On non-LAN P2P links, always route the first 2.5s through MicroPacer with a smooth
         // ramp-up cap (3.5 Mbps -> target bitrate) so initial IDR + FEC frames never flood
         // home-router / 5G uplink buffers into a 1000ms+ startup latency spike!
-        let is_relay = self.route == RouteKind::RelayBackup;
-        let startup_pacing = self.route != RouteKind::LanDirect && elapsed_ms < 800;
-        // Fast zero-sleep path (M4 + Burst-4 Bypass):
-        // - LAN direct up to 36 shards (~45 KiB); larger 2K/4K LAN IDRs use 1.5-4.0ms light pacer
-        //   dispersion to eliminate Wi-Fi / consumer-switch microburst tail drops!
-        // - Verified low-RTT (<25ms) wired/nearby P2P small P-frames (<= 16 shards).
-        // - Any non-relay P2P tiny P-frame (<= 4 shards, ~4-5 KiB) bypasses MicroPacer sleep when
-        //   the queue is empty, shaving 4-10ms of thread-wakeup & pacing jitter off normal frames!
+        let is_relay = live_route == RouteKind::RelayBackup;
+        let startup_pacing = live_route != RouteKind::LanDirect && elapsed_ms < 800;
         let link_is_clean = self.link_clean.load(AtomicOrdering::Relaxed);
         let allow_tiny_bypass =
             !qlink_media::pacer::smooth_pacer_enabled() || link_is_clean;
-        let low_rtt_direct = self.pacer.is_queue_empty()
-            && ((self.route == RouteKind::LanDirect
+        // Only allow direct bypass when Quinn's datagram FIFO is shallow so Audio never suffers HOL!
+        let quinn_free = self.conn.datagram_send_buffer_space();
+        let quinn_fifo_shallow = if live_route == RouteKind::LanDirect {
+            quinn_free >= LAN_AUDIO_RESERVED_DGRAM_HEADROOM
+        } else {
+            quinn_free >= QUIC_DGRAM_SEND_BUF_BYTES.saturating_sub(WAN_QUINN_VIDEO_CAP_PFRAME)
+        };
+        let low_rtt_direct = quinn_fifo_shallow
+            && self.pacer.is_queue_empty()
+            && ((live_route == RouteKind::LanDirect
                 && count <= qlink_media::pacer::LAN_DIRECT_BURST_SHARDS)
                 || (!is_relay
                     && !startup_pacing
@@ -464,7 +496,7 @@ impl HostVideoSender {
                 shards,
                 wire_kbps,
                 rtt_ms,
-                self.route == RouteKind::LanDirect,
+                live_route == RouteKind::LanDirect,
                 is_relay,
             ) == qlink_media::pacer::EnqueueOutcome::DroppedOverflow
             {
@@ -502,6 +534,7 @@ impl HostPeer {
             fec_loss_bps: self.fec_loss_bps.clone(),
             fec_congested: self.fec_congested.clone(),
             route: self.path.route,
+            live_route_code: self.live_route_code.clone(),
             hotspot_link: self.path.hotspot_link,
             pacing_bitrate_kbps: self.pacing_bitrate_kbps.clone(),
             pacing_fps: self.pacing_fps.clone(),
@@ -1040,7 +1073,38 @@ async fn run_host_once(
     let trickle_routes: Arc<Mutex<HashMap<String, mpsc::Sender<TrickleUpdate>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
-    while let Some(evt) = sig_rx.recv().await {
+    let mut registered_ack = false;
+    let reg_deadline = tokio::time::sleep(Duration::from_secs(10));
+    tokio::pin!(reg_deadline);
+    let mut net_rx = qlink_net::netmon::subscribe_network_changes();
+
+    loop {
+        let evt = tokio::select! {
+            _ = &mut reg_deadline, if !registered_ack => {
+                return Err(anyhow!("signaling RegisterAck timed out after 10s"));
+            }
+            Ok(ev) = net_rx.recv() => {
+                tracing::info!(seq = ev.seq, ?ev.source, "Host signaling: network change detected; sending immediate Ping probe");
+                let ts_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                if sig_tx
+                    .send(SignalEnvelope::wrap(SignalBody::Ping(
+                        qlink_proto::signaling::Ping { ts_ms },
+                    )))
+                    .await
+                    .is_err()
+                {
+                    return Err(anyhow!("signaling write failed after network change"));
+                }
+                continue;
+            }
+            maybe_evt = sig_rx.recv() => {
+                let Some(e) = maybe_evt else { break };
+                e
+            }
+        };
         match evt {
             SignalClientEvent::Disconnected => return Err(anyhow!("signaling closed")),
             SignalClientEvent::WsRelayDatagram { session_id, data } => {
@@ -1055,6 +1119,7 @@ async fn run_host_once(
             }
             SignalClientEvent::Message(env) => match env.body {
                 Some(SignalBody::RegisterAck(ack)) => {
+                    registered_ack = true;
                     if !ack.ok {
                         return Err(anyhow!("hub rejected host registration: {}", ack.error));
                     }
@@ -1346,6 +1411,7 @@ async fn accept_peer_session(
                                 session_id_16: sid16,
                                 virtual_peer: RELAY_VIRTUAL_PEER_V4,
                             }));
+                            bg_mux.set_cf_ws_relay_active(true);
                             *bg_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cf_handle);
                             tracing::info!(session_id = %bg_sid, "Host armed async CF-First independent WS relay");
                         }
@@ -1371,6 +1437,7 @@ async fn accept_peer_session(
                             session_id_16: sid16,
                             virtual_peer: RELAY_VIRTUAL_PEER_V4,
                         }));
+                        mux_handle.set_cf_ws_relay_active(true);
                         *cf_relay_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cf_handle);
                         tracing::info!(session_id = %req.session_id, "Host armed CF-First independent WS relay");
                     }
@@ -1641,44 +1708,62 @@ async fn accept_peer_session(
     }
     mux_handle.set_logical_peer_alias(actual_remote, initial_physical, armed_relay);
 
-    // Phase 2.1: Dedicated persistent OS Micro-Pacer thread + 120ms/320ms RetransmitRing + NACK preemption.
-    // Two-tier Quinn datagram admission control: video shards NEVER invade Audio's reserved 48 KiB
-    // slice of QUIC_DGRAM_SEND_BUF_BYTES on non-LAN links, eliminating 388 KB FIFO audio tearing!
+    // Phase 2.1 + v2.1.6: Dedicated persistent OS Micro-Pacer thread with non-blocking Quinn FIFO
+    // backpressure predicate (checked BEFORE popping — zero mid-IDR/NACK drops, zero OS sleep stalls!).
+    // Keeps Quinn's FIFO <= 16 KiB normal / <= 32 KiB NACK+IDR on WAN so Opus audio sees <15-30ms HOL.
+    let init_route_code = if won.route.is_lan() {
+        0u32
+    } else if won.route.is_relay() {
+        2u32
+    } else {
+        1u32
+    };
+    let live_route_code = Arc::new(AtomicU32::new(init_route_code));
+    let bp_conn = conn.clone();
+    let bp_route_code = live_route_code.clone();
+    let pacer_can_send: qlink_media::pacer::SendReadyCheck = Arc::new(move |is_high_prio: bool| {
+        if bp_conn.close_reason().is_some() {
+            return true;
+        }
+        let free = bp_conn.datagram_send_buffer_space();
+        let is_lan = bp_route_code.load(AtomicOrdering::Acquire) == 0;
+        if is_lan {
+            free >= LAN_AUDIO_RESERVED_DGRAM_HEADROOM
+        } else {
+            let cap = if is_high_prio {
+                WAN_QUINN_VIDEO_CAP_HIGH_PRIO
+            } else {
+                WAN_QUINN_VIDEO_CAP_PFRAME
+            };
+            free >= QUIC_DGRAM_SEND_BUF_BYTES.saturating_sub(cap)
+        }
+    });
     let pacer_conn = conn.clone();
-    let pacer_is_lan = won.route == RouteKind::LanDirect;
-    let pacer = Arc::new(MicroPacer::new(Arc::new(move |pkt| {
-        if !pacer_is_lan {
-            let mut free = pacer_conn.datagram_send_buffer_space();
-            if free < AUDIO_RESERVED_DGRAM_HEADROOM {
-                // Brief 2ms yield to let Quinn drain a couple of packets without starving Audio's lane.
-                std::thread::sleep(Duration::from_millis(2));
-                free = pacer_conn.datagram_send_buffer_space();
-                if free < AUDIO_RESERVED_DGRAM_HEADROOM {
-                    return;
+    let pacer = Arc::new(MicroPacer::new_with_backpressure(
+        Arc::new(move |pkt| {
+            if qlink_net::wire_tap::is_enabled() {
+                if let Some((vh, _)) = qlink_proto::media::VideoShardHeader::decode(pkt.clone()) {
+                    qlink_net::wire_tap::record_media_datagram(
+                        qlink_net::wire_tap::DIR_TX,
+                        qlink_net::wire_tap::WireProtoKind::MediaVideoV2,
+                        2,
+                        pkt.len(),
+                        vh.frame_id,
+                        vh.shard_index,
+                        vh.data_shards,
+                        vh.parity_shards,
+                        u16::from(vh.flags),
+                        (pacer_conn.rtt().as_micros()).min(u32::MAX as u128) as u32,
+                        1,
+                    );
                 }
             }
-        }
-        if qlink_net::wire_tap::is_enabled() {
-            if let Some((vh, _)) = qlink_proto::media::VideoShardHeader::decode(pkt.clone()) {
-                qlink_net::wire_tap::record_media_datagram(
-                    qlink_net::wire_tap::DIR_TX,
-                    qlink_net::wire_tap::WireProtoKind::MediaVideoV2,
-                    2,
-                    pkt.len(),
-                    vh.frame_id,
-                    vh.shard_index,
-                    vh.data_shards,
-                    vh.parity_shards,
-                    u16::from(vh.flags),
-                    (pacer_conn.rtt().as_micros()).min(u32::MAX as u128) as u32,
-                    1,
-                );
+            if let Err(e) = pacer_conn.send_datagram(pkt) {
+                tracing::warn!(error = %e, max_dgram = ?pacer_conn.max_datagram_size(), "MicroPacer send_datagram failed");
             }
-        }
-        if let Err(e) = pacer_conn.send_datagram(pkt) {
-            tracing::warn!(error = %e, max_dgram = ?pacer_conn.max_datagram_size(), "Direct LAN MicroPacer send_datagram failed");
-        }
-    })));
+        }),
+        Some(pacer_can_send),
+    ));
     let max_shard_payload = Arc::new(AtomicUsize::new(MAX_SHARD_PAYLOAD));
 
     // Phase 2.3: On direct LAN links whose QUIC endpoint supports >1200B datagrams,
@@ -1981,14 +2066,6 @@ async fn accept_peer_session(
     let ctrl_mux = mux_handle.clone();
     let ctrl_gov = governor.clone();
     let path_switch_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let init_route_code = if won.route.is_lan() {
-        0u32
-    } else if won.route.is_relay() {
-        2u32
-    } else {
-        1u32
-    };
-    let live_route_code = Arc::new(AtomicU32::new(init_route_code));
     let ctrl_path_epoch = path_switch_epoch.clone();
     let ctrl_route_code = live_route_code.clone();
     let ctrl_conn = conn.clone();
@@ -2363,29 +2440,37 @@ async fn accept_direct_lan_connection(
     let discrete_seq = Arc::new(Mutex::new(DiscreteInputSequencer::default()));
     let idr_requested = Arc::new(std::sync::atomic::AtomicBool::new(true));
 
+    let lan_bp_conn = conn.clone();
+    let lan_can_send: qlink_media::pacer::SendReadyCheck = Arc::new(move |_is_high_prio: bool| {
+        lan_bp_conn.close_reason().is_some()
+            || lan_bp_conn.datagram_send_buffer_space() >= LAN_AUDIO_RESERVED_DGRAM_HEADROOM
+    });
     let pacer_conn = conn.clone();
-    let pacer = Arc::new(MicroPacer::new(Arc::new(move |pkt| {
-        if qlink_net::wire_tap::is_enabled() {
-            if let Some((vh, _)) = qlink_proto::media::VideoShardHeader::decode(pkt.clone()) {
-                qlink_net::wire_tap::record_media_datagram(
-                    qlink_net::wire_tap::DIR_TX,
-                    qlink_net::wire_tap::WireProtoKind::MediaVideoV2,
-                    2,
-                    pkt.len(),
-                    vh.frame_id,
-                    vh.shard_index,
-                    vh.data_shards,
-                    vh.parity_shards,
-                    u16::from(vh.flags),
-                    (pacer_conn.rtt().as_micros()).min(u32::MAX as u128) as u32,
-                    1,
-                );
+    let pacer = Arc::new(MicroPacer::new_with_backpressure(
+        Arc::new(move |pkt| {
+            if qlink_net::wire_tap::is_enabled() {
+                if let Some((vh, _)) = qlink_proto::media::VideoShardHeader::decode(pkt.clone()) {
+                    qlink_net::wire_tap::record_media_datagram(
+                        qlink_net::wire_tap::DIR_TX,
+                        qlink_net::wire_tap::WireProtoKind::MediaVideoV2,
+                        2,
+                        pkt.len(),
+                        vh.frame_id,
+                        vh.shard_index,
+                        vh.data_shards,
+                        vh.parity_shards,
+                        u16::from(vh.flags),
+                        (pacer_conn.rtt().as_micros()).min(u32::MAX as u128) as u32,
+                        1,
+                    );
+                }
             }
-        }
-        if let Err(e) = pacer_conn.send_datagram(pkt) {
-            tracing::warn!(error = %e, max_dgram = ?pacer_conn.max_datagram_size(), "Direct LAN MicroPacer send_datagram failed");
-        }
-    })));
+            if let Err(e) = pacer_conn.send_datagram(pkt) {
+                tracing::warn!(error = %e, max_dgram = ?pacer_conn.max_datagram_size(), "Direct LAN MicroPacer send_datagram failed");
+            }
+        }),
+        Some(lan_can_send),
+    ));
     // Negotiated initial MTU from QUIC connection (`1472` -> `~1394..1410B` even shard payload with 12B QUIC PN margin!)
     let initial_payload = conn
         .max_datagram_size()
@@ -2679,57 +2764,57 @@ mod relay_negotiation_tests {
     #[test]
     fn red_team_post_idr_backlog_grace_prevents_self_oscillating_idr_storm() {
         let t0 = Instant::now();
-        // Normal cross-network P2P at 12 Mbps, 60fps: tight 20ms backlog ceiling (~30 KiB)
+        // Normal cross-network P2P at 12 Mbps, 60fps: 40ms total (Quinn + MicroPacer) budget = 60,000 B
         let steady = compute_backlog_limit(RouteKind::Ipv4P2p, false, 12_000, 60, None, t0);
-        assert_eq!(steady, 30_000);
-        // Right after emitting a 60 KiB IDR on 12 Mbps, P1 arriving 16ms later sees bounded
-        // wire-drain grace ceiling <= 72 KiB (strictly protecting Audio's 48 KiB reserved slice!).
+        assert_eq!(steady, 60_000);
+        // Right after emitting a 120 KiB IDR on 12 Mbps, P1 arriving 16ms later sees bounded
+        // wire-drain grace ceiling <= 288 KiB while MicroPacer keeps Quinn FIFO <= 16 KiB!
         let during_grace = compute_backlog_limit(
             RouteKind::Ipv4P2p,
             false,
             12_000,
             60,
-            Some((t0, 60 * 1024)),
+            Some((t0, 120 * 1024)),
             t0 + Duration::from_millis(16),
         );
         assert!(
-            during_grace > steady && during_grace <= 72 * 1024,
-            "P1 grace must protect IDR without invading audio reserve: {during_grace}"
+            during_grace > steady && during_grace <= 288 * 1024,
+            "P1 grace must protect pacing IDR without runaway bloat: {during_grace}"
         );
-        // Mid-drain (35ms): ceiling decays smoothly below initial grace while protecting in-flight IDR bytes.
+        // Mid-drain (50ms): ceiling decays smoothly below initial grace while protecting in-flight IDR bytes.
         let mid_drain = compute_backlog_limit(
             RouteKind::Ipv4P2p,
             false,
             12_000,
             60,
-            Some((t0, 60 * 1024)),
-            t0 + Duration::from_millis(35),
+            Some((t0, 120 * 1024)),
+            t0 + Duration::from_millis(50),
         );
         assert!(
             mid_drain > steady && mid_drain <= during_grace,
             "mid-drain should stay bounded and decay smoothly: {mid_drain} vs {during_grace}"
         );
-        // After wire-drain grace window expires, steady low-latency ceiling resumes!
+        // After wire-drain grace window expires, steady ceiling resumes!
         let after_grace = compute_backlog_limit(
             RouteKind::Ipv4P2p,
             false,
             12_000,
             60,
-            Some((t0, 60 * 1024)),
-            t0 + Duration::from_millis(120),
+            Some((t0, 120 * 1024)),
+            t0 + Duration::from_millis(160),
         );
-        assert_eq!(after_grace, 30_000);
+        assert_eq!(after_grace, 60_000);
 
-        // Keyframe backlog ceiling must stay strictly <= 80 KiB on P2P/Relay so Audio ALWAYS keeps >=48 KiB headroom!
+        // Keyframe total backlog ceiling allows 1080p/2K recovery IDRs (192-384 KiB) without deadlocking!
         let kf_p2p = compute_keyframe_backlog_limit(RouteKind::Ipv6Direct, false, steady);
         assert!(
-            (64 * 1024..=80 * 1024).contains(&kf_p2p),
-            "P2P keyframe limit must stay within 64-80 KiB audio-safe tier: {kf_p2p}"
+            (256 * 1024..=384 * 1024).contains(&kf_p2p),
+            "P2P keyframe limit must stay within 256-384 KiB: {kf_p2p}"
         );
         let kf_relay = compute_keyframe_backlog_limit(RouteKind::RelayBackup, false, steady);
         assert!(
-            (56 * 1024..=72 * 1024).contains(&kf_relay),
-            "Relay keyframe limit must stay within 56-72 KiB audio-safe tier: {kf_relay}"
+            (192 * 1024..=288 * 1024).contains(&kf_relay),
+            "Relay keyframe limit must stay within 192-288 KiB: {kf_relay}"
         );
     }
 }

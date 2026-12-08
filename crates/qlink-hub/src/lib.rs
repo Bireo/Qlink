@@ -81,11 +81,11 @@ fn relay_mono_ms() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-/// Stage 6 (QLK-047): Lock-free hot-path stats (`AtomicU64`) + `OnceLock` peer-pair fast path
-/// so UDP relay forwarding never contends on a global write lock or stalls `/health`.
+/// Stage 6 (QLK-047) + v2.1.6: Lock-free hot-path stats (`AtomicU64`) + RwLock peer-pair fast path
+/// that ALSO supports live UDP socket rebind / network-roam re-registration (`n == RELAY_HEADER_LEN`).
 struct RelaySession {
-    peers: std::sync::Mutex<[Option<SocketAddr>; 2]>,
-    peers_pair: OnceLock<[SocketAddr; 2]>,
+    peers: std::sync::Mutex<[(Option<SocketAddr>, u64); 2]>,
+    peers_pair: std::sync::RwLock<Option<[SocketAddr; 2]>>,
     created_at_ms: u64,
     last_active_ms: AtomicU64,
     window_sec: AtomicU64,
@@ -95,8 +95,8 @@ struct RelaySession {
 impl RelaySession {
     fn new(now_ms: u64) -> Self {
         Self {
-            peers: std::sync::Mutex::new([None, None]),
-            peers_pair: OnceLock::new(),
+            peers: std::sync::Mutex::new([(None, 0), (None, 0)]),
+            peers_pair: std::sync::RwLock::new(None),
             created_at_ms: now_ms,
             last_active_ms: AtomicU64::new(now_ms),
             window_sec: AtomicU64::new(now_ms / 1000),
@@ -104,33 +104,61 @@ impl RelaySession {
         }
     }
 
-    fn resolve_peer(&self, from_raw: SocketAddr) -> Option<Option<SocketAddr>> {
-        if let Some(&[p0, p1]) = self.peers_pair.get() {
-            return if p0 == from_raw {
-                Some(Some(p1))
-            } else if p1 == from_raw {
-                Some(Some(p0))
-            } else {
-                None
-            };
+    fn resolve_peer(&self, from_raw: SocketAddr, now_ms: u64, is_reg: bool) -> Option<Option<SocketAddr>> {
+        if let Ok(guard) = self.peers_pair.read() {
+            if let Some([p0, p1]) = *guard {
+                if p0 == from_raw {
+                    return Some(Some(p1));
+                } else if p1 == from_raw {
+                    return Some(Some(p0));
+                } else if !is_reg {
+                    return None;
+                }
+            }
         }
         let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
-        if peers[0] == Some(from_raw) {
-            Some(peers[1])
-        } else if peers[1] == Some(from_raw) {
-            Some(peers[0])
-        } else if peers[0].is_none() {
-            peers[0] = Some(from_raw);
-            if let (Some(p0), Some(p1)) = (peers[0], peers[1]) {
-                let _ = self.peers_pair.set([p0, p1]);
+        if peers[0].0 == Some(from_raw) {
+            peers[0].1 = now_ms;
+            Some(peers[1].0)
+        } else if peers[1].0 == Some(from_raw) {
+            peers[1].1 = now_ms;
+            Some(peers[0].0)
+        } else if peers[0].0.is_none() {
+            peers[0] = (Some(from_raw), now_ms);
+            if let (Some(p0), Some(p1)) = (peers[0].0, peers[1].0) {
+                if let Ok(mut w) = self.peers_pair.write() {
+                    *w = Some([p0, p1]);
+                }
             }
-            Some(peers[1])
-        } else if peers[1].is_none() {
-            peers[1] = Some(from_raw);
-            if let (Some(p0), Some(p1)) = (peers[0], peers[1]) {
-                let _ = self.peers_pair.set([p0, p1]);
+            Some(peers[1].0)
+        } else if peers[1].0.is_none() {
+            peers[1] = (Some(from_raw), now_ms);
+            if let (Some(p0), Some(p1)) = (peers[0].0, peers[1].0) {
+                if let Ok(mut w) = self.peers_pair.write() {
+                    *w = Some([p0, p1]);
+                }
             }
-            Some(peers[0])
+            Some(peers[0].0)
+        } else if is_reg {
+            // Stage 5.4 socket rebind / Wi-Fi <-> 5G roam with valid 128-bit session token:
+            // match same IP first (NAT port rebind), else replace the quieter slot so the active
+            // remote peer is never evicted.
+            let replace_idx = if peers[0].0.is_some_and(|a| a.ip() == from_raw.ip()) {
+                0
+            } else if peers[1].0.is_some_and(|a| a.ip() == from_raw.ip()) {
+                1
+            } else if peers[0].1 <= peers[1].1 {
+                0
+            } else {
+                1
+            };
+            peers[replace_idx] = (Some(from_raw), now_ms);
+            if let (Some(p0), Some(p1)) = (peers[0].0, peers[1].0) {
+                if let Ok(mut w) = self.peers_pair.write() {
+                    *w = Some([p0, p1]);
+                }
+            }
+            Some(peers[1 - replace_idx].0)
         } else {
             None
         }
@@ -2893,6 +2921,7 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
 
     let writer = tokio::spawn(async move {
         let mut ping_iv = tokio::time::interval(Duration::from_secs(35));
+        ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ping_iv.tick().await;
         loop {
             tokio::select! {
@@ -2923,8 +2952,10 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
     while let Ok(Some(Ok(frame))) =
         tokio::time::timeout(Duration::from_secs(90), ws_rx.next()).await
     {
-        let Message::Binary(bytes) = frame else {
-            continue;
+        let bytes = match frame {
+            Message::Binary(b) => b,
+            Message::Close(_) => break,
+            _ => continue,
         };
 
         // Fast-path: E2EE QUIC WebSocket Relay Tunnel (`[0x04 | 16-byte session_id | quic_datagram]`)
@@ -2988,20 +3019,27 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
             continue;
         }
 
-        if request_window.elapsed() >= Duration::from_secs(10) {
-            request_window = Instant::now();
-            request_count = 0;
-        }
-        request_count += 1;
-        if request_count > 100 {
-            break;
-        }
         let Ok(env) = SignalEnvelope::decode(bytes.as_ref()) else {
             continue;
         };
         let Some(body) = env.body else {
             continue;
         };
+        if !matches!(body, SignalBody::Ping(_) | SignalBody::Pong(_)) {
+            if request_window.elapsed() >= Duration::from_secs(10) {
+                request_window = Instant::now();
+                request_count = 0;
+            }
+            request_count += 1;
+            if request_count > 100 {
+                tracing::warn!(
+                    device_id = ?registered_device_id,
+                    request_count,
+                    "signaling WS rate limit exceeded (>100 non-heartbeat msgs/10s); closing"
+                );
+                break;
+            }
+        }
 
         match body {
             SignalBody::Ping(p) => {
@@ -3476,10 +3514,11 @@ async fn run_relay_server(sock: UdpSocket, state: Arc<HubState>) {
             continue;
         };
         let now_ms = relay_mono_ms();
-        let Some(target) = sess.resolve_peer(from_raw) else {
+        let is_reg = n == RELAY_HEADER_LEN;
+        let Some(target) = sess.resolve_peer(from_raw, now_ms, is_reg) else {
             continue;
         };
-        if n == RELAY_HEADER_LEN {
+        if is_reg {
             sess.last_active_ms.store(now_ms, Ordering::Relaxed);
             let qad = build_relay_qad_echo(&token, from_unwrapped);
             let _ = sock.send_to(&qad, from_raw).await;

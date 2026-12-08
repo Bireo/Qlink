@@ -12,7 +12,7 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
@@ -857,7 +857,9 @@ pub async fn handle_host_stream_with_perms_paced(
                         tokio::time::sleep(delay).await;
                     }
                 }
-                send.write_all(&buf[..n]).await?;
+                tokio::time::timeout(Duration::from_secs(30), send.write_all(&buf[..n]))
+                    .await
+                    .map_err(|_| anyhow!("download chunk write stalled >30s"))??;
                 remaining -= n as u64;
             }
             write_json_frame(
@@ -957,15 +959,22 @@ pub async fn handle_host_stream_with_perms_paced(
                     }
                 }
                 let want = (remaining as usize).min(buf.len());
-                let n = match recv.read(&mut buf[..want]).await {
-                    Ok(Some(n)) => n,
-                    Ok(None) => 0,
-                    Err(e) => {
+                let n = match tokio::time::timeout(Duration::from_secs(30), recv.read(&mut buf[..want])).await {
+                    Ok(Ok(Some(n))) => n,
+                    Ok(Ok(None)) => 0,
+                    Ok(Err(e)) => {
                         drop(file);
                         if use_staging {
                             let _ = fs::remove_file(&write_path).await;
                         }
                         return Err(e.into());
+                    }
+                    Err(_) => {
+                        drop(file);
+                        if use_staging {
+                            let _ = fs::remove_file(&write_path).await;
+                        }
+                        return Err(anyhow!("upload chunk read stalled >30s ({written}/{data_bytes} bytes)"));
                     }
                 };
                 if n == 0 {
@@ -1155,15 +1164,21 @@ where
             let _ = fs::create_dir_all(parent).await;
         }
     }
+    let use_staging = offset == 0;
+    let write_path = if use_staging {
+        make_staging_path(local_path)
+    } else {
+        local_path.to_path_buf()
+    };
     let mut opts = OpenOptions::new();
     opts.create(true).write(true);
-    if offset == 0 {
+    if use_staging {
         opts.truncate(true);
     }
     let mut file = opts
-        .open(local_path)
+        .open(&write_path)
         .await
-        .with_context(|| format!("failed to open local target {}", local_path.display()))?;
+        .with_context(|| format!("failed to open local target {}", write_path.display()))?;
     file.seek(SeekFrom::Start(offset)).await?;
 
     let mut hasher = blake3::Hasher::new();
@@ -1172,27 +1187,66 @@ where
     let mut buf = vec![0u8; CHUNK_SIZE];
     while remaining > 0 {
         let want = (remaining as usize).min(buf.len());
-        let n = recv.read(&mut buf[..want]).await?.unwrap_or(0);
+        let n = match tokio::time::timeout(Duration::from_secs(30), recv.read(&mut buf[..want])).await {
+            Ok(Ok(Some(n))) => n,
+            Ok(Ok(None)) => 0,
+            Ok(Err(e)) => {
+                drop(file);
+                if use_staging {
+                    let _ = fs::remove_file(&write_path).await;
+                }
+                return Err(e.into());
+            }
+            Err(_) => {
+                drop(file);
+                if use_staging {
+                    let _ = fs::remove_file(&write_path).await;
+                }
+                return Err(anyhow!(
+                    "download chunk read stalled >30s ({received}/{data_bytes} bytes)"
+                ));
+            }
+        };
         if n == 0 {
+            drop(file);
+            if use_staging {
+                let _ = fs::remove_file(&write_path).await;
+            }
             return Err(anyhow!(
                 "download truncated prematurely ({received}/{data_bytes} bytes)"
             ));
         }
-        file.write_all(&buf[..n]).await?;
+        if let Err(e) = file.write_all(&buf[..n]).await {
+            drop(file);
+            if use_staging {
+                let _ = fs::remove_file(&write_path).await;
+            }
+            return Err(e.into());
+        }
         hasher.update(&buf[..n]);
         remaining -= n as u64;
         received += n as u64;
         on_progress(offset + received, total_size);
     }
     file.flush().await?;
+    drop(file);
 
     let local_hex = hasher.finalize().to_hex().to_string();
     match read_json_frame::<FileResponse>(&mut recv).await? {
         FileResponse::DownloadDone { blake3_hex } => {
             if blake3_hex != local_hex {
+                if use_staging {
+                    let _ = fs::remove_file(&write_path).await;
+                }
                 return Err(anyhow!(
                     "download BLAKE3 mismatch: remote={blake3_hex} local={local_hex}"
                 ));
+            }
+            if use_staging {
+                if let Err(e) = atomic_commit(&write_path, local_path).await {
+                    let _ = fs::remove_file(&write_path).await;
+                    return Err(e);
+                }
             }
             Ok(TransferReport {
                 resumed_from_offset: offset,
@@ -1201,8 +1255,18 @@ where
                 chunk_blake3_hex: local_hex,
             })
         }
-        FileResponse::Error { message } => Err(anyhow!("remote download trailer error: {message}")),
-        other => Err(anyhow!("unexpected download trailer: {other:?}")),
+        FileResponse::Error { message } => {
+            if use_staging {
+                let _ = fs::remove_file(&write_path).await;
+            }
+            Err(anyhow!("remote download trailer error: {message}"))
+        }
+        other => {
+            if use_staging {
+                let _ = fs::remove_file(&write_path).await;
+            }
+            Err(anyhow!("unexpected download trailer: {other:?}"))
+        }
     }
 }
 
@@ -1296,7 +1360,9 @@ where
                 tokio::time::sleep(delay).await;
             }
         }
-        send.write_all(&buf[..n]).await?;
+        tokio::time::timeout(Duration::from_secs(30), send.write_all(&buf[..n]))
+            .await
+            .map_err(|_| anyhow!("upload chunk write stalled >30s ({sent}/{data_bytes} bytes)"))??;
         hasher.update(&buf[..n]);
         remaining -= n as u64;
         sent += n as u64;

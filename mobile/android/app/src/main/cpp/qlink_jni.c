@@ -494,7 +494,7 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativePortForwardStar
     } else {
         snprintf(out, sizeof(out), "ERR:%s", buf[0] ? buf : "port forward failed");
     }
-    return (*env)->NewStringUTF(env, out);
+    return new_jstring_from_utf8(env, out);
 }
 
 JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativePortForwardStop(JNIEnv *e, jobject t, jlong h, jint localPort) {
@@ -602,7 +602,7 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileDownload(
     } else {
         snprintf(out, sizeof(out), "ERR:%s", err[0] ? err : "download failed");
     }
-    return (*env)->NewStringUTF(env, out);
+    return new_jstring_from_utf8(env, out);
 }
 
 JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileUpload(
@@ -628,7 +628,7 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileUpload(
     } else {
         snprintf(out, sizeof(out), "ERR:%s", err[0] ? err : "upload failed");
     }
-    return (*env)->NewStringUTF(env, out);
+    return new_jstring_from_utf8(env, out);
 }
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeDisconnect(JNIEnv *env, jobject t, jlong h, jlong ctxPtr) {
     (void)t;

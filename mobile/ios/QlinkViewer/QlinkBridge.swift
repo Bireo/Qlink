@@ -277,12 +277,16 @@ final class QlinkBridge: ObservableObject {
                     self?.reportCurrentThermalState()
                 }
             }
-            // M3: Watch active primary Wi-Fi <-> 5G route transitions via NWPathMonitor.
-            // Ignore background auxiliary interface churn (utun*, awdl0, dormant pdp) so healthy
-            // sessions do not trigger spurious UDP socket rebinds & QUIC teardowns.
+            // M3 + v2.1.6: Watch active primary Wi-Fi <-> 5G route transitions via NWPathMonitor.
+            // Explicitly filter auxiliary/virtual interfaces (utun*, awdl*, llw*, ipsec*, lo*) so
+            // iOS interface reordering never triggers spurious UDP rebind teardowns!
             let cbBox = self.mediaCallbacks
             pathMonitor.pathUpdateHandler = { path in
-                let primaryIf = path.availableInterfaces.first?.name ?? ""
+                let primaryIf = path.availableInterfaces.first(where: { iface in
+                    let n = iface.name
+                    return !n.hasPrefix("utun") && !n.hasPrefix("awdl") && !n.hasPrefix("llw")
+                        && !n.hasPrefix("ipsec") && !n.hasPrefix("lo")
+                })?.name ?? ""
                 let key = "\(path.status)|\(path.usesInterfaceType(.wifi))|\(path.usesInterfaceType(.cellular))|\(path.usesInterfaceType(.wiredEthernet))|\(primaryIf)"
                 if cbBox.updateNetPathKey(key) {
                     qlink_client_notify_network_changed()
@@ -466,12 +470,17 @@ final class QlinkBridge: ObservableObject {
                 guard let bridge = box.resolve() else { return }
                 let route = routePtr.map { String(cString: $0) } ?? ""
                 let detail = detailPtr.map { String(cString: $0) } ?? ""
-                let capturedGen = bridge.mediaCallbacks.sessionGen
+                let capturedGen: UInt64
                 if code == QLINK_STATE_CONNECTING || code == QLINK_STATE_DISCONNECTED || code == QLINK_STATE_ERROR {
+                    capturedGen = (code == QLINK_STATE_CONNECTING)
+                        ? bridge.mediaCallbacks.bumpSessionGen()
+                        : bridge.mediaCallbacks.sessionGen
                     bridge.audioEngine.resetForNewSession()
                     if code == QLINK_STATE_CONNECTING {
                         bridge.videoController.resetForNewSession()
                     }
+                } else {
+                    capturedGen = bridge.mediaCallbacks.sessionGen
                 }
                 Task { @MainActor [weak bridge] in
                     guard let bridge else { return }
@@ -936,6 +945,7 @@ final class QlinkBridge: ObservableObject {
 
     func disconnect() {
         DevTelemetry.log(level: "INFO", domain: "ffi.session", action: "disconnect", outcome: "ok", phase: "DISCONNECTING")
+        _ = mediaCallbacks.bumpSessionGen()
         setMicCaptureEnabled(false)
         audioEngine.resetForNewSession()
         videoController.resetForNewSession()

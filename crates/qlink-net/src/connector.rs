@@ -2193,9 +2193,10 @@ pub async fn race_free_first_with_trickle(
     }
 
     // Tier 3A (CF-First cost optimization): when Aliyun Hub signed an independent CF WS Relay URL
-    // (`relay_tls_addr`) and the caller connected it onto `mux`, prefer CF WS Relay BEFORE Aliyun UDP!
+    // (`relay_tls_addr`) and the independent CF WS actually connected (`has_cf_ws_relay()`),
+    // prefer CF WS Relay BEFORE Aliyun UDP — never let pre-armed `signal_ws_backup` skip UDP!
     let prefer_cf_ws = relay_grant.is_some_and(|g| !g.relay_tls_addr.trim().is_empty())
-        && mux.has_ws_relay();
+        && mux.has_cf_ws_relay();
     if prefer_cf_ws {
         mux.set_relay_route(None);
         tracing::info!(

@@ -381,6 +381,7 @@ impl CaptureRegistry {
     /// - Controller always gets `High`.
     /// - Legacy H.264-only viewers joining an active HEVC/AV1 `High` session route to `Low` (H.264)
     ///   so they NEVER drag down the `High` rendition's codec or sharpness!
+    #[cfg(test)]
     pub fn choose_tier_for_viewer(
         &self,
         display_index: u32,

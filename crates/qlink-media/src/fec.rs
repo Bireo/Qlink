@@ -516,13 +516,18 @@ impl FecDecoder {
             self.nack_win_start = Some(now);
             self.nack_win_shards = 0;
         }
-        let requested = nack.missing_indices().len().clamp(1, crate::pacer::MAX_NACK_SHARDS_PER_PKT);
-        // Reserve top 25% of receiver NACK budget exclusively for keyframes under storm load.
-        let cap = if nack.is_keyframe() {
-            crate::pacer::MAX_NACK_SHARDS_PER_WINDOW
+        let (pkt_cap, cap) = if nack.is_keyframe() {
+            (
+                crate::pacer::MAX_NACK_SHARDS_PER_PKT_KF,
+                crate::pacer::MAX_NACK_SHARDS_PER_WINDOW_KF,
+            )
         } else {
-            (crate::pacer::MAX_NACK_SHARDS_PER_WINDOW * 3 / 4).max(1)
+            (
+                crate::pacer::MAX_NACK_SHARDS_PER_PKT,
+                (crate::pacer::MAX_NACK_SHARDS_PER_WINDOW * 3 / 4).max(1),
+            )
         };
+        let requested = nack.missing_indices().len().clamp(1, pkt_cap);
         if self.nack_win_shards.saturating_add(requested) > cap {
             return false;
         }
@@ -548,7 +553,11 @@ impl FecDecoder {
         reorder_grace: Duration,
         force_tail_check: bool,
     ) -> Option<NackShardsDatagram> {
-        let max_rounds = if rtt_ms < 10.0 { 3 } else { 2 };
+        let max_rounds = if rtt_ms < 10.0 || assembly.meta.is_keyframe() {
+            3
+        } else {
+            2
+        };
         if !rtt_ms.is_finite() || rtt_ms <= 0.0 || assembly.nack_rounds >= max_rounds {
             return None;
         }
