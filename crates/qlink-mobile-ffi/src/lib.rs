@@ -2086,14 +2086,35 @@ pub unsafe extern "C" fn qlink_client_export_diagnostics(
                 candidates.push((mtime, name.to_string(), p, meta.len()));
             }
         }
-        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        candidates.sort_by(|a, b| {
+            let a_prev = a.1.contains(".prev.");
+            let b_prev = b.1.contains(".prev.");
+            a_prev.cmp(&b_prev).then_with(|| b.0.cmp(&a.0))
+        });
         let mut budget_bytes: u64 = 24 * 1024 * 1024;
-        for (_, name, p, len) in candidates.into_iter().take(16) {
-            if len > budget_bytes {
-                continue;
+        for (_, name, p, _len) in candidates.into_iter().take(16) {
+            if budget_bytes < 4096 {
+                break;
             }
-            if let Ok(bytes) = std::fs::read(&p) {
-                if bytes.is_empty() || (bytes.len() as u64) > budget_bytes {
+            if let Ok(mut bytes) = std::fs::read(&p) {
+                if bytes.is_empty() {
+                    continue;
+                }
+                if (bytes.len() as u64) > budget_bytes {
+                    if name.ends_with(".jsonl") {
+                        let keep = (budget_bytes as usize).min(4 * 1024 * 1024);
+                        let start = bytes.len().saturating_sub(keep);
+                        let nl = bytes[start..]
+                            .iter()
+                            .position(|&b| b == b'\n')
+                            .map(|i| start + i + 1)
+                            .unwrap_or(start);
+                        bytes = bytes[nl..].to_vec();
+                    } else {
+                        continue;
+                    }
+                }
+                if bytes.is_empty() {
                     continue;
                 }
                 budget_bytes = budget_bytes.saturating_sub(bytes.len() as u64);

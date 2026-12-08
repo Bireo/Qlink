@@ -241,6 +241,7 @@ pub struct HostVideoSender {
     session_started: Instant,
     pacer: Arc<MicroPacer>,
     max_shard_payload: Arc<AtomicUsize>,
+    path_switch_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl HostVideoSender {
@@ -278,6 +279,10 @@ impl HostVideoSender {
 
     pub fn is_lan(&self) -> bool {
         self.route == RouteKind::LanDirect
+    }
+
+    pub fn path_switch_epoch(&self) -> u64 {
+        self.path_switch_epoch.load(AtomicOrdering::Acquire)
     }
 
     /// Bytes queued in the QUIC datagram send buffer beyond which delta frames are dropped whole
@@ -503,6 +508,7 @@ impl HostPeer {
             session_started: self.session_started,
             pacer: self.pacer.clone(),
             max_shard_payload: self.max_shard_payload.clone(),
+            path_switch_epoch: self.path_switch_epoch.clone(),
         }
     }
 

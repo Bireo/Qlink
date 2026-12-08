@@ -591,17 +591,38 @@ fn ensure_resource_sampler_thread() {
         });
 }
 
+const MAX_DECISIONS_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
 fn writer_loop(rx: mpsc::Receiver<LogCmd>) {
     let mut dec_w: Option<BufWriter<File>> = None;
     let mut res_w: Option<BufWriter<File>> = None;
+    let mut active_dec_path: Option<PathBuf> = None;
+    let mut dec_bytes: u64 = 0;
     let mut pending: usize = 0;
 
     loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(LogCmd::DecisionLine(line)) => {
+                if dec_bytes >= MAX_DECISIONS_FILE_BYTES {
+                    if let Some(path) = active_dec_path.as_ref() {
+                        if let Some(mut old_w) = dec_w.take() {
+                            let _ = old_w.flush();
+                            drop(old_w);
+                        }
+                        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("sqc_decisions");
+                        let prev = path.with_file_name(format!("{stem}.prev.jsonl"));
+                        let _ = std::fs::remove_file(&prev);
+                        let _ = std::fs::rename(path, &prev);
+                        if let Ok(df) = OpenOptions::new().create(true).write(true).truncate(true).open(path) {
+                            dec_w = Some(BufWriter::with_capacity(32 * 1024, df));
+                            dec_bytes = 0;
+                        }
+                    }
+                }
                 if let Some(w) = dec_w.as_mut() {
                     if writeln!(w, "{line}").is_ok() {
                         WRITTEN_DECISIONS.fetch_add(1, Ordering::Relaxed);
+                        dec_bytes = dec_bytes.saturating_add(line.len() as u64 + 1);
                     }
                     pending += 1;
                 }
@@ -644,6 +665,8 @@ fn writer_loop(rx: mpsc::Receiver<LogCmd>) {
                         .open(&resources_path)?;
                     dec_w = Some(BufWriter::with_capacity(32 * 1024, df));
                     res_w = Some(BufWriter::with_capacity(8 * 1024, rf));
+                    active_dec_path = Some(decisions_path);
+                    dec_bytes = 0;
                     pending = 0;
                     Ok(())
                 })();

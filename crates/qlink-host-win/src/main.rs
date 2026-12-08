@@ -2177,6 +2177,7 @@ async fn serve_peer(
     let video_target_bitrate = target_bitrate.clone();
     let video_target_fps = target_fps.clone();
     let video_perms = session_perms.clone();
+    let video_mux = peer.mux_handle();
     let video_tx_task = tokio::spawn(async move {
         // Tools-only (file-transfer) sessions carry no media: exit immediately so the
         // connection is left entirely to the file stream.
@@ -2193,15 +2194,32 @@ async fn serve_peer(
         let mut dropping_since: Option<Instant> = None;
         let mut sent_frames = 0u64;
         let mut last_backlog_idr = Instant::now() - Duration::from_secs(5);
+        // Separate timer from `last_backlog_idr` so 300ms P-frame IDR watchdogs NEVER starve
+        // extreme-queue heartbeat keyframes (fixes 19s livelock observed in 2.1.3-dev logs).
+        let mut last_extreme_heartbeat_idr = Instant::now() - Duration::from_secs(5);
         let mut backlog_drop_streak = 0u32;
         let mut clean_pframes_since_drop = 0u32;
         let mut last_local_backoff = Instant::now() - Duration::from_secs(5);
         let mut tx_base_rtt_ms: f64 = 0.0;
         let mut high_q_since: Option<Instant> = None;
+        let mut last_tx_path_epoch = video_sender.path_switch_epoch();
+        let mut last_tx_mux_switches = video_mux
+            .alias_snapshot()
+            .map(|a| a.switch_count)
+            .unwrap_or(0);
+        let mut last_bp_level: u8 = 0;
+        let mut bp_drain_tick = tokio::time::interval(Duration::from_millis(25));
+        bp_drain_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let ready = tokio::select! {
                 biased;
                 Some((new_sub, new_ctrl)) = sub_switch_rx.recv() => {
+                    if video_perms.is_controller() && last_bp_level > 0 {
+                        video_producer_ctrl
+                            .tx_backpressure_level
+                            .store(0, Ordering::Relaxed);
+                        last_bp_level = 0;
+                    }
                     active_sub = new_sub;
                     video_producer_ctrl = new_ctrl;
                     video_idr = video_producer_ctrl.force_idr.clone();
@@ -2209,6 +2227,21 @@ async fn serve_peer(
                     dropping_since = Some(Instant::now());
                     video_idr.store(true, Ordering::Release);
                     last_backlog_idr = Instant::now();
+                    continue;
+                }
+                // Break S2.2 encoder deadlock: while `last_bp_level > 0`, poll queue drain every 25ms
+                // even when encoder is skipping frames so `tx_backpressure_level` clears immediately
+                // once the send buffer drains instead of deadlocking at 0 FPS forever!
+                _ = bp_drain_tick.tick(), if last_bp_level > 0 && video_perms.is_controller() => {
+                    let q = video_sender.queued_bytes();
+                    let lim = video_sender.backlog_limit().max(1);
+                    let bp_level = compute_tx_backpressure_level(q, lim);
+                    if bp_level != last_bp_level {
+                        last_bp_level = bp_level;
+                        video_producer_ctrl
+                            .tx_backpressure_level
+                            .store(bp_level, Ordering::Relaxed);
+                    }
                     continue;
                 }
                 item = active_sub.rx.recv() => {
@@ -2228,16 +2261,24 @@ async fn serve_peer(
             if video_perms.is_controller() && capture_registry::queue_backpressure_enabled() {
                 let q = video_sender.queued_bytes();
                 let lim = video_sender.backlog_limit().max(1);
-                let bp_level = if q * 4 >= lim * 3 {
-                    2u8
-                } else if q * 2 >= lim {
-                    1u8
-                } else {
-                    0u8
-                };
+                let bp_level = compute_tx_backpressure_level(q, lim);
+                last_bp_level = bp_level;
                 video_producer_ctrl
                     .tx_backpressure_level
                     .store(bp_level, Ordering::Relaxed);
+            }
+            // Detect live path switch (P2P <-> Relay) so stale lower-RTT baseline from the old
+            // path never falsely triggers `extreme_queue` on the new path!
+            let cur_tx_epoch = video_sender.path_switch_epoch();
+            let cur_tx_mux_sw = video_mux
+                .alias_snapshot()
+                .map(|a| a.switch_count)
+                .unwrap_or(last_tx_mux_switches);
+            if cur_tx_epoch != last_tx_path_epoch || cur_tx_mux_sw != last_tx_mux_switches {
+                last_tx_path_epoch = cur_tx_epoch;
+                last_tx_mux_switches = cur_tx_mux_sw;
+                tx_base_rtt_ms = 0.0;
+                high_q_since = None;
             }
             let age = ready.encoded_at.elapsed();
             if !ready.keyframe && age > Duration::from_millis(90) {
@@ -2269,33 +2310,9 @@ async fn serve_peer(
                 }
                 continue;
             }
-            // After a skipped frame, every delta frame references missing data: wait for the IDR.
-            // CRITICAL ANTI-DEADLOCK WATCHDOG: Because NVENC uses `NV_ENC_INFINITE_GOPLENGTH`,
-            // if an earlier IDR was suppressed by `IdrArbiter` cooldown or itself dropped, Controller
-            // keeps re-asserting `video_idr` every 300ms while non-Controller obeys global >=1500ms gate.
-            if dropping && !ready.keyframe {
-                let stuck_ms = dropping_since
-                    .map_or(0, |t| t.elapsed().as_millis() as u64);
-                if stuck_ms >= 180 && last_backlog_idr.elapsed() >= Duration::from_millis(300) {
-                    if video_perms.is_controller() {
-                        last_backlog_idr = Instant::now();
-                        video_idr.store(true, Ordering::Release);
-                    } else if video_producer_ctrl.request_idr_guarded(
-                        false,
-                        qlink_media::idr::IdrReason::BacklogDrop,
-                        Instant::now(),
-                    ) {
-                        last_backlog_idr = Instant::now();
-                    }
-                }
-                continue;
-            }
             // Real-time per-frame delay-gradient bandwidth guard & queue-drain gate (non-LAN):
-            // QUIC datagrams are not cwnd-gated like streams, so pushing 12-35 Mbps into a weak
-            // Wi-Fi/5G uplink builds 1000ms+ AP/ONT FIFO queues before 200ms telemetry reacts.
-            // Measure `rtt_q = host_rtt - base_rtt` on every frame and shed P-frames + step down
-            // immediately whenever real queuing delay builds up (manual mode still recovers back
-            // toward user_ceil once the queue drains!).
+            // compute queue severity BEFORE the P-frame IDR watchdog so `extreme_queue` never
+            // spams 300ms IDRs that reset `last_backlog_idr` and livelock heartbeat keyframes!
             let tx_rtt_ms = video_sender.rtt_ms();
             if tx_rtt_ms.is_finite() && tx_rtt_ms > 0.0 {
                 if tx_base_rtt_ms <= 0.0 || tx_rtt_ms < tx_base_rtt_ms {
@@ -2311,14 +2328,42 @@ async fn serve_peer(
             } else {
                 0.0
             };
+            let (severe_thresh_ms, extreme_thresh_ms) = compute_queue_rtt_thresholds(tx_base_rtt_ms);
+            let severe_queue = !video_sender.is_lan() && tx_rtt_q >= severe_thresh_ms;
+            let extreme_queue = !video_sender.is_lan() && tx_rtt_q >= extreme_thresh_ms;
+            // After a skipped frame, every delta frame references missing data: wait for the IDR.
+            // CRITICAL ANTI-DEADLOCK WATCHDOG: Because NVENC uses `NV_ENC_INFINITE_GOPLENGTH`,
+            // if an earlier IDR was suppressed by `IdrArbiter` cooldown or itself dropped, Controller
+            // keeps re-asserting `video_idr` every 300ms (or 1500ms during extreme queue so NVENC
+            // never floods 4x bitrate while draining) while non-Controller obeys global >=1500ms gate.
+            if dropping && !ready.keyframe {
+                let stuck_ms = dropping_since
+                    .map_or(0, |t| t.elapsed().as_millis() as u64);
+                let idr_retry_cd = if extreme_queue {
+                    Duration::from_millis(1500)
+                } else {
+                    Duration::from_millis(300)
+                };
+                if stuck_ms >= 180 && last_backlog_idr.elapsed() >= idr_retry_cd {
+                    if video_perms.is_controller() {
+                        last_backlog_idr = Instant::now();
+                        video_idr.store(true, Ordering::Release);
+                    } else if video_producer_ctrl.request_idr_guarded(
+                        false,
+                        qlink_media::idr::IdrReason::BacklogDrop,
+                        Instant::now(),
+                    ) {
+                        last_backlog_idr = Instant::now();
+                    }
+                }
+                continue;
+            }
             if !video_sender.is_lan() {
                 if tx_rtt_q >= 110.0 {
                     high_q_since.get_or_insert_with(Instant::now);
                 } else if tx_rtt_q < 60.0 {
                     high_q_since = None;
                 }
-                let severe_queue = tx_rtt_q >= 220.0;
-                let extreme_queue = tx_rtt_q >= 300.0;
                 let sustained_queue = high_q_since
                     .is_some_and(|t| t.elapsed() >= Duration::from_millis(500));
                 if video_perms.is_controller() && (severe_queue || sustained_queue) {
@@ -2343,21 +2388,21 @@ async fn serve_peer(
                         }
                     }
                 }
-                // TRUE Queue-Drain Gate (prevents 10,000ms+ AMD MFT / 5G IDR flood spirals!):
-                // - When `extreme_queue` (>=280ms standing queue), drop BOTH P-frames AND giant IDRs
-                //   (never request a fresh IDR every 650ms into an already-bloated queue!) so the
-                //   router/5G FIFO empties back below 140ms in <500ms.
-                // - Only allow a single heartbeat keyframe every 2.5s if stuck in extreme queue, and
-                //   emit ONE clean recovery IDR the moment `tx_rtt_q` drains below 140ms!
+                // TRUE Queue-Drain Gate:
+                // - Under `extreme_queue`, shed delta frames and pace heartbeat keyframes via
+                //   independent `last_extreme_heartbeat_idr` (>=1.5s) so the stream always stays
+                //   alive and never livelocks while draining the bottleneck FIFO.
                 if extreme_queue {
                     if !dropping {
                         dropping_since = Some(Instant::now());
                     }
                     dropping = true;
-                    if !(ready.keyframe && last_backlog_idr.elapsed() >= Duration::from_millis(2500)) {
+                    if !(ready.keyframe
+                        && last_extreme_heartbeat_idr.elapsed() >= Duration::from_millis(1500))
+                    {
                         continue;
                     }
-                    last_backlog_idr = Instant::now();
+                    last_extreme_heartbeat_idr = Instant::now();
                 } else if severe_queue && !ready.keyframe {
                     if !dropping {
                         dropping_since = Some(Instant::now());
@@ -2436,6 +2481,7 @@ async fn serve_peer(
                     dropping = false;
                     dropping_since = None;
                     if ready.keyframe {
+                        last_extreme_heartbeat_idr = Instant::now();
                         video_producer_ctrl.notify_idr_emitted(tx_rtt_ms, Instant::now());
                     }
                     // Require >=15 consecutive clean P-frames (~250ms@60fps) before clearing
@@ -2463,6 +2509,12 @@ async fn serve_peer(
                 }
             }
             frame_id = frame_id.wrapping_add(1);
+        }
+        // Always clear Controller backpressure on session exit so the next session never inherits bp=2!
+        if video_perms.is_controller() {
+            video_producer_ctrl
+                .tx_backpressure_level
+                .store(0, Ordering::Relaxed);
         }
     });
 
@@ -5014,6 +5066,7 @@ impl VramEncodeWorker {
                 // `audiodg.exe` / Realtek 5.33ms APO audio deadlines on ROG laptops.
                 let mut gpu_nv12 = Vec::new();
                 let mut wait_idr_after_drop = false;
+                let mut bp_skip_streak: u32 = 0;
                 let mut consecutive_encode_errors: u32 = 0;
                 let mut consecutive_empty_zero_copy: u32 = 0;
                 let mut cur_enc_w = enc_w;
@@ -5173,12 +5226,15 @@ impl VramEncodeWorker {
                     let cleared_idr = force_idr.swap(false, Ordering::AcqRel);
                     let do_idr = slot.meta.force_idr || cleared_idr || wait_idr_after_drop;
                     // Stage 2 S2.2: Pre-encode backpressure drop — if Controller send buffer is
-                    // >=75% full (`bp_level >= 2`), drop raw non-keyframe BEFORE GPU encode!
-                    // Preserves H.264/HEVC GOP reference integrity while relieving queue pressure.
-                    if !do_idr
-                        && capture_registry::queue_backpressure_enabled()
-                        && tx_backpressure_level.load(Ordering::Relaxed) >= 2
-                    {
+                    // >=75% full (`bp_level >= 2`), drop raw non-keyframe BEFORE GPU encode,
+                    // capped at `MAX_PRE_ENCODE_BP_SKIP_STREAK` (3) consecutive frames so the
+                    // encoder can NEVER starve `video_tx_task` into a 0-FPS deadlock!
+                    if should_skip_pre_encode_bp(
+                        do_idr,
+                        capture_registry::queue_backpressure_enabled(),
+                        tx_backpressure_level.load(Ordering::Relaxed),
+                        &mut bp_skip_streak,
+                    ) {
                         drop(slot);
                         continue;
                     }
@@ -7350,6 +7406,48 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
     }
 }
 
+const MAX_PRE_ENCODE_BP_SKIP_STREAK: u32 = 3;
+
+#[inline]
+fn compute_tx_backpressure_level(queued_bytes: usize, backlog_limit: usize) -> u8 {
+    let lim = backlog_limit.max(1);
+    if queued_bytes.saturating_mul(4) >= lim.saturating_mul(3) {
+        2
+    } else if queued_bytes.saturating_mul(2) >= lim {
+        1
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn compute_queue_rtt_thresholds(base_rtt_ms: f64) -> (f64, f64) {
+    let base = if base_rtt_ms.is_finite() && base_rtt_ms > 0.0 {
+        base_rtt_ms
+    } else {
+        0.0
+    };
+    let severe = (base * 0.65).clamp(220.0, 600.0);
+    let extreme = (base * 1.15).clamp(350.0, 950.0);
+    (severe, extreme)
+}
+
+#[inline]
+fn should_skip_pre_encode_bp(
+    do_idr: bool,
+    bp_enabled: bool,
+    bp_level: u8,
+    skip_streak: &mut u32,
+) -> bool {
+    if !do_idr && bp_enabled && bp_level >= 2 && *skip_streak < MAX_PRE_ENCODE_BP_SKIP_STREAK {
+        *skip_streak += 1;
+        true
+    } else {
+        *skip_streak = 0;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7412,5 +7510,30 @@ mod tests {
         let iw = InputWorkerHandle::spawn();
         iw.shutdown_and_join();
         assert!(iw.join_handle.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn regression_214_bp_skip_caps_streak_and_queue_thresholds_scale_with_base_rtt() {
+        // Pre-encode backpressure drop must skip at most 3 consecutive P-frames then let a probe
+        // frame through so encoder can never permanently deadlock at 0 FPS when queue drains.
+        let mut streak = 0u32;
+        assert!(should_skip_pre_encode_bp(false, true, 2, &mut streak));
+        assert!(should_skip_pre_encode_bp(false, true, 2, &mut streak));
+        assert!(should_skip_pre_encode_bp(false, true, 2, &mut streak));
+        assert!(!should_skip_pre_encode_bp(false, true, 2, &mut streak));
+        assert_eq!(streak, 0);
+        // Keyframes are never skipped and reset streak
+        assert!(should_skip_pre_encode_bp(false, true, 2, &mut streak));
+        assert!(!should_skip_pre_encode_bp(true, true, 2, &mut streak));
+        assert_eq!(streak, 0);
+        // Backpressure level clears cleanly to 0 when queue drains
+        assert_eq!(compute_tx_backpressure_level(32, 65_536), 0);
+        assert_eq!(compute_tx_backpressure_level(32_768, 65_536), 1);
+        assert_eq!(compute_tx_backpressure_level(49_152, 65_536), 2);
+        // Queue thresholds scale gracefully on high-RTT VPN/overseas links
+        let (s_lan, e_lan) = compute_queue_rtt_thresholds(20.0);
+        assert_eq!((s_lan, e_lan), (220.0, 350.0));
+        let (s_vpn, e_vpn) = compute_queue_rtt_thresholds(400.0);
+        assert!(s_vpn > 220.0 && e_vpn > 400.0);
     }
 }

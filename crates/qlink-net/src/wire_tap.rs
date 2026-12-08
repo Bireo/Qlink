@@ -30,6 +30,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const WIRE_RING_CAPACITY: usize = 8192;
 pub const PCAP_SNAPLEN: usize = 96;
+/// Bounded single-file rotation caps so long-running Qlink Dev sessions never fill disk or exceed
+/// the 20 MiB Hub diagnostic upload ceiling (2 generations: active + `.prev`).
+const MAX_PCAP_FILE_BYTES: u64 = 12 * 1024 * 1024;
+const MAX_JSONL_FILE_BYTES: u64 = 12 * 1024 * 1024;
 
 pub const DIR_TX: u8 = 0;
 pub const DIR_RX: u8 = 1;
@@ -236,11 +240,47 @@ pub fn init_from_env() -> bool {
     enable_in_dir(&dir, &role, raw_ip).is_ok()
 }
 
+fn rotated_prev_path(active: &Path) -> PathBuf {
+    let stem = active
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("wire");
+    let ext = active.extension().and_then(|s| s.to_str()).unwrap_or("dat");
+    active.with_file_name(format!("{stem}.prev.{ext}"))
+}
+
+fn prune_stale_wire_files(dir: &Path, keep_newest: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(SystemTime, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let name = p.file_name()?.to_str()?;
+            if !(name.starts_with("wire_tap_") || name.starts_with("wire_events_")) {
+                return None;
+            }
+            let meta = std::fs::metadata(&p).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            Some((meta.modified().unwrap_or(UNIX_EPOCH), p))
+        })
+        .collect();
+    if files.len() <= keep_newest {
+        return;
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, old_path) in files.into_iter().skip(keep_newest) {
+        let _ = std::fs::remove_file(old_path);
+    }
+}
+
 /// Programmatically enables wire-tap capture writing `wire_tap_<role>_<pid>.pcapng`
 /// and `wire_events_<role>_<pid>.jsonl` inside `dir`.
 pub fn enable_in_dir(dir: &Path, role: &str, raw_ip: bool) -> std::io::Result<(PathBuf, PathBuf)> {
     ENV_CHECKED.store(true, Ordering::Release);
     std::fs::create_dir_all(dir)?;
+    prune_stale_wire_files(dir, 6);
     let pid = std::process::id();
     let safe_role: String = role
         .chars()
@@ -663,21 +703,71 @@ fn write_jsonl_event<W: Write>(w: &mut W, s: &WireSample) -> std::io::Result<()>
 fn writer_loop(rx: mpsc::Receiver<TapCmd>) {
     let mut pcap_w: Option<BufWriter<File>> = None;
     let mut jsonl_w: Option<BufWriter<File>> = None;
+    let mut active_pcap_path: Option<PathBuf> = None;
+    let mut active_jsonl_path: Option<PathBuf> = None;
+    let mut pcap_bytes: u64 = 0;
+    let mut jsonl_bytes: u64 = 0;
     let mut pending_since_flush: usize = 0;
+
+    let rotate_pcap = |pcap_w: &mut Option<BufWriter<File>>,
+                       active: &Option<PathBuf>,
+                       bytes: &mut u64| {
+        let Some(path) = active.as_ref() else { return };
+        if let Some(mut old_w) = pcap_w.take() {
+            let _ = old_w.flush();
+            drop(old_w);
+        }
+        let prev = rotated_prev_path(path);
+        let _ = std::fs::remove_file(&prev);
+        let _ = std::fs::rename(path, &prev);
+        if let Ok(pf) = OpenOptions::new().create(true).write(true).truncate(true).open(path) {
+            let mut pb = BufWriter::with_capacity(64 * 1024, pf);
+            if write_pcapng_header(&mut pb).is_ok() {
+                let _ = pb.flush();
+                *pcap_w = Some(pb);
+                *bytes = 128;
+            }
+        }
+    };
+
+    let rotate_jsonl = |jsonl_w: &mut Option<BufWriter<File>>,
+                        active: &Option<PathBuf>,
+                        bytes: &mut u64| {
+        let Some(path) = active.as_ref() else { return };
+        if let Some(mut old_w) = jsonl_w.take() {
+            let _ = old_w.flush();
+            drop(old_w);
+        }
+        let prev = rotated_prev_path(path);
+        let _ = std::fs::remove_file(&prev);
+        let _ = std::fs::rename(path, &prev);
+        if let Ok(jf) = OpenOptions::new().create(true).write(true).truncate(true).open(path) {
+            *jsonl_w = Some(BufWriter::with_capacity(64 * 1024, jf));
+            *bytes = 0;
+        }
+    };
 
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(TapCmd::Sample(s)) => {
                 if s.write_pcap {
+                    if pcap_bytes >= MAX_PCAP_FILE_BYTES {
+                        rotate_pcap(&mut pcap_w, &active_pcap_path, &mut pcap_bytes);
+                    }
                     if let Some(pw) = pcap_w.as_mut() {
                         if write_pcapng_epb(pw, &s).is_ok() {
                             WRITTEN_PCAP_PACKETS.fetch_add(1, Ordering::Relaxed);
+                            pcap_bytes = pcap_bytes.saturating_add(76 + u64::from(s.cap_len));
                         }
                     }
+                }
+                if jsonl_bytes >= MAX_JSONL_FILE_BYTES {
+                    rotate_jsonl(&mut jsonl_w, &active_jsonl_path, &mut jsonl_bytes);
                 }
                 if let Some(jw) = jsonl_w.as_mut() {
                     if write_jsonl_event(jw, &s).is_ok() {
                         WRITTEN_PACKETS.fetch_add(1, Ordering::Relaxed);
+                        jsonl_bytes = jsonl_bytes.saturating_add(190);
                     }
                 }
                 pending_since_flush += 1;
@@ -727,6 +817,10 @@ fn writer_loop(rx: mpsc::Receiver<TapCmd>) {
 
                     pcap_w = Some(pb);
                     jsonl_w = Some(jb);
+                    active_pcap_path = Some(pcap_path);
+                    active_jsonl_path = Some(jsonl_path);
+                    pcap_bytes = 128;
+                    jsonl_bytes = 0;
                     pending_since_flush = 0;
                     Ok(())
                 })();

@@ -4021,15 +4021,37 @@ async fn dev_export_zip_bundle(
                 candidates.push((mtime, name.to_string(), path, meta.len()));
             }
         }
-        // Newest files first; cap at 16 files / 32 MiB total so export stays fast & OOM-safe.
-        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        // Prioritize active files over `.prev.` rotated archives, newest first; cap at 16 files / 32 MiB.
+        candidates.sort_by(|a, b| {
+            let a_prev = a.1.contains(".prev.");
+            let b_prev = b.1.contains(".prev.");
+            a_prev.cmp(&b_prev).then_with(|| b.0.cmp(&a.0))
+        });
         let mut budget_bytes: u64 = 32 * 1024 * 1024;
-        for (_, name, path, len) in candidates.into_iter().take(16) {
-            if len > budget_bytes {
-                continue;
+        for (_, name, path, _len) in candidates.into_iter().take(16) {
+            if budget_bytes < 4096 {
+                break;
             }
-            if let Ok(bytes) = std::fs::read(&path) {
-                if bytes.is_empty() || (bytes.len() as u64) > budget_bytes {
+            if let Ok(mut bytes) = std::fs::read(&path) {
+                if bytes.is_empty() {
+                    continue;
+                }
+                if (bytes.len() as u64) > budget_bytes {
+                    if name.ends_with(".jsonl") {
+                        // Keep newest tail of oversized JSONL aligned on newline instead of dropping it silently.
+                        let keep = (budget_bytes as usize).min(4 * 1024 * 1024);
+                        let start = bytes.len().saturating_sub(keep);
+                        let nl = bytes[start..]
+                            .iter()
+                            .position(|&b| b == b'\n')
+                            .map(|i| start + i + 1)
+                            .unwrap_or(start);
+                        bytes = bytes[nl..].to_vec();
+                    } else {
+                        continue;
+                    }
+                }
+                if bytes.is_empty() {
                     continue;
                 }
                 budget_bytes = budget_bytes.saturating_sub(bytes.len() as u64);

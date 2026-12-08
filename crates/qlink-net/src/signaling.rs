@@ -15,7 +15,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(8);
-const HEARTBEAT_TIMEOUT_MS: u64 = 20_000;
+const HEARTBEAT_TIMEOUT_MS: u64 = 30_000;
 
 pub const MAGIC_WS_RELAY: u8 = 0x04;
 pub const WS_RELAY_HEADER_LEN: usize = 1 + 16;

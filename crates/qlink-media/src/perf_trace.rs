@@ -228,6 +228,9 @@ struct TraceState {
     flusher_started: AtomicBool,
 }
 
+const MAX_TRACE_FILE_BYTES: u64 = 10 * 1024 * 1024;
+static TRACE_FILE_BYTES: AtomicU64 = AtomicU64::new(0);
+
 impl TraceState {
     fn new() -> Self {
         Self {
@@ -257,6 +260,7 @@ impl TraceState {
         if let Ok(mut w) = self.writer.lock() {
             *w = Some(BufWriter::with_capacity(64 * 1024, file));
         }
+        TRACE_FILE_BYTES.store(0, Ordering::Relaxed);
         Ok(())
     }
 
@@ -269,6 +273,24 @@ impl TraceState {
             Ok(g) => g,
             Err(_) => return 0,
         };
+        if TRACE_FILE_BYTES.load(Ordering::Relaxed) >= MAX_TRACE_FILE_BYTES {
+            if let Ok(p_guard) = self.output_path.lock() {
+                if let Some(active) = p_guard.as_ref() {
+                    if let Some(mut old_w) = w_guard.take() {
+                        let _ = old_w.flush();
+                        drop(old_w);
+                    }
+                    let stem = active.file_stem().and_then(|s| s.to_str()).unwrap_or("perf_trace");
+                    let prev = active.with_file_name(format!("{stem}.prev.jsonl"));
+                    let _ = std::fs::remove_file(&prev);
+                    let _ = std::fs::rename(active, &prev);
+                    if let Ok(f) = OpenOptions::new().create(true).write(true).truncate(true).open(active) {
+                        *w_guard = Some(BufWriter::with_capacity(64 * 1024, f));
+                        TRACE_FILE_BYTES.store(0, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
         let mut drained = 0usize;
         for ring in &rings {
             drained += ring.drain_into(|rec| {
@@ -282,6 +304,7 @@ impl TraceState {
                 let _ = w.flush();
             }
             WRITTEN_RECORDS.fetch_add(drained as u64, Ordering::Relaxed);
+            TRACE_FILE_BYTES.fetch_add((drained as u64).saturating_mul(115), Ordering::Relaxed);
         }
         drained
     }
