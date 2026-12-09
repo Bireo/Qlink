@@ -3800,17 +3800,20 @@ async fn export_diagnostics_bundle(
     }))
 }
 
+fn is_safe_update_installer_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 80
+        && (name.starts_with("Qlink_") || name.starts_with("Qlink-Dev_"))
+        && name.ends_with(".exe")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 #[tauri::command]
 fn begin_update_download(file_name: String) -> Result<String, String> {
     let trimmed = file_name.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 80
-        || !trimmed.starts_with("Qlink_")
-        || !trimmed.ends_with(".exe")
-        || !trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    {
+    if !is_safe_update_installer_name(trimmed) {
         return Err("无效的安装包文件名".into());
     }
     let dir = std::env::temp_dir().join(UPDATES_DIR_NAME);
@@ -3824,12 +3827,7 @@ fn begin_update_download(file_name: String) -> Result<String, String> {
 fn append_update_chunk(file_name: String, chunk_base64: String) -> Result<u64, String> {
     use base64::Engine as _;
     use std::io::Write as _;
-    if !file_name.starts_with("Qlink_")
-        || !file_name.ends_with(".exe")
-        || !file_name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    {
+    if !is_safe_update_installer_name(&file_name) {
         return Err("无效的安装包文件名".into());
     }
     let bytes = base64::engine::general_purpose::STANDARD
@@ -4145,12 +4143,7 @@ fn commit_and_launch_update(
     manifest_sig_hex: Option<String>,
 ) -> Result<(), String> {
     use sha2::{Digest as _, Sha256};
-    if !file_name.starts_with("Qlink_")
-        || !file_name.ends_with(".exe")
-        || !file_name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    {
+    if !is_safe_update_installer_name(&file_name) {
         return Err("无效的安装包文件名".into());
     }
     let target = std::env::temp_dir().join(UPDATES_DIR_NAME).join(&file_name);
@@ -4201,11 +4194,18 @@ fn commit_and_launch_update(
             return Err("更新清单离线 Ed25519 签名验证失败，已删除可疑安装包".into());
         }
     }
-    // v2.0 Supply-Chain Gate 2: Windows Authenticode verification (`WinVerifyTrust`).
-    // Rejects tampered/revoked signatures unconditionally; rejects unsigned binaries when strict mode is enabled.
-    let require_authenticode = std::env::var("QLINK_REQUIRE_AUTHENTICODE")
+    // v2.0 Supply-Chain Gate 2: Self-consistent Windows Authenticode parity gate (`WinVerifyTrust`).
+    // - Always rejects tampered, corrupt, or revoked signatures unconditionally.
+    // - Only enforces `require_signed` when the currently running binary is itself Authenticode-signed
+    //   (or `QLINK_REQUIRE_AUTHENTICODE=1` is explicitly forced), preventing false `0x800B0100`
+    //   (`TRUST_E_NOSIGNATURE`) failures on unsigned builds already verified by HTTPS + SHA-256.
+    let self_is_signed = std::env::current_exe()
+        .ok()
+        .is_some_and(|cur| verify_windows_authenticode(&cur, true).is_ok());
+    let force_strict = std::env::var("QLINK_REQUIRE_AUTHENTICODE")
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let require_authenticode = self_is_signed || force_strict;
     if let Err(reason) = verify_windows_authenticode(&target, require_authenticode) {
         let _ = std::fs::remove_file(&target);
         return Err(reason);

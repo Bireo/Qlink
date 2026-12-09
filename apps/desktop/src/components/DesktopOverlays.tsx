@@ -1638,65 +1638,178 @@ export const StandaloneUpdaterApp: React.FC<{
       const fileName = `Qlink_${safeVer}_x64-setup.exe`;
       await native.beginUpdateDownload(fileName);
 
-      const res = await fetch(asset.url, { method: "GET" });
-      if (!res.ok) {
-        throw new Error(`下载更新包失败 (HTTP ${res.status})`);
+      const startedAt = performance.now();
+      let lastUiUpdateAt = 0;
+      const reportProgress = (received: number, total: number, force = false) => {
+        const now = performance.now();
+        if (!force && now - lastUiUpdateAt < 120) return;
+        lastUiUpdateAt = now;
+        const elapsedSec = Math.max(0.2, (now - startedAt) / 1000);
+        const speedMb = received / (1024 * 1024) / elapsedSec;
+        if (total > 0) {
+          const pct = Math.min(88, Math.max(8, Math.round((received / total) * 88)));
+          setProgress(pct);
+          setStatusLine(
+            `正在下载更新 v${manifest.version} · ${pct}% (${formatMb(received)} / ${formatMb(total)} · ${speedMb.toFixed(1)} MB/s)`
+          );
+        } else {
+          const pct = Math.min(84, 12 + Math.round((received / (8 * 1024 * 1024)) * 72));
+          setProgress(pct);
+          setStatusLine(
+            `正在下载更新 v${manifest.version} · ${formatMb(received)} (${speedMb.toFixed(1)} MB/s)`
+          );
+        }
+      };
+
+      const writeSlicesPipelined = async (buf: Uint8Array) => {
+        const sliceSize = 2 * 1024 * 1024;
+        for (let off = 0; off < buf.length; off += sliceSize) {
+          const slice = buf.subarray(off, Math.min(buf.length, off + sliceSize));
+          await native.appendUpdateChunk(fileName, bytesToBase64(slice));
+        }
+      };
+
+      // Fast path: probe Range support via HEAD and run 4 parallel HTTP Range connections
+      // to saturate WAN/cross-ISP links (2-4x faster than single TCP stream), with clean fallback.
+      let parallelSucceeded = false;
+      try {
+        const headRes = await fetch(asset.url, { method: "HEAD" });
+        const headLen = Number(headRes.headers.get("content-length") || asset.size || 0);
+        const acceptRanges = (headRes.headers.get("accept-ranges") || "").toLowerCase();
+        if (headRes.ok && headLen >= 4 * 1024 * 1024 && acceptRanges.includes("bytes")) {
+          const segCount = 4;
+          const segSize = Math.ceil(headLen / segCount);
+          const segBytes = new Array<number>(segCount).fill(0);
+          const segBuffers = new Array<Uint8Array>(segCount);
+
+          const fetchSegment = async (idx: number) => {
+            const start = idx * segSize;
+            const end = Math.min(headLen - 1, start + segSize - 1);
+            const expectedLen = end - start + 1;
+            let lastErr: unknown = null;
+            for (let attempt = 0; attempt < 3; attempt++) {
+              try {
+                const r = await fetch(asset.url, {
+                  method: "GET",
+                  headers: { Range: `bytes=${start}-${end}` },
+                });
+                if (r.status !== 206) {
+                  throw new Error(`HTTP ${r.status}`);
+                }
+                const out = new Uint8Array(expectedLen);
+                const rdr = r.body?.getReader();
+                if (!rdr) {
+                  const ab = new Uint8Array(await r.arrayBuffer());
+                  if (ab.length !== expectedLen) throw new Error("segment size mismatch");
+                  out.set(ab, 0);
+                  segBytes[idx] = expectedLen;
+                  reportProgress(segBytes.reduce((a, b) => a + b, 0), headLen);
+                  segBuffers[idx] = out;
+                  return;
+                }
+                let pos = 0;
+                while (true) {
+                  const { done, value } = await rdr.read();
+                  if (done) break;
+                  if (!value || value.length === 0) continue;
+                  out.set(value, pos);
+                  pos += value.length;
+                  segBytes[idx] = pos;
+                  reportProgress(segBytes.reduce((a, b) => a + b, 0), headLen);
+                }
+                if (pos !== expectedLen) throw new Error(`segment truncated ${pos}/${expectedLen}`);
+                segBuffers[idx] = out;
+                return;
+              } catch (err) {
+                lastErr = err;
+                segBytes[idx] = 0;
+                await new Promise((res) => setTimeout(res, 350 * (attempt + 1)));
+              }
+            }
+            throw lastErr ?? new Error("range download failed");
+          };
+
+          await Promise.all(Array.from({ length: segCount }, (_, i) => fetchSegment(i)));
+          reportProgress(headLen, headLen, true);
+          for (let i = 0; i < segCount; i++) {
+            await writeSlicesPipelined(segBuffers[i]);
+          }
+          parallelSucceeded = true;
+        }
+      } catch {
+        // Silently fall back to single-stream pipelined download below
+        await native.beginUpdateDownload(fileName);
       }
 
-      const contentLength = Number(res.headers.get("content-length") || asset.size || 0);
-      const reader = res.body?.getReader();
-      if (!reader) {
-        const buf = new Uint8Array(await res.arrayBuffer());
-        setProgress(84);
-        await native.appendUpdateChunk(fileName, bytesToBase64(buf));
-      } else {
-        let received = 0;
-        const startedAt = performance.now();
-        let pendingChunks: Uint8Array[] = [];
-        let pendingBytes = 0;
+      if (!parallelSucceeded) {
+        let singleOk = false;
+        let lastErr: unknown = null;
+        for (let attempt = 0; attempt < 2 && !singleOk; attempt++) {
+          try {
+            if (attempt > 0) {
+              await native.beginUpdateDownload(fileName);
+            }
+            const res = await fetch(asset.url, { method: "GET" });
+            if (!res.ok) {
+              throw new Error(`下载更新包失败 (HTTP ${res.status})`);
+            }
+            const contentLength = Number(res.headers.get("content-length") || asset.size || 0);
+            const reader = res.body?.getReader();
+            if (!reader) {
+              const buf = new Uint8Array(await res.arrayBuffer());
+              reportProgress(buf.length, contentLength || buf.length, true);
+              await writeSlicesPipelined(buf);
+            } else {
+              let received = 0;
+              let pendingChunks: Uint8Array[] = [];
+              let pendingBytes = 0;
+              let inflightWrite: Promise<unknown> = Promise.resolve();
 
-        const flushPending = async () => {
-          if (pendingBytes === 0) return;
-          const merged = new Uint8Array(pendingBytes);
-          let offset = 0;
-          for (const c of pendingChunks) {
-            merged.set(c, offset);
-            offset += c.length;
-          }
-          pendingChunks = [];
-          pendingBytes = 0;
-          await native.appendUpdateChunk(fileName, bytesToBase64(merged));
-        };
+              const enqueueFlush = () => {
+                if (pendingBytes === 0) return;
+                const merged = new Uint8Array(pendingBytes);
+                let offset = 0;
+                for (const c of pendingChunks) {
+                  merged.set(c, offset);
+                  offset += c.length;
+                }
+                pendingChunks = [];
+                pendingBytes = 0;
+                const b64 = bytesToBase64(merged);
+                // Pipeline IPC write with network read so TCP never stalls waiting on disk!
+                inflightWrite = inflightWrite.then(() => native.appendUpdateChunk(fileName, b64));
+              };
 
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (!value || value.length === 0) continue;
-          received += value.length;
-          pendingChunks.push(value);
-          pendingBytes += value.length;
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (!value || value.length === 0) continue;
+                received += value.length;
+                pendingChunks.push(value);
+                pendingBytes += value.length;
 
-          if (pendingBytes >= 512 * 1024) {
-            await flushPending();
-          }
-
-          const elapsedSec = Math.max(0.2, (performance.now() - startedAt) / 1000);
-          const speedMb = received / (1024 * 1024) / elapsedSec;
-          if (contentLength > 0) {
-            const pct = Math.min(88, Math.max(8, Math.round((received / contentLength) * 88)));
-            setProgress(pct);
-            setStatusLine(
-              `正在下载更新 v${manifest.version} · ${pct}% (${formatMb(received)} / ${formatMb(contentLength)} · ${speedMb.toFixed(1)} MB/s)`
-            );
-          } else {
-            const pct = Math.min(84, 12 + Math.round((received / (8 * 1024 * 1024)) * 72));
-            setProgress(pct);
-            setStatusLine(
-              `正在下载更新 v${manifest.version} · ${formatMb(received)} (${speedMb.toFixed(1)} MB/s)`
-            );
+                if (pendingBytes >= 2 * 1024 * 1024) {
+                  await inflightWrite;
+                  enqueueFlush();
+                }
+                reportProgress(received, contentLength);
+              }
+              await inflightWrite;
+              enqueueFlush();
+              await inflightWrite;
+              reportProgress(received, contentLength, true);
+            }
+            singleOk = true;
+          } catch (err) {
+            lastErr = err;
+            if (attempt === 0) {
+              await new Promise((r) => setTimeout(r, 400));
+            }
           }
         }
-        await flushPending();
+        if (!singleOk) {
+          throw lastErr ?? new Error("下载更新包失败");
+        }
       }
 
       setStage("verifying");
