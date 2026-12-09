@@ -212,6 +212,19 @@ struct IOSFloatingControlOrb: View {
         ud.set(Double(pt.y), forKey: storageKeyY)
     }
 
+    @State private var idleDimmed = false
+    @State private var idleTask: Task<Void, Never>? = nil
+
+    private func bumpIdleTimer() {
+        idleDimmed = false
+        idleTask?.cancel()
+        idleTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.35)) { idleDimmed = true }
+        }
+    }
+
     var body: some View {
         let w = max(1, canvasSize.width)
         let h = max(1, canvasSize.height)
@@ -219,69 +232,76 @@ struct IOSFloatingControlOrb: View {
             ? min(posNorm.y, isLandscape ? 0.20 : 0.26)
             : posNorm.y
         let px = min(w - 28, max(28, posNorm.x * w))
-        let py = min(h - 28, max(28, effectiveYNorm * h))
+        let py = min(h - 32, max(32, effectiveYNorm * h))
 
         ZStack {
             Circle()
-                .fill(isDragArmed ? Color(white: 0.24).opacity(0.92) : Color(white: 0.14).opacity(0.80))
+                .fill(isDragArmed ? Color(white: 0.24).opacity(0.92) : Color(white: 0.14).opacity(0.84))
                 .overlay(
                     Circle().strokeBorder(
-                        isDragArmed ? RemotePalette.primaryBlue.opacity(0.85) : Color.white.opacity(0.14),
+                        isDragArmed ? RemotePalette.primaryBlue.opacity(0.85) : Color.white.opacity(0.16),
                         lineWidth: isDragArmed ? 1.5 : 0.8
                     )
                 )
+                .frame(width: 38, height: 38)
             Image(systemName: "switch.2")
                 .font(.system(size: 15.5, weight: .medium))
-                .foregroundStyle(.white.opacity(0.9))
+                .foregroundStyle(.white.opacity(0.92))
         }
-        .frame(width: 38, height: 38)
-        .scaleEffect(isDragArmed ? 1.06 : 1.0)
+        .frame(width: 44, height: 44)
+        .contentShape(Circle())
+        .opacity(isDragArmed ? 1.0 : (idleDimmed ? 0.45 : 0.94))
+        .scaleEffect(isDragArmed ? 1.08 : 1.0)
         .shadow(color: .black.opacity(0.32), radius: 4, y: 1.5)
         .position(x: px, y: py)
-        .animation(.spring(response: 0.30, dampingFraction: 0.85), value: avoidKeyboardBottom)
+        .animation(.spring(response: 0.30, dampingFraction: 0.82), value: avoidKeyboardBottom)
         .gesture(
             DragGesture(minimumDistance: 0, coordinateSpace: .local)
                 .onChanged { val in
+                    bumpIdleTimer()
                     if dragStartPos == nil {
                         dragStartPos = CGPoint(x: px, y: py)
                         didDrag = false
                         isDragArmed = false
-                        holdTask?.cancel()
-                        holdTask = Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 260_000_000)
-                            guard !Task.isCancelled else { return }
-                            isDragArmed = true
-                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                        }
                     }
                     let dist = hypot(val.translation.width, val.translation.height)
-                    if isDragArmed {
+                    if dist > 8 {
+                        if !isDragArmed {
+                            isDragArmed = true
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        }
                         didDrag = true
                         let start = dragStartPos ?? CGPoint(x: px, y: py)
                         let nx = min(w - 28, max(28, start.x + val.translation.width)) / w
-                        let ny = min(h - 28, max(28, start.y + val.translation.height)) / h
+                        let ny = min(h - 32, max(32, start.y + val.translation.height)) / h
                         posNorm = CGPoint(x: nx, y: ny)
-                    } else if dist > 16 {
-                        // Moved far before long-press threshold: cancel hold so accidental swipe doesn't get stuck
-                        holdTask?.cancel()
-                        holdTask = nil
                     }
                 }
                 .onEnded { val in
-                    holdTask?.cancel()
-                    holdTask = nil
                     let dist = hypot(val.translation.width, val.translation.height)
                     if didDrag || isDragArmed {
-                        savePosition(posNorm)
-                    } else if dist < 14 {
+                        let start = dragStartPos ?? CGPoint(x: px, y: py)
+                        let predX = start.x + val.predictedEndTranslation.width
+                        let snapX = (predX < w * 0.5) ? (28 / w) : ((w - 28) / w)
+                        let snapped = CGPoint(x: snapX, y: posNorm.y)
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
+                            posNorm = snapped
+                        }
+                        savePosition(snapped)
+                    } else if dist <= 10 {
                         onExpandToolbar()
                     }
                     dragStartPos = nil
                     isDragArmed = false
                     didDrag = false
+                    bumpIdleTimer()
                 }
         )
-        .onAppear { loadSavedPosition() }
+        .onAppear {
+            loadSavedPosition()
+            bumpIdleTimer()
+        }
+        .onDisappear { idleTask?.cancel() }
         .onChange(of: isLandscape) { _ in loadSavedPosition() }
     }
 }
@@ -299,8 +319,34 @@ struct IOSFloatingMouseOrbsView: View {
     @State private var rightDown = false
     @State private var wheelThumbOffset: CGFloat = 0
     @State private var lastWheelEmitY: CGFloat = 0
+    @State private var edgeScrollTask: Task<Void, Never>? = nil
+    @State private var edgeScrollDir: Int32 = 0
+
+    private func stopEdgeScroll() {
+        edgeScrollTask?.cancel()
+        edgeScrollTask = nil
+        edgeScrollDir = 0
+    }
+
+    private func updateEdgeScroll(dir: Int32) {
+        if dir == 0 {
+            stopEdgeScroll()
+            return
+        }
+        guard dir != edgeScrollDir else { return }
+        stopEdgeScroll()
+        edgeScrollDir = dir
+        edgeScrollTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            while !Task.isCancelled {
+                onScroll(dir * 90)
+                try? await Task.sleep(nanoseconds: 65_000_000)
+            }
+        }
+    }
 
     private func releaseAllIfHeld() {
+        stopEdgeScroll()
         if leftDown { leftDown = false; onButton(1, false) }
         if midDown { midDown = false; onButton(3, false) }
         if rightDown { rightDown = false; onButton(2, false) }
@@ -315,7 +361,7 @@ struct IOSFloatingMouseOrbsView: View {
                     scrollSliderTrack
                 }
                 .position(
-                    x: geo.size.width - max(62, geo.safeAreaInsets.trailing + 46),
+                    x: geo.size.width - max(66, geo.safeAreaInsets.trailing + 48),
                     y: isLandscape ? geo.size.height * 0.56 : geo.size.height * 0.68
                 )
 
@@ -326,7 +372,7 @@ struct IOSFloatingMouseOrbsView: View {
                 }
                 .position(
                     x: isLandscape ? geo.size.width * 0.62 : geo.size.width * 0.48,
-                    y: isLandscape ? geo.size.height - max(46, geo.safeAreaInsets.bottom + 28) : geo.size.height * 0.84
+                    y: isLandscape ? geo.size.height - max(48, geo.safeAreaInsets.bottom + 30) : geo.size.height * 0.84
                 )
             }
         }
@@ -369,13 +415,23 @@ struct IOSFloatingMouseOrbsView: View {
                 .onChanged { val in
                     let clamped = min(maxTravel, max(-maxTravel, val.translation.height))
                     wheelThumbOffset = clamped
+                    let step: CGFloat = 8.0
                     let delta = val.translation.height - lastWheelEmitY
-                    if abs(delta) >= 9 {
-                        onScroll(delta > 0 ? -120 : 120)
-                        lastWheelEmitY = val.translation.height
+                    if abs(delta) >= step {
+                        let ticks = Int32(delta / step)
+                        onScroll(-ticks * 90)
+                        lastWheelEmitY += CGFloat(ticks) * step
+                    }
+                    if clamped >= maxTravel - 3 {
+                        updateEdgeScroll(dir: -1)
+                    } else if clamped <= -maxTravel + 3 {
+                        updateEdgeScroll(dir: 1)
+                    } else {
+                        updateEdgeScroll(dir: 0)
                     }
                 }
                 .onEnded { _ in
+                    stopEdgeScroll()
                     lastWheelEmitY = 0
                     withAnimation(.spring(response: 0.24, dampingFraction: 0.72)) {
                         wheelThumbOffset = 0

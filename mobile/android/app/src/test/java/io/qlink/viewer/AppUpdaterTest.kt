@@ -41,7 +41,7 @@ class AppUpdaterTest {
             AppUpdater.resolveAssetUrl("/downloads/Qlink.apk", "https://hub.example.com/", "1.2.0"),
         )
         assertEquals(
-            "https://hub.example.com/downloads/Qlink-Android-1.2.0.apk",
+            "https://github.com/Bireo/Qlink/releases/download/v1.2.0/Qlink-Android-1.2.0.apk",
             AppUpdater.resolveAssetUrl("", "https://hub.example.com", "1.2.0"),
         )
     }

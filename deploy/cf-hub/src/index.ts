@@ -287,6 +287,67 @@ export default {
       return new Response(null, { status: 204, headers: corsHeaders(request, env) });
     }
     const url = new URL(request.url);
+    // Lightweight edge offload for OTA manifest & GitHub Releases binary streaming (zero DO compute, zero Aliyun egress)
+    if (
+      (url.pathname === "/api/qlink/update/latest" || url.pathname === "/api/update/latest") &&
+      request.method === "GET"
+    ) {
+      const ghManifestUrl =
+        "https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json";
+      const up = await fetch(ghManifestUrl, {
+        redirect: "follow",
+        headers: { "User-Agent": "Qlink-CF-Edge/2.1" },
+        cf: { cacheTtl: 60, cacheEverything: true } as RequestInitCfProperties,
+      });
+      if (up.ok) {
+        const out = new Response(up.body, {
+          status: up.status,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "public, max-age=60",
+          },
+        });
+        const secHeaders = corsHeaders(request, env);
+        for (const [k, v] of Object.entries(secHeaders)) out.headers.set(k, v);
+        if (!secHeaders["Access-Control-Allow-Origin"]) out.headers.delete("Access-Control-Allow-Origin");
+        return out;
+      }
+    }
+    const dlMatch = url.pathname.match(
+      /^\/api\/qlink\/dl\/(v[0-9A-Za-z._-]+)\/(Qlink[0-9A-Za-z._-]+\.(?:exe|apk|ipa|json))$/
+    );
+    if (dlMatch && (request.method === "GET" || request.method === "HEAD")) {
+      const [, tag, file] = dlMatch;
+      const upstream = `https://github.com/Bireo/Qlink/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(file)}`;
+      const fwdHeaders = new Headers({ "User-Agent": "Qlink-CF-Edge/2.1" });
+      const range = request.headers.get("Range");
+      if (range) fwdHeaders.set("Range", range);
+      const ifRange = request.headers.get("If-Range");
+      if (ifRange) fwdHeaders.set("If-Range", ifRange);
+      const up = await fetch(upstream, {
+        method: request.method,
+        redirect: "follow",
+        headers: fwdHeaders,
+      });
+      const respHeaders = new Headers();
+      for (const h of [
+        "Content-Type",
+        "Content-Length",
+        "Content-Range",
+        "Accept-Ranges",
+        "ETag",
+        "Last-Modified",
+        "Content-Disposition",
+      ]) {
+        const val = up.headers.get(h);
+        if (val) respHeaders.set(h, val);
+      }
+      respHeaders.set("Cache-Control", "public, max-age=3600");
+      return new Response(request.method === "HEAD" ? null : up.body, {
+        status: up.status,
+        headers: respHeaders,
+      });
+    }
     if (url.pathname === "/ws-relay" || url.pathname === "/api/qlink/ws-relay") {
       if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
         return new Response("Upgrade required", { status: 426 });

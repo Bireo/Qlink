@@ -980,14 +980,20 @@ struct EdgeSwipeBackModifier: ViewModifier {
                             isDragging = false
                             didHaptic = false
                             if shouldPop {
-                                withAnimation(.interactiveSpring(response: 0.26, dampingFraction: 0.92)) {
+                                withAnimation(.interactiveSpring(response: 0.24, dampingFraction: 0.94)) {
                                     dragOffset = screenW
                                     onProgress?(1.0)
                                 }
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                                    dragOffset = 0
-                                    onProgress?(0)
-                                    onBack()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.19) {
+                                    // Keep `dragOffset == screenW` while removing the overlay in a
+                                    // non-animated transaction so SwiftUI never snaps it back to x=0
+                                    // or plays a conflicting vertical/secondary dismissal transition.
+                                    var tx = Transaction()
+                                    tx.disablesAnimations = true
+                                    withTransaction(tx) {
+                                        onProgress?(0)
+                                        onBack()
+                                    }
                                 }
                             } else {
                                 withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {

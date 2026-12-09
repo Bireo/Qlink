@@ -586,10 +586,10 @@ struct IOSRemoteWorkspaceShell: View {
                 isPotentialDoubleTapDrag = false
             }
 
-            // 380ms stationary long-press activates Left-Button Drag Selection mode with 10pt jitter tolerance.
+            // 310ms crisp long-press activates Left-Button Drag Selection mode with 10pt jitter tolerance.
             if !(store.inputMode == .touch && store.tabletTouchMode) {
                 longPressTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 380_000_000)
+                    try? await Task.sleep(nanoseconds: 310_000_000)
                     guard !Task.isCancelled, !longPressFired, !dragButtonHeld, touchMovedPt < 10.0 else { return }
                     longPressFired = true
                     dragButtonHeld = true
@@ -619,12 +619,19 @@ struct IOSRemoteWorkspaceShell: View {
             }
 
             if store.inputMode == .mousePointer {
-                // Frame-rate-independent velocity curve (120Hz ProMotion == 60Hz feel!) + isotropic axis speed
+                // Frame-rate-independent S-curve acceleration: 0.78x micro-precision (<60 pt/s) -> 2.1x fast sweep
                 let velPtsPerSec = stepPt / CGFloat(dt)
                 let baseGain = CGFloat(store.pointerSpeed)
-                let accel: CGFloat = store.smartMouseEnabled
-                    ? (1.0 + min(0.95, max(0, velPtsPerSec - 90.0) / 720.0))
-                    : 1.0
+                let accel: CGFloat
+                if store.smartMouseEnabled {
+                    if velPtsPerSec < 60.0 {
+                        accel = 0.78 + (velPtsPerSec / 60.0) * 0.22
+                    } else {
+                        accel = 1.0 + min(1.10, (velPtsPerSec - 60.0) / 620.0)
+                    }
+                } else {
+                    accel = 1.0
+                }
                 let gain = baseGain * accel
                 let isoDenom = max(160.0, min(vidW, vidH) * max(1.0, zoomScale))
                 let next = CGPoint(
@@ -1013,7 +1020,7 @@ struct IOSRemoteWorkspaceShell: View {
                                 }
                             },
                             onCollapse: {
-                                withAnimation(.easeOut(duration: 0.18)) {
+                                withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
                                     store.showDrawer = false
                                     drawerExpanded = false
                                     store.showKeyboard = false
@@ -1022,6 +1029,7 @@ struct IOSRemoteWorkspaceShell: View {
                             }
                         )
                     }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
                 // Landscape Right Action Rail (hidden when Keyboard/IME is active)
@@ -1252,6 +1260,63 @@ struct IOSRemoteWorkspaceShell: View {
                     store.showGuideOverlay = false
                 }
             }
+
+            // Horizontal push-stack overlays for in-session tools (replaces .fullScreenCover so
+            // right-swipe back slides horizontally with zero conflicting top-to-bottom UIKit drop).
+            if store.showFileTransferModal {
+                IOSLightFileTransferSheet(
+                    deviceName: targetName,
+                    hubWsUrl: hubWsUrl,
+                    targetId: targetId,
+                    forceRelay: store.forceRelayBoost,
+                    bridge: bridge,
+                    onDismiss: {
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                            store.showFileTransferModal = false
+                        }
+                    }
+                )
+                .edgeSwipeBack { store.showFileTransferModal = false }
+                .transition(.move(edge: .trailing))
+                .zIndex(95)
+            }
+
+            if store.showTerminalModal {
+                IOSRemoteTerminalSheet(
+                    hubWsUrl: hubWsUrl,
+                    targetId: targetId,
+                    forceRelay: store.forceRelayBoost,
+                    bridge: bridge,
+                    onDismiss: {
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                            store.showTerminalModal = false
+                        }
+                    }
+                )
+                .edgeSwipeBack {
+                    bridge.closePty()
+                    store.showTerminalModal = false
+                }
+                .transition(.move(edge: .trailing))
+                .zIndex(96)
+            }
+
+            if store.showPortForwardModal {
+                IOSPortForwardSheet(
+                    hubWsUrl: hubWsUrl,
+                    targetId: targetId,
+                    forceRelay: store.forceRelayBoost,
+                    bridge: bridge,
+                    onDismiss: {
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                            store.showPortForwardModal = false
+                        }
+                    }
+                )
+                .edgeSwipeBack { store.showPortForwardModal = false }
+                .transition(.move(edge: .trailing))
+                .zIndex(97)
+            }
         }
         .alert("需要远程协助验证码", isPresented: $bridge.authChallengeRequired) {
             TextField("输入被控电脑 6 位验证码", text: $assistCodeDraft)
@@ -1265,40 +1330,10 @@ struct IOSRemoteWorkspaceShell: View {
         } message: {
             Text(bridge.authRejectedMessage ?? "被控电脑已开启协助验证码保护，请输入验证码完成加密鉴权。")
         }
-        .fullScreenCover(isPresented: $store.showFileTransferModal) {
-            IOSLightFileTransferSheet(
-                deviceName: targetName,
-                hubWsUrl: hubWsUrl,
-                targetId: targetId,
-                forceRelay: store.forceRelayBoost,
-                bridge: bridge,
-                onDismiss: { store.showFileTransferModal = false }
-            )
-            .edgeSwipeBack { store.showFileTransferModal = false }
-        }
-        .fullScreenCover(isPresented: $store.showTerminalModal) {
-            IOSRemoteTerminalSheet(
-                hubWsUrl: hubWsUrl,
-                targetId: targetId,
-                forceRelay: store.forceRelayBoost,
-                bridge: bridge,
-                onDismiss: { store.showTerminalModal = false }
-            )
-            .edgeSwipeBack { store.showTerminalModal = false }
-        }
-        .fullScreenCover(isPresented: $store.showPortForwardModal) {
-            IOSPortForwardSheet(
-                hubWsUrl: hubWsUrl,
-                targetId: targetId,
-                forceRelay: store.forceRelayBoost,
-                bridge: bridge,
-                onDismiss: { store.showPortForwardModal = false }
-            )
-            .edgeSwipeBack { store.showPortForwardModal = false }
-        }
         // Strictly NEVER attach `.edgeSwipeBack` onto IOSRemoteWorkspaceShell (it hijacks the entire
-        // 24pt leading edge of the remote canvas!). Defer iOS system edge gestures during remote control.
+        // 24pt leading edge of the remote canvas!). Defer iOS system edge gestures & dim Home Indicator.
         .defersSystemGestures(on: .all)
+        .persistentSystemOverlays(.hidden)
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
             guard let endFrame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
             let screenH = UIScreen.main.bounds.height
@@ -1517,7 +1552,7 @@ struct IOSRemoteWorkspaceShell: View {
                             let vx = CGFloat(viewNormX) * bw
                             let vy = CGFloat(viewNormY) * bh
                             let unzoomedX = (vx - bw * 0.5 - panOffset.x) / max(1.0, zoomScale) + bw * 0.5
-                            let unzoomedY = (vy - bh * 0.5 - panOffset.y) / max(1.0, zoomScale) + bh * 0.5
+                            let unzoomedY = (vy - bh * 0.5 - (panOffset.y + keyboardPanY)) / max(1.0, zoomScale) + bh * 0.5
                             let aspect = max(0.3, min(4.0, effectiveAspect))
                             let vidW = (bw / bh > aspect) ? bh * aspect : bw
                             let vidH = (bw / bh > aspect) ? bh : bw / aspect
@@ -1549,7 +1584,7 @@ struct IOSRemoteWorkspaceShell: View {
                             let baseY = vy0 + norm.y * vidH
                             return CGPoint(
                                 x: (baseX - bw * 0.5) * z + bw * 0.5 + panOffset.x,
-                                y: (baseY - bh * 0.5) * z + bh * 0.5 + panOffset.y
+                                y: (baseY - bh * 0.5) * z + bh * 0.5 + panOffset.y + keyboardPanY
                             )
                         }
                         let strokeColor = Color(red: 1.0, green: 0.23, blue: 0.36)
@@ -1573,7 +1608,7 @@ struct IOSRemoteWorkspaceShell: View {
                                 let bh = max(1, geo.size.height)
                                 let z = max(1.0, zoomScale)
                                 let unzoomedX = (value.location.x - bw * 0.5 - panOffset.x) / z + bw * 0.5
-                                let unzoomedY = (value.location.y - bh * 0.5 - panOffset.y) / z + bh * 0.5
+                                let unzoomedY = (value.location.y - bh * 0.5 - (panOffset.y + keyboardPanY)) / z + bh * 0.5
                                 let aspect = max(0.3, min(4.0, effectiveAspect))
                                 let vidW = (bw / bh > aspect) ? bh * aspect : bw
                                 let vidH = (bw / bh > aspect) ? bh : bw / aspect

@@ -54,6 +54,7 @@ struct RemoteDesktopView: View {
     @State private var nudgingDeviceId: String? = nil
     @State private var pendingPowerDevice: AccountDevice? = nil
     @State private var pendingPowerAction: String = "shutdown"
+    @State private var pendingLaunchAppTarget: String? = nil
     @State private var boundSessionKey: String = ""
     @State private var recentlyRemovedDeviceIds: [String: Date] = [:]
     @State private var detailPopProgress: CGFloat = 0
@@ -87,7 +88,7 @@ struct RemoteDesktopView: View {
                     },
                     onExit: { exitRemoteSession() }
                 )
-                .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                .transition(.opacity.combined(with: .scale(scale: 0.94)))
             } else if authToken.isEmpty {
                 IOSLoginView(
                     hubHttp: $hubHttp,
@@ -145,13 +146,14 @@ struct RemoteDesktopView: View {
                                     detailPopProgress = 0
                                 }
                             },
-                            onEnterDesktop: { viewOnly, muteOverride, relayOverride in
+                            onEnterDesktop: { viewOnly, muteOverride, relayOverride, launchAppTarget in
                                 startRemoteSession(
                                     targetId: dev.device_id,
                                     title: dev.displayLabel,
                                     viewOnly: viewOnly,
                                     muteOverride: muteOverride,
-                                    forceRelayOverride: relayOverride
+                                    forceRelayOverride: relayOverride,
+                                    launchAppTarget: launchAppTarget
                                 )
                             },
                             onToggleFavorite: {
@@ -198,9 +200,12 @@ struct RemoteDesktopView: View {
                             },
                             onToast: { msg in
                                 switch msg {
-                                case "ACTION_FILES": detailFileTarget = dev
-                                case "ACTION_TERMINAL": detailTerminalTarget = dev
-                                case "ACTION_MORE_TOOLS": detailMoreToolsTarget = dev
+                                case "ACTION_FILES":
+                                    withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) { detailFileTarget = dev }
+                                case "ACTION_TERMINAL":
+                                    withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) { detailTerminalTarget = dev }
+                                case "ACTION_MORE_TOOLS":
+                                    withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) { detailMoreToolsTarget = dev }
                                 default: showToast(msg)
                                 }
                             }
@@ -212,67 +217,6 @@ struct RemoteDesktopView: View {
                         ) {
                             selectedDevice = nil
                             detailPopProgress = 0
-                        }
-                        .fullScreenCover(item: $detailFileTarget) { ftDev in
-                            IOSLightFileTransferSheet(
-                                deviceName: ftDev.displayLabel,
-                                hubWsUrl: HubAccountClient.httpToWs(hubHttp),
-                                targetId: ftDev.device_id,
-                                forceRelay: allowPureRelay ? forceRelay : false,
-                                bridge: bridge,
-                                onDismiss: { detailFileTarget = nil }
-                            )
-                            .edgeSwipeBack { detailFileTarget = nil }
-                        }
-                        .fullScreenCover(item: $detailTerminalTarget) { tDev in
-                            IOSRemoteTerminalSheet(
-                                hubWsUrl: HubAccountClient.httpToWs(hubHttp),
-                                targetId: tDev.device_id,
-                                forceRelay: allowPureRelay ? forceRelay : false,
-                                bridge: bridge,
-                                onDismiss: { detailTerminalTarget = nil }
-                            )
-                            .edgeSwipeBack { detailTerminalTarget = nil }
-                        }
-                        .fullScreenCover(item: $detailMoreToolsTarget) { mDev in
-                            IOSLightMoreToolsSheet(
-                                online: mDev.online,
-                                toolOrder: $remoteStore.toolOrder,
-                                onAction: { key in
-                                    detailMoreToolsTarget = nil
-                                    switch key {
-                                    case "files": detailFileTarget = mDev
-                                    case "viewOnly":
-                                        if mDev.online { startRemoteSession(targetId: mDev.device_id, title: mDev.displayLabel, viewOnly: true) }
-                                        else { showToast("设备当前离线") }
-                                    case "terminal": detailTerminalTarget = mDev
-                                    case "wol": showToast("请在电脑端绑定 MAC 后发送 WoL 魔术包")
-                                    case "reboot":
-                                        if !mDev.online {
-                                            showToast("设备当前离线，无法执行重启")
-                                        } else {
-                                            pendingPowerAction = "reboot"
-                                            pendingPowerDevice = mDev
-                                        }
-                                    case "shutdown":
-                                        if !mDev.online {
-                                            showToast("设备当前离线，无法执行关机")
-                                        } else {
-                                            pendingPowerAction = "shutdown"
-                                            pendingPowerDevice = mDev
-                                        }
-                                    default: break
-                                    }
-                                },
-                                onDismiss: {
-                                    remoteStore.persist()
-                                    detailMoreToolsTarget = nil
-                                }
-                            )
-                            .edgeSwipeBack {
-                                remoteStore.persist()
-                                detailMoreToolsTarget = nil
-                            }
                         }
                         .alert(
                             pendingPowerAction == "reboot" ? "确认远程重启" : "确认远程关机",
@@ -293,6 +237,95 @@ struct RemoteDesktopView: View {
                         }
                         .transition(.move(edge: .trailing))
                         .zIndex(2)
+                    }
+
+                    // Horizontal push-stack overlays for Device Detail tools (replaces .fullScreenCover so
+                    // right-swipe back slides horizontally with zero conflicting top-to-bottom UIKit drop).
+                    if let ftDev = detailFileTarget {
+                        IOSLightFileTransferSheet(
+                            deviceName: ftDev.displayLabel,
+                            hubWsUrl: HubAccountClient.httpToWs(hubHttp),
+                            targetId: ftDev.device_id,
+                            forceRelay: allowPureRelay ? forceRelay : false,
+                            bridge: bridge,
+                            onDismiss: {
+                                withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                                    detailFileTarget = nil
+                                }
+                            }
+                        )
+                        .edgeSwipeBack { detailFileTarget = nil }
+                        .transition(.move(edge: .trailing))
+                        .zIndex(2.5)
+                    }
+
+                    if let tDev = detailTerminalTarget {
+                        IOSRemoteTerminalSheet(
+                            hubWsUrl: HubAccountClient.httpToWs(hubHttp),
+                            targetId: tDev.device_id,
+                            forceRelay: allowPureRelay ? forceRelay : false,
+                            bridge: bridge,
+                            onDismiss: {
+                                withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                                    detailTerminalTarget = nil
+                                }
+                            }
+                        )
+                        .edgeSwipeBack {
+                            bridge.closePty()
+                            detailTerminalTarget = nil
+                        }
+                        .transition(.move(edge: .trailing))
+                        .zIndex(2.6)
+                    }
+
+                    if let mDev = detailMoreToolsTarget {
+                        IOSLightMoreToolsSheet(
+                            online: mDev.online,
+                            toolOrder: $remoteStore.toolOrder,
+                            onAction: { key in
+                                withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                                    detailMoreToolsTarget = nil
+                                }
+                                switch key {
+                                case "files":
+                                    withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) { detailFileTarget = mDev }
+                                case "viewOnly":
+                                    if mDev.online { startRemoteSession(targetId: mDev.device_id, title: mDev.displayLabel, viewOnly: true) }
+                                    else { showToast("设备当前离线") }
+                                case "terminal":
+                                    withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) { detailTerminalTarget = mDev }
+                                case "wol": showToast("请在电脑端绑定 MAC 后发送 WoL 魔术包")
+                                case "reboot":
+                                    if !mDev.online {
+                                        showToast("设备当前离线，无法执行重启")
+                                    } else {
+                                        pendingPowerAction = "reboot"
+                                        pendingPowerDevice = mDev
+                                    }
+                                case "shutdown":
+                                    if !mDev.online {
+                                        showToast("设备当前离线，无法执行关机")
+                                    } else {
+                                        pendingPowerAction = "shutdown"
+                                        pendingPowerDevice = mDev
+                                    }
+                                default: break
+                                }
+                            },
+                            onDismiss: {
+                                remoteStore.persist()
+                                withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                                    detailMoreToolsTarget = nil
+                                }
+                            }
+                        )
+                        .edgeSwipeBack {
+                            remoteStore.persist()
+                            detailMoreToolsTarget = nil
+                        }
+                        .transition(.move(edge: .trailing))
+                        .zIndex(2.7)
                     }
 
                     if let qr = pendingQrAuth {
@@ -352,7 +385,7 @@ struct RemoteDesktopView: View {
                             showQrScanner = false
                             detailPopProgress = 0
                         }
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .transition(.move(edge: .trailing))
                         .zIndex(4)
                     }
                 }
@@ -621,7 +654,8 @@ struct RemoteDesktopView: View {
         forceRelayOverride: Bool? = nil,
         relayAssistOverride: Bool? = nil,
         assistCode: String? = nil,
-        preserveAssistCode: Bool = false
+        preserveAssistCode: Bool = false,
+        launchAppTarget: String? = nil
     ) {
         let hub = hubHttp
         let tok = authToken
@@ -658,6 +692,9 @@ struct RemoteDesktopView: View {
             activeTargetId = targetId
             activeTargetName = title
             activeViewOnly = viewOnly
+            pendingLaunchAppTarget = launchAppTarget?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                ? launchAppTarget?.trimmingCharacters(in: .whitespacesAndNewlines)
+                : nil
             let muted = muteOverride ?? defaultMuted
             audioMuted = muted
             bridge.audioOutputMuted = muted
@@ -685,6 +722,23 @@ struct RemoteDesktopView: View {
             controlLeaseTask?.cancel()
             controlLeaseTask = Task {
                 var everConnected = false
+                // Fast-path launch-app delivery as soon as session connects (polls every 150ms for up to 12s)
+                if let appToLaunch = await MainActor.run(body: { pendingLaunchAppTarget }) {
+                    for _ in 0..<80 {
+                        guard !Task.isCancelled else { break }
+                        let ready = await MainActor.run { bridge.isConnected }
+                        if ready {
+                            await MainActor.run {
+                                if pendingLaunchAppTarget == appToLaunch {
+                                    pendingLaunchAppTarget = nil
+                                    bridge.sendHostCommand(action: Int32(QLINK_HOST_ACTION_LAUNCH_APP), enabled: true, arg: appToLaunch)
+                                }
+                            }
+                            break
+                        }
+                        try? await Task.sleep(nanoseconds: 150_000_000)
+                    }
+                }
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                     guard !Task.isCancelled, !tok.isEmpty, !ctrlId.isEmpty else { break }
@@ -743,16 +797,25 @@ struct RemoteDesktopView: View {
                 await refreshDevices(silent: true)
             }
         }
-        QlinkOrientationManager.setLandscape(false)
-        remoteStore.isLandscape = false
+        // Phase 1: Close overlays & dismiss remote view smoothly while keeping last video frame visible (zero black flash!).
+        remoteStore.showKeyboard = false
+        remoteStore.showDrawer = false
         remoteStore.controlNudgeBanner = nil
-        bridge.disconnect()
-        bridge.audioEngine.stop()
-        bridge.videoController.flush()
-        UIApplication.shared.isIdleTimerDisabled = false
         sessionRelayBoost = false
         remoteStore.forceRelayBoost = false
-        activeTargetId = nil
+        UIApplication.shared.isIdleTimerDisabled = false
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+            activeTargetId = nil
+        }
+        // Phase 2: Disconnect network & audio asynchronously off the UI transition frame.
+        bridge.disconnect()
+        bridge.audioEngine.stop()
+        // Phase 3: After scale-fade completes (260ms), flush display layer & unlock portrait cleanly.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) {
+            bridge.videoController.flush()
+            QlinkOrientationManager.setLandscape(false)
+            remoteStore.isLandscape = false
+        }
     }
 
     private func handleQrDetected(_ raw: String) {
@@ -1012,6 +1075,7 @@ private struct IOSLoginView: View {
     @State private var busy = false
     @State private var countdown = 0
     @State private var sentHint: String?
+    @State private var activeLegalDoc: IOSLegalDocKind? = nil
 
     private func validateEmailOnly(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1215,29 +1279,40 @@ private struct IOSLoginView: View {
 
                 // Bottom Anchored Agreement Bar (Image 6)
                 if !resetMode {
-                    Button {
-                        agreed.toggle()
-                    } label: {
-                        HStack(spacing: 7) {
-                            Image(systemName: agreed ? "checkmark.square.fill" : "square")
-                                .font(.system(size: 16))
-                                .foregroundStyle(agreed ? qBrandBlue : qTextSecondary.opacity(0.7))
-                            (
-                                Text("同意 ")
-                                    .foregroundColor(qTextSecondary)
-                                + Text("《用户协议》")
-                                    .foregroundColor(qBrandBlue)
-                                + Text(" 与 ")
-                                    .foregroundColor(qTextSecondary)
-                                + Text("《隐私政策》")
-                                    .foregroundColor(qBrandBlue)
-                            )
-                            .font(.system(size: 13))
+                    HStack(spacing: 6) {
+                        Button {
+                            agreed.toggle()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: agreed ? "checkmark.square.fill" : "square")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(agreed ? qBrandBlue : qTextSecondary.opacity(0.7))
+                                Text("同意")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(qTextSecondary)
+                            }
                         }
-                        .padding(.vertical, 16)
+                        .buttonStyle(.plain)
+                        Button("《用户协议》") { activeLegalDoc = .terms }
+                            .font(.system(size: 13))
+                            .foregroundStyle(qBrandBlue)
+                            .buttonStyle(.plain)
+                        Text("与")
+                            .font(.system(size: 13))
+                            .foregroundStyle(qTextSecondary)
+                        Button("《隐私政策》") { activeLegalDoc = .privacy }
+                            .font(.system(size: 13))
+                            .foregroundStyle(qBrandBlue)
+                            .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
+                    .padding(.vertical, 16)
                 }
+            }
+        }
+        .sheet(item: $activeLegalDoc) { kind in
+            IOSLegalDocumentSheet(kind: kind) {
+                agreed = true
+                activeLegalDoc = nil
             }
         }
         .task(id: countdown) {
@@ -1700,7 +1775,7 @@ private struct IOSDeviceDetailView: View {
     var isNudging: Bool = false
     var onNudge: (() -> Void)? = nil
     let onBack: () -> Void
-    let onEnterDesktop: (_ viewOnly: Bool, _ muteOverride: Bool?, _ relayOverride: Bool?) -> Void
+    let onEnterDesktop: (_ viewOnly: Bool, _ muteOverride: Bool?, _ relayOverride: Bool?, _ launchAppTarget: String?) -> Void
     let onToggleFavorite: () -> Void
     let onRename: (String) -> Void
     let onRemove: () async -> String?
@@ -1807,7 +1882,7 @@ private struct IOSDeviceDetailView: View {
                             if busyByOther {
                                 onToast("该设备正在被「\(device.controllerDisplayName)」控制中，可点击提醒对方")
                             } else if device.online {
-                                onEnterDesktop(false, nil, nil)
+                                onEnterDesktop(false, nil, nil, nil)
                             } else {
                                 onToast("设备当前离线，请确认电脑端 Qlink 正在运行")
                             }
@@ -1848,7 +1923,7 @@ private struct IOSDeviceDetailView: View {
                                 }
                             } else {
                                 Button {
-                                    if device.online { onEnterDesktop(false, nil, nil) }
+                                    if device.online { onEnterDesktop(false, nil, nil, nil) }
                                     else { onToast("设备当前离线，请确认电脑端 Qlink 正在运行") }
                                 } label: {
                                     HStack(spacing: 5) {
@@ -1897,7 +1972,7 @@ private struct IOSDeviceDetailView: View {
                             if busyByOther {
                                 onToast("该设备正在被「\(device.controllerDisplayName)」控制中，可点击提醒对方")
                             } else if device.online {
-                                onEnterDesktop(true, nil, nil)
+                                onEnterDesktop(true, nil, nil, nil)
                             } else {
                                 onToast("设备当前离线")
                             }
@@ -1968,8 +2043,7 @@ private struct IOSDeviceDetailView: View {
                         ForEach(savedApps) { app in
                             Button {
                                 if device.online {
-                                    onEnterDesktop(false, nil, nil)
-                                    onToast("正在进入桌面并启动 \(app.name)")
+                                    onEnterDesktop(false, nil, nil, app.target)
                                 } else {
                                     onToast("设备当前离线")
                                 }
@@ -2075,7 +2149,7 @@ private struct IOSDeviceDetailView: View {
                 },
                 onForceRelayConnect: {
                     showMoreSheet = false
-                    onEnterDesktop(false, nil, true)
+                    onEnterDesktop(false, nil, true, nil)
                 },
                 onRemove: {
                     let err = await onRemove()
@@ -2858,6 +2932,7 @@ private struct IOSProfileTab: View {
     @State private var avatarDraft = ""
     @State private var cacheSizeText = "计算中..."
     @State private var showLogoutConfirm = false
+    @State private var aboutLegalDoc: IOSLegalDocKind? = nil
     @AppStorage("qlink.fps") private var prefTargetFps = 60
     @AppStorage("qlink.quality.preset") private var prefQualityPreset = 0
     @AppStorage("qlink.truecolor") private var prefTrueColor = false
@@ -3882,7 +3957,60 @@ private struct IOSProfileTab: View {
                                     .padding(.vertical, 7)
                                     .background(qBrandBlue, in: Capsule())
                                 }
+
+                                Divider()
+
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("协议与隐私保护")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(qTextPrimary)
+                                        Text("官方网站 qlinkapp.top · 联系 3347567186@qq.com")
+                                            .font(.caption)
+                                            .foregroundStyle(qTextSecondary)
+                                    }
+                                    Spacer()
+                                    Button("用户协议") { aboutLegalDoc = .terms }
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(qBrandBlue)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(qBrandBlueSoft, in: Capsule())
+                                    Button("隐私政策") { aboutLegalDoc = .privacy }
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(qBrandBlue)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(qBrandBlueSoft, in: Capsule())
+                                }
+
+                                Divider()
+
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("互联网信息服务 ICP 备案")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(qTextPrimary)
+                                        Text(IOSLegalDocs.icpDisplayText)
+                                            .font(.caption)
+                                            .foregroundStyle(qTextSecondary)
+                                    }
+                                    Spacer()
+                                    Button("工信部查询") {
+                                        if let url = URL(string: "https://beian.miit.gov.cn/") {
+                                            UIApplication.shared.open(url)
+                                        }
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(qBrandBlue)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(qBrandBlueSoft, in: Capsule())
+                                }
                             }
+                        }
+                        .sheet(item: $aboutLegalDoc) { kind in
+                            IOSLegalDocumentSheet(kind: kind) { aboutLegalDoc = nil }
                         }
                     }
                 }
@@ -4074,5 +4202,89 @@ private struct IOSLiquidGlassTabBar: View {
         }
         .frame(height: 62)
         .liquidGlassCapsule()
+    }
+}
+
+private enum IOSLegalDocKind: String, Identifiable {
+    case terms
+    case privacy
+    var id: String { rawValue }
+}
+
+private enum IOSLegalDocs {
+    // 备案已通过省通管局审核（订单号 2030894898639）；填入正式备案号即可直接展示
+    static let icpNumber: String = ""
+    static var icpDisplayText: String {
+        icpNumber.isEmpty ? "已通过省通管局备案审核（待填入正式备案号）" : icpNumber
+    }
+
+    static let termsSections: [(String, String)] = [
+        ("一、协议主体与适用范围", "本协议是您与轻连 Qlink 运营主体（蔡兴伟，邮箱：3347567186@qq.com，官网：https://qlinkapp.top）之间就下载、注册、登录及使用轻连 Qlink 软件及相关云信令服务订立的有效协议。勾选同意或使用本服务即视为您接受本协议及《隐私保护政策》。"),
+        ("二、账号安全与设备密钥管理", "请使用有效邮箱注册并妥善保管账号密码、验证码、协助码及本地设备密钥。每台设备本地独立生成 Ed25519 非对称密钥对（私钥绝不上传），用于双向身份认证与防冒充校验。"),
+        ("三、服务内容与分布式基础设施", "本服务提供跨平台低延迟远程桌面音视频传输、键鼠触控输入、文件传输、远程 ConPTY 终端与端口转发。中国内地核心节点仅用于公网打洞（STUN）、账号数据境内安全存储与轻量信令桥接；复杂网络优先桥接 Cloudflare 边缘密文中继；安装包与更新通过 GitHub Releases 及边缘镜像分发。"),
+        ("四、合法授权红线与合规义务", "您承诺仅在本人拥有合法所有权或已获得设备合法使用人明确授权的设备上启用被控与发起远程控制。严禁用于未经授权的系统入侵、信息窃取、恶意程序传播或违反《网络安全法》《数据安全法》《个人信息保护法》的行为。"),
+        ("五、端到端加密与操作风险提示", "远程会话采用 TLS 1.3 + Ed25519 端到端加密，服务器不解密、不录制、不留存任何屏幕画面、音频或剪贴板明文。执行远程关机、重启、终端命令前请确认远端重要文件已保存。"),
+        ("六、开源声明、注销与争议管辖", "本软件核心代码遵循 MIT 开源协议。您可随时解绑设备或致信 3347567186@qq.com 申请彻底注销账号（15 个工作日内完成）。本协议适用中华人民共和国法律。"),
+    ]
+
+    static let privacySections: [(String, String)] = [
+        ("一、信息收集最小化清单", "1. 账号鉴权：仅收集电子邮箱及单向加盐哈希后的密码摘要（不存明文密码）。\n2. 设备与打洞元数据：仅同步设备唯一 ID、Ed25519 公钥指纹、设备备注、系统基础参数及临时打洞候选地址（断开即从内存销毁）。\n3. 零画面留存承诺：屏幕视频、系统音频、麦克风语音、剪贴板、文件与终端内容均端到端加密直传或密文中转，服务器绝不留存明文。\n4. 诊断日志纯本地化：脱敏诊断日志仅存本地，绝不后台静默上传。"),
+        ("二、iOS 系统权限调用说明", "• 本地网络权限：用于局域网毫秒级直连发现与打洞。\n• 相机权限：仅点击扫码登录/连接时申请。\n• 麦克风权限：仅主动开启远程麦克风传声时申请。\n• 文件/照片访问：仅用于主动文件传输与导出诊断包。上述权限均按需申请且可随时在系统设置中关闭。"),
+        ("三、第三方基础设施（零广告追踪 SDK）", "• 阿里云（中国内地节点）：STUN 公网打洞、账号数据境内存储与信令桥接。\n• Cloudflare 边缘网络：无状态密文中继与更新分发加速，无法解密会话密文。\n• GitHub Releases：托管开源代码与各平台正式安装包。"),
+        ("四、存储安全、法定权利与联系我们", "账号数据存储于中国境内；iOS 本地令牌采用系统 Keychain 安全存储。依据《个人信息保护法》，您享有查询、更正、解绑、导出及彻底注销账号权利。隐私咨询或注销申请请联系：3347567186@qq.com（蔡兴伟），15 个工作日内办结。未满 18 周岁请在监护人同意与指导下使用。"),
+    ]
+}
+
+private struct IOSLegalDocumentSheet: View {
+    let kind: IOSLegalDocKind
+    let onClose: () -> Void
+    @State private var current: IOSLegalDocKind
+
+    init(kind: IOSLegalDocKind, onClose: @escaping () -> Void) {
+        self.kind = kind
+        self.onClose = onClose
+        _current = State(initialValue: kind)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("生效日期：2026 年 12 月 9 日 · 运营主体：蔡兴伟（轻连 Qlink）")
+                        .font(.caption)
+                        .foregroundStyle(qTextSecondary)
+                    ForEach(current == .terms ? IOSLegalDocs.termsSections : IOSLegalDocs.privacySections, id: \.0) { item in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(item.0)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(qTextPrimary)
+                            Text(item.1)
+                                .font(.footnote)
+                                .foregroundStyle(qTextSecondary)
+                                .lineSpacing(4)
+                        }
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    }
+                }
+                .padding(16)
+            }
+            .background(qBgCanvas.ignoresSafeArea())
+            .navigationTitle(current == .terms ? "轻连 Qlink 用户服务协议" : "轻连 Qlink 隐私保护政策")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(current == .terms ? "查看隐私政策" : "查看用户协议") {
+                        current = current == .terms ? .privacy : .terms
+                    }
+                    .font(.footnote)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成", action: onClose)
+                        .font(.footnote.weight(.semibold))
+                }
+            }
+        }
     }
 }

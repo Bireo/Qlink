@@ -109,8 +109,18 @@ class QlinkNative(identityPath: String?) {
         runCatching { nativeCreate(identityPath) }.getOrDefault(0L)
     } else 0L
     private var cbCtx: Long = 0L
+    private var eventCtx: Long = 0L
 
     fun isReady(): Boolean = nativeLoaded && handle != 0L
+
+    fun setEventListener(listener: QlinkListener) {
+        if (!isReady()) return
+        if (eventCtx != 0L) {
+            runCatching { nativeClearEventListener(handle, eventCtx) }
+            eventCtx = 0L
+        }
+        eventCtx = runCatching { nativeSetEventListener(handle, listener) }.getOrDefault(0L)
+    }
 
     fun deviceId(): String = if (isReady()) runCatching { nativeDeviceId(handle) }.getOrDefault("") else ""
 
@@ -318,6 +328,10 @@ class QlinkNative(identityPath: String?) {
 
     fun destroy() {
         disconnect()
+        if (isReady() && eventCtx != 0L) {
+            runCatching { nativeClearEventListener(handle, eventCtx) }
+            eventCtx = 0L
+        }
         if (isReady()) {
             runCatching { nativeDestroy(handle) }
             handle = 0L
@@ -325,6 +339,8 @@ class QlinkNative(identityPath: String?) {
     }
 
     private external fun nativeCreate(idPath: String?): Long
+    private external fun nativeSetEventListener(handle: Long, listener: QlinkListener): Long
+    private external fun nativeClearEventListener(handle: Long, evtCtx: Long)
     private external fun nativeDeviceId(handle: Long): String
     private external fun nativeSetAssistCode(handle: Long, code: String?)
     private external fun nativeSetAllowPureRelay(handle: Long, allow: Boolean)

@@ -481,16 +481,27 @@ export async function hubLatestUpdate(hubHttp: string): Promise<UpdateManifest> 
   }
   const isDev = Boolean(ch?.is_dev || isDevChannelSync());
   const endpoint = isDev ? "/api/update/dev" : "/api/update/latest";
-  try {
-    const res = await fetch(`${base}${endpoint}`, { method: "GET" });
-    if (res.ok) {
-      const data = (await res.json()) as UpdateManifest;
-      if (data && typeof data.version === "string" && data.version.trim()) {
-        return data;
+  // Production OTA pulls directly from GitHub Releases -> Cloudflare edge -> Hub lightweight JSON,
+  // avoiding heavy installer/manifest egress on Aliyun ECS.
+  const manifestCandidates = isDev
+    ? [`${base}${endpoint}`]
+    : [
+        "https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json",
+        "https://typeflow.l.cd/api/qlink/update/latest",
+        `${base}${endpoint}`,
+      ];
+  for (const candidateUrl of manifestCandidates) {
+    try {
+      const res = await fetch(candidateUrl, { method: "GET", cache: "no-store" });
+      if (res.ok) {
+        const data = (await res.json()) as UpdateManifest;
+        if (data && typeof data.version === "string" && data.version.trim()) {
+          return data;
+        }
       }
+    } catch {
+      // Try next mirror
     }
-  } catch {
-    // Fallback to /health below (prod only)
   }
   if (isDev) {
     return { version: "", notes: "当前无 Dev 通道新版本", mandatory: false };
@@ -503,7 +514,7 @@ export async function hubLatestUpdate(hubHttp: string): Promise<UpdateManifest> 
     mandatory: false,
     windows: ver
       ? {
-          url: `${base}/downloads/Qlink_${ver}_x64-setup.exe`,
+          url: `https://github.com/Bireo/Qlink/releases/download/v${ver}/Qlink_${ver}_x64-setup.exe`,
           sha256: "",
           size: 0,
         }

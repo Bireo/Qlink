@@ -1629,6 +1629,17 @@ impl ViewerSession {
                                 })
                                 .await;
                             path_epoch_prom.fetch_add(1, Ordering::AcqRel);
+                            // Request a clean IDR right after path promotion so any in-flight shards
+                            // lost during Relay -> P2P handoff never leave Viewer stuck at 0 FPS.
+                            let _ = prom_ctrl_tx
+                                .send(ControlMessage {
+                                    seq: 0,
+                                    ts_ms: now_ms(),
+                                    payload: Some(ControlPayload::RequestIdr(RequestIdr {
+                                        last_received_frame_id: 0,
+                                    })),
+                                })
+                                .await;
                             tracing::info!(
                                 epoch,
                                 round_id,
@@ -1736,6 +1747,17 @@ impl ViewerSession {
                                                 network_changed: true,
                                             },
                                         )),
+                                    })
+                                    .await;
+                                // Immediately request a fresh IDR after Wi-Fi <-> 5G interface switch
+                                // so video resumes cleanly without waiting for a manual quality toggle.
+                                let _ = dn_ctrl_tx
+                                    .send(ControlMessage {
+                                        seq: 0,
+                                        ts_ms: now_ms(),
+                                        payload: Some(ControlPayload::RequestIdr(RequestIdr {
+                                            last_received_frame_id: 0,
+                                        })),
                                     })
                                     .await;
                             }

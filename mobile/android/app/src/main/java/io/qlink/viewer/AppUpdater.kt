@@ -142,22 +142,34 @@ object AppUpdater {
             trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
             trimmed.startsWith("/") -> "$base$trimmed"
             trimmed.isNotEmpty() -> "$base/$trimmed"
-            else -> "$base/downloads/Qlink-Android-$version.apk"
+            else -> "https://github.com/Bireo/Qlink/releases/download/v$version/Qlink-Android-$version.apk"
         }
     }
 
     suspend fun fetchLatestUpdate(hubHttp: String): UpdateManifest = withContext(Dispatchers.IO) {
         val base = HubAccountClient.normalizeHttp(hubHttp)
         val endpoint = if (BuildConfig.IS_DEV_CHANNEL) "/api/update/dev" else "/api/update/latest"
-        // Primary: /api/update/dev (dev channel) or /api/update/latest (prod channel)
-        runCatching {
-            val text = httpGetText("$base$endpoint")
-            parseManifestJson(text, base)?.let { return@withContext it }
+        // Production OTA pulls from GitHub Releases -> Cloudflare edge -> Hub lightweight JSON
+        // so installer & update distribution consumes zero Aliyun ECS bandwidth.
+        val candidates = if (BuildConfig.IS_DEV_CHANNEL) {
+            listOf("$base$endpoint")
+        } else {
+            listOf(
+                "https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json",
+                "https://typeflow.l.cd/api/qlink/update/latest",
+                "$base$endpoint",
+            )
+        }
+        for (candidate in candidates) {
+            runCatching {
+                val text = httpGetText(candidate)
+                parseManifestJson(text, base)?.let { return@withContext it }
+            }
         }
         if (BuildConfig.IS_DEV_CHANNEL) {
             return@withContext UpdateManifest(version = "", notes = "当前无 Dev 通道新版本", mandatory = false, android = null)
         }
-        // Fallback (prod only): /health -> latest_client_version
+        // Fallback (prod only): /health -> latest_client_version (download from GitHub Releases)
         val healthText = httpGetText("$base/health")
         val hObj = JSONObject(healthText)
         val ver = hObj.optString("latest_client_version", "").trim()
@@ -169,7 +181,7 @@ object AppUpdater {
             notes = "性能优化与稳定性提升",
             mandatory = false,
             android = UpdatePlatformAsset(
-                url = "$base/downloads/Qlink-Android-$ver.apk",
+                url = "https://github.com/Bireo/Qlink/releases/download/v$ver/Qlink-Android-$ver.apk",
                 sha256 = "",
                 size = 0L,
             ),

@@ -15,21 +15,116 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Feature switch `QLINK_S6_HUB_ASYNC_STORE` (default ON; set `=0` to revert to legacy inline sync flush).
+pub fn async_store_enabled() -> bool {
+    std::env::var("QLINK_S6_HUB_ASYNC_STORE")
+        .map(|v| {
+            let t = v.trim();
+            t != "0" && !t.eq_ignore_ascii_case("false")
+        })
+        .unwrap_or(true)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct DeviceStaticAssets {
+    #[serde(default)]
+    device_id: String,
+    #[serde(default)]
+    wallpaper_b64: String,
+    #[serde(default)]
+    app_icons: HashMap<String, String>,
+}
+
+fn app_icon_key(app: &InstalledAppInfo) -> String {
+    format!("{}\0{}", app.name, app.target)
+}
+
+fn strip_device_assets(dev: &mut BoundDevice) -> Option<DeviceStaticAssets> {
+    let wallpaper = std::mem::take(&mut dev.wallpaper_b64);
+    let mut app_icons = HashMap::new();
+    for app in &mut dev.installed_apps {
+        if !app.icon.is_empty() {
+            app_icons.insert(app_icon_key(app), std::mem::take(&mut app.icon));
+        }
+    }
+    if wallpaper.is_empty() && app_icons.is_empty() {
+        None
+    } else {
+        Some(DeviceStaticAssets {
+            device_id: dev.device_id.clone(),
+            wallpaper_b64: wallpaper,
+            app_icons,
+        })
+    }
+}
+
+fn hydrate_device(dev: &mut BoundDevice, assets: &HashMap<String, DeviceStaticAssets>) {
+    if let Some(a) = assets.get(&dev.device_id) {
+        if !a.wallpaper_b64.is_empty() {
+            dev.wallpaper_b64 = a.wallpaper_b64.clone();
+        }
+        if !a.app_icons.is_empty() {
+            for app in &mut dev.installed_apps {
+                if app.icon.is_empty() {
+                    if let Some(ic) = a.app_icons.get(&app_icon_key(app)) {
+                        app.icon = ic.clone();
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn assets_dir_for(store_path: &Path) -> PathBuf {
+    let parent = store_path.parent().unwrap_or_else(|| Path::new("."));
+    parent.join("device_assets")
+}
+
+fn asset_file_for(store_path: &Path, device_id: &str) -> PathBuf {
+    let hash = blake3::hash(device_id.as_bytes()).to_hex();
+    assets_dir_for(store_path).join(format!("{hash}.json"))
+}
+
+fn flush_core_state(
+    path: &Path,
+    state: &RwLock<PersistedState>,
+    flush_lock: &Mutex<()>,
+    compact: bool,
+) -> Result<()> {
+    let _flush_guard = flush_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let bytes = {
+        let guard = state.read().unwrap_or_else(|e| e.into_inner());
+        if compact {
+            serde_json::to_vec(&*guard)?
+        } else {
+            serde_json::to_string_pretty(&*guard)?.into_bytes()
+        }
+    };
+    atomic_write_mode(path, &bytes, true)
+}
 
 const HASH_ROUNDS: usize = 10_000;
 const TOKEN_TTL_SECS: u64 = 30 * 24 * 3600; // 30-day persistent access token (rotatable via /api/auth/refresh, revocable per sid)
 const MAX_LOGIN_FAILURES: u32 = 5;
 const ACCOUNT_LOCKOUT_SECS: u64 = 15 * 60;
 
-/// Admin identity: honors `QLINK_ADMIN_EMAILS` (comma-separated list) and defaults to
-/// the designated administrator `3347567186@qq.com` when the env var is not configured.
+/// Admin identity: strictly driven by `QLINK_ADMIN_EMAILS` (comma-separated list).
+/// Never falls back to a hardcoded email (`SEC-04`).
 pub fn is_admin_identity(username: &str, email: &str) -> bool {
-    let raw = std::env::var("QLINK_ADMIN_EMAILS")
+    let Some(raw) = std::env::var("QLINK_ADMIN_EMAILS")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "3347567186@qq.com".to_string());
+    else {
+        return false;
+    };
     let u = username.trim();
     let e = email.trim();
     raw.split(',')
@@ -109,7 +204,11 @@ struct AccountRecord {
     #[serde(default)]
     totp_secret_b32: Option<String>,
     #[serde(default)]
+    pending_totp_secret_b32: Option<String>,
+    #[serde(default)]
     totp_enabled: bool,
+    #[serde(default)]
+    last_totp_step: Option<u64>,
     #[serde(default)]
     active_sessions: Vec<AccountSessionInfo>,
     #[serde(default)]
@@ -128,7 +227,7 @@ impl AccountRecord {
         } else {
             self.email.clone()
         };
-        let is_admin = is_admin_identity(&self.username, &resolved_email);
+        let is_admin = self.email_verified && is_admin_identity(&self.username, &resolved_email);
         AccountPublic {
             id: self.id.clone(),
             username: self.username.clone(),
@@ -200,15 +299,58 @@ struct LoginFailureState {
     locked_until_secs: u64,
 }
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
 pub struct AccountStore {
     path: Option<PathBuf>,
-    state: RwLock<PersistedState>,
+    state: Arc<RwLock<PersistedState>>,
+    /// Stage 6 (QLK-047): Static heavy blobs (wallpapers + app icons) split out of `accounts.json`
+    /// into per-device sidecar files so core state stays <300KB even at 500+ bound devices.
+    assets: RwLock<HashMap<String, DeviceStaticAssets>>,
+    async_mode: bool,
+    /// M-04: Lock-free cache read on UDP/WS relay hot paths (zero RwLock contention).
+    allow_pure_relay_cached: AtomicBool,
+    /// M-03: Serializes disk serialization + atomic_write so concurrent mutations never race on `.tmp`.
+    flush_lock: Arc<Mutex<()>>,
+    flush_dirty: Arc<AtomicBool>,
+    flush_stop: Arc<AtomicBool>,
+    flush_wakeup: Arc<(Mutex<bool>, Condvar)>,
+    flusher_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     login_failures: Mutex<HashMap<String, LoginFailureState>>,
+}
+
+impl Drop for AccountStore {
+    fn drop(&mut self) {
+        self.flush_stop.store(true, Ordering::Release);
+        {
+            let (lock, cv) = &*self.flush_wakeup;
+            if let Ok(mut woken) = lock.lock() {
+                *woken = true;
+                cv.notify_all();
+            }
+        }
+        if let Some(handle) = self
+            .flusher_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+        if self.flush_dirty.swap(false, Ordering::AcqRel) {
+            if let Some(ref path) = self.path {
+                let _ = flush_core_state(path, &self.state, &self.flush_lock, self.async_mode);
+            }
+        }
+    }
 }
 
 impl AccountStore {
     pub fn open(path: Option<PathBuf>) -> Result<Self> {
-        let state = if let Some(ref p) = path {
+        let async_mode = async_store_enabled();
+        let mut assets_map: HashMap<String, DeviceStaticAssets> = HashMap::new();
+        let mut migrated_assets: Vec<DeviceStaticAssets> = Vec::new();
+        let mut state = if let Some(ref p) = path {
             if p.exists() {
                 let raw = std::fs::read_to_string(p)?;
                 serde_json::from_str::<PersistedState>(&raw)?
@@ -218,9 +360,113 @@ impl AccountStore {
         } else {
             Self::fresh_state()
         };
+
+        if async_mode {
+            if let Some(ref p) = path {
+                let adir = assets_dir_for(p);
+                if let Ok(entries) = std::fs::read_dir(&adir) {
+                    for ent in entries.flatten() {
+                        if ent.path().extension().and_then(|e| e.to_str()) == Some("json") {
+                            if let Ok(raw) = std::fs::read(ent.path()) {
+                                if let Ok(asset) = serde_json::from_slice::<DeviceStaticAssets>(&raw)
+                                {
+                                    if !asset.device_id.is_empty() {
+                                        assets_map.insert(asset.device_id.clone(), asset);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for dev in state.devices.values_mut() {
+                if let Some(extracted) = strip_device_assets(dev) {
+                    assets_map.insert(extracted.device_id.clone(), extracted.clone());
+                    migrated_assets.push(extracted);
+                }
+            }
+            if !migrated_assets.is_empty() {
+                if let Some(ref p) = path {
+                    let adir = assets_dir_for(p);
+                    let _ = std::fs::create_dir_all(&adir);
+                    for asset in &migrated_assets {
+                        if let Ok(bytes) = serde_json::to_vec(asset) {
+                            let _ = atomic_write_mode(
+                                &asset_file_for(p, &asset.device_id),
+                                &bytes,
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let initial_relay = state.allow_pure_relay;
+        let state_arc = Arc::new(RwLock::new(state));
+        let flush_lock = Arc::new(Mutex::new(()));
+        let flush_dirty = Arc::new(AtomicBool::new(false));
+        let flush_stop = Arc::new(AtomicBool::new(false));
+        let flush_wakeup = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let flusher_handle = if async_mode {
+            path.as_ref().and_then(|p| {
+                let bg_path = p.clone();
+                let bg_state = state_arc.clone();
+                let bg_lock = flush_lock.clone();
+                let bg_dirty = flush_dirty.clone();
+                let bg_stop = flush_stop.clone();
+                let bg_wake = flush_wakeup.clone();
+                std::thread::Builder::new()
+                    .name("qlink-hub-store-flusher".into())
+                    .spawn(move || {
+                        let coalesce_window = Duration::from_millis(1500);
+                        loop {
+                            {
+                                let (lock, cv) = &*bg_wake;
+                                let mut woken = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                while !*woken
+                                    && !bg_dirty.load(Ordering::Acquire)
+                                    && !bg_stop.load(Ordering::Acquire)
+                                {
+                                    woken = cv.wait(woken).unwrap_or_else(|e| e.into_inner());
+                                }
+                                *woken = false;
+                            }
+                            if bg_stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            // Coalesce burst reconnects (e.g., 500 hosts) into a single disk write.
+                            let (lock, cv) = &*bg_wake;
+                            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = cv.wait_timeout_while(guard, coalesce_window, |_| {
+                                !bg_stop.load(Ordering::Acquire)
+                            });
+                            if bg_dirty.swap(false, Ordering::AcqRel) {
+                                let _ = flush_core_state(&bg_path, &bg_state, &bg_lock, true);
+                            }
+                            if bg_stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                        }
+                    })
+                    .ok()
+            })
+        } else {
+            None
+        };
+
         let store = Self {
             path,
-            state: RwLock::new(state),
+            state: state_arc,
+            assets: RwLock::new(assets_map),
+            async_mode,
+            allow_pure_relay_cached: AtomicBool::new(initial_relay),
+            flush_lock,
+            flush_dirty,
+            flush_stop,
+            flush_wakeup,
+            flusher_thread: Mutex::new(flusher_handle),
             login_failures: Mutex::new(HashMap::new()),
         };
         store.flush_if_needed()?;
@@ -242,14 +488,15 @@ impl AccountStore {
     }
 
     pub fn allow_pure_relay(&self) -> bool {
-        self.state.read().unwrap().allow_pure_relay
+        self.allow_pure_relay_cached.load(Ordering::Relaxed)
     }
 
     pub fn set_allow_pure_relay(&self, allow: bool) -> Result<bool> {
         {
-            let mut guard = self.state.write().unwrap();
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
             guard.allow_pure_relay = allow;
         }
+        self.allow_pure_relay_cached.store(allow, Ordering::Release);
         self.flush_if_needed()?;
         Ok(allow)
     }
@@ -258,16 +505,88 @@ impl AccountStore {
         let Some(ref path) = self.path else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
+        self.flush_dirty.store(false, Ordering::Release);
+        flush_core_state(path, &self.state, &self.flush_lock, self.async_mode)
+    }
+
+    fn schedule_coalesced_flush(&self) {
+        if self.path.is_none() {
+            return;
+        }
+        if !self.async_mode {
+            let _ = self.flush_if_needed();
+            return;
+        }
+        self.flush_dirty.store(true, Ordering::Release);
+        let (lock, cv) = &*self.flush_wakeup;
+        if let Ok(mut woken) = lock.lock() {
+            *woken = true;
+            cv.notify_one();
+        }
+    }
+
+    fn persist_device_assets(&self, asset: &DeviceStaticAssets) {
+        if !self.async_mode {
+            return;
+        }
+        let Some(ref path) = self.path else {
+            return;
+        };
+        let adir = assets_dir_for(path);
+        let _ = std::fs::create_dir_all(&adir);
+        if let Ok(bytes) = serde_json::to_vec(asset) {
+            let _ = atomic_write_mode(&asset_file_for(path, &asset.device_id), &bytes, true);
+        }
+    }
+
+    fn remove_device_assets(&self, device_ids: &[String]) {
+        if device_ids.is_empty() {
+            return;
+        }
+        {
+            let mut ag = self.assets.write().unwrap_or_else(|e| e.into_inner());
+            for id in device_ids {
+                ag.remove(id);
             }
         }
-        let json = {
-            let guard = self.state.read().unwrap();
-            serde_json::to_string_pretty(&*guard)?
+        if let Some(ref path) = self.path {
+            for id in device_ids {
+                let _ = std::fs::remove_file(asset_file_for(path, id));
+            }
+        }
+    }
+
+    /// M-10: Permanently deletes an account, all its bound devices, and persists immediately.
+    pub fn delete_account(&self, account_id: &str) -> Result<usize> {
+        let removed_ids: Vec<String> = {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            if guard.accounts.remove(account_id).is_none() {
+                return Err(anyhow!("账号不存在"));
+            }
+            let ids: Vec<String> = guard
+                .devices
+                .iter()
+                .filter(|(_, d)| d.owner_account_id == account_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            guard.devices.retain(|_, d| d.owner_account_id != account_id);
+            ids
         };
-        atomic_write(path, json.as_bytes())
+        let removed_devices = removed_ids.len();
+        self.remove_device_assets(&removed_ids);
+        self.flush_if_needed()?;
+        Ok(removed_devices)
+    }
+
+    /// M-25: Periodically prunes expired login-failure lockouts to prevent unbounded memory growth.
+    pub fn prune_login_failures(&self) {
+        let now = now_secs();
+        let mut fails = self.login_failures.lock().unwrap_or_else(|e| e.into_inner());
+        let len = fails.len();
+        fails.retain(|_, st| st.locked_until_secs > now || (st.failures > 0 && len < 4096));
+        if fails.len() > 8192 {
+            fails.retain(|_, st| st.locked_until_secs > now);
+        }
     }
 
     pub fn register(
@@ -338,7 +657,9 @@ impl AccountStore {
             avatar: String::new(),
             token_version: 1,
             totp_secret_b32: None,
+            pending_totp_secret_b32: None,
             totp_enabled: false,
+            last_totp_step: None,
             active_sessions: Vec::new(),
             revoked_session_ids: Vec::new(),
             created_at_ms: now_ms(),
@@ -370,7 +691,17 @@ impl AccountStore {
         is_email: bool,
         plain_phone: Option<&str>,
     ) -> Result<(String, AccountPublic)> {
-        let mut changed = false;
+        self.ensure_account_for_otp_with_totp(normalized_target, is_email, plain_phone, None)
+    }
+
+    pub fn ensure_account_for_otp_with_totp(
+        &self,
+        normalized_target: &str,
+        is_email: bool,
+        plain_phone: Option<&str>,
+        totp_code: Option<&str>,
+    ) -> Result<(String, AccountPublic)> {
+        let now = now_secs();
         let result = {
             let mut guard = self.state.write().unwrap();
             let secret = decode_secret(&guard.server_secret_hex);
@@ -387,26 +718,27 @@ impl AccountStore {
 
             if let Some(uid) = existing_id {
                 let rec = guard.accounts.get_mut(&uid).unwrap();
+                if rec.totp_enabled {
+                    verify_and_consume_account_totp(rec, totp_code, now)?;
+                }
                 if is_email {
                     if rec.email.is_empty() {
                         rec.email = normalized_target.to_string();
-                        changed = true;
                     }
                     if !rec.email_verified {
                         rec.email_verified = true;
-                        changed = true;
                     }
                 } else {
                     if rec.phone.is_empty() {
                         rec.phone = normalized_target.to_string();
-                        changed = true;
                     }
                     if !rec.phone_verified {
                         rec.phone_verified = true;
-                        changed = true;
                     }
                 }
-                let token = sign_token(&secret, &rec.id, &rec.username, rec.token_version.max(1));
+                let (token, sid, exp_secs) =
+                    sign_token_with_sid(&secret, &rec.id, &rec.username, rec.token_version.max(1));
+                record_active_session(rec, sid, exp_secs, now);
                 (token, rec.to_public())
             } else {
                 let mut uid_bytes = [0u8; 8];
@@ -434,7 +766,7 @@ impl AccountStore {
                     format!("用户{tail}")
                 };
                 let pw_phc = hash_password_argon2id(&hex::encode(rand_pw))?;
-                let rec = AccountRecord {
+                let mut rec = AccountRecord {
                     id: id.clone(),
                     username: username.clone(),
                     display_name: display,
@@ -457,21 +789,21 @@ impl AccountStore {
                     avatar: String::new(),
                     token_version: 1,
                     totp_secret_b32: None,
+                    pending_totp_secret_b32: None,
                     totp_enabled: false,
+                    last_totp_step: None,
                     active_sessions: Vec::new(),
                     revoked_session_ids: Vec::new(),
                     created_at_ms: now_ms(),
                 };
+                let (token, sid, exp_secs) = sign_token_with_sid(&secret, &id, &username, 1);
+                record_active_session(&mut rec, sid, exp_secs, now);
                 let public = rec.to_public();
                 guard.accounts.insert(id.clone(), rec);
-                changed = true;
-                let token = sign_token(&secret, &id, &username, 1);
                 (token, public)
             }
         };
-        if changed {
-            self.flush_if_needed()?;
-        }
+        self.flush_if_needed()?;
         Ok(result)
     }
 
@@ -481,11 +813,22 @@ impl AccountStore {
         plain_phone: Option<&str>,
         new_password: &str,
     ) -> Result<(String, AccountPublic)> {
+        self.reset_password_by_identifier_with_totp(normalized_target, plain_phone, new_password, None)
+    }
+
+    pub fn reset_password_by_identifier_with_totp(
+        &self,
+        normalized_target: &str,
+        plain_phone: Option<&str>,
+        new_password: &str,
+        totp_code: Option<&str>,
+    ) -> Result<(String, AccountPublic)> {
         if new_password.len() < 6 || new_password.len() > 128 {
             return Err(anyhow!("新密码长度需为 6~128 位字符"));
         }
         let pw_phc = hash_password_argon2id(new_password)?;
-        let (username_key, token, public) = {
+        let now = now_secs();
+        let (username_key, uid_key, token, public) = {
             let mut guard = self.state.write().unwrap();
             let secret = decode_secret(&guard.server_secret_hex);
             let existing_id = guard
@@ -500,14 +843,23 @@ impl AccountStore {
                 .map(|a| a.id.clone())
                 .ok_or_else(|| anyhow!("账号不存在"))?;
             let rec = guard.accounts.get_mut(&existing_id).unwrap();
+            if rec.totp_enabled {
+                verify_and_consume_account_totp(rec, totp_code, now)?;
+            }
             rec.password_phc = Some(pw_phc);
             rec.password_salt_hex.clear();
             rec.password_hash_hex.clear();
             rec.token_version = rec.token_version.max(1) + 1;
-            let token = sign_token(&secret, &rec.id, &rec.username, rec.token_version);
-            (rec.username.clone(), token, rec.to_public())
+            let (token, sid, exp_secs) =
+                sign_token_with_sid(&secret, &rec.id, &rec.username, rec.token_version);
+            record_active_session(rec, sid, exp_secs, now);
+            (rec.username.clone(), rec.id.clone(), token, rec.to_public())
         };
-        self.login_failures.lock().unwrap().remove(&username_key);
+        {
+            let mut fails = self.login_failures.lock().unwrap();
+            fails.remove(&username_key);
+            fails.remove(&uid_key);
+        }
         self.flush_if_needed()?;
         Ok((token, public))
     }
@@ -567,7 +919,7 @@ impl AccountStore {
         let username = normalize_username(raw_username)?;
         let now = now_secs();
         {
-            let fails = self.login_failures.lock().unwrap();
+            let fails = self.login_failures.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(st) = fails.get(&username) {
                 if st.locked_until_secs > now {
                     let remain = st.locked_until_secs - now;
@@ -576,8 +928,10 @@ impl AccountStore {
             }
         }
 
-        let (matched_id, needs_upgrade, token, sid, exp_secs, public) = {
-            let guard = self.state.read().unwrap();
+        // M-04: Snapshot account record under a brief read lock, then release the RwLock BEFORE
+        // running CPU-intensive Argon2id password verification so concurrent reads/writes never stall.
+        let (rec_snapshot, server_secret_hex) = {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
             let Some(rec) = guard.accounts.values().find(|a| {
                 a.username == username
                     || (!a.email.is_empty() && a.email == username)
@@ -588,56 +942,85 @@ impl AccountStore {
                 self.record_login_failure(&username);
                 return Err(anyhow!("账号或密码错误"));
             };
-
-            let (ok, legacy_upgrade) = verify_account_password(rec, password);
-            if !ok {
-                drop(guard);
-                self.record_login_failure(&username);
-                return Err(anyhow!("账号或密码错误"));
-            }
-            if rec.totp_enabled {
-                let Some(secret_b32) = rec.totp_secret_b32.as_deref() else {
-                    return Err(anyhow!("账号 2FA 配置异常"));
-                };
-                let code = totp_code.map(str::trim).unwrap_or("");
-                if code.is_empty() {
-                    return Err(anyhow!("TOTP_REQUIRED: 请输入 6 位动态验证码"));
-                }
-                if !verify_totp_b32(secret_b32, code, now) {
-                    drop(guard);
-                    self.record_login_failure(&username);
-                    return Err(anyhow!("动态验证码不正确或已过期"));
-                }
-            }
-            let secret = decode_secret(&guard.server_secret_hex);
-            let (token, sid, exp_secs) =
-                sign_token_with_sid(&secret, &rec.id, &rec.username, rec.token_version.max(1));
-            (rec.id.clone(), legacy_upgrade, token, sid, exp_secs, rec.to_public())
+            (rec.clone(), guard.server_secret_hex.clone())
         };
 
-        // Reset failure counter on valid login
-        self.login_failures.lock().unwrap().remove(&username);
-
-        // Record active session & transparently migrate legacy BLAKE3 hash -> Argon2id
         {
-            let mut guard = self.state.write().unwrap();
-            if let Some(rec) = guard.accounts.get_mut(&matched_id) {
-                rec.active_sessions.retain(|s| s.exp_secs > now);
-                rec.active_sessions.push(AccountSessionInfo {
-                    sid,
-                    created_at_ms: now_ms(),
-                    exp_secs,
-                });
-                if rec.active_sessions.len() > 32 {
-                    let excess = rec.active_sessions.len() - 32;
-                    rec.active_sessions.drain(0..excess);
+            let fails = self.login_failures.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(st) = fails.get(&rec_snapshot.id) {
+                if st.locked_until_secs > now {
+                    let remain = st.locked_until_secs - now;
+                    return Err(anyhow!("登录失败次数过多，账号已临时锁定（剩余 {remain} 秒）"));
                 }
-                if needs_upgrade {
-                    if let Ok(phc) = hash_password_argon2id(password) {
-                        rec.password_phc = Some(phc);
-                        rec.password_salt_hex.clear();
-                        rec.password_hash_hex.clear();
+            }
+        }
+
+        let (ok, needs_upgrade) = verify_account_password(&rec_snapshot, password);
+        if !ok {
+            self.record_login_failure(&username);
+            self.record_login_failure(&rec_snapshot.id);
+            return Err(anyhow!("账号或密码错误"));
+        }
+        let mut consumed_totp_step = None;
+        if rec_snapshot.totp_enabled {
+            let Some(secret_b32) = rec_snapshot.totp_secret_b32.as_deref() else {
+                return Err(anyhow!("账号 2FA 配置异常"));
+            };
+            let code = totp_code.map(str::trim).unwrap_or("");
+            if code.is_empty() {
+                return Err(anyhow!("TOTP_REQUIRED: 请输入 6 位动态验证码"));
+            }
+            let Some(step) = verify_totp_b32_step(secret_b32, code, now) else {
+                self.record_login_failure(&username);
+                self.record_login_failure(&rec_snapshot.id);
+                return Err(anyhow!("动态验证码不正确或已过期"));
+            };
+            if rec_snapshot.last_totp_step.is_some_and(|prev| step <= prev) {
+                self.record_login_failure(&username);
+                self.record_login_failure(&rec_snapshot.id);
+                return Err(anyhow!("动态验证码已使用，请等待下一周期验证码"));
+            }
+            consumed_totp_step = Some(step);
+        }
+        let secret = decode_secret(&server_secret_hex);
+        let (token, sid, exp_secs) = sign_token_with_sid(
+            &secret,
+            &rec_snapshot.id,
+            &rec_snapshot.username,
+            rec_snapshot.token_version.max(1),
+        );
+        let matched_id = rec_snapshot.id.clone();
+        let public = rec_snapshot.to_public();
+
+        // Pre-compute Argon2id upgrade OUTSIDE the write lock (`M-04`).
+        let upgraded_phc = if needs_upgrade {
+            hash_password_argon2id(password).ok()
+        } else {
+            None
+        };
+
+        // Reset failure counters on valid login
+        {
+            let mut fails = self.login_failures.lock().unwrap_or_else(|e| e.into_inner());
+            fails.remove(&username);
+            fails.remove(&matched_id);
+        }
+
+        // Record active session, consume TOTP step & transparently migrate legacy BLAKE3 hash -> Argon2id
+        {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(rec) = guard.accounts.get_mut(&matched_id) {
+                if let Some(step) = consumed_totp_step {
+                    if rec.last_totp_step.is_some_and(|prev| step <= prev) {
+                        return Err(anyhow!("动态验证码已使用，请等待下一周期验证码"));
                     }
+                    rec.last_totp_step = Some(step);
+                }
+                record_active_session(rec, sid, exp_secs, now);
+                if let Some(phc) = upgraded_phc {
+                    rec.password_phc = Some(phc);
+                    rec.password_salt_hex.clear();
+                    rec.password_hash_hex.clear();
                 }
             }
         }
@@ -648,7 +1031,7 @@ impl AccountStore {
 
     fn record_login_failure(&self, username: &str) {
         let now = now_secs();
-        let mut fails = self.login_failures.lock().unwrap();
+        let mut fails = self.login_failures.lock().unwrap_or_else(|e| e.into_inner());
         let entry = fails.entry(username.to_string()).or_default();
         if entry.locked_until_secs > 0 && entry.locked_until_secs <= now {
             entry.failures = 0;
@@ -738,10 +1121,11 @@ impl AccountStore {
         Ok(revoked)
     }
 
-    /// Generates a new RFC 6238 Base32 TOTP secret (not enforced until `confirm_totp` succeeds).
+    /// Generates a new RFC 6238 Base32 TOTP secret (stored as pending until `confirm_totp` succeeds).
+    /// Refuses to silently disable or overwrite an already-active 2FA secret (`SEC-02`).
     pub fn setup_totp(&self, account_id: &str) -> Result<(String, String)> {
         let mut raw = [0u8; 20];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut raw);
+        rand::rngs::OsRng.fill_bytes(&mut raw);
         let secret_b32 = data_encoding::BASE32_NOPAD.encode(&raw);
         let uri = {
             let mut guard = self.state.write().unwrap();
@@ -749,8 +1133,10 @@ impl AccountStore {
                 .accounts
                 .get_mut(account_id)
                 .ok_or_else(|| anyhow!("账号不存在"))?;
-            rec.totp_secret_b32 = Some(secret_b32.clone());
-            rec.totp_enabled = false;
+            if rec.totp_enabled {
+                return Err(anyhow!("2FA 已启用，请先验证并关闭当前 2FA 后再重新绑定"));
+            }
+            rec.pending_totp_secret_b32 = Some(secret_b32.clone());
             format!(
                 "otpauth://totp/Qlink:{}?secret={secret_b32}&issuer=Qlink&digits=6&period=30",
                 rec.username
@@ -769,13 +1155,20 @@ impl AccountStore {
                 .get_mut(account_id)
                 .ok_or_else(|| anyhow!("账号不存在"))?;
             let secret_b32 = rec
-                .totp_secret_b32
-                .as_deref()
+                .pending_totp_secret_b32
+                .clone()
+                .or_else(|| rec.totp_secret_b32.clone())
                 .ok_or_else(|| anyhow!("请先初始化 2FA 密钥"))?;
-            if !verify_totp_b32(secret_b32, code.trim(), now) {
+            let Some(step) = verify_totp_b32_step(&secret_b32, code.trim(), now) else {
                 return Err(anyhow!("动态验证码不正确"));
+            };
+            if rec.last_totp_step.is_some_and(|prev| step <= prev) {
+                return Err(anyhow!("动态验证码已使用，请等待下一周期验证码"));
             }
+            rec.totp_secret_b32 = Some(secret_b32);
+            rec.pending_totp_secret_b32 = None;
             rec.totp_enabled = true;
+            rec.last_totp_step = Some(step);
         }
         self.flush_if_needed()?;
         Ok(())
@@ -790,16 +1183,11 @@ impl AccountStore {
                 .get_mut(account_id)
                 .ok_or_else(|| anyhow!("账号不存在"))?;
             if rec.totp_enabled {
-                let secret_b32 = rec
-                    .totp_secret_b32
-                    .as_deref()
-                    .ok_or_else(|| anyhow!("2FA 状态异常"))?;
-                if !verify_totp_b32(secret_b32, code.trim(), now) {
-                    return Err(anyhow!("动态验证码不正确"));
-                }
+                verify_and_consume_account_totp(rec, Some(code), now)?;
             }
             rec.totp_enabled = false;
             rec.totp_secret_b32 = None;
+            rec.pending_totp_secret_b32 = None;
         }
         self.flush_if_needed()?;
         Ok(())
@@ -938,6 +1326,16 @@ impl AccountStore {
                         || s.starts_with("data:image/webp;base64,"))
             })
             .map(ToString::to_string);
+        let existing_asset = if self.async_mode {
+            self.assets
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(device_id)
+                .cloned()
+        } else {
+            None
+        };
+        let mut updated_asset: Option<DeviceStaticAssets> = None;
         let bound = {
             let mut guard = self.state.write().unwrap();
             let existing = guard.devices.get(device_id).cloned();
@@ -951,7 +1349,7 @@ impl AccountStore {
                 .map(|d| d.short_id.clone())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| derive_short_id(device_id));
-            let rec = BoundDevice {
+            let mut full_rec = BoundDevice {
                 device_id: device_id.to_string(),
                 short_id,
                 owner_account_id: account_id.to_string(),
@@ -987,6 +1385,7 @@ impl AccountStore {
                     .unwrap_or(true),
                 is_favorite: existing.as_ref().map(|d| d.is_favorite).unwrap_or(false),
                 wallpaper_b64: clean_wallpaper
+                    .or_else(|| existing_asset.as_ref().map(|a| a.wallpaper_b64.clone()))
                     .or_else(|| existing.as_ref().map(|d| d.wallpaper_b64.clone()))
                     .unwrap_or_default(),
                 hardware: hardware.or_else(|| existing.as_ref().and_then(|d| d.hardware.clone())),
@@ -997,9 +1396,33 @@ impl AccountStore {
                 bound_at_ms: existing.as_ref().map(|d| d.bound_at_ms).unwrap_or(now),
                 last_seen_ms: now,
             };
-            guard.devices.insert(device_id.to_string(), rec.clone());
-            rec
+            if self.async_mode {
+                if let Some(ref ex_a) = existing_asset {
+                    for app in &mut full_rec.installed_apps {
+                        if app.icon.is_empty() {
+                            if let Some(ic) = ex_a.app_icons.get(&app_icon_key(app)) {
+                                app.icon = ic.clone();
+                            }
+                        }
+                    }
+                }
+                let mut core_rec = full_rec.clone();
+                updated_asset = strip_device_assets(&mut core_rec);
+                guard.devices.insert(device_id.to_string(), core_rec);
+            } else {
+                guard.devices.insert(device_id.to_string(), full_rec.clone());
+            }
+            full_rec
         };
+        if self.async_mode {
+            if let Some(ref asset) = updated_asset {
+                self.assets
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(device_id.to_string(), asset.clone());
+                self.persist_device_assets(asset);
+            }
+        }
         self.flush_if_needed()?;
         Ok(bound)
     }
@@ -1030,7 +1453,7 @@ impl AccountStore {
         is_favorite: Option<bool>,
     ) -> Result<BoundDevice> {
         let device_id = self.resolve_device_id(raw_device_id);
-        let updated = {
+        let mut updated = {
             let mut guard = self.state.write().unwrap();
             let dev = guard
                 .devices
@@ -1053,6 +1476,10 @@ impl AccountStore {
             }
             dev.clone()
         };
+        if self.async_mode {
+            let assets = self.assets.read().unwrap_or_else(|e| e.into_inner());
+            hydrate_device(&mut updated, &assets);
+        }
         self.flush_if_needed()?;
         Ok(updated)
     }
@@ -1071,6 +1498,7 @@ impl AccountStore {
             }
         };
         if removed {
+            self.remove_device_assets(std::slice::from_ref(&device_id));
             self.flush_if_needed()?;
         }
         Ok((removed, device_id))
@@ -1092,18 +1520,26 @@ impl AccountStore {
             }
         }
         if changed {
-            let _ = self.flush_if_needed();
+            self.schedule_coalesced_flush();
         }
     }
 
     pub fn devices_for_account(&self, account_id: &str) -> Vec<BoundDevice> {
-        let guard = self.state.read().unwrap();
-        let mut out: Vec<BoundDevice> = guard
-            .devices
-            .values()
-            .filter(|d| d.owner_account_id == account_id)
-            .cloned()
-            .collect();
+        let mut out: Vec<BoundDevice> = {
+            let guard = self.state.read().unwrap();
+            guard
+                .devices
+                .values()
+                .filter(|d| d.owner_account_id == account_id)
+                .cloned()
+                .collect()
+        };
+        if self.async_mode {
+            let assets = self.assets.read().unwrap_or_else(|e| e.into_inner());
+            for dev in &mut out {
+                hydrate_device(dev, &assets);
+            }
+        }
         out.sort_by(|a, b| a.bound_at_ms.cmp(&b.bound_at_ms));
         out
     }
@@ -1324,24 +1760,59 @@ pub fn totp_code_at(secret_raw: &[u8], unix_secs: u64) -> u32 {
     bin % 1_000_000
 }
 
-pub fn verify_totp_b32(secret_b32: &str, code: &str, now_secs: u64) -> bool {
+pub fn verify_totp_b32_step(secret_b32: &str, code: &str, now_secs: u64) -> Option<u64> {
     if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+        return None;
     }
-    let Ok(expected_num) = code.parse::<u32>() else {
-        return false;
-    };
+    let expected_num = code.parse::<u32>().ok()?;
     let clean = secret_b32.trim().to_ascii_uppercase();
-    let Ok(secret_raw) = data_encoding::BASE32_NOPAD.decode(clean.as_bytes()) else {
-        return false;
-    };
+    let secret_raw = data_encoding::BASE32_NOPAD.decode(clean.as_bytes()).ok()?;
     for delta in [-30i64, 0, 30] {
         let t = now_secs.saturating_add_signed(delta);
         if totp_code_at(&secret_raw, t) == expected_num {
-            return true;
+            return Some(t / 30);
         }
     }
-    false
+    None
+}
+
+pub fn verify_totp_b32(secret_b32: &str, code: &str, now_secs: u64) -> bool {
+    verify_totp_b32_step(secret_b32, code, now_secs).is_some()
+}
+
+fn verify_and_consume_account_totp(
+    rec: &mut AccountRecord,
+    totp_code: Option<&str>,
+    now: u64,
+) -> Result<()> {
+    let Some(secret_b32) = rec.totp_secret_b32.as_deref() else {
+        return Err(anyhow!("账号 2FA 配置异常"));
+    };
+    let code = totp_code.map(str::trim).unwrap_or("");
+    if code.is_empty() {
+        return Err(anyhow!("TOTP_REQUIRED: 请输入 6 位动态验证码"));
+    }
+    let Some(step) = verify_totp_b32_step(secret_b32, code, now) else {
+        return Err(anyhow!("动态验证码不正确或已过期"));
+    };
+    if rec.last_totp_step.is_some_and(|prev| step <= prev) {
+        return Err(anyhow!("动态验证码已使用，请等待下一周期验证码"));
+    }
+    rec.last_totp_step = Some(step);
+    Ok(())
+}
+
+fn record_active_session(rec: &mut AccountRecord, sid: String, exp_secs: u64, now: u64) {
+    rec.active_sessions.retain(|s| s.exp_secs > now);
+    rec.active_sessions.push(AccountSessionInfo {
+        sid,
+        created_at_ms: now_ms(),
+        exp_secs,
+    });
+    if rec.active_sessions.len() > 32 {
+        let excess = rec.active_sessions.len() - 32;
+        rec.active_sessions.drain(0..excess);
+    }
 }
 
 fn parse_and_verify_token(secret: &[u8; 32], token: &str) -> Option<TokenClaims> {
@@ -1367,13 +1838,38 @@ fn parse_and_verify_token(secret: &[u8; 32], token: &str) -> Option<TokenClaims>
     serde_json::from_slice(&raw).ok()
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes)?;
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn atomic_write_mode(path: &Path, bytes: &[u8], fsync: bool) -> Result<()> {
+    use std::io::Write as _;
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("accounts.json");
+    let tmp = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(bytes)?;
+        if fsync {
+            f.sync_all()?;
+        }
     }
-    std::fs::rename(&tmp, path)?;
+    // M-03: Never `remove_file(path)` before `rename` (prevents crash data loss window).
+    // `std::fs::rename` atomically replaces the destination on both Unix and Windows (Rust 1.48+).
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -1429,10 +1925,19 @@ mod tests {
             .bind_device(&bob.id, "QL-HOST-1111", "Evil", "linux", None, None, None, None)
             .is_err());
 
-        // Admin account verification (strictly driven by backend env `QLINK_ADMIN_EMAILS`)
+        // SEC-04: No hardcoded default admin email & unverified email MUST NOT become admin
+        std::env::remove_var("QLINK_ADMIN_EMAILS");
+        assert!(!is_admin_identity("3347567186@qq.com", "3347567186@qq.com"));
         std::env::set_var("QLINK_ADMIN_EMAILS", "admin@qlink.io");
-        let (_, admin) = store.register("admin@qlink.io", "adminpass123", Some("Admin")).unwrap();
-        assert!(admin.is_admin);
+        let (_, unverified_admin) = store.register("admin@qlink.io", "adminpass123", Some("Admin")).unwrap();
+        assert!(!unverified_admin.is_admin, "unverified email must NEVER become admin");
+        let (_, verified_admin) = store
+            .register_with_verified("admin2@qlink.io", "adminpass123", Some("Admin2"), true, false)
+            .unwrap();
+        assert!(!verified_admin.is_admin);
+        std::env::set_var("QLINK_ADMIN_EMAILS", "admin2@qlink.io");
+        let (_, verified_admin_check) = store.login("admin2@qlink.io", "adminpass123").unwrap();
+        assert!(verified_admin_check.is_admin, "verified configured admin must be admin");
         std::env::remove_var("QLINK_ADMIN_EMAILS");
 
         // Brute-force lockout after 5 consecutive wrong passwords
@@ -1486,18 +1991,85 @@ mod tests {
         assert!(store.verify_token(&tok_a).is_none());
         assert!(store.verify_token(&tok_b).is_some());
 
-        // Setup + confirm TOTP 2FA -> password-only login fails closed, valid TOTP succeeds
+        // Setup + confirm TOTP 2FA -> password-only login fails closed, replay fails, next step succeeds
         let (secret_b32, uri) = store.setup_totp(&user.id).unwrap();
         assert!(uri.starts_with("otpauth://totp/Qlink:"));
         let raw_secret = data_encoding::BASE32_NOPAD.decode(secret_b32.as_bytes()).unwrap();
-        let valid_code = format!("{:06}", totp_code_at(&raw_secret, now_secs()));
-        store.confirm_totp(&user.id, &valid_code).unwrap();
+        let now = now_secs();
+        let prev_code = format!("{:06}", totp_code_at(&raw_secret, now.saturating_sub(30)));
+        let curr_code = format!("{:06}", totp_code_at(&raw_secret, now));
+        let next_code = format!("{:06}", totp_code_at(&raw_secret, now + 30));
+        store.confirm_totp(&user.id, &prev_code).unwrap();
 
+        // SEC-02: setup_totp MUST NOT silently disable or overwrite an active 2FA secret
+        assert!(store.setup_totp(&user.id).is_err());
+
+        // SEC-02: password-only login fails closed
         let err = store.login("bob@qlink.io", "Password123!").unwrap_err();
         assert!(err.to_string().contains("TOTP_REQUIRED"), "got: {err}");
+
+        // SEC-02: replaying the exact same step used in confirm_totp MUST fail
+        assert!(store.login_with_totp("bob@qlink.io", "Password123!", Some(&prev_code)).is_err());
+
+        // SEC-02: OTP login & password reset MUST NOT bypass active TOTP 2FA
+        assert!(store.ensure_account_for_otp("bob@qlink.io", true, None).is_err());
+        assert!(store.reset_password_by_identifier("bob@qlink.io", None, "NewPass999!").is_err());
+
+        // Fresh step succeeds for login
         let (tok_2fa, _) = store
-            .login_with_totp("bob@qlink.io", "Password123!", Some(&valid_code))
+            .login_with_totp("bob@qlink.io", "Password123!", Some(&curr_code))
             .unwrap();
         assert!(store.verify_token(&tok_2fa).is_some());
+
+        // Fresh next step succeeds for OTP login with TOTP
+        let (tok_otp_2fa, _) = store
+            .ensure_account_for_otp_with_totp("bob@qlink.io", true, None, Some(&next_code))
+            .unwrap();
+        assert!(store.verify_token(&tok_otp_2fa).is_some());
+    }
+
+    #[test]
+    fn concurrent_disk_flushes_and_account_deletion() {
+        let db_path = std::env::temp_dir().join(format!(
+            "qlink-accounts-wave0-{}-{}.json",
+            std::process::id(),
+            now_ms()
+        ));
+        let store = std::sync::Arc::new(AccountStore::open(Some(db_path.clone())).unwrap());
+        let mut handles = Vec::new();
+        for i in 0..6 {
+            let st = store.clone();
+            handles.push(std::thread::spawn(move || {
+                let email = format!("concurrent{i}@qlink.io");
+                let (_, u) = st.register(&email, "StrongPass123!", None).unwrap();
+                st.bind_device(
+                    &u.id,
+                    &format!("QL-CONC-{i:04}-AAAA"),
+                    "Host",
+                    "windows",
+                    None,
+                    Some(true),
+                    None,
+                    None,
+                )
+                .unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // Reload from disk to verify atomic persistence produced valid, complete JSON.
+        let reloaded = AccountStore::open(Some(db_path.clone())).unwrap();
+        let (tok0, u0) = reloaded.login("concurrent0@qlink.io", "StrongPass123!").unwrap();
+        assert!(reloaded.verify_token(&tok0).is_some());
+        assert_eq!(reloaded.devices_for_account(&u0.id).len(), 1);
+
+        // M-10: Permanent account deletion removes user, unbinds devices, and invalidates token.
+        assert_eq!(reloaded.delete_account(&u0.id).unwrap(), 1);
+        assert!(reloaded.verify_token(&tok0).is_none());
+        assert!(reloaded.devices_for_account(&u0.id).is_empty());
+        assert!(reloaded.login("concurrent0@qlink.io", "StrongPass123!").is_err());
+
+        let _ = std::fs::remove_file(&db_path);
     }
 }

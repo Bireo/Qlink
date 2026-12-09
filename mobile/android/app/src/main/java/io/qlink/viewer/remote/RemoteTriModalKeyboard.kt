@@ -13,6 +13,20 @@ import android.view.inputmethod.InputConnectionWrapper
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -57,7 +71,19 @@ data class ShortcutTileDef(
     val topLabel: String,
     val subLabel: String,
     val vks: List<Int>,
-)
+    val customName: String? = null,
+) {
+    val displayTitle: String
+        get() {
+            val c = customName?.trim().orEmpty()
+            return if (c.isNotEmpty()) c else topLabel
+        }
+    val displaySubtitle: String
+        get() {
+            val c = customName?.trim().orEmpty()
+            return if (c.isNotEmpty()) topLabel else subLabel
+        }
+}
 
 val DefaultShortcutTiles = listOf(
     ShortcutTileDef("caps", "Caps", "大小写", listOf(0x14)),
@@ -83,12 +109,12 @@ private val ExtraShortcutPresets = listOf(
 )
 
 private const val PREF_CUSTOM_SHORTCUTS_KEY = "custom_shortcuts_v1"
+private const val PREF_CUSTOM_SHORTCUTS_EDITED_KEY = "custom_shortcuts_edited_v2"
 
 private fun loadPersistedShortcuts(context: Context): List<ShortcutTileDef> {
-    val raw = context.getSharedPreferences("qlink_remote_prefs", Context.MODE_PRIVATE)
-        .getString(PREF_CUSTOM_SHORTCUTS_KEY, null)
-        ?.trim()
-        .orEmpty()
+    val sp = context.getSharedPreferences("qlink_remote_prefs", Context.MODE_PRIVATE)
+    val wasEdited = sp.getBoolean(PREF_CUSTOM_SHORTCUTS_EDITED_KEY, false)
+    val raw = sp.getString(PREF_CUSTOM_SHORTCUTS_KEY, null)?.trim().orEmpty()
     if (raw.isEmpty()) return DefaultShortcutTiles
     return runCatching {
         val arr = JSONArray(raw)
@@ -98,17 +124,19 @@ private fun loadPersistedShortcuts(context: Context): List<ShortcutTileDef> {
             val vkArr = o.getJSONArray("vks")
             val vks = List(vkArr.length()) { vkArr.getInt(it) }.take(4)
             if (vks.isNotEmpty()) {
+                val cName = o.optString("customName", "").trim().ifEmpty { null }
                 out.add(
                     ShortcutTileDef(
                         id = o.optString("id", "sc_$i"),
                         topLabel = o.optString("topLabel", ""),
                         subLabel = o.optString("subLabel", "自定义"),
                         vks = vks,
+                        customName = cName,
                     )
                 )
             }
         }
-        if (out.isEmpty()) DefaultShortcutTiles else out
+        if (out.isEmpty() && !wasEdited) DefaultShortcutTiles else out
     }.getOrDefault(DefaultShortcutTiles)
 }
 
@@ -119,6 +147,9 @@ private fun savePersistedShortcuts(context: Context, list: List<ShortcutTileDef>
         obj.put("id", t.id)
         obj.put("topLabel", t.topLabel)
         obj.put("subLabel", t.subLabel)
+        if (!t.customName.isNullOrBlank()) {
+            obj.put("customName", t.customName)
+        }
         val vkArr = JSONArray()
         t.vks.take(4).forEach { vkArr.put(it) }
         obj.put("vks", vkArr)
@@ -126,6 +157,7 @@ private fun savePersistedShortcuts(context: Context, list: List<ShortcutTileDef>
     }
     context.getSharedPreferences("qlink_remote_prefs", Context.MODE_PRIVATE)
         .edit()
+        .putBoolean(PREF_CUSTOM_SHORTCUTS_EDITED_KEY, true)
         .putString(PREF_CUSTOM_SHORTCUTS_KEY, arr.toString())
         .apply()
 }
@@ -142,6 +174,7 @@ private fun orderedChordVks(vks: List<Int>): List<Int> =
  * - Shifted keycap labels (`!@#$%^&*()` & `_+{}|:"<>?~`)
  * - Clipboard paste + custom shortcut presets + `imePadding()`
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TriModalKeyboardPanel(
     controller: RemoteSessionController,
@@ -158,6 +191,9 @@ fun TriModalKeyboardPanel(
     var customPickMode by remember { mutableStateOf(false) }
     val pickedKeys = remember { mutableStateListOf<Pair<String, Int>>() }
     var customShortcutName by remember { mutableStateOf("") }
+    var renamingTile by remember { mutableStateOf<ShortcutTileDef?>(null) }
+    var renameDraft by remember { mutableStateOf("") }
+    var showSaveCustomDialog by remember { mutableStateOf(false) }
 
     var lockModifiers by remember { mutableStateOf(false) }
     var fnPage by remember { mutableStateOf(false) }
@@ -166,13 +202,7 @@ fun TriModalKeyboardPanel(
     var altHeld by remember { mutableStateOf(false) }
     var winHeld by remember { mutableStateOf(false) }
 
-    fun ensureControllable(): Boolean {
-        if (controller.viewOnly) {
-            controller.inlineToast = "当前为仅观看模式，无法发送按键"
-            return false
-        }
-        return true
-    }
+    fun ensureControllable(): Boolean = !controller.viewOnly
 
     fun releaseStickyModifiers() {
         if (ctrlHeld) { controller.nativeClient.sendKey(0x11, 0, false); ctrlHeld = false }
@@ -192,9 +222,7 @@ fun TriModalKeyboardPanel(
         val existingIdx = pickedKeys.indexOfFirst { it.second == vk }
         if (existingIdx >= 0) {
             pickedKeys.removeAt(existingIdx)
-        } else if (pickedKeys.size >= 4) {
-            controller.inlineToast = "最多支持同时联动 4 个按键"
-        } else {
+        } else if (pickedKeys.size < 4) {
             pickedKeys.add(label to vk)
         }
     }
@@ -205,26 +233,41 @@ fun TriModalKeyboardPanel(
         return if (idx >= 0) idx + 1 else null
     }
 
-    fun savePickedCustomShortcut() {
-        if (pickedKeys.isEmpty()) return
+    fun savePickedCustomShortcut(): Int {
+        if (pickedKeys.isEmpty()) return 0
         val ordered = pickedKeys.filter { isModifierVk(it.second) } + pickedKeys.filterNot { isModifierVk(it.second) }
         val comboLabel = ordered.joinToString("+") { it.first }
         val trimmed = customShortcutName.trim()
-        val sub = if (trimmed.isEmpty()) "自定义" else trimmed.take(8)
+        val customDisplay = trimmed.take(10).ifEmpty { null }
         val tile = ShortcutTileDef(
             id = "custom_${System.currentTimeMillis()}",
             topLabel = comboLabel,
-            subLabel = sub,
+            subLabel = customDisplay ?: "自定义",
             vks = ordered.map { it.second },
+            customName = customDisplay,
         )
         shortcuts.add(tile)
         savePersistedShortcuts(context, shortcuts.toList())
+        val perPage = if (controller.isLandscape) 18 else 12
+        val targetPage = ((shortcuts.size - 1).coerceAtLeast(0)) / perPage
         pickedKeys.clear()
         customShortcutName = ""
         customPickMode = false
         editingShortcuts = false
         activeTab = 1
-        controller.inlineToast = "已添加快捷键：$comboLabel"
+        return targetPage
+    }
+
+    fun commitRename() {
+        val target = renamingTile ?: return
+        val idx = shortcuts.indexOfFirst { it.id == target.id }
+        if (idx >= 0) {
+            val trimmed = renameDraft.trim().take(10).ifEmpty { null }
+            shortcuts[idx] = shortcuts[idx].copy(customName = trimmed)
+            savePersistedShortcuts(context, shortcuts.toList())
+        }
+        renamingTile = null
+        renameDraft = ""
     }
 
     fun executeShortcutTile(tile: ShortcutTileDef) {
@@ -405,11 +448,81 @@ fun TriModalKeyboardPanel(
     }
 
     val isLand = controller.isLandscape
+    val fixedHeaderH = if (isLand) 34.dp else 38.dp
+    val fixedBodyH = if (isLand) 174.dp else 184.dp
+    val perPage = if (isLand) 18 else 12
+    val shortcutPages = remember(shortcuts.toList(), perPage) {
+        if (shortcuts.isEmpty()) listOf(emptyList()) else shortcuts.chunked(perPage)
+    }
+    val pagerState = rememberPagerState(initialPage = 0, pageCount = { shortcutPages.size.coerceAtLeast(1) })
+
+    if (renamingTile != null) {
+        AlertDialog(
+            onDismissRequest = { renamingTile = null },
+            containerColor = RemoteColors.DrawerBg,
+            titleContentColor = Color.White,
+            textContentColor = Color(0xCCFFFFFF),
+            title = { Text("重命名快捷键", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                OutlinedTextField(
+                    value = renameDraft,
+                    onValueChange = { if (it.length <= 10) renameDraft = it },
+                    placeholder = { Text("留空恢复默认", color = Color(0x66FFFFFF), fontSize = 12.sp) },
+                    singleLine = true,
+                    textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { commitRename() }) {
+                    Text("保存", color = RemoteColors.PrimaryBlue, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingTile = null }) {
+                    Text("取消", color = Color(0xBBFFFFFF))
+                }
+            },
+        )
+    }
+
+    if (showSaveCustomDialog) {
+        AlertDialog(
+            onDismissRequest = { showSaveCustomDialog = false },
+            containerColor = RemoteColors.DrawerBg,
+            titleContentColor = Color.White,
+            textContentColor = Color(0xCCFFFFFF),
+            title = { Text("命名快捷键", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                OutlinedTextField(
+                    value = customShortcutName,
+                    onValueChange = { if (it.length <= 10) customShortcutName = it },
+                    placeholder = { Text("自定义名称（可选）", color = Color(0x66FFFFFF), fontSize = 12.sp) },
+                    singleLine = true,
+                    textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showSaveCustomDialog = false
+                    val targetPage = savePickedCustomShortcut()
+                    scope.launch { pagerState.animateScrollToPage(targetPage.coerceIn(0, (shortcutPages.size - 1).coerceAtLeast(0))) }
+                }) {
+                    Text("保存", color = RemoteColors.PrimaryBlue, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSaveCustomDialog = false }) {
+                    Text("取消", color = Color(0xBBFFFFFF))
+                }
+            },
+        )
+    }
+
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
-            .padding(horizontal = if (isLand) 14.dp else 0.dp),
+            .windowInsetsPadding(WindowInsets.navigationBars)
+            .padding(horizontal = if (isLand) 14.dp else 6.dp, vertical = 2.dp),
         contentAlignment = Alignment.BottomCenter,
     ) {
         Surface(
@@ -417,98 +530,188 @@ fun TriModalKeyboardPanel(
                 .widthIn(max = if (isLand) 680.dp else 900.dp)
                 .fillMaxWidth(),
             color = RemoteColors.DrawerBg,
-            shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
+            shape = RoundedCornerShape(16.dp),
             border = BorderStroke(0.6.dp, RemoteColors.Divider),
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
-            // Compact 38dp Header Tabs + Paste + Close Button
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(38.dp)
-                    .background(RemoteColors.RailBg)
-                    .padding(horizontal = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                val tabs = listOf("输入法", "快捷键", "电脑键盘")
-                tabs.forEachIndexed { idx, label ->
-                    val sel = activeTab == idx
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .clickable {
-                                releaseStickyModifiers()
-                                activeTab = idx
-                            },
-                        contentAlignment = Alignment.Center,
+            // Unified Fixed Header: Morphs cleanly in-place into compact 1-4 key picker bar (0dp height jump!)
+            if (customPickMode && activeTab == 2) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(fixedHeaderH)
+                        .background(RemoteColors.RailBg)
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        "${pickedKeys.size}/4",
+                        color = RemoteColors.PrimaryBlue,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Row(
+                        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = label,
-                            color = if (sel) RemoteColors.PrimaryBlue else Color(0xCCFFFFFF),
-                            fontSize = 12.5.sp,
-                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium,
-                        )
-                        if (sel) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .width(28.dp)
-                                    .height(2.dp)
-                                    .clip(CircleShape)
-                                    .background(RemoteColors.PrimaryBlue),
+                        if (pickedKeys.isEmpty()) {
+                            Text("点选按键", color = Color(0x80FFFFFF), fontSize = 11.sp)
+                        } else {
+                            pickedKeys.forEachIndexed { idx, (lbl, vk) ->
+                                Surface(
+                                    onClick = { pickedKeys.removeAll { it.second == vk } },
+                                    shape = CircleShape,
+                                    color = RemoteColors.PrimaryBlue,
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(2.5.dp),
+                                    ) {
+                                        Text("${idx + 1}.$lbl", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                        Icon(Icons.Rounded.Close, contentDescription = null, tint = Color.White, modifier = Modifier.size(10.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Surface(
+                        onClick = {
+                            pickedKeys.clear()
+                            customShortcutName = ""
+                            customPickMode = false
+                            activeTab = 1
+                        },
+                        shape = CircleShape,
+                        color = RemoteColors.CardSurface,
+                        modifier = Modifier.height(24.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 9.dp)) {
+                            Text("取消", color = Color(0xCCFFFFFF), fontSize = 11.sp)
+                        }
+                    }
+                    Surface(
+                        onClick = {
+                            if (pickedKeys.isNotEmpty()) {
+                                customShortcutName = ""
+                                showSaveCustomDialog = true
+                            }
+                        },
+                        shape = CircleShape,
+                        color = if (pickedKeys.isEmpty()) RemoteColors.CardSurfaceAlt.copy(alpha = 0.55f) else RemoteColors.PrimaryBlue,
+                        modifier = Modifier.height(24.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp)) {
+                            Text("保存", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(fixedHeaderH)
+                        .background(RemoteColors.RailBg)
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val tabs = listOf("输入法", "快捷键", "电脑键盘")
+                    tabs.forEachIndexed { idx, label ->
+                        val sel = activeTab == idx
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .clickable {
+                                    releaseStickyModifiers()
+                                    customPickMode = false
+                                    activeTab = idx
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (sel) RemoteColors.PrimaryBlue else Color(0xCCFFFFFF),
+                                fontSize = 12.5.sp,
+                                fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium,
+                            )
+                            if (sel) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .width(28.dp)
+                                        .height(2.dp)
+                                        .clip(CircleShape)
+                                        .background(RemoteColors.PrimaryBlue),
+                                )
+                            }
+                        }
+                    }
+
+                    Surface(
+                        onClick = {
+                            if (!ensureControllable()) return@Surface
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                            if (!clip.isNullOrEmpty()) {
+                                controller.nativeClient.sendText(clip)
+                            } else {
+                                controller.sendChord(0x11, 0x56)
+                            }
+                        },
+                        shape = CircleShape,
+                        color = RemoteColors.CardSurfaceAlt,
+                        modifier = Modifier.padding(end = 6.dp).height(24.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 9.dp)) {
+                            Text("粘贴", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+
+                    Surface(
+                        onClick = {
+                            releaseStickyModifiers()
+                            onClose()
+                        },
+                        shape = CircleShape,
+                        color = RemoteColors.CardSurfaceAlt,
+                        modifier = Modifier.size(26.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                Icons.Rounded.KeyboardArrowDown,
+                                contentDescription = "关闭键盘",
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp),
                             )
                         }
                     }
                 }
-
-                Surface(
-                    onClick = {
-                        if (!ensureControllable()) return@Surface
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
-                        if (!clip.isNullOrEmpty()) {
-                            controller.nativeClient.sendText(clip)
-                            controller.inlineToast = "已粘贴手机剪贴板文本"
-                        } else {
-                            controller.sendChord(0x11, 0x56)
-                        }
-                    },
-                    shape = CircleShape,
-                    color = RemoteColors.CardSurfaceAlt,
-                    modifier = Modifier.padding(end = 6.dp).height(24.dp),
-                ) {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 9.dp)) {
-                        Text("粘贴", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                    }
-                }
-
-                Surface(
-                    onClick = {
-                        releaseStickyModifiers()
-                        onClose()
-                    },
-                    shape = CircleShape,
-                    color = RemoteColors.CardSurfaceAlt,
-                    modifier = Modifier.size(26.dp),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            Icons.Rounded.KeyboardArrowDown,
-                            contentDescription = "关闭键盘",
-                            tint = Color.White,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                }
             }
 
-            when (activeTab) {
+            AnimatedContent(
+                targetState = activeTab,
+                transitionSpec = {
+                    if (targetState > initialState) {
+                        (slideInHorizontally(tween(200)) { it / 5 } + fadeIn(tween(180))) togetherWith
+                            (slideOutHorizontally(tween(160)) { -it / 6 } + fadeOut(tween(140)))
+                    } else {
+                        (slideInHorizontally(tween(200)) { -it / 5 } + fadeIn(tween(180))) togetherWith
+                            (slideOutHorizontally(tween(160)) { it / 6 } + fadeOut(tween(140)))
+                    }
+                },
+                modifier = Modifier.fillMaxWidth().height(fixedBodyH),
+                label = "kb_tab_body",
+            ) { tab ->
+            when (tab) {
                 1 -> {
-                    val colCount = if (controller.isLandscape) 6 else 4
+                    val colCount = if (isLand) 6 else 4
+                    val tileH = if (isLand) 38.dp else 41.dp
                     Column(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 7.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -516,21 +719,24 @@ fun TriModalKeyboardPanel(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Surface(
-                                onClick = { editingShortcuts = !editingShortcuts },
+                                onClick = {
+                                    editingShortcuts = !editingShortcuts
+                                    if (!editingShortcuts) showAddShortcut = false
+                                },
                                 shape = CircleShape,
                                 color = RemoteColors.CardSurface,
-                                modifier = Modifier.height(28.dp),
+                                modifier = Modifier.height(24.dp),
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp),
+                                    modifier = Modifier.padding(horizontal = 9.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(3.5.dp),
                                 ) {
                                     Icon(
                                         if (editingShortcuts) Icons.Rounded.Check else Icons.Rounded.Edit,
                                         contentDescription = "管理",
                                         tint = RemoteColors.PrimaryBlue,
-                                        modifier = Modifier.size(13.dp),
+                                        modifier = Modifier.size(12.dp),
                                     )
                                     Text(
                                         if (editingShortcuts) "完成" else "管理",
@@ -548,25 +754,26 @@ fun TriModalKeyboardPanel(
                                     customShortcutName = ""
                                     customPickMode = true
                                     editingShortcuts = false
+                                    showAddShortcut = false
                                     activeTab = 2
                                 },
                                 shape = CircleShape,
                                 color = RemoteColors.PrimaryBlue,
-                                modifier = Modifier.height(28.dp),
+                                modifier = Modifier.height(24.dp),
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 11.dp),
+                                    modifier = Modifier.padding(horizontal = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(3.5.dp),
                                 ) {
                                     Icon(
-                                        Icons.Rounded.AddCircle,
+                                        Icons.Rounded.Add,
                                         contentDescription = null,
                                         tint = Color.White,
                                         modifier = Modifier.size(13.dp),
                                     )
                                     Text(
-                                        "键盘自定义 (1-4键)",
+                                        "新建",
                                         color = Color.White,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
@@ -579,10 +786,10 @@ fun TriModalKeyboardPanel(
                                     onClick = { showAddShortcut = !showAddShortcut },
                                     shape = CircleShape,
                                     color = RemoteColors.CardSurfaceAlt,
-                                    modifier = Modifier.height(28.dp),
+                                    modifier = Modifier.height(24.dp),
                                 ) {
-                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 9.dp)) {
-                                        Text("常用预设", color = Color.White, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                                        Text(if (showAddShortcut) "返回" else "预设", color = Color.White, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
                                     }
                                 }
                                 if (shortcuts.toList() != DefaultShortcutTiles) {
@@ -591,71 +798,125 @@ fun TriModalKeyboardPanel(
                                             shortcuts.clear()
                                             shortcuts.addAll(DefaultShortcutTiles)
                                             savePersistedShortcuts(context, shortcuts.toList())
+                                            scope.launch { pagerState.animateScrollToPage(0) }
                                         },
                                         shape = CircleShape,
                                         color = RemoteColors.CardSurface,
-                                        modifier = Modifier.height(28.dp),
+                                        modifier = Modifier.height(24.dp),
                                     ) {
-                                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 9.dp)) {
-                                            Text("恢复默认", color = Color(0xDDFFFFFF), fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+                                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                                            Text("重置", color = Color(0xDDFFFFFF), fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
                                         }
+                                    }
+                                }
+                            }
+
+                            Spacer(Modifier.weight(1f))
+
+                            if (shortcutPages.size > 1 && !showAddShortcut) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    repeat(shortcutPages.size) { pIdx ->
+                                        val isCur = pagerState.currentPage == pIdx
+                                        val dotW by animateDpAsState(
+                                            targetValue = if (isCur) 14.dp else 5.dp,
+                                            animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMedium),
+                                            label = "sc_page_dot",
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .width(dotW)
+                                                .height(5.dp)
+                                                .clip(CircleShape)
+                                                .background(if (isCur) RemoteColors.PrimaryBlue else Color(0x48FFFFFF))
+                                                .clickable { scope.launch { pagerState.animateScrollToPage(pIdx) } },
+                                        )
                                     }
                                 }
                             }
                         }
 
                         if (editingShortcuts && showAddShortcut) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                ExtraShortcutPresets.filter { p -> shortcuts.none { it.id == p.id } }.forEach { preset ->
-                                    Surface(
-                                        onClick = {
-                                            shortcuts.add(preset)
-                                            savePersistedShortcuts(context, shortcuts.toList())
-                                        },
-                                        shape = CircleShape,
-                                        color = RemoteColors.CardSurfaceAlt,
-                                    ) {
-                                        Text(
-                                            "+ ${preset.subLabel} (${preset.topLabel})",
-                                            color = Color.White,
-                                            fontSize = 10.5.sp,
-                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                                        )
+                            val avail = ExtraShortcutPresets.filter { p -> shortcuts.none { it.id == p.id } }
+                            if (avail.isEmpty()) {
+                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    Text("已添加全部常用预设", color = Color(0x88FFFFFF), fontSize = 11.5.sp)
+                                }
+                            } else {
+                                Column(
+                                    modifier = Modifier.fillMaxSize(),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    avail.chunked(colCount).forEach { rowPresets ->
+                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                            rowPresets.forEach { preset ->
+                                                Surface(
+                                                    onClick = {
+                                                        shortcuts.add(preset)
+                                                        savePersistedShortcuts(context, shortcuts.toList())
+                                                    },
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = RemoteColors.CardSurfaceAlt,
+                                                    modifier = Modifier.weight(1f).height(tileH),
+                                                ) {
+                                                    Column(
+                                                        modifier = Modifier.fillMaxSize().padding(horizontal = 3.dp),
+                                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                                        verticalArrangement = Arrangement.Center,
+                                                    ) {
+                                                        Text("+ ${preset.subLabel}", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                                        Text(preset.topLabel, color = Color(0xAAFFFFFF), fontSize = 8.5.sp, maxLines = 1)
+                                                    }
+                                                }
+                                            }
+                                            repeat(colCount - rowPresets.size) { Spacer(Modifier.weight(1f)) }
+                                        }
                                     }
                                 }
                             }
-                        }
-
-                        val chunkedRows = shortcuts.chunked(colCount)
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = if (controller.isLandscape) 106.dp else 148.dp)
-                                .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            chunkedRows.forEach { rowTiles ->
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                    rowTiles.forEach { tile ->
-                                        ShortcutGridTile(
-                                            tile = tile,
-                                            editing = editingShortcuts,
-                                            onTap = {
-                                                if (editingShortcuts) {
-                                                    shortcuts.remove(tile)
-                                                    savePersistedShortcuts(context, shortcuts.toList())
-                                                } else {
-                                                    executeShortcutTile(tile)
-                                                }
-                                            },
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                    }
-                                    repeat(colCount - rowTiles.size) {
-                                        Spacer(Modifier.weight(1f))
+                        } else {
+                            HorizontalPager(
+                                state = pagerState,
+                                modifier = Modifier.fillMaxSize(),
+                            ) { pageIdx ->
+                                val pageTiles = shortcutPages.getOrElse(pageIdx) { emptyList() }
+                                val chunkedRows = pageTiles.chunked(colCount)
+                                Column(
+                                    modifier = Modifier.fillMaxSize(),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    chunkedRows.forEach { rowTiles ->
+                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                            rowTiles.forEach { tile ->
+                                                ShortcutGridTile(
+                                                    tile = tile,
+                                                    editing = editingShortcuts,
+                                                    tileHeight = tileH,
+                                                    onTap = {
+                                                        if (editingShortcuts) {
+                                                            renameDraft = tile.customName ?: tile.subLabel
+                                                            renamingTile = tile
+                                                        } else {
+                                                            executeShortcutTile(tile)
+                                                        }
+                                                    },
+                                                    onLongPress = {
+                                                        renameDraft = tile.customName ?: tile.subLabel
+                                                        renamingTile = tile
+                                                    },
+                                                    onDelete = {
+                                                        shortcuts.remove(tile)
+                                                        savePersistedShortcuts(context, shortcuts.toList())
+                                                    },
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                            }
+                                            repeat(colCount - rowTiles.size) {
+                                                Spacer(Modifier.weight(1f))
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -676,117 +937,9 @@ fun TriModalKeyboardPanel(
                     }
 
                     Column(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.fillMaxSize().padding(horizontal = 6.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
                     ) {
-                        if (customPickMode) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(Color(0x14FFFFFF), RoundedCornerShape(8.dp))
-                                    .padding(horizontal = 6.dp, vertical = 5.dp),
-                                verticalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                ) {
-                                    Text(
-                                        "联动按键 (${pickedKeys.size}/4)",
-                                        color = RemoteColors.PrimaryBlue,
-                                        fontSize = 10.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    Row(
-                                        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        if (pickedKeys.isEmpty()) {
-                                            Text("点选下方电脑键盘按键（最多 4 键同时联动）", color = Color(0x88FFFFFF), fontSize = 10.sp)
-                                        } else {
-                                            pickedKeys.forEachIndexed { idx, (lbl, vk) ->
-                                                Surface(
-                                                    onClick = { pickedKeys.removeAll { it.second == vk } },
-                                                    shape = CircleShape,
-                                                    color = RemoteColors.PrimaryBlue,
-                                                ) {
-                                                    Row(
-                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                                    ) {
-                                                        Text("${idx + 1}.$lbl", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
-                                                        Icon(Icons.Rounded.Close, contentDescription = null, tint = Color.White, modifier = Modifier.size(10.dp))
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if (pickedKeys.isNotEmpty()) {
-                                        Text(
-                                            "清空",
-                                            color = Color(0xBBFFFFFF),
-                                            fontSize = 10.sp,
-                                            modifier = Modifier.clickable { pickedKeys.clear() }.padding(horizontal = 4.dp),
-                                        )
-                                    }
-                                }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(26.dp)
-                                            .background(RemoteColors.CardSurface, RoundedCornerShape(6.dp))
-                                            .padding(horizontal = 8.dp),
-                                        contentAlignment = Alignment.CenterStart,
-                                    ) {
-                                        if (customShortcutName.isEmpty()) {
-                                            Text("按钮备注名（可选）", color = Color(0x66FFFFFF), fontSize = 10.5.sp)
-                                        }
-                                        BasicTextField(
-                                            value = customShortcutName,
-                                            onValueChange = { if (it.length <= 12) customShortcutName = it },
-                                            singleLine = true,
-                                            textStyle = TextStyle(color = Color.White, fontSize = 11.sp),
-                                            cursorBrush = SolidColor(RemoteColors.PrimaryBlue),
-                                            modifier = Modifier.fillMaxWidth(),
-                                        )
-                                    }
-                                    Surface(
-                                        onClick = {
-                                            pickedKeys.clear()
-                                            customShortcutName = ""
-                                            customPickMode = false
-                                            activeTab = 1
-                                        },
-                                        shape = RoundedCornerShape(6.dp),
-                                        color = RemoteColors.CardSurface,
-                                        modifier = Modifier.height(26.dp),
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp)) {
-                                            Text("取消", color = Color(0xCCFFFFFF), fontSize = 11.sp)
-                                        }
-                                    }
-                                    Surface(
-                                        onClick = { if (pickedKeys.isNotEmpty()) savePickedCustomShortcut() },
-                                        shape = RoundedCornerShape(6.dp),
-                                        color = if (pickedKeys.isEmpty()) RemoteColors.CardSurfaceAlt.copy(alpha = 0.5f) else RemoteColors.PrimaryBlue,
-                                        modifier = Modifier.height(26.dp),
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp)) {
-                                            Text("保存到快捷键", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -879,56 +1032,70 @@ fun TriModalKeyboardPanel(
                     }
                 }
             }
+            }
         }
     }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ShortcutGridTile(
     tile: ShortcutTileDef,
     editing: Boolean,
+    tileHeight: androidx.compose.ui.unit.Dp,
     onTap: () -> Unit,
+    onLongPress: () -> Unit,
+    onDelete: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Surface(
-        onClick = onTap,
-        shape = RoundedCornerShape(8.dp),
-        color = RemoteColors.CardSurface,
-        border = BorderStroke(0.7.dp, if (editing) RemoteColors.DangerRed else RemoteColors.Divider),
-        modifier = modifier.height(44.dp),
-    ) {
-        Box(modifier = Modifier.fillMaxSize()) {
+    Box(modifier = modifier.height(tileHeight)) {
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = RemoteColors.CardSurface,
+            border = BorderStroke(0.7.dp, if (editing) RemoteColors.PrimaryBlue.copy(alpha = 0.78f) else RemoteColors.Divider),
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(RoundedCornerShape(8.dp))
+                .combinedClickable(
+                    onClick = onTap,
+                    onLongClick = onLongPress,
+                ),
+        ) {
             Column(
                 modifier = Modifier.fillMaxSize().padding(horizontal = 3.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
             ) {
                 Text(
-                    text = tile.topLabel,
+                    text = tile.displayTitle,
                     color = Color.White,
-                    fontSize = 10.sp,
+                    fontSize = if (tile.displayTitle.length > 10) 9.sp else 10.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.height(1.dp))
                 Text(
-                    text = tile.subLabel,
-                    color = Color(0xBBFFFFFF),
-                    fontSize = 9.sp,
+                    text = tile.displaySubtitle,
+                    color = Color(0xAAFFFFFF),
+                    fontSize = 8.5.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            if (editing) {
-                Icon(
-                    Icons.Rounded.RemoveCircle,
-                    contentDescription = "删除",
-                    tint = RemoteColors.DangerRed,
-                    modifier = Modifier.align(Alignment.TopEnd).padding(2.dp).size(12.dp),
-                )
-            }
+        }
+        if (editing) {
+            Icon(
+                Icons.Rounded.Cancel,
+                contentDescription = "删除",
+                tint = RemoteColors.DangerRed,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(1.dp)
+                    .size(14.dp)
+                    .clickable(onClick = onDelete),
+            )
         }
     }
 }

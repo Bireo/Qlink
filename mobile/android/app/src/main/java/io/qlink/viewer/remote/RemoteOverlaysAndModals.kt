@@ -428,9 +428,9 @@ fun FloatingMouseOrbsBar(
             VisualScrollSliderTrack(onScroll = onScroll)
         }
 
-        // Bottom-center group: Compact Left button + Right button
-        val botGroupW = with(density) { 122.dp.toPx() }
-        val botGroupH = with(density) { 40.dp.toPx() }
+        // Bottom-center group: Exact 44 + 42 + 44 = 130dp width, 44dp height
+        val botGroupW = with(density) { 130.dp.toPx() }
+        val botGroupH = with(density) { 44.dp.toPx() }
         val botX = ((if (isLandscape) bw * 0.62f else bw * 0.48f) - botGroupW * 0.5f).coerceIn(0f, (bw - botGroupW).coerceAtLeast(0f))
         val botY = ((if (isLandscape) bh - with(density) { 48.dp.toPx() } else bh * 0.84f) - botGroupH * 0.5f).coerceIn(0f, (bh - botGroupH).coerceAtLeast(0f))
 
@@ -497,10 +497,18 @@ private fun VisualScrollSliderTrack(
     onScroll: (dy: Int) -> Unit,
 ) {
     val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val curOnScroll by rememberUpdatedState(onScroll)
     val trackH = 104.dp
     val thumbH = 36.dp
     val maxTravelPx = with(density) { ((trackH - thumbH) * 0.5f - 3.dp).toPx() }
+    val edgeMarginPx = with(density) { 3.dp.toPx() }
     var thumbOffsetY by remember { mutableFloatStateOf(0f) }
+    val animatedThumbY by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = thumbOffsetY,
+        animationSpec = androidx.compose.animation.core.spring(dampingRatio = 0.72f, stiffness = androidx.compose.animation.core.Spring.StiffnessMedium),
+        label = "scroll_thumb_y",
+    )
 
     Box(
         modifier = Modifier
@@ -510,24 +518,50 @@ private fun VisualScrollSliderTrack(
             .background(Color(0xCC202227))
             .pointerInput(Unit) {
                 var accumY = 0f
-                val stepPx = with(density) { 9.dp.toPx() }
+                val stepPx = with(density) { 8.dp.toPx() }
+                var edgeJob: Job? = null
+                var edgeDir = 0
+                fun updateEdge(dir: Int) {
+                    if (dir == edgeDir) return
+                    edgeJob?.cancel()
+                    edgeJob = null
+                    edgeDir = dir
+                    if (dir != 0) {
+                        edgeJob = scope.launch {
+                            delay(140L)
+                            while (true) {
+                                curOnScroll(dir * 90)
+                                delay(65L)
+                            }
+                        }
+                    }
+                }
                 detectDragGestures(
                     onDragStart = { accumY = 0f },
                     onDragEnd = {
+                        updateEdge(0)
                         thumbOffsetY = 0f
                         accumY = 0f
                     },
                     onDragCancel = {
+                        updateEdge(0)
                         thumbOffsetY = 0f
                         accumY = 0f
                     },
                 ) { change, dragAmount ->
                     change.consume()
-                    thumbOffsetY = (thumbOffsetY + dragAmount.y).coerceIn(-maxTravelPx, maxTravelPx)
+                    val nextY = (thumbOffsetY + dragAmount.y).coerceIn(-maxTravelPx, maxTravelPx)
+                    thumbOffsetY = nextY
                     accumY += dragAmount.y
                     if (abs(accumY) >= stepPx) {
-                        onScroll(if (accumY > 0f) -120 else 120)
-                        accumY = 0f
+                        val ticks = (accumY / stepPx).toInt()
+                        curOnScroll(-ticks * 90)
+                        accumY -= ticks * stepPx
+                    }
+                    when {
+                        nextY >= maxTravelPx - edgeMarginPx -> updateEdge(-1)
+                        nextY <= -maxTravelPx + edgeMarginPx -> updateEdge(1)
+                        else -> updateEdge(0)
                     }
                 }
             },
@@ -537,7 +571,7 @@ private fun VisualScrollSliderTrack(
             shape = RoundedCornerShape(6.dp),
             color = Color(0xFFDCDEE4),
             modifier = Modifier
-                .offset { IntOffset(0, thumbOffsetY.roundToInt()) }
+                .offset { IntOffset(0, animatedThumbY.roundToInt()) }
                 .width(22.dp)
                 .height(thumbH),
         ) {
@@ -578,15 +612,39 @@ fun FloatingControlOrb(
     var posXNorm by remember(isLandscape) { mutableFloatStateOf(prefs.getFloat(keyX, defaultX).coerceIn(0.06f, 0.94f)) }
     var posYNorm by remember(isLandscape) { mutableFloatStateOf(prefs.getFloat(keyY, defaultY).coerceIn(0.08f, 0.92f)) }
     val targetYNorm = if (avoidKeyboardBottom) posYNorm.coerceAtMost(if (isLandscape) 0.20f else 0.26f) else posYNorm
+    val animatedXNorm by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = posXNorm,
+        animationSpec = androidx.compose.animation.core.spring(dampingRatio = 0.78f, stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow),
+        label = "orb_snap_x",
+    )
     val animatedYNorm by androidx.compose.animation.core.animateFloatAsState(
         targetValue = targetYNorm,
-        animationSpec = androidx.compose.animation.core.spring(dampingRatio = 0.85f, stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow),
+        animationSpec = androidx.compose.animation.core.spring(dampingRatio = 0.82f, stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow),
         label = "orb_kb_dodge_y",
     )
     var containerSize by remember { mutableStateOf(IntSize(1, 1)) }
-    var dragArmed by remember { mutableStateOf(false) }
+    var dragging by remember { mutableStateOf(false) }
+    var idleDimmed by remember { mutableStateOf(false) }
+    var lastInteractTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(lastInteractTick, dragging) {
+        if (dragging) {
+            idleDimmed = false
+        } else {
+            idleDimmed = false
+            delay(3000L)
+            idleDimmed = true
+        }
+    }
+    val orbAlpha by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = if (dragging) 1f else if (idleDimmed) 0.45f else 0.94f,
+        animationSpec = androidx.compose.animation.core.tween(300),
+        label = "orb_idle_alpha",
+    )
     val density = LocalDensity.current
-    val orbSizePx = with(density) { 38.dp.toPx() }
+    val hitSizePx = with(density) { 48.dp.toPx() }
+    val edgePadPx = with(density) { 14.dp.toPx() }
+    val dragSlopPx = with(density) { 8.dp.toPx() }
+    val tapSlopPx = with(density) { 10.dp.toPx() }
     val curOnExpand by rememberUpdatedState(onExpandToolbar)
 
     Box(
@@ -596,30 +654,22 @@ fun FloatingControlOrb(
     ) {
         val w = containerSize.width.coerceAtLeast(1).toFloat()
         val h = containerSize.height.coerceAtLeast(1).toFloat()
-        val leftPx = (posXNorm * w - orbSizePx * 0.5f).coerceIn(10f, (w - orbSizePx - 10f).coerceAtLeast(10f))
-        val topPx = (animatedYNorm * h - orbSizePx * 0.5f).coerceIn(10f, (h - orbSizePx - 10f).coerceAtLeast(10f))
+        val drawX = if (dragging) posXNorm else animatedXNorm
+        val leftPx = (drawX * w - hitSizePx * 0.5f).coerceIn(edgePadPx, (w - hitSizePx - edgePadPx).coerceAtLeast(edgePadPx))
+        val topPx = (animatedYNorm * h - hitSizePx * 0.5f).coerceIn(edgePadPx, (h - hitSizePx - edgePadPx).coerceAtLeast(edgePadPx))
 
-        Surface(
-            shape = CircleShape,
-            color = if (dragArmed) Color(0xEA3A3D47) else Color(0xCC202228),
-            border = BorderStroke(if (dragArmed) 1.5.dp else 0.8.dp, if (dragArmed) RemoteColors.PrimaryBlue.copy(alpha = 0.85f) else Color(0x26FFFFFF)),
+        Box(
+            contentAlignment = Alignment.Center,
             modifier = Modifier
                 .offset { IntOffset(leftPx.roundToInt(), topPx.roundToInt()) }
-                .size(38.dp)
+                .size(48.dp)
                 .pointerInput(isLandscape, containerSize) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+                        lastInteractTick++
                         var movedDist = 0f
-                        var armed = false
                         var didDrag = false
                         var prev = down.position
-                        val holdJob: Job = scope.launch {
-                            delay(260L)
-                            if (movedDist < 18f) {
-                                armed = true
-                                dragArmed = true
-                            }
-                        }
                         try {
                             while (true) {
                                 val event = awaitPointerEvent()
@@ -628,32 +678,50 @@ fun FloatingControlOrb(
                                 val dy = pt.position.y - prev.y
                                 movedDist += hypot(dx, dy)
                                 prev = pt.position
-                                if (armed) {
-                                    didDrag = true
-                                    posXNorm = ((posXNorm * w + dx) / w).coerceIn(0.06f, 0.94f)
+                                if (movedDist > dragSlopPx) {
+                                    if (!didDrag) {
+                                        didDrag = true
+                                        dragging = true
+                                    }
+                                    posXNorm = ((posXNorm * w + dx) / w).coerceIn(0.05f, 0.95f)
                                     posYNorm = ((posYNorm * h + dy) / h).coerceIn(0.08f, 0.92f)
                                     pt.consume()
-                                } else if (movedDist > 22f) {
-                                    holdJob.cancel()
                                 }
                             }
                         } finally {
-                            holdJob.cancel()
-                            dragArmed = false
+                            dragging = false
+                            lastInteractTick++
                         }
-                        if (didDrag || armed) {
-                            prefs.edit().putFloat(keyX, posXNorm).putFloat(keyY, posYNorm).apply()
-                        } else if (movedDist < 20f) {
+                        if (didDrag) {
+                            // Magnetic snap to nearest left/right safe edge
+                            val snapX = if (posXNorm < 0.5f) {
+                                ((edgePadPx + hitSizePx * 0.5f) / w).coerceIn(0.05f, 0.25f)
+                            } else {
+                                ((w - edgePadPx - hitSizePx * 0.5f) / w).coerceIn(0.75f, 0.95f)
+                            }
+                            posXNorm = snapX
+                            prefs.edit().putFloat(keyX, snapX).putFloat(keyY, posYNorm).apply()
+                        } else if (movedDist <= tapSlopPx) {
                             curOnExpand()
                         }
                     }
                 },
         ) {
-            Box(contentAlignment = Alignment.Center) {
-                QlinkRemoteControlsIcon(
-                    tint = Color(0xEEFFFFFF),
-                    size = 16.dp,
-                )
+            Surface(
+                shape = CircleShape,
+                color = (if (dragging) Color(0xEA3A3D47) else Color(0xCC202228)).copy(alpha = orbAlpha),
+                border = BorderStroke(
+                    if (dragging) 1.5.dp else 0.8.dp,
+                    (if (dragging) RemoteColors.PrimaryBlue.copy(alpha = 0.85f) else Color(0x28FFFFFF)).copy(alpha = orbAlpha),
+                ),
+                modifier = Modifier.size(38.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    QlinkRemoteControlsIcon(
+                        tint = Color.White.copy(alpha = orbAlpha),
+                        size = 16.dp,
+                    )
+                }
             }
         }
     }
@@ -1119,16 +1187,22 @@ fun RemoteTerminalModal(
     var cmdInput by remember { mutableStateOf("") }
     val scroll = rememberScrollState()
 
+    var connectNonce by remember { mutableStateOf(0) }
     BackHandler {
         controller.nativeClient.ptyClose()
         controller.ptyConnected = false
+        controller.ptyError = null
         onDismiss()
     }
-    LaunchedEffect(Unit) {
-        if (!controller.ptyConnected) {
-            withContext(Dispatchers.IO) {
-                controller.nativeClient.ptyOpen(hubWsUrl, targetId, "android-main", 90, 28, forceRelay)
-            }
+    LaunchedEffect(connectNonce) {
+        controller.ptyConnected = false
+        controller.ptyError = null
+        controller.ptyOutput = ""
+        val rc = withContext(Dispatchers.IO) {
+            controller.nativeClient.ptyOpen(hubWsUrl, targetId, "android-main", 90, 28, forceRelay)
+        }
+        if (rc != 0 && controller.ptyError == null) {
+            controller.ptyError = "连接远程终端失败 (code=$rc)"
         }
     }
     LaunchedEffect(controller.ptyOutput.length) {
@@ -1138,13 +1212,49 @@ fun RemoteTerminalModal(
     Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF0D1117)) {
         Column(modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
             RemoteDrawerHeader(
-                title = if (controller.ptyConnected) "远程终端 (已连接)" else "远程终端 (连接中...)",
+                title = when {
+                    controller.ptyConnected -> "远程终端 (已连接)"
+                    controller.ptyError != null -> "远程终端 (连接失败)"
+                    else -> "远程终端 (连接中...)"
+                },
                 onBack = {
                     controller.nativeClient.ptyClose()
                     controller.ptyConnected = false
+                    controller.ptyError = null
                     onDismiss()
                 },
             )
+            controller.ptyError?.let { err ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF381417))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = err,
+                        color = Color(0xFFFF7A75),
+                        fontSize = 11.5.sp,
+                        maxLines = 2,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Surface(
+                        shape = CircleShape,
+                        color = RemoteColors.PrimaryBlue,
+                        modifier = Modifier.clickable { connectNonce += 1 },
+                    ) {
+                        Text(
+                            text = "重试连接",
+                            color = Color.White,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        )
+                    }
+                }
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()

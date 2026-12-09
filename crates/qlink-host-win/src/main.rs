@@ -1615,7 +1615,7 @@ async fn serve_peer(
         )
     };
     let (sub_switch_tx, mut sub_switch_rx) =
-        mpsc::unbounded_channel::<capture_registry::SubscriptionHandle>();
+        mpsc::unbounded_channel::<(capture_registry::SubscriptionHandle, Arc<AtomicBool>)>();
 
     let mut force_idr_flag = producer_ctrl.force_idr.clone();
     let mut peer_protocol_v2 = producer_ctrl.peer_protocol_v2.clone();
@@ -1720,6 +1720,8 @@ async fn serve_peer(
     let mut host_dl_loss_valid = false;
     let mut host_dl_base_rtt_ms: f64 = 0.0;
     let mut host_dl_base_rtt_at = Instant::now();
+    let mut host_dl_win_min_rtt_ms: f64 = f64::MAX;
+    let mut host_dl_win_start_rtt = Instant::now();
     let mut last_synced_route = peer.current_route();
     let mut fec_unrec_1s_win: std::collections::VecDeque<(Instant, u32)> =
         std::collections::VecDeque::with_capacity(8);
@@ -1736,7 +1738,7 @@ async fn serve_peer(
     let video_sender_ctrl = video_sender.clone();
     let video_stop = stop.clone();
     let video_disp_idx = target_display.clone();
-    let video_idr = force_idr_flag.clone();
+    let mut video_idr = force_idr_flag.clone();
     let video_proto_v2 = peer_protocol_v2.clone();
     let video_target_bitrate = target_bitrate.clone();
     let video_target_fps = target_fps.clone();
@@ -1761,12 +1763,17 @@ async fn serve_peer(
         let mut last_local_backoff = Instant::now() - Duration::from_secs(5);
         let mut tx_base_rtt_ms: f64 = 0.0;
         let mut tx_base_rtt_at = Instant::now();
+        let mut tx_win_min_rtt_ms: f64 = f64::MAX;
+        let mut tx_win_start = Instant::now();
+        let mut tx_empty_high_rtt_since: Option<Instant> = None;
+        let mut last_tx_route = video_sender.current_route();
         let mut high_q_since: Option<Instant> = None;
         loop {
             let ready = tokio::select! {
                 biased;
-                Some(new_sub) = sub_switch_rx.recv() => {
+                Some((new_sub, new_idr)) = sub_switch_rx.recv() => {
                     active_sub = new_sub;
+                    video_idr = new_idr;
                     dropping = true;
                     dropping_since = Some(Instant::now());
                     video_idr.store(true, Ordering::Release);
@@ -1828,18 +1835,53 @@ async fn serve_peer(
             // Measure `rtt_q = host_rtt - base_rtt` on every frame and shed P-frames + step down
             // immediately whenever real queuing delay builds up (manual mode still recovers back
             // toward user_ceil once the queue drains!).
+            let live_tx_route = video_sender.current_route();
+            if live_tx_route != last_tx_route {
+                last_tx_route = live_tx_route;
+                tx_base_rtt_ms = 0.0;
+                tx_base_rtt_at = Instant::now();
+                tx_win_min_rtt_ms = f64::MAX;
+                tx_win_start = Instant::now();
+                tx_empty_high_rtt_since = None;
+                high_q_since = None;
+                video_idr.store(true, Ordering::Release);
+            }
             let tx_rtt_ms = video_sender.rtt_ms();
             if tx_rtt_ms.is_finite() && tx_rtt_ms > 0.0 {
-                // BBR-style 10s windowed minimum: prevents multi-second bufferbloat from poisoning
-                // `tx_base_rtt_ms` (previous per-frame 0.998 EMA absorbed 50% of queue growth in 2.4s!).
+                // True 10s windowed-minimum baseline (prevents permanent 0-FPS lockout when
+                // roaming from 20ms Wi-Fi -> 240ms 5G/Relay, while still rejecting brief spikes!).
+                tx_win_min_rtt_ms = tx_win_min_rtt_ms.min(tx_rtt_ms);
                 if tx_base_rtt_ms <= 0.0 || tx_rtt_ms <= tx_base_rtt_ms {
                     tx_base_rtt_ms = tx_rtt_ms;
                     tx_base_rtt_at = Instant::now();
+                    tx_empty_high_rtt_since = None;
+                } else if tx_win_start.elapsed() >= Duration::from_secs(10) {
+                    if tx_win_min_rtt_ms.is_finite() && tx_win_min_rtt_ms < 600.0 {
+                        // Adopt sustained higher physical path RTT (e.g. Wi-Fi -> 5G handoff)
+                        tx_base_rtt_ms = tx_win_min_rtt_ms.min(600.0);
+                        tx_base_rtt_at = Instant::now();
+                    }
+                    tx_win_min_rtt_ms = tx_rtt_ms;
+                    tx_win_start = Instant::now();
                 } else if tx_base_rtt_at.elapsed() >= Duration::from_secs(10)
                     && tx_rtt_ms < (tx_base_rtt_ms + 35.0).min(600.0)
                 {
                     tx_base_rtt_ms = tx_rtt_ms.min(600.0);
                     tx_base_rtt_at = Instant::now();
+                }
+                // Fast physical-RTT shift detector: if local QUIC send buffer is empty (0 queued)
+                // yet RTT stays >= +150ms above old baseline for 1.5s, the physical network changed!
+                if video_sender.queued_bytes() == 0 && tx_rtt_ms - tx_base_rtt_ms >= 150.0 {
+                    let s = *tx_empty_high_rtt_since.get_or_insert_with(Instant::now);
+                    if s.elapsed() >= Duration::from_millis(1500) {
+                        tx_base_rtt_ms = tx_rtt_ms.min(600.0);
+                        tx_base_rtt_at = Instant::now();
+                        tx_empty_high_rtt_since = None;
+                        high_q_since = None;
+                        video_idr.store(true, Ordering::Release);
+                    }
+                } else {
+                    tx_empty_high_rtt_since = None;
                 }
             }
             let tx_rtt_q = if tx_base_rtt_ms > 0.0 && tx_rtt_ms.is_finite() {
@@ -1897,7 +1939,13 @@ async fn serve_peer(
                         dropping_since = Some(Instant::now());
                     }
                     dropping = true;
-                    if !(ready.keyframe && last_backlog_idr.elapsed() >= Duration::from_millis(2500)) {
+                    // Never allow permanent 0-FPS deadlock: permit a survival keyframe every 1.2s
+                    // so QUIC keeps receiving fresh ACKs to decay stale SRTT!
+                    if !(ready.keyframe && last_backlog_idr.elapsed() >= Duration::from_millis(1200)) {
+                        if last_backlog_idr.elapsed() >= Duration::from_millis(1200) {
+                            last_backlog_idr = Instant::now();
+                            video_idr.store(true, Ordering::Release);
+                        }
                         continue;
                     }
                     last_backlog_idr = Instant::now();
@@ -1906,6 +1954,12 @@ async fn serve_peer(
                         dropping_since = Some(Instant::now());
                     }
                     dropping = true;
+                    if dropping_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(900))
+                        && last_backlog_idr.elapsed() >= Duration::from_millis(900)
+                    {
+                        last_backlog_idr = Instant::now();
+                        video_idr.store(true, Ordering::Release);
+                    }
                     continue;
                 }
             }
@@ -2437,7 +2491,7 @@ async fn serve_peer(
                                         user_scale_pct = producer_ctrl.user_scale_pct.clone();
                                         stream_state_rx = producer_ctrl.stream_state_tx.subscribe();
                                         cursor_rx = producer_ctrl.cursor_tx.subscribe();
-                                        let _ = sub_switch_tx.send(low_sub);
+                                        let _ = sub_switch_tx.send((low_sub, producer_ctrl.force_idr.clone()));
                                         if spawn_low {
                                             let reg_bg = cap_reg.clone();
                                             let ctrl_bg = low_ctrl;
@@ -3158,11 +3212,18 @@ async fn serve_peer(
                                     )
                                 });
                             if valid_sid && sig_ok {
-                                let bulk_caps = active_caps
+                                let mut bulk_caps = active_caps
                                     & (qlink_proto::capability::CAP_FILE_DOWNLOAD
                                         | qlink_proto::capability::CAP_FILE_UPLOAD
                                         | qlink_proto::capability::CAP_TERMINAL
                                         | qlink_proto::capability::CAP_PORT_FORWARD);
+                                if peer.same_account {
+                                    // Never strip owner Terminal/PortForward caps when binding qlink-bulk/2
+                                    // to an active desktop session whose preset didn't pre-set them.
+                                    bulk_caps |= (qlink_proto::capability::CAP_TERMINAL
+                                        | qlink_proto::capability::CAP_PORT_FORWARD)
+                                        & effective_policy.host_ceiling_mask();
+                                }
                                 session_perms.update_capabilities(bulk_caps, false);
                                 tracing::info!(
                                     viewer = %peer.viewer_device_id,
@@ -3406,6 +3467,9 @@ async fn serve_peer(
                             }
                             host_dl_base_rtt_ms = 0.0;
                             host_dl_base_rtt_at = Instant::now();
+                            host_dl_win_min_rtt_ms = f64::MAX;
+                            host_dl_win_start_rtt = Instant::now();
+                            force_idr_flag.store(true, Ordering::Release);
                         }
                         let cur_fps = target_fps.load(Ordering::Relaxed);
                         let fps_cap = user_fps_ceiling.load(Ordering::Relaxed);
@@ -3498,11 +3562,19 @@ async fn serve_peer(
                             host_dl_win_start = Instant::now();
                         }
                         if host_rtt_ms > 0.0 && host_rtt_ms.is_finite() {
-                            // 10s windowed min baseline: only drifts upward on clean links so
-                            // sustained bufferbloat can never mask `rtt_queue_ms` congestion!
+                            // 10s windowed-min baseline: adopts genuine physical RTT shifts on Wi-Fi <-> 5G
+                            // handoffs while never letting brief bufferbloat spikes mask real congestion!
+                            host_dl_win_min_rtt_ms = host_dl_win_min_rtt_ms.min(host_rtt_ms);
                             if host_dl_base_rtt_ms <= 0.0 || host_rtt_ms <= host_dl_base_rtt_ms {
                                 host_dl_base_rtt_ms = host_rtt_ms;
                                 host_dl_base_rtt_at = Instant::now();
+                            } else if host_dl_win_start_rtt.elapsed() >= Duration::from_secs(10) {
+                                if host_dl_win_min_rtt_ms.is_finite() && host_dl_win_min_rtt_ms < 600.0 {
+                                    host_dl_base_rtt_ms = host_dl_win_min_rtt_ms.min(600.0);
+                                    host_dl_base_rtt_at = Instant::now();
+                                }
+                                host_dl_win_min_rtt_ms = host_rtt_ms;
+                                host_dl_win_start_rtt = Instant::now();
                             } else if host_dl_base_rtt_at.elapsed() >= Duration::from_secs(10)
                                 && host_dl_loss_pct < 1.0
                                 && host_rtt_ms < (host_dl_base_rtt_ms * 1.25).min(600.0)
@@ -3552,13 +3624,13 @@ async fn serve_peer(
                             peer.set_dynamic_fec_floor(wan_base_fec);
                         }
                         // Separate random wireless loss from real congestion:
-                        // When queuing delay is low (`<25ms`), FEC absorbed all drops (`fec_unrec_1s == 0`),
-                        // and loss is <=4.0%, keep congestion loss at 0.0 so bitrate never sawtooth-crashes
-                        // under normal 2-3% 5G/Wi-Fi wireless loss!
+                        // When queuing delay is mild (`<40ms`), FEC absorbs drops (`fec_unrec_1s <= 1`),
+                        // and loss is <=4.5%, keep congestion loss at 0.0 so manual UHD (22M) / Original (35M)
+                        // never freeze below target under normal 2-3% 5G/Wi-Fi wireless loss!
                         let wireless_random_loss_only = !live_route.is_lan()
-                            && rtt_queue_ms < 25.0
-                            && fec_unrec_1s == 0
-                            && base_dl_loss <= 4.0;
+                            && rtt_queue_ms < 40.0
+                            && fec_unrec_1s <= 1
+                            && base_dl_loss <= 4.5;
                         let v2_transport_loss = if wireless_random_loss_only {
                             0.0
                         } else if base_dl_loss < 5.0 && rtt_queue_ms < 55.0 && fec_unrec_1s <= 2 {
@@ -3754,10 +3826,11 @@ async fn serve_peer(
                         } else {
                             0.0
                         };
+                        let cap_fec = prev_fec.max(wan_base_fec).clamp(0.0, 0.50);
                         let wire_cur_br = ((f64::from(cur_br) * (1.0 + f64::from(prev_fec))).round() as u32)
                             .clamp(1_000, 65_000);
-                        let wire_br_cap = ((f64::from(br_cap) * (1.0 + f64::from(prev_fec))).round() as u32)
-                            .clamp(1_000, 65_000);
+                        let wire_br_cap = ((f64::from(br_cap) * (1.0 + f64::from(cap_fec))).round() as u32)
+                            .clamp(1_000, 75_000);
                         let decision = peer.apply_telemetry(
                             v2_transport_loss,
                             Some(effective_rtt_ms),
@@ -3806,6 +3879,11 @@ async fn serve_peer(
                                     && (manual_severe_streak >= 2
                                         || live_route.is_relay()))
                                     || (clamped > cur_br && cur_br < br_cap && link_clean_for_ramp));
+                            if !is_auto_q && clamped < cur_br && !allow_manual_adapt {
+                                // Prevent Governor's rejected backoff from leaving `broken_at` set
+                                // (which previously locked 14M startup at 14M * 0.90 = 12.6 Mbps!).
+                                peer.on_manual_hold(wire_cur_br);
+                            }
                             if (is_auto_q && (clamped <= cur_br || link_clean_for_ramp)) || allow_manual_adapt {
                                 target_bitrate.store(clamped, Ordering::Relaxed);
                                 if let Ok(mut sqc) = net_sqc.lock() {
@@ -5205,6 +5283,8 @@ fn run_win_capture_encode_loop(
     };
 
     let mut empty_since: Option<Instant> = None;
+    let mut manual_low_br_since: Option<Instant> = None;
+    let mut manual_tier_fallback_active = false;
     while !stop.load(Ordering::Relaxed) {
         if capture_reg.has_subscribers(disp_key, tier) {
             empty_since = None;
@@ -5488,10 +5568,22 @@ fn run_win_capture_encode_loop(
                 (op.width, op.height, op.fps)
             } else {
                 // Manual quality tiers + Scene Intent truly differentiate resolution, QP, and FPS:
-                // Use the user's explicit tier (`manual_tier_kbps`) whenever current rate stays above
-                // the 6 Mbps congestion fallback so transient WAN dips never revoke 2K/4K or inflate minQP!
+                // Hysteresis guard: only fall back from `manual_tier_kbps` if `br_now < 4.5 Mbps`
+                // continuously for >= 4s (recover at >= 6 Mbps), so a transient 5.8 Mbps dip NEVER
+                // revokes 2K/4K resolution or inflates minQP into an IDR storm!
                 let user_tier_br = manual_tier_kbps.load(Ordering::Acquire);
-                let eff_tier_br = if user_tier_br > 0 && br_now >= 6_000 {
+                if user_tier_br > 0 && br_now < 4_500 {
+                    let started = *manual_low_br_since.get_or_insert_with(Instant::now);
+                    if started.elapsed() >= Duration::from_secs(4) {
+                        manual_tier_fallback_active = true;
+                    }
+                } else {
+                    manual_low_br_since = None;
+                    if br_now >= 6_000 || user_tier_br == 0 {
+                        manual_tier_fallback_active = false;
+                    }
+                }
+                let eff_tier_br = if user_tier_br > 0 && !manual_tier_fallback_active {
                     user_tier_br.max(br_now)
                 } else {
                     br_now

@@ -301,10 +301,20 @@ impl FecDecoder {
 
     fn pframe_effective_grace(&self, assembly: &FrameAssembly) -> Duration {
         if assembly.nack_sent_at.is_some() && self.rtt_ms > 0.0 && self.rtt_ms < PFRAME_NACK_MAX_RTT_MS {
-            let nack_ms = (self.rtt_ms * 1.65).clamp(self.reorder_grace.as_millis() as f64, 60.0) as u64;
+            let nack_ms = (self.rtt_ms * 1.45 + 15.0)
+                .clamp(self.reorder_grace.as_millis() as f64, 135.0) as u64;
             Duration::from_millis(nack_ms)
         } else {
             self.reorder_grace
+        }
+    }
+
+    fn pframe_expire_limit(&self, assembly: &FrameAssembly) -> Duration {
+        if assembly.nack_sent_at.is_some() && self.rtt_ms > 0.0 {
+            let ms = (self.rtt_ms * 2.2).clamp(FRAME_EXPIRE.as_millis() as f64, 220.0) as u64;
+            Duration::from_millis(ms)
+        } else {
+            FRAME_EXPIRE
         }
     }
 
@@ -351,20 +361,23 @@ impl FecDecoder {
             if rtt_ms >= PFRAME_NACK_MAX_RTT_MS {
                 return None;
             }
-            // Account for OS timer tick granularity (up to 15.6ms on Windows) + 1.2*RTT while staying well below FRAME_EXPIRE (120ms).
-            let p_budget_ms = (rtt_ms * 1.65 + 18.0)
-                .max(reorder_grace.as_millis() as f64 + 18.0)
-                .clamp(35.0, 85.0);
+            // Account for OS timer tick granularity (up to 15.6ms on Windows) + 1.2*RTT so 60-85ms
+            // 5G/IPv6 P2P links can actually fire and complete selective P-frame NACK rescue!
+            let p_budget_ms = (rtt_ms * 1.85 + 22.0)
+                .max(reorder_grace.as_millis() as f64 + 22.0)
+                .clamp(45.0, 165.0);
             if predicted_arrival_ms >= p_budget_ms {
                 return None;
             }
         }
 
         // Decide whether we have concrete evidence of unrecoverable loss beyond FEC parity:
+        // Add a small reorder credit so 1-2 packet Wi-Fi/5G UDP micro-reordering never triggers false NACKs.
         let seen_span = assembly.highest_shard_seen + 1;
         let observed_holes = seen_span.saturating_sub(total_received);
         let tail_arrived = assembly.highest_shard_seen + 1 >= k + m;
-        let holes_exceed_parity = observed_holes > m;
+        let reorder_credit = if rtt_ms >= 30.0 { 2 } else { 1 };
+        let holes_exceed_parity = observed_holes > m.saturating_add(reorder_credit);
         let tail_stalled = force_tail_check
             && now.saturating_duration_since(assembly.last_shard_at) >= Duration::from_millis(6);
 
@@ -624,7 +637,7 @@ impl FecDecoder {
                 } else if !keyframe_in_flight && newest_deferred.is_some_and(|d| d > id) {
                     self.pframe_effective_grace(a)
                 } else {
-                    FRAME_EXPIRE
+                    self.pframe_expire_limit(a)
                 };
                 if now.saturating_duration_since(a.created_at) >= limit {
                     Some((id, is_kf))
@@ -1232,5 +1245,54 @@ mod tests {
             }
         }
         assert_eq!(out_frame.unwrap().data.as_ref(), frame.as_slice());
+    }
+
+    #[test]
+    fn phase2_70ms_rtt_pframe_nack_rescues_before_expire_and_absorbs_micro_reorder() {
+        let mut dec = FecDecoder::new();
+        dec.set_rtt_ms(70.0);
+        let t0 = Instant::now();
+        let kf = vec![0x11u8; 6_000];
+        let s_kf = encode_frame(
+            &kf,
+            FrameMeta { codec: 1, display_index: 0, frame_id: 1, rtp_ts_90k: 90, keyframe: true, new_frame: true },
+            0.0,
+        ).unwrap();
+        for s in s_kf {
+            let _ = dec.push_datagram(s, t0);
+        }
+        // Send P#2 (6 shards, 0 parity) missing shard #1 at 70ms RTT:
+        let p2 = vec![0x22u8; 6_000];
+        let s_p2 = encode_frame(
+            &p2,
+            FrameMeta { codec: 1, display_index: 0, frame_id: 2, rtp_ts_90k: 180, keyframe: false, new_frame: true },
+            0.0,
+        ).unwrap();
+        let mut nacks = Vec::new();
+        for (i, s) in s_p2.iter().enumerate() {
+            if i == 1 {
+                continue;
+            }
+            let out = dec.push_datagram(s.clone(), t0 + Duration::from_millis(20));
+            nacks.extend(out.nack_requests);
+        }
+        assert_eq!(nacks.len(), 1, "70ms 5G/IPv6 RTT must emit selective P-frame NACK when tail arrives");
+        // Newer P#3 completes while P#2 waits for NACK reply at +95ms (75ms after P#2 start < 116ms grace):
+        let p3 = vec![0x33u8; 2_000];
+        let s_p3 = encode_frame(
+            &p3,
+            FrameMeta { codec: 1, display_index: 0, frame_id: 3, rtp_ts_90k: 270, keyframe: false, new_frame: true },
+            0.0,
+        ).unwrap();
+        for s in s_p3 {
+            let _ = dec.push_datagram(s, t0 + Duration::from_millis(36));
+        }
+        let mid_exp = dec.expire(t0 + Duration::from_millis(90));
+        assert_eq!(mid_exp.dropped_frames, 0, "P#2 waiting on 70ms NACK must NOT prematurely expire at 70ms");
+        // Retransmitted shard #1 arrives at +95ms -> BOTH P#2 and deferred P#3 complete cleanly!
+        let rescue = dec.push_datagram(s_p2[1].clone(), t0 + Duration::from_millis(95));
+        assert_eq!(rescue.completed.len(), 2);
+        assert_eq!(rescue.completed[0].data.as_ref(), p2.as_slice());
+        assert_eq!(rescue.completed[1].data.as_ref(), p3.as_slice());
     }
 }

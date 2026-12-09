@@ -32,7 +32,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, RwLock};
@@ -73,12 +74,178 @@ struct PeerSlot {
     tx: mpsc::Sender<WsOutFrame>,
 }
 
+const RELAY_SHARD_COUNT: usize = 64;
+
+fn relay_mono_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Stage 6 (QLK-047) + v2.1.6: Lock-free hot-path stats (`AtomicU64`) + RwLock peer-pair fast path
+/// that ALSO supports live UDP socket rebind / network-roam re-registration (`n == RELAY_HEADER_LEN`).
 struct RelaySession {
-    peers: [Option<SocketAddr>; 2],
-    created_at: Instant,
-    last_active: Instant,
-    window_start: Instant,
-    window_bytes: u64,
+    peers: std::sync::Mutex<[(Option<SocketAddr>, u64); 2]>,
+    peers_pair: std::sync::RwLock<Option<[SocketAddr; 2]>>,
+    created_at_ms: u64,
+    last_active_ms: AtomicU64,
+    window_sec: AtomicU64,
+    window_bytes: AtomicU64,
+}
+
+impl RelaySession {
+    fn new(now_ms: u64) -> Self {
+        Self {
+            peers: std::sync::Mutex::new([(None, 0), (None, 0)]),
+            peers_pair: std::sync::RwLock::new(None),
+            created_at_ms: now_ms,
+            last_active_ms: AtomicU64::new(now_ms),
+            window_sec: AtomicU64::new(now_ms / 1000),
+            window_bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn resolve_peer(&self, from_raw: SocketAddr, now_ms: u64, is_reg: bool) -> Option<Option<SocketAddr>> {
+        if let Ok(guard) = self.peers_pair.read() {
+            if let Some([p0, p1]) = *guard {
+                if p0 == from_raw {
+                    return Some(Some(p1));
+                } else if p1 == from_raw {
+                    return Some(Some(p0));
+                } else if !is_reg {
+                    return None;
+                }
+            }
+        }
+        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        if peers[0].0 == Some(from_raw) {
+            peers[0].1 = now_ms;
+            Some(peers[1].0)
+        } else if peers[1].0 == Some(from_raw) {
+            peers[1].1 = now_ms;
+            Some(peers[0].0)
+        } else if peers[0].0.is_none() {
+            peers[0] = (Some(from_raw), now_ms);
+            if let (Some(p0), Some(p1)) = (peers[0].0, peers[1].0) {
+                if let Ok(mut w) = self.peers_pair.write() {
+                    *w = Some([p0, p1]);
+                }
+            }
+            Some(peers[1].0)
+        } else if peers[1].0.is_none() {
+            peers[1] = (Some(from_raw), now_ms);
+            if let (Some(p0), Some(p1)) = (peers[0].0, peers[1].0) {
+                if let Ok(mut w) = self.peers_pair.write() {
+                    *w = Some([p0, p1]);
+                }
+            }
+            Some(peers[0].0)
+        } else if is_reg {
+            // Stage 5.4 socket rebind / Wi-Fi <-> 5G roam with valid 128-bit session token:
+            // match same IP first (NAT port rebind), else replace the quieter slot so the active
+            // remote peer is never evicted.
+            let replace_idx = if peers[0].0.is_some_and(|a| a.ip() == from_raw.ip()) {
+                0
+            } else if peers[1].0.is_some_and(|a| a.ip() == from_raw.ip()) {
+                1
+            } else if peers[0].1 <= peers[1].1 {
+                0
+            } else {
+                1
+            };
+            peers[replace_idx] = (Some(from_raw), now_ms);
+            if let (Some(p0), Some(p1)) = (peers[0].0, peers[1].0) {
+                if let Ok(mut w) = self.peers_pair.write() {
+                    *w = Some([p0, p1]);
+                }
+            }
+            Some(peers[1 - replace_idx].0)
+        } else {
+            None
+        }
+    }
+
+    fn record_and_check_rate(&self, now_ms: u64, n: usize, max_bytes_per_sec: u64) -> bool {
+        self.last_active_ms.store(now_ms, Ordering::Relaxed);
+        let cur_sec = now_ms / 1000;
+        let prev_sec = self.window_sec.load(Ordering::Relaxed);
+        if cur_sec != prev_sec
+            && self
+                .window_sec
+                .compare_exchange(prev_sec, cur_sec, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.window_bytes.store(0, Ordering::Relaxed);
+        }
+        let used = self.window_bytes.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+        used <= max_bytes_per_sec
+    }
+}
+
+struct ShardedRelayMap {
+    shards: [std::sync::RwLock<HashMap<[u8; 16], Arc<RelaySession>>>; RELAY_SHARD_COUNT],
+    count: AtomicUsize,
+}
+
+impl ShardedRelayMap {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| std::sync::RwLock::new(HashMap::new())),
+            count: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn shard_idx(token: &[u8; 16]) -> usize {
+        (token[0] as usize) & (RELAY_SHARD_COUNT - 1)
+    }
+
+    #[inline]
+    fn get(&self, token: &[u8; 16]) -> Option<Arc<RelaySession>> {
+        let g = self.shards[Self::shard_idx(token)]
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        g.get(token).cloned()
+    }
+
+    fn insert(&self, token: [u8; 16], sess: RelaySession) {
+        let mut g = self.shards[Self::shard_idx(&token)]
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if g.insert(token, Arc::new(sess)).is_none() {
+            self.count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn remove(&self, token: &[u8; 16]) {
+        let mut g = self.shards[Self::shard_idx(token)]
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if g.remove(token).is_some() {
+            self.count.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn retain_live(&self, now_ms: u64, max_idle_ms: u64, max_life_ms: u64) {
+        let mut total_removed = 0usize;
+        for shard in &self.shards {
+            let mut g = shard.write().unwrap_or_else(|e| e.into_inner());
+            let before = g.len();
+            g.retain(|_, s| {
+                let last = s.last_active_ms.load(Ordering::Relaxed);
+                now_ms.saturating_sub(last) < max_idle_ms
+                    && now_ms.saturating_sub(s.created_at_ms) < max_life_ms
+            });
+            total_removed += before.saturating_sub(g.len());
+        }
+        if total_removed > 0 {
+            self.count.fetch_sub(total_removed, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.count.load(Ordering::Relaxed)
+    }
 }
 
 const PENDING_TTL: Duration = Duration::from_secs(60);
@@ -125,7 +292,14 @@ struct WsRelayTunnel {
     viewer_tx: mpsc::Sender<WsOutFrame>,
     host_tx: mpsc::Sender<WsOutFrame>,
     last_active_ms: Arc<std::sync::atomic::AtomicU64>,
+    created_at_ms: u64,
+    /// M-05: Per-session 1-second byte rate limiter for WS Relay (`[0x04]`).
+    rate_window_start_ms: Arc<std::sync::atomic::AtomicU64>,
+    rate_window_bytes: Arc<std::sync::atomic::AtomicU64>,
 }
+
+const MAX_WS_RELAY_TUNNELS: usize = 2048;
+const MAX_WS_RELAY_LIFETIME_MS: u64 = 6 * 3600 * 1000;
 
 #[derive(Clone, Debug)]
 struct QrSession {
@@ -328,7 +502,7 @@ pub struct HubState {
     hosts: RwLock<HashMap<String, PeerSlot>>,
     pending_sessions: RwLock<HashMap<String, PendingSession>>,
     ws_relay_tunnels: RwLock<HashMap<String, WsRelayTunnel>>,
-    relay_sessions: RwLock<HashMap<[u8; 16], RelaySession>>,
+    relay_sessions: ShardedRelayMap,
     control_leases: RwLock<HashMap<String, ActiveControlLease>>,
     control_nudges: RwLock<HashMap<String, Vec<ControlNudgeItem>>>,
     nudge_cooldowns: RwLock<HashMap<(String, String), u64>>,
@@ -433,7 +607,7 @@ pub async fn start_hub_with_security(
         hosts: RwLock::new(HashMap::new()),
         pending_sessions: RwLock::new(HashMap::new()),
         ws_relay_tunnels: RwLock::new(HashMap::new()),
-        relay_sessions: RwLock::new(HashMap::new()),
+        relay_sessions: ShardedRelayMap::new(),
         control_leases: RwLock::new(HashMap::new()),
         control_nudges: RwLock::new(HashMap::new()),
         nudge_cooldowns: RwLock::new(HashMap::new()),
@@ -466,22 +640,42 @@ pub async fn start_hub_with_security(
         loop {
             tick.tick().await;
             cleanup_state.pending_sessions.write().await.retain(|_, s| s.is_live());
-            let now = Instant::now();
             let now_ms = now_unix_ms();
             cleanup_state.ws_relay_tunnels.write().await.retain(|_, t| {
                 now_ms.saturating_sub(t.last_active_ms.load(std::sync::atomic::Ordering::Relaxed)) < 300_000
+                    && now_ms.saturating_sub(t.created_at_ms) < MAX_WS_RELAY_LIFETIME_MS
                     && !t.viewer_tx.is_closed()
                     && !t.host_tx.is_closed()
             });
-            cleanup_state.relay_sessions.write().await.retain(|_, s| {
-                now.duration_since(s.last_active) < Duration::from_secs(300)
-                    && now.duration_since(s.created_at) < Duration::from_secs(3600 * 6)
-            });
+            let now_mono = relay_mono_ms();
+            cleanup_state
+                .relay_sessions
+                .retain_live(now_mono, 300_000, 3_600_000 * 6);
             cleanup_state
                 .qr_sessions
                 .write()
                 .await
                 .retain(|_, q| q.expires_at_ms > now_ms);
+            // M-25: Prune control leases, nudges, nudge cooldowns, and login failures.
+            cleanup_state
+                .control_leases
+                .write()
+                .await
+                .retain(|_, v| now_ms.saturating_sub(v.updated_at_ms) <= CONTROL_LEASE_TTL_MS);
+            cleanup_state.control_nudges.write().await.retain(|_, list| {
+                list.retain(|n| now_ms.saturating_sub(n.created_at_ms) <= CONTROL_NUDGE_TTL_MS);
+                !list.is_empty()
+            });
+            cleanup_state
+                .nudge_cooldowns
+                .write()
+                .await
+                .retain(|_, &mut ts| now_ms.saturating_sub(ts) < CONTROL_NUDGE_COOLDOWN_MS);
+            cleanup_state.accounts.prune_login_failures();
+            // M-26: Prune connect telemetry JSONL files older than 14 days.
+            if let Some(ref dir) = cleanup_state.telemetry.log_dir {
+                prune_old_telemetry_files(dir, 14);
+            }
             cleanup_state.otp_store.prune_expired();
             cleanup_state.security.prune_expired();
         }
@@ -522,6 +716,8 @@ pub async fn start_hub_with_security(
             .route("/api/auth/qr/confirm", post(qr_confirm_handler))
             .route("/api/auth/qr/cancel", post(qr_cancel_handler))
             .route("/api/account/profile", patch(update_profile_handler))
+            .route("/api/account", delete(delete_account_handler))
+            .route("/api/account/export", get(export_account_handler))
             .route("/api/devices/mine", get(my_devices_handler))
             .route("/api/devices/bind", post(bind_device_handler))
             .route("/api/devices/{device_id}/control-session", post(control_session_handler))
@@ -599,6 +795,10 @@ pub async fn start_hub_with_security(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+            tracing::info!("Qlink Hub received shutdown signal; draining connections");
+        })
         .await?;
         Ok(())
     });
@@ -663,10 +863,7 @@ async fn blacklist_and_audit_middleware(
         // (while still enforcing manual/scanner/auth bans on unauthenticated or auth routes).
         let is_rate_ban = ban.reason.starts_with("rate_limited")
             || ban.reason.starts_with("ws_conn_limit");
-        // Signaling `/ws` authenticates via Ed25519 signature immediately after upgrade and has its
-        // own per-IP concurrent slot limit; exempting it from CGNAT rate-limit bans prevents a
-        // noisy carrier NAT neighbor from kicking logged-in desktop hosts offline.
-        if !((has_valid_account || path.ends_with("/ws")) && is_rate_ban) {
+        if !(has_valid_account && is_rate_ban) {
             return (
                 StatusCode::FORBIDDEN,
                 Json(serde_json::json!({
@@ -978,6 +1175,8 @@ struct LoginCodeReq {
     code: String,
     #[serde(default)]
     channel: Option<String>,
+    #[serde(default)]
+    totp_code: Option<String>,
 }
 
 async fn login_code_handler(
@@ -1009,10 +1208,11 @@ async fn login_code_handler(
             Json(serde_json::json!({ "error": e.to_string() })),
         );
     }
-    match state.accounts.ensure_account_for_otp(
+    match state.accounts.ensure_account_for_otp_with_totp(
         &target.normalized,
         target.channel == OtpChannel::Email,
         target.plain_phone.as_deref(),
+        req.totp_code.as_deref(),
     ) {
         Ok((token, user)) => (
             StatusCode::OK,
@@ -1030,6 +1230,8 @@ struct ResetPasswordReq {
     account: String,
     code: String,
     new_password: String,
+    #[serde(default)]
+    totp_code: Option<String>,
 }
 
 async fn reset_password_handler(
@@ -1060,10 +1262,11 @@ async fn reset_password_handler(
             Json(serde_json::json!({ "error": e.to_string() })),
         );
     }
-    match state.accounts.reset_password_by_identifier(
+    match state.accounts.reset_password_by_identifier_with_totp(
         &target.normalized,
         target.plain_phone.as_deref(),
         &req.new_password,
+        req.totp_code.as_deref(),
     ) {
         Ok((token, user)) => (
             StatusCode::OK,
@@ -1563,6 +1766,91 @@ async fn admin_set_relay_policy_handler(
     }
 }
 
+/// M-26: Prunes `telemetry-day-*.jsonl` files older than `retention_days` (default 14 days).
+fn prune_old_telemetry_files(root: &std::path::Path, retention_days: u64) {
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
+    let cutoff_day = (now_unix_ms() / 86_400_000).saturating_sub(retention_days);
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Some(rest) = name_str
+            .strip_prefix("telemetry-day-")
+            .and_then(|s| s.strip_suffix(".jsonl"))
+        {
+            if let Ok(day) = rest.parse::<u64>() {
+                if day < cutoff_day {
+                    let _ = std::fs::remove_file(ent.path());
+                }
+            }
+        }
+    }
+}
+
+async fn delete_account_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let user = match require_account(&state, &headers) {
+        Ok(u) => u,
+        Err(err) => return err,
+    };
+    let owned_ids: Vec<String> = state
+        .accounts
+        .devices_for_account(&user.id)
+        .into_iter()
+        .map(|d| d.device_id)
+        .collect();
+    match state.accounts.delete_account(&user.id) {
+        Ok(removed_devices) => {
+            if !owned_ids.is_empty() {
+                let mut leases = state.control_leases.write().await;
+                let mut tunnels = state.ws_relay_tunnels.write().await;
+                for did in &owned_ids {
+                    leases.remove(did);
+                    tunnels.retain(|_, t| t.target_device_id != *did);
+                }
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "deleted_account_id": user.id,
+                    "removed_devices": removed_devices,
+                })),
+            )
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn export_account_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let user = match require_account(&state, &headers) {
+        Ok(u) => u,
+        Err(err) => return err,
+    };
+    let devices = state.accounts.devices_for_account(&user.id);
+    let sessions = state.accounts.list_sessions(&user.id);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "exported_at_ms": now_unix_ms(),
+            "user": user,
+            "devices": devices,
+            "active_sessions": sessions,
+        })),
+    )
+}
+
 async fn me_handler(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
@@ -1598,6 +1886,13 @@ struct BindDeviceReq {
     hardware: Option<serde_json::Value>,
     #[serde(default)]
     installed_apps: Option<Vec<accounts::InstalledAppInfo>>,
+    /// SEC-03: Device Ed25519 Proof-of-Possession (optional when request carries matching signed X-Qlink-* headers).
+    #[serde(default)]
+    public_key_hex: Option<String>,
+    #[serde(default)]
+    bind_timestamp: Option<u64>,
+    #[serde(default)]
+    bind_signature_hex: Option<String>,
 }
 
 async fn bind_device_handler(
@@ -1609,6 +1904,64 @@ async fn bind_device_handler(
         Ok(u) => u,
         Err(err) => return err,
     };
+
+    // SEC-03: Cryptographically require target device Ed25519 private-key Proof-of-Possession (PoP).
+    // Satisfied by EITHER:
+    //   (A) Request Ed25519 signature headers (already verified by `signature_anti_replay_middleware`)
+    //       whose authenticated `X-Qlink-Device-Id` / `X-Qlink-Pubkey` matches `req.device_id`, OR
+    //   (B) Explicit body PoP (`public_key_hex`, `bind_timestamp`, `bind_signature_hex`) signing
+    //       `QLINK-BIND-V1\n{user.id}\n{device_id}\n{bind_timestamp}`.
+    let target_dev_id = req.device_id.trim();
+    let header_pop_ok = headers
+        .get("x-qlink-signature")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .is_some()
+        && headers
+            .get("x-qlink-device-id")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|id| id.trim() == target_dev_id)
+        && headers
+            .get("x-qlink-pubkey")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|hex_pk| hex::decode(hex_pk.trim()).ok())
+            .is_some_and(|pk| pk.len() == 32 && derive_device_id(&pk) == target_dev_id);
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let body_pop_ok = match (
+        req.public_key_hex.as_deref(),
+        req.bind_timestamp,
+        req.bind_signature_hex.as_deref(),
+    ) {
+        (Some(pk_hex), Some(ts), Some(sig_hex)) => {
+            match (hex::decode(pk_hex.trim()), hex::decode(sig_hex.trim())) {
+                (Ok(pk), Ok(sig)) => qlink_net::identity::verify_bind_device_pop(
+                    &user.id,
+                    target_dev_id,
+                    &pk,
+                    ts,
+                    &sig,
+                    now_unix,
+                ),
+                _ => false,
+            }
+        }
+        _ => false,
+    };
+
+    if !header_pop_ok && !body_pop_ok {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "设备绑定缺少目标设备 Ed25519 私钥持有证明 (PoP)",
+                "code": "device_pop_required"
+            })),
+        );
+    }
+
     match state.accounts.bind_device_full(
         &user.id,
         &req.device_id,
@@ -1865,8 +2218,8 @@ async fn control_session_handler(
             .devices_for_account(&user.id)
             .iter()
             .any(|d| d.device_id == target_id);
-        let is_self_host = !ctrl_id.is_empty() && ctrl_id == target_id;
-        if !owns_target && !is_self_host {
+        // M-19: Never trust unverified `ctrl_id == target_id` from request body; require ownership.
+        if !owns_target {
             return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "无权断开此设备的远程控制" })));
         }
         leases.remove(&target_id);
@@ -1882,6 +2235,15 @@ async fn control_session_handler(
 
     if target_id == ctrl_id {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "不能远程控制本机设备" })));
+    }
+
+    // M-19: Caller must own `ctrl_id` (or `target_id`) so arbitrary accounts cannot lock out
+    // or hijack control leases belonging to other users.
+    let user_devices = state.accounts.devices_for_account(&user.id);
+    let owns_ctrl = user_devices.iter().any(|d| d.device_id == ctrl_id);
+    let owns_target = user_devices.iter().any(|d| d.device_id == target_id);
+    if !owns_ctrl && !owns_target {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "无权操作非本账号设备的控制租约" })));
     }
 
     if action == "release" {
@@ -1985,15 +2347,25 @@ async fn nudge_device_handler(
     axum::extract::Path(device_id): axum::extract::Path<String>,
     Json(body): Json<NudgeBody>,
 ) -> impl IntoResponse {
-    if let Err(err) = require_account(&state, &headers) {
-        return err;
-    }
-    let target_id = device_id.trim().to_string();
+    let user = match require_account(&state, &headers) {
+        Ok(u) => u,
+        Err(err) => return err,
+    };
+    let target_id = state.accounts.resolve_device_id(device_id.trim());
     let from_id = body.from_device_id.unwrap_or_default().trim().chars().take(96).collect::<String>();
     let from_name_raw = body.from_name.unwrap_or_default().trim().chars().take(64).collect::<String>();
     let from_name = if from_name_raw.is_empty() { "另一台设备".to_string() } else { from_name_raw };
     if target_id.is_empty() || from_id.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "缺少设备信息" })));
+    }
+    // M-19: Prevent cross-account IDOR probing of arbitrary devices' control status & controller names.
+    let owns_target = state
+        .accounts
+        .devices_for_account(&user.id)
+        .iter()
+        .any(|d| d.device_id == target_id);
+    if !owns_target {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "无权提醒非本账号设备" })));
     }
     let now_ms = now_unix_ms();
     let active = {
@@ -2160,14 +2532,29 @@ async fn power_device_handler(
     )
 }
 
-pub const LATEST_CLIENT_VERSION: &str = "2.0.0";
+pub const LATEST_CLIENT_VERSION: &str = "2.1.3";
 const DEFAULT_PUBLIC_ORIGIN: &str = "https://8.156.41.13";
 
 fn load_update_manifest() -> Option<serde_json::Value> {
+    static CACHE: OnceLock<std::sync::Mutex<Option<(String, Instant, Option<serde_json::Value>)>>> =
+        OnceLock::new();
     let path = std::env::var("QLINK_UPDATE_MANIFEST_FILE")
         .unwrap_or_else(|_| "/var/lib/qlink/update-manifest.json".to_string());
-    let text = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&text).ok()
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((ref cached_path, cached_at, ref val)) = *g {
+            if *cached_path == path && cached_at.elapsed() < Duration::from_secs(5) {
+                return val.clone();
+            }
+        }
+    }
+    let loaded = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok());
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((path, Instant::now(), loaded.clone()));
+    }
+    loaded
 }
 
 fn resolve_public_origin(headers: &HeaderMap) -> String {
@@ -2224,17 +2611,17 @@ fn build_effective_update_manifest(origin: &str) -> serde_json::Value {
         "notes": "性能优化与体验升级",
         "mandatory": false,
         "windows": {
-            "url": format!("{origin}/downloads/Qlink_{LATEST_CLIENT_VERSION}_x64-setup.exe"),
+            "url": format!("https://github.com/Bireo/Qlink/releases/download/v{LATEST_CLIENT_VERSION}/Qlink_{LATEST_CLIENT_VERSION}_x64-setup.exe"),
             "sha256": "",
             "size": 0
         },
         "android": {
-            "url": format!("{origin}/downloads/Qlink-Android-{LATEST_CLIENT_VERSION}.apk"),
+            "url": format!("https://github.com/Bireo/Qlink/releases/download/v{LATEST_CLIENT_VERSION}/Qlink-Android-{LATEST_CLIENT_VERSION}.apk"),
             "sha256": "",
             "size": 0
         },
         "ios": {
-            "url": format!("{origin}/downloads/Qlink-iOS-{LATEST_CLIENT_VERSION}.ipa"),
+            "url": format!("https://github.com/Bireo/Qlink/releases/download/v{LATEST_CLIENT_VERSION}/Qlink-iOS-{LATEST_CLIENT_VERSION}.ipa"),
             "sha256": "",
             "size": 0,
             "altstore_source_url": altstore_url
@@ -2574,7 +2961,7 @@ async fn admin_p2p_stats_handler(
 
 async fn health_handler(State(state): State<Arc<HubState>>) -> impl IntoResponse {
     let hosts = state.hosts.read().await.len();
-    let relays = state.relay_sessions.read().await.len();
+    let relays = state.relay_sessions.len();
     let email_provider = state.otp_gateways.email_provider();
     let sms_provider = state.otp_gateways.sms_provider();
     let latest_ver = load_update_manifest()
@@ -2627,16 +3014,12 @@ async fn ws_handler(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let ip = state.security.client_ip(Some(peer), &headers);
-    if let Some(ban) = state.security.check_banned(ip) {
-        let is_rate_ban = ban.reason.starts_with("rate_limited")
-            || ban.reason.starts_with("ws_conn_limit");
-        if !is_rate_ban {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "error": "IP 已被封禁", "code": "ip_blacklisted" })),
-            )
-                .into_response();
-        }
+    if state.security.check_banned(ip).is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "IP 已被封禁", "code": "ip_blacklisted" })),
+        )
+            .into_response();
     }
     let Some(permit) = state.security.try_acquire_ws_slot(ip) else {
         state
@@ -2657,22 +3040,13 @@ async fn ws_handler(
 async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: WsIpPermit) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (tx, mut rx) = mpsc::channel::<WsOutFrame>(128);
-    // Dedicated high-priority heartbeat channel so WS relay backpressure can never drop/delay Pongs.
-    let (pong_tx, mut pong_rx) = mpsc::channel::<Vec<u8>>(32);
 
     let writer = tokio::spawn(async move {
         let mut ping_iv = tokio::time::interval(Duration::from_secs(35));
-        ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ping_iv.tick().await;
         loop {
             tokio::select! {
-                biased;
-                maybe_pong = pong_rx.recv() => {
-                    let Some(data) = maybe_pong else { break };
-                    if ws_tx.send(Message::Binary(data.into())).await.is_err() {
-                        break;
-                    }
-                }
                 maybe_frame = rx.recv() => {
                     let Some(frame) = maybe_frame else { break };
                     let data = match frame {
@@ -2700,12 +3074,10 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
     while let Ok(Some(Ok(frame))) =
         tokio::time::timeout(Duration::from_secs(90), ws_rx.next()).await
     {
-        // If writer already exited on TCP send error, tear down immediately instead of swallowing Pongs.
-        if tx.is_closed() || pong_tx.is_closed() {
-            break;
-        }
-        let Message::Binary(bytes) = frame else {
-            continue;
+        let bytes = match frame {
+            Message::Binary(b) => b,
+            Message::Close(_) => break,
+            _ => continue,
         };
 
         // Fast-path: E2EE QUIC WebSocket Relay Tunnel (`[0x04 | 16-byte session_id | quic_datagram]`)
@@ -2715,17 +3087,45 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                 continue;
             }
             if let Ok(session_id) = std::str::from_utf8(&bytes[1..17]) {
+                let now_ms = now_unix_ms();
                 let target_tx = {
                     let tunnels = state.ws_relay_tunnels.read().await;
                     if let Some(t) = tunnels.get(session_id) {
-                        t.last_active_ms
-                            .store(now_unix_ms(), std::sync::atomic::Ordering::Relaxed);
-                        if t.viewer_tx.same_channel(&tx) {
-                            Some(t.host_tx.clone())
-                        } else if t.host_tx.same_channel(&tx) {
-                            Some(t.viewer_tx.clone())
-                        } else {
+                        if now_ms.saturating_sub(t.created_at_ms) >= MAX_WS_RELAY_LIFETIME_MS {
                             None
+                        } else {
+                            // M-05: Per-session Mbps rate cap matching UDP relay (`relay_max_bytes_per_sec`).
+                            let prev_start = t
+                                .rate_window_start_ms
+                                .load(std::sync::atomic::Ordering::Relaxed);
+                            let allowed = if now_ms.saturating_sub(prev_start) >= 1000 {
+                                t.rate_window_start_ms
+                                    .store(now_ms, std::sync::atomic::Ordering::Relaxed);
+                                t.rate_window_bytes.store(
+                                    bytes.len() as u64,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                                true
+                            } else {
+                                let used = t.rate_window_bytes.fetch_add(
+                                    bytes.len() as u64,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                ) + bytes.len() as u64;
+                                used <= state.relay_max_bytes_per_sec
+                            };
+                            if !allowed {
+                                None
+                            } else {
+                                t.last_active_ms
+                                    .store(now_ms, std::sync::atomic::Ordering::Relaxed);
+                                if t.viewer_tx.same_channel(&tx) {
+                                    Some(t.host_tx.clone())
+                                } else if t.host_tx.same_channel(&tx) {
+                                    Some(t.viewer_tx.clone())
+                                } else {
+                                    None
+                                }
+                            }
                         }
                     } else {
                         None
@@ -2741,28 +3141,33 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
             continue;
         }
 
-        if request_window.elapsed() >= Duration::from_secs(10) {
-            request_window = Instant::now();
-            request_count = 0;
-        }
-        request_count += 1;
-        if request_count > 100 {
-            break;
-        }
         let Ok(env) = SignalEnvelope::decode(bytes.as_ref()) else {
             continue;
         };
         let Some(body) = env.body else {
             continue;
         };
+        if !matches!(body, SignalBody::Ping(_) | SignalBody::Pong(_)) {
+            if request_window.elapsed() >= Duration::from_secs(10) {
+                request_window = Instant::now();
+                request_count = 0;
+            }
+            request_count += 1;
+            if request_count > 100 {
+                tracing::warn!(
+                    device_id = ?registered_device_id,
+                    request_count,
+                    "signaling WS rate limit exceeded (>100 non-heartbeat msgs/10s); closing"
+                );
+                break;
+            }
+        }
 
         match body {
             SignalBody::Ping(p) => {
-                let bytes = SignalEnvelope::wrap(SignalBody::Pong(Pong { ts_ms: p.ts_ms }))
-                    .encode_to_vec();
-                if pong_tx.try_send(bytes).is_err() && pong_tx.is_closed() {
-                    break;
-                }
+                let _ = tx.try_send(WsOutFrame::Signal(SignalEnvelope::wrap(SignalBody::Pong(
+                    Pong { ts_ms: p.ts_ms },
+                ))));
             }
             SignalBody::Pong(_) => {}
             SignalBody::RegisterHost(reg) => {
@@ -3028,16 +3433,9 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                 let mut token = [0u8; 16];
                 let grant = if allow_pure_relay {
                     rand::thread_rng().fill_bytes(&mut token);
-                    state.relay_sessions.write().await.insert(
-                        token,
-                        RelaySession {
-                            peers: [None, None],
-                            created_at: now,
-                            last_active: now,
-                            window_start: now,
-                            window_bytes: 0,
-                        },
-                    );
+                    state
+                        .relay_sessions
+                        .insert(token, RelaySession::new(relay_mono_ms()));
                     let expires = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
@@ -3079,7 +3477,7 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                 {
                     pending.remove(&session_id);
                     if allow_pure_relay {
-                        state.relay_sessions.write().await.remove(&token);
+                        state.relay_sessions.remove(&token);
                     }
                 }
             }
@@ -3107,40 +3505,48 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                     let allow_pure_relay = state.accounts.allow_pure_relay() && !grant.session_token.is_empty();
                     if resp.accepted {
                         if allow_pure_relay {
-                            state.ws_relay_tunnels.write().await.insert(
-                                resp.session_id.clone(),
-                                WsRelayTunnel {
-                                    target_device_id,
-                                    viewer_tx: viewer_tx.clone(),
-                                    host_tx: tx.clone(),
-                                    last_active_ms: Arc::new(std::sync::atomic::AtomicU64::new(
-                                        now_unix_ms(),
-                                    )),
-                                },
-                            );
+                            let mut tunnels = state.ws_relay_tunnels.write().await;
+                            let now_ms = now_unix_ms();
+                            if tunnels.len() < MAX_WS_RELAY_TUNNELS {
+                                tunnels.insert(
+                                    resp.session_id.clone(),
+                                    WsRelayTunnel {
+                                        target_device_id,
+                                        viewer_tx: viewer_tx.clone(),
+                                        host_tx: tx.clone(),
+                                        last_active_ms: Arc::new(
+                                            std::sync::atomic::AtomicU64::new(now_ms),
+                                        ),
+                                        created_at_ms: now_ms,
+                                        rate_window_start_ms: Arc::new(
+                                            std::sync::atomic::AtomicU64::new(now_ms),
+                                        ),
+                                        rate_window_bytes: Arc::new(
+                                            std::sync::atomic::AtomicU64::new(0),
+                                        ),
+                                    },
+                                );
+                            }
+                            drop(tunnels);
                             resp.relay_grant = Some(grant.clone());
                         } else {
                             resp.relay_grant = None;
                         }
-                        // Send the backup RelayGrant (or explicit None when pure relay is disabled) back to Host as well.
-                        let _ = tx
-                            .send(WsOutFrame::Signal(SignalEnvelope::wrap(
-                                SignalBody::ConnectResponse(ConnectResponse {
-                                    session_id: resp.session_id.clone(),
-                                    accepted: true,
-                                    error: String::new(),
-                                    host_public_key: resp.host_public_key.clone(),
-                                    candidates: Vec::new(),
-                                    relay_grant: if allow_pure_relay { Some(grant) } else { None },
-                                }),
-                            )))
-                            .await;
+                        // M-25: Use `try_send` so a stalled consumer can NEVER HoL-block the Host's signaling loop.
+                        let _ = tx.try_send(WsOutFrame::Signal(SignalEnvelope::wrap(
+                            SignalBody::ConnectResponse(ConnectResponse {
+                                session_id: resp.session_id.clone(),
+                                accepted: true,
+                                error: String::new(),
+                                host_public_key: resp.host_public_key.clone(),
+                                candidates: Vec::new(),
+                                relay_grant: if allow_pure_relay { Some(grant) } else { None },
+                            }),
+                        )));
                     }
-                    let _ = viewer_tx
-                        .send(WsOutFrame::Signal(SignalEnvelope::wrap(
-                            SignalBody::ConnectResponse(resp),
-                        )))
-                        .await;
+                    let _ = viewer_tx.try_send(WsOutFrame::Signal(SignalEnvelope::wrap(
+                        SignalBody::ConnectResponse(resp),
+                    )));
                 }
             }
             SignalBody::CandidateTrickle(trickle) => {
@@ -3184,8 +3590,10 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
             // so its device card never stays stuck showing "被控中".
             state.control_leases.write().await.remove(&dev_id);
             state.control_nudges.write().await.remove(&dev_id);
+            tracing::info!(device_id = %dev_id, "Host disconnected");
+        } else {
+            tracing::debug!(device_id = %dev_id, "Superseded Host WS cleaned up");
         }
-        tracing::info!(device_id = %dev_id, "Host disconnected");
     }
 }
 
@@ -3222,45 +3630,24 @@ async fn run_relay_server(sock: UdpSocket, state: Arc<HubState>) {
         let Ok(token): Result<[u8; 16], _> = buf[1..RELAY_HEADER_LEN].try_into() else {
             continue;
         };
-        let mut sessions = state.relay_sessions.write().await;
-        let Some(sess) = sessions.get_mut(&token) else {
+        // Stage 6 (QLK-047): Sharded read-lock lookup + AtomicU64 stats + OnceLock peer fast path
+        // (zero global write lock, never held across `.await`).
+        let Some(sess) = state.relay_sessions.get(&token) else {
             continue;
         };
-        let now = Instant::now();
-        sess.last_active = now;
-
-        let target = if sess.peers[0] == Some(from_raw) {
-            sess.peers[1]
-        } else if sess.peers[1] == Some(from_raw) {
-            sess.peers[0]
-        } else if sess.peers[0].is_none() {
-            sess.peers[0] = Some(from_raw);
-            sess.peers[1]
-        } else if sess.peers[1].is_none() {
-            sess.peers[1] = Some(from_raw);
-            sess.peers[0]
-        } else {
+        let now_ms = relay_mono_ms();
+        let is_reg = n == RELAY_HEADER_LEN;
+        let Some(target) = sess.resolve_peer(from_raw, now_ms, is_reg) else {
             continue;
         };
-
-        if n == RELAY_HEADER_LEN {
-            // M4 Relay QAD: echo observed public SocketAddr back on registration (zero extra STUN RTT!)
+        if is_reg {
+            sess.last_active_ms.store(now_ms, Ordering::Relaxed);
             let qad = build_relay_qad_echo(&token, from_unwrapped);
             let _ = sock.send_to(&qad, from_raw).await;
-            continue;
-        }
-
-        if now.duration_since(sess.window_start) >= Duration::from_secs(1) {
-            sess.window_start = now;
-            sess.window_bytes = 0;
-        }
-        sess.window_bytes += n as u64;
-        if sess.window_bytes > state.relay_max_bytes_per_sec {
-            continue;
-        }
-
-        if let Some(peer) = target {
-            let _ = sock.send_to(&buf[..n], peer).await;
+        } else if sess.record_and_check_rate(now_ms, n, state.relay_max_bytes_per_sec) {
+            if let Some(peer) = target {
+                let _ = sock.send_to(&buf[..n], peer).await;
+            }
         }
     }
 }
@@ -3293,11 +3680,11 @@ mod update_tests {
         assert!(m["android"]["url"]
             .as_str()
             .unwrap()
-            .starts_with("https://hub.example.com/downloads/Qlink-Android-"));
+            .starts_with("https://github.com/Bireo/Qlink/releases/download/v"));
         assert!(m["ios"]["url"]
             .as_str()
             .unwrap()
-            .starts_with("https://hub.example.com/downloads/Qlink-iOS-"));
+            .starts_with("https://github.com/Bireo/Qlink/releases/download/v"));
         assert_eq!(
             m["ios"]["altstore_source_url"].as_str(),
             Some("https://hub.example.com/api/update/altstore-source.json")

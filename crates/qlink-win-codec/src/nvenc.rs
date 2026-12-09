@@ -371,9 +371,9 @@ impl NvencEncoder {
         enc_config.rcParams.maxBitRate = max_bps;
         enc_config.rcParams.vbvBufferSize = vbv_buf;
         enc_config.rcParams.vbvInitialDelay = vbv_buf;
-        // Use zero-pass ULL single-pass encoding for high-FPS (>=90fps) or LAN high-bitrate
-        // (>=25 Mbps) streams to shave ~1-2ms off every frame toward single-digit LAN latency.
-        enc_config.rcParams.multiPass = if fps >= 90 || opts.bitrate_kbps >= 25_000 {
+        // Use zero-pass ULL single-pass encoding for high-FPS (>=90fps), >=1440p, or high-bitrate
+        // (>=20 Mbps UHD/Original) streams to shave ~1.5-2.5ms off every frame and stabilize frame pacing.
+        enc_config.rcParams.multiPass = if fps >= 90 || opts.bitrate_kbps >= 20_000 || opts.height >= 1440 {
             NV_ENC_MULTI_PASS_DISABLED
         } else {
             NV_ENC_TWO_PASS_QUARTER_RESOLUTION
@@ -853,12 +853,12 @@ impl VideoEncoder for NvencEncoder {
             return true;
         }
         let avg_bps = clamped_kbps.saturating_mul(1000);
-        // Tighter 1.15x VBR burst ceiling prevents 1440p IDR/complex P-frames from overflowing WAN queues.
-        let max_bps = (avg_bps / 20).saturating_mul(23).min(150_000_000).max(avg_bps);
-        // WAN/Gaming uses 4-frame VBV (~66ms @ 60fps) instead of over-tight 2-frame VBV so complex
-        // 1440p scenes don't spike QP to 34-36; LAN Auto/Office uses 0.25s VBV for ultra-smooth quality.
+        // Tighter 1.12x VBR burst ceiling keeps 1440p/4K scrolling bitrate fluctuations within +-12%.
+        let max_bps = (avg_bps / 25).saturating_mul(28).min(150_000_000).max(avg_bps);
+        // WAN/Gaming uses 3.5-frame VBV (~58ms @ 60fps) for tighter burst control without QP spikes;
+        // LAN Auto/Office uses 0.25s VBV for ultra-smooth quality.
         let vbv_buf = if tight_vbv {
-            ((avg_bps / clamped_fps.max(30)).saturating_mul(4)).clamp(192_000, 6_000_000)
+            ((avg_bps / clamped_fps.max(30)).saturating_mul(7) / 2).clamp(192_000, 6_000_000)
         } else {
             (avg_bps / 4).clamp(192_000, 16_000_000)
         };

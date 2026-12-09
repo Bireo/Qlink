@@ -46,6 +46,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -684,6 +685,7 @@ fun RemoteWorkspaceShell(
             val curAnnAspect by rememberUpdatedState(effectiveAspect.coerceIn(0.3f, 4.0f))
             val curAnnZoom by rememberUpdatedState(zoomScale)
             val curAnnPan by rememberUpdatedState(panOffset)
+            val curAnnKeyboardPanY by rememberUpdatedState(animatedKeyboardPanY)
             LaunchedEffect(annStrokes.size) {
                 while (annStrokes.isNotEmpty()) {
                     delay(250L)
@@ -701,7 +703,7 @@ fun RemoteWorkspaceShell(
                 val vy0 = (bh - vidH) * 0.5f
                 val z = curAnnZoom.coerceAtLeast(1f)
                 val unzoomedX = (pt.x - bw * 0.5f - curAnnPan.x) / z + bw * 0.5f
-                val unzoomedY = (pt.y - bh * 0.5f - curAnnPan.y) / z + bh * 0.5f
+                val unzoomedY = (pt.y - bh * 0.5f - curAnnPan.y - curAnnKeyboardPanY) / z + bh * 0.5f
                 val nx = ((unzoomedX - vx0) / vidW.coerceAtLeast(1f)).coerceIn(0f, 1f)
                 val ny = ((unzoomedY - vy0) / vidH.coerceAtLeast(1f)).coerceIn(0f, 1f)
                 return Offset(nx, ny)
@@ -717,7 +719,7 @@ fun RemoteWorkspaceShell(
                 val z = curAnnZoom.coerceAtLeast(1f)
                 return Offset(
                     (baseX - bw * 0.5f) * z + bw * 0.5f + curAnnPan.x,
-                    (baseY - bh * 0.5f) * z + bh * 0.5f + curAnnPan.y,
+                    (baseY - bh * 0.5f) * z + bh * 0.5f + curAnnPan.y + curAnnKeyboardPanY,
                 )
             }
             if (!isInAndroidPip && controller.annotateMode && isConnected && hasFirstVideoFrame && !controller.showDrawer && !controller.showKeymapEditor) {
@@ -915,6 +917,10 @@ fun RemoteWorkspaceShell(
                                     .fillMaxWidth()
                                     .height(34.dp)
                                     .pointerInput(drawerCanExpand, drawerExpanded, portraitStageHeightPx) {
+                                        val expandThreshPx = with(density) { 36.dp.toPx() }
+                                        val collapseThreshPx = with(density) { 44.dp.toPx() }
+                                        val dismissThreshPx = with(density) { 38.dp.toPx() }
+                                        val maxDragPx = with(density) { 260.dp.toPx() }
                                         detectVerticalDragGestures(
                                             onDragStart = {
                                                 drawerDragging = true
@@ -925,11 +931,11 @@ fun RemoteWorkspaceShell(
                                                 val currentH = portraitStageHeightPx.coerceAtLeast(1).toFloat()
                                                 val endFrac = (baseFrac - delta / currentH)
                                                 when {
-                                                    drawerCanExpand && (delta < -46f || endFrac > 0.50f) -> {
+                                                    drawerCanExpand && (delta < -expandThreshPx || endFrac > 0.50f) -> {
                                                         drawerExpanded = true
                                                         triggerClickVibration(context, controller.keyClickHaptic)
                                                     }
-                                                    delta > 56f || (!drawerExpanded && delta > 44f) -> {
+                                                    delta > collapseThreshPx || (!drawerExpanded && delta > dismissThreshPx) -> {
                                                         if (drawerExpanded) {
                                                             drawerExpanded = false
                                                             triggerClickVibration(context, controller.keyClickHaptic)
@@ -947,7 +953,7 @@ fun RemoteWorkspaceShell(
                                                 drawerDragDeltaPx = 0f
                                             },
                                         ) { _, dragAmount ->
-                                            drawerDragDeltaPx = (drawerDragDeltaPx + dragAmount).coerceIn(-480f, 480f)
+                                            drawerDragDeltaPx = (drawerDragDeltaPx + dragAmount).coerceIn(-maxDragPx, maxDragPx)
                                         }
                                     }
                                     .clickable(
@@ -1056,68 +1062,84 @@ fun RemoteWorkspaceShell(
             }
         }
 
-        if (showActionBar && !controller.isLandscape) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .onSizeChanged { portraitBarHeightPx = it.height },
-            ) {
-                PortraitBottomActionBar(
-                    drawerOpen = controller.showDrawer,
-                    keyboardOpen = controller.showKeyboard,
-                    onExit = onExit,
-                    onExpandWindows = {
-                        controller.triggerExpandAllWindows()
-                        bumpUiActivity()
-                    },
-                    onShowDesktop = {
-                        controller.triggerShowDesktop()
-                        bumpUiActivity()
-                    },
-                    onToggleKeyboard = {
-                        controller.showDrawer = false
-                        controller.showKeyboard = !controller.showKeyboard
-                        bumpUiActivity()
-                    },
-                    onToggleDrawer = {
-                        controller.showKeyboard = false
-                        controller.showDrawer = !controller.showDrawer
-                        bumpUiActivity()
-                    },
-                    onCollapse = {
-                        controller.showDrawer = false
-                        controller.showKeyboard = false
-                        controller.toolbarCollapsed = true
-                    },
-                )
-            }
-        } else if (showActionBar && controller.isLandscape) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .fillMaxHeight()
-                    .onSizeChanged { landscapeRailWidthPx = it.width },
-            ) {
-                LandscapeRightActionRail(
-                    drawerOpen = controller.showDrawer,
-                    keyboardOpen = controller.showKeyboard,
-                    onExit = onExit,
-                    onToggleDrawer = {
-                        controller.showKeyboard = false
-                        controller.showDrawer = !controller.showDrawer
-                        bumpUiActivity()
-                    },
-                    onToggleKeyboard = {
-                        controller.showDrawer = false
-                        controller.showKeyboard = !controller.showKeyboard
-                        bumpUiActivity()
-                    },
-                    onShowDesktop = {
-                        controller.triggerShowDesktop()
-                        bumpUiActivity()
-                    },
-                    onExpandWindows = {
+        androidx.compose.animation.AnimatedVisibility(
+            visible = showActionBar && !controller.isLandscape,
+            enter = slideInVertically(
+                animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
+                initialOffsetY = { it },
+            ) + fadeIn(tween(180)),
+            exit = slideOutVertically(
+                animationSpec = tween(180),
+                targetOffsetY = { it },
+            ) + fadeOut(tween(150)),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .onSizeChanged { portraitBarHeightPx = it.height },
+        ) {
+            PortraitBottomActionBar(
+                drawerOpen = controller.showDrawer,
+                keyboardOpen = controller.showKeyboard,
+                onExit = onExit,
+                onExpandWindows = {
+                    controller.triggerExpandAllWindows()
+                    bumpUiActivity()
+                },
+                onShowDesktop = {
+                    controller.triggerShowDesktop()
+                    bumpUiActivity()
+                },
+                onToggleKeyboard = {
+                    controller.showDrawer = false
+                    controller.showKeyboard = !controller.showKeyboard
+                    bumpUiActivity()
+                },
+                onToggleDrawer = {
+                    controller.showKeyboard = false
+                    controller.showDrawer = !controller.showDrawer
+                    bumpUiActivity()
+                },
+                onCollapse = {
+                    controller.showDrawer = false
+                    controller.showKeyboard = false
+                    controller.toolbarCollapsed = true
+                },
+            )
+        }
+        androidx.compose.animation.AnimatedVisibility(
+            visible = showActionBar && controller.isLandscape,
+            enter = slideInHorizontally(
+                animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
+                initialOffsetX = { it },
+            ) + fadeIn(tween(180)),
+            exit = slideOutHorizontally(
+                animationSpec = tween(180),
+                targetOffsetX = { it },
+            ) + fadeOut(tween(150)),
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .fillMaxHeight()
+                .onSizeChanged { landscapeRailWidthPx = it.width },
+        ) {
+            LandscapeRightActionRail(
+                drawerOpen = controller.showDrawer,
+                keyboardOpen = controller.showKeyboard,
+                onExit = onExit,
+                onToggleDrawer = {
+                    controller.showKeyboard = false
+                    controller.showDrawer = !controller.showDrawer
+                    bumpUiActivity()
+                },
+                onToggleKeyboard = {
+                    controller.showDrawer = false
+                    controller.showKeyboard = !controller.showKeyboard
+                    bumpUiActivity()
+                },
+                onShowDesktop = {
+                    controller.triggerShowDesktop()
+                    bumpUiActivity()
+                },
+                onExpandWindows = {
                         controller.triggerExpandAllWindows()
                         bumpUiActivity()
                     },
@@ -1445,18 +1467,22 @@ private fun RemoteVideoTouchStage(
             .fillMaxSize()
             .onSizeChanged { localSize = it }
             .systemGestureExclusion { coords ->
-                // Shield leading remote canvas edge from Android predictive back-swipe conflicts
+                // Android enforces a strict 200dp vertical cap per edge; anchor a 196dp exclusion zone
+                // over the primary middle/lower remote control band so OS never truncates it.
                 val w = coords.size.width.toFloat()
                 val h = coords.size.height.toFloat()
-                val edge = with(density) { 28.dp.toPx() }.coerceAtMost(w * 0.15f)
-                Rect(0f, h * 0.10f, edge, h * 0.92f)
+                val edge = with(density) { 26.dp.toPx() }.coerceAtMost(w * 0.14f)
+                val bandH = with(density) { 196.dp.toPx() }.coerceAtMost(h * 0.85f)
+                val top = ((h - bandH) * 0.62f).coerceIn(0f, (h - bandH).coerceAtLeast(0f))
+                Rect(0f, top, edge, (top + bandH).coerceAtMost(h))
             }
             .systemGestureExclusion { coords ->
-                // Shield trailing remote canvas edge from Android predictive back-swipe conflicts
                 val w = coords.size.width.toFloat()
                 val h = coords.size.height.toFloat()
-                val edge = with(density) { 28.dp.toPx() }.coerceAtMost(w * 0.15f)
-                Rect((w - edge).coerceAtLeast(0f), h * 0.10f, w, h * 0.92f)
+                val edge = with(density) { 26.dp.toPx() }.coerceAtMost(w * 0.14f)
+                val bandH = with(density) { 196.dp.toPx() }.coerceAtMost(h * 0.85f)
+                val top = ((h - bandH) * 0.62f).coerceIn(0f, (h - bandH).coerceAtLeast(0f))
+                Rect((w - edge).coerceAtLeast(0f), top, w, (top + bandH).coerceAtMost(h))
             }
             .pointerInput(
                 controller.inputMode,
@@ -1465,15 +1491,18 @@ private fun RemoteVideoTouchStage(
                 controller.tabletTouchMode,
                 controller.fullscreenWindowGuideActive,
             ) {
-                val tapSlopPx = with(density) { 12.dp.toPx() }
+                val tapSlopPx = with(density) { 10.dp.toPx() }
                 val longPressSlopPx = with(density) { 10.dp.toPx() }
                 val twoFingerSlopPx = with(density) { 16.dp.toPx() }
-                val twoFingerScrollDeadzonePx = with(density) { 12.dp.toPx() }
-                val scrollStepPx = with(density) { 10.dp.toPx() }
+                val twoFingerScrollDeadzonePx = with(density) { 10.dp.toPx() }
+                val scrollStepPx = with(density) { 8.dp.toPx() }
                 val doubleTapDragSlopPx = with(density) { 8.dp.toPx() }
                 var lastTapUpMs = 0L
+                var scrollInertiaJob: Job? = null
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
+                    scrollInertiaJob?.cancel()
+                    scrollInertiaJob = null
                     val downPos = down.position
                     val downTime = System.currentTimeMillis()
                     var prevPos = downPos
@@ -1485,6 +1514,9 @@ private fun RemoteVideoTouchStage(
                     var twoFingerScrollUnlocked = false
                     var scrollAccumX = 0f
                     var scrollAccumY = 0f
+                    var scrollVelX = 0f
+                    var scrollVelY = 0f
+                    var lastScrollTsMs = downTime
                     var longPressFired = false
                     var dragButtonHeld = false
                     var liveCursorX = curCursorX
@@ -1493,7 +1525,7 @@ private fun RemoteVideoTouchStage(
                     // virtual mouse mode free from accidental swipe-after-tap selection.
                     val isPotentialDoubleTapDrag = controller.inputMode == ControlInputMode.TOUCH &&
                         !controller.tabletTouchMode &&
-                        (downTime - lastTapUpMs) < 300L
+                        (downTime - lastTapUpMs) < 280L
 
                     if (!controller.viewOnly && controller.inputMode == ControlInputMode.TOUCH) {
                         val (nx, ny) = mapTouchToDesktop(downPos)
@@ -1507,11 +1539,11 @@ private fun RemoteVideoTouchStage(
                         }
                     }
 
-                    // 380ms stationary long-press activates Left-Button Drag Selection with 10dp thumb jitter tolerance.
+                    // 310ms crisp long-press activates Left-Button Drag Selection with 10dp thumb jitter tolerance.
                     var longPressJob: Job? = null
                     if (!controller.viewOnly && !(controller.inputMode == ControlInputMode.TOUCH && controller.tabletTouchMode)) {
                         longPressJob = scope.launch {
-                            delay(380L)
+                            delay(310L)
                             if (!multiTouch && !dragButtonHeld && movedTotalPx < longPressSlopPx) {
                                 longPressFired = true
                                 dragButtonHeld = true
@@ -1540,12 +1572,26 @@ private fun RemoteVideoTouchStage(
 
                                 val zoomChange = event.calculateZoom()
                                 val panChange = event.calculatePan()
+                                val centroid = event.calculateCentroid(useCurrent = true)
                                 twoFingerMovedPx += hypot(panChange.x, panChange.y)
 
-                                if (controller.pinchZoomEnabled && abs(zoomChange - 1f) > 0.012f) {
+                                if (controller.pinchZoomEnabled && abs(zoomChange - 1f) > 0.008f) {
                                     val rawZ = (curZoom * zoomChange).coerceIn(1f, 5f)
-                                    val clampedZ = if (rawZ < 1.02f) 1f else rawZ
-                                    val nextPan = if (clampedZ <= 1f) Offset.Zero else clampPanOffset(curPan + panChange, clampedZ)
+                                    val clampedZ = if (rawZ < 1.03f) 1f else rawZ
+                                    val nextPan = if (clampedZ <= 1f) {
+                                        Offset.Zero
+                                    } else {
+                                        val ratio = clampedZ / curZoom.coerceAtLeast(1f)
+                                        val cx = localSize.width * 0.5f
+                                        val cy = localSize.height * 0.5f
+                                        val anchorX = if (centroid != Offset.Unspecified) centroid.x - cx else 0f
+                                        val anchorY = if (centroid != Offset.Unspecified) centroid.y - cy else 0f
+                                        val focused = Offset(
+                                            x = anchorX * (1f - ratio) + curPan.x * ratio + panChange.x,
+                                            y = anchorY * (1f - ratio) + curPan.y * ratio + panChange.y,
+                                        )
+                                        clampPanOffset(focused, clampedZ)
+                                    }
                                     onZoomPanChanged(clampedZ, nextPan)
                                 } else if (controller.pinchZoomEnabled && curZoom > 1.02f) {
                                     val nextPan = clampPanOffset(curPan + panChange, curZoom)
@@ -1555,18 +1601,23 @@ private fun RemoteVideoTouchStage(
                                         twoFingerScrollUnlocked = true
                                     }
                                     if (twoFingerScrollUnlocked) {
+                                        val nowMs = System.currentTimeMillis()
+                                        val dtS = ((nowMs - lastScrollTsMs).coerceIn(4L, 60L)) / 1000f
+                                        lastScrollTsMs = nowMs
+                                        scrollVelX = scrollVelX * 0.45f + (panChange.x / dtS) * 0.55f
+                                        scrollVelY = scrollVelY * 0.45f + (panChange.y / dtS) * 0.55f
                                         scrollAccumX += panChange.x
                                         scrollAccumY += panChange.y
                                         var wx = 0
                                         var wy = 0
                                         if (abs(scrollAccumY) >= scrollStepPx) {
                                             val ticks = (scrollAccumY / scrollStepPx).toInt()
-                                            wy = ticks * 60
+                                            wy = ticks * 40
                                             scrollAccumY -= ticks * scrollStepPx
                                         }
                                         if (abs(scrollAccumX) >= scrollStepPx) {
                                             val ticks = (scrollAccumX / scrollStepPx).toInt()
-                                            wx = -ticks * 60
+                                            wx = -ticks * 40
                                             scrollAccumX -= ticks * scrollStepPx
                                         }
                                         if (wx != 0 || wy != 0) {
@@ -1591,11 +1642,15 @@ private fun RemoteVideoTouchStage(
 
                                 if (controller.inputMode == ControlInputMode.MOUSE_POINTER) {
                                     val rect = computeFittedVideoRect(localSize, curAspect)
-                                    // Frame-rate-independent velocity acceleration (120Hz == 60Hz) + isotropic axis speed
+                                    // S-curve velocity acceleration: 0.78x micro-precision (<60 dp/s) -> 2.1x fast sweep
                                     val stepDp = stepPx / density.density.coerceAtLeast(1f)
                                     val velDpPerSec = stepDp / dtSec
                                     val accel = if (controller.smartMouseEnabled) {
-                                        1f + min(0.95f, maxOf(0f, velDpPerSec - 90f) / 720f)
+                                        if (velDpPerSec < 60f) {
+                                            0.78f + (velDpPerSec / 60f) * 0.22f
+                                        } else {
+                                            1f + min(1.10f, (velDpPerSec - 60f) / 620f)
+                                        }
                                     } else {
                                         1f
                                     }
@@ -1645,6 +1700,40 @@ private fun RemoteVideoTouchStage(
                                 controller.nativeClient.sendMouseButton(2, true)
                                 delay(20L)
                                 controller.nativeClient.sendMouseButton(2, false)
+                            }
+                        } else if (multiTouch && twoFingerScrollUnlocked && !controller.viewOnly && (!controller.pinchZoomEnabled || curZoom <= 1.02f)) {
+                            // 60fps inertial scroll decay on release (trackpad feel)
+                            var vx = scrollVelX * 0.016f
+                            var vy = scrollVelY * 0.016f
+                            val minStartPx = with(density) { 2.8.dp.toPx() }
+                            if (hypot(vx, vy) >= minStartPx) {
+                                scrollInertiaJob = scope.launch {
+                                    var accX = 0f
+                                    var accY = 0f
+                                    repeat(48) {
+                                        delay(16L)
+                                        vx *= 0.88f
+                                        vy *= 0.88f
+                                        if (hypot(vx, vy) < 0.7f) return@launch
+                                        accX += vx
+                                        accY += vy
+                                        var wx = 0
+                                        var wy = 0
+                                        if (abs(accY) >= scrollStepPx) {
+                                            val ticks = (accY / scrollStepPx).toInt()
+                                            wy = ticks * 40
+                                            accY -= ticks * scrollStepPx
+                                        }
+                                        if (abs(accX) >= scrollStepPx) {
+                                            val ticks = (accX / scrollStepPx).toInt()
+                                            wx = -ticks * 40
+                                            accX -= ticks * scrollStepPx
+                                        }
+                                        if (wx != 0 || wy != 0) {
+                                            controller.nativeClient.sendMouseWheel(wx, wy)
+                                        }
+                                    }
+                                }
                             }
                         } else if (!multiTouch && !longPressFired && movedTotalPx < tapSlopPx && !controller.viewOnly) {
                             val clickCoords = if (controller.inputMode == ControlInputMode.TOUCH) {

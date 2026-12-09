@@ -3740,8 +3740,9 @@ mod win_impl {
                         let q_name = match ui.quality_idx {
                             1 => "流畅",
                             2 => "高清",
-                            3 => "原画",
-                            4 => "4K",
+                            3 => "超清",
+                            4 => "原画",
+                            5 => "4K",
                             _ => "自动",
                         };
                         let q_val = format!("{} · {} FPS", q_name, ui.target_fps);
@@ -5399,6 +5400,12 @@ mod win_impl {
                 return LRESULT(0);
             }
             WM_CLOSE => {
+                // Hide window BEFORE dropping DXGI SwapChain so Windows DWM plays a clean fade
+                // with the last rendered frame instead of flashing a black D3D surface on teardown.
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                );
                 if let Some(state) = get_state(hwnd) {
                     if let Ok(mut g) = state.raw_input_lock.lock() {
                         g.unlock();

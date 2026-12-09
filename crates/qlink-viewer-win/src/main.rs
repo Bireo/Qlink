@@ -1900,12 +1900,16 @@ async fn main() -> Result<()> {
                         last_reliable_mouse_sent = Instant::now();
                     }
                     // Causally flush latest mouse coordinate reliably right before clicks / wheels
+                    // (including any unconfirmed 30ms stationary tail-packet whose datagram may have dropped!)
                     if matches!(
                         ev.event,
                         Some(qlink_proto::control::InputKind::MouseButton(_))
                             | Some(qlink_proto::control::InputKind::MouseWheel(_))
                     ) {
-                        if let Some((mx, my)) = fast_mouse.take() {
+                        let flush_pt = fast_mouse
+                            .take()
+                            .or_else(|| pending_tail_mouse.take().map(|(_, x, y)| (x, y)));
+                        if let Some((mx, my)) = flush_pt {
                             let seq = session.next_mouse_seq();
                             pending_tail_mouse = None;
                             last_reliable_mouse_sent = Instant::now();
@@ -2688,6 +2692,18 @@ async fn main() -> Result<()> {
                     let loss_pct = f64::from(nm.transport_loss_percent);
                     let qpath = session.conn.stats().path;
                     let rx_fps = frames as f64 / secs;
+                    // 0-FPS Stall Auto-Recovery Watchdog for PC Viewer (network switch / lost IDR)
+                    if frames == 0
+                        && session_started.elapsed() >= Duration::from_millis(2000)
+                        && last_idr_sent.elapsed() >= Duration::from_millis(1500)
+                    {
+                        last_idr_sent = Instant::now();
+                        let _ = session
+                            .send_control(ControlPayload::RequestIdr(RequestIdr {
+                                last_received_frame_id: 0,
+                            }))
+                            .await;
+                    }
                     let viewer_snap = serde_json::json!({
                         "route": session.path.route.label(),
                         "path_epoch": session.path_epoch(),

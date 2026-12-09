@@ -316,7 +316,6 @@ private fun MainDrawerPage(
                 active = controller.viewOnly,
             ) {
                 controller.viewOnly = !controller.viewOnly
-                controller.inlineToast = if (controller.viewOnly) "已进入仅观看模式（禁止误触输入）" else "已恢复远程操控"
             }
             RemoteQuickTile(Icons.Rounded.PictureInPictureAlt, "小窗模式", active = controller.isPipMode) {
                 onCloseDrawer()
@@ -338,7 +337,6 @@ private fun MainDrawerPage(
                 if (controller.micQuickBarVisible) {
                     RemoteQuickTile(Icons.Rounded.Mic, "麦克风", active = controller.micActive) {
                         controller.micActive = !controller.micActive
-                        controller.inlineToast = if (controller.micActive) "远程麦克风已开启" else "远程麦克风已关闭"
                     }
                 }
             }

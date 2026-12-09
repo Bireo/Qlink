@@ -546,7 +546,11 @@ fn spawn_windows_conpty(cols: u16, rows: u16, shell: Option<&str>) -> Result<Ter
         STARTF_USESTDHANDLES, STARTUPINFOEXW,
     };
 
-    let cmdline = shell.unwrap_or("cmd.exe");
+    let default_comspec = std::env::var("COMSPEC")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".to_string());
+    let cmdline = shell.unwrap_or(default_comspec.as_str());
     let mut cmd_wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
 
     unsafe {

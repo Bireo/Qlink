@@ -159,6 +159,39 @@ JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeSubmitAssistCode(J
     return rc;
 }
 
+JNIEXPORT jlong JNICALL Java_io_qlink_viewer_QlinkNative_nativeSetEventListener(
+    JNIEnv *env, jobject thiz, jlong handle, jobject listener
+) {
+    (void)thiz;
+    if (handle == 0 || !listener) return 0;
+    AndroidCallbackCtx *ctx = (AndroidCallbackCtx *)calloc(1, sizeof(AndroidCallbackCtx));
+    if (!ctx) return 0;
+    (*env)->GetJavaVM(env, &ctx->vm);
+    ctx->listener_global = (*env)->NewGlobalRef(env, listener);
+    jclass cls = (*env)->GetObjectClass(env, listener);
+    ctx->on_event_json_mid = (*env)->GetMethodID(env, cls, "onEventJson", "(Ljava/lang/String;)V");
+    clear_exception(env);
+    (*env)->DeleteLocalRef(env, cls);
+    qlink_client_set_event_callback((QlinkClient *)(uintptr_t)handle, ctx, c_on_event_json);
+    return (jlong)(uintptr_t)ctx;
+}
+
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeClearEventListener(
+    JNIEnv *env, jobject thiz, jlong handle, jlong evtCtxPtr
+) {
+    (void)thiz;
+    if (handle != 0) {
+        qlink_client_set_event_callback((QlinkClient *)(uintptr_t)handle, NULL, NULL);
+    }
+    if (evtCtxPtr != 0) {
+        AndroidCallbackCtx *ctx = (AndroidCallbackCtx *)(uintptr_t)evtCtxPtr;
+        if (ctx->listener_global) {
+            (*env)->DeleteGlobalRef(env, ctx->listener_global);
+        }
+        free(ctx);
+    }
+}
+
 JNIEXPORT jlong JNICALL Java_io_qlink_viewer_QlinkNative_nativeConnect(
     JNIEnv *env, jobject thiz, jlong handle, jstring hubUrl, jstring targetId, jstring stunAddr, jboolean forceRelay, jboolean relayAssist, jobject listener
 ) {
@@ -181,7 +214,8 @@ JNIEXPORT jlong JNICALL Java_io_qlink_viewer_QlinkNative_nativeConnect(
     const char *c_target = (*env)->GetStringUTFChars(env, targetId, NULL);
     const char *c_stun = stunAddr ? (*env)->GetStringUTFChars(env, stunAddr, NULL) : NULL;
 
-    qlink_client_set_event_callback((QlinkClient *)(uintptr_t)handle, ctx, c_on_event_json);
+    // Event callback is managed persistently via `nativeSetEventListener` so standalone tools
+    // (Terminal / File Transfer) keep receiving events before/after desktop sessions.
     QlinkCallbacks cbs = { ctx, c_on_state, c_on_video, c_on_audio, c_on_telemetry };
     qlink_client_connect_ex((QlinkClient *)(uintptr_t)handle, c_hub, c_target, c_stun, forceRelay == JNI_TRUE, relayAssist == JNI_TRUE, cbs);
 
@@ -501,7 +535,8 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileUpload(
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeDisconnect(JNIEnv *env, jobject t, jlong h, jlong ctxPtr) {
     (void)t;
     if (h) {
-        qlink_client_set_event_callback((QlinkClient *)(uintptr_t)h, NULL, NULL);
+        // Keep persistent event callback registered for standalone tools (Terminal / File Transfer);
+        // it is explicitly released via `nativeClearEventListener` on `QlinkNative.destroy()`.
         qlink_client_disconnect((QlinkClient *)(uintptr_t)h);
     }
     if (ctxPtr != 0) {

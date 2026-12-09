@@ -258,10 +258,9 @@ impl DeviceIdentity {
     }
 }
 
-/// Initial congestion window for media sessions. Kept conservative (96 KB) so the first IDR +
-/// FEC burst on cross-network WAN/5G P2P links never triggers a 1000ms+ router/uplink bufferbloat
-/// spike before BBR converges; on 1ms LAN, BBR opens cwnd within a couple of RTTs (<5ms).
-const MEDIA_INITIAL_WINDOW: u64 = 96 * 1024;
+/// Initial congestion window for media sessions (192 KiB -> ~22 Mbps @ 70ms RTT so UHD/Original
+/// are never cwnd-starved on startup, while MicroPacer's 800ms startup dispersion prevents bufferbloat).
+const MEDIA_INITIAL_WINDOW: u64 = 192 * 1024;
 
 /// Shared QUIC datagram send buffer size. Exported so `HostVideoSender` computes exact queued
 /// backlog (`QUIC_DGRAM_SEND_BUF_BYTES - conn.datagram_send_buffer_space()`) with zero drift,
@@ -343,6 +342,39 @@ pub fn verify_ed25519(pubkey: &[u8], message: &[u8], signature: &[u8]) -> bool {
         return false;
     };
     vk.verify(message, &Signature::from_bytes(&sig_arr)).is_ok()
+}
+
+/// Canonical message signed by a device's Ed25519 private key to prove possession (PoP)
+/// before binding `device_id` to an owner account (`SEC-03`).
+pub fn canonical_bind_device_message(account_id: &str, device_id: &str, timestamp_unix: u64) -> String {
+    format!(
+        "QLINK-BIND-V1\n{}\n{}\n{}",
+        account_id.trim(),
+        device_id.trim(),
+        timestamp_unix
+    )
+}
+
+/// Verifies a device's Ed25519 Proof-of-Possession (PoP) signature for `/api/devices/bind`.
+pub fn verify_bind_device_pop(
+    account_id: &str,
+    device_id: &str,
+    pubkey_bytes: &[u8],
+    timestamp_unix: u64,
+    signature_bytes: &[u8],
+    now_unix: u64,
+) -> bool {
+    if pubkey_bytes.len() != 32 || signature_bytes.len() != 64 {
+        return false;
+    }
+    if now_unix.abs_diff(timestamp_unix) > 300 {
+        return false;
+    }
+    if derive_device_id(pubkey_bytes) != device_id.trim() {
+        return false;
+    }
+    let msg = canonical_bind_device_message(account_id, device_id, timestamp_unix);
+    verify_ed25519(pubkey_bytes, msg.as_bytes(), signature_bytes)
 }
 
 /// Canonical message signed by Viewer's Ed25519 key to bind a `qlink-bulk/2` connection

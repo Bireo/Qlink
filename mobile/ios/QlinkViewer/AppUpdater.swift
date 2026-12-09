@@ -203,7 +203,7 @@ final class AppUpdateManager: ObservableObject {
             return URL(string: "\(base)/\(raw)")
         }
         let ver = m?.version ?? currentVersion
-        return URL(string: "\(base)/downloads/Qlink-iOS-\(ver).ipa")
+        return URL(string: "https://github.com/Bireo/Qlink/releases/download/v\(ver)/Qlink-iOS-\(ver).ipa")
     }
 
     func resolvedAltStoreSourceURLString(for manifest: UpdateManifest? = nil, hubHttp: String? = nil) -> String {
@@ -455,23 +455,34 @@ final class AppUpdateManager: ObservableObject {
     private func fetchLatestManifest(hubHttp: String) async throws -> UpdateManifest {
         let base = HubAccountClient.normalizeHttp(hubHttp)
         let endpoint = DevTelemetry.isDevChannel ? "/api/update/dev" : "/api/update/latest"
-        if let url = URL(string: "\(base)\(endpoint)") {
-            var req = URLRequest(url: url, timeoutInterval: 12)
-            req.cachePolicy = .reloadIgnoringLocalCacheData
-            req.setValue("application/json", forHTTPHeaderField: "Accept")
-            if let (data, resp) = try? await URLSession.shared.data(for: req),
-               let http = resp as? HTTPURLResponse,
-               (200...299).contains(http.statusCode),
-               let decoded = try? JSONDecoder().decode(UpdateManifest.self, from: data),
-               !decoded.version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return decoded
+        // Production OTA pulls directly from GitHub Releases -> Cloudflare edge -> Hub lightweight JSON,
+        // avoiding heavy installer/manifest egress on Aliyun ECS.
+        let candidates: [String] = DevTelemetry.isDevChannel
+            ? ["\(base)\(endpoint)"]
+            : [
+                "https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json",
+                "https://typeflow.l.cd/api/qlink/update/latest",
+                "\(base)\(endpoint)",
+            ]
+        for candidate in candidates {
+            if let url = URL(string: candidate) {
+                var req = URLRequest(url: url, timeoutInterval: 12)
+                req.cachePolicy = .reloadIgnoringLocalCacheData
+                req.setValue("application/json", forHTTPHeaderField: "Accept")
+                if let (data, resp) = try? await URLSession.shared.data(for: req),
+                   let http = resp as? HTTPURLResponse,
+                   (200...299).contains(http.statusCode),
+                   let decoded = try? JSONDecoder().decode(UpdateManifest.self, from: data),
+                   !decoded.version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return decoded
+                }
             }
         }
         if DevTelemetry.isDevChannel {
             return UpdateManifest(version: "", notes: "当前无 Dev 通道新版本", mandatory: false, ios: nil)
         }
 
-        // Fallback to /health -> latest_client_version
+        // Fallback to /health -> latest_client_version (download from GitHub Releases)
         guard let healthURL = URL(string: "\(base)/health") else {
             throw NSError(domain: "QlinkUpdater", code: -1, userInfo: [NSLocalizedDescriptionKey: "服务器地址无效"])
         }
@@ -492,7 +503,7 @@ final class AppUpdateManager: ObservableObject {
             notes: "性能优化与稳定性提升",
             mandatory: false,
             ios: UpdatePlatformAsset(
-                url: "\(base)/downloads/Qlink-iOS-\(ver).ipa",
+                url: "https://github.com/Bireo/Qlink/releases/download/v\(ver)/Qlink-iOS-\(ver).ipa",
                 sha256: "",
                 size: 0,
                 altstore_source_url: "\(base)/api/update/altstore-source.json"

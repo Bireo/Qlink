@@ -1034,6 +1034,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let connected_at = Instant::now();
             let mut last_stats = Instant::now();
             let mut last_frame_at: Option<Instant> = None;
+            let mut last_stall_idr_at = Instant::now() - Duration::from_secs(5);
             let mut max_frame_gap_ms: f32 = 0.0;
             let mut frames = 0u64;
             let mut bytes = 0u64;
@@ -1285,6 +1286,18 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             }
                             let rtt_ms = session.conn.rtt().as_secs_f32() * 1000.0;
                             let raw_fps = frames as f32 / secs;
+                            // 0-FPS Stall Auto-Recovery Watchdog: if no video frame arrived for >= 1.5s
+                            // (e.g. Wi-Fi <-> 5G roaming or dropped IDR), auto-request a fresh IDR so
+                            // the user never has to manually toggle quality to unfreeze 0 FPS!
+                            let stalled = frames == 0
+                                && last_frame_at.map_or(
+                                    connected_at.elapsed() >= Duration::from_millis(2000),
+                                    |t| t.elapsed() >= Duration::from_millis(1500),
+                                );
+                            if stalled && last_stall_idr_at.elapsed() >= Duration::from_millis(1500) {
+                                last_stall_idr_at = Instant::now();
+                                let _ = task_cmd_tx.try_send(OutboundCmd::RequestIdr);
+                            }
                             let raw_kbps = (bytes as f32 * 8.0) / (secs * 1000.0);
                             // Smooth 500ms bucket metrics with EMA so single 200KB IDRs don't create false ±3 Mbps HUD spikes.
                             if hud_ema_fps <= 0.01 {

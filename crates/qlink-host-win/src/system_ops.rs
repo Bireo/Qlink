@@ -667,14 +667,34 @@ pub fn launch_quick_app(target: &str) -> Result<()> {
     let clean = validate_launch_target(target)?;
     #[cfg(windows)]
     {
-        // URI schemes like `ms-settings:` cannot be started directly via CreateProcess;
-        // launch them cleanly through `explorer.exe` with the URI as a single argv argument.
-        if clean.to_ascii_lowercase().starts_with("ms-") && clean.contains(':') {
-            std::process::Command::new("explorer.exe")
-                .arg(&clean)
-                .spawn()?;
-        } else {
-            std::process::Command::new(&clean).spawn()?;
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        // `ShellExecuteW("open", target)` natively resolves `.lnk` Start Menu shortcuts, `.url`,
+        // Windows Registry App Paths (`chrome.exe`, `WeChat.exe`, `Code.exe`), `ms-settings:` URIs,
+        // and full executable paths with spaces — whereas `CreateProcess`/`Command::new` fails on
+        // `.lnk` shortcuts and non-PATH GUI apps.
+        let wide: Vec<u16> = clean.encode_utf16().chain(std::iter::once(0)).collect();
+        let ret = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (ret.0 as isize) <= 32 {
+            // Fallback to explorer/direct spawn if ShellExecuteW returned an error code (<= 32)
+            if clean.to_ascii_lowercase().starts_with("ms-") && clean.contains(':') {
+                std::process::Command::new("explorer.exe")
+                    .arg(&clean)
+                    .spawn()?;
+            } else {
+                std::process::Command::new(&clean).spawn()?;
+            }
         }
     }
     #[cfg(not(windows))]
@@ -731,6 +751,7 @@ mod tests {
     #[test]
     fn launch_target_blocks_shell_injection() {
         assert!(validate_launch_target(r"C:\Windows\notepad.exe").is_ok());
+        assert!(validate_launch_target(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Google Chrome.lnk").is_ok());
         assert!(validate_launch_target("calc.exe").is_ok());
         assert!(validate_launch_target("ms-settings:").is_ok());
         assert!(validate_launch_target("calc.exe & whoami").is_err());

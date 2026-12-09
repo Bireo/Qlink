@@ -259,7 +259,8 @@ impl MicroPacer {
 
     /// Route-aware pacing dispersion window:
     /// - P-frames stay ultra-tight (`1..5 ms`) to prevent frame-to-frame queuing jitter.
-    /// - Direct P2P keyframes cap at `35 ms` (prevents 200ms RTT/latency inflation!).
+    /// - Direct P2P keyframes scale with actual wire time up to `95 ms` (prevents 150KB 1440p IDRs
+    ///   from blasting 3x wire rate into 5G/router buffers when previously clamped to 35ms).
     /// - Shared Relay keyframes cap at `120 ms` to protect ECS/WAN UDP rings.
     pub fn compute_spread_window_for_route(
         total_bytes: usize,
@@ -267,13 +268,13 @@ impl MicroPacer {
         is_keyframe: bool,
         is_relay: bool,
     ) -> Duration {
-        let target_bps = (wire_kbps.max(1_000) as f64) * 1000.0 * 1.35;
+        let target_bps = (wire_kbps.max(1_000) as f64) * 1000.0 * 1.30;
         let raw_ms = (total_bytes as f64 * 8.0) / target_bps * 1000.0;
         let clamped_ms = if is_keyframe {
             if is_relay {
                 raw_ms.clamp(4.0, 120.0)
             } else {
-                raw_ms.clamp(2.5, 35.0)
+                raw_ms.clamp(4.0, 95.0)
             }
         } else {
             raw_ms.clamp(1.0, 5.0)

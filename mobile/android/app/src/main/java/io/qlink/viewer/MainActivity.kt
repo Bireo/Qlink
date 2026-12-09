@@ -591,6 +591,42 @@ private fun QlinkAndroidRoot(
 
     // Modular remote workspace controller (single source of truth for v2 UI + host commands)
     val remoteController = remember(nativeClient) { RemoteSessionController(activity, nativeClient) }
+    var pendingLaunchAppTarget by remember { mutableStateOf<String?>(null) }
+    // Register persistent Rust event callback ONCE so standalone tools (Terminal / File Transfer)
+    // opened from Device Detail before/after desktop sessions AND active desktop sessions always
+    // receive pty_*, telemetry_ex, clipboard, rumble & control JSON events.
+    LaunchedEffect(nativeClient, remoteController) {
+        nativeClient.setEventListener(object : QlinkListener {
+            override fun onState(stateCode: Int, route: String, detail: String) {}
+            override fun onVideoFrame(codec: Int, keyframe: Boolean, frameId: Int, rtpTs90k: Int, data: ByteArray) {}
+            override fun onAudioPcm(sampleRate: Int, channels: Int, pcm: ShortArray) {}
+            override fun onTelemetry(rttMs: Float, fps: Float, kbps: Float, fecRecovered: Int, routeCode: Int) {}
+            override fun onEventJson(eventJson: String) {
+                if (eventJson.contains("\"telemetry_ex\"")) {
+                    lastTelemetryExMs.set(System.currentTimeMillis())
+                }
+                activity.runOnUiThread {
+                    remoteController.ingestEventJson(
+                        raw = eventJson,
+                        onRemoteClipboard = { txt ->
+                            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("Qlink", txt))
+                        },
+                        onRumble = { large, small ->
+                            val amp = ((maxOf(large, small)).coerceIn(20, 255))
+                            val vib = activity.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                vib?.vibrate(VibrationEffect.createOneShot(45L, amp))
+                            } else {
+                                @Suppress("DEPRECATION")
+                                vib?.vibrate(45L)
+                            }
+                        },
+                    )
+                }
+            }
+        })
+    }
     LaunchedEffect(allowPureRelay) {
         remoteController.allowPureRelay = allowPureRelay
         nativeClient.setAllowPureRelay(allowPureRelay)
@@ -655,6 +691,7 @@ private fun QlinkAndroidRoot(
         relayAssistOverride: Boolean? = null,
         assistCode: String? = null,
         preserveAssistCode: Boolean = false,
+        launchAppTarget: String? = null,
     ) {
         scope.launch {
             if (!preserveAssistCode && authToken.isNotBlank() && localDeviceId.isNotBlank()) {
@@ -686,6 +723,7 @@ private fun QlinkAndroidRoot(
             activeRemoteTargetId = targetId
             activeRemoteName = title
             activeViewOnly = viewOnly
+            pendingLaunchAppTarget = launchAppTarget?.trim()?.takeIf { it.isNotEmpty() }
             audioMuted = muteOverride ?: defaultMuted
             audioMutedRef.set(audioMuted)
             // Always update assist code on fresh session; preserve active code during in-session relay reconnect
@@ -750,6 +788,15 @@ private fun QlinkAndroidRoot(
                                 )
                                 sessionStatus = "正在加载桌面画面..."
                                 nativeClient.requestIdr()
+                                val appTarget = pendingLaunchAppTarget
+                                if (!appTarget.isNullOrBlank()) {
+                                    pendingLaunchAppTarget = null
+                                    nativeClient.sendHostCommand(
+                                        QlinkNative.HOST_ACTION_LAUNCH_APP,
+                                        true,
+                                        appTarget,
+                                    )
+                                }
                             }
                             QlinkNative.STATE_ERROR -> {
                                 isConnected = false
@@ -883,11 +930,9 @@ private fun QlinkAndroidRoot(
             }
         }
         (activity as? MainActivity)?.remoteInputPassthroughActive = false
-        val oldDec = surfaceDecoderRef.getAndSet(null)
-        surfaceDecoder = null
-        oldDec?.stop()
-        audioPlayer.release()
-        nativeClient.disconnect()
+        // Phase 1: Close overlays & dismiss remote view with smooth scale-fade FIRST (zero black flash!).
+        remoteController.showKeyboard = false
+        remoteController.showDrawer = false
         remoteController.authChallengeRequired = false
         remoteController.authRejectedMessage = null
         remoteController.controlNudgeBanner = null
@@ -896,7 +941,22 @@ private fun QlinkAndroidRoot(
         sessionRelayBoost = false
         remoteController.forceRelayBoost = false
         activeRemoteTargetId = null
-        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+
+        // Phase 2: Tear down decoder, audio & native QUIC session off the UI thread so exit animation stays 120fps.
+        val oldDec = surfaceDecoderRef.getAndSet(null)
+        surfaceDecoder = null
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { oldDec?.stop() }
+            runCatching { audioPlayer.release() }
+            runCatching { nativeClient.disconnect() }
+        }
+        // Phase 3: Restore portrait orientation smoothly AFTER the 220ms exit transition finishes.
+        scope.launch {
+            kotlinx.coroutines.delay(240L)
+            if (activeRemoteTargetId == null) {
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+        }
     }
 
     LaunchedEffect(remoteController.viewOnly, activeRemoteTargetId) {
@@ -945,9 +1005,12 @@ private fun QlinkAndroidRoot(
             targetState = screenKey,
             transitionSpec = {
                 when {
-                    // Zero transition graphicsLayer on remote video stage so TextureView renders frame 0 instantly
-                    targetState == "remote" || initialState == "remote" ->
-                        EnterTransition.None togetherWith ExitTransition.None
+                    // Enter remote: instant canvas availability with crisp scale-fade; Exit remote: smooth shrink-fade back to device list
+                    targetState == "remote" ->
+                        fadeIn(tween(200)) togetherWith (fadeOut(tween(180)) + scaleOut(targetScale = 0.96f, animationSpec = tween(180)))
+                    initialState == "remote" ->
+                        (fadeIn(tween(220)) + scaleIn(initialScale = 0.96f, animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = 0.88f))) togetherWith
+                            (fadeOut(tween(200)) + scaleOut(targetScale = 0.94f, animationSpec = tween(200)))
                     targetState == "detail" || targetState == "qr_confirm" ->
                         (slideInHorizontally(spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = 0.86f)) { it / 3 } + fadeIn(tween(220))) togetherWith
                             (slideOutHorizontally(tween(200)) { -it / 6 } + fadeOut(tween(180)))
@@ -1093,13 +1156,14 @@ private fun QlinkAndroidRoot(
                             isNudging = nudgingDeviceId == dev.deviceId,
                             onNudge = { nudgeDevice(dev) },
                             onBack = { selectedDevice = null },
-                            onEnterDesktop = { viewOnly, muteOverride, relayOverride ->
+                            onEnterDesktop = { viewOnly, muteOverride, relayOverride, launchAppTarget ->
                                 startRemoteSession(
                                     targetId = dev.deviceId,
                                     title = dev.label,
                                     viewOnly = viewOnly,
                                     muteOverride = muteOverride,
                                     forceRelayOverride = relayOverride,
+                                    launchAppTarget = launchAppTarget,
                                 )
                             },
                             onToggleFavorite = {
@@ -1843,28 +1907,49 @@ private fun AndroidLoginScreen(
 
         // Bottom Anchored Agreement Bar (Exact Image 6)
         if (!resetMode) {
+            var activeLegalDoc by remember { mutableStateOf<String?>(null) }
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(bottom = 22.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) { agreed = !agreed }
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                QlinkSmoothCheckbox(checked = agreed, size = 18.dp)
+                Row(
+                    modifier = Modifier.clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { agreed = !agreed },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    QlinkSmoothCheckbox(checked = agreed, size = 18.dp)
+                    Text("同意", fontSize = 13.sp, color = TextSecondary)
+                }
                 Text(
-                    text = buildAnnotatedString {
-                        withStyle(SpanStyle(color = TextSecondary)) { append("同意 ") }
-                        withStyle(SpanStyle(color = BrandBlue)) { append("《用户协议》") }
-                        withStyle(SpanStyle(color = TextSecondary)) { append(" 与 ") }
-                        withStyle(SpanStyle(color = BrandBlue)) { append("《隐私政策》") }
+                    "《用户协议》",
+                    fontSize = 13.sp,
+                    color = BrandBlue,
+                    modifier = Modifier.clickable { activeLegalDoc = "terms" },
+                )
+                Text("与", fontSize = 13.sp, color = TextSecondary)
+                Text(
+                    "《隐私政策》",
+                    fontSize = 13.sp,
+                    color = BrandBlue,
+                    modifier = Modifier.clickable { activeLegalDoc = "privacy" },
+                )
+            }
+            activeLegalDoc?.let { kind ->
+                LegalDocumentDialog(
+                    kind = kind,
+                    onSwitch = { activeLegalDoc = if (kind == "terms") "privacy" else "terms" },
+                    onDismiss = { activeLegalDoc = null },
+                    onAgree = {
+                        agreed = true
+                        activeLegalDoc = null
                     },
-                    fontSize = 13.sp
                 )
             }
         }
@@ -2556,7 +2641,7 @@ private fun DeviceDetailScreen(
     isNudging: Boolean = false,
     onNudge: (() -> Unit)? = null,
     onBack: () -> Unit,
-    onEnterDesktop: (viewOnly: Boolean, muteOverride: Boolean?, relayOverride: Boolean?) -> Unit,
+    onEnterDesktop: (viewOnly: Boolean, muteOverride: Boolean?, relayOverride: Boolean?, launchAppTarget: String?) -> Unit,
     onToggleFavorite: () -> Unit,
     onRename: (String) -> Unit,
     onRemove: () -> Unit,
@@ -2695,7 +2780,7 @@ private fun DeviceDetailScreen(
                         .clickable {
                             when {
                                 busyByOther -> onQuickAction("该设备正在被「${device.controllerLabel}」控制中，可点击提醒对方")
-                                device.online -> onEnterDesktop(false, null, null)
+                                device.online -> onEnterDesktop(false, null, null, null)
                                 else -> onQuickAction("设备当前离线，请确认电脑端 Qlink 正在运行")
                             }
                         }
@@ -2813,7 +2898,7 @@ private fun DeviceDetailScreen(
                     DetailStripAction(Icons.Rounded.PlayCircleOutline, "观看模式", Modifier.weight(1f)) {
                         when {
                             busyByOther -> onQuickAction("该设备正在被「${device.controllerLabel}」控制中，可点击提醒对方")
-                            device.online -> onEnterDesktop(true, null, null)
+                            device.online -> onEnterDesktop(true, null, null, null)
                             else -> onQuickAction("设备当前离线")
                         }
                     }
@@ -2907,8 +2992,7 @@ private fun DeviceDetailScreen(
                                         .clip(RoundedCornerShape(12.dp))
                                         .clickable {
                                             if (device.online) {
-                                                onEnterDesktop(false, null, null)
-                                                onQuickAction("正在进入桌面并启动 ${app.name}")
+                                                onEnterDesktop(false, null, null, app.target)
                                             } else {
                                                 onQuickAction("设备当前离线")
                                             }
@@ -4827,6 +4911,64 @@ private fun ProfileTab(
                                             fontSizeSp = 13f,
                                         )
                                     }
+                                    HorizontalDivider(color = DividerGray)
+                                    var aboutLegalDoc by remember { mutableStateOf<String?>(null) }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                            Text("协议与隐私保护", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                                            Text("官网 qlinkapp.top · 3347567186@qq.com", fontSize = 11.5.sp, color = TextSecondary)
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Surface(
+                                                onClick = { aboutLegalDoc = "terms" },
+                                                shape = CircleShape,
+                                                color = BrandBlueSoft,
+                                            ) {
+                                                Text("用户协议", color = BrandBlue, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                                            }
+                                            Surface(
+                                                onClick = { aboutLegalDoc = "privacy" },
+                                                shape = CircleShape,
+                                                color = BrandBlueSoft,
+                                            ) {
+                                                Text("隐私政策", color = BrandBlue, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                                            }
+                                        }
+                                    }
+                                    HorizontalDivider(color = DividerGray)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                            Text("互联网信息服务 ICP 备案", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                                            Text(QLINK_ICP_DISPLAY_TEXT, fontSize = 11.5.sp, color = TextSecondary)
+                                        }
+                                        Surface(
+                                            onClick = {
+                                                runCatching {
+                                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://beian.miit.gov.cn/")))
+                                                }
+                                            },
+                                            shape = CircleShape,
+                                            color = BrandBlueSoft,
+                                        ) {
+                                            Text("工信部查询", color = BrandBlue, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                                        }
+                                    }
+                                    aboutLegalDoc?.let { kind ->
+                                        LegalDocumentDialog(
+                                            kind = kind,
+                                            onSwitch = { aboutLegalDoc = if (kind == "terms") "privacy" else "terms" },
+                                            onDismiss = { aboutLegalDoc = null },
+                                            onAgree = { aboutLegalDoc = null },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -5360,4 +5502,78 @@ private fun saveRecentConnections(context: Context, items: List<RecentConnection
         .edit()
         .putString("items", arr.toString())
         .apply()
+}
+
+// 备案已通过省通管局审核（订单号 2030894898639）；填入正式备案号即可直接展示
+private const val QLINK_ICP_NUMBER = ""
+private val QLINK_ICP_DISPLAY_TEXT: String
+    get() = QLINK_ICP_NUMBER.ifBlank { "已通过省通管局备案审核（待填入正式备案号）" }
+
+@Composable
+private fun LegalDocumentDialog(
+    kind: String,
+    onSwitch: () -> Unit,
+    onDismiss: () -> Unit,
+    onAgree: () -> Unit,
+) {
+    val isTerms = kind == "terms"
+    val sections = if (isTerms) {
+        listOf(
+            "一、协议主体与适用范围" to "本协议是您与轻连 Qlink 运营主体（蔡兴伟，邮箱：3347567186@qq.com，官网：https://qlinkapp.top）之间就下载、注册、登录及使用轻连 Qlink 软件与相关网络服务订立的有效协议。勾选同意或使用本服务即视为您接受本协议及《隐私保护政策》。",
+            "二、账号安全与设备密钥" to "请使用有效邮箱注册并妥善保管密码、验证码、协助码与本地设备密钥。每台设备本地独立生成 Ed25519 非对称密钥对（私钥绝不上传），用于 QUIC 双向身份认证与防冒充保护。",
+            "三、服务内容与分布式架构" to "本服务提供跨平台低延迟远程桌面音视频传输、键鼠触控输入、文件传输、远程 ConPTY 终端与端口转发。中国内地核心节点仅用于公网打洞（STUN）、账号数据境内安全存储与轻量信令桥接；复杂网络优先桥接 Cloudflare 边缘密文中继；安装包与更新通过 GitHub Releases 与边缘镜像分发。",
+            "四、合法授权红线与合规义务" to "您承诺仅在本人拥有合法所有权或已获得设备合法使用人明确授权的设备上启用被控与发起远控。严禁用于未经授权的入侵、窃取、恶意程序传播或违反《网络安全法》《数据安全法》《个人信息保护法》的行为。",
+            "五、端到端加密与操作风险" to "远程会话采用 TLS 1.3 + Ed25519 端到端加密，服务器不解密、不录制、不留存任何屏幕画面、音频或剪贴板明文。执行远程关机、重启或终端命令前请确认远端重要文件已保存。",
+            "六、开源声明、注销与管辖" to "核心代码遵循 MIT 开源协议。您可随时解绑设备或致信 3347567186@qq.com 申请彻底注销账号（15 个工作日内办结）。本协议适用中华人民共和国法律。",
+        )
+    } else {
+        listOf(
+            "一、信息收集最小化清单" to "1. 账号鉴权：仅收集电子邮箱及单向加盐哈希后的密码摘要（不存明文密码）。\n2. 设备与打洞元数据：仅同步设备唯一 ID、Ed25519 公钥指纹、设备备注、系统基础参数及临时打洞候选地址（断开即内存销毁）。\n3. 零画面留存承诺：屏幕视频、系统音频、麦克风语音、剪贴板、文件与终端内容均端到端加密直传或密文中转，服务器绝不留存明文。\n4. 诊断日志纯本地化：脱敏诊断日志仅存本地，绝不后台静默上传。",
+            "二、Android 系统权限说明" to "• 网络与 Wi-Fi 状态：用于连接建立与切网自愈。\n• 相机权限：仅扫码登录/连接时按需申请。\n• 麦克风权限：仅主动开启远程传声时按需申请。\n• 存储与安装应用权限：仅用于文件传输及确认升级官方新版 APK。\n• 振动权限：用于手势反馈与游戏手柄震动。",
+            "三、第三方基础设施（零广告 SDK）" to "• 阿里云（中国内地节点）：STUN 公网打洞、账号数据境内存储与信令桥接。\n• Cloudflare 边缘网络：无状态密文中继与更新分发加速，无法解密会话密文。\n• GitHub Releases：托管开源代码与经 SHA-256 校验的各平台安装包。",
+            "四、存储安全、法定权利与联系" to "账号核心数据存储于中国境内，Android 本地令牌存于应用私有沙盒。依据《个人信息保护法》，您享有查询、更正、解绑、导出及彻底注销账号权利。隐私咨询或注销申请请联系：3347567186@qq.com（蔡兴伟），15 个工作日内办结。未满 18 周岁请在监护人同意与指导下使用。",
+        )
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color.White,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    if (isTerms) "轻连 Qlink 用户服务协议" else "轻连 Qlink 隐私保护政策",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary,
+                )
+                Text(
+                    "生效日期：2026 年 12 月 9 日 · 运营主体：蔡兴伟（轻连 Qlink）",
+                    fontSize = 11.sp,
+                    color = TextSecondary,
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 360.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                sections.forEach { (heading, body) ->
+                    Text(heading, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                    Text(body, fontSize = 12.sp, lineHeight = 18.sp, color = TextSecondary)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onSwitch) {
+                Text(if (isTerms) "查看隐私政策" else "查看用户协议", color = BrandBlue)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onAgree) {
+                Text("我已阅读并同意", color = BrandBlue, fontWeight = FontWeight.SemiBold)
+            }
+        },
+    )
 }

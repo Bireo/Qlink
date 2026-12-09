@@ -150,12 +150,12 @@ fn compute_backlog_limit(
             .max((kbps as usize).saturating_mul(32) / 8)
             .min(768 * 1024)
     } else {
-        // Smooth ~30 ms wire-rate P-frame backlog budget (floor 96 KiB on P2P so a single 1440p
-        // P-frame + 20-25% RS-FEC never trips spurious backlog drops & cascading IDR storms).
-        let dynamic_30ms = ((kbps as usize).saturating_mul(30) / 8).clamp(96 * 1024, 256 * 1024);
+        // Smooth ~30 ms wire-rate P-frame backlog budget (floor 96 KiB on P2P, up to 384 KiB for
+        // UHD/Original 22-35M so 1440p/4K P-frames + 22% RS-FEC never trip false backlog drops).
+        let dynamic_30ms = ((kbps as usize).saturating_mul(30) / 8).clamp(96 * 1024, 384 * 1024);
         match route {
             RouteKind::RelayBackup => dynamic_30ms.clamp(64 * 1024, 112 * 1024),
-            _ if hotspot_link => dynamic_30ms.min(144 * 1024),
+            _ if hotspot_link => dynamic_30ms.min(160 * 1024),
             _ => dynamic_30ms,
         }
     };
@@ -165,7 +165,7 @@ fn compute_backlog_limit(
         RouteKind::RelayBackup => 192 * 1024,
         RouteKind::LanDirect => 1024 * 1024,
         _ if hotspot_link => 256 * 1024,
-        _ => 384 * 1024,
+        _ => 512 * 1024,
     };
     if let Some((idr_at, idr_bytes)) = last_idr {
         if now.saturating_duration_since(idr_at) <= grace {
@@ -377,7 +377,7 @@ impl HostVideoSender {
                 || (!is_relay
                     && !startup_pacing
                     && !meta.keyframe
-                    && (count <= 4
+                    && ((count <= 4 && rtt_ms > 0.0 && rtt_ms < 45.0)
                         || (!self.hotspot_link
                             && count <= 16
                             && rtt_ms > 0.0
@@ -526,6 +526,13 @@ impl HostPeer {
     pub fn on_manual_bitrate_change(&self, kbps: u32) {
         if let Ok(mut g) = self.governor.lock() {
             g.on_manual_target_change(kbps);
+        }
+    }
+
+    /// Restores Governor state when a non-severe manual-mode backoff is intentionally suppressed.
+    pub fn on_manual_hold(&self, kbps: u32) {
+        if let Ok(mut g) = self.governor.lock() {
+            g.on_manual_hold(kbps);
         }
     }
 
@@ -2322,9 +2329,9 @@ mod relay_negotiation_tests {
     #[test]
     fn red_team_post_idr_backlog_grace_prevents_self_oscillating_idr_storm() {
         let t0 = Instant::now();
-        // Normal cross-network P2P at 12 Mbps, 60fps: tight 20ms backlog ceiling (~30-32 KiB)
+        // Normal cross-network P2P at 12 Mbps, 60fps: 96 KiB floor protects 1440p P-frames + RS-FEC
         let steady = compute_backlog_limit(RouteKind::Ipv4P2p, false, 12_000, 60, None, t0);
-        assert_eq!(steady, 32 * 1024);
+        assert_eq!(steady, 96 * 1024);
         // Right after emitting a 200 KiB IDR, P1 arriving 16ms later sees grace ceiling = 264 KiB
         // so P1 is NOT dropped by the IDR's own in-flight bytes!
         let during_grace = compute_backlog_limit(
@@ -2345,7 +2352,7 @@ mod relay_negotiation_tests {
             Some((t0, 200 * 1024)),
             t0 + Duration::from_millis(60),
         );
-        assert_eq!(after_grace, 32 * 1024);
+        assert_eq!(after_grace, 96 * 1024);
 
         // Keyframe backlog ceiling must keep >= 160 KiB recovery headroom on P2P (never 48 KiB deadlock!)
         let kf_p2p = compute_keyframe_backlog_limit(RouteKind::Ipv6Direct, false, steady);

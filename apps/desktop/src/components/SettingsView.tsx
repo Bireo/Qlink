@@ -61,6 +61,11 @@ import {
   VddStatusSnapshot,
 } from "../api/hub";
 import {
+  QLINK_LEGAL_META,
+  QLINK_PRIVACY_POLICY,
+  QLINK_USER_AGREEMENT,
+} from "../data/legalDocs";
+import {
   AssistAuthMode,
   buildDefaultFunctionShortcuts,
   CloseAction,
@@ -168,6 +173,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateStatus, setUpdateStatus] = useState("");
   const [testingProxy, setTestingProxy] = useState(false);
+  const [legalModal, setLegalModal] = useState<"terms" | "privacy" | null>(null);
 
   // Security & Account states
   const [showLockConfig, setShowLockConfig] = useState(false);
@@ -1128,6 +1134,117 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </button>
               </div>
             </div>
+
+            {/* 关于、协议与 ICP 备案合规公示 */}
+            <div className="set-card">
+              <div className="set-item">
+                <div className="set-item-left">
+                  <span className="set-icon">
+                    <ShieldCheck size={18} />
+                  </span>
+                  <div className="set-meta">
+                    <div className="set-title">关于轻连 Qlink · 协议与隐私</div>
+                    <div className="set-sub">
+                      官方网站 {QLINK_LEGAL_META.domain} · 联系邮箱 {QLINK_LEGAL_META.contactEmail}
+                    </div>
+                  </div>
+                </div>
+                <div className="set-item-right" style={{ gap: 8 }}>
+                  <button className="btn btn-sm" onClick={() => setLegalModal("terms")}>
+                    用户协议
+                  </button>
+                  <button className="btn btn-sm" onClick={() => setLegalModal("privacy")}>
+                    隐私政策
+                  </button>
+                </div>
+              </div>
+              <div className="set-item">
+                <div className="set-item-left">
+                  <span className="set-icon">
+                    <Globe size={17} />
+                  </span>
+                  <div className="set-meta">
+                    <div className="set-title">互联网信息服务 ICP 备案</div>
+                    <div className="set-sub">
+                      {QLINK_LEGAL_META.icpNumber
+                        ? QLINK_LEGAL_META.icpNumber
+                        : "已通过省通管局备案审核（待填入正式备案号）"}
+                    </div>
+                  </div>
+                </div>
+                <a
+                  href={QLINK_LEGAL_META.miitUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn btn-sm"
+                  style={{ textDecoration: "none" }}
+                >
+                  工信部备案查询
+                </a>
+              </div>
+            </div>
+
+            {legalModal && (() => {
+              const doc = legalModal === "terms" ? QLINK_USER_AGREEMENT : QLINK_PRIVACY_POLICY;
+              return (
+                <div className="login-modal-backdrop" onClick={() => setLegalModal(null)}>
+                  <div
+                    className="login-modal-card"
+                    style={{ maxWidth: 560 }}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <div className="login-modal-head">
+                      <div>
+                        <h3>{doc.title}</h3>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                          生效日期：{doc.effectiveDate} · {QLINK_LEGAL_META.operator}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="tb-icon-btn"
+                        aria-label="关闭"
+                        onClick={() => setLegalModal(null)}
+                      >
+                        <X size={15} />
+                      </button>
+                    </div>
+                    <div className="login-modal-body" style={{ maxHeight: "56vh", overflowY: "auto" }}>
+                      <p style={{ color: "var(--text-secondary)", fontSize: 12.5 }}>{doc.summary}</p>
+                      {doc.sections.map((sec) => (
+                        <div key={sec.heading} style={{ marginTop: 12 }}>
+                          <p style={{ fontWeight: 600, marginBottom: 4 }}>{sec.heading}</p>
+                          {sec.paragraphs.map((p, i) => (
+                            <p key={i} style={{ marginBottom: 6, lineHeight: 1.65 }}>
+                              {p}
+                            </p>
+                          ))}
+                        </div>
+                      ))}
+                    </div>
+                    <div
+                      className="login-modal-foot"
+                      style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}
+                    >
+                      <button
+                        type="button"
+                        className="login-legal-link"
+                        onClick={() => setLegalModal(legalModal === "terms" ? "privacy" : "terms")}
+                      >
+                        切换查看{legalModal === "terms" ? "《隐私保护政策》" : "《用户服务协议》"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => setLegalModal(null)}
+                      >
+                        我知道了
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         )}
 

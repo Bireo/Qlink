@@ -21,6 +21,11 @@ import {
   X,
 } from "./AnimatedIcons";
 import { validateHubHttpUrl } from "../utils/security";
+import {
+  QLINK_LEGAL_META,
+  QLINK_PRIVACY_POLICY,
+  QLINK_USER_AGREEMENT,
+} from "../data/legalDocs";
 
 type AuthMode = "otp" | "register" | "password" | "reset";
 type LegalDoc = "terms" | "privacy" | null;
@@ -657,53 +662,68 @@ export const LoginView: React.FC<LoginViewProps> = ({
         </footer>
       </main>
 
-      {/* Lightweight Legal Document Modal */}
-      {legalDoc && (
-        <div className="login-modal-backdrop" onClick={() => setLegalDoc(null)}>
-          <div className="login-modal-card" onClick={(e) => e.stopPropagation()}>
-            <div className="login-modal-head">
-              <h3>{legalDoc === "terms" ? "Qlink 用户协议" : "Qlink 隐私政策"}</h3>
-              <button
-                type="button"
-                className="tb-icon-btn"
-                aria-label="关闭"
-                onClick={() => setLegalDoc(null)}
-              >
-                <X size={15} />
-              </button>
-            </div>
-            <div className="login-modal-body">
-              {legalDoc === "terms" ? (
-                <>
-                  <p>欢迎使用 Qlink 跨平台低延迟远程桌面控制服务。在注册、登录或使用本服务前，请您仔细阅读本协议。</p>
-                  <p><strong>1. 账号与安全</strong>：您应妥善保管账号、密码及验证码，并仅在您拥有合法控制权限的设备上登录和启用远程受控服务。</p>
-                  <p><strong>2. 合规使用</strong>：严禁将 Qlink 用于未经授权的远程访问、入侵或任何违反法律法规的行为。</p>
-                  <p><strong>3. 服务保障</strong>：我们将持续优化点对点直连与中继传输体验，但不对不可抗力导致的网络波动承担连带责任。</p>
-                </>
-              ) : (
-                <>
-                  <p>Qlink 高度重视您的数据安全与个人隐私，坚持最小化收集原则。</p>
-                  <p><strong>1. 账号信息</strong>：仅在您登录与验证身份时收集邮箱及加密后的密码摘要，用于账号鉴权与设备绑定。</p>
-                  <p><strong>2. 远程会话数据</strong>：屏幕画面、音频、键鼠指令与文件传输均采用端到端安全通道传输，服务器不留存任何屏幕画面或剪贴板明文。</p>
-                  <p><strong>3. 权限控制</strong>：您可随时在「安全设置」中解绑设备、关闭被控服务或注销会话。</p>
-                </>
-              )}
-            </div>
-            <div className="login-modal-foot">
-              <button
-                type="button"
-                className="login-primary-btn compact"
-                onClick={() => {
-                  setAgreed(true);
-                  setLegalDoc(null);
-                }}
-              >
-                我已阅读并同意
-              </button>
+      {/* Full Major-Vendor Legal Document Modal */}
+      {legalDoc && (() => {
+        const doc = legalDoc === "terms" ? QLINK_USER_AGREEMENT : QLINK_PRIVACY_POLICY;
+        return (
+          <div className="login-modal-backdrop" onClick={() => setLegalDoc(null)}>
+            <div
+              className="login-modal-card"
+              style={{ maxWidth: 560 }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="login-modal-head">
+                <div>
+                  <h3>{doc.title}</h3>
+                  <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                    生效日期：{doc.effectiveDate} · {QLINK_LEGAL_META.operator}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="tb-icon-btn"
+                  aria-label="关闭"
+                  onClick={() => setLegalDoc(null)}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+              <div className="login-modal-body" style={{ maxHeight: "56vh", overflowY: "auto" }}>
+                <p style={{ color: "var(--text-secondary)", fontSize: 12.5 }}>{doc.summary}</p>
+                {doc.sections.map((sec) => (
+                  <div key={sec.heading} style={{ marginTop: 12 }}>
+                    <p style={{ fontWeight: 600, marginBottom: 4 }}>{sec.heading}</p>
+                    {sec.paragraphs.map((p, i) => (
+                      <p key={i} style={{ marginBottom: 6, lineHeight: 1.65 }}>
+                        {p}
+                      </p>
+                    ))}
+                  </div>
+                ))}
+              </div>
+              <div className="login-modal-foot" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                <button
+                  type="button"
+                  className="login-legal-link"
+                  onClick={() => setLegalDoc(legalDoc === "terms" ? "privacy" : "terms")}
+                >
+                  切换查看{legalDoc === "terms" ? "《隐私保护政策》" : "《用户服务协议》"}
+                </button>
+                <button
+                  type="button"
+                  className="login-primary-btn compact"
+                  onClick={() => {
+                    setAgreed(true);
+                    setLegalDoc(null);
+                  }}
+                >
+                  我已阅读并同意
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Hidden Advanced Server Switcher (Double-click "Qlink" or Ctrl+Shift+S) */}
       {showServerModal && (

@@ -100,6 +100,16 @@ impl Governor {
         self.clean_streak = 0;
     }
 
+    /// Preserves manual-tier ceiling when the host policy intentionally rejects a transient backoff,
+    /// preventing `broken_at * 0.90` (e.g. 14M * 0.9 = 12.6M) from poisoning future recovery.
+    pub fn on_manual_hold(&mut self, current_kbps: u32) {
+        self.cap = Some(current_kbps.max(FLOOR_KBPS));
+        self.broken_at = None;
+        self.decreased_at = None;
+        self.rtt_over = 0;
+        self.severe_rtt_over = 0;
+    }
+
     /// Sets the non-LAN FEC parity floor (clamped to `0.0..=0.30`).
     pub fn set_fec_floor(&mut self, floor: f32) {
         self.fec_floor = floor.clamp(0.0, 0.30);
@@ -562,5 +572,28 @@ mod tests {
         t += Duration::from_secs(2);
         let d2 = g.observe(0.0, Some(70.0), 24_000, 60, 60, true, false, t);
         assert_eq!(d2.bitrate_kbps, Some(18_750));
+    }
+
+    #[test]
+    fn manual_uhd_and_original_reach_steady_state_without_12_6m_broken_at_lockout() {
+        let mut t = Instant::now();
+        let mut g = Governor::default();
+        g.set_fast_ramp(false);
+        g.sync_current(14_000);
+        // Simulate a brief 4.5% wireless blip at 14M startup where host manual policy holds bitrate:
+        let d_blip = g.observe(4.5, Some(72.0), 35_000, 60, 60, false, false, t);
+        assert!(d_blip.bitrate_kbps.is_some());
+        // Host rejects non-severe manual backoff and clears poisoned `broken_at`:
+        g.on_manual_hold(14_000);
+        let mut cur = 14_000u32;
+        for _ in 0..5 {
+            t += Duration::from_secs(3);
+            g.sync_current(cur);
+            let d = g.observe(0.0, Some(70.0), 35_000, 60, 60, false, false, t);
+            if let Some(next) = d.bitrate_kbps {
+                cur = next;
+            }
+        }
+        assert_eq!(cur, 35_000, "manual Original must converge all the way to 35_000 kbps (got {cur})");
     }
 }

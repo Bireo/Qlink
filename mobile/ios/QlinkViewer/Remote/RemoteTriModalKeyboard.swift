@@ -5,8 +5,18 @@ import UIKit
 struct IOSShortcutTile: Identifiable, Equatable, Codable {
     let id: String
     let topLabel: String
-    let subLabel: String
+    var subLabel: String
     let vks: [UInt32]
+    var customName: String? = nil
+
+    var displayTitle: String {
+        let custom = customName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return custom.isEmpty ? topLabel : custom
+    }
+    var displaySubtitle: String {
+        let custom = customName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return custom.isEmpty ? subLabel : topLabel
+    }
 }
 
 let iosDefaultShortcuts: [IOSShortcutTile] = [
@@ -24,17 +34,22 @@ let iosDefaultShortcuts: [IOSShortcutTile] = [
 ]
 
 private let iosCustomShortcutsDefaultsKey = "qlink.custom.shortcuts.v1"
+private let iosCustomShortcutsEditedFlag = "qlink.custom.shortcuts.edited.v2"
 
 private func loadIOSPersistedShortcuts() -> [IOSShortcutTile] {
+    let wasEdited = UserDefaults.standard.bool(forKey: iosCustomShortcutsEditedFlag)
     guard let data = UserDefaults.standard.data(forKey: iosCustomShortcutsDefaultsKey),
-          let decoded = try? JSONDecoder().decode([IOSShortcutTile].self, from: data),
-          !decoded.isEmpty else {
+          let decoded = try? JSONDecoder().decode([IOSShortcutTile].self, from: data) else {
+        return iosDefaultShortcuts
+    }
+    if decoded.isEmpty && !wasEdited {
         return iosDefaultShortcuts
     }
     return decoded
 }
 
 private func saveIOSPersistedShortcuts(_ tiles: [IOSShortcutTile]) {
+    UserDefaults.standard.set(true, forKey: iosCustomShortcutsEditedFlag)
     if let data = try? JSONEncoder().encode(tiles) {
         UserDefaults.standard.set(data, forKey: iosCustomShortcutsDefaultsKey)
     }
@@ -73,9 +88,14 @@ struct IOSTriModalKeyboardPanel: View {
     @State private var editingShortcuts = false
     @State private var showAddShortcut = false
     @State private var shortcuts = loadIOSPersistedShortcuts()
+    @State private var shortcutPage = 0
     @State private var customPickMode = false
     @State private var pickedKeys: [IOSPickedKey] = []
     @State private var customShortcutName = ""
+    @State private var renamingTile: IOSShortcutTile? = nil
+    @State private var renameDraft = ""
+    @State private var showSaveCustomAlert = false
+    @Namespace private var tabIndicatorNs
 
     @State private var lockModifiers = false
     @State private var fnPage = false
@@ -85,11 +105,7 @@ struct IOSTriModalKeyboardPanel: View {
     @State private var winHeld = false
 
     private func ensureControllable() -> Bool {
-        if store.viewOnly {
-            store.showTransientToast("当前为仅观看模式，无法发送按键")
-            return false
-        }
-        return true
+        !store.viewOnly
     }
 
     private func releaseSticky() {
@@ -110,9 +126,7 @@ struct IOSTriModalKeyboardPanel: View {
         store.triggerHapticClick()
         if let idx = pickedKeys.firstIndex(where: { $0.vk == vk }) {
             pickedKeys.remove(at: idx)
-        } else if pickedKeys.count >= 4 {
-            store.showTransientToast("最多支持同时联动 4 个按键")
-        } else {
+        } else if pickedKeys.count < 4 {
             pickedKeys.append(IOSPickedKey(vk: vk, label: label))
         }
     }
@@ -127,21 +141,39 @@ struct IOSTriModalKeyboardPanel: View {
         }
         let comboLabel = ordered.map(\.label).joined(separator: "+")
         let trimmedName = customShortcutName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let sub = trimmedName.isEmpty ? "自定义" : String(trimmedName.prefix(8))
+        let customDisplay: String? = trimmedName.isEmpty ? nil : String(trimmedName.prefix(10))
         let tile = IOSShortcutTile(
             id: "custom_\(Int(Date().timeIntervalSince1970 * 1000))",
             topLabel: comboLabel,
-            subLabel: sub,
-            vks: ordered.map(\.vk)
+            subLabel: customDisplay ?? "自定义",
+            vks: ordered.map(\.vk),
+            customName: customDisplay
         )
         shortcuts.append(tile)
         saveIOSPersistedShortcuts(shortcuts)
+        let pageCap = isLandscape ? 18 : 12
+        let targetPage = max(0, (shortcuts.count - 1) / pageCap)
         pickedKeys.removeAll()
         customShortcutName = ""
-        customPickMode = false
-        editingShortcuts = false
-        activeTab = 1
-        store.showTransientToast("已添加快捷键：\(comboLabel)")
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+            customPickMode = false
+            editingShortcuts = false
+            activeTab = 1
+            shortcutPage = targetPage
+        }
+    }
+
+    private func commitTileRename() {
+        guard let target = renamingTile,
+              let idx = shortcuts.firstIndex(where: { $0.id == target.id }) else {
+            renamingTile = nil
+            return
+        }
+        let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        shortcuts[idx].customName = trimmed.isEmpty ? nil : String(trimmed.prefix(10))
+        saveIOSPersistedShortcuts(shortcuts)
+        renamingTile = nil
+        renameDraft = ""
     }
 
     private func executeShortcutTile(_ tile: IOSShortcutTile) {
@@ -331,84 +363,186 @@ struct IOSTriModalKeyboardPanel: View {
                     imeShouldFocus = true
                 }
             } else {
+                let fixedHeaderH: CGFloat = isLandscape ? 34 : 38
+                let fixedBodyH: CGFloat = isLandscape ? 174 : 184
                 VStack(spacing: 0) {
-                    // Compact Header Tabs + Close Button
-                    HStack(spacing: 0) {
-                        ForEach([(0, "输入法"), (1, "快捷键"), (2, "电脑键盘")], id: \.0) { idx, title in
-                            let sel = activeTab == idx
-                            Button {
-                                releaseSticky()
-                                withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                                    activeTab = idx
+                    // Unified Fixed Header: Morphs cleanly into compact key-picker bar when customPickMode is active (0pt height jump!)
+                    if customPickMode && activeTab == 2 {
+                        HStack(spacing: 6) {
+                            Text("\(pickedKeys.count)/4")
+                                .font(.system(size: 11, weight: .bold).monospacedDigit())
+                                .foregroundStyle(RemotePalette.primaryBlue)
+                                .padding(.leading, 10)
+
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 4) {
+                                    if pickedKeys.isEmpty {
+                                        Text("点选按键")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(Color.white.opacity(0.5))
+                                    } else {
+                                        ForEach(Array(pickedKeys.enumerated()), id: \.element.id) { idx, item in
+                                            Button {
+                                                withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                                                    pickedKeys.removeAll { $0.vk == item.vk }
+                                                }
+                                            } label: {
+                                                HStack(spacing: 2.5) {
+                                                    Text("\(idx + 1).\(item.label)")
+                                                        .font(.system(size: 10, weight: .semibold))
+                                                    Image(systemName: "xmark")
+                                                        .font(.system(size: 7.5, weight: .bold))
+                                                }
+                                                .foregroundStyle(.white)
+                                                .padding(.horizontal, 6.5)
+                                                .frame(height: 22)
+                                                .background(RemotePalette.primaryBlue, in: Capsule())
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
                                 }
-                                if idx == 0 {
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { imeShouldFocus = true }
+                            }
+
+                            Button("取消") {
+                                withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                    pickedKeys.removeAll()
+                                    customShortcutName = ""
+                                    customPickMode = false
+                                    activeTab = 1
+                                }
+                            }
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.8))
+                            .padding(.horizontal, 8)
+                            .frame(height: 24)
+                            .background(RemotePalette.cardSurface, in: Capsule())
+                            .buttonStyle(.plain)
+
+                            Button("保存") {
+                                customShortcutName = ""
+                                showSaveCustomAlert = true
+                            }
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .frame(height: 24)
+                            .background(
+                                pickedKeys.isEmpty ? RemotePalette.cardSurfaceAlt.opacity(0.55) : RemotePalette.primaryBlue,
+                                in: Capsule()
+                            )
+                            .disabled(pickedKeys.isEmpty)
+                            .buttonStyle(.plain)
+                            .padding(.trailing, 10)
+                        }
+                        .frame(height: fixedHeaderH)
+                        .transition(.opacity)
+                    } else {
+                        HStack(spacing: 0) {
+                            ForEach([(0, "输入法"), (1, "快捷键"), (2, "电脑键盘")], id: \.0) { idx, title in
+                                let sel = activeTab == idx
+                                Button {
+                                    releaseSticky()
+                                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                        customPickMode = false
+                                        activeTab = idx
+                                    }
+                                    if idx == 0 {
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { imeShouldFocus = true }
+                                    } else {
+                                        imeShouldFocus = false
+                                    }
+                                } label: {
+                                    VStack(spacing: 4) {
+                                        Text(title)
+                                            .font(.system(size: 12.5, weight: sel ? .semibold : .medium))
+                                            .foregroundStyle(sel ? RemotePalette.primaryBlue : Color.white.opacity(0.78))
+                                        if sel {
+                                            Capsule()
+                                                .fill(RemotePalette.primaryBlue)
+                                                .frame(width: 28, height: 2)
+                                                .matchedGeometryEffect(id: "kbTabPill", in: tabIndicatorNs)
+                                        } else {
+                                            Color.clear.frame(width: 28, height: 2)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.top, 6)
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            Button {
+                                guard ensureControllable() else { return }
+                                if let clip = UIPasteboard.general.string, !clip.isEmpty {
+                                    bridge.sendText(clip)
                                 } else {
-                                    imeShouldFocus = false
+                                    bridge.sendMultiChord([0x11, 0x56])
                                 }
                             } label: {
-                                VStack(spacing: 4) {
-                                    Text(title)
-                                        .font(.system(size: 12.5, weight: sel ? .semibold : .medium))
-                                        .foregroundStyle(sel ? RemotePalette.primaryBlue : Color.white.opacity(0.78))
-                                    Capsule()
-                                        .fill(sel ? RemotePalette.primaryBlue : Color.clear)
-                                        .frame(width: 28, height: 2)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.top, 6)
+                                Text("粘贴")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 8)
+                                    .frame(height: 24)
+                                    .background(RemotePalette.cardSurfaceAlt, in: Capsule())
                             }
                             .buttonStyle(.plain)
-                        }
+                            .padding(.trailing, 6)
 
-                        Button {
-                            guard ensureControllable() else { return }
-                            if let clip = UIPasteboard.general.string, !clip.isEmpty {
-                                bridge.sendText(clip)
-                                store.showTransientToast("已粘贴手机剪贴板文本")
-                            } else {
-                                bridge.sendMultiChord([0x11, 0x56])
+                            Button {
+                                releaseSticky()
+                                onClose()
+                            } label: {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 26, height: 26)
+                                    .background(RemotePalette.cardSurfaceAlt, in: Circle())
                             }
-                        } label: {
-                            Text("粘贴")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 8)
-                                .frame(height: 24)
-                                .background(RemotePalette.cardSurfaceAlt, in: Capsule())
+                            .buttonStyle(.plain)
+                            .padding(.trailing, 10)
                         }
-                        .buttonStyle(.plain)
-                        .padding(.trailing, 6)
-
-                        Button {
-                            releaseSticky()
-                            onClose()
-                        } label: {
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 26, height: 26)
-                                .background(RemotePalette.cardSurfaceAlt, in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.trailing, 10)
+                        .frame(height: fixedHeaderH)
+                        .transition(.opacity)
                     }
-                    .frame(height: isLandscape ? 32 : 36)
 
                     RemoteRowDividerView()
 
-                    if activeTab == 1 {
-                        shortcutsTabBody
-                    } else {
-                        pcKeyboardTabBody
+                    ZStack {
+                        if activeTab == 1 {
+                            shortcutsTabBody
+                                .transition(.asymmetric(insertion: .move(edge: .leading).combined(with: .opacity), removal: .opacity))
+                        } else {
+                            pcKeyboardTabBody
+                                .transition(.asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity), removal: .opacity))
+                        }
                     }
+                    .frame(height: fixedBodyH)
+                    .clipped()
                 }
                 .padding(.bottom, isLandscape ? 4 : 6)
                 .remoteFlatSurface(
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous),
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous),
                     fill: RemotePalette.drawerBg.opacity(0.97)
                 )
                 .frame(maxWidth: isLandscape ? 680 : .infinity)
+                .alert("重命名快捷键", isPresented: Binding(
+                    get: { renamingTile != nil },
+                    set: { if !$0 { renamingTile = nil } }
+                )) {
+                    TextField("输入名称（留空恢复默认）", text: $renameDraft)
+                    Button("取消", role: .cancel) { renamingTile = nil }
+                    Button("保存") { commitTileRename() }
+                }
+                .alert("命名快捷键", isPresented: $showSaveCustomAlert) {
+                    TextField("自定义名称（可选）", text: $customShortcutName)
+                    Button("取消", role: .cancel) { showSaveCustomAlert = false }
+                    Button("保存") {
+                        showSaveCustomAlert = false
+                        savePickedCustomShortcut()
+                    }
+                }
             }
         }
         .onDisappear { releaseSticky() }
@@ -424,21 +558,33 @@ struct IOSTriModalKeyboardPanel: View {
             IOSShortcutTile(id: "snip", topLabel: "Win+Shift+S", subLabel: "截图", vks: [0x5B, 0x10, 0x53]),
         ]
         let colCount = isLandscape ? 6 : 4
+        let perPage = isLandscape ? 18 : 12
+        let pages: [[IOSShortcutTile]] = {
+            if shortcuts.isEmpty { return [[]] }
+            return stride(from: 0, to: shortcuts.count, by: perPage).map {
+                Array(shortcuts[$0..<min($0 + perPage, shortcuts.count)])
+            }
+        }()
+        let safePageCount = max(1, pages.count)
         let gridCols = Array(repeating: GridItem(.flexible(), spacing: 5), count: colCount)
-        return VStack(spacing: 6) {
+        let tileH: CGFloat = isLandscape ? 37 : 40
+        return VStack(spacing: 5) {
             HStack(spacing: 6) {
                 Button {
-                    withAnimation { editingShortcuts.toggle() }
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                        editingShortcuts.toggle()
+                        if !editingShortcuts { showAddShortcut = false }
+                    }
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3.5) {
                         Image(systemName: editingShortcuts ? "checkmark" : "pencil")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 10.5, weight: .semibold))
                         Text(editingShortcuts ? "完成" : "管理")
                             .font(.system(size: 11, weight: .medium))
                     }
                     .foregroundStyle(RemotePalette.primaryBlue)
-                    .padding(.horizontal, 10)
-                    .frame(height: 28)
+                    .padding(.horizontal, 9)
+                    .frame(height: 24)
                     .background(RemotePalette.cardSurface, in: Capsule())
                 }
                 .buttonStyle(.plain)
@@ -447,122 +593,193 @@ struct IOSTriModalKeyboardPanel: View {
                     releaseSticky()
                     pickedKeys.removeAll()
                     customShortcutName = ""
-                    customPickMode = true
-                    editingShortcuts = false
-                    activeTab = 2
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                        customPickMode = true
+                        editingShortcuts = false
+                        showAddShortcut = false
+                        activeTab = 2
+                    }
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "plus.circle.fill")
-                            .font(.system(size: 11.5, weight: .semibold))
-                        Text("键盘自定义 (1-4键)")
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 10.5, weight: .bold))
+                        Text("新建")
                             .font(.system(size: 11, weight: .semibold))
                     }
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 11)
-                    .frame(height: 28)
+                    .padding(.horizontal, 10)
+                    .frame(height: 24)
                     .background(RemotePalette.primaryBlue, in: Capsule())
                 }
                 .buttonStyle(.plain)
 
                 if editingShortcuts {
-                    Button { showAddShortcut.toggle() } label: {
-                        Text("常用预设")
+                    Button {
+                        withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
+                            showAddShortcut.toggle()
+                        }
+                    } label: {
+                        Text(showAddShortcut ? "返回列表" : "预设")
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 9)
-                            .frame(height: 28)
+                            .padding(.horizontal, 8)
+                            .frame(height: 24)
                             .background(RemotePalette.cardSurfaceAlt, in: Capsule())
                     }
                     .buttonStyle(.plain)
 
                     if shortcuts != iosDefaultShortcuts {
                         Button {
-                            shortcuts = iosDefaultShortcuts
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                shortcuts = iosDefaultShortcuts
+                                shortcutPage = 0
+                            }
                             saveIOSPersistedShortcuts(shortcuts)
                         } label: {
-                            Text("恢复默认")
+                            Text("重置")
                                 .font(.system(size: 10.5, weight: .medium))
                                 .foregroundStyle(Color.white.opacity(0.85))
-                                .padding(.horizontal, 9)
-                                .frame(height: 28)
+                                .padding(.horizontal, 8)
+                                .frame(height: 24)
                                 .background(RemotePalette.cardSurface, in: Capsule())
                         }
                         .buttonStyle(.plain)
                     }
                 }
                 Spacer()
-            }
-
-            if showAddShortcut && editingShortcuts {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(extraPresets.filter { p in !shortcuts.contains(where: { $0.id == p.id }) }) { preset in
-                            Button("+ \(preset.subLabel) (\(preset.topLabel))") {
-                                shortcuts.append(preset)
-                                saveIOSPersistedShortcuts(shortcuts)
-                            }
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(RemotePalette.cardSurfaceAlt, in: Capsule())
+                if safePageCount > 1 && !showAddShortcut {
+                    HStack(spacing: 4) {
+                        ForEach(0..<safePageCount, id: \.self) { idx in
+                            Capsule()
+                                .fill(shortcutPage == idx ? RemotePalette.primaryBlue : Color.white.opacity(0.28))
+                                .frame(width: shortcutPage == idx ? 14 : 5, height: 5)
+                                .animation(.spring(response: 0.28, dampingFraction: 0.82), value: shortcutPage)
+                                .onTapGesture {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                                        shortcutPage = idx
+                                    }
+                                }
                         }
                     }
                 }
             }
 
-            ScrollView(.vertical, showsIndicators: false) {
-                LazyVGrid(columns: gridCols, spacing: 5) {
-                    ForEach(shortcuts) { tile in
-                        shortcutTileView(tile)
+            if showAddShortcut && editingShortcuts {
+                let avail = extraPresets.filter { p in !shortcuts.contains(where: { $0.id == p.id }) }
+                if avail.isEmpty {
+                    Spacer()
+                    Text("已添加全部常用预设")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Color.white.opacity(0.5))
+                    Spacer()
+                } else {
+                    LazyVGrid(columns: gridCols, spacing: 5) {
+                        ForEach(avail) { preset in
+                            Button {
+                                withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                    shortcuts.append(preset)
+                                }
+                                saveIOSPersistedShortcuts(shortcuts)
+                            } label: {
+                                VStack(spacing: 1) {
+                                    Text("+ \(preset.subLabel)")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                    Text(preset.topLabel)
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(Color.white.opacity(0.68))
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .frame(height: tileH)
+                                .background(RemotePalette.cardSurfaceAlt, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+            } else {
+                TabView(selection: $shortcutPage) {
+                    ForEach(0..<safePageCount, id: \.self) { pIdx in
+                        let pageTiles = pages[pIdx]
+                        VStack {
+                            LazyVGrid(columns: gridCols, spacing: 5) {
+                                ForEach(pageTiles) { tile in
+                                    shortcutTileView(tile, height: tileH)
+                                }
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .tag(pIdx)
+                    }
+                }
+                .tabViewStyle(.page(indexDisplayMode: .never))
+                .onChange(of: safePageCount) { count in
+                    if shortcutPage >= count {
+                        shortcutPage = max(0, count - 1)
                     }
                 }
             }
-            .frame(maxHeight: isLandscape ? 106 : 148)
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 7)
+        .padding(.vertical, 6)
     }
 
-    private func shortcutTileView(_ tile: IOSShortcutTile) -> some View {
-        Button {
-            if editingShortcuts {
-                shortcuts.removeAll { $0.id == tile.id }
-                saveIOSPersistedShortcuts(shortcuts)
-            } else {
-                executeShortcutTile(tile)
+    private func shortcutTileView(_ tile: IOSShortcutTile, height: CGFloat) -> some View {
+        ZStack(alignment: .topTrailing) {
+            VStack(spacing: 1) {
+                Text(tile.displayTitle)
+                    .font(.system(size: tile.displayTitle.count > 10 ? 9 : 10, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                Text(tile.displaySubtitle)
+                    .font(.system(size: 8.5))
+                    .foregroundStyle(Color.white.opacity(0.68))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
-        } label: {
-            ZStack(alignment: .topTrailing) {
-                VStack(spacing: 1.5) {
-                    Text(tile.topLabel)
-                        .font(.system(size: tile.topLabel.count > 10 ? 9 : 10, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                    Text(tile.subLabel)
-                        .font(.system(size: 9))
-                        .foregroundStyle(Color.white.opacity(0.72))
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 3)
-                .frame(maxWidth: .infinity)
-                .frame(height: 44)
-                .background(RemotePalette.cardSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(editingShortcuts ? RemotePalette.dangerRed : RemotePalette.border, lineWidth: 0.7)
-                }
-
+            .padding(.horizontal, 3)
+            .frame(maxWidth: .infinity)
+            .frame(height: height)
+            .background(RemotePalette.cardSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(editingShortcuts ? RemotePalette.primaryBlue.opacity(0.75) : RemotePalette.border, lineWidth: 0.7)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .onTapGesture {
                 if editingShortcuts {
-                    Image(systemName: "minus.circle.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(RemotePalette.dangerRed)
-                        .padding(2)
+                    renameDraft = tile.customName ?? tile.subLabel
+                    renamingTile = tile
+                } else {
+                    executeShortcutTile(tile)
                 }
+            }
+            .onLongPressGesture(minimumDuration: 0.35) {
+                store.triggerHapticClick()
+                renameDraft = tile.customName ?? tile.subLabel
+                renamingTile = tile
+            }
+
+            if editingShortcuts {
+                Button {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                        shortcuts.removeAll { $0.id == tile.id }
+                    }
+                    saveIOSPersistedShortcuts(shortcuts)
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(RemotePalette.dangerRed)
+                        .background(Circle().fill(Color.black.opacity(0.65)).padding(2))
+                }
+                .buttonStyle(.plain)
+                .offset(x: 3, y: -3)
             }
         }
-        .buttonStyle(.plain)
     }
 
     private var customShortcutPickerBar: some View {
@@ -658,10 +875,6 @@ struct IOSTriModalKeyboardPanel: View {
             : [("-", 0xBD), ("=", 0xBB), ("[", 0xDB), ("]", 0xDD), ("\\", 0xDC), (";", 0xBA), ("'", 0xDE), (",", 0xBC), (".", 0xBE), ("/", 0xBF)]
 
         return VStack(spacing: 4) {
-            if customPickMode {
-                customShortcutPickerBar
-            }
-
             HStack(spacing: 4) {
                 pcCap("Esc", active: pickedOrderIndex(for: 0x1B) != nil, badge: pickedOrderIndex(for: 0x1B)) {
                     handlePcKeyAction(label: "Esc", vk: 0x1B)

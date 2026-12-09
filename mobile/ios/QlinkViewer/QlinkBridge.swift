@@ -690,6 +690,9 @@ final class QlinkBridge: ObservableObject {
             ptyError = "通信引擎未就绪"
             return false
         }
+        // Always ensure Rust event callback is active before opening standalone PTY
+        // (e.g. from Device Detail before/after a remote desktop session).
+        registerEventCallback(h)
         ptyConnected = false
         ptyError = nil
         ptyOutput = ""
@@ -866,7 +869,8 @@ final class QlinkBridge: ObservableObject {
         authRejectedMessage = nil
         if let h = handle {
             ffiControlQueue.async {
-                qlink_client_set_event_callback(h, nil, nil)
+                // Keep event_callback alive for standalone tools (Terminal / File Transfer)
+                // opened from Device Detail after disconnecting desktop; cleared only in deinit.
                 qlink_client_disconnect(h)
             }
         }

@@ -239,7 +239,6 @@ struct IOSRemoteActionDrawerHost: View {
                         )
                         RemoteQuickTileButton(icon: "eye", label: "仅观看", active: store.viewOnly) {
                             store.viewOnly.toggle()
-                            store.showTransientToast(store.viewOnly ? "已开启仅观看模式" : "已恢复远程操控")
                         }
                         RemoteQuickTileButton(icon: "pip", label: "小窗模式", active: store.isPipMode) {
                             onCloseDrawer()
@@ -265,7 +264,6 @@ struct IOSRemoteActionDrawerHost: View {
                                 RemoteQuickTileButton(icon: "mic.fill", label: "麦克风", active: store.micActive) {
                                     store.micActive.toggle()
                                     bridge.setMicCaptureEnabled(store.micActive && bridge.isConnected && !store.viewOnly)
-                                    store.showTransientToast(store.micActive ? "远程麦克风实时传声已开启" : "远程麦克风已关闭")
                                 }
                             }
                         }

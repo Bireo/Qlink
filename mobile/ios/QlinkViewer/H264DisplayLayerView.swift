@@ -698,13 +698,19 @@ struct H264DisplayLayerView: UIViewRepresentable {
         private var panOffset: CGPoint = .zero
         private var keyboardPanY: CGFloat = 0
         private var pinchStartScale: CGFloat = 1.0
+        private var pinchStartPan: CGPoint = .zero
+        private var pinchAnchor: CGPoint = .zero
         private var panStartOffset: CGPoint = .zero
         private var lastTwoFingerPt: CGPoint = .zero
         private var scrollAccumX: CGFloat = 0
         private var scrollAccumY: CGFloat = 0
+        private var scrollVelX: CGFloat = 0
+        private var scrollVelY: CGFloat = 0
+        private var scrollInertiaTimer: Timer? = nil
         private var lastSingleViewPt: CGPoint? = nil
         private weak var activeSingleTouch: UITouch? = nil
         private var isMultiTouchGestureActive = false
+        private var multiTouchWaitingZero = false
         private var twoFingerMoved = false
 
         init(controller: H264DisplayLayerController) {
@@ -806,37 +812,96 @@ struct H264DisplayLayerView: UIViewRepresentable {
             }
         }
 
+        private func stopScrollInertia() {
+            scrollInertiaTimer?.invalidate()
+            scrollInertiaTimer = nil
+            scrollVelX = 0
+            scrollVelY = 0
+        }
+
+        private func startScrollInertia(vx: CGFloat, vy: CGFloat) {
+            stopScrollInertia()
+            guard hypot(vx, vy) >= 180 else { return }
+            scrollVelX = vx * 0.016
+            scrollVelY = vy * 0.016
+            scrollInertiaTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                self.scrollVelX *= 0.88
+                self.scrollVelY *= 0.88
+                if hypot(self.scrollVelX, self.scrollVelY) < 0.7 {
+                    self.stopScrollInertia()
+                    return
+                }
+                self.scrollAccumX += self.scrollVelX
+                self.scrollAccumY += self.scrollVelY
+                let step: CGFloat = 8.0
+                var wx: Int32 = 0
+                var wy: Int32 = 0
+                if abs(self.scrollAccumY) >= step {
+                    let ticks = Int32(self.scrollAccumY / step)
+                    wy = ticks * 40
+                    self.scrollAccumY -= CGFloat(ticks) * step
+                }
+                if abs(self.scrollAccumX) >= step {
+                    let ticks = Int32(self.scrollAccumX / step)
+                    wx = -ticks * 40
+                    self.scrollAccumX -= CGFloat(ticks) * step
+                }
+                if wx != 0 || wy != 0 {
+                    self.onTwoFingerScroll?(wx, wy)
+                }
+            }
+        }
+
+        private func finishMultiTouchSafely() {
+            multiTouchWaitingZero = true
+            twoFingerMoved = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) { [weak self] in
+                guard let self, self.multiTouchWaitingZero else { return }
+                self.multiTouchWaitingZero = false
+                self.isMultiTouchGestureActive = false
+            }
+        }
+
         @objc private func handlePinch(_ gr: UIPinchGestureRecognizer) {
             guard pinchZoomEnabled else { return }
             switch gr.state {
             case .began:
+                stopScrollInertia()
                 isMultiTouchGestureActive = true
+                multiTouchWaitingZero = false
                 twoFingerMoved = true
                 cancelActiveSingleTouch()
                 pinchStartScale = scale
+                pinchStartPan = panOffset
+                pinchAnchor = gr.location(in: self)
             case .changed:
                 twoFingerMoved = true
                 let nextScale = max(1.0, min(5.0, pinchStartScale * gr.scale))
+                let ratio = nextScale / max(1.0, pinchStartScale)
                 scale = nextScale
                 if scale <= 1.01 {
                     scale = 1.0
                     panOffset = .zero
                 } else {
+                    let ax = pinchAnchor.x - bounds.midX
+                    let ay = pinchAnchor.y - bounds.midY
+                    panOffset = CGPoint(
+                        x: ax * (1.0 - ratio) + pinchStartPan.x * ratio,
+                        y: ay * (1.0 - ratio) + pinchStartPan.y * ratio
+                    )
                     clampPan()
                 }
                 applyTransform(animated: false)
                 onViewportChanged?(scale, panOffset)
             case .ended, .cancelled, .failed:
-                if scale < 1.04 {
+                if scale < 1.05 {
                     scale = 1.0
                     panOffset = .zero
                     applyTransform(animated: true)
                     onViewportChanged?(1.0, .zero)
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
-                    self?.isMultiTouchGestureActive = false
-                    self?.twoFingerMoved = false
-                }
+                finishMultiTouchSafely()
             default: break
             }
         }
@@ -844,7 +909,9 @@ struct H264DisplayLayerView: UIViewRepresentable {
         @objc private func handleTwoFingerPan(_ gr: UIPanGestureRecognizer) {
             switch gr.state {
             case .began:
+                stopScrollInertia()
                 isMultiTouchGestureActive = true
+                multiTouchWaitingZero = false
                 twoFingerMoved = false
                 cancelActiveSingleTouch()
                 panStartOffset = panOffset
@@ -853,8 +920,8 @@ struct H264DisplayLayerView: UIViewRepresentable {
                 scrollAccumY = 0
             case .changed:
                 let tr = gr.translation(in: self)
-                // 14pt deadzone protects 2-finger tap right-click from tiny finger wobble
-                if !twoFingerMoved && hypot(tr.x, tr.y) >= 14.0 {
+                // 12pt deadzone protects 2-finger tap right-click from tiny finger wobble
+                if !twoFingerMoved && hypot(tr.x, tr.y) >= 12.0 {
                     twoFingerMoved = true
                     lastTwoFingerPt = tr
                 }
@@ -870,17 +937,17 @@ struct H264DisplayLayerView: UIViewRepresentable {
                     lastTwoFingerPt = tr
                     scrollAccumX += stepX
                     scrollAccumY += stepY
-                    let threshold: CGFloat = 10.0
+                    let threshold: CGFloat = 8.0
                     var wx: Int32 = 0
                     var wy: Int32 = 0
                     if abs(scrollAccumY) >= threshold {
                         let ticks = Int32(scrollAccumY / threshold)
-                        wy = ticks * 60
+                        wy = ticks * 40
                         scrollAccumY -= CGFloat(ticks) * threshold
                     }
                     if abs(scrollAccumX) >= threshold {
                         let ticks = Int32(scrollAccumX / threshold)
-                        wx = -ticks * 60
+                        wx = -ticks * 40
                         scrollAccumX -= CGFloat(ticks) * threshold
                     }
                     if wx != 0 || wy != 0 {
@@ -888,10 +955,11 @@ struct H264DisplayLayerView: UIViewRepresentable {
                     }
                 }
             case .ended, .cancelled, .failed:
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
-                    self?.isMultiTouchGestureActive = false
-                    self?.twoFingerMoved = false
+                if gr.state == .ended && twoFingerMoved && (!pinchZoomEnabled || scale <= 1.02) {
+                    let v = gr.velocity(in: self)
+                    startScrollInertia(vx: v.x, vy: v.y)
                 }
+                finishMultiTouchSafely()
             default: break
             }
         }
@@ -943,6 +1011,18 @@ struct H264DisplayLayerView: UIViewRepresentable {
         }
 
         private func dispatch(_ touches: Set<UITouch>, event: UIEvent?, phase: UITouch.Phase) {
+            if phase == .began {
+                stopScrollInertia()
+            }
+            if phase == .ended || phase == .cancelled {
+                let remaining = event?.touches(for: self)?.filter {
+                    !touches.contains($0) && ($0.phase == .began || $0.phase == .moved || $0.phase == .stationary)
+                }.count ?? 0
+                if multiTouchWaitingZero && remaining == 0 {
+                    multiTouchWaitingZero = false
+                    isMultiTouchGestureActive = false
+                }
+            }
             if phase == .cancelled {
                 cancelActiveSingleTouch()
                 return

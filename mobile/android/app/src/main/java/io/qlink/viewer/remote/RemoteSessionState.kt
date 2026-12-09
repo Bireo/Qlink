@@ -212,6 +212,7 @@ class RemoteSessionController(
     var remoteCursorVisible by mutableStateOf(true)
     var ptyOutput by mutableStateOf("")
     var ptyConnected by mutableStateOf(false)
+    var ptyError by mutableStateOf<String?>(null)
     val portForwards = mutableStateListOf<ActivePortForward>()
     var lastSyncedClipboard by mutableStateOf("")
 
@@ -552,7 +553,10 @@ class RemoteSessionController(
                 cursorShapeId = obj.optInt("shape_id", 0)
                 remoteCursorVisible = obj.optBoolean("visible", true)
             }
-            "pty_ready" -> ptyConnected = true
+            "pty_ready" -> {
+                ptyConnected = true
+                ptyError = null
+            }
             "pty_output" -> {
                 val chunk = obj.optString("data", "")
                 if (chunk.isNotEmpty()) {
@@ -562,7 +566,11 @@ class RemoteSessionController(
             }
             "pty_error" -> {
                 ptyConnected = false
-                ptyOutput += "\n[错误] ${obj.optString("error")}\n"
+                val err = obj.optString("error")
+                if (err.isNotBlank()) {
+                    ptyError = err
+                    ptyOutput += "\n[错误] $err\n"
+                }
             }
             "pty_exit" -> {
                 ptyConnected = false
