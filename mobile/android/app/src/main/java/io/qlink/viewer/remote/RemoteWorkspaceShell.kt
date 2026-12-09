@@ -1445,16 +1445,18 @@ private fun RemoteVideoTouchStage(
             .fillMaxSize()
             .onSizeChanged { localSize = it }
             .systemGestureExclusion { coords ->
-                // Shield left/right remote canvas edges from Android predictive back-swipe conflicts
+                // Shield leading remote canvas edge from Android predictive back-swipe conflicts
                 val w = coords.size.width.toFloat()
                 val h = coords.size.height.toFloat()
                 val edge = with(density) { 28.dp.toPx() }.coerceAtMost(w * 0.15f)
-                val top = h * 0.10f
-                val bot = h * 0.92f
-                listOf(
-                    Rect(0f, top, edge, bot),
-                    Rect((w - edge).coerceAtLeast(0f), top, w, bot),
-                )
+                Rect(0f, h * 0.10f, edge, h * 0.92f)
+            }
+            .systemGestureExclusion { coords ->
+                // Shield trailing remote canvas edge from Android predictive back-swipe conflicts
+                val w = coords.size.width.toFloat()
+                val h = coords.size.height.toFloat()
+                val edge = with(density) { 28.dp.toPx() }.coerceAtMost(w * 0.15f)
+                Rect((w - edge).coerceAtLeast(0f), h * 0.10f, w, h * 0.92f)
             }
             .pointerInput(
                 controller.inputMode,
