@@ -1140,16 +1140,15 @@ fun RemoteWorkspaceShell(
                     bumpUiActivity()
                 },
                 onExpandWindows = {
-                        controller.triggerExpandAllWindows()
-                        bumpUiActivity()
-                    },
-                    onCollapse = {
-                        controller.showDrawer = false
-                        controller.showKeyboard = false
-                        controller.toolbarCollapsed = true
-                    },
-                )
-            }
+                    controller.triggerExpandAllWindows()
+                    bumpUiActivity()
+                },
+                onCollapse = {
+                    controller.showDrawer = false
+                    controller.showKeyboard = false
+                    controller.toolbarCollapsed = true
+                },
+            )
         }
 
         // Note (Req 13): In Android PiP mode, the Activity itself IS the PiP window;
