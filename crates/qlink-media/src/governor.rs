@@ -9,9 +9,10 @@
 
 use std::time::{Duration, Instant};
 
-pub const FLOOR_KBPS: u32 = 800;
+/// 4G weak-signal bitrate floor (500 kbps allows smooth 540p/480p @ 24-30fps on 1-2 bar LTE).
+pub const FLOOR_KBPS: u32 = 500;
 pub const AUTO_CEILING_KBPS: u32 = 12_000;
-const FPS_LADDER: [u32; 13] = [144, 120, 90, 60, 45, 30, 24, 20, 15, 12, 10, 8, 5];
+const FPS_LADDER: [u32; 15] = [240, 165, 144, 120, 90, 60, 45, 30, 24, 20, 15, 12, 10, 8, 5];
 
 const DECREASE_AFTER: Duration = Duration::from_secs(3);
 const INCREASE_AFTER: Duration = Duration::from_secs(3);
@@ -68,9 +69,9 @@ pub struct Governor {
 /// metered bandwidth); direct paths may climb to near-lossless quality.
 pub fn auto_ceiling_for(is_lan: bool, is_direct: bool) -> u32 {
     if is_lan {
-        40_000
+        60_000
     } else if is_direct {
-        24_000
+        35_000
     } else {
         AUTO_CEILING_KBPS
     }
@@ -473,7 +474,7 @@ mod tests {
                 last = b;
             }
         }
-        assert_eq!(last, 40_000);
+        assert_eq!(last, 60_000);
         assert_eq!(auto_ceiling_for(false, false), AUTO_CEILING_KBPS, "relay keeps 12 Mbps cap");
     }
 

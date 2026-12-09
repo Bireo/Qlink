@@ -258,9 +258,9 @@ impl DeviceIdentity {
     }
 }
 
-/// Initial congestion window for media sessions (192 KiB -> ~22 Mbps @ 70ms RTT so UHD/Original
-/// are never cwnd-starved on startup, while MicroPacer's 800ms startup dispersion prevents bufferbloat).
-const MEDIA_INITIAL_WINDOW: u64 = 192 * 1024;
+/// Initial congestion window for media sessions (384 KiB -> ~44 Mbps @ 70ms RTT so PC-to-PC
+/// UHD/Original/4K streams start sharp immediately while MicroPacer prevents router bloat).
+const MEDIA_INITIAL_WINDOW: u64 = 384 * 1024;
 
 /// Shared QUIC datagram send buffer size. Exported so `HostVideoSender` computes exact queued
 /// backlog (`QUIC_DGRAM_SEND_BUF_BYTES - conn.datagram_send_buffer_space()`) with zero drift,
@@ -279,9 +279,10 @@ fn low_latency_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportCo
     // carrier CGNAT / Wi-Fi roaming / brief Windows sleep-resume jitter.
     transport.max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into()?));
     transport.keep_alive_interval(Some(std::time::Duration::from_millis(2500)));
-    // 45ms initial RTT prevents premature PTO retransmit storms during cross-network WAN/5G
-    // P2P startup while immediately collapsing to real RTT on the first handshake ACK on LAN.
-    transport.initial_rtt(std::time::Duration::from_millis(45));
+    // Use 5ms initial RTT on verified LAN DF-PMTU (>1200B) for immediate single-digit ms LAN
+    // convergence; keep 35ms on WAN/P2P to prevent premature PTO storms while accelerating handshake.
+    let init_rtt_ms = if initial_mtu > 1200 { 5 } else { 35 };
+    transport.initial_rtt(std::time::Duration::from_millis(init_rtt_ms));
     let mtu = initial_mtu.clamp(1200, 1472);
     transport.initial_mtu(mtu);
     transport.min_mtu(1200);
@@ -291,7 +292,13 @@ fn low_latency_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportCo
     transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
     transport.datagram_send_buffer_size(QUIC_DGRAM_SEND_BUF_BYTES);
     let mut bbr = quinn::congestion::BbrConfig::default();
-    bbr.initial_window(MEDIA_INITIAL_WINDOW);
+    // Verified LAN DF-PMTU (>1200B) keeps 384 KiB instant burst; WAN/4G/P2P uses 192 KiB so
+    // narrow 4G LTE eNodeB RLC buffers never suffer 500-1200ms bufferbloat on connect!
+    bbr.initial_window(if initial_mtu > 1200 {
+        MEDIA_INITIAL_WINDOW
+    } else {
+        192 * 1024
+    });
     transport.congestion_controller_factory(Arc::new(bbr));
     Ok(transport)
 }

@@ -35,7 +35,10 @@ const MAX_DEFERRED_BEHIND_KEYFRAME: usize = 20;
 /// RTT threshold above which P-frame NACK is suppressed (only IDR keyframe NACK allowed).
 /// Raised to 85ms so typical 60-80ms IPv6/5G P2P links recover 1-2 lost P-frame shards via
 /// selective NACK instead of breaking the reference chain and triggering 250KB IDR storms.
-pub const PFRAME_NACK_MAX_RTT_MS: f64 = 85.0;
+/// 4G/LTE & P2P P-frame NACK RTT ceiling (`140ms`): lets 4G links (60-135ms RTT, especially with
+/// `0x06` BGP Assist NACK delivery) rescue single-shard drops in 1 RTT instead of triggering IDR storms,
+/// while still suppressing >=150ms overseas/satellite P-frame NACKs.
+pub const PFRAME_NACK_MAX_RTT_MS: f64 = 140.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct FrameMeta {
@@ -292,7 +295,9 @@ impl FecDecoder {
 
     fn keyframe_expire_limit(&self) -> Duration {
         if self.rtt_ms > 0.0 {
-            let ms = (self.rtt_ms * 2.6).clamp(KEYFRAME_EXPIRE.as_millis() as f64, 480.0);
+            // Allow up to 680ms on high-RTT 4G links so large IDR keyframes finish wire+HARQ delivery
+            // instead of expiring mid-flight and triggering an infinite IDR death spiral!
+            let ms = (self.rtt_ms * 3.0).clamp(KEYFRAME_EXPIRE.as_millis() as f64, 680.0);
             Duration::from_millis(ms as u64)
         } else {
             KEYFRAME_EXPIRE
@@ -302,7 +307,7 @@ impl FecDecoder {
     fn pframe_effective_grace(&self, assembly: &FrameAssembly) -> Duration {
         if assembly.nack_sent_at.is_some() && self.rtt_ms > 0.0 && self.rtt_ms < PFRAME_NACK_MAX_RTT_MS {
             let nack_ms = (self.rtt_ms * 1.45 + 15.0)
-                .clamp(self.reorder_grace.as_millis() as f64, 135.0) as u64;
+                .clamp(self.reorder_grace.as_millis() as f64, 200.0) as u64;
             Duration::from_millis(nack_ms)
         } else {
             self.reorder_grace
@@ -311,7 +316,7 @@ impl FecDecoder {
 
     fn pframe_expire_limit(&self, assembly: &FrameAssembly) -> Duration {
         if assembly.nack_sent_at.is_some() && self.rtt_ms > 0.0 {
-            let ms = (self.rtt_ms * 2.2).clamp(FRAME_EXPIRE.as_millis() as f64, 220.0) as u64;
+            let ms = (self.rtt_ms * 2.2).clamp(FRAME_EXPIRE.as_millis() as f64, 280.0) as u64;
             Duration::from_millis(ms)
         } else {
             FRAME_EXPIRE
@@ -361,11 +366,11 @@ impl FecDecoder {
             if rtt_ms >= PFRAME_NACK_MAX_RTT_MS {
                 return None;
             }
-            // Account for OS timer tick granularity (up to 15.6ms on Windows) + 1.2*RTT so 60-85ms
-            // 5G/IPv6 P2P links can actually fire and complete selective P-frame NACK rescue!
+            // Account for OS timer tick granularity + 4G HARQ jitter + 1.2*RTT so 60-135ms
+            // 4G/5G/P2P links can actually fire and complete selective P-frame NACK rescue!
             let p_budget_ms = (rtt_ms * 1.85 + 22.0)
                 .max(reorder_grace.as_millis() as f64 + 22.0)
-                .clamp(45.0, 165.0);
+                .clamp(45.0, 250.0);
             if predicted_arrival_ms >= p_budget_ms {
                 return None;
             }

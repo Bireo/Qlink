@@ -22,7 +22,9 @@ use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
 use qlink_net::identity::{derive_device_id, verify_ed25519};
-use qlink_net::mux::{build_relay_qad_echo, unwrap_v4_mapped, MAGIC_RELAY, RELAY_HEADER_LEN};
+use qlink_net::mux::{
+    build_relay_qad_echo, unwrap_v4_mapped, MAGIC_ASSIST, MAGIC_RELAY, RELAY_HEADER_LEN,
+};
 use qlink_net::stun;
 use qlink_proto::signaling::{
     ConnectResponse, Pong, RegisterAck, RelayGrant, SignalBody, SignalEnvelope,
@@ -81,26 +83,31 @@ fn relay_mono_ms() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-/// Stage 6 (QLK-047) + v2.1.6: Lock-free hot-path stats (`AtomicU64`) + RwLock peer-pair fast path
-/// that ALSO supports live UDP socket rebind / network-roam re-registration (`n == RELAY_HEADER_LEN`).
+/// Stage 6 (QLK-047) + P4: Lock-free hot-path stats (`AtomicU64`) + smooth 200ms token buckets
+/// separated for full Relay (`0x03`) vs low-bandwidth BGP Assist (`0x06`), supporting live roaming rebind.
 struct RelaySession {
     peers: std::sync::Mutex<[(Option<SocketAddr>, u64); 2]>,
     peers_pair: std::sync::RwLock<Option<[SocketAddr; 2]>>,
     created_at_ms: u64,
     last_active_ms: AtomicU64,
-    window_sec: AtomicU64,
+    window_bucket_200ms: AtomicU64,
     window_bytes: AtomicU64,
+    assist_bucket_200ms: AtomicU64,
+    assist_bytes: AtomicU64,
 }
 
 impl RelaySession {
     fn new(now_ms: u64) -> Self {
+        let bucket = now_ms / 200;
         Self {
             peers: std::sync::Mutex::new([(None, 0), (None, 0)]),
             peers_pair: std::sync::RwLock::new(None),
             created_at_ms: now_ms,
             last_active_ms: AtomicU64::new(now_ms),
-            window_sec: AtomicU64::new(now_ms / 1000),
+            window_bucket_200ms: AtomicU64::new(bucket),
             window_bytes: AtomicU64::new(0),
+            assist_bucket_200ms: AtomicU64::new(bucket),
+            assist_bytes: AtomicU64::new(0),
         }
     }
 
@@ -164,20 +171,51 @@ impl RelaySession {
         }
     }
 
-    fn record_and_check_rate(&self, now_ms: u64, n: usize, max_bytes_per_sec: u64) -> bool {
-        self.last_active_ms.store(now_ms, Ordering::Relaxed);
-        let cur_sec = now_ms / 1000;
-        let prev_sec = self.window_sec.load(Ordering::Relaxed);
-        if cur_sec != prev_sec
-            && self
-                .window_sec
-                .compare_exchange(prev_sec, cur_sec, Ordering::AcqRel, Ordering::Relaxed)
+    /// Smooth 200ms-bucket rate check (avoids 990ms blackout stalls from 1s hard cliff windows).
+    fn check_bucket_200ms(
+        bucket_atom: &AtomicU64,
+        bytes_atom: &AtomicU64,
+        now_ms: u64,
+        n: usize,
+        max_bytes_per_sec: u64,
+    ) -> bool {
+        if max_bytes_per_sec == 0 {
+            return true;
+        }
+        let cur_bucket = now_ms / 200;
+        let prev_bucket = bucket_atom.load(Ordering::Relaxed);
+        if cur_bucket != prev_bucket
+            && bucket_atom
+                .compare_exchange(prev_bucket, cur_bucket, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
         {
-            self.window_bytes.store(0, Ordering::Relaxed);
+            bytes_atom.store(0, Ordering::Relaxed);
         }
-        let used = self.window_bytes.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
-        used <= max_bytes_per_sec
+        let bucket_cap = (max_bytes_per_sec / 5).max(4096);
+        let used = bytes_atom.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+        used <= bucket_cap
+    }
+
+    fn record_and_check_rate(&self, now_ms: u64, n: usize, max_bytes_per_sec: u64) -> bool {
+        self.last_active_ms.store(now_ms, Ordering::Relaxed);
+        Self::check_bucket_200ms(
+            &self.window_bucket_200ms,
+            &self.window_bytes,
+            now_ms,
+            n,
+            max_bytes_per_sec,
+        )
+    }
+
+    fn record_and_check_assist_rate(&self, now_ms: u64, n: usize, max_bytes_per_sec: u64) -> bool {
+        self.last_active_ms.store(now_ms, Ordering::Relaxed);
+        Self::check_bucket_200ms(
+            &self.assist_bucket_200ms,
+            &self.assist_bytes,
+            now_ms,
+            n,
+            max_bytes_per_sec,
+        )
     }
 }
 
@@ -513,11 +551,19 @@ pub struct HubState {
     accounts: Arc<AccountStore>,
     pub security: Arc<SecurityState>,
     public_stun_addr: String,
+    public_stun_secondary_addr: String,
     public_relay_udp_addr: String,
     cf_relay_ws_url: String,
     cf_relay_hmac_secret: String,
     telemetry: ConnectTelemetryStore,
     relay_max_bytes_per_sec: u64,
+    assist_max_bytes_per_sec: u64,
+    global_relay_max_bytes_per_sec: u64,
+    bgp_assist_enabled: bool,
+    global_bucket_200ms: AtomicU64,
+    global_bucket_bytes: AtomicU64,
+    relay_bytes_total: AtomicU64,
+    assist_bytes_total: AtomicU64,
 }
 
 #[derive(Serialize)]
@@ -564,6 +610,36 @@ pub async fn start_hub_with_store(
     start_hub_with_security(args, data_file, SecurityConfig::from_env()).await
 }
 
+fn bind_tuned_udp_sockets(bind_addr: SocketAddr, workers: usize, buf_bytes: usize) -> Result<Vec<UdpSocket>> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let count = if cfg!(unix) && bind_addr.port() != 0 {
+        workers.clamp(1, 8)
+    } else {
+        1
+    };
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let domain = if bind_addr.is_ipv6() {
+            Domain::IPV6
+        } else {
+            Domain::IPV4
+        };
+        let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+        let _ = sock.set_reuse_address(true);
+        #[cfg(unix)]
+        if count > 1 {
+            let _ = sock.set_reuse_port(true);
+        }
+        let _ = sock.set_recv_buffer_size(buf_bytes);
+        let _ = sock.set_send_buffer_size(buf_bytes);
+        sock.set_nonblocking(true)?;
+        sock.bind(&bind_addr.into())?;
+        let std_sock: std::net::UdpSocket = sock.into();
+        out.push(UdpSocket::from_std(std_sock)?);
+    }
+    Ok(out)
+}
+
 /// Starts Qlink Hub with explicit persistent storage and custom `SecurityConfig`.
 pub async fn start_hub_with_security(
     args: HubArgs,
@@ -571,9 +647,42 @@ pub async fn start_hub_with_security(
     security_cfg: SecurityConfig,
 ) -> Result<(BoundHub, tokio::task::JoinHandle<Result<()>>)> {
     let stun_sock = UdpSocket::bind(args.stun_bind).await?;
-    let relay_sock = UdpSocket::bind(args.relay_bind).await?;
+    let relay_workers: usize = std::env::var("QLINK_RELAY_WORKERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2);
+    let relay_socks = bind_tuned_udp_sockets(args.relay_bind, relay_workers, 8 * 1024 * 1024)?;
     let stun_addr = stun_sock.local_addr()?;
-    let relay_addr = relay_sock.local_addr()?;
+    let relay_addr = relay_socks[0].local_addr()?;
+
+    // P4: Bind secondary STUN port (default `3480/udp` when primary is `3478/udp`, or `QLINK_HUB_STUN2_BIND`).
+    let stun2_bind: Option<SocketAddr> = match std::env::var("QLINK_HUB_STUN2_BIND") {
+        Ok(raw) if !raw.trim().is_empty() => raw.trim().parse().ok(),
+        _ => {
+            if args.stun_bind.port() == 0 {
+                Some(SocketAddr::new(args.stun_bind.ip(), 0))
+            } else {
+                Some(SocketAddr::new(
+                    args.stun_bind.ip(),
+                    args.stun_bind.port().saturating_add(2),
+                ))
+            }
+        }
+    };
+    let stun2_sock = match stun2_bind {
+        Some(addr) => match UdpSocket::bind(addr).await {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::warn!(bind = %addr, error = %e, "Optional secondary STUN port unavailable; continuing with primary STUN");
+                None
+            }
+        },
+        None => None,
+    };
+    let stun2_local_port = stun2_sock
+        .as_ref()
+        .and_then(|s| s.local_addr().ok())
+        .map(|a| a.port());
     let blacklist_path = data_file
         .as_ref()
         .map(|p| p.with_file_name("security-blacklist.json"));
@@ -603,6 +712,25 @@ pub async fn start_hub_with_security(
             format!("{}:{}", host, port)
         }
     };
+    let public_stun_secondary_addr = std::env::var("QLINK_HUB_PUBLIC_STUN2")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| stun2_local_port.map(|p| format_host_port(&sanitized_public_host, p)))
+        .unwrap_or_default();
+    let assist_max_kbps: u64 = std::env::var("QLINK_ASSIST_MAX_KBPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512)
+        .clamp(64, 2048);
+    let global_max_mbps: u64 = std::env::var("QLINK_HUB_GLOBAL_MAX_MBPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let bgp_assist_enabled = std::env::var("QLINK_ENABLE_BGP_ASSIST")
+        .ok()
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .unwrap_or(true);
     let state = Arc::new(HubState {
         hosts: RwLock::new(HashMap::new()),
         pending_sessions: RwLock::new(HashMap::new()),
@@ -618,6 +746,7 @@ pub async fn start_hub_with_security(
         accounts,
         security,
         public_stun_addr: format_host_port(&sanitized_public_host, stun_addr.port()),
+        public_stun_secondary_addr,
         public_relay_udp_addr: format_host_port(&sanitized_public_host, relay_addr.port()),
         cf_relay_ws_url: std::env::var("QLINK_CF_RELAY_WS_URL")
             .unwrap_or_default()
@@ -629,10 +758,32 @@ pub async fn start_hub_with_security(
             .to_string(),
         telemetry,
         relay_max_bytes_per_sec: args.relay_max_mbps * 1_000_000 / 8,
+        assist_max_bytes_per_sec: assist_max_kbps * 1_000 / 8,
+        global_relay_max_bytes_per_sec: global_max_mbps * 1_000_000 / 8,
+        bgp_assist_enabled,
+        global_bucket_200ms: AtomicU64::new(0),
+        global_bucket_bytes: AtomicU64::new(0),
+        relay_bytes_total: AtomicU64::new(0),
+        assist_bytes_total: AtomicU64::new(0),
     });
 
     tokio::spawn(run_stun_server(stun_sock));
-    tokio::spawn(run_relay_server(relay_sock, state.clone()));
+    if let Some(s2) = stun2_sock {
+        tokio::spawn(run_stun_server(s2));
+    }
+    let relay_worker_count = relay_socks.len();
+    for sock in relay_socks {
+        tokio::spawn(run_relay_server(sock, state.clone()));
+    }
+    tracing::info!(
+        stun = %state.public_stun_addr,
+        stun2 = %state.public_stun_secondary_addr,
+        relay = %state.public_relay_udp_addr,
+        relay_workers = relay_worker_count,
+        assist_kbps = assist_max_kbps,
+        global_max_mbps,
+        "P4 dual-STUN & BGP Assist relay workers started"
+    );
 
     let cleanup_state = state.clone();
     tokio::spawn(async move {
@@ -2176,6 +2327,7 @@ async fn my_devices_handler(
         Json(serde_json::json!({
             "user": user,
             "stun": state.public_stun_addr,
+            "stun_secondary": state.public_stun_secondary_addr,
             "devices": devices,
         })),
     )
@@ -2532,7 +2684,7 @@ async fn power_device_handler(
     )
 }
 
-pub const LATEST_CLIENT_VERSION: &str = "2.1.3";
+pub const LATEST_CLIENT_VERSION: &str = "2.1.4";
 const DEFAULT_PUBLIC_ORIGIN: &str = "https://8.156.41.13";
 
 fn load_update_manifest() -> Option<serde_json::Value> {
@@ -2608,7 +2760,7 @@ fn build_effective_update_manifest(origin: &str) -> serde_json::Value {
     }
     serde_json::json!({
         "version": LATEST_CLIENT_VERSION,
-        "notes": "性能优化与体验升级",
+        "notes": "电脑端顶部虚拟屏栏改版，修复 4K 原画与音频体验，优化局域网、P2P 及 4G 弱网延迟。",
         "mandatory": false,
         "windows": {
             "url": format!("https://github.com/Bireo/Qlink/releases/download/v{LATEST_CLIENT_VERSION}/Qlink_{LATEST_CLIENT_VERSION}_x64-setup.exe"),
@@ -2975,8 +3127,12 @@ async fn health_handler(State(state): State<Arc<HubState>>) -> impl IntoResponse
         "online_hosts": hosts,
         "active_relay_sessions": relays,
         "allow_pure_relay": state.accounts.allow_pure_relay(),
+        "bgp_assist_enabled": state.bgp_assist_enabled,
         "stun": state.public_stun_addr,
+        "stun_secondary": state.public_stun_secondary_addr,
         "relay_udp": state.public_relay_udp_addr,
+        "relay_bytes_total": state.relay_bytes_total.load(Ordering::Relaxed),
+        "assist_bytes_total": state.assist_bytes_total.load(Ordering::Relaxed),
         "wechat_enabled": false,
         "email_otp_enabled": email_provider.is_some(),
         "sms_otp_enabled": sms_provider.is_some(),
@@ -3179,6 +3335,7 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                                 error: "UPGRADE_REQUIRED: Qlink v3.0 protocol required".into(),
                                 heartbeat_interval_sec: 15,
                                 stun_addr: String::new(),
+                                stun_secondary_addr: String::new(),
                             }),
                         )))
                         .await;
@@ -3200,6 +3357,7 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                                 error: "invalid Ed25519 device signature".into(),
                                 heartbeat_interval_sec: 15,
                                 stun_addr: String::new(),
+                                stun_secondary_addr: String::new(),
                             }),
                         )))
                         .await;
@@ -3231,6 +3389,7 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                             error: String::new(),
                             heartbeat_interval_sec: 15,
                             stun_addr: state.public_stun_addr.clone(),
+                            stun_secondary_addr: state.public_stun_secondary_addr.clone(),
                         }),
                     )))
                     .await;
@@ -3431,7 +3590,8 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                 }
                 let now = Instant::now();
                 let mut token = [0u8; 16];
-                let grant = if allow_pure_relay {
+                let issue_grant = allow_pure_relay || state.bgp_assist_enabled;
+                let grant = if issue_grant {
                     rand::thread_rng().fill_bytes(&mut token);
                     state
                         .relay_sessions
@@ -3441,17 +3601,23 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                         .unwrap_or_default()
                         .as_secs()
                         + 1800;
-                    let cf_url = sign_cf_relay_url(
-                        &state.cf_relay_ws_url,
-                        &state.cf_relay_hmac_secret,
-                        &req.session_id,
-                        expires,
-                    );
+                    let cf_url = if allow_pure_relay {
+                        sign_cf_relay_url(
+                            &state.cf_relay_ws_url,
+                            &state.cf_relay_hmac_secret,
+                            &req.session_id,
+                            expires,
+                        )
+                    } else {
+                        String::new()
+                    };
                     RelayGrant {
                         relay_udp_addr: state.public_relay_udp_addr.clone(),
                         relay_tls_addr: cf_url,
                         session_token: token.to_vec(),
                         expires_at_unix: expires,
+                        assist_only: !allow_pure_relay,
+                        stun_secondary_addr: state.public_stun_secondary_addr.clone(),
                     }
                 } else {
                     RelayGrant::default()
@@ -3476,7 +3642,7 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                     .is_err()
                 {
                     pending.remove(&session_id);
-                    if allow_pure_relay {
+                    if issue_grant {
                         state.relay_sessions.remove(&token);
                     }
                 }
@@ -3502,7 +3668,10 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                     }
                 };
                 if let Some((viewer_tx, grant, target_device_id)) = session {
-                    let allow_pure_relay = state.accounts.allow_pure_relay() && !grant.session_token.is_empty();
+                    let allow_pure_relay =
+                        state.accounts.allow_pure_relay() && !grant.session_token.is_empty();
+                    let grant_active =
+                        !grant.session_token.is_empty() && (allow_pure_relay || state.bgp_assist_enabled);
                     if resp.accepted {
                         if allow_pure_relay {
                             let mut tunnels = state.ws_relay_tunnels.write().await;
@@ -3528,10 +3697,8 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                                 );
                             }
                             drop(tunnels);
-                            resp.relay_grant = Some(grant.clone());
-                        } else {
-                            resp.relay_grant = None;
                         }
+                        resp.relay_grant = if grant_active { Some(grant.clone()) } else { None };
                         // M-25: Use `try_send` so a stalled consumer can NEVER HoL-block the Host's signaling loop.
                         let _ = tx.try_send(WsOutFrame::Signal(SignalEnvelope::wrap(
                             SignalBody::ConnectResponse(ConnectResponse {
@@ -3540,7 +3707,7 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                                 error: String::new(),
                                 host_public_key: resp.host_public_key.clone(),
                                 candidates: Vec::new(),
-                                relay_grant: if allow_pure_relay { Some(grant) } else { None },
+                                relay_grant: if grant_active { Some(grant) } else { None },
                             }),
                         )));
                     }
@@ -3618,25 +3785,32 @@ async fn run_relay_server(sock: UdpSocket, state: Arc<HubState>) {
             continue;
         };
         let from_unwrapped = unwrap_v4_mapped(from_raw);
-        if !state.accounts.allow_pure_relay() {
-            continue;
-        }
         if state.security.check_banned(from_unwrapped.ip()).is_some() {
             continue;
         }
-        if n < RELAY_HEADER_LEN || buf[0] != MAGIC_RELAY {
+        if n < RELAY_HEADER_LEN {
+            continue;
+        }
+        let magic = buf[0];
+        if magic != MAGIC_RELAY && magic != MAGIC_ASSIST {
+            continue;
+        }
+        let is_reg = magic == MAGIC_RELAY && n == RELAY_HEADER_LEN;
+        if magic == MAGIC_RELAY && !is_reg && !state.accounts.allow_pure_relay() {
+            continue;
+        }
+        if magic == MAGIC_ASSIST && !state.bgp_assist_enabled {
             continue;
         }
         let Ok(token): Result<[u8; 16], _> = buf[1..RELAY_HEADER_LEN].try_into() else {
             continue;
         };
-        // Stage 6 (QLK-047): Sharded read-lock lookup + AtomicU64 stats + OnceLock peer fast path
-        // (zero global write lock, never held across `.await`).
+        // Stage 6 (QLK-047) + P4: Sharded read-lock lookup + smooth 200ms token buckets
+        // separated between full Relay (`0x03`) and <=512kbps BGP Assist (`0x06`).
         let Some(sess) = state.relay_sessions.get(&token) else {
             continue;
         };
         let now_ms = relay_mono_ms();
-        let is_reg = n == RELAY_HEADER_LEN;
         let Some(target) = sess.resolve_peer(from_raw, now_ms, is_reg) else {
             continue;
         };
@@ -3644,9 +3818,26 @@ async fn run_relay_server(sock: UdpSocket, state: Arc<HubState>) {
             sess.last_active_ms.store(now_ms, Ordering::Relaxed);
             let qad = build_relay_qad_echo(&token, from_unwrapped);
             let _ = sock.send_to(&qad, from_raw).await;
-        } else if sess.record_and_check_rate(now_ms, n, state.relay_max_bytes_per_sec) {
-            if let Some(peer) = target {
-                let _ = sock.send_to(&buf[..n], peer).await;
+        } else if magic == MAGIC_ASSIST {
+            if sess.record_and_check_assist_rate(now_ms, n, state.assist_max_bytes_per_sec) {
+                if let Some(peer) = target {
+                    state.assist_bytes_total.fetch_add(n as u64, Ordering::Relaxed);
+                    let _ = sock.send_to(&buf[..n], peer).await;
+                }
+            }
+        } else {
+            let global_ok = RelaySession::check_bucket_200ms(
+                &state.global_bucket_200ms,
+                &state.global_bucket_bytes,
+                now_ms,
+                n,
+                state.global_relay_max_bytes_per_sec,
+            );
+            if global_ok && sess.record_and_check_rate(now_ms, n, state.relay_max_bytes_per_sec) {
+                if let Some(peer) = target {
+                    state.relay_bytes_total.fetch_add(n as u64, Ordering::Relaxed);
+                    let _ = sock.send_to(&buf[..n], peer).await;
+                }
             }
         }
     }

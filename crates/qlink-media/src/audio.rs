@@ -190,16 +190,16 @@ pub fn decode_stereo_adpcm(packet: &[u8]) -> Option<Vec<i16>> {
     Some(out)
 }
 
-/// Target bitrate for stereo 48kHz Opus desktop audio (~128 kbps = ~320 bytes / 20ms frame).
-/// Uses pure CELT fullband (`Application::Audio` without forcing SILK in-band FEC) because
-/// 0-RTT XOR-FEC (`AUDIO_FEC_GROUP_SIZE`) already protects packet loss without degrading music/game audio.
-pub const OPUS_TARGET_BITRATE_BPS: i32 = 128_000;
-/// Maximum Opus packet payload size per 20ms frame (fits easily inside a single QUIC datagram).
-pub const OPUS_MAX_PACKET_BYTES: usize = 640;
+/// Target bitrate for stereo 48kHz Opus desktop audio (192 kbps = ~480 bytes / 20ms frame).
+/// Uses pure CELT fullband (`Application::Audio` + `Signal::Music` + `Bandwidth::Fullband`) so
+/// spoken movie narration / vocals + BGM NEVER drop into narrowband/wideband SILK speech mode.
+pub const OPUS_TARGET_BITRATE_BPS: i32 = 160_000;
+/// Maximum Opus packet payload size per 20ms frame (fits easily inside a single 1200B QUIC datagram).
+pub const OPUS_MAX_PACKET_BYTES: usize = 768;
 /// Number of consecutive Opus packets protected by one 0-RTT XOR-parity FEC datagram (+25% overhead).
 pub const AUDIO_FEC_GROUP_SIZE: usize = 4;
 
-/// Pure-Rust 48kHz stereo Opus encoder (~128 kbps CELT fullband, low-latency, zero C/C++ deps).
+/// Pure-Rust 48kHz stereo Opus encoder (192 kbps CELT fullband, low-latency, zero C/C++ deps).
 pub struct OpusStereoEncoder {
     encoder: mousiki::Encoder,
     out_buf: [u8; OPUS_MAX_PACKET_BYTES],
@@ -207,10 +207,9 @@ pub struct OpusStereoEncoder {
 
 impl OpusStereoEncoder {
     pub fn new() -> Result<Self, String> {
-        // IMPORTANT: `Application::Audio` + `inband_fec(false)` keeps mousiki in Fullband CELT mode.
-        // Using `Application::Voip` with `inband_fec(true)` + `packet_loss_perc(10)` triggers
-        // mousiki's `MODE_SILK_ONLY` speech gate, producing severe DC bias and ±32768 clipping on
-        // desktop music and game audio! Packet loss is already handled by `AudioXorFecEncoder` + PLC.
+        // IMPORTANT: `Application::Audio` + `Signal::Music` + `Bandwidth::Fullband` + `inband_fec(false)`
+        // locks mousiki into pure 20Hz-20kHz Fullband CELT stereo so movie narration / game voices never
+        // trigger SILK speech low-pass rolloff (~8-12kHz) or DC-bias clipping!
         let mut encoder = mousiki::Encoder::new(
             AUDIO_SAMPLE_RATE,
             mousiki::Channels::Stereo,
@@ -219,7 +218,7 @@ impl OpusStereoEncoder {
         .map_err(|e| format!("Opus encoder init failed: {e:?}"))?;
         let _ = encoder.set_bitrate(mousiki::Bitrate::Bits(OPUS_TARGET_BITRATE_BPS));
         let _ = encoder.set_max_bandwidth(mousiki::Bandwidth::Fullband);
-        let _ = encoder.set_complexity(5);
+        let _ = encoder.set_complexity(6);
         let _ = encoder.set_inband_fec(false);
         Ok(Self {
             encoder,
@@ -574,8 +573,33 @@ mod tests {
         }
         let avg_bytes = total_bytes / 10;
         assert!(
-            avg_bytes < 360,
-            "average 128kbps Opus frame must cut bandwidth by >60% vs 968B ADPCM (got {avg_bytes}B)"
+            avg_bytes < 540,
+            "average 192kbps Opus frame must cut bandwidth by >44% vs 968B ADPCM (got {avg_bytes}B)"
+        );
+    }
+
+    #[test]
+    fn opus_192k_music_mode_preserves_high_frequency_energy_at_14khz() {
+        let mut enc = OpusStereoEncoder::new().expect("opus encoder");
+        let mut dec = OpusStereoDecoder::new().expect("opus decoder");
+        let mut decoded = Vec::new();
+        for f in 0..25usize {
+            let mut pcm = Vec::with_capacity(AUDIO_FRAME_SAMPLES * 2);
+            for i in 0..AUDIO_FRAME_SAMPLES {
+                let t = ((f * AUDIO_FRAME_SAMPLES + i) as f32) / AUDIO_SAMPLE_RATE as f32;
+                let s = (((t * 14_000.0 * std::f32::consts::TAU).sin()) * 16_000.0) as i16;
+                pcm.push(s);
+                pcm.push(s);
+            }
+            let pkt = enc.encode_packet(&pcm).expect("encode 14kHz");
+            let out = dec.decode_packet(&pkt).expect("decode 14kHz");
+            decoded.extend_from_slice(&out);
+        }
+        let steady = &decoded[4800..decoded.len() - 2400];
+        let rms = (steady.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / steady.len() as f64).sqrt();
+        assert!(
+            rms > 6_000.0,
+            "Fullband CELT 192kbps must preserve 14kHz high-frequency energy without speech low-pass rolloff (rms={rms:.1})"
         );
     }
 

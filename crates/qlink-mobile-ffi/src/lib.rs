@@ -706,13 +706,28 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 );
             }
 
-            // Resolve STUN hostname (e.g. "stun.miwifi.com:3478") via DNS so mobile P2P never
-            // silently drops the caller's STUN server!
+            // Resolve explicit STUN hostname or auto-derive Hub's self-hosted Aliyun STUN (`host:3478`,
+            // which automatically pairs with `:3480` dual-port stride detection in `resolve_stun_pool`).
             let stun_addr = match stun_addr_spec.as_deref() {
                 Some(spec) => qlink_net::connector::resolve_relay_addr(spec).await,
-                None => None,
+                None => {
+                    let derived = qlink_net::diag::parse_telemetry_endpoint(&hub_ws_url)
+                        .map(|(_, host, _, _)| {
+                            if host.contains(':') && !host.starts_with('[') {
+                                format!("[{host}]:3478")
+                            } else {
+                                format!("{host}:3478")
+                            }
+                        });
+                    match derived {
+                        Some(spec) => qlink_net::connector::resolve_relay_addr(&spec).await,
+                        None => None,
+                    }
+                }
             };
-            let effective_relay_assist = relay_assist && !force_relay;
+            // P4 Smart Assist on mobile: always enable fast warm-start + background P2P promotion
+            // unless `--force-relay` is explicitly forced (0 Aliyun bytes on Wi-Fi/Cone direct).
+            let effective_relay_assist = !force_relay && (relay_assist || allow_pure_relay);
             let session = ViewerSession::connect_with_policy(
                 &identity,
                 ViewerConnectOptions {

@@ -39,6 +39,12 @@ pub const MAGIC_RELAY: u8 = 0x03;
 pub const MAGIC_PMTU: u8 = 0x04;
 /// M4: Relay QUIC Address Discovery (QAD) echo magic (`0x05`, disjoint from QUIC Fixed Bit `0x40`).
 pub const MAGIC_RELAY_QAD: u8 = 0x05;
+/// P4: Low-bandwidth E2EE BGP Assist side-channel (`0x06`, disjoint from QUIC Fixed Bit `0x40`).
+/// Carries mirrored critical small packets (Input/Audio/NACK/IDR) over Hub BGP without polluting
+/// `quinn`'s Direct P2P RTT/congestion controller or triggering full-relay flip-back.
+pub const MAGIC_ASSIST: u8 = 0x06;
+/// Client-side smooth 200ms-bucket ceiling for BGP Assist (`512 kbps` = 64_000 B/s => 12_800 B / 200ms).
+const ASSIST_MAX_BYTES_PER_200MS: u64 = 12_800;
 pub const PMTU_KIND_REQ: u8 = 0x01;
 pub const PMTU_KIND_ACK: u8 = 0x02;
 pub const PMTU_ACK_LEN: usize = 12; // [0x04 | 0x02 | 8B nonce | u16 BE recv_len]
@@ -182,6 +188,11 @@ pub struct MuxHandle {
     bypass_if_index: Arc<RwLock<Option<u32>>>,
     /// Most recent public address echoed by our UDP Relay via QAD (`0x05`).
     relay_qad_addr: Arc<RwLock<Option<SocketAddr>>>,
+    /// P4: Inbound receiver for decoupled E2EE BGP Assist packets (`0x06`), taken once by session.
+    assist_rx: Arc<Mutex<Option<mpsc::Receiver<Vec<u8>>>>>,
+    /// P4: Client-side 200ms smooth rate bucket (`<=512 kbps`) for outbound `0x06` BGP Assist packets.
+    assist_bucket_200ms: Arc<AtomicU64>,
+    assist_bucket_bytes: Arc<AtomicU64>,
 }
 
 impl MuxHandle {
@@ -206,6 +217,60 @@ impl MuxHandle {
     /// Returns the latest public address observed by the UDP Relay server (QAD `0x05`), if any.
     pub fn relay_observed_addr(&self) -> Option<SocketAddr> {
         *self.relay_qad_addr.read().unwrap()
+    }
+
+    /// Takes ownership of the decoupled `0x06` BGP Assist inbound channel (called once per session).
+    pub fn take_assist_rx(&self) -> Option<mpsc::Receiver<Vec<u8>>> {
+        self.assist_rx.lock().ok().and_then(|mut g| g.take())
+    }
+
+    /// Returns true if an armed UDP Relay route is available for `0x06` BGP Assist or roaming bridge.
+    pub fn armed_relay_route(&self) -> Option<RelayRoute> {
+        if let Some(ref alias) = *self.peer_alias.read().unwrap() {
+            if let Some(ref r) = alias.armed_relay {
+                return Some(r.clone());
+            }
+        }
+        self.relay.read().unwrap().clone()
+    }
+
+    /// Sends one encrypted payload over the `0x06` BGP Assist side-channel (`[0x06 | 16B token | payload]`)
+    /// using the already-open `relay_slot` socket, enforcing a strict client-side `512 kbps` smooth cap.
+    /// Non-blocking (`try_send_to`) so it NEVER stalls video/input hot paths.
+    pub fn try_send_assist_datagram(&self, payload: &[u8]) -> bool {
+        if payload.is_empty() || payload.len() + RELAY_HEADER_LEN > STACK_RELAY_BUF_LEN {
+            return false;
+        }
+        let Some(route) = self.armed_relay_route() else {
+            return false;
+        };
+        let wire_len = (RELAY_HEADER_LEN + payload.len()) as u64;
+        let bucket = (self.mux_origin.elapsed().as_millis() as u64) / 200;
+        let prev = self.assist_bucket_200ms.load(Ordering::Relaxed);
+        if bucket != prev
+            && self
+                .assist_bucket_200ms
+                .compare_exchange(prev, bucket, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.assist_bucket_bytes.store(0, Ordering::Relaxed);
+        }
+        let used = self
+            .assist_bucket_bytes
+            .fetch_add(wire_len, Ordering::Relaxed)
+            + wire_len;
+        if used > ASSIST_MAX_BYTES_PER_200MS {
+            return false;
+        }
+        let slot = self.relay_socket_slot();
+        let target = normalize_target(slot.local_addr, route.server_addr);
+        let mut buf = [0u8; STACK_RELAY_BUF_LEN];
+        buf[0] = MAGIC_ASSIST;
+        buf[1..RELAY_HEADER_LEN].copy_from_slice(&route.session_token);
+        buf[RELAY_HEADER_LEN..RELAY_HEADER_LEN + payload.len()].copy_from_slice(payload);
+        slot.sock
+            .try_send_to(&buf[..RELAY_HEADER_LEN + payload.len()], target)
+            .is_ok()
     }
 
     pub fn tun_bypass_if_index(&self) -> Option<u32> {
@@ -538,6 +603,7 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
     let (ws_inbound_tx, ws_inbound_rx) = mpsc::channel(512);
     let (direct_inbound_tx, direct_inbound_rx) = mpsc::channel(64);
     let (socket_swap_tx, socket_swap_rx) = mpsc::channel(8);
+    let (assist_tx, assist_rx) = mpsc::channel(256);
 
     let handle = MuxHandle {
         relay_slot: relay_slot.clone(),
@@ -553,6 +619,9 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
         socket_swap_tx,
         bypass_if_index: Arc::new(RwLock::new(None)),
         relay_qad_addr: relay_qad_addr.clone(),
+        assist_rx: Arc::new(Mutex::new(Some(assist_rx))),
+        assist_bucket_200ms: Arc::new(AtomicU64::new(0)),
+        assist_bucket_bytes: Arc::new(AtomicU64::new(0)),
     };
     let mux = MuxUdpSocket {
         relay_slot,
@@ -569,6 +638,7 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
         stun_tx,
         probe_tx,
         relay_qad_addr,
+        assist_tx,
     };
     Ok((mux, handle, MuxChannels { stun_rx, probe_rx }))
 }
@@ -642,6 +712,19 @@ pub fn pin_udp_to_interface(_sock: &UdpSocket, _if_index: u32) -> io::Result<()>
     Ok(())
 }
 
+fn apply_low_latency_dscp(sock: &socket2::Socket, is_v6: bool) {
+    // DSCP AF41 (34 << 2 = 0x88): maps UDP real-time media/control onto Wi-Fi WMM AC_VI hardware
+    // priority queue, cutting LAN/Wi-Fi contention jitter by 3-12ms. Best-effort: ignored if OS denies.
+    const DSCP_AF41_TOS: u32 = 0x88;
+    let _ = sock.set_tos(DSCP_AF41_TOS);
+    #[cfg(unix)]
+    if is_v6 {
+        let _ = sock.set_tclass_v6(DSCP_AF41_TOS);
+    }
+    #[cfg(not(unix))]
+    let _ = is_v6;
+}
+
 fn bind_dual_stack_std(port: u16, buf_bytes: usize) -> io::Result<std::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     // Try dual-stack IPv6 first so one single UDP port speaks BOTH IPv4 and Public IPv6!
@@ -649,6 +732,7 @@ fn bind_dual_stack_std(port: u16, buf_bytes: usize) -> io::Result<std::net::UdpS
         if sock.set_only_v6(false).is_ok() {
             let _ = sock.set_recv_buffer_size(buf_bytes);
             let _ = sock.set_send_buffer_size(buf_bytes);
+            apply_low_latency_dscp(&sock, true);
             let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
             if sock.bind(&addr.into()).is_ok() {
                 return Ok(sock.into());
@@ -659,6 +743,7 @@ fn bind_dual_stack_std(port: u16, buf_bytes: usize) -> io::Result<std::net::UdpS
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     let _ = sock.set_recv_buffer_size(buf_bytes);
     let _ = sock.set_send_buffer_size(buf_bytes);
+    apply_low_latency_dscp(&sock, false);
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
     sock.bind(&addr.into())?;
     Ok(sock.into())
@@ -679,6 +764,7 @@ pub struct MuxUdpSocket {
     stun_tx: mpsc::Sender<DemuxPacket>,
     probe_tx: mpsc::Sender<DemuxPacket>,
     relay_qad_addr: Arc<RwLock<Option<SocketAddr>>>,
+    assist_tx: mpsc::Sender<Vec<u8>>,
 }
 
 impl MuxUdpSocket {
@@ -791,6 +877,33 @@ impl MuxUdpSocket {
         if first == MAGIC_RELAY_QAD {
             if let Some((_tok, observed)) = parse_relay_qad_echo(filled) {
                 *self.relay_qad_addr.write().unwrap() = Some(observed);
+            }
+            return false;
+        }
+
+        // 2.9) P4 Decoupled E2EE BGP Assist side-channel (`0x06`):
+        // Validates 16-byte session token against `armed_relay` or `relay`, strips header,
+        // and forwards directly to `assist_tx` WITHOUT touching `quinn` or triggering relay flip-back!
+        if first == MAGIC_ASSIST {
+            if len <= RELAY_HEADER_LEN {
+                return false;
+            }
+            let token_slice = &filled[1..RELAY_HEADER_LEN];
+            let token_ok = self
+                .peer_alias
+                .read()
+                .unwrap()
+                .as_ref()
+                .and_then(|a| a.armed_relay.as_ref())
+                .is_some_and(|r| r.session_token.as_slice() == token_slice)
+                || self
+                    .relay
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|r| r.session_token.as_slice() == token_slice);
+            if token_ok {
+                let _ = self.assist_tx.try_send(filled[RELAY_HEADER_LEN..].to_vec());
             }
             return false;
         }
@@ -1248,5 +1361,47 @@ mod tests {
             orig_relay_addr,
             "relay_slot must remain untouched when promoting direct_slot on a live session!"
         );
+    }
+
+    #[tokio::test]
+    async fn assist_0x06_demux_never_triggers_relay_rescue_flip() {
+        let (mux_sock, mux, _ch) = bind_mux_socket(0).unwrap();
+        let mut assist_rx = mux.take_assist_rx().expect("assist_rx must be available once");
+        let token = [0x5Au8; 16];
+        let direct_peer: SocketAddr = "127.0.0.1:45001".parse().unwrap();
+        let relay = RelayRoute {
+            server_addr: "127.0.0.1:3479".parse().unwrap(),
+            session_token: token,
+            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+        };
+        mux.set_logical_peer_alias(
+            direct_peer,
+            PhysicalTarget::Direct(direct_peer),
+            Some(relay),
+        );
+
+        let mut pkt = vec![MAGIC_ASSIST];
+        pkt.extend_from_slice(&token);
+        pkt.extend_from_slice(b"encrypted-nack-payload");
+        let slot = mux.relay_socket_slot();
+        let mut meta = RecvMeta::default();
+        let pkt_len = pkt.len();
+        let delivered_to_quic = mux_sock.process_udp_packet(
+            &slot,
+            "127.0.0.1:3479".parse().unwrap(),
+            &mut pkt,
+            pkt_len,
+            &mut meta,
+        );
+        assert!(!delivered_to_quic, "0x06 assist packet must not enter quinn");
+        let got = assist_rx.try_recv().expect("assist_rx must receive stripped payload");
+        assert_eq!(got, b"encrypted-nack-payload");
+        let snap = mux.alias_snapshot().unwrap();
+        assert_eq!(
+            snap.active,
+            PhysicalTarget::Direct(direct_peer),
+            "0x06 assist packet must NEVER flip active Direct P2P path back to Relay"
+        );
+        assert!(!snap.rescued_to_relay);
     }
 }

@@ -197,15 +197,17 @@ impl OperatingPointSelector {
             QualityIntentMode::Gaming => (14, if low_br { 38 } else { 34 }),
             QualityIntentMode::PowerSave => (18, 38),
             QualityIntentMode::Auto => {
-                // Unlock sharper QP floor at UHD (>=18M) and Original (>=28M) so higher presets
-                // actually emit finer detail instead of plateauing at QP=14 (~2.2 Mbps).
+                // Strongly differentiate HD (12M), UHD (22M), Original (35M), and 4K Ultra (55M+)
+                // QP ceilings/floors so dark-scene banding & macroblocking vanish on high tiers!
                 let is_hevc_or_av1 = matches!(codec, VideoCodec::H265 | VideoCodec::Av1);
-                if bitrate_kbps >= 28_000 {
-                    (8, 28)
+                if bitrate_kbps >= 45_000 {
+                    (4, 18)
+                } else if bitrate_kbps >= 30_000 {
+                    (6, 22)
                 } else if bitrate_kbps >= 18_000 {
-                    (10, 30)
+                    (9, 26)
                 } else if bitrate_kbps >= 8_000 {
-                    (if is_hevc_or_av1 { 12 } else { 14 }, 34)
+                    (if is_hevc_or_av1 { 12 } else { 13 }, 32)
                 } else {
                     (16, if low_br { 40 } else { 36 })
                 }
@@ -256,7 +258,11 @@ impl OperatingPointSelector {
         };
         let (mut base_w, mut base_h) =
             effective_max_dimensions(src_w, src_h, cfg_max_w, cfg_max_h, eff_pmw, eff_pmh);
-        let mut eff_fps = fps_ceiling.clamp(15, 144);
+        let mut eff_fps = if fps_ceiling >= qlink_proto::quality::UNLIMITED_FPS {
+            240
+        } else {
+            fps_ceiling.clamp(15, 240)
+        };
         match intent {
             QualityIntentMode::PowerSave => {
                 (base_w, base_h) = effective_max_dimensions(base_w, base_h, 1920, 1080, 0, 0);

@@ -61,9 +61,9 @@ impl AudioJitterBuffer {
         Self::default()
     }
 
-    /// Adaptive depth: one frame on a clean link, up to 120 ms when jitter demands it.
+    /// Adaptive depth: one frame (20ms) on a clean link, up to 180ms when 4G HARQ jitter demands it.
     pub fn set_jitter(&mut self, jitter_ms: f32) {
-        let ms = ((jitter_ms * 2.0) as u64).clamp(u64::from(FRAME_MS), 120);
+        let ms = ((jitter_ms * 2.0) as u64).clamp(u64::from(FRAME_MS), 180);
         self.depth = Duration::from_millis(ms);
     }
 
@@ -400,9 +400,12 @@ impl OrderedAudioReceiver {
                 let Some((&earliest, _)) = self.frames.iter().next() else {
                     break;
                 };
+                let jumped = earliest.wrapping_sub(expect);
                 self.next_seq = Some(earliest);
                 self.gap_since = None;
-                if self.conceal_run > 0 {
+                // Always reset stateful Opus decoder after any real pause jump (>2 frames) or
+                // prior PLC run so MDCT overlap-add state stays cleanly aligned with the Host!
+                if self.conceal_run > 0 || jumped > 2 {
                     if let Ok(fresh) = OpusStereoDecoder::new() {
                         self.opus_dec = Some(fresh);
                     }
@@ -415,12 +418,12 @@ impl OrderedAudioReceiver {
             // concealed immediately on ANY 1-packet UDP reorder and discarded 0-RTT XOR-FEC parity!
             let wall_waited = now.saturating_duration_since(gap_start);
             let seq_waited = Duration::from_millis(u64::from(gap_span) * u64::from(FRAME_MS));
-            // Give reordered datagrams >= 35ms grace; give Opus 4-packet XOR-FEC parity up to 65ms
-            // while the gap is still inside one FEC group (slots 0..3 -> parity arrives <= 60ms after slot 0).
+            // Give reordered datagrams >= 25ms grace; give Opus 4-packet XOR-FEC parity up to 48ms
+            // while the gap is still inside one FEC group so playback never starves the WASAPI ring.
             let min_grace_ms = if self.opus_stream && (gap_span as usize) < AUDIO_FEC_GROUP_SIZE {
-                65
+                48
             } else {
-                35
+                25
             };
             let wait_budget = self.depth.max(Duration::from_millis(min_grace_ms));
             if self.conceal_run == 0

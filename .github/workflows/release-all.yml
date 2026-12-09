@@ -23,9 +23,9 @@ on:
           - dev
 
 env:
-  RELEASE_VER: "2.1.3"
-  DEV_RELEASE_VER: "2.1.3"
-  DEV_FILE_TAG: "2.1.3-dev"
+  RELEASE_VER: "2.1.4"
+  DEV_RELEASE_VER: "2.1.4"
+  DEV_FILE_TAG: "2.1.4-dev"
   QLINK_CHANNEL: ${{ inputs.channel || 'prod' }}
 
 jobs:

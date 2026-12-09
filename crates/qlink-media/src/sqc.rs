@@ -83,7 +83,7 @@ impl NetSqc {
     }
 
     pub fn sync_manual_bitrate(&mut self, kbps: u32) {
-        self.total_budget_kbps = kbps.clamp(1_000, 50_000);
+        self.total_budget_kbps = kbps.clamp(1_000, qlink_proto::quality::MAX_BITRATE_KBPS);
     }
 
     /// Computes video bitrate after reserving FEC parity overhead so wire rate NEVER exceeds budget.
@@ -101,8 +101,16 @@ impl NetSqc {
             .last_backoff_at
             .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(800));
         let mut reason = "send_pressure_hold";
-        if self.route != SqcRouteKind::LanDirect && cooled && (rtt_ms >= 300.0 || backlog_streak >= 3) {
-            self.total_budget_kbps = ((self.total_budget_kbps as f32) * 0.78).round().max(1_000.0) as u32;
+        let queue_delta = if self.baseline_rtt_ms > 0.0 {
+            (rtt_ms - self.baseline_rtt_ms).max(0.0)
+        } else {
+            rtt_ms
+        };
+        if self.route != SqcRouteKind::LanDirect
+            && cooled
+            && (queue_delta >= 150.0 || rtt_ms >= 360.0 || backlog_streak >= 3)
+        {
+            self.total_budget_kbps = ((self.total_budget_kbps as f32) * 0.78).round().max(500.0) as u32;
             self.last_backoff_at = Some(now);
             self.clean_windows = 0;
             reason = "sqc_send_pressure_backoff";
@@ -247,15 +255,26 @@ impl NetSqc {
             };
         }
         let prev = self.total_budget_kbps;
-        let factor = if s.transport_loss_pct >= 8.0 || s.fec_unrec_frames >= 4 {
+        let factor = if s.transport_loss_pct >= 8.0 || s.fec_unrec_frames >= 4 || rtt_delta >= 140.0 {
             0.70
         } else {
             self.tuning.wan_loss_backoff_factor.max(0.78)
         };
+        // 4G weak-signal floor = 500 kbps (down from 1,200 kbps) so 1-2 bar LTE links can drain
+        // eNodeB RLC bufferbloat cleanly instead of saturating into multi-second stalls!
         self.total_budget_kbps = ((self.total_budget_kbps as f32) * factor)
             .round()
-            .clamp(1_200.0, ceiling as f32) as u32;
-        self.fec_ratio = ((s.transport_loss_pct / 100.0) * 1.8).clamp(0.08, 0.35);
+            .clamp(500.0, ceiling as f32) as u32;
+        // Congestion-collapse FEC guard: cap FEC to 16% during severe 4G queue explosion / >=18% loss
+        // so parity doesn't amplify bufferbloat while bitrate is draining.
+        let raw_fec = ((s.transport_loss_pct / 100.0) * 1.8).clamp(0.08, 0.35);
+        self.fec_ratio = if s.transport_loss_pct >= 18.0 || rtt_delta >= 120.0 {
+            raw_fec.min(0.16)
+        } else {
+            raw_fec
+        };
+        let step_down_op = self.total_budget_kbps <= 1_500
+            && (s.transport_loss_pct >= 4.0 || rtt_delta >= 80.0);
         self.clean_windows = 0;
         self.last_backoff_at = Some(now);
         emit_decision_trace(
@@ -274,7 +293,7 @@ impl NetSqc {
             total_budget_kbps: self.total_budget_kbps,
             video_bitrate_kbps: Self::video_bitrate_for_budget(self.total_budget_kbps, self.fec_ratio),
             fec_ratio: self.fec_ratio,
-            step_down_operating_point: false,
+            step_down_operating_point: step_down_op,
             reason: "wan_sqc_backoff",
         }
     }

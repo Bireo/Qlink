@@ -2262,14 +2262,15 @@ fn spawn_host_child_supervised(
 
     let bin = resolve_companion_bin(app, "qlink-host-win")?;
     let mut cmd = hidden_cmd(&bin);
+    let host_fps_arg = if opts.fps == 0 || opts.fps >= 241 { 999 } else { opts.fps.clamp(5, 240) };
     cmd.arg("--hub-url")
         .arg(ws_url)
         .arg("--identity")
         .arg(identity_path)
         .arg("--fps")
-        .arg(opts.fps.clamp(5, 144).to_string())
+        .arg(host_fps_arg.to_string())
         .arg("--bitrate-kbps")
-        .arg(opts.bitrate_kbps.clamp(500, 50_000).to_string());
+        .arg(opts.bitrate_kbps.clamp(500, 100_000).to_string());
 
     if let Some(code) = assist_code {
         cmd.arg("--assist-code").arg(code);
@@ -2651,11 +2652,12 @@ fn launch_viewer(
         cmd.arg("--view-only");
     }
     if let Some(fps) = opts.fps {
-        cmd.arg("--fps").arg(fps.clamp(15, 144).to_string());
+        let viewer_fps_arg = if fps == 0 || fps >= 241 { 999 } else { fps.clamp(15, 240) };
+        cmd.arg("--fps").arg(viewer_fps_arg.to_string());
     }
     if let Some(br) = opts.bitrate_kbps {
         cmd.arg("--bitrate-kbps")
-            .arg(br.clamp(1000, 50_000).to_string());
+            .arg(br.clamp(1000, 100_000).to_string());
     }
     if opts.auto_quality == Some(false) {
         cmd.arg("--no-auto-quality");

@@ -48,6 +48,7 @@ pub enum ViewerShortcutAction {
     ToggleMute,
     PrevScreen,
     NextScreen,
+    SwitchDisplay(u32),
     TogglePrivacyScreen,
     ExitPrivacy,
     SelectPrivacyWallpaper(&'static str),
@@ -75,6 +76,7 @@ pub enum ViewerShortcutAction {
     SetFps90,
     SetFps120,
     SetFps144,
+    SetFpsUnlimited,
     ToggleTrueColor,
     SetColorStandard,
     SetColorTrue444,
@@ -122,8 +124,8 @@ pub struct ViewerUiState {
     pub vdd_status: String,
     pub vdd_backend: String,
     pub vdd_solo_active: bool,
-    pub quality_idx: u8, // 0=自动, 1=流畅, 2=高清, 3=原画
-    pub target_fps: u32, // 30, 60, 90, 120, 144
+    pub quality_idx: u8, // 0=自动, 1=流畅, 2=高清, 3=超清, 4=原画, 5=4K
+    pub target_fps: u32, // 30, 60, 90, 120, 144, 999(无限制)
     pub true_color_444: bool,
     pub scale_pct: u32,  // 100, 85, 75, 50
     pub relay_assist: bool,
@@ -406,6 +408,11 @@ mod win_impl {
         FabToggle,
         RailToggleDrawer,
         RailHide,
+        TopbarTogglePin,
+        TopbarHoverHandle,
+        TopbarOpenQuality,
+        TopbarOpenNetwork,
+        SelectDisplay(u32),
         HudToggleCompact,
         NudgeDisconnect,
         NudgeDismiss,
@@ -463,8 +470,10 @@ mod win_impl {
         ToggleMouseLock,
         Fps30,
         Fps60,
+        Fps90,
         Fps120,
         Fps144,
+        FpsUnlimited,
         ShowAllWindows,
         ShowDesktop,
         TaskManager,
@@ -552,12 +561,18 @@ mod win_impl {
     struct OverlayInteract {
         sidebar_open: bool,
         rail_hidden: bool,
+        /// UU-style Top Bar pinned state (`true` = always visible at top, `false` = auto-hide to slim tab).
+        topbar_pinned: bool,
+        /// Smooth 120Hz animation progress [0.0..1.0]: 1.0 = UU-style Top Bar revealed, 0.0 = collapsed handle.
+        topbar_anim: f32,
+        /// Smooth 120Hz hover-reveal grace timestamp when unpinned.
+        topbar_hover_until: Instant,
         page: DrawerPage,
-        /// Smooth 60Hz animation progress [0.0..1.0]: 1.0 = slim rail visible, 0.0 = floating orb.
+        /// Legacy field kept for compatibility with shortcut hooks.
         rail_anim: f32,
-        /// Smooth 60Hz animation progress [0.0..1.0]: 1.0 = docked drawer expanded, 0.0 = hidden.
+        /// Smooth 120Hz animation progress [0.0..1.0]: 1.0 = top-anchored popover expanded, 0.0 = hidden.
         sidebar_anim: f32,
-        /// Smooth 60Hz page transition progress [0.0..1.0] inside the drawer.
+        /// Smooth 120Hz page transition progress [0.0..1.0] inside the popover.
         page_anim: f32,
         last_anim_tick: Instant,
         ime_high_surrogate: Option<u16>,
@@ -572,6 +587,7 @@ mod win_impl {
         hit_boxes: Vec<HitBox>,
         sidebar_rect: D2D_RECT_F,
         rail_rect: D2D_RECT_F,
+        topbar_rect: D2D_RECT_F,
         hud_rect: D2D_RECT_F,
         // Virtual Mouse state (unified with Mobile)
         mouse_x: f32,
@@ -592,7 +608,13 @@ mod win_impl {
     }
 
     impl OverlayInteract {
-        fn advance_animations(&mut self, view_only: bool) -> bool {
+        fn topbar_should_show(&self) -> bool {
+            self.topbar_pinned
+                || self.sidebar_open
+                || Instant::now() < self.topbar_hover_until
+        }
+
+        fn advance_animations(&mut self, _view_only: bool) -> bool {
             let now = Instant::now();
             let dt = now
                 .saturating_duration_since(self.last_anim_tick)
@@ -600,17 +622,17 @@ mod win_impl {
                 .clamp(0.0, 0.05);
             self.last_anim_tick = now;
 
-            let target_rail = if !view_only && !self.rail_hidden { 1.0 } else { 0.0 };
+            let target_bar = if self.topbar_should_show() { 1.0 } else { 0.0 };
             let target_sb = if self.sidebar_open { 1.0 } else { 0.0 };
 
             let step_toward = |cur: &mut f32, target: f32, dur_sec: f32| -> bool {
                 let diff = target - *cur;
-                if diff.abs() < 0.004 {
+                if diff.abs() < 0.003 {
                     let changed = (*cur - target).abs() > 1e-6;
                     *cur = target;
                     changed
                 } else {
-                    let step = (dt / dur_sec).max(0.01);
+                    let step = (dt / dur_sec).max(0.012);
                     if diff > 0.0 {
                         *cur = (*cur + step).min(target);
                     } else {
@@ -621,25 +643,32 @@ mod win_impl {
             };
 
             let mut active = false;
-            active |= step_toward(&mut self.rail_anim, target_rail, 0.18);
+            active |= step_toward(&mut self.topbar_anim, target_bar, 0.22);
             active |= step_toward(&mut self.sidebar_anim, target_sb, 0.20);
             active |= step_toward(&mut self.page_anim, 1.0, 0.16);
+            self.rail_anim = self.topbar_anim;
             active
         }
 
-        fn is_animating(&self, view_only: bool) -> bool {
-            let target_rail = if !view_only && !self.rail_hidden { 1.0 } else { 0.0 };
+        fn is_animating(&self, _view_only: bool) -> bool {
+            let target_bar = if self.topbar_should_show() { 1.0 } else { 0.0 };
             let target_sb = if self.sidebar_open { 1.0 } else { 0.0 };
-            (self.rail_anim - target_rail).abs() > 0.002
+            (self.topbar_anim - target_bar).abs() > 0.002
                 || (self.sidebar_anim - target_sb).abs() > 0.002
                 || (self.page_anim - 1.0).abs() > 0.002
+                || (!self.topbar_pinned && !self.sidebar_open && Instant::now() < self.topbar_hover_until)
         }
     }
 
     #[inline]
-    fn ease_out_cubic(t: f32) -> f32 {
+    fn ease_out_quint(t: f32) -> f32 {
         let u = 1.0 - t.clamp(0.0, 1.0);
-        1.0 - u * u * u
+        1.0 - u * u * u * u * u
+    }
+
+    #[inline]
+    fn ease_out_cubic(t: f32) -> f32 {
+        ease_out_quint(t)
     }
 
     impl Default for OverlayInteract {
@@ -647,6 +676,9 @@ mod win_impl {
             Self {
                 sidebar_open: false,
                 rail_hidden: false,
+                topbar_pinned: true,
+                topbar_anim: 1.0,
+                topbar_hover_until: Instant::now() - Duration::from_secs(1),
                 page: DrawerPage::Main,
                 rail_anim: 1.0,
                 sidebar_anim: 0.0,
@@ -661,9 +693,10 @@ mod win_impl {
                 fab_press_pt: (0.0, 0.0),
                 fab_press_y_ratio: 0.42,
                 hovered: UiHitId::None,
-                hit_boxes: Vec::with_capacity(56),
+                hit_boxes: Vec::with_capacity(64),
                 sidebar_rect: d2d_rect(0.0, 0.0, 0.0, 0.0),
                 rail_rect: d2d_rect(0.0, 0.0, 0.0, 0.0),
+                topbar_rect: d2d_rect(0.0, 0.0, 0.0, 0.0),
                 hud_rect: d2d_rect(0.0, 0.0, 0.0, 0.0),
                 mouse_x: 0.0,
                 mouse_y: 0.0,
@@ -1540,10 +1573,28 @@ mod win_impl {
             }
         }
 
+        pub fn set_vsync(&self, enabled: bool) {
+            self.state.vsync_enabled.store(enabled, Ordering::Release);
+            if let Ok(d2d) = self.state.d2d.lock() {
+                if let Some(ref r) = *d2d {
+                    if let Some(ref p) = r.presenter {
+                        p.set_vsync(enabled);
+                    }
+                }
+            }
+            let h = self.state.hwnd.load(Ordering::Acquire);
+            if h != 0 {
+                unsafe {
+                    let _ = PostMessageW(HWND(h as *mut _), WM_APP_UI_SYNC, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+
         pub fn toggle_floating_rail(&self) {
             if let Ok(mut ov) = self.state.interact.lock() {
-                ov.rail_hidden = !ov.rail_hidden;
-                if ov.rail_hidden {
+                ov.last_anim_tick = Instant::now();
+                ov.topbar_pinned = !ov.topbar_pinned;
+                if !ov.topbar_pinned {
                     ov.sidebar_open = false;
                 }
             }
@@ -1887,7 +1938,7 @@ mod win_impl {
 
             state.hwnd.store(hwnd.0 as isize, Ordering::Release);
             let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetTimer(hwnd, TIMER_ANIM, 16, None);
+            let _ = SetTimer(hwnd, TIMER_ANIM, 8, None);
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).into() {
@@ -1992,10 +2043,7 @@ mod win_impl {
         if ov.sidebar_open && pt_in_d2d(ov.sidebar_rect, x, y) {
             return true;
         }
-        if !ov.rail_hidden && pt_in_d2d(ov.rail_rect, x, y) {
-            return true;
-        }
-        if pt_in_d2d(ov.hud_rect, x, y) {
+        if pt_in_d2d(ov.topbar_rect, x, y) {
             return true;
         }
         for hb in &ov.hit_boxes {
@@ -2041,12 +2089,64 @@ mod win_impl {
                     }
                 }
             }
+            UiHitId::TopbarTogglePin => {
+                if let Ok(mut ov) = state.interact.lock() {
+                    ov.last_anim_tick = Instant::now();
+                    ov.topbar_pinned = !ov.topbar_pinned;
+                    if !ov.topbar_pinned {
+                        ov.sidebar_open = false;
+                        ov.topbar_hover_until = Instant::now() - Duration::from_secs(1);
+                    }
+                }
+            }
+            UiHitId::TopbarHoverHandle => {
+                if let Ok(mut ov) = state.interact.lock() {
+                    ov.last_anim_tick = Instant::now();
+                    ov.topbar_hover_until = Instant::now() + Duration::from_secs(4);
+                }
+            }
+            UiHitId::TopbarOpenQuality => {
+                if let Ok(mut ov) = state.interact.lock() {
+                    ov.last_anim_tick = Instant::now();
+                    if ov.sidebar_open && ov.page == DrawerPage::Quality {
+                        ov.sidebar_open = false;
+                    } else {
+                        ov.sidebar_open = true;
+                        ov.page = DrawerPage::Quality;
+                        ov.page_anim = 0.0;
+                    }
+                    ov.pending_power_confirm = None;
+                }
+            }
+            UiHitId::TopbarOpenNetwork => {
+                if let Ok(mut ov) = state.interact.lock() {
+                    ov.last_anim_tick = Instant::now();
+                    if ov.sidebar_open && ov.page == DrawerPage::Network {
+                        ov.sidebar_open = false;
+                    } else {
+                        ov.sidebar_open = true;
+                        ov.page = DrawerPage::Network;
+                        ov.page_anim = 0.0;
+                    }
+                    ov.pending_power_confirm = None;
+                }
+            }
+            UiHitId::SelectDisplay(idx) => {
+                if let Ok(mut ui) = state.ui_state.lock() {
+                    ui.active_display = idx;
+                }
+                send_sc(ViewerShortcutAction::SwitchDisplay(idx));
+            }
             UiHitId::RailToggleDrawer => {
                 if let Ok(mut ov) = state.interact.lock() {
                     ov.last_anim_tick = Instant::now();
-                    ov.sidebar_open = !ov.sidebar_open;
-                    ov.page = DrawerPage::Main;
-                    ov.page_anim = 1.0;
+                    if ov.sidebar_open && ov.page == DrawerPage::Main {
+                        ov.sidebar_open = false;
+                    } else {
+                        ov.sidebar_open = true;
+                        ov.page = DrawerPage::Main;
+                        ov.page_anim = 0.0;
+                    }
                     ov.pending_power_confirm = None;
                 }
             }
@@ -2202,12 +2302,30 @@ mod win_impl {
             UiHitId::LaunchCalc => send_sc(ViewerShortcutAction::LaunchCalc),
             UiHitId::LaunchSettings => send_sc(ViewerShortcutAction::LaunchSettings),
             UiHitId::RequestIdr => send_sc(ViewerShortcutAction::RequestIdr),
-            UiHitId::QualityAuto => send_sc(ViewerShortcutAction::SetQualityAuto),
-            UiHitId::QualitySmooth => send_sc(ViewerShortcutAction::SetQualitySmooth),
-            UiHitId::QualityHd => send_sc(ViewerShortcutAction::SetQualityHd),
-            UiHitId::QualityUhd => send_sc(ViewerShortcutAction::SetQualityUhd),
-            UiHitId::QualityOriginal => send_sc(ViewerShortcutAction::SetQualityOriginal),
-            UiHitId::Quality4k => send_sc(ViewerShortcutAction::SetQuality4k),
+            UiHitId::QualityAuto => {
+                if let Ok(mut ui) = state.ui_state.lock() { ui.quality_idx = 0; ui.scale_pct = 100; }
+                send_sc(ViewerShortcutAction::SetQualityAuto);
+            }
+            UiHitId::QualitySmooth => {
+                if let Ok(mut ui) = state.ui_state.lock() { ui.quality_idx = 1; ui.scale_pct = 75; }
+                send_sc(ViewerShortcutAction::SetQualitySmooth);
+            }
+            UiHitId::QualityHd => {
+                if let Ok(mut ui) = state.ui_state.lock() { ui.quality_idx = 2; ui.scale_pct = 100; }
+                send_sc(ViewerShortcutAction::SetQualityHd);
+            }
+            UiHitId::QualityUhd => {
+                if let Ok(mut ui) = state.ui_state.lock() { ui.quality_idx = 3; ui.scale_pct = 100; }
+                send_sc(ViewerShortcutAction::SetQualityUhd);
+            }
+            UiHitId::QualityOriginal => {
+                if let Ok(mut ui) = state.ui_state.lock() { ui.quality_idx = 4; ui.scale_pct = 100; }
+                send_sc(ViewerShortcutAction::SetQualityOriginal);
+            }
+            UiHitId::Quality4k => {
+                if let Ok(mut ui) = state.ui_state.lock() { ui.quality_idx = 5; ui.scale_pct = 100; }
+                send_sc(ViewerShortcutAction::SetQuality4k);
+            }
             UiHitId::ToggleVsync => {
                 let next = !state.vsync_enabled.load(Ordering::Acquire);
                 state.vsync_enabled.store(next, Ordering::Release);
@@ -2243,10 +2361,30 @@ mod win_impl {
             UiHitId::ToggleMouseLock => unsafe {
                 let _ = PostMessageW(hwnd, WM_APP_TOGGLE_LOCK, WPARAM(0), LPARAM(0));
             },
-            UiHitId::Fps30 => send_sc(ViewerShortcutAction::SetFps30),
-            UiHitId::Fps60 => send_sc(ViewerShortcutAction::SetFps60),
-            UiHitId::Fps120 => send_sc(ViewerShortcutAction::SetFps120),
-            UiHitId::Fps144 => send_sc(ViewerShortcutAction::SetFps144),
+            UiHitId::Fps30 => {
+                if let Ok(mut ui) = state.ui_state.lock() { ui.target_fps = 30; }
+                send_sc(ViewerShortcutAction::SetFps30);
+            }
+            UiHitId::Fps60 => {
+                if let Ok(mut ui) = state.ui_state.lock() { ui.target_fps = 60; }
+                send_sc(ViewerShortcutAction::SetFps60);
+            }
+            UiHitId::Fps90 => {
+                if let Ok(mut ui) = state.ui_state.lock() { ui.target_fps = 90; }
+                send_sc(ViewerShortcutAction::SetFps90);
+            }
+            UiHitId::Fps120 => {
+                if let Ok(mut ui) = state.ui_state.lock() { ui.target_fps = 120; }
+                send_sc(ViewerShortcutAction::SetFps120);
+            }
+            UiHitId::Fps144 => {
+                if let Ok(mut ui) = state.ui_state.lock() { ui.target_fps = 144; }
+                send_sc(ViewerShortcutAction::SetFps144);
+            }
+            UiHitId::FpsUnlimited => {
+                if let Ok(mut ui) = state.ui_state.lock() { ui.target_fps = qlink_proto::quality::UNLIMITED_FPS; }
+                send_sc(ViewerShortcutAction::SetFpsUnlimited);
+            }
             UiHitId::ShowAllWindows => send_sc(ViewerShortcutAction::ShowAllWindows),
             UiHitId::ShowDesktop => send_sc(ViewerShortcutAction::ShowDesktop),
             UiHitId::TaskManager => send_sc(ViewerShortcutAction::OpenTaskManager),
@@ -3030,6 +3168,7 @@ mod win_impl {
             ov.hit_boxes.clear();
             ov.sidebar_rect = d2d_rect(0.0, 0.0, 0.0, 0.0);
             ov.rail_rect = d2d_rect(0.0, 0.0, 0.0, 0.0);
+            ov.topbar_rect = d2d_rect(0.0, 0.0, 0.0, 0.0);
             ov.hud_rect = d2d_rect(0.0, 0.0, 0.0, 0.0);
 
             if !has_video {
@@ -3155,138 +3294,384 @@ mod win_impl {
                     }
                 }
 
-                // ==================== 2. Top-Left Click-to-Toggle Network Telemetry HUD ====================
-                if ui.show_net_hud {
-                    let m = 12.0 * s;
-                    let hud_hov = ov.hovered == UiHitId::HudToggleCompact;
-                    let relay_warn = ui.is_relay_only;
-                    let border_col = if relay_warn {
-                        rgba(255, 180, 0, if hud_hov { 0.98 } else { 0.85 })
-                    } else if hud_hov {
-                        rgba(255, 255, 255, 0.24)
-                    } else {
-                        rgba(255, 255, 255, 0.11)
-                    };
-                    let hud_bg = if relay_warn {
-                        rgba(42, 22, 10, 0.84)
-                    } else {
-                        rgba(16, 18, 24, 0.76)
-                    };
-                    let dot_col = if relay_warn {
-                        rgba(255, 69, 58, 1.0)
-                    } else if ui.rtt_ms < 60.0 {
-                        rgba(48, 209, 88, 1.0)
-                    } else {
-                        rgba(255, 159, 10, 1.0)
-                    };
-                    if ov.hud_compact {
-                        let hw = if relay_warn { 196.0 * s } else { 144.0 * s };
-                        let hh = 26.0 * s;
-                        let hrc = d2d_rect(m, m, m + hw, m + hh);
-                        fill_rrect(&rt, &brush, hrc, hh * 0.5, hud_bg);
-                        stroke_rrect(&rt, &brush, hrc, hh * 0.5, border_col, if relay_warn { 1.2 * s } else { 0.85 * s });
-                        brush.SetColor(&dot_col);
-                        rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt(hrc.left + 12.0 * s, hrc.top + hh * 0.5), radiusX: 3.4 * s, radiusY: 3.4 * s }, &brush);
-                        let txt = if relay_warn {
-                            format!("纯中转 · {:.0}ms · {:.0}fps", ui.rtt_ms, ui.fps)
-                        } else {
-                            format!("{:.0}ms · {:.0}fps", ui.rtt_ms, ui.fps)
-                        };
-                        let txt_col = if relay_warn { rgba(255, 214, 10, 0.98) } else { rgba(242, 246, 255, 0.94) };
-                        draw_text(&rt, &brush, &fonts.mono, &txt, d2d_rect(hrc.left + 21.0 * s, hrc.top, hrc.right - 8.0 * s, hrc.bottom), txt_col, DWRITE_TEXT_ALIGNMENT_LEADING);
-                        ov.hud_rect = hrc;
-                        ov.hit_boxes.push(HitBox { rect: hrc, id: UiHitId::HudToggleCompact });
-                    } else {
-                        let pad_x = 10.0 * s;
-                        let pad_y = 7.0 * s;
-                        let lh = 15.5 * s;
-                        let rate_str = if ui.mbps >= 1.0 {
-                            format!("{:.1} Mbps", ui.mbps)
-                        } else {
-                            format!("{:.0} Kbps", (ui.mbps * 1000.0).max(0.0))
-                        };
-                        let route_str = if ui.route_label.is_empty() { "直连" } else { &ui.route_label };
-                        let mut lines: Vec<String> = Vec::with_capacity(7);
-                        if relay_warn {
-                            lines.push("⚠ 纯服务器中转数据".to_string());
-                        }
-                        lines.push(format!("{} · {}", format_duration(ui.elapsed_secs), route_str));
-                        lines.push(format!("{:.0} fps · {}", ui.fps, rate_str));
-                        lines.push(format!("{:.0} ms · {:.0} ms 帧耗", ui.rtt_ms, ui.frame_delay_ms));
-                        lines.push(format!("{:.1}% 丢包 · FEC {}", ui.loss_pct, ui.fec_frames));
-                        lines.push(format!(
-                            "{}×{} · {}",
-                            live_w,
-                            live_h,
-                            if nv12_shader {
-                                "NV12+CAS"
-                            } else if dxgi_zc {
-                                "H.264 · DXGI"
-                            } else {
-                                "H.264"
-                            }
-                        ));
-                        if ui.cap_p50_ms > 0.0 || ui.enc_p50_ms > 0.0 || ui.dec_p50_ms > 0.0 {
-                            lines.push(format!(
-                                "采{:.1} 编{:.1} 网{:.1} 解{:.1} 呈{:.1}ms",
-                                ui.cap_p50_ms,
-                                ui.enc_p50_ms,
-                                ui.net_fec_p50_ms,
-                                ui.dec_p50_ms,
-                                ui.present_p50_ms
-                            ));
-                        }
-                        lines.push(format!(
-                            "流量 {} · {}",
-                            format_bytes_mb(ui.bytes_rx_total),
-                            if ui.hw_cursor_active { "硬件光标0ms" } else { "虚拟光标" }
-                        ));
-                        let hw = 228.0 * s;
-                        let hh = pad_y * 2.0 + lh * lines.len() as f32;
-                        let hrc = d2d_rect(m, m, m + hw, m + hh);
-                        fill_rrect(&rt, &brush, hrc, 10.0 * s, hud_bg);
-                        stroke_rrect(&rt, &brush, hrc, 10.0 * s, border_col, if relay_warn { 1.25 * s } else { 0.85 * s });
-                        for (idx, line) in lines.iter().enumerate() {
-                            let y0 = hrc.top + pad_y + idx as f32 * lh;
-                            let tx_l = if idx == 0 {
-                                brush.SetColor(&dot_col);
-                                rt.FillEllipse(
-                                    &D2D1_ELLIPSE {
-                                        point: d2d_pt(hrc.left + pad_x + 3.0 * s, y0 + lh * 0.5),
-                                        radiusX: 3.2 * s,
-                                        radiusY: 3.2 * s,
-                                    },
-                                    &brush,
-                                );
-                                hrc.left + pad_x + 11.0 * s
-                            } else {
-                                hrc.left + pad_x
-                            };
-                            let col = if relay_warn && idx == 0 {
-                                rgba(255, 214, 10, 1.0)
-                            } else if idx == 0 {
-                                rgba(244, 247, 255, 0.96)
-                            } else if idx + 1 == lines.len() {
-                                rgba(182, 194, 214, 0.80)
-                            } else {
-                                rgba(214, 222, 236, 0.86)
-                            };
-                            draw_text(
-                                &rt,
-                                &brush,
-                                &fonts.mono,
-                                line,
-                                d2d_rect(tx_l, y0, hrc.right - pad_x, y0 + lh),
-                                col,
-                                DWRITE_TEXT_ALIGNMENT_LEADING,
-                            );
-                        }
-                        ov.hud_rect = hrc;
-                        ov.hit_boxes.push(HitBox { rect: hrc, id: UiHitId::HudToggleCompact });
+                // ==================== 2. UU-Style Top Bar & Virtual Screen Switcher ====================
+                // Replaces the old clipped top-left HUD, mid-right floating vertical dock, and
+                // intrusive toast popups with a sleek, spring-animated top session bar featuring
+                // direct monitor/virtual-screen switching, inline telemetry, and quality/FPS controls!
+                let margin = 10.0 * s;
+                let _ = ov.advance_animations(ui.view_only);
+                let bar_ease = ease_out_quint(ov.topbar_anim);
+                let sb_ease = ease_out_quint(ov.sidebar_anim);
+                let page_ease = ease_out_quint(ov.page_anim);
+                let sidebar_open_now = ov.sidebar_open;
+                let draw_sidebar_now = ov.sidebar_open || sb_ease > 0.01;
+                let bar_hovered = ov.hovered;
+
+                let bar_h = 38.0 * s;
+                let bar_y_open = 8.0 * s;
+                let bar_y = bar_y_open - (1.0 - bar_ease) * (bar_h + 14.0 * s);
+                let topbar_bottom = bar_y + bar_h;
+
+                // Collapsed auto-hide hover tab at top center (only when unpinned & collapsed)
+                let handle_vis = (1.0 - bar_ease).clamp(0.0, 1.0);
+                if handle_vis > 0.02 {
+                    let hw = 104.0 * s;
+                    let hh = 7.0 * s;
+                    let hx = (cw - hw) * 0.5;
+                    let hy = 3.0 * s;
+                    let hrc = d2d_rect(hx, hy, hx + hw, hy + hh);
+                    let hov = bar_hovered == UiHitId::TopbarHoverHandle;
+                    fill_rrect(
+                        &rt,
+                        &brush,
+                        hrc,
+                        hh * 0.5,
+                        if hov { rgba(48, 134, 255, 0.92 * handle_vis) } else { rgba(22, 26, 36, 0.78 * handle_vis) },
+                    );
+                    stroke_rrect(&rt, &brush, hrc, hh * 0.5, rgba(255, 255, 255, 0.24 * handle_vis), 0.8 * s);
+                    if !ov.topbar_should_show() {
+                        let hit_rc = d2d_rect(hx - 14.0 * s, 0.0, hx + hw + 14.0 * s, 18.0 * s);
+                        ov.hit_boxes.push(HitBox { rect: hit_rc, id: UiHitId::TopbarHoverHandle });
                     }
                 }
 
-                // ==================== 2a. Watch-Only / Screen Annotation Top-Right Quick Pill ====================
+                // Expanded UU-Style Top Bar
+                if bar_ease > 0.01 {
+                    let pad_x = 8.0 * s;
+                    let item_h = 26.0 * s;
+                    let item_y = bar_y + (bar_h - item_h) * 0.5;
+                    let gap = 4.0 * s;
+                    let div_w = 9.0 * s;
+
+                    let disp_cnt = ui.display_count.clamp(1, 4);
+                    let disp_tab_w = 46.0 * s;
+                    let vdd_active = ui.vdd_status == "active";
+                    let vdd_ext_w = 56.0 * s;
+                    let vdd_solo_w = 64.0 * s;
+                    let vdd_off_w = if vdd_active { 52.0 * s } else { 0.0 };
+
+                    let q_short = match ui.quality_idx {
+                        1 => "流畅",
+                        2 => "高清",
+                        3 => "超清",
+                        4 => "原画",
+                        5 => "4K",
+                        _ => "自动",
+                    };
+                    let fps_short = if ui.target_fps >= qlink_proto::quality::UNLIMITED_FPS {
+                        "无限制".to_string()
+                    } else {
+                        format!("{}Hz", ui.target_fps)
+                    };
+                    let q_chip_txt = format!("{}·{}", q_short, fps_short);
+                    let q_chip_w = (q_chip_txt.chars().count() as f32 * 7.8 + 22.0).max(84.0) * s;
+
+                    let rate_txt = if ui.mbps >= 1.0 {
+                        format!("{:.1}M", ui.mbps)
+                    } else {
+                        format!("{:.0}K", (ui.mbps * 1000.0).max(0.0))
+                    };
+                    let net_txt = if ui.is_relay_only {
+                        format!("中转 {:.0}ms · {:.0}fps", ui.rtt_ms, ui.fps)
+                    } else {
+                        format!("{:.0}ms · {:.0}fps · {}", ui.rtt_ms, ui.fps, rate_txt)
+                    };
+                    let net_chip_w = (net_txt.chars().count() as f32 * 6.5 + 24.0).max(122.0) * s;
+
+                    let icon_btn_w = 28.0 * s;
+                    let right_btns = if ui.view_only { 5 } else { 7 };
+
+                    let screen_group_w = if ui.view_only {
+                        0.0
+                    } else {
+                        disp_cnt as f32 * (disp_tab_w + gap)
+                            + vdd_ext_w + gap
+                            + vdd_solo_w
+                            + if vdd_active { gap + vdd_off_w } else { 0.0 }
+                            + div_w
+                    };
+                    let total_w = (pad_x * 2.0
+                        + screen_group_w
+                        + net_chip_w + gap
+                        + q_chip_w
+                        + div_w
+                        + right_btns as f32 * icon_btn_w + (right_btns - 1) as f32 * gap)
+                        .min((cw - 24.0 * s).max(320.0 * s));
+
+                    let bar_l = ((cw - total_w) * 0.5).max(12.0 * s);
+                    let bar_rc = d2d_rect(bar_l, bar_y, bar_l + total_w, bar_y + bar_h);
+                    if bar_ease > 0.5 {
+                        ov.topbar_rect = bar_rc;
+                    }
+
+                    // Soft elevation shadow + translucent glass pill
+                    fill_rrect(
+                        &rt,
+                        &brush,
+                        d2d_rect(bar_rc.left - 2.0 * s, bar_rc.top + 3.0 * s, bar_rc.right + 2.0 * s, bar_rc.bottom + 6.0 * s),
+                        14.0 * s,
+                        rgba(0, 0, 0, 0.36 * bar_ease),
+                    );
+                    fill_rrect(&rt, &brush, bar_rc, 12.0 * s, rgba(16, 19, 27, 0.90 * bar_ease));
+                    stroke_rrect(&rt, &brush, bar_rc, 12.0 * s, rgba(255, 255, 255, 0.14 * bar_ease), 1.0 * s);
+
+                    let mut cx = bar_rc.left + pad_x;
+                    let bar_r_limit = bar_rc.right - pad_x;
+                    let draw_div = |x: f32| {
+                        brush.SetColor(&rgba(255, 255, 255, 0.11 * bar_ease));
+                        rt.DrawLine(d2d_pt(x, bar_y + 9.0 * s), d2d_pt(x, bar_y + bar_h - 9.0 * s), &brush, 0.9 * s, None);
+                    };
+
+                    // Segment 1: UU-style Monitor & Virtual Screen Switcher Tabs
+                    if !ui.view_only {
+                        for d_idx in 0..disp_cnt {
+                            if cx + disp_tab_w > bar_r_limit { break; }
+                            let trc = d2d_rect(cx, item_y, cx + disp_tab_w, item_y + item_h);
+                            let active = ui.active_display == d_idx;
+                            let id = UiHitId::SelectDisplay(d_idx);
+                            let hov = bar_hovered == id;
+                            if active {
+                                fill_rrect(&rt, &brush, trc, 7.0 * s, rgba(10, 132, 255, 0.92 * bar_ease));
+                            } else if hov {
+                                fill_rrect(&rt, &brush, trc, 7.0 * s, rgba(255, 255, 255, 0.11 * bar_ease));
+                            } else {
+                                fill_rrect(&rt, &brush, trc, 7.0 * s, rgba(255, 255, 255, 0.05 * bar_ease));
+                            }
+                            let lbl = format!("屏{}", d_idx + 1);
+                            draw_text(
+                                &rt,
+                                &brush,
+                                if active { &fonts.body_bold } else { &fonts.sub },
+                                &lbl,
+                                trc,
+                                if active { rgba(255, 255, 255, bar_ease) } else { rgba(226, 232, 244, 0.90 * bar_ease) },
+                                DWRITE_TEXT_ALIGNMENT_CENTER,
+                            );
+                            if bar_ease > 0.5 {
+                                ov.hit_boxes.push(HitBox { rect: trc, id });
+                            }
+                            cx += disp_tab_w + gap;
+                        }
+
+                        // + 虚屏 (Extend Virtual Super Display)
+                        if cx + vdd_ext_w <= bar_r_limit {
+                            let vrc = d2d_rect(cx, item_y, cx + vdd_ext_w, item_y + item_h);
+                            let hov = bar_hovered == UiHitId::VddCreateExtend;
+                            fill_rrect(
+                                &rt,
+                                &brush,
+                                vrc,
+                                7.0 * s,
+                                if hov { rgba(10, 132, 255, 0.30 * bar_ease) } else { rgba(255, 255, 255, 0.06 * bar_ease) },
+                            );
+                            stroke_rrect(&rt, &brush, vrc, 7.0 * s, rgba(96, 172, 255, if hov { 0.70 } else { 0.30 } * bar_ease), 0.8 * s);
+                            draw_text(&rt, &brush, &fonts.sub, "+ 虚屏", vrc, rgba(154, 206, 255, 0.96 * bar_ease), DWRITE_TEXT_ALIGNMENT_CENTER);
+                            if bar_ease > 0.5 {
+                                ov.hit_boxes.push(HitBox { rect: vrc, id: UiHitId::VddCreateExtend });
+                            }
+                            cx += vdd_ext_w + gap;
+                        }
+
+                        // 独占熄屏 (Solo Virtual Display)
+                        if cx + vdd_solo_w <= bar_r_limit {
+                            let src = d2d_rect(cx, item_y, cx + vdd_solo_w, item_y + item_h);
+                            let hov = bar_hovered == UiHitId::VddCreateSolo;
+                            let active = ui.vdd_solo_active;
+                            fill_rrect(
+                                &rt,
+                                &brush,
+                                src,
+                                7.0 * s,
+                                if active {
+                                    rgba(10, 132, 255, 0.90 * bar_ease)
+                                } else if hov {
+                                    rgba(255, 255, 255, 0.12 * bar_ease)
+                                } else {
+                                    rgba(255, 255, 255, 0.05 * bar_ease)
+                                },
+                            );
+                            draw_text(
+                                &rt,
+                                &brush,
+                                if active { &fonts.body_bold } else { &fonts.sub },
+                                "独占熄屏",
+                                src,
+                                if active { rgba(255, 255, 255, bar_ease) } else { rgba(226, 232, 244, 0.90 * bar_ease) },
+                                DWRITE_TEXT_ALIGNMENT_CENTER,
+                            );
+                            if bar_ease > 0.5 {
+                                ov.hit_boxes.push(HitBox { rect: src, id: UiHitId::VddCreateSolo });
+                            }
+                            cx += vdd_solo_w + gap;
+                        }
+
+                        // 关虚屏 (Destroy VDD — only shown when active)
+                        if vdd_active && cx + vdd_off_w <= bar_r_limit {
+                            let drc = d2d_rect(cx, item_y, cx + vdd_off_w, item_y + item_h);
+                            let hov = bar_hovered == UiHitId::VddDestroyAll;
+                            fill_rrect(
+                                &rt,
+                                &brush,
+                                drc,
+                                7.0 * s,
+                                if hov { rgba(239, 68, 68, 0.36 * bar_ease) } else { rgba(239, 68, 68, 0.16 * bar_ease) },
+                            );
+                            draw_text(&rt, &brush, &fonts.sub, "关虚屏", drc, rgba(255, 148, 142, 0.96 * bar_ease), DWRITE_TEXT_ALIGNMENT_CENTER);
+                            if bar_ease > 0.5 {
+                                ov.hit_boxes.push(HitBox { rect: drc, id: UiHitId::VddDestroyAll });
+                            }
+                            cx += vdd_off_w + gap;
+                        }
+
+                        draw_div(cx + (div_w - gap) * 0.5);
+                        cx += div_w - gap;
+                    }
+
+                    // Segment 2: Inline Live Telemetry Chip + Quality/FPS Chip
+                    if cx + net_chip_w <= bar_r_limit {
+                        let nrc = d2d_rect(cx, item_y, cx + net_chip_w, item_y + item_h);
+                        let net_active = sidebar_open_now && ov.page == DrawerPage::Network;
+                        let hov = bar_hovered == UiHitId::TopbarOpenNetwork;
+                        fill_rrect(
+                            &rt,
+                            &brush,
+                            nrc,
+                            7.0 * s,
+                            if ui.is_relay_only {
+                                rgba(255, 159, 10, if hov { 0.28 } else { 0.18 } * bar_ease)
+                            } else if net_active {
+                                rgba(10, 132, 255, 0.24 * bar_ease)
+                            } else if hov {
+                                rgba(255, 255, 255, 0.10 * bar_ease)
+                            } else {
+                                rgba(255, 255, 255, 0.04 * bar_ease)
+                            },
+                        );
+                        let dot_col = if ui.is_relay_only {
+                            rgba(255, 180, 0, bar_ease)
+                        } else if ui.rtt_ms < 20.0 {
+                            rgba(48, 209, 88, bar_ease)
+                        } else if ui.rtt_ms < 65.0 {
+                            rgba(100, 210, 255, bar_ease)
+                        } else {
+                            rgba(255, 159, 10, bar_ease)
+                        };
+                        brush.SetColor(&dot_col);
+                        rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: d2d_pt(nrc.left + 9.0 * s, nrc.top + item_h * 0.5),
+                                radiusX: 3.1 * s,
+                                radiusY: 3.1 * s,
+                            },
+                            &brush,
+                        );
+                        draw_text(
+                            &rt,
+                            &brush,
+                            &fonts.mono,
+                            &net_txt,
+                            d2d_rect(nrc.left + 16.0 * s, nrc.top, nrc.right - 5.0 * s, nrc.bottom),
+                            if ui.is_relay_only { rgba(255, 214, 10, bar_ease) } else { rgba(235, 240, 250, 0.92 * bar_ease) },
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                        );
+                        if bar_ease > 0.5 {
+                            ov.hit_boxes.push(HitBox { rect: nrc, id: UiHitId::TopbarOpenNetwork });
+                        }
+                        cx += net_chip_w + gap;
+                    }
+
+                    if cx + q_chip_w <= bar_r_limit {
+                        let qrc = d2d_rect(cx, item_y, cx + q_chip_w, item_y + item_h);
+                        let q_active = sidebar_open_now && ov.page == DrawerPage::Quality;
+                        let hov = bar_hovered == UiHitId::TopbarOpenQuality;
+                        fill_rrect(
+                            &rt,
+                            &brush,
+                            qrc,
+                            7.0 * s,
+                            if q_active {
+                                rgba(10, 132, 255, 0.90 * bar_ease)
+                            } else if hov {
+                                rgba(255, 255, 255, 0.12 * bar_ease)
+                            } else {
+                                rgba(255, 255, 255, 0.06 * bar_ease)
+                            },
+                        );
+                        draw_text(
+                            &rt,
+                            &brush,
+                            if q_active { &fonts.body_bold } else { &fonts.sub },
+                            &q_chip_txt,
+                            qrc,
+                            if q_active { rgba(255, 255, 255, bar_ease) } else { rgba(240, 244, 252, 0.95 * bar_ease) },
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                        );
+                        if bar_ease > 0.5 {
+                            ov.hit_boxes.push(HitBox { rect: qrc, id: UiHitId::TopbarOpenQuality });
+                        }
+                        cx += q_chip_w + gap;
+                    }
+
+                    draw_div(cx + (div_w - gap) * 0.5);
+                    cx += div_w - gap;
+
+                    // Segment 3: Quick Action Icon Buttons (Mute, Files, Privacy, Fullscreen, More, Pin, Exit)
+                    let mut icon_list: Vec<(UiHitId, IconKind, bool, bool)> = vec![
+                        (UiHitId::ToggleMute, if ui.muted { IconKind::SpeakerOff } else { IconKind::SpeakerOn }, !ui.muted, false),
+                    ];
+                    if !ui.view_only {
+                        icon_list.push((UiHitId::OpenFiles, IconKind::Folder, false, false));
+                        icon_list.push((UiHitId::TogglePrivacy, IconKind::Shield, ui.privacy_active, false));
+                    }
+                    icon_list.push((UiHitId::ToggleFullscreen, IconKind::Fullscreen, is_fs, false));
+                    icon_list.push((UiHitId::RailToggleDrawer, IconKind::Sliders, sidebar_open_now && ov.page == DrawerPage::Main, false));
+                    icon_list.push((UiHitId::TopbarTogglePin, IconKind::Minimize, !ov.topbar_pinned, false));
+                    icon_list.push((UiHitId::ExitSession, IconKind::Power, false, true));
+
+                    for (id, ic, active, danger) in icon_list {
+                        if cx + icon_btn_w > bar_r_limit + 2.0 * s { break; }
+                        let brc = d2d_rect(cx, item_y, cx + icon_btn_w, item_y + item_h);
+                        let hov = bar_hovered == id;
+                        let bg = if danger && hov {
+                            rgba(225, 52, 52, 0.90 * bar_ease)
+                        } else if active {
+                            rgba(10, 132, 255, if hov { 0.36 } else { 0.24 } * bar_ease)
+                        } else if hov {
+                            rgba(255, 255, 255, 0.12 * bar_ease)
+                        } else {
+                            rgba(0, 0, 0, 0.0)
+                        };
+                        if bg.a > 0.005 {
+                            fill_rrect(&rt, &brush, brc, 7.0 * s, bg);
+                        }
+                        let col = if danger && hov {
+                            rgba(255, 255, 255, bar_ease)
+                        } else if danger {
+                            rgba(255, 96, 92, 0.95 * bar_ease)
+                        } else if active {
+                            rgba(100, 182, 255, bar_ease)
+                        } else {
+                            rgba(232, 238, 248, 0.92 * bar_ease)
+                        };
+                        draw_vector_icon(
+                            &factory,
+                            &rt,
+                            &brush,
+                            st_ref,
+                            ic,
+                            (brc.left + brc.right) * 0.5,
+                            (brc.top + brc.bottom) * 0.5,
+                            14.0 * s,
+                            col,
+                        );
+                        if bar_ease > 0.5 {
+                            ov.hit_boxes.push(HitBox { rect: brc, id });
+                        }
+                        cx += icon_btn_w + gap;
+                    }
+                }
+
+                // ==================== 2a. Watch-Only / Screen Annotation Quick Pill ====================
                 let annotate_active_now = state.annotate_mode.load(Ordering::Acquire);
                 if (ui.view_only || annotate_active_now) && !ov.sidebar_open {
                     let pill_h = 30.0 * s;
@@ -3307,15 +3692,7 @@ mod win_impl {
                             },
                         );
                         stroke_rrect(&rt, &brush, clr_rc, pill_h * 0.5, rgba(255, 255, 255, 0.14), 1.0 * s);
-                        draw_text(
-                            &rt,
-                            &brush,
-                            &fonts.body,
-                            "清除批注",
-                            clr_rc,
-                            rgba(255, 255, 255, 0.95),
-                            DWRITE_TEXT_ALIGNMENT_CENTER,
-                        );
+                        draw_text(&rt, &brush, &fonts.body, "清除批注", clr_rc, rgba(255, 255, 255, 0.95), DWRITE_TEXT_ALIGNMENT_CENTER);
                         ov.hit_boxes.push(HitBox { rect: clr_rc, id: UiHitId::ClearAnnotations });
                         right_edge = clr_rc.left - 8.0 * s;
                     }
@@ -3339,26 +3716,14 @@ mod win_impl {
                         &brush,
                         ann_rc,
                         pill_h * 0.5,
-                        if annotate_active_now {
-                            rgba(120, 190, 255, 0.72)
-                        } else {
-                            rgba(255, 255, 255, 0.14)
-                        },
+                        if annotate_active_now { rgba(120, 190, 255, 0.72) } else { rgba(255, 255, 255, 0.14) },
                         1.0 * s,
                     );
-                    draw_text(
-                        &rt,
-                        &brush,
-                        &fonts.body_bold,
-                        if annotate_active_now { "批注中 · 关闭" } else { "屏幕批注" },
-                        ann_rc,
-                        rgba(255, 255, 255, 0.96),
-                        DWRITE_TEXT_ALIGNMENT_CENTER,
-                    );
+                    draw_text(&rt, &brush, &fonts.body_bold, if annotate_active_now { "批注中 · 关闭" } else { "屏幕批注" }, ann_rc, rgba(255, 255, 255, 0.96), DWRITE_TEXT_ALIGNMENT_CENTER);
                     ov.hit_boxes.push(HitBox { rect: ann_rc, id: UiHitId::ToggleAnnotate });
                 }
 
-                // ==================== 2b. Compact Top-Center Control Request Capsule ("C 想控制此设备") ====================
+                // ==================== 2b. Genuine Control-Request Nudge Banner (ONLY for incoming "X 想控制此设备") ====================
                 let active_nudge: Option<(String, f32)> = state.nudge_pill.lock().ok().and_then(|mut slot| {
                     if let Some((ref msg, exp)) = *slot {
                         let now = Instant::now();
@@ -3379,9 +3744,9 @@ mod win_impl {
                         .clamp(248.0 * s, (cw - 60.0 * s).max(248.0 * s));
                     let nh = 34.0 * s;
                     let nx = (cw - nw) * 0.5;
-                    let ny = 12.0 * s;
+                    let ny = topbar_bottom.max(12.0 * s) + 8.0 * s;
                     let nrc = d2d_rect(nx, ny, nx + nw, ny + nh);
-                    fill_rrect(&rt, &brush, nrc, nh * 0.5, rgba(20, 22, 30, 0.92 * alpha));
+                    fill_rrect(&rt, &brush, nrc, nh * 0.5, rgba(20, 22, 30, 0.94 * alpha));
                     stroke_rrect(&rt, &brush, nrc, nh * 0.5, rgba(255, 179, 64, 0.58 * alpha), 1.0 * s);
                     brush.SetColor(&rgba(255, 159, 10, alpha));
                     rt.FillEllipse(
@@ -3392,196 +3757,50 @@ mod win_impl {
                         },
                         &brush,
                     );
-                    let close_rc = d2d_rect(
-                        nrc.right - close_w - 6.0 * s,
-                        nrc.top + 5.0 * s,
-                        nrc.right - 6.0 * s,
-                        nrc.bottom - 5.0 * s,
-                    );
-                    let disc_rc = d2d_rect(
-                        close_rc.left - disc_w - 6.0 * s,
-                        nrc.top + 4.0 * s,
-                        close_rc.left - 6.0 * s,
-                        nrc.bottom - 4.0 * s,
-                    );
-                    draw_text(
-                        &rt,
-                        &brush,
-                        &fonts.body_bold,
-                        &nudge_txt,
-                        d2d_rect(nrc.left + 24.0 * s, nrc.top, disc_rc.left - 8.0 * s, nrc.bottom),
-                        rgba(248, 250, 255, 0.96 * alpha),
-                        DWRITE_TEXT_ALIGNMENT_LEADING,
-                    );
-                    let disc_bg = if ov.hovered == UiHitId::NudgeDisconnect {
-                        rgba(255, 69, 58, 0.98 * alpha)
-                    } else {
-                        rgba(239, 68, 68, 0.88 * alpha)
-                    };
+                    let close_rc = d2d_rect(nrc.right - close_w - 6.0 * s, nrc.top + 5.0 * s, nrc.right - 6.0 * s, nrc.bottom - 5.0 * s);
+                    let disc_rc = d2d_rect(close_rc.left - disc_w - 6.0 * s, nrc.top + 4.0 * s, close_rc.left - 6.0 * s, nrc.bottom - 4.0 * s);
+                    draw_text(&rt, &brush, &fonts.body_bold, &nudge_txt, d2d_rect(nrc.left + 24.0 * s, nrc.top, disc_rc.left - 8.0 * s, nrc.bottom), rgba(248, 250, 255, 0.96 * alpha), DWRITE_TEXT_ALIGNMENT_LEADING);
+                    let disc_bg = if ov.hovered == UiHitId::NudgeDisconnect { rgba(255, 69, 58, 0.98 * alpha) } else { rgba(239, 68, 68, 0.88 * alpha) };
                     fill_rrect(&rt, &brush, disc_rc, (nh - 8.0 * s) * 0.5, disc_bg);
-                    draw_text(
-                        &rt,
-                        &brush,
-                        &fonts.sub,
-                        "断开远控",
-                        disc_rc,
-                        rgba(255, 255, 255, 0.98 * alpha),
-                        DWRITE_TEXT_ALIGNMENT_CENTER,
-                    );
+                    draw_text(&rt, &brush, &fonts.sub, "断开远控", disc_rc, rgba(255, 255, 255, 0.98 * alpha), DWRITE_TEXT_ALIGNMENT_CENTER);
                     ov.hit_boxes.push(HitBox { rect: disc_rc, id: UiHitId::NudgeDisconnect });
-
-                    let close_color = if ov.hovered == UiHitId::NudgeDismiss {
-                        rgba(255, 255, 255, 0.95 * alpha)
-                    } else {
-                        rgba(255, 255, 255, 0.65 * alpha)
-                    };
-                    draw_text(
-                        &rt,
-                        &brush,
-                        &fonts.sub,
-                        "×",
-                        close_rc,
-                        close_color,
-                        DWRITE_TEXT_ALIGNMENT_CENTER,
-                    );
+                    let close_color = if ov.hovered == UiHitId::NudgeDismiss { rgba(255, 255, 255, 0.95 * alpha) } else { rgba(255, 255, 255, 0.65 * alpha) };
+                    draw_text(&rt, &brush, &fonts.sub, "×", close_rc, close_color, DWRITE_TEXT_ALIGNMENT_CENTER);
                     ov.hit_boxes.push(HitBox { rect: close_rc, id: UiHitId::NudgeDismiss });
                 }
 
-                // ==================== 3. Three-State Floating Right Sidebar (Slim Rail / Docked Drawer / Hidden Orb) ====================
-                let margin = 12.0 * s;
-                let _ = ov.advance_animations(ui.view_only);
-                let rail_ease = ease_out_cubic(ov.rail_anim);
-                let sb_ease = ease_out_cubic(ov.sidebar_anim);
-                let page_ease = ease_out_cubic(ov.page_anim);
-                let show_slim_rail = !ui.view_only && (!ov.rail_hidden || rail_ease > 0.01);
-                let rail_hovered = ov.hovered;
-                let sidebar_open_now = ov.sidebar_open;
-                let draw_sidebar_now = ov.sidebar_open || sb_ease > 0.01;
-                let rail_w = 48.0 * s;
-
-                if show_slim_rail {
-                    // State 1 & 2: Sleek 48dp Floating Right Slim Rail with smooth slide-in/out from right edge
-                    let rail_pad = 5.0 * s;
-                    let item_h = 44.0 * s;
-                    let item_gap = 2.0 * s;
-                    let div_space = 9.0 * s;
-                    let hide_h = 34.0 * s;
-                    let rail_h = rail_pad * 2.0 + item_h * 4.0 + item_gap * 3.0 + div_space + hide_h;
-                    let rail_slide_x = (1.0 - rail_ease) * (rail_w + margin + 10.0 * s);
-                    let rail_r = cw - margin + rail_slide_x;
-                    let rail_l = rail_r - rail_w;
-                    let rail_t = ((ch - rail_h) * 0.5).max(margin);
-                    let rail_rc = d2d_rect(rail_l, rail_t, rail_r, rail_t + rail_h);
-                    if !ov.rail_hidden {
-                        ov.rail_rect = rail_rc;
-                    }
-
-                    fill_rrect(&rt, &brush, d2d_rect(rail_rc.left - 1.5 * s, rail_rc.top + 2.5 * s, rail_rc.right + 1.5 * s, rail_rc.bottom + 4.0 * s), 15.0 * s, rgba(0, 0, 0, 0.30 * rail_ease));
-                    fill_rrect(&rt, &brush, rail_rc, 14.0 * s, rgba(20, 22, 28, 0.88 * rail_ease));
-                    stroke_rrect(&rt, &brush, rail_rc, 14.0 * s, rgba(255, 255, 255, 0.13 * rail_ease), 0.9 * s);
-
-                    let rail_items = [
-                        (UiHitId::RailToggleDrawer, IconKind::Sliders, "操作", sidebar_open_now),
-                        (UiHitId::ToggleFullscreen, IconKind::Fullscreen, if is_fs { "还原" } else { "全屏" }, is_fs),
-                        (UiHitId::ShowDesktop, IconKind::Displays, "桌面", false),
-                        (UiHitId::ShowAllWindows, IconKind::Grid, "窗口", false),
-                    ];
-                    let mut ry = rail_rc.top + rail_pad;
-                    for (id, ic, lbl, active) in rail_items {
-                        let irc = d2d_rect(rail_rc.left + 4.0 * s, ry, rail_rc.right - 4.0 * s, ry + item_h);
-                        let hov = rail_hovered == id;
-                        if active {
-                            fill_rrect(&rt, &brush, irc, 10.0 * s, if hov { rgba(0, 122, 255, 0.34 * rail_ease) } else { rgba(0, 122, 255, 0.24 * rail_ease) });
-                            stroke_rrect(&rt, &brush, irc, 10.0 * s, rgba(0, 122, 255, 0.60 * rail_ease), 0.9 * s);
-                        } else if hov {
-                            fill_rrect(&rt, &brush, irc, 10.0 * s, rgba(255, 255, 255, 0.10 * rail_ease));
-                        }
-                        let col = if active { rgba(96, 172, 255, rail_ease) } else { rgba(242, 245, 252, 0.94 * rail_ease) };
-                        draw_vector_icon(&factory, &rt, &brush, st_ref, ic, (irc.left + irc.right) * 0.5, irc.top + 15.5 * s, 15.5 * s, col);
-                        draw_text(&rt, &brush, &fonts.tile, lbl, d2d_rect(irc.left, irc.top + 26.5 * s, irc.right, irc.bottom - 2.0 * s), col, DWRITE_TEXT_ALIGNMENT_CENTER);
-                        if !ov.rail_hidden {
-                            ov.hit_boxes.push(HitBox { rect: irc, id });
-                        }
-                        ry += item_h + item_gap;
-                    }
-
-                    // Hairline divider
-                    let div_y = ry - item_gap + div_space * 0.5;
-                    brush.SetColor(&rgba(255, 255, 255, 0.11 * rail_ease));
-                    rt.DrawLine(d2d_pt(rail_rc.left + 10.0 * s, div_y), d2d_pt(rail_rc.right - 10.0 * s, div_y), &brush, 0.8 * s, None);
-
-                    // Bottom compact Hide button -> collapses into draggable circular orb
-                    let hide_top = ry - item_gap + div_space;
-                    let hide_rc = d2d_rect(rail_rc.left + 4.0 * s, hide_top, rail_rc.right - 4.0 * s, hide_top + hide_h);
-                    let hide_hov = rail_hovered == UiHitId::RailHide;
-                    if hide_hov {
-                        fill_rrect(&rt, &brush, hide_rc, 9.0 * s, rgba(255, 255, 255, 0.10 * rail_ease));
-                    }
-                    let hide_col = if hide_hov { rgba(240, 244, 252, 0.96 * rail_ease) } else { rgba(164, 172, 188, 0.90 * rail_ease) };
-                    draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::ChevronRight, (hide_rc.left + hide_rc.right) * 0.5, hide_rc.top + 11.0 * s, 10.5 * s, hide_col);
-                    draw_text(&rt, &brush, &fonts.tile, "隐藏", d2d_rect(hide_rc.left, hide_rc.top + 18.0 * s, hide_rc.right, hide_rc.bottom - 1.0 * s), hide_col, DWRITE_TEXT_ALIGNMENT_CENTER);
-                    if !ov.rail_hidden {
-                        ov.hit_boxes.push(HitBox { rect: hide_rc, id: UiHitId::RailHide });
-                    }
-                }
-
-                // State 3 (Hidden OR Watch-Only Mode): Draggable 40dp Circular Floating Orb (smoothly cross-glides with rail)
-                let orb_vis = 1.0 - rail_ease;
-                if orb_vis > 0.01 && !draw_sidebar_now {
-                    let orb_d = 40.0 * s;
-                    let orb_r = orb_d * 0.5;
-                    let orb_slide = rail_ease * (orb_d + 20.0 * s);
-                    let cx = cw - 14.0 * s - orb_r + orb_slide;
-                    let cy = (ch * ov.fab_y_ratio).clamp(58.0 * s, (ch - 58.0 * s).max(58.0 * s));
-                    let orb_rc = d2d_rect(cx - orb_r, cy - orb_r, cx + orb_r, cy + orb_r);
-                    let hov = ov.hovered == UiHitId::FabToggle || ov.fab_dragging;
-                    brush.SetColor(&if hov { rgba(38, 42, 52, 0.94 * orb_vis) } else { rgba(24, 26, 32, 0.82 * orb_vis) });
-                    rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt(cx, cy), radiusX: orb_r, radiusY: orb_r }, &brush);
-                    brush.SetColor(&if ov.fab_dragging { rgba(0, 122, 255, 0.9 * orb_vis) } else if hov { rgba(255, 255, 255, 0.30 * orb_vis) } else { rgba(255, 255, 255, 0.16 * orb_vis) });
-                    rt.DrawEllipse(&D2D1_ELLIPSE { point: d2d_pt(cx, cy), radiusX: orb_r, radiusY: orb_r }, &brush, if ov.fab_dragging { 1.6 * s } else { 1.0 * s }, None);
-                    draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Sliders, cx, cy, 17.0 * s, rgba(255, 255, 255, 0.94 * orb_vis));
-                    if ov.rail_hidden || ui.view_only {
-                        ov.hit_boxes.push(HitBox { rect: orb_rc, id: UiHitId::FabToggle });
-                    }
-                }
-
+                // ==================== 3. Top-Anchored Spring-Animated Control Popover ====================
                 if draw_sidebar_now {
-                    // Adaptive Floating Right UU Remote / Mobile Drawer with smooth slide-out & clip beside Slim Rail!
-                    let sb_anchor_right = if !ui.view_only && !ov.rail_hidden {
-                        cw - margin - rail_w - 8.0 * s
-                    } else {
-                        cw - margin
-                    };
-                    let sb_w = (304.0 * s).min(((sb_anchor_right - margin).min(cw * 0.44)).max(244.0 * s));
-                    let max_h = (ch - margin * 2.0).max(260.0 * s);
+                    let sb_w = (368.0 * s).min((cw - margin * 2.0).max(280.0 * s));
+                    let top_anchor = topbar_bottom.max(12.0 * s) + 8.0 * s;
+                    let max_h = (ch - top_anchor - margin).max(260.0 * s);
                     let desired_h = match ov.page {
-                        DrawerPage::Main => if ui.view_only { 386.0 * s } else { 592.0 * s },
-                        DrawerPage::Quality => 394.0 * s,
-                        DrawerPage::Screen => 404.0 * s,
-                        DrawerPage::Peripherals => 152.0 * s,
-                        DrawerPage::Security => 380.0 * s,
+                        DrawerPage::Main => if ui.view_only { 386.0 * s } else { 576.0 * s },
+                        DrawerPage::Quality => 436.0 * s,
+                        DrawerPage::Screen => 410.0 * s,
+                        DrawerPage::Peripherals => 232.0 * s,
+                        DrawerPage::Security => 388.0 * s,
                         DrawerPage::PrivacyWallpaper => 560.0 * s,
                         DrawerPage::Tools => 352.0 * s,
-                        DrawerPage::More => 152.0 * s,
+                        DrawerPage::More => 196.0 * s,
                         DrawerPage::SystemActions => 396.0 * s,
                         DrawerPage::Network => 436.0 * s,
                     };
                     let sb_h = desired_h.min(max_h);
-                    let sb_t = ((ch - sb_h) * 0.5).max(margin);
-                    let sb_slide_x = (1.0 - sb_ease) * (sb_w + 20.0 * s);
-                    let sb_right = sb_anchor_right + sb_slide_x;
-                    let sb_rc = d2d_rect(sb_right - sb_w, sb_t, sb_right, sb_t + sb_h);
+                    let sb_l = ((cw - sb_w) * 0.5).max(margin);
+                    let sb_slide_y = (1.0 - sb_ease) * (-16.0 * s);
+                    let sb_t = top_anchor + sb_slide_y;
+                    let sb_rc = d2d_rect(sb_l, sb_t, sb_l + sb_w, sb_t + sb_h);
                     if sidebar_open_now {
-                        ov.sidebar_rect = d2d_rect(sb_anchor_right - sb_w, sb_t, sb_anchor_right, sb_t + sb_h);
+                        ov.sidebar_rect = d2d_rect(sb_l, top_anchor, sb_l + sb_w, top_anchor + sb_h);
                     }
-                    // Clip drawer strictly to the left of the Slim Rail so it glides cleanly out from behind the rail!
-                    let clip_rc = d2d_rect(0.0, 0.0, sb_anchor_right + 3.0 * s, ch);
+                    let clip_rc = d2d_rect(sb_l - 8.0 * s, top_anchor - 4.0 * s, sb_l + sb_w + 8.0 * s, ch);
                     rt.PushAxisAlignedClip(&clip_rc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-                    // Outer shadow glow + sleek dark glass drawer body
-                    fill_rrect(&rt, &brush, d2d_rect(sb_rc.left - 2.0 * s, sb_rc.top + 3.0 * s, sb_rc.right + 2.0 * s, sb_rc.bottom + 5.0 * s), 16.0 * s, rgba(0, 0, 0, 0.34 * sb_ease));
-                    fill_rrect(&rt, &brush, sb_rc, 14.0 * s, rgba(24, 26, 32, 0.95 * sb_ease));
-                    stroke_rrect(&rt, &brush, sb_rc, 14.0 * s, rgba(255, 255, 255, 0.11 * sb_ease), 1.0 * s);
+                    // Outer elevation shadow + crisp dark glass popover card
+                    fill_rrect(&rt, &brush, d2d_rect(sb_rc.left - 3.0 * s, sb_rc.top + 4.0 * s, sb_rc.right + 3.0 * s, sb_rc.bottom + 9.0 * s), 16.0 * s, rgba(0, 0, 0, 0.40 * sb_ease));
+                    fill_rrect(&rt, &brush, sb_rc, 14.0 * s, rgba(20, 23, 31, 0.96 * sb_ease));
+                    stroke_rrect(&rt, &brush, sb_rc, 14.0 * s, rgba(255, 255, 255, 0.13 * sb_ease), 1.0 * s);
 
                     let pad = 12.0 * s;
                     let page_shift = (1.0 - page_ease) * 14.0 * s;
@@ -3745,7 +3964,12 @@ mod win_impl {
                             5 => "4K",
                             _ => "自动",
                         };
-                        let q_val = format!("{} · {} FPS", q_name, ui.target_fps);
+                        let q_fps_txt = if ui.target_fps >= qlink_proto::quality::UNLIMITED_FPS {
+                            "无限制".to_string()
+                        } else {
+                            format!("{} FPS", ui.target_fps)
+                        };
+                        let q_val = format!("{} · {}", q_name, q_fps_txt);
                         let scr_val = format!("{} · {}%", if ui.display_count > 1 { format!("屏{}/{}", ui.active_display + 1, ui.display_count) } else { "主屏".into() }, ui.scale_pct.max(50));
                         let periph_val = if ui.mic_active { "麦克风开" } else { "外设" };
                         let sec_val = if ui.privacy_active { "防窥已开" } else { "安全" };
@@ -3878,28 +4102,34 @@ mod win_impl {
                                 let seg_h = 34.0 * s;
                                 fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + seg_h), 10.0 * s, card_bg);
                                 let fps_opts = [
-                                    (UiHitId::Fps30, "30帧", 30u32),
-                                    (UiHitId::Fps60, "60帧", 60u32),
-                                    (UiHitId::Fps120, "120帧", 120u32),
-                                    (UiHitId::Fps144, "144帧", 144u32),
+                                    (UiHitId::Fps30, "30", 30u32),
+                                    (UiHitId::Fps60, "60", 60u32),
+                                    (UiHitId::Fps90, "90", 90u32),
+                                    (UiHitId::Fps120, "120", 120u32),
+                                    (UiHitId::Fps144, "144", 144u32),
+                                    (UiHitId::FpsUnlimited, "无限制", qlink_proto::quality::UNLIMITED_FPS),
                                 ];
-                                let fw_seg = (in_w - 6.0 * s) / 4.0;
+                                let fw_seg = (in_w - 6.0 * s) / fps_opts.len() as f32;
                                 for (i, (id, lbl, val)) in fps_opts.iter().enumerate() {
                                     let x0 = in_l + 3.0 * s + i as f32 * fw_seg;
                                     let frc = d2d_rect(x0, y + 3.0 * s, x0 + fw_seg, y + seg_h - 3.0 * s);
-                                    let sel = ui.target_fps == *val;
+                                    let sel = if *val >= qlink_proto::quality::UNLIMITED_FPS {
+                                        ui.target_fps >= qlink_proto::quality::UNLIMITED_FPS
+                                    } else {
+                                        ui.target_fps == *val
+                                    };
                                     if sel {
                                         fill_rrect(&rt, &brush, frc, 8.0 * s, accent);
                                     } else if hovered_now == *id {
                                         fill_rrect(&rt, &brush, frc, 8.0 * s, card_hov);
                                     }
-                                    draw_text(&rt, &brush, if sel { &fonts.body_bold } else { &fonts.body }, lbl, frc, if sel { rgba(255, 255, 255, 1.0) } else { txt_pri }, DWRITE_TEXT_ALIGNMENT_CENTER);
+                                    draw_text(&rt, &brush, if sel { &fonts.body_bold } else { &fonts.sub }, lbl, frc, if sel { rgba(255, 255, 255, 1.0) } else { txt_pri }, DWRITE_TEXT_ALIGNMENT_CENTER);
                                     push_hit(frc, *id);
                                 }
                                 y += seg_h + 10.0 * s;
 
-                                // Quality Preset Segmented Bar (6-slot: 自动 / 流畅 / 高清 / 超清 / 原画 / 4K)
-                                let q_seg_h = 44.0 * s;
+                                // Quality Preset Segmented Bar (6 wide slots inside 368px popover: 自动 / 流畅 / 高清 / 超清 / 原画 / 4K)
+                                let q_seg_h = 46.0 * s;
                                 fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + q_seg_h), 10.0 * s, card_bg);
                                 let q_opts = [
                                     (UiHitId::QualityAuto, "自动", "智能", 0u8),
@@ -3907,7 +4137,7 @@ mod win_impl {
                                     (UiHitId::QualityHd, "高清", "12M", 2u8),
                                     (UiHitId::QualityUhd, "超清", "22M", 3u8),
                                     (UiHitId::QualityOriginal, "原画", "35M", 4u8),
-                                    (UiHitId::Quality4k, "4K", "45M", 5u8),
+                                    (UiHitId::Quality4k, "4K", "55M", 5u8),
                                 ];
                                 let qw_seg = (in_w - 6.0 * s) / q_opts.len() as f32;
                                 for (i, (id, lbl, sub, idx)) in q_opts.iter().enumerate() {
@@ -3919,17 +4149,18 @@ mod win_impl {
                                     } else if hovered_now == *id {
                                         fill_rrect(&rt, &brush, qrc, 8.0 * s, card_hov);
                                     }
-                                    draw_text(&rt, &brush, if sel { &fonts.body_bold } else { &fonts.body }, lbl, d2d_rect(qrc.left, qrc.top + 3.0 * s, qrc.right, qrc.top + 22.0 * s), if sel { rgba(255, 255, 255, 1.0) } else { txt_pri }, DWRITE_TEXT_ALIGNMENT_CENTER);
-                                    draw_text(&rt, &brush, &fonts.tile, sub, d2d_rect(qrc.left, qrc.top + 21.0 * s, qrc.right, qrc.bottom - 2.0 * s), if sel { rgba(235, 245, 255, 0.90) } else { txt_sec }, DWRITE_TEXT_ALIGNMENT_CENTER);
+                                    draw_text(&rt, &brush, if sel { &fonts.body_bold } else { &fonts.body }, lbl, d2d_rect(qrc.left, qrc.top + 4.0 * s, qrc.right, qrc.top + 23.0 * s), if sel { rgba(255, 255, 255, 1.0) } else { txt_pri }, DWRITE_TEXT_ALIGNMENT_CENTER);
+                                    draw_text(&rt, &brush, &fonts.tile, sub, d2d_rect(qrc.left, qrc.top + 22.0 * s, qrc.right, qrc.bottom - 2.0 * s), if sel { rgba(235, 245, 255, 0.90) } else { txt_sec }, DWRITE_TEXT_ALIGNMENT_CENTER);
                                     push_hit(qrc, *id);
                                 }
                                 y += q_seg_h + 6.0 * s;
 
                                 let est_mb_min: u32 = match ui.quality_idx {
                                     1 => 38,
-                                    2 => 120,
-                                    3 => 240,
-                                    4 => 338,
+                                    2 => 90,
+                                    3 => 165,
+                                    4 => 263,
+                                    5 => 412,
                                     _ => 95,
                                 };
                                 draw_text(&rt, &brush, &fonts.sub, &format!("使用流量时，预估消耗：{} MB/分钟", est_mb_min), d2d_rect(in_l + 4.0 * s, y, in_r, y + 18.0 * s), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -4883,6 +5114,15 @@ mod win_impl {
                         ov.mouse_y = y;
                         ov.mouse_in_client = true;
 
+                        // Auto-reveal unpinned UU-style Top Bar when cursor approaches top edge or hovers bar!
+                        if !ov.topbar_pinned && (y <= 14.0 || pt_in_d2d(ov.topbar_rect, x, y)) {
+                            let was_hidden = Instant::now() >= ov.topbar_hover_until;
+                            ov.topbar_hover_until = Instant::now() + Duration::from_millis(1600);
+                            if was_hidden {
+                                ov.last_anim_tick = Instant::now();
+                                need_repaint = true;
+                            }
+                        }
                         if ov.fab_dragging {
                             let dy = y - ov.fab_press_pt.1;
                             if dy.abs() > 4.0 || (x - ov.fab_press_pt.0).abs() > 4.0 {
@@ -4907,7 +5147,7 @@ mod win_impl {
                             }
                             if hit != UiHitId::None
                                 || (ov.sidebar_open && pt_in_d2d(ov.sidebar_rect, x, y))
-                                || (!ov.rail_hidden && pt_in_d2d(ov.rail_rect, x, y))
+                                || pt_in_d2d(ov.topbar_rect, x, y)
                             {
                                 handled_by_ui = true;
                             }
@@ -5005,7 +5245,7 @@ mod win_impl {
                         }
                         if ov.sidebar_open
                             && !pt_in_d2d(ov.sidebar_rect, x, y)
-                            && !(!ov.rail_hidden && pt_in_d2d(ov.rail_rect, x, y))
+                            && !pt_in_d2d(ov.topbar_rect, x, y)
                             && hit == UiHitId::None
                         {
                             ov.sidebar_open = false;

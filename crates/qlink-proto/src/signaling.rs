@@ -75,6 +75,16 @@ pub struct RelayGrant {
     pub session_token: Vec<u8>,
     #[prost(uint64, tag = "4")]
     pub expires_at_unix: u64,
+    /// When true, pure video Relay (`0x03`) is disabled by Hub policy, but low-bandwidth
+    /// BGP Assist (`0x06`, <=512 kbps) + QAD (`0x05`) remain enabled on `relay_udp_addr`.
+    #[prost(bool, tag = "5")]
+    #[serde(default)]
+    pub assist_only: bool,
+    /// Optional secondary STUN endpoint on the Hub (e.g. port 3480 or secondary EIP) for
+    /// fast <25ms port-dependent Symmetric NAT stride detection without third-party STUN wait.
+    #[prost(string, tag = "6")]
+    #[serde(default)]
+    pub stun_secondary_addr: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -106,6 +116,9 @@ pub struct RegisterAck {
     pub heartbeat_interval_sec: u32,
     #[prost(string, tag = "4")]
     pub stun_addr: String,
+    /// Optional secondary Hub STUN endpoint (`3480/udp` or secondary EIP).
+    #[prost(string, tag = "5")]
+    pub stun_secondary_addr: String,
 }
 
 #[derive(Clone, PartialEq, Message)]

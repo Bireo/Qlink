@@ -428,7 +428,10 @@ pub fn rank_stun_servers(servers: &[SocketAddr]) -> Vec<SocketAddr> {
                 };
                 (idx, srv, decayed, s.ewma_rtt_ms)
             } else {
-                (idx, srv, 0, 120.0)
+                // P4: Give Hub-provided primary/secondary STUN nodes (idx 0..=1) an optimistic 25ms
+                // prior so self-hosted Aliyun dual-STUN always leads Round 0 ahead of cold public STUNs.
+                let prior_ms = if idx < 2 { 25.0 } else { 120.0 };
+                (idx, srv, 0, prior_ms)
             }
         })
         .collect();
@@ -462,14 +465,35 @@ fn store_stun_pool(extra_hosts: &[&str], addrs: &[SocketAddr], now: Instant) {
 }
 
 /// Resolves multiple STUN endpoints concurrently (filtering out VPN Fake-IPs).
+/// P4: Automatically appends Hub's secondary STUN port (`3478` -> `3480`) when `primary` is a
+/// non-loopback self-hosted Hub STUN address on port `3478`, enabling `<25ms` dual-port
+/// Symmetric NAT stride detection on Aliyun BGP without waiting for third-party STUNs.
 pub async fn resolve_stun_pool(
     primary: Option<SocketAddr>,
     extra_hosts: &[&str],
 ) -> Vec<SocketAddr> {
+    let derived_secondary = primary.and_then(|p| {
+        if !p.ip().is_loopback() && p.port() == 3478 {
+            Some(SocketAddr::new(p.ip(), 3480))
+        } else {
+            None
+        }
+    });
+    resolve_stun_pool_pair(primary, derived_secondary, extra_hosts).await
+}
+
+/// Resolves Hub primary + optional secondary STUN endpoints ahead of public fallback STUNs.
+pub async fn resolve_stun_pool_pair(
+    primary: Option<SocketAddr>,
+    secondary: Option<SocketAddr>,
+    extra_hosts: &[&str],
+) -> Vec<SocketAddr> {
     let mut out = Vec::new();
-    if let Some(p) = primary {
-        if !is_vpn_fake_ip(&p) {
-            out.push(p);
+    for opt in [primary, secondary] {
+        if let Some(p) = opt {
+            if !is_vpn_fake_ip(&p) && !out.contains(&p) {
+                out.push(p);
+            }
         }
     }
     let resolved = match cached_stun_pool(extra_hosts, Instant::now()) {
@@ -519,8 +543,47 @@ async fn resolve_stun_hosts(extra_hosts: &[&str]) -> Vec<SocketAddr> {
     out
 }
 
-/// Classifies local IPv4 NAT behavior by comparing mapped addresses across distinct STUN servers.
+/// Classifies local IPv4 NAT behavior by comparing mapped addresses across distinct STUN endpoints.
 pub fn classify_nat_type(local_ips: &[IpAddr], observations: &[StunObservation]) -> NatType {
+    // P4 fast-path: If two distinct ports on the SAME STUN server IP (e.g. Hub 3478 & 3480)
+    // observed DIFFERENT external mappings, the NAT is definitively port-dependent Symmetric!
+    // Compute exact stride immediately in <25ms without waiting on third-party STUNs.
+    let mut by_ip_endpoints: HashMap<IpAddr, Vec<(u16, SocketAddr)>> = HashMap::new();
+    for obs in observations {
+        if !obs.mapped.is_ipv4() {
+            continue;
+        }
+        let entry = by_ip_endpoints.entry(obs.server.ip()).or_default();
+        if !entry.iter().any(|(p, _)| *p == obs.server.port()) {
+            entry.push((obs.server.port(), obs.mapped));
+        }
+    }
+    for (_srv_ip, eps) in &by_ip_endpoints {
+        if eps.len() >= 2 {
+            let first = eps[0].1;
+            if eps.iter().any(|(_, m)| *m != first) {
+                let same_pub_ip = eps.iter().all(|(_, m)| m.ip() == first.ip());
+                if same_pub_ip {
+                    let mut ports: Vec<u16> = eps.iter().map(|(_, m)| m.port()).collect();
+                    ports.sort_unstable();
+                    ports.dedup();
+                    if ports.len() >= 2 {
+                        let diffs: Vec<i32> = ports
+                            .windows(2)
+                            .map(|w| w[1] as i32 - w[0] as i32)
+                            .collect();
+                        if diffs.iter().all(|&d| (1..=64).contains(&d)) {
+                            return NatType::Symmetric {
+                                stride: diffs.into_iter().min(),
+                            };
+                        }
+                    }
+                }
+                return NatType::Symmetric { stride: None };
+            }
+        }
+    }
+
     // Keep one observation per distinct STUN server IP (IPv4 only for IPv4 NAT classification)
     let mut by_server_ip: Vec<(IpAddr, SocketAddr)> = Vec::new();
     for obs in observations {
@@ -619,6 +682,7 @@ pub async fn stun_discover_detailed(
     let mut found: Vec<SocketAddr> = Vec::new();
     let mut observations: Vec<StunObservation> = Vec::new();
     let mut replied_v4_servers: HashSet<IpAddr> = HashSet::new();
+    let mut replied_v4_endpoints: HashSet<SocketAddr> = HashSet::new();
     let mut first_v4_at: Option<tokio::time::Instant> = None;
     let mut enough_v4_at: Option<tokio::time::Instant> = None;
 
@@ -646,7 +710,7 @@ pub async fn stun_discover_detailed(
                         if rounds == 0 && idx >= 4 {
                             continue;
                         }
-                        if replied_v4_servers.contains(&srv.ip()) {
+                        if replied_v4_endpoints.contains(srv) {
                             continue;
                         }
                         let req = stun::build_binding_request(*tx);
@@ -672,6 +736,9 @@ pub async fn stun_discover_detailed(
                                 mapped,
                                 rtt_ms,
                             });
+                        }
+                        if mapped.is_ipv4() {
+                            replied_v4_endpoints.insert(*srv);
                         }
                         if mapped.is_ipv4() {
                             replied_v4_servers.insert(srv.ip());
@@ -806,6 +873,7 @@ pub fn spawn_trickle_gatherer(
             let mut emitted: HashSet<SocketAddr> = HashSet::new();
             let mut observations: Vec<StunObservation> = Vec::new();
             let mut replied_v4: HashSet<IpAddr> = HashSet::new();
+            let mut replied_v4_endpoints: HashSet<SocketAddr> = HashSet::new();
             let mut first_v4_at: Option<tokio::time::Instant> = None;
             let mut enough_v4_at: Option<tokio::time::Instant> = None;
             let hard_deadline = tokio::time::Instant::now() + Duration::from_millis(950);
@@ -828,7 +896,7 @@ pub fn spawn_trickle_gatherer(
                                 if rounds == 0 && idx >= 4 {
                                     continue;
                                 }
-                                if replied_v4.contains(&srv.ip()) {
+                                if replied_v4_endpoints.contains(srv) {
                                     continue;
                                 }
                                 let req = stun::build_binding_request(*tid);
@@ -865,11 +933,17 @@ pub fn spawn_trickle_gatherer(
                             }).await;
                         }
                         if mapped.is_ipv4() {
+                            replied_v4_endpoints.insert(*srv);
                             replied_v4.insert(srv.ip());
                             if first_v4_at.is_none() {
                                 first_v4_at = Some(tokio::time::Instant::now());
                             }
-                            if replied_v4.len() >= want_v4 && enough_v4_at.is_none() {
+                            // Early finish if dual-port same-IP already proved Symmetric NAT!
+                            let fast_sym = matches!(
+                                classify_nat_type(&local_ips, &observations),
+                                NatType::Symmetric { .. }
+                            );
+                            if (replied_v4.len() >= want_v4 || fast_sym) && enough_v4_at.is_none() {
                                 enough_v4_at = Some(tokio::time::Instant::now());
                             }
                         }
@@ -1366,7 +1440,7 @@ pub async fn race_free_first_with_trickle(
     p2p_grace: Duration,
     local_nat_hint: Arc<std::sync::atomic::AtomicU32>,
 ) -> Result<WonPath> {
-    if force_relay && !allow_pure_relay {
+    if force_relay && (!allow_pure_relay || relay_grant.is_some_and(|g| g.assist_only)) {
         return Err(anyhow!("中转服务维护中，暂不可用"));
     }
     let read_local_nat = || NatType::from_hint(local_nat_hint.load(std::sync::atomic::Ordering::Relaxed));
@@ -1382,7 +1456,9 @@ pub async fn race_free_first_with_trickle(
     let local_no_v6 = !nic::local_has_public_v6();
 
     if !force_relay {
-        if relay_assist && allow_pure_relay {
+        // Pre-warm Hub UDP relay registration (QAD `0x05` + `0x06` BGP Assist readiness) even if
+        // `assist_only = true`, because 17-byte registration is free and wakes observed-address QAD.
+        if relay_assist {
             if let Some(grant) = relay_grant {
                 if let (Some(server_addr), Ok(token)) = (
                     resolve_relay_addr(&grant.relay_udp_addr).await,
@@ -1394,7 +1470,8 @@ pub async fn race_free_first_with_trickle(
                     }
                     tracing::info!(
                         relay = %server_addr,
-                        "Relay-Assisted P2P enabled: pre-warmed relay channel and accelerating P2P hole-punching"
+                        assist_only = grant.assist_only,
+                        "Relay-Assisted P2P enabled: pre-warmed relay/QAD channel and accelerating P2P hole-punching"
                     );
                 }
             }
@@ -1969,9 +2046,9 @@ pub async fn race_free_first_with_trickle(
     }
 
     // Tier 3B: Dedicated UDP Backup Relay (self-hosted Aliyun qlink-hub)
-    // Resolve hostnames via DNS and gracefully fall through to Tier 3B WS Relay if UDP Relay
-    // address is empty/unresolvable or token is invalid (never hard-fail when WS Relay is armed!).
-    if let Some(grant) = relay_grant {
+    // Skip pure video relay when `grant.assist_only == true` (Hub disabled pure relay while keeping
+    // `0x06` BGP Assist active).
+    if let Some(grant) = relay_grant.filter(|g| allow_pure_relay && !g.assist_only) {
         let resolved_addr = resolve_relay_addr(&grant.relay_udp_addr).await;
         let token_res = <[u8; 16]>::try_from(grant.session_token.as_slice());
         match (resolved_addr, token_res) {
@@ -2355,6 +2432,7 @@ mod tests {
             relay_tls_addr: String::new(),
             session_token: vec![0x11; 16],
             expires_at_unix: 0,
+            ..Default::default()
         };
         let won = race_free_first_with_assist(
             &mux_handle,
@@ -2401,6 +2479,7 @@ mod tests {
             relay_tls_addr: String::new(),
             session_token: vec![0x22; 16],
             expires_at_unix: 0,
+            ..Default::default()
         };
         // Feed REAL unreachable P2P candidate so `relay_assist` genuinely attempts hole-punching
         // across the grace window before falling back cleanly to pure Relay!
@@ -2461,6 +2540,7 @@ mod tests {
             relay_tls_addr: String::new(),
             session_token: vec![0x33; 16],
             expires_at_unix: 0,
+            ..Default::default()
         };
         let won = race_free_first_with_assist(
             &mux_handle,
@@ -2631,6 +2711,27 @@ mod tests {
         assert_eq!(
             classify_route(CandidateKind::PublicV6, link_local_v6),
             RouteKind::LanDirect
+        );
+    }
+
+    #[test]
+    fn dual_port_same_ip_stun_detects_symmetric_nat_stride_immediately() {
+        let local_ips = vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50))];
+        let obs = vec![
+            StunObservation {
+                server: "8.156.41.13:3478".parse().unwrap(),
+                mapped: "120.230.10.5:41000".parse().unwrap(),
+                rtt_ms: 18.0,
+            },
+            StunObservation {
+                server: "8.156.41.13:3480".parse().unwrap(),
+                mapped: "120.230.10.5:41002".parse().unwrap(),
+                rtt_ms: 19.0,
+            },
+        ];
+        assert_eq!(
+            classify_nat_type(&local_ips, &obs),
+            NatType::Symmetric { stride: Some(2) }
         );
     }
 }

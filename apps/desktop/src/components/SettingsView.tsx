@@ -127,15 +127,17 @@ const QUALITY_INTENTS = [
   { id: "power_save", label: "省电模式", sub: "低功耗" },
 ] as const;
 
-// Aligned 1:1 with iOS/Android mobile presets & Host QP/4K thresholds (18M UHD QP10, 28M Original 4K/QP8)
+// Aligned 1:1 with PC Viewer Top Bar & Host QP/4K thresholds (12M HD, 22M UHD QP9, 35M Original QP6, 55M 4K QP4)
 const QUALITY_PRESETS = [
   { id: "auto", label: "自动", sub: "智能", autoQuality: true, bitrateKbps: 12000 },
   { id: "hd", label: "高清", sub: "12M", autoQuality: false, bitrateKbps: 12000 },
   { id: "uhd", label: "超清", sub: "22M", autoQuality: false, bitrateKbps: 22000 },
   { id: "original", label: "原画", sub: "35M", autoQuality: false, bitrateKbps: 35000 },
+  { id: "4k", label: "4K", sub: "55M", autoQuality: false, bitrateKbps: 55000 },
 ] as const;
 
-const FPS_OPTIONS = [30, 60, 90, 120, 144] as const;
+// 0 represents PC-to-PC Unlimited FPS (bypasses capture rate-limiter & VSync for native 165/240/360Hz+)
+const FPS_OPTIONS = [30, 60, 90, 120, 144, 0] as const;
 
 const MAC_KEY_OPTIONS: { value: MacModifierTarget; label: string }[] = [
   { value: "command", label: "⌘ Command" },
@@ -2698,7 +2700,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div className="set-item-left">
                   <div className="set-meta">
                     <div className="set-title">帧率上限</div>
-                    <div className="set-sub">与画质档位完全独立，支持自由组合</div>
+                    <div className="set-sub">与画质档位完全独立；电脑端支持「无限制」释放显示器原生满帧</div>
                   </div>
                 </div>
                 <div className="inline-row" style={{ gap: 6 }}>
@@ -2708,7 +2710,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       className={`chip-btn ${prefs.fps === f ? "active" : ""}`}
                       onClick={() => void onUpdatePrefs({ fps: f }, true)}
                     >
-                      {f} FPS
+                      {f === 0 ? "无限制" : `${f} FPS`}
                     </button>
                   ))}
                 </div>
@@ -2735,13 +2737,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     )
                   }
                 >
-                  <option value={4000}>4 Mbps</option>
-                  <option value={8000}>8 Mbps (高清)</option>
-                  <option value={10000}>10 Mbps</option>
-                  <option value={14000}>14 Mbps (超清)</option>
-                  <option value={20000}>20 Mbps</option>
-                  <option value={30000}>30 Mbps (原画)</option>
-                  <option value={50000}>50 Mbps (蓝光无损)</option>
+                  <option value={5000}>5 Mbps (流畅)</option>
+                  <option value={12000}>12 Mbps (高清)</option>
+                  <option value={22000}>22 Mbps (超清)</option>
+                  <option value={35000}>35 Mbps (原画)</option>
+                  <option value={55000}>55 Mbps (4K 超原画)</option>
+                  <option value={80000}>80 Mbps (极客无损)</option>
+                  <option value={100000}>100 Mbps (局域网满血)</option>
                 </select>
               </div>
 

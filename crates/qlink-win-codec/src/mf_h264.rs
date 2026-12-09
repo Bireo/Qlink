@@ -479,7 +479,7 @@ impl MfH264Encoder {
         ensure_mf_started()?;
         let (w, h) = align_even(width, height);
         let fps = fps.clamp(5, 144);
-        let bitrate_bps = bitrate_kbps.clamp(400, 50_000) * 1000;
+        let bitrate_bps = bitrate_kbps.clamp(400, 100_000) * 1000;
         let shared_vendor = shared_d3d11.and_then(device_vendor_tag);
         let out_subtype = codec.mf_subtype();
 
@@ -663,8 +663,8 @@ impl MfH264Encoder {
         // while strictly enforcing `B_PICTURE_COUNT = 0` + `AV_LOW_LATENCY_MODE = true` so iOS VideoToolbox,
         // Android MediaCodec, and Windows DXVA all decode with 0-frame reorder delay!
         let gop_size = (fps * 4).clamp(120, 300);
-        let max_bitrate_bps = ((bitrate_bps as u64) * 5 / 4).min(55_000_000) as u32;
-        let vbv_bytes = (bitrate_bps / 4).clamp(128_000, 4_000_000);
+        let max_bitrate_bps = ((bitrate_bps as u64) * 5 / 4).min(110_000_000) as u32;
+        let vbv_bytes = (bitrate_bps / 4).clamp(128_000, 8_000_000);
         if let Ok(attrs) = mft.GetAttributes() {
             let _ = attrs.SetUINT32(&CODECAPI_AV_LOW_LATENCY_MODE, 1);
         }
@@ -842,9 +842,9 @@ impl MfH264Encoder {
     /// Returns `true` if the MFT accepted the live mean-bitrate update, or `false` if the driver
     /// rejected/ignored runtime `ICodecAPI` updates (caller may smoothly rebuild the encoder).
     pub fn set_bitrate_kbps(&self, bitrate_kbps: u32) -> bool {
-        let bps = bitrate_kbps.clamp(400, 50_000) * 1000;
-        let max_bps = ((bps as u64) * 5 / 4).min(55_000_000) as u32;
-        let vbv_bytes = (bps / 4).clamp(128_000, 4_000_000);
+        let bps = bitrate_kbps.clamp(400, 100_000) * 1000;
+        let max_bps = ((bps as u64) * 5 / 4).min(110_000_000) as u32;
+        let vbv_bytes = (bps / 4).clamp(128_000, 8_000_000);
         let accepted = try_set_codec_u32(&self.mft, &CODECAPI_AV_ENC_COMMON_MEAN_BITRATE, bps);
         let _ = try_set_codec_u32(&self.mft, &CODECAPI_AV_ENC_COMMON_MAX_BITRATE, max_bps);
         let _ = try_set_codec_u32(&self.mft, &CODECAPI_AV_ENC_COMMON_BUFFER_SIZE, vbv_bytes);

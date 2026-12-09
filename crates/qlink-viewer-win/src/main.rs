@@ -372,9 +372,10 @@ async fn main() -> Result<()> {
     let av_clock_origin = std::sync::Arc::new(qlink_media::av_sync::SessionClock::new());
     let is_lan_route_live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    // Session-scoped Relay-Assisted P2P flag: starts false (always auto-resets on exit),
-    // toggled live in Quality drawer. CLI `--force-relay` stays pure-relay unless toggled in UI.
-    let mut relay_assist_session = false;
+    // P4 Smart Relay-Assisted P2P default: enabled when not `--force-relay`.
+    // Costs 0 bytes on Aliyun when LAN/IPv6/Cone wins direct, while enabling <320ms Aliyun UDP
+    // warm-start + 1.0-2.5s P2P promotion on hard Symmetric NAT / 4G-5G hotspot links.
+    let mut relay_assist_session = !args.force_relay;
     let mut cli_force_relay_active = args.force_relay;
     let mut reconnect_attempts: u32 = 0;
 
@@ -393,8 +394,8 @@ async fn main() -> Result<()> {
             .to_string();
     let mut host_muted_active = args.mute_host;
     let mut lock_on_disconnect = false;
-    let init_fps = args.fps.clamp(15, 144);
-    let init_bitrate = args.bitrate_kbps.clamp(1000, 50_000);
+    let init_fps = qlink_proto::quality::normalize_target_fps(args.fps);
+    let init_bitrate = args.bitrate_kbps.clamp(1000, qlink_proto::quality::MAX_BITRATE_KBPS);
     let init_auto = !args.no_auto_quality;
     let mut quality_idx = if init_auto {
         0u8
@@ -404,7 +405,7 @@ async fn main() -> Result<()> {
         2u8
     } else if init_bitrate <= 27_000 {
         3u8
-    } else if init_bitrate <= 40_000 {
+    } else if init_bitrate <= 42_000 {
         4u8
     } else {
         5u8
@@ -876,7 +877,8 @@ async fn main() -> Result<()> {
                             let est_audio_us = a_pts.saturating_add(now_wall.saturating_sub(a_wall).min(80_000));
                             match qlink_media::av_sync::evaluate_av_sync(last_video_pts_us, est_audio_us) {
                                 qlink_media::av_sync::AvSyncAction::HoldVideoMs(hold_ms) => {
-                                    let clamped_ms = hold_ms.min(16);
+                                    // Keep P2P interactive mouse/gaming snappy: cap hold at 8ms instead of 16ms.
+                                    let clamped_ms = hold_ms.min(8);
                                     if clamped_ms >= 2 {
                                         std::thread::sleep(Duration::from_millis(u64::from(clamped_ms)));
                                     }
@@ -995,6 +997,11 @@ async fn main() -> Result<()> {
     if let Some(ref w) = gui {
         w.set_latency_tracker(session_latency.clone());
         w.set_connection_status("正在加载桌面画面...");
+        // Auto-enable zero-VSync direct tearing flip on LAN or Unlimited FPS to hit single-digit ms
+        // glass-to-glass latency (eliminates 4-16ms VBlank wait; user can still re-enable VSync anytime).
+        if session.path.route.is_lan() || target_fps_sel >= qlink_proto::quality::UNLIMITED_FPS {
+            w.set_vsync(false);
+        }
     }
     // Phase 1.1 + 1.2 + 1.4 + 3A.2 + 3B: Advertise v2.2 capabilities, probed HW codecs (AV1 -> HEVC -> H.264),
     // and strictly verified DXVA HEVC 4:4:4 hardware decode gate (R13) in `Hello`!
@@ -1019,7 +1026,7 @@ async fn main() -> Result<()> {
             platform: "windows".into(),
             codecs: advertised_codecs,
             supports_444: hevc_444_hw_decode,
-            max_fps: 144,
+            max_fps: 240,
             max_width: 3840,
             max_height: 2160,
             protocol_version: 2,
@@ -1536,7 +1543,7 @@ async fn main() -> Result<()> {
             2 => (0, 12_000),
             3 => (0, 22_000),
             4 => (0, init_bitrate.max(35_000)),
-            5 => (0, 45_000),
+            5 => (0, init_bitrate.max(55_000)),
             _ => (1, init_bitrate),
         };
         let sc = scale_pct.clamp(50, 100);
@@ -1995,6 +2002,16 @@ async fn main() -> Result<()> {
                             arg: next.to_string(),
                         })).await;
                     }
+                    ViewerShortcutAction::SwitchDisplay(idx) => {
+                        let cnt = host_display_count.max(1);
+                        let target_disp = idx.min(cnt - 1);
+                        host_active_display = target_disp;
+                        let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
+                            action: HostActionKind::SwitchDisplay as i32,
+                            enabled: true,
+                            arg: target_disp.to_string(),
+                        })).await;
+                    }
                     ViewerShortcutAction::CreateVirtualDisplayExtend
                     | ViewerShortcutAction::CreateVirtualDisplaySolo => {
                         let is_solo = matches!(act, ViewerShortcutAction::CreateVirtualDisplaySolo);
@@ -2007,7 +2024,11 @@ async fn main() -> Result<()> {
                         };
                         #[cfg(not(windows))]
                         let (req_w, req_h) = (1920u32, 1080u32);
-                        let req_fps = target_fps_sel.clamp(30, 144);
+                        let req_fps = if target_fps_sel >= qlink_proto::quality::UNLIMITED_FPS {
+                            144
+                        } else {
+                            target_fps_sel.clamp(30, 240)
+                        };
                         let payload = serde_json::json!({
                             "width": req_w,
                             "height": req_h,
@@ -2023,14 +2044,6 @@ async fn main() -> Result<()> {
                             enabled: true,
                             arg: payload,
                         })).await;
-                        #[cfg(windows)]
-                        if let Some(ref w) = gui {
-                            w.show_nudge_pill(if is_solo {
-                                format!("正在开启独占虚拟超级屏 ({req_w}×{req_h}@{req_fps}Hz)，远端实体屏将熄灭")
-                            } else {
-                                format!("正在创建扩展虚拟超级屏 ({req_w}×{req_h}@{req_fps}Hz)")
-                            });
-                        }
                     }
                     ViewerShortcutAction::DestroyVirtualDisplay => {
                         let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
@@ -2038,10 +2051,6 @@ async fn main() -> Result<()> {
                             enabled: false,
                             arg: "all".to_string(),
                         })).await;
-                        #[cfg(windows)]
-                        if let Some(ref w) = gui {
-                            w.show_nudge_pill("已请求关闭虚拟超级屏并恢复远端实体显示器".to_string());
-                        }
                     }
                     ViewerShortcutAction::TogglePrivacyScreen => {
                         host_privacy_active = !host_privacy_active;
@@ -2073,14 +2082,6 @@ async fn main() -> Result<()> {
                             enabled: true,
                             arg: host_privacy_wallpaper.clone(),
                         })).await;
-                        #[cfg(windows)]
-                        if let Some(ref w) = gui {
-                            let label = qlink_advanced::privacy_wallpapers::wallpaper_meta(
-                                &host_privacy_wallpaper,
-                            )
-                            .label;
-                            w.show_nudge_pill(format!("隐私屏保已切换为「{label}」"));
-                        }
                     }
                     ViewerShortcutAction::SendCad => {
                         if !live_view_only {
@@ -2133,13 +2134,13 @@ async fn main() -> Result<()> {
                     | ViewerShortcutAction::SetQualityUhd
                     | ViewerShortcutAction::SetQualityOriginal
                     | ViewerShortcutAction::SetQuality4k => {
-                        let (idx, default_scale, label) = match act {
-                            ViewerShortcutAction::SetQualityAuto => (0, 100, "自动"),
-                            ViewerShortcutAction::SetQualitySmooth => (1, 75, "流畅 5M"),
-                            ViewerShortcutAction::SetQualityHd => (2, 100, "高清 12M"),
-                            ViewerShortcutAction::SetQualityUhd => (3, 100, "超清 22M"),
-                            ViewerShortcutAction::SetQualityOriginal => (4, 100, "原画 35M"),
-                            _ => (5, 100, "4K 45M"),
+                        let (idx, default_scale) = match act {
+                            ViewerShortcutAction::SetQualityAuto => (0, 100),
+                            ViewerShortcutAction::SetQualitySmooth => (1, 75),
+                            ViewerShortcutAction::SetQualityHd => (2, 100),
+                            ViewerShortcutAction::SetQualityUhd => (3, 100),
+                            ViewerShortcutAction::SetQualityOriginal => (4, 100),
+                            _ => (5, 100),
                         };
                         quality_idx = idx;
                         scale_pct_sel = default_scale;
@@ -2153,23 +2154,27 @@ async fn main() -> Result<()> {
                             cli_intent_mode,
                         )
                         .await;
-                        #[cfg(windows)]
-                        if let Some(ref w) = gui {
-                            w.show_nudge_pill(format!("画质已切换: {} · {} FPS", label, target_fps_sel));
-                        }
                     }
                     ViewerShortcutAction::SetFps30
                     | ViewerShortcutAction::SetFps60
                     | ViewerShortcutAction::SetFps90
                     | ViewerShortcutAction::SetFps120
-                    | ViewerShortcutAction::SetFps144 => {
+                    | ViewerShortcutAction::SetFps144
+                    | ViewerShortcutAction::SetFpsUnlimited => {
                         target_fps_sel = match act {
                             ViewerShortcutAction::SetFps30 => 30,
                             ViewerShortcutAction::SetFps90 => 90,
                             ViewerShortcutAction::SetFps120 => 120,
                             ViewerShortcutAction::SetFps144 => 144,
+                            ViewerShortcutAction::SetFpsUnlimited => qlink_proto::quality::UNLIMITED_FPS,
                             _ => 60,
                         };
+                        #[cfg(windows)]
+                        if target_fps_sel >= qlink_proto::quality::UNLIMITED_FPS {
+                            if let Some(ref w) = gui {
+                                w.set_vsync(false);
+                            }
+                        }
                         send_viewer_quality(
                             &session,
                             quality_idx,
@@ -2180,10 +2185,6 @@ async fn main() -> Result<()> {
                             cli_intent_mode,
                         )
                         .await;
-                        #[cfg(windows)]
-                        if let Some(ref w) = gui {
-                            w.show_nudge_pill(format!("帧率上限已切换: {} FPS", target_fps_sel));
-                        }
                     }
                     ViewerShortcutAction::ToggleTrueColor
                     | ViewerShortcutAction::SetColorStandard
@@ -2203,10 +2204,6 @@ async fn main() -> Result<()> {
                             cli_intent_mode,
                         )
                         .await;
-                        #[cfg(windows)]
-                        if let Some(ref w) = gui {
-                            w.show_nudge_pill(if true_color_444 { "色彩模式: 真彩 (4:4:4)" } else { "色彩模式: 常规 (4:2:0)" });
-                        }
                     }
                     ViewerShortcutAction::ToggleRelayAssist => {
                         cli_force_relay_active = false;
@@ -2246,10 +2243,6 @@ async fn main() -> Result<()> {
                             cli_intent_mode,
                         )
                         .await;
-                        #[cfg(windows)]
-                        if let Some(ref w) = gui {
-                            w.show_nudge_pill(format!("编码缩放已切换: {}%", scale_pct_sel));
-                        }
                     }
                     ViewerShortcutAction::ToggleHostMute => {
                         host_muted_active = !host_muted_active;
@@ -2354,12 +2347,7 @@ async fn main() -> Result<()> {
                     ViewerShortcutAction::ToggleAnnotate => {
                         #[cfg(windows)]
                         if let Some(ref w) = gui {
-                            let on = w.toggle_annotate_mode();
-                            if on {
-                                w.show_nudge_pill("屏幕标注已开启（左键绘制 / 右键清除）");
-                            } else {
-                                w.show_nudge_pill("已退出屏幕标注模式");
-                            }
+                            let _ = w.toggle_annotate_mode();
                         }
                     }
                     ViewerShortcutAction::ReleaseAllInput => {

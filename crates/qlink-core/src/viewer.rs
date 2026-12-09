@@ -4,6 +4,9 @@
 //! (LAN -> Public IPv6 -> IPv4 P2P -> Relay Backup), establishes E2EE mutual-auth QUIC,
 //! reconstructs RS-FEC video frames in 0 RTT, and reports telemetry + IDR requests.
 
+use crate::assist::{
+    BgpAssistChannel, ASSIST_TYPE_DATAGRAM, ASSIST_TYPE_STATE_HINT,
+};
 use crate::host::compute_lan_auth_mac;
 use crate::input_order::STREAM_INPUT_V2;
 use crate::stream_io::{read_control, write_control};
@@ -95,7 +98,9 @@ pub struct ViewerSession {
     _cf_relay: Arc<Mutex<Option<CfRelayHandle>>>,
     _bg_promoter: Option<tokio::task::AbortHandle>,
     _disco_netmon: Option<tokio::task::AbortHandle>,
+    _assist_pump: Option<tokio::task::AbortHandle>,
     _portmap_lease: Arc<Mutex<Option<PortMapLeaseGuard>>>,
+    bgp_assist: Option<BgpAssistChannel>,
     path_epoch: Arc<AtomicU64>,
     probe_rx: Arc<tokio::sync::Mutex<Option<mpsc::Receiver<DemuxPacket>>>>,
     probe_key: [u8; 32],
@@ -124,6 +129,9 @@ impl Drop for ViewerSession {
             h.abort();
         }
         if let Some(h) = self._disco_netmon.take() {
+            h.abort();
+        }
+        if let Some(h) = self._assist_pump.take() {
             h.abort();
         }
     }
@@ -513,21 +521,35 @@ impl ViewerSession {
         }
 
         // Dual-mode fast-connect vs Plan-1 conservative downgrade (StabilityGuard):
+        // P4: Treat self-hosted Aliyun UDP Relay (`3479/UDP`) as a first-class fast warm-start
+        // on hard NAT (Symmetric without IPv6 / 4G-5G cellular / phone hotspot) instead of waiting
+        // 4.5s, while keeping clean direct-first (0 bytes through Aliyun) on LAN/IPv6/Cone links!
         let safe_mode_plan1 = stability_guard().is_safe_mode(&opts.target_device_id);
+        let has_full_udp_relay = allow_pure_relay
+            && resp
+                .relay_grant
+                .as_ref()
+                .is_some_and(|g| !g.assist_only && !g.relay_udp_addr.trim().is_empty());
+        let cur_nat = NatType::from_hint(local_nat_hint.load(Ordering::Relaxed));
+        let no_v6_sym = cur_nat.is_symmetric() && !qlink_net::nic::local_has_public_v6();
+        let on_hotspot = qlink_net::nic::local_on_phone_hotspot();
         let effective_grace = if cf_relay_connected && !opts.force_relay {
             if safe_mode_plan1 {
                 opts.p2p_grace.min(Duration::from_millis(800))
+            } else if no_v6_sym {
+                opts.p2p_grace.min(Duration::from_millis(180))
             } else {
-                let cur_nat = NatType::from_hint(local_nat_hint.load(Ordering::Relaxed));
-                let no_v6_sym = cur_nat.is_symmetric() && !qlink_net::nic::local_has_public_v6();
-                if no_v6_sym {
-                    opts.p2p_grace.min(Duration::from_millis(180))
-                } else {
-                    opts.p2p_grace.min(Duration::from_millis(350))
-                }
+                opts.p2p_grace.min(Duration::from_millis(350))
             }
-        } else if relay_assist && !opts.force_relay {
-            opts.p2p_grace.max(Duration::from_millis(4500))
+        } else if relay_assist && !opts.force_relay && has_full_udp_relay {
+            if no_v6_sym || on_hotspot {
+                // Hard NAT / 4G-5G CGNAT: instant <320ms warm-start via Aliyun 3479/UDP, then
+                // background PunchSync + Birthday hot-promotes to Direct P2P within 1.0-2.5s!
+                opts.p2p_grace.min(Duration::from_millis(320))
+            } else {
+                // Easy NAT: give direct LAN/IPv6/Cone P2P a brisk 1.2s window (0 bytes on Aliyun)
+                opts.p2p_grace.min(Duration::from_millis(1200))
+            }
         } else {
             opts.p2p_grace
         };
@@ -874,31 +896,48 @@ impl ViewerSession {
         let reclaimed_probe_rx = ping_responder.await.ok();
         let probe_rx_slot = Arc::new(tokio::sync::Mutex::new(reclaimed_probe_rx));
 
-        // Phase 2.2: Arm Logical Peer Alias table on MuxHandle so Relay -> P2P hot promotion
-        // and >400ms unilateral Relay Token blackhole self-rescue operate transparently beneath `quinn`.
-        let armed_relay = if !allow_pure_relay {
-            None
-        } else {
-            match mux_handle.relay_route() {
-                Some(r) => Some(r),
-                None => match resp.relay_grant.as_ref() {
-                    Some(grant) => {
-                        match (
-                            qlink_net::connector::resolve_relay_addr(&grant.relay_udp_addr).await,
-                            <[u8; 16]>::try_from(grant.session_token.as_slice()),
-                        ) {
-                            (Some(server_addr), Ok(token)) => Some(RelayRoute {
-                                server_addr,
-                                session_token: token,
-                                virtual_peer: RELAY_VIRTUAL_PEER_V4,
-                            }),
-                            _ => None,
-                        }
+        // Phase 2.2 + P4: Arm Logical Peer Alias table on MuxHandle so Relay -> P2P hot promotion,
+        // >400ms unilateral Relay Token blackhole self-rescue, and `0x06` BGP Assist operate seamlessly.
+        let resolved_grant_relay = match mux_handle.relay_route() {
+            Some(r) => Some(r),
+            None => match resp.relay_grant.as_ref() {
+                Some(grant) => {
+                    match (
+                        qlink_net::connector::resolve_relay_addr(&grant.relay_udp_addr).await,
+                        <[u8; 16]>::try_from(grant.session_token.as_slice()),
+                    ) {
+                        (Some(server_addr), Ok(token)) => Some(RelayRoute {
+                            server_addr,
+                            session_token: token,
+                            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                        }),
+                        _ => None,
                     }
-                    None => None,
-                },
-            }
+                }
+                None => None,
+            },
         };
+        let allow_full_relay_rescue =
+            allow_pure_relay && resp.relay_grant.as_ref().is_none_or(|g| !g.assist_only);
+        let armed_relay = if allow_full_relay_rescue {
+            resolved_grant_relay.clone()
+        } else {
+            // Keep `relay` populated for `0x06` BGP Assist without enabling `0x03` full-video rescue.
+            if resolved_grant_relay.is_some() {
+                mux_handle.set_relay_route(resolved_grant_relay.clone());
+            }
+            None
+        };
+        if won.route != RouteKind::LanDirect {
+            if let Some(ref r) = resolved_grant_relay {
+                let reg_mux = mux_handle.clone();
+                let srv = r.server_addr;
+                let tok = r.session_token;
+                tokio::spawn(async move {
+                    let _ = reg_mux.register_with_relay(srv, tok).await;
+                });
+            }
+        }
         let actual_remote = unwrap_v4_mapped(conn.remote_address());
         let initial_physical = if actual_remote == RELAY_VIRTUAL_PEER_V4 {
             if let Some(r) = mux_handle.relay_route() {
@@ -914,6 +953,15 @@ impl ViewerSession {
             PhysicalTarget::Direct(actual_remote)
         };
         mux_handle.set_logical_peer_alias(actual_remote, initial_physical, armed_relay);
+
+        // P4: Decoupled E2EE BGP Assist channel (`0x06`, 0 bps on LAN or clean P2P, <=512 kbps on degraded WAN/4G).
+        let bgp_assist = BgpAssistChannel::from_quic_connection(
+            &conn,
+            &session_id,
+            true,
+            mux_handle.clone(),
+            won.route == RouteKind::LanDirect,
+        );
 
         // Open Control Stream 0 (explicit QUIC priority = 0; Bi-Stream 2 Input = +10; File Transfer = -10)
         let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await?;
@@ -934,6 +982,46 @@ impl ViewerSession {
             }
         });
 
+        // P4: Inbound `0x06` E2EE BGP Assist pump (delivers mirrored Opus audio straight to
+        // `audio_tx`, where `OrderedAudioReceiver` deduplicates by `seq` with 0 glitch).
+        let assist_pump_handle = match (bgp_assist.clone(), mux_handle.take_assist_rx()) {
+            (Some(assist_rx_ch), Some(mut rx)) => {
+                let aud_tx = audio_tx.clone();
+                Some(
+                    tokio::spawn(async move {
+                        while let Some(wire) = rx.recv().await {
+                            let Some((kind, pt)) = assist_rx_ch.open(&wire) else {
+                                continue;
+                            };
+                            match kind {
+                                ASSIST_TYPE_DATAGRAM => {
+                                    if let Some((ahdr, apayload)) =
+                                        qlink_proto::media::AudioPacketHeader::decode(bytes::Bytes::from(pt))
+                                    {
+                                        let _ = aud_tx.try_send(AudioDatagram {
+                                            kind: ahdr.kind,
+                                            seq: ahdr.seq,
+                                            timestamp_48k: ahdr.timestamp_48k,
+                                            payload: apayload,
+                                        });
+                                    }
+                                }
+                                ASSIST_TYPE_STATE_HINT => {
+                                    if let Some(&flag) = pt.first() {
+                                        assist_rx_ch.apply_peer_state_hint(flag != 0);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    })
+                    .abort_handle(),
+                )
+            }
+            _ => None,
+        };
+
+        let dg_assist = bgp_assist.clone();
         // Control stream reader: once the Host confirms auth (`HostStatus { auth_accepted: true }`),
         // Control Stream 0 and `tool_dispatcher` are guaranteed live, so open dedicated high-priority
         // (+8) ordered audio Bi-Stream (`STREAM_AUDIO_V2 = 0x05`). Legacy Hosts close unknown stream
@@ -1097,14 +1185,23 @@ impl ViewerSession {
                         }
                         rx_pkts = rx_pkts.saturating_add(1);
                         let out = decoder.push_datagram(bytes, Instant::now());
-                        // Phase 2.1: Immediately dispatch 14B 0x24 R9-gated selective shard NACKs!
+                        // Phase 2.1 + P4: Immediately dispatch 14B 0x24 R9-gated selective shard NACKs
+                        // (and mirror over `0x06` BGP Assist when Direct P2P/4G is degraded so Host
+                        // retransmits up to 2x faster on cross-ISP/4G links!).
                         for nack in out.nack_requests {
-                            let _ = dg_conn.send_datagram(nack.encode());
+                            let encoded = nack.encode();
+                            if let Some(ref assist) = dg_assist {
+                                assist.mirror_datagram_if_active(&encoded);
+                            }
+                            let _ = dg_conn.send_datagram(encoded);
                         }
                         fec_rec = fec_rec.saturating_add(out.fec_recovered_shards);
                         net_dropped_frames = net_dropped_frames.saturating_add(out.dropped_frames);
                         if out.need_idr && last_idr_req.elapsed() >= idr_cooldown(&dg_conn) {
                             last_idr_req = Instant::now();
+                            if let Some(ref assist) = dg_assist {
+                                assist.mirror_idr_if_active(last_frame_id);
+                            }
                             let _ = fb_tx.try_send(ControlMessage {
                                 seq: 0,
                                 ts_ms: now_ms(),
@@ -1177,7 +1274,11 @@ impl ViewerSession {
                         decoder.set_rtt_ms(dg_conn.rtt().as_secs_f64() * 1000.0);
                         let out = decoder.expire(Instant::now());
                         for nack in out.nack_requests {
-                            let _ = dg_conn.send_datagram(nack.encode());
+                            let encoded = nack.encode();
+                            if let Some(ref assist) = dg_assist {
+                                assist.mirror_datagram_if_active(&encoded);
+                            }
+                            let _ = dg_conn.send_datagram(encoded);
                         }
                         // Phase 2.2: RTT-adaptive blackhole self-rescue watchdog:
                         // - Low-RTT LAN/loopback (<25ms): rapid 400ms unilateral Relay rescue.
@@ -1262,6 +1363,9 @@ impl ViewerSession {
                             || need_silence_idr
                         {
                             last_idr_req = Instant::now();
+                            if let Some(ref assist) = dg_assist {
+                                assist.mirror_idr_if_active(last_frame_id);
+                            }
                             let _ = fb_tx.try_send(ControlMessage {
                                 seq: 0,
                                 ts_ms: now_ms(),
@@ -1339,6 +1443,9 @@ impl ViewerSession {
                                     transport_sent_packets: total_dl_shards,
                                     present_fps,
                                 };
+                            }
+                            if let Some(ref assist) = dg_assist {
+                                assist.update_telemetry(transport_loss_percent, rtt_ms);
                             }
                             let snap = dg_latency
                                 .lock()
@@ -1475,7 +1582,9 @@ impl ViewerSession {
                     let mut birthday_failed_rounds: u32 = 0;
                     loop {
                         let wait = if round_id == 0 && !safe_mode_plan1 {
-                            Duration::from_secs(1)
+                            // P4: Kick off Round 1 PunchSync + bg_birthday at 300ms (down from 1s)
+                            // so Aliyun warm-start sessions promote to Direct P2P within 1.0-2.5s!
+                            Duration::from_millis(300)
                         } else {
                             ctrl.next_probe_interval()
                         };
@@ -1679,31 +1788,92 @@ impl ViewerSession {
             None
         };
 
-        // M3 Active Disco 3s keepalive + OS netmon network-change handler (Wi-Fi <-> 5G roaming).
+        // M3 + P4: Active Disco 3s keepalive + faster-path switch + OS netmon proactive roaming bridge.
         let disco_netmon_handle = {
             let dn_mux = mux_handle.clone();
             let dn_ctrl_tx = out_tx.clone();
             let dn_nat_atomic = local_nat_hint.clone();
             let dn_is_loopback = is_loopback_hub;
+            let dn_assist = bgp_assist.clone();
+            let dn_path_epoch = path_epoch.clone();
+            let dn_probe_rx_slot = probe_rx_slot.clone();
+            let dn_alt_cands = remote_direct_candidates.clone();
+            let dn_allow_bridge = allow_full_relay_rescue;
             Some(
                 tokio::spawn(async move {
                     let mut net_rx = qlink_net::netmon::subscribe_network_changes();
                     let mut hb_tick =
                         tokio::time::interval(qlink_net::disco::DISCO_HEARTBEAT_INTERVAL);
                     hb_tick.tick().await;
+                    let mut disco = qlink_net::disco::DiscoTracker::new(Instant::now());
+                    let mut hb_rounds: u64 = 0;
                     loop {
                         tokio::select! {
                             _ = hb_tick.tick() => {
+                                hb_rounds = hb_rounds.saturating_add(1);
                                 if let Some(alias) = dn_mux.alias_snapshot() {
                                     if let PhysicalTarget::Direct(peer) = alias.active {
-                                        let mut nonce = [0u8; 8];
-                                        rand::thread_rng().fill_bytes(&mut nonce);
-                                        let ping = qlink_net::connector::build_probe(
-                                            qlink_net::migration::PROBE_KIND_PING,
-                                            nonce,
-                                            &probe_key,
-                                        );
-                                        let _ = dn_mux.send_raw(&ping, peer).await;
+                                        if disco.active_direct() != Some(peer) {
+                                            disco.set_active_direct(peer, 25.0, Instant::now());
+                                        }
+                                        let _ = disco.send_ping(&dn_mux, &probe_key, peer).await;
+                                        // Every 3rd heartbeat (9s), probe alternate direct candidates
+                                        // (e.g. IPv6 Direct or LAN) when probe_rx is idle, so
+                                        // DiscoTracker can auto-promote to a strictly lower-RTT path.
+                                        if hb_rounds % 3 == 0 && dn_alt_cands.len() > 1 {
+                                            for &alt in dn_alt_cands.iter().take(4) {
+                                                if alt != peer {
+                                                    let _ = disco.send_ping(&dn_mux, &probe_key, alt).await;
+                                                }
+                                            }
+                                            if let Ok(mut guard) = dn_probe_rx_slot.try_lock() {
+                                                if let Some(rx) = guard.as_mut() {
+                                                    let deadline = Instant::now() + Duration::from_millis(80);
+                                                    while Instant::now() < deadline {
+                                                        match rx.try_recv() {
+                                                            Ok(pkt) => {
+                                                                if let qlink_net::disco::DiscoAction::SwitchToBetter {
+                                                                    new_addr: to,
+                                                                    new_rtt_ms: rtt_ms,
+                                                                    ..
+                                                                } = disco.handle_packet(&dn_mux, &probe_key, pkt.from, &pkt.data).await
+                                                                {
+                                                                    let ep = dn_mux.switch_alias_with_dual_send(
+                                                                        PhysicalTarget::Direct(to),
+                                                                        Duration::from_millis(200),
+                                                                    );
+                                                                    let route_kind = match to {
+                                                                        SocketAddr::V4(v4)
+                                                                            if v4.ip().is_private() || v4.ip().is_loopback() => 0,
+                                                                        _ => 2,
+                                                                    };
+                                                                    let _ = dn_ctrl_tx
+                                                                        .send(ControlMessage {
+                                                                            seq: 0,
+                                                                            ts_ms: now_ms(),
+                                                                            payload: Some(ControlPayload::SwitchPath(SwitchPath {
+                                                                                epoch: ep,
+                                                                                route_kind,
+                                                                                peer_addr: to.to_string(),
+                                                                                overlap_ms: 200,
+                                                                            })),
+                                                                        })
+                                                                        .await;
+                                                                    dn_path_epoch.fetch_add(1, Ordering::AcqRel);
+                                                                    tracing::info!(
+                                                                        to = %to,
+                                                                        rtt_ms,
+                                                                        "P4 DiscoTracker auto-switched to strictly faster direct path"
+                                                                    );
+                                                                    break;
+                                                                }
+                                                            }
+                                                            Err(_) => break,
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1714,16 +1884,34 @@ impl ViewerSession {
                                 tracing::info!(
                                     seq = ev.seq,
                                     ?ev.source,
-                                    "Viewer netmon: network interface changed; refreshing TUN bypass & pushing CandidateUpdate"
+                                    "Viewer netmon: network interface changed; activating proactive Aliyun bridge & refreshing candidates"
                                 );
                                 qlink_net::netcheck::invalidate_netcheck_cache();
                                 let _ = dn_mux.enable_tun_bypass();
-                                // Re-register armed UDP Relay on new uplink so rescue path stays hot
+                                if let Some(ref assist) = dn_assist {
+                                    assist.force_activate_for(Duration::from_secs(5));
+                                }
+                                // P4: Proactive 4G/5G <-> Wi-Fi make-before-break bridge!
+                                // Immediately re-register on the new uplink and bridge via Aliyun 3479/UDP
+                                // so video/audio keep flowing in <200ms instead of stalling 1.4-3.0s!
                                 if let Some(alias) = dn_mux.alias_snapshot() {
                                     if let Some(relay) = alias.armed_relay {
-                                        let _ = dn_mux
-                                            .register_with_relay(relay.server_addr, relay.session_token)
-                                            .await;
+                                        for _ in 0..2 {
+                                            let _ = dn_mux
+                                                .register_with_relay(relay.server_addr, relay.session_token)
+                                                .await;
+                                        }
+                                        if dn_allow_bridge && matches!(alias.active, PhysicalTarget::Direct(_)) {
+                                            let ep = dn_mux.switch_alias_with_dual_send(
+                                                PhysicalTarget::UdpRelay(relay),
+                                                Duration::from_millis(250),
+                                            );
+                                            dn_path_epoch.fetch_add(1, Ordering::AcqRel);
+                                            tracing::info!(
+                                                epoch = ep,
+                                                "P4 Proactive roaming bridge: switched Direct -> Aliyun UDP Relay during interface handoff"
+                                            );
+                                        }
                                     }
                                 }
                                 let (fresh_cands, _) =
@@ -1742,14 +1930,29 @@ impl ViewerSession {
                                         ts_ms: now_ms(),
                                         payload: Some(ControlPayload::CandidateUpdate(
                                             CandidateUpdate {
-                                                addrs,
+                                                addrs: addrs.clone(),
                                                 nat_hint: dn_nat_atomic.load(Ordering::Relaxed),
                                                 network_changed: true,
                                             },
                                         )),
                                     })
                                     .await;
-                                // Immediately request a fresh IDR after Wi-Fi <-> 5G interface switch
+                                // Immediately trigger PunchSync so Host punches our new uplink and heals Direct P2P!
+                                let _ = dn_ctrl_tx
+                                    .send(ControlMessage {
+                                        seq: 0,
+                                        ts_ms: now_ms(),
+                                        payload: Some(ControlPayload::PunchSync(PunchSync {
+                                            round_id: ev.seq,
+                                            allow_birthday: false,
+                                            fresh_addrs: addrs,
+                                            sender_nat_hint: dn_nat_atomic.load(Ordering::Relaxed),
+                                            peer_birthday_role: 0,
+                                            round_seed: rand::random::<u64>().max(1),
+                                        })),
+                                    })
+                                    .await;
+                                // Immediately request a fresh IDR after Wi-Fi <-> 4G/5G interface switch
                                 // so video resumes cleanly without waiting for a manual quality toggle.
                                 let _ = dn_ctrl_tx
                                     .send(ControlMessage {
@@ -1778,7 +1981,9 @@ impl ViewerSession {
             _cf_relay: cf_relay_slot,
             _bg_promoter: bg_promoter_handle,
             _disco_netmon: disco_netmon_handle,
+            _assist_pump: assist_pump_handle,
             _portmap_lease: viewer_portmap_lease,
+            bgp_assist,
             path_epoch,
             probe_rx: probe_rx_slot,
             probe_key,
@@ -2081,7 +2286,9 @@ impl ViewerSession {
             _cf_relay: Arc::new(Mutex::new(None)),
             _bg_promoter: None,
             _disco_netmon: None,
+            _assist_pump: None,
             _portmap_lease: Arc::new(Mutex::new(None)),
+            bgp_assist: None,
             path_epoch: Arc::new(AtomicU64::new(0)),
             probe_rx: Arc::new(tokio::sync::Mutex::new(None)),
             probe_key: [0u8; 32],
@@ -2145,6 +2352,9 @@ impl ViewerSession {
     pub fn send_mouse_rel_fast(&self, dx: i32, dy: i32) -> Result<()> {
         let seq = Self::next_nonzero(&self.rel_seq);
         let pkt = FastMouseRelDatagram { seq, dx, dy }.encode();
+        if let Some(ref assist) = self.bgp_assist {
+            assist.mirror_datagram_if_active(&pkt);
+        }
         self.conn.send_datagram(pkt)?;
         Ok(())
     }
@@ -2153,6 +2363,9 @@ impl ViewerSession {
     pub fn send_wheel_fast(&self, dx: i16, dy: i16) -> Result<()> {
         let seq = Self::next_nonzero(&self.wheel_seq);
         let pkt = FastWheelDatagram { seq, dx, dy }.encode();
+        if let Some(ref assist) = self.bgp_assist {
+            assist.mirror_datagram_if_active(&pkt);
+        }
         self.conn.send_datagram(pkt)?;
         Ok(())
     }
@@ -2204,6 +2417,9 @@ impl ViewerSession {
     /// sequence number (allocated via `next_mouse_seq`).
     pub fn send_mouse_abs_fast_with_seq(&self, seq: u32, x: f32, y: f32) -> Result<()> {
         let pkt = FastMouseDatagram { seq, x, y }.encode();
+        if let Some(ref assist) = self.bgp_assist {
+            assist.mirror_datagram_if_active(&pkt);
+        }
         self.conn.send_datagram(pkt)?;
         Ok(())
     }
@@ -2235,13 +2451,21 @@ impl ViewerSession {
                         k.pressed,
                         k.extended,
                     );
-                    let _ = self.conn.send_datagram(dg.encode());
+                    let encoded = dg.encode();
+                    if let Some(ref assist) = self.bgp_assist {
+                        assist.mirror_datagram_if_active(&encoded);
+                    }
+                    let _ = self.conn.send_datagram(encoded);
                 }
                 Some(InputKind::MouseButton(ref mut b)) => {
                     let seq = Self::next_nonzero(&self.input_seq);
                     b.input_seq = seq;
                     let dg = FastDiscreteInputDatagram::mouse_button(seq, b.button, b.pressed);
-                    let _ = self.conn.send_datagram(dg.encode());
+                    let encoded = dg.encode();
+                    if let Some(ref assist) = self.bgp_assist {
+                        assist.mirror_datagram_if_active(&encoded);
+                    }
+                    let _ = self.conn.send_datagram(encoded);
                 }
                 _ => {}
             }

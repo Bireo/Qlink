@@ -480,10 +480,15 @@ export function loadSafePrefs(storageGet: (key: string) => string | null): Prefs
             ? parsed.autoUpdate
             : DEFAULT_PREFS.autoUpdate
           : true,
-      fps: typeof parsed.fps === "number" ? Math.min(144, Math.max(5, Math.round(parsed.fps))) : DEFAULT_PREFS.fps,
+      fps:
+        typeof parsed.fps === "number"
+          ? Math.round(parsed.fps) === 0 || Math.round(parsed.fps) >= 241
+            ? 0
+            : Math.min(240, Math.max(5, Math.round(parsed.fps)))
+          : DEFAULT_PREFS.fps,
       bitrateKbps:
         typeof parsed.bitrateKbps === "number"
-          ? Math.min(50000, Math.max(500, Math.round(parsed.bitrateKbps)))
+          ? Math.min(100000, Math.max(500, Math.round(parsed.bitrateKbps)))
           : DEFAULT_PREFS.bitrateKbps,
       privacyWallpaper:
         typeof parsed.privacyWallpaper === "string" &&

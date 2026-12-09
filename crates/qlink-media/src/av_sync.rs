@@ -52,6 +52,8 @@ impl SessionClock {
 pub struct DriftAdaptiveResampler {
     ppm: f64,
     phase: f64,
+    prev2_l: i16,
+    prev2_r: i16,
     prev_l: i16,
     prev_r: i16,
     has_prev: bool,
@@ -68,6 +70,8 @@ impl DriftAdaptiveResampler {
         Self {
             ppm: 0.0,
             phase: 0.0,
+            prev2_l: 0,
+            prev2_r: 0,
             prev_l: 0,
             prev_r: 0,
             has_prev: false,
@@ -78,14 +82,14 @@ impl DriftAdaptiveResampler {
     /// Positive error (buffer growing too full) -> positive ppm (consume input slightly faster).
     /// Negative error (buffer draining low) -> negative ppm (stretch input slightly slower).
     pub fn update_from_buffer_error_ms(&mut self, error_ms: f64) -> f64 {
-        // Gentle proportional gain with deadzone ±4ms so steady jitter causes zero pitch wobble.
-        let target_ppm = if error_ms.abs() < 4.0 {
+        // Wide ±8ms deadzone keeps steady LAN/P2P streams 100% bit-exact at 0 ppm (zero resampling!).
+        let target_ppm = if error_ms.abs() < 8.0 {
             0.0
         } else {
-            (error_ms * 12.0).clamp(-MAX_DRIFT_CORRECTION_PPM, MAX_DRIFT_CORRECTION_PPM)
+            (error_ms * 10.0).clamp(-MAX_DRIFT_CORRECTION_PPM, MAX_DRIFT_CORRECTION_PPM)
         };
-        // Exponential smoothing (alpha = 0.15) keeps rate changes completely inaudible.
-        self.ppm = self.ppm * 0.85 + target_ppm * 0.15;
+        // Exponential smoothing (alpha = 0.12) keeps rate changes completely inaudible.
+        self.ppm = self.ppm * 0.88 + target_ppm * 0.12;
         self.ppm
     }
 
@@ -106,12 +110,48 @@ impl DriftAdaptiveResampler {
             return;
         }
         // Fast exact-copy path when drift compensation is effectively zero.
-        if self.ppm.abs() < 1.0 && self.phase.abs() < 1e-6 {
+        if self.ppm.abs() < 1.5 && self.phase.abs() < 1e-6 {
             out.extend_from_slice(&input[..frames * 2]);
+            if frames >= 2 {
+                self.prev2_l = input[(frames - 2) * 2];
+                self.prev2_r = input[(frames - 2) * 2 + 1];
+            } else {
+                self.prev2_l = self.prev_l;
+                self.prev2_r = self.prev_r;
+            }
             self.prev_l = input[(frames - 1) * 2];
             self.prev_r = input[(frames - 1) * 2 + 1];
             self.has_prev = true;
             return;
+        }
+
+        let sample_at = |idx: isize| -> (f64, f64) {
+            if idx <= -2 {
+                if self.has_prev {
+                    (self.prev2_l as f64, self.prev2_r as f64)
+                } else {
+                    (input[0] as f64, input[1] as f64)
+                }
+            } else if idx == -1 {
+                if self.has_prev {
+                    (self.prev_l as f64, self.prev_r as f64)
+                } else {
+                    (input[0] as f64, input[1] as f64)
+                }
+            } else {
+                let i = (idx as usize).min(frames - 1);
+                (input[i * 2] as f64, input[i * 2 + 1] as f64)
+            }
+        };
+
+        #[inline]
+        fn catmull_rom(y0: f64, y1: f64, y2: f64, y3: f64, t: f64) -> f64 {
+            let t2 = t * t;
+            let t3 = t2 * t;
+            0.5 * ((2.0 * y1)
+                + (-y0 + y2) * t
+                + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
+                + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
         }
 
         let step = 1.0 + self.ppm * 1e-6;
@@ -122,28 +162,30 @@ impl DriftAdaptiveResampler {
         while pos < max_pos {
             let idx = pos.floor() as isize;
             let frac = pos - idx as f64;
-            let (l0, r0) = if idx < 0 {
-                if self.has_prev {
-                    (self.prev_l as f64, self.prev_r as f64)
-                } else {
-                    (input[0] as f64, input[1] as f64)
-                }
-            } else {
-                let i = (idx as usize).min(frames - 1);
-                (input[i * 2] as f64, input[i * 2 + 1] as f64)
-            };
-            let next_i = ((idx + 1).max(0) as usize).min(frames - 1);
-            let l1 = input[next_i * 2] as f64;
-            let r1 = input[next_i * 2 + 1] as f64;
+            let (l0, r0) = sample_at(idx - 1);
+            let (l1, r1) = sample_at(idx);
+            let (l2, r2) = sample_at(idx + 1);
+            let (l3, r3) = sample_at(idx + 2);
 
-            let l = (l0 + (l1 - l0) * frac).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
-            let r = (r0 + (r1 - r0) * frac).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+            let l = catmull_rom(l0, l1, l2, l3, frac)
+                .round()
+                .clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+            let r = catmull_rom(r0, r1, r2, r3, frac)
+                .round()
+                .clamp(i16::MIN as f64, i16::MAX as f64) as i16;
             out.push(l);
             out.push(r);
             pos += step;
         }
 
         self.phase = pos - max_pos;
+        if frames >= 2 {
+            self.prev2_l = input[(frames - 2) * 2];
+            self.prev2_r = input[(frames - 2) * 2 + 1];
+        } else {
+            self.prev2_l = self.prev_l;
+            self.prev2_r = self.prev_r;
+        }
         self.prev_l = input[(frames - 1) * 2];
         self.prev_r = input[(frames - 1) * 2 + 1];
         self.has_prev = true;
@@ -152,6 +194,8 @@ impl DriftAdaptiveResampler {
     pub fn reset(&mut self) {
         self.ppm = 0.0;
         self.phase = 0.0;
+        self.prev2_l = 0;
+        self.prev2_r = 0;
         self.has_prev = false;
     }
 }

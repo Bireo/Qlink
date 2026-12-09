@@ -362,9 +362,16 @@ impl NvencEncoder {
         let fps = opts.fps.clamp(5, 240);
         let avg_bps = opts.bitrate_kbps.clamp(500, 150_000).saturating_mul(1000);
         let max_bps = (avg_bps / 4).saturating_mul(5).min(150_000_000).max(avg_bps);
-        // Tight ~3-frame VBV cap (<=4Mbit = 500 KiB) prevents sparse DXGI idle-gap dumps from
-        // blasting 150-500 KiB single-frame microbursts into Wi-Fi/5G AP buffers!
-        let vbv_buf = ((avg_bps / fps.max(30)).saturating_mul(3)).clamp(128_000, 4_000_000);
+        // Scale VBV floor with bitrate tier so 144Hz/240Hz UHD/Original/4K frames never get crushed
+        // into dark-scene macroblocking or banding by an overly tiny per-frame VBV cap!
+        let vbv_floor = if opts.bitrate_kbps >= 35_000 {
+            3_500_000
+        } else if opts.bitrate_kbps >= 20_000 {
+            2_000_000
+        } else {
+            192_000
+        };
+        let vbv_buf = ((avg_bps / fps.max(30)).saturating_mul(4)).clamp(vbv_floor, 16_000_000);
 
         enc_config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
         enc_config.rcParams.averageBitRate = avg_bps;
@@ -379,7 +386,7 @@ impl NvencEncoder {
             NV_ENC_TWO_PASS_QUARTER_RESOLUTION
         };
         enc_config.rcParams.set_zero_reorder_delay(true);
-        enc_config.rcParams.set_spatial_aq(opts.enable_spatial_aq, 6);
+        enc_config.rcParams.set_spatial_aq(opts.enable_spatial_aq, 8);
         enc_config.rcParams.set_qp_bounds(10, 34);
 
         let ir_period = (fps * 2).clamp(30, 240);
@@ -855,12 +862,20 @@ impl VideoEncoder for NvencEncoder {
         let avg_bps = clamped_kbps.saturating_mul(1000);
         // Tighter 1.12x VBR burst ceiling keeps 1440p/4K scrolling bitrate fluctuations within +-12%.
         let max_bps = (avg_bps / 25).saturating_mul(28).min(150_000_000).max(avg_bps);
-        // WAN/Gaming uses 3.5-frame VBV (~58ms @ 60fps) for tighter burst control without QP spikes;
-        // LAN Auto/Office uses 0.25s VBV for ultra-smooth quality.
-        let vbv_buf = if tight_vbv {
-            ((avg_bps / clamped_fps.max(30)).saturating_mul(7) / 2).clamp(192_000, 6_000_000)
+        // Ensure high-FPS (144/240Hz) UHD/Original/4K streams retain enough VBV headroom to
+        // prevent dark-scene macroblocking/banding even on clean P2P links!
+        let high_tier_floor = if clamped_kbps >= 40_000 {
+            4_000_000
+        } else if clamped_kbps >= 20_000 {
+            2_200_000
         } else {
-            (avg_bps / 4).clamp(192_000, 16_000_000)
+            192_000
+        };
+        let vbv_buf = if tight_vbv {
+            ((avg_bps / clamped_fps.max(30)).saturating_mul(5))
+                .clamp(high_tier_floor, 10_000_000)
+        } else {
+            (avg_bps / 4).clamp(high_tier_floor, 20_000_000)
         };
         st_guard.enc_config.rcParams.averageBitRate = avg_bps;
         st_guard.enc_config.rcParams.maxBitRate = max_bps;

@@ -5,6 +5,22 @@
 //! as "the user chose a manual bitrate" is what silently pinned Auto mode to the startup
 //! bitrate whenever a Viewer echoed its full state on every shortcut.
 
+/// Sentinel wire value indicating PC-to-PC Unlimited FPS (capture runs at native monitor VSync/damage rate).
+pub const UNLIMITED_FPS: u32 = 999;
+
+/// Maximum bitrate ceiling supported on PC-to-PC LAN / Direct P2P (100 Mbps).
+pub const MAX_BITRATE_KBPS: u32 = 100_000;
+
+/// Normalizes a user/wire FPS value: `0` or `>= 241` means `UNLIMITED_FPS`; otherwise clamped `15..=240`.
+#[inline]
+pub fn normalize_target_fps(raw: u32) -> u32 {
+    if raw == 0 || raw >= 241 {
+        UNLIMITED_FPS
+    } else {
+        raw.clamp(15, 240)
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct QualityDelta {
     pub auto: Option<bool>,
@@ -33,8 +49,8 @@ pub fn parse_quality_command(arg: &str) -> QualityDelta {
         let v = v.trim();
         match k.trim() {
             "auto" => d.auto = Some(matches!(v, "1" | "true" | "on")),
-            "fps" => d.fps = v.parse::<u32>().ok().map(|f| f.clamp(15, 144)),
-            "bitrate" => d.bitrate = v.parse::<u32>().ok().map(|b| b.clamp(1_000, 50_000)),
+            "fps" => d.fps = v.parse::<u32>().ok().map(normalize_target_fps),
+            "bitrate" => d.bitrate = v.parse::<u32>().ok().map(|b| b.clamp(1_000, MAX_BITRATE_KBPS)),
             "chroma" => d.chroma_444 = Some(v == "444"),
             "scale" => d.scale = v.parse::<u32>().ok().map(|s| s.clamp(25, 100)),
             _ => {}
@@ -85,5 +101,18 @@ mod tests {
         assert_eq!(parse_quality_command("quality:auto=true").auto, Some(true));
         assert_eq!(parse_quality_command("quality:auto=on").auto, Some(true));
         assert_eq!(parse_quality_command("quality:auto=0").auto, Some(false));
+    }
+
+    #[test]
+    fn unlimited_fps_and_100mbps_4k_bitrate_parse_cleanly() {
+        let d0 = parse_quality_command("quality:fps=0,bitrate=55000");
+        assert_eq!(d0.fps, Some(UNLIMITED_FPS));
+        assert_eq!(d0.bitrate, Some(55_000));
+        let d999 = parse_quality_command("quality:fps=999,bitrate=100000");
+        assert_eq!(d999.fps, Some(UNLIMITED_FPS));
+        assert_eq!(d999.bitrate, Some(MAX_BITRATE_KBPS));
+        assert_eq!(normalize_target_fps(144), 144);
+        assert_eq!(normalize_target_fps(240), 240);
+        assert_eq!(normalize_target_fps(0), UNLIMITED_FPS);
     }
 }

@@ -620,8 +620,8 @@ async fn main() -> Result<()> {
         })
         .unwrap_or(false);
     let stream_cfg = StreamConfig {
-        fps: args.fps.clamp(5, 144),
-        bitrate_kbps: args.bitrate_kbps.clamp(500, 50_000),
+        fps: qlink_proto::quality::normalize_target_fps(args.fps),
+        bitrate_kbps: args.bitrate_kbps.clamp(500, qlink_proto::quality::MAX_BITRATE_KBPS),
         max_width: args.max_width,
         max_height: args.max_height,
         prefer_hw: !args.software_encoder,
@@ -1471,8 +1471,14 @@ async fn serve_peer(
     // M4: Centralized TuningProfile + resolution-tiered LAN Auto startup (6M-12M instead of blind 20M)
     // + unified NetSqc & IdrArbiter eliminating multi-writer conflicts.
     let tuning_profile = qlink_media::tuning::TuningProfile::load_from_env();
+    let is_weak_cellular_start =
+        !peer.path.route.is_lan() && (peer.path.hotspot_link || peer.path.rtt_ms >= 65.0);
     let start_kbps = if cfg.auto_quality && peer.path.route.is_lan() {
         tuning_profile.lan_startup_bitrate_kbps(cfg.max_width.min(3840), cfg.max_height.min(2160))
+    } else if cfg.auto_quality && is_weak_cellular_start {
+        // 4G/cellular gentle startup (2.5 Mbps): prevents t=0 eNodeB RLC bufferbloat while
+        // ramping up smoothly in 2-3s if the 4G/5G tower has ample headroom.
+        cfg.bitrate_kbps.min(2_500)
     } else if cfg.auto_quality {
         cfg.bitrate_kbps.min(4_000)
     } else {
@@ -2997,7 +3003,7 @@ async fn serve_peer(
                                                 sqc.sync_manual_bitrate(route_init);
                                             }
                                             base_bitrate_kbps.store(route_init, Ordering::Relaxed);
-                                            user_bitrate_ceiling.store(50_000, Ordering::Relaxed);
+                                            user_bitrate_ceiling.store(qlink_proto::quality::MAX_BITRATE_KBPS, Ordering::Relaxed);
                                             target_bitrate.store(route_init, Ordering::Relaxed);
                                             peer.on_manual_bitrate_change(route_init);
                                         }
@@ -3050,7 +3056,7 @@ async fn serve_peer(
                                         } else {
                                             base
                                         }
-                                        .clamp(1000, 50_000);
+                                        .clamp(1000, qlink_proto::quality::MAX_BITRATE_KBPS);
                                         let route_safe_effective = if peer.path.route.is_relay() {
                                             effective.min(10_000)
                                         } else {
@@ -3153,7 +3159,7 @@ async fn serve_peer(
                                     let invoked = system_ops::send_ctrl_alt_del();
                                     tracing::info!(invoked, "Processed remote Ctrl+Alt+Del (SendSAS) request");
                                 } else if let Ok(br) = cmd.arg.trim().parse::<u32>() {
-                                    let clamped = br.clamp(1000, 50_000);
+                                    let clamped = br.clamp(1000, qlink_proto::quality::MAX_BITRATE_KBPS);
                                     auto_quality_flag.store(false, Ordering::Relaxed);
                                     base_bitrate_kbps.store(clamped, Ordering::Relaxed);
                                     user_bitrate_ceiling.store(clamped, Ordering::Relaxed);
@@ -3266,14 +3272,18 @@ async fn serve_peer(
                         {
                             continue;
                         }
-                        let tier_max_fps = if is_low_tier { 60 } else { 144 };
-                        let tier_max_br = if is_low_tier { 10_000 } else { 50_000 };
+                        let tier_max_fps = if is_low_tier { 60 } else { qlink_proto::quality::UNLIMITED_FPS };
+                        let tier_max_br = if is_low_tier { 10_000 } else { qlink_proto::quality::MAX_BITRATE_KBPS };
                         let qi_mode = qi.mode.clamp(0, 3) as u8;
                         quality_intent_mode.store(qi_mode, Ordering::Release);
                         let is_auto = qi.manual_bitrate_kbps == 0;
                         let prev_auto = auto_quality_flag.swap(is_auto, Ordering::Release);
-                        if qi.max_fps >= 15 {
-                            let mut f = qi.max_fps.clamp(15, tier_max_fps);
+                        if qi.max_fps == 0 || qi.max_fps >= 15 {
+                            let mut f = if is_low_tier {
+                                qlink_proto::quality::normalize_target_fps(qi.max_fps).min(60)
+                            } else {
+                                qlink_proto::quality::normalize_target_fps(qi.max_fps).min(tier_max_fps)
+                            };
                             if qi_mode == qlink_proto::control::QualityIntentMode::PowerSave as u8 {
                                 f = f.min(30);
                             }
@@ -3305,16 +3315,17 @@ async fn serve_peer(
                             base_bitrate_kbps.store(br, Ordering::Relaxed);
                             user_bitrate_ceiling.store(br, Ordering::Relaxed);
                             producer_ctrl.manual_tier_kbps.store(br, Ordering::Release);
-                            // On non-LAN startup (<3s), cap initial rate gently (P2P <=14 Mbps so UHD/Original
-                            // immediately unlock 2K/4K sharpness and ramp smoothly to 22M/35M; Relay/Hotspot <=4 Mbps).
+                            // On non-LAN startup (<3s), allow up to 22 Mbps so UHD/Original/4K
+                            // start sharp on frame 1 (Relay/Hotspot <=4 Mbps); after 3s honor full
+                            // manual tier immediately (22M/35M/55M+) and request an instant IDR!
                             let qi_route = peer.current_route();
                             let is_startup_sync = peer.session_elapsed() < Duration::from_secs(3);
                             let init_br = if qi_route.is_lan() || !is_startup_sync {
-                                if qi_route.is_relay() { br.min(10_000) } else { br }
+                                if qi_route.is_relay() { br.min(12_000) } else { br }
                             } else if qi_route.is_relay() || peer.path.hotspot_link {
                                 br.min(4_000)
                             } else {
-                                br.min(14_000)
+                                br.min(22_000)
                             };
                             target_bitrate.store(init_br, Ordering::Relaxed);
                             peer.on_manual_bitrate_change(init_br);
@@ -3322,8 +3333,11 @@ async fn serve_peer(
                                 sqc.sync_manual_bitrate(init_br);
                             }
                             video_sender_ctrl.set_rate_hints(init_br, target_fps.load(Ordering::Relaxed));
+                            if !is_startup_sync {
+                                force_idr_flag.store(true, Ordering::Release);
+                            }
                         } else {
-                            user_bitrate_ceiling.store(50_000, Ordering::Relaxed);
+                            user_bitrate_ceiling.store(qlink_proto::quality::MAX_BITRATE_KBPS, Ordering::Relaxed);
                             producer_ctrl.manual_tier_kbps.store(0, Ordering::Release);
                             // Only reset bitrate & Governor when transitioning FROM manual -> auto.
                             // If already in Auto mode (e.g. user only changed encode scale 100%->75%),
@@ -3476,9 +3490,9 @@ async fn serve_peer(
                         let is_auto_q = auto_quality_flag.load(Ordering::Relaxed);
                         let user_ceil = user_bitrate_ceiling.load(Ordering::Relaxed);
                         let br_cap = if is_auto_q {
-                            50_000 // route ceiling (LAN 40 / direct 24 / relay 12 Mbps) applied in HostPeer
+                            qlink_proto::quality::MAX_BITRATE_KBPS // route ceiling (LAN 60 / direct 35 / relay 12 Mbps) applied in HostPeer
                         } else if live_route.is_relay() {
-                            user_ceil.min(10_000)
+                            user_ceil.min(12_000)
                         } else {
                             user_ceil
                         };
@@ -4358,7 +4372,12 @@ impl VramEncodeWorker {
                         }
                     }
 
-                    let live_fps = target_fps_live.load(Ordering::Relaxed).clamp(5, 144);
+                    let raw_live_fps = target_fps_live.load(Ordering::Relaxed);
+                    let live_fps = if raw_live_fps >= qlink_proto::quality::UNLIMITED_FPS {
+                        240
+                    } else {
+                        raw_live_fps.clamp(5, 240)
+                    };
                     if live_fps != cur_enc_fps {
                         cur_enc_fps = live_fps;
                     }
@@ -4387,11 +4406,11 @@ impl VramEncodeWorker {
                             / last_bitrate.max(1) as f32;
                         // Native NVENC applies rate/QP/FPS in <1ms (`instant == true`).
                         // Media Foundation MFTs (e.g. AMDh265Encoder) return S_OK while ignoring live bitrate
-                        // changes; keep `last_bitrate` at the ACTUAL applied MFT bitrate until a rebuild runs,
-                        // so deferred cooldowns or <30% incremental ramps never leave MFT permanently stuck!
+                        // changes; lower rebuild threshold to >=15% (1500ms cooldown) so switching UHD (22M)
+                        // -> Original (35M) -> 4K (55M) ALWAYS applies cleanly on AMD/Intel MFTs!
                         let need_mf_rebuild = br_changed
-                            && (!accepted || (!instant && delta_ratio >= 0.30))
-                            && last_bitrate_rebuild.elapsed() >= Duration::from_millis(3000);
+                            && (!accepted || (!instant && delta_ratio >= 0.15))
+                            && last_bitrate_rebuild.elapsed() >= Duration::from_millis(1500);
                         if instant || need_mf_rebuild {
                             last_bitrate = new_br;
                         }
@@ -5021,7 +5040,12 @@ fn run_win_capture_encode_loop(
         max_encode_h.load(Ordering::Relaxed),
         user_scale_pct.load(Ordering::Relaxed),
     );
-    let mut enc_fps = target_fps.load(Ordering::Relaxed).clamp(5, 144);
+    let raw_init_fps = target_fps.load(Ordering::Relaxed);
+    let mut enc_fps = if raw_init_fps >= qlink_proto::quality::UNLIMITED_FPS {
+        240
+    } else {
+        raw_init_fps.clamp(5, 240)
+    };
     let init_br = target_bitrate.load(Ordering::Relaxed);
     let mut active_codec = VideoCodecKind::from_wire_u8(negotiated_codec.load(Ordering::Acquire))
         .unwrap_or(VideoCodecKind::H264);
@@ -5300,7 +5324,13 @@ fn run_win_capture_encode_loop(
             continue;
         }
         let want_disp = target_display.load(Ordering::Relaxed);
-        let cur_fps = target_fps.load(Ordering::Relaxed).clamp(5, 144);
+        let raw_target_fps = target_fps.load(Ordering::Relaxed);
+        let unlimited_fps_mode = raw_target_fps >= qlink_proto::quality::UNLIMITED_FPS;
+        let cur_fps = if unlimited_fps_mode {
+            240
+        } else {
+            raw_target_fps.clamp(5, 240)
+        };
         let want_codec = VideoCodecKind::from_wire_u8(negotiated_codec.load(Ordering::Acquire))
             .unwrap_or(VideoCodecKind::H264);
         let want_v2_color = peer_protocol_v2.load(Ordering::Acquire);
@@ -5543,7 +5573,8 @@ fn run_win_capture_encode_loop(
             )
             .unwrap_or(qlink_proto::control::QualityIntentMode::Auto);
             tight_vbv.store(
-                !route_is_lan || intent == qlink_proto::control::QualityIntentMode::Gaming,
+                (!route_is_lan && (br_now < 20_000 || !link_clean_flag.load(Ordering::Relaxed)))
+                    || intent == qlink_proto::control::QualityIntentMode::Gaming,
                 Ordering::Relaxed,
             );
             if auto_quality.load(Ordering::Relaxed) && sc >= 100 {
@@ -5589,9 +5620,10 @@ fn run_win_capture_encode_loop(
                     br_now
                 };
                 // - Smooth (<=7M / scale 75): scaled phone-fit
-                // - HD (>=8M) & UHD (>=18M): unlocks native Host 2K (up to 2560x1440) + minQP=10 (UHD)
-                // - Original (>=28M) or OfficeText (>=8M): unlocks native Host 4K (up to 3840x2160) + minQP=8
-                let (eff_pmw, eff_pmh) = if eff_tier_br >= 28_000
+                // - HD (8M..19M): unlocks native Host 2K (up to 2560x1440) + minQP=12
+                // - UHD (>=20M), Original (>=30M), 4K (>=45M), or OfficeText (>=8M): unlocks full native
+                //   4K (3840x2160) with progressively sharper QP floors (9 -> 6 -> 4)!
+                let (eff_pmw, eff_pmh) = if eff_tier_br >= 20_000
                     || (intent == qlink_proto::control::QualityIntentMode::OfficeText && eff_tier_br >= 8_000)
                 {
                     (pmw.max(3840), pmh.max(2160))
@@ -5625,7 +5657,11 @@ fn run_win_capture_encode_loop(
                 (sw, sh, manual_fps)
             }
         };
-        let cur_fps = eff_fps.clamp(5, 144);
+        let cur_fps = if unlimited_fps_mode {
+            240
+        } else {
+            eff_fps.clamp(5, 240)
+        };
         let desired_cfg = (
             want_ew,
             want_eh,
@@ -5790,9 +5826,13 @@ fn run_win_capture_encode_loop(
             }
             frame_interval.as_millis().clamp(1, 2) as u32
         } else {
-            let deficit = rate_limiter.deficit(Instant::now(), frame_interval);
-            if !deficit.is_zero() {
-                waiter.sleep_for(deficit);
+            // In PC-to-PC Unlimited FPS mode, bypass the software CaptureRateLimiter sleep completely
+            // so DXGI/WGC wakes instantaneously on every native monitor VSync/damage frame (165/240/360Hz+)!
+            if !unlimited_fps_mode {
+                let deficit = rate_limiter.deficit(Instant::now(), frame_interval);
+                if !deficit.is_zero() {
+                    waiter.sleep_for(deficit);
+                }
             }
             let rem_keepalive = keepalive_iv.saturating_sub(last_emit.elapsed());
             // Halve idle capture-thread wakeups on static desktop (>=500ms untouched) while
@@ -6433,15 +6473,15 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
         }
         while pcm_accum.len() >= frame_i16 {
             let chunk: Vec<i16> = pcm_accum.drain(..frame_i16).collect();
-            // Send 6 trailing silence frames (~120ms) before pausing transmission so the
-            // receiver's audio buffer drains smoothly without tail-cutoff clicks!
+            // Send 15 trailing silence frames (~300ms) before pausing transmission so natural
+            // speech/scene gaps never cut out or trigger Opus encoder/decoder MDCT state desync!
             let silent = chunk.iter().all(|&s| s.unsigned_abs() < 4);
             if silent {
                 silent_tail_frames = silent_tail_frames.saturating_add(1);
             } else {
                 silent_tail_frames = 0;
             }
-            if silent_tail_frames <= 6 {
+            if silent_tail_frames <= 15 {
                 let mut need_adpcm = want_adpcm;
                 if want_opus {
                     if let Some(ref mut enc) = opus {
@@ -6487,14 +6527,15 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
                         let _ = reg.fanout(AudioCodecChoice::Opus, pkt);
                     }
                 }
+                // Advance `seq` ONLY when an actual packet is emitted so silence pauses never
+                // create artificial sequence gaps or trigger false Viewer PLC/resync drops!
+                seq = seq.wrapping_add(1);
             } else {
+                // Keep Opus encoder MDCT state warm across silence pauses (only reset on WASAPI
+                // device reopen); clear XOR-FEC group so stale silence doesn't mix with new speech.
                 adpcm.reset();
-                if let Some(ref mut enc) = opus {
-                    enc.reset();
-                }
                 opus_fec.reset();
             }
-            seq = seq.wrapping_add(1);
             ts_48k = ts_48k.wrapping_add(AUDIO_FRAME_SAMPLES as u32);
         }
         waiter.sleep_for(Duration::from_millis(5));

@@ -9,44 +9,79 @@ pub use qlink_media::audio::{
 
 /// Zero-allocation stereo resampling helper.
 ///
-/// - When downsampling (`ratio > 1.0`, e.g. 96 kHz / 192 kHz -> 48 kHz), applies a Hann-windowed
-///   low-pass anti-aliasing filter around `pos` (half-width = `ratio`) to prevent high-frequency
-///   studio-rate content from folding back into the audible band.
-/// - When upsampling (`ratio <= 1.0`, e.g. 44.1 kHz -> 48 kHz), performs smooth linear interpolation.
+/// - When downsampling (`ratio > 1.05`, e.g. 96 kHz / 192 kHz -> 48 kHz), applies a Lanczos-3
+///   windowed sinc anti-aliasing filter around `pos` to preserve flat 20Hz-20kHz highs without aliasing.
+/// - When upsampling (`ratio <= 1.05`, e.g. 44.1 kHz -> 48 kHz), performs 4-tap Catmull-Rom cubic interpolation.
 #[inline]
-pub fn resample_stereo_sample(stereo: &[(f32, f32)], pos: f64, ratio: f64) -> (f32, f32) {
-    if ratio <= 1.05 {
-        let idx = (pos.floor() as usize).min(stereo.len().saturating_sub(2));
-        let t = (pos - idx as f64) as f32;
-        let (l0, r0) = stereo[idx];
-        let (l1, r1) = stereo[idx + 1];
-        return (l0 + (l1 - l0) * t, r0 + (r1 - r0) * t);
+fn catmull_rom_f32(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * y1)
+        + (-y0 + y2) * t
+        + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
+        + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
+}
+
+#[inline]
+fn sinc(x: f64) -> f64 {
+    if x.abs() < 1e-8 {
+        1.0
+    } else {
+        let px = std::f64::consts::PI * x;
+        px.sin() / px
     }
-    let radius = ratio.ceil() as isize;
+}
+
+pub fn resample_stereo_sample(stereo: &[(f32, f32)], pos: f64, ratio: f64) -> (f32, f32) {
+    let len = stereo.len();
+    if len == 0 {
+        return (0.0, 0.0);
+    }
+    if len == 1 {
+        return stereo[0];
+    }
+    if ratio <= 1.05 {
+        // 4-tap Catmull-Rom cubic preserves flat 20Hz-20kHz highs on 44.1kHz -> 48kHz upsampling
+        // (eliminating the sinc^2 high-frequency rolloff of linear interpolation).
+        let idx = (pos.floor() as isize).clamp(0, (len - 1) as isize);
+        let t = (pos - idx as f64).clamp(0.0, 1.0) as f32;
+        let at = |i: isize| stereo[i.clamp(0, (len - 1) as isize) as usize];
+        let (l0, r0) = at(idx - 1);
+        let (l1, r1) = at(idx);
+        let (l2, r2) = at(idx + 1);
+        let (l3, r3) = at(idx + 2);
+        return (
+            catmull_rom_f32(l0, l1, l2, l3, t),
+            catmull_rom_f32(r0, r1, r2, r3, t),
+        );
+    }
+    // Lanczos-3 anti-aliased windowed sinc downsampler (sharp transition near 24kHz Nyquist,
+    // eliminates the >10kHz muffled droop of the previous 3-tap Hann kernel on 96/192kHz endpoints!).
+    const LOBES: f64 = 3.0;
+    let radius = (LOBES * ratio).ceil() as isize;
     let center = pos.floor() as isize;
-    let max_idx = (stereo.len() - 1) as isize;
+    let max_idx = (len - 1) as isize;
     let mut sum_l = 0.0f64;
     let mut sum_r = 0.0f64;
     let mut w_sum = 0.0f64;
-    let inv_radius = 1.0 / ratio;
+    let inv_ratio = 1.0 / ratio;
     for k in (center - radius)..=(center + radius) {
         if k < 0 || k > max_idx {
             continue;
         }
-        let d = (k as f64 - pos).abs() * inv_radius;
-        if d < 1.0 {
-            // Raised-cosine (Hann) low-pass kernel with cutoff matched to target Nyquist.
-            let w = 0.5 * (1.0 + (std::f64::consts::PI * d).cos());
+        let x = (k as f64 - pos) * inv_ratio;
+        if x.abs() < LOBES {
+            let w = sinc(x) * sinc(x / LOBES);
             let (sl, sr) = stereo[k as usize];
             sum_l += f64::from(sl) * w;
             sum_r += f64::from(sr) * w;
             w_sum += w;
         }
     }
-    if w_sum > 1e-9 {
+    if w_sum.abs() > 1e-9 {
         ((sum_l / w_sum) as f32, (sum_r / w_sum) as f32)
     } else {
-        let idx = (pos.round() as usize).min(stereo.len() - 1);
+        let idx = (pos.round() as usize).min(len - 1);
         stereo[idx]
     }
 }
@@ -165,11 +200,11 @@ mod wasapi {
         let limited = if abs_v <= 0.92 {
             v
         } else {
-            let excess = (abs_v - 0.92) / 0.08;
-            let shaped = 0.92 + 0.08 * excess.tanh();
+            let excess = (abs_v - 0.92) / 0.078;
+            let shaped = 0.92 + 0.078 * excess.tanh();
             v.signum() * shaped
         };
-        (limited.clamp(-1.0, 1.0) * 32767.0).round() as i16
+        (limited.clamp(-0.999, 0.999) * 32767.0).round() as i16
     }
 
     #[inline]
@@ -178,30 +213,26 @@ mod wasapi {
             0 => (0.0, 0.0),
             1 => (samples[0], samples[0]),
             2 => (samples[0], samples[1]),
-            // 5.1 / 7.1 / multichannel: normalize by exact channel mix weight sum so full-scale
-            // multi-channel / spatial audio streams stay within unity headroom without clipping.
+            // ITU-R BS.775 unity-gain stereo-preserving downmix: keeps front L/R at full 0 dB unity
+            // (recovering +7 to +8.6 dB lost on 5.1/7.1 spatial/Dolby endpoints playing stereo apps!),
+            // while our smooth `f32_to_i16` tanh soft-limiter gracefully handles multi-channel peaks >0.92.
             n => {
                 let mut l = samples[0];
                 let mut r = samples[1];
-                let mut w_sum = 1.0f32;
                 if n >= 3 {
-                    let c = samples[2] * 0.707;
+                    let c = samples[2] * 0.7071;
                     l += c;
                     r += c;
-                    w_sum += 0.707;
                 }
                 if n >= 6 {
                     l += samples[4] * 0.5;
                     r += samples[5] * 0.5;
-                    w_sum += 0.5;
                 }
                 if n >= 8 {
                     l += samples[6] * 0.5;
                     r += samples[7] * 0.5;
-                    w_sum += 0.5;
                 }
-                let scale = 1.0 / w_sum;
-                (l * scale, r * scale)
+                (l, r)
             }
         }
     }
@@ -651,6 +682,7 @@ mod wasapi {
         client: IAudioClient,
         render: IAudioRenderClient,
         buffer_frames: u32,
+        is_float: bool,
         last_write_at: RefCell<std::time::Instant>,
     }
 
@@ -662,28 +694,41 @@ mod wasapi {
                     CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
                 let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
                 let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-                let fmt = pcm_48k_stereo_format();
-                let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-                // 200ms shared render ring + 40ms initial silence cushion absorbs Wi-Fi/P2P jitter cleanly
-                client
-                    .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &fmt, None)
-                    .map_err(|e| anyhow!("WASAPI Player Initialize failed: {e}"))?;
+                // Prefer 32-bit IEEE Float 48kHz stereo (Windows WASAPI mixer's native format, zero
+                // extra int16->float conversion and higher-quality OS SRC when endpoint runs at 44.1/96kHz).
+                let f32_fmt = float32_48k_stereo_format();
+                let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
+                let is_float = if client
+                    .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_400_000, 0, &f32_fmt, None)
+                    .is_ok()
+                {
+                    true
+                } else {
+                    let fmt = pcm_48k_stereo_format();
+                    let fallback_flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                    client
+                        .Initialize(AUDCLNT_SHAREMODE_SHARED, fallback_flags, 2_400_000, 0, &fmt, None)
+                        .map_err(|e| anyhow!("WASAPI Player Initialize failed: {e}"))?;
+                    false
+                };
                 let buffer_frames = client.GetBufferSize()?;
                 let render: IAudioRenderClient = client.GetService()?;
-                let prefill = (AUDIO_SAMPLE_RATE / 25).min(buffer_frames / 2); // ~40ms silence jitter cushion
+                let prefill = ((AUDIO_SAMPLE_RATE * 35) / 1000).min(buffer_frames / 2); // ~35ms jitter cushion
+                let bytes_per_frame = (AUDIO_CHANNELS as usize) * if is_float { 4 } else { 2 };
                 if prefill > 0 {
                     if let Ok(ptr) = render.GetBuffer(prefill) {
-                        std::ptr::write_bytes(ptr, 0, (prefill as usize) * (AUDIO_CHANNELS as usize) * 2);
+                        std::ptr::write_bytes(ptr, 0, (prefill as usize) * bytes_per_frame);
                         let _ = render.ReleaseBuffer(prefill, 0);
                     }
                 }
                 client.Start()?;
-                tracing::info!(buffer_frames, prefill, "WASAPI audio playback started (48kHz stereo)");
+                tracing::info!(buffer_frames, prefill, is_float, "WASAPI audio playback started (48kHz stereo)");
                 Ok(Self {
                     client,
                     render,
                     buffer_frames,
+                    is_float,
                     last_write_at: RefCell::new(std::time::Instant::now()),
                 })
             }
@@ -706,13 +751,15 @@ mod wasapi {
             }
             let gap = self.last_write_at.borrow().elapsed();
             *self.last_write_at.borrow_mut() = std::time::Instant::now();
+            let bytes_per_frame = (AUDIO_CHANNELS as usize) * if self.is_float { 4 } else { 2 };
             unsafe {
                 let mut padding = self.client.GetCurrentPadding()?;
-                // Cap max buffered audio to ~140ms (6720 frames) so playback latency stays tight without drops.
-                let soft_cap = self.buffer_frames.min(6720).max(frames_wanted);
+                // Keep emergency soft cap generous (160ms = 7680 frames) and never block the async
+                // audio executor for 32ms or discard entire 20ms packets on normal jitter bursts!
+                let soft_cap = self.buffer_frames.min(7680).max(frames_wanted);
                 if padding + frames_wanted > soft_cap {
-                    for _ in 0..8 {
-                        std::thread::sleep(std::time::Duration::from_millis(4));
+                    for _ in 0..3 {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
                         padding = self.client.GetCurrentPadding()?;
                         if padding + frames_wanted <= soft_cap {
                             break;
@@ -720,42 +767,43 @@ mod wasapi {
                     }
                 }
                 let underran = padding == 0;
-                // Only add a tiny 20ms re-cushion after a genuine silence/network pause (>= 80ms),
-                // NEVER inject hard 20ms silence blocks mid-waveform on tiny 1-2ms scheduler hiccups!
-                if underran && gap >= std::time::Duration::from_millis(80) && self.buffer_frames >= frames_wanted * 2 {
-                    let cushion = (AUDIO_SAMPLE_RATE / 50).min(self.buffer_frames - frames_wanted);
+                // Only add a tiny 16ms re-cushion after a genuine silence/network pause (>= 120ms),
+                // NEVER inject hard silence blocks mid-waveform!
+                if underran && gap >= std::time::Duration::from_millis(120) && self.buffer_frames >= frames_wanted * 2 {
+                    let cushion = ((AUDIO_SAMPLE_RATE * 16) / 1000).min(self.buffer_frames - frames_wanted);
                     if cushion > 0 {
                         if let Ok(zptr) = self.render.GetBuffer(cushion) {
-                            std::ptr::write_bytes(
-                                zptr,
-                                0,
-                                (cushion as usize) * (AUDIO_CHANNELS as usize) * 2,
-                            );
+                            std::ptr::write_bytes(zptr, 0, (cushion as usize) * bytes_per_frame);
                             let _ = self.render.ReleaseBuffer(cushion, 0);
                         }
                         padding = self.client.GetCurrentPadding()?;
                     }
                 }
                 let available = self.buffer_frames.saturating_sub(padding);
-                if available < frames_wanted {
+                let to_write = frames_wanted.min(available);
+                if to_write == 0 {
                     return Ok(());
                 }
-                let ptr = self.render.GetBuffer(frames_wanted)?;
-                let dst = std::slice::from_raw_parts_mut(
-                    ptr as *mut i16,
-                    (frames_wanted as usize) * 2,
-                );
-                dst.copy_from_slice(&pcm[..(frames_wanted as usize) * 2]);
-                // Apply 1ms (48-frame) click-free fade-in when resuming from an underrun
-                if underran {
-                    let ramp = (frames_wanted as usize).min(48);
+                let ptr = self.render.GetBuffer(to_write)?;
+                let n_frames = to_write as usize;
+                let ramp = if underran { n_frames.min(48) } else { 0 };
+                if self.is_float {
+                    let dst = std::slice::from_raw_parts_mut(ptr as *mut f32, n_frames * 2);
+                    for i in 0..n_frames {
+                        let g = if i < ramp { (i as f32) / (ramp as f32) } else { 1.0 };
+                        dst[i * 2] = (f32::from(pcm[i * 2]) / 32768.0) * g;
+                        dst[i * 2 + 1] = (f32::from(pcm[i * 2 + 1]) / 32768.0) * g;
+                    }
+                } else {
+                    let dst = std::slice::from_raw_parts_mut(ptr as *mut i16, n_frames * 2);
+                    dst.copy_from_slice(&pcm[..n_frames * 2]);
                     for i in 0..ramp {
                         let g = (i as f32) / (ramp as f32);
                         dst[i * 2] = (dst[i * 2] as f32 * g) as i16;
                         dst[i * 2 + 1] = (dst[i * 2 + 1] as f32 * g) as i16;
                     }
                 }
-                self.render.ReleaseBuffer(frames_wanted, 0)?;
+                self.render.ReleaseBuffer(to_write, 0)?;
                 Ok(())
             }
         }

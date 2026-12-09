@@ -4,6 +4,9 @@
 //! runs Free-First 4-tier hole-punching, accepts mutually-authenticated E2EE QUIC peers,
 //! streams RS-FEC video datagrams paced by `Governor`, and dispatches incoming control/input.
 
+use crate::assist::{
+    BgpAssistChannel, ASSIST_TYPE_DATAGRAM, ASSIST_TYPE_IDR, ASSIST_TYPE_STATE_HINT,
+};
 use crate::input_order::{DiscreteInputSequencer, STREAM_INPUT_V2};
 use crate::stream_io::{read_control, write_control};
 use anyhow::{anyhow, Result};
@@ -125,6 +128,10 @@ pub struct HostPeer {
     capability_mask: Arc<AtomicU32>,
     /// Phase 2.2: Persistent HMAC probe responder so Viewer's background Relay -> P2P promotion converges live.
     _probe_responder: Option<tokio::task::AbortHandle>,
+    /// P4: Inbound `0x06` BGP Assist decrypt & dispatch task.
+    _assist_pump: Option<tokio::task::AbortHandle>,
+    /// P4: Outbound `0x06` BGP Assist channel (mirrors Opus audio when Viewer signals cross-ISP/4G degradation).
+    bgp_assist: Option<BgpAssistChannel>,
     /// M2 automatic PCP / NAT-PMP / UPnP lease renewal guard (refreshes every 300s).
     _portmap_lease: Arc<Mutex<Option<PortMapLeaseGuard>>>,
 }
@@ -132,6 +139,9 @@ pub struct HostPeer {
 impl Drop for HostPeer {
     fn drop(&mut self) {
         if let Some(h) = self._probe_responder.take() {
+            h.abort();
+        }
+        if let Some(h) = self._assist_pump.take() {
             h.abort();
         }
     }
@@ -146,26 +156,26 @@ fn compute_backlog_limit(
     now: Instant,
 ) -> usize {
     let base = if route == RouteKind::LanDirect {
-        (384 * 1024)
+        (512 * 1024)
             .max((kbps as usize).saturating_mul(32) / 8)
-            .min(768 * 1024)
+            .min(1536 * 1024)
     } else {
-        // Smooth ~30 ms wire-rate P-frame backlog budget (floor 96 KiB on P2P, up to 384 KiB for
-        // UHD/Original 22-35M so 1440p/4K P-frames + 22% RS-FEC never trip false backlog drops).
-        let dynamic_30ms = ((kbps as usize).saturating_mul(30) / 8).clamp(96 * 1024, 384 * 1024);
+        // Smooth ~32 ms wire-rate P-frame backlog budget (floor 112 KiB on P2P, up to 640 KiB for
+        // PC-to-PC 4K/Original 35-55M so large P-frames + RS-FEC never trip false backlog drops).
+        let dynamic_32ms = ((kbps as usize).saturating_mul(32) / 8).clamp(112 * 1024, 640 * 1024);
         match route {
-            RouteKind::RelayBackup => dynamic_30ms.clamp(64 * 1024, 112 * 1024),
-            _ if hotspot_link => dynamic_30ms.min(160 * 1024),
-            _ => dynamic_30ms,
+            RouteKind::RelayBackup => dynamic_32ms.clamp(64 * 1024, 112 * 1024),
+            _ if hotspot_link => dynamic_32ms.min(160 * 1024),
+            _ => dynamic_32ms,
         }
     };
-    let fps_clamped = fps.clamp(15, 144) as u64;
-    let grace = Duration::from_millis(((2000 / fps_clamped).clamp(25, 65)) as u64);
+    let fps_clamped = fps.clamp(15, 240) as u64;
+    let grace = Duration::from_millis(((2000 / fps_clamped).clamp(20, 65)) as u64);
     let max_cap = match route {
         RouteKind::RelayBackup => 192 * 1024,
-        RouteKind::LanDirect => 1024 * 1024,
+        RouteKind::LanDirect => 1536 * 1024,
         _ if hotspot_link => 256 * 1024,
-        _ => 512 * 1024,
+        _ => 896 * 1024,
     };
     if let Some((idr_at, idr_bytes)) = last_idr {
         if now.saturating_duration_since(idr_at) <= grace {
@@ -188,6 +198,7 @@ fn compute_keyframe_backlog_limit(route: RouteKind, hotspot_link: bool, limit: u
 pub struct HostAudioSender {
     conn: quinn::Connection,
     stream_tx: Arc<Mutex<Option<mpsc::Sender<bytes::Bytes>>>>,
+    bgp_assist: Option<BgpAssistChannel>,
 }
 
 impl HostAudioSender {
@@ -208,7 +219,11 @@ impl HostAudioSender {
         // competes with video in BBR's reliable stream window; legacy ADPCM keeps STREAM_AUDIO_V2.
         let prefer_dgram = kind == qlink_proto::media::MEDIA_AUDIO_OPUS
             || kind == qlink_proto::media::MEDIA_AUDIO_OPUS_FEC;
-        if !prefer_dgram {
+        if prefer_dgram {
+            if let Some(ref assist) = self.bgp_assist {
+                assist.mirror_datagram_if_active(&encoded);
+            }
+        } else {
             if let Some(tx) = self.stream_tx.lock().ok().and_then(|g| g.clone()) {
                 match tx.try_send(encoded.clone()) {
                     Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => return Ok(()),
@@ -239,9 +254,10 @@ impl HostVideoSender {
     /// Updates live rate hints so non-LAN pacing & backlog ceiling adapt immediately to bitrate/FPS changes.
     pub fn set_rate_hints(&self, bitrate_kbps: u32, fps: u32) {
         self.pacing_bitrate_kbps
-            .store(bitrate_kbps.clamp(800, 50_000), AtomicOrdering::Relaxed);
+            .store(bitrate_kbps.clamp(800, qlink_proto::quality::MAX_BITRATE_KBPS), AtomicOrdering::Relaxed);
+        let eff_fps = if fps >= qlink_proto::quality::UNLIMITED_FPS { 240 } else { fps.clamp(5, 240) };
         self.pacing_fps
-            .store(fps.clamp(5, 144), AtomicOrdering::Relaxed);
+            .store(eff_fps, AtomicOrdering::Relaxed);
     }
 
     pub fn pacer_stats(&self) -> PacerStats {
@@ -377,11 +393,11 @@ impl HostVideoSender {
                 || (!is_relay
                     && !startup_pacing
                     && !meta.keyframe
-                    && ((count <= 4 && rtt_ms > 0.0 && rtt_ms < 45.0)
+                    && ((count <= 6 && rtt_ms > 0.0 && rtt_ms < 50.0)
                         || (!self.hotspot_link
-                            && count <= 16
+                            && count <= 24
                             && rtt_ms > 0.0
-                            && rtt_ms < 25.0))));
+                            && rtt_ms < 35.0))));
         let raw_wire_kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
         let wire_kbps = if startup_pacing {
             let progress = (elapsed_ms as f32 / 800.0).clamp(0.0, 1.0);
@@ -618,6 +634,7 @@ impl HostPeer {
         HostAudioSender {
             conn: self.conn.clone(),
             stream_tx: self.audio_stream_tx.clone(),
+            bgp_assist: self.bgp_assist.clone(),
         }
     }
 
@@ -702,7 +719,15 @@ impl HostPeer {
             seq,
             timestamp_48k,
         };
-        self.conn.send_datagram(hdr.encode(payload))?;
+        let encoded = hdr.encode(payload);
+        if kind == qlink_proto::media::MEDIA_AUDIO_OPUS
+            || kind == qlink_proto::media::MEDIA_AUDIO_OPUS_FEC
+        {
+            if let Some(ref assist) = self.bgp_assist {
+                assist.mirror_datagram_if_active(&encoded);
+            }
+        }
+        self.conn.send_datagram(encoded)?;
         Ok(())
     }
 
@@ -1483,9 +1508,9 @@ async fn accept_peer_session(
     let discrete_seq = Arc::new(Mutex::new(DiscreteInputSequencer::default()));
     let idr_requested = Arc::new(std::sync::atomic::AtomicBool::new(true));
 
-    // Phase 2.2: Arm Logical Peer Alias table on MuxHandle (preserving armed UDP Relay from relay_grant
-    // even when P2P won, enabling <600ms unilateral Relay Token blackhole self-rescue with ZERO signaling!)
-    let armed_relay = match mux_handle.relay_route() {
+    // Phase 2.2 + P4: Arm Logical Peer Alias table on MuxHandle (preserving armed UDP Relay from
+    // relay_grant for <600ms unilateral Relay self-rescue AND `0x06` BGP Assist side-channel).
+    let resolved_grant_relay = match mux_handle.relay_route() {
         Some(r) => Some(r),
         None => match relay_grant.as_ref() {
             Some(grant) => {
@@ -1504,6 +1529,15 @@ async fn accept_peer_session(
             None => None,
         },
     };
+    let assist_only_grant = relay_grant.as_ref().is_some_and(|g| g.assist_only);
+    let armed_relay = if assist_only_grant {
+        if resolved_grant_relay.is_some() {
+            mux_handle.set_relay_route(resolved_grant_relay.clone());
+        }
+        None
+    } else {
+        resolved_grant_relay.clone()
+    };
     let actual_remote = unwrap_v4_mapped(conn.remote_address());
     let initial_physical = if actual_remote == RELAY_VIRTUAL_PEER_V4 {
         if let Some(r) = mux_handle.relay_route() {
@@ -1519,7 +1553,7 @@ async fn accept_peer_session(
         PhysicalTarget::Direct(actual_remote)
     };
     if won.route != RouteKind::LanDirect {
-        if let Some(ref r) = armed_relay {
+        if let Some(ref r) = resolved_grant_relay {
             let reg_mux = mux_handle.clone();
             let srv = r.server_addr;
             let tok = r.session_token;
@@ -1529,6 +1563,14 @@ async fn accept_peer_session(
         }
     }
     mux_handle.set_logical_peer_alias(actual_remote, initial_physical, armed_relay);
+
+    let bgp_assist = BgpAssistChannel::from_quic_connection(
+        &conn,
+        &req.session_id,
+        false,
+        mux_handle.clone(),
+        won.route == RouteKind::LanDirect,
+    );
 
     // Phase 2.1: Dedicated persistent OS Micro-Pacer thread + 120ms/320ms RetransmitRing + NACK preemption.
     let pacer_conn = conn.clone();
@@ -1568,16 +1610,21 @@ async fn accept_peer_session(
         });
     }
 
-    // Phone-hotspot / cellular uplink on either side: keep an RS-FEC parity floor so bursty single-packet
-    // loss is recovered with 0 RTT instead of waiting for Viewer telemetry (which arrives one RTT late).
-    let cellular_link = won.hotspot_link && won.route != RouteKind::LanDirect;
+    // Phone-hotspot / 4G-cellular uplink on either side (or elevated >=65ms WAN RTT): keep an
+    // RS-FEC parity floor and gentle startup bitrate so 4G eNodeB RLC buffers NEVER overflow on t=0.
+    let cellular_link = won.route != RouteKind::LanDirect
+        && (won.hotspot_link || won.rtt_ms >= 65.0 || conn.rtt().as_secs_f64() * 1000.0 >= 65.0);
     let mut governor = Governor::default();
-    // Only use aggressive +50%/2s fast ramp on LAN! On WAN/IPv6/5G links, gentle +25%/4s ramp
-    // prevents overshooting the uplink into 3000-4000ms cellular RLC bufferbloat sawtooths.
+    // Only use aggressive +50%/2s fast ramp on LAN! On WAN/IPv6/4G/5G links, gentle +25%/4s ramp
+    // prevents overshooting the uplink into 2000-4000ms cellular RLC bufferbloat sawtooths.
     governor.set_fast_ramp(won.route == RouteKind::LanDirect);
     if cellular_link {
-        governor.set_fec_floor(0.06);
-        tracing::info!("Phone-hotspot link detected: FEC floor 6% + gentle pacing enabled");
+        governor.set_fec_floor(0.08);
+        tracing::info!(
+            rtt_ms = won.rtt_ms,
+            hotspot = won.hotspot_link,
+            "4G/cellular/high-RTT link detected: FEC floor 8% + gentle 4 Mbps startup pacing enabled"
+        );
     }
     let governor = Arc::new(Mutex::new(governor));
 
@@ -1589,15 +1636,159 @@ async fn accept_peer_session(
     // - `MEDIA_INPUT_DISCRETE  (0x27)`: 0-RTT companion discrete key/button ordered by `discrete_seq`
     // - `MEDIA_MIC_ADPCM       (0x22)`: remote microphone audio
     let capability_mask = Arc::new(AtomicU32::new(qlink_proto::capability::CAP_ALL_KNOWN));
+    // Shared sequence watermarks so Direct QUIC datagrams AND `0x06` BGP Assist datagrams
+    // strictly deduplicate without ever replaying an older cursor/wheel/key event.
+    let last_mouse_seq = Arc::new(AtomicU32::new(0));
+    let last_rel_seq = Arc::new(AtomicU32::new(0));
+    let last_wheel_seq = Arc::new(AtomicU32::new(0));
+
+    // P4: Inbound `0x06` E2EE BGP Assist pump (handles mirrored 0x24 NACK, 0x23..0x27 Input, IDR, and Hints).
+    let assist_pump_handle = match (bgp_assist.clone(), mux_handle.take_assist_rx()) {
+        (Some(assist_ch), Some(mut rx)) => {
+            let a_pacer = pacer.clone();
+            let a_caps = capability_mask.clone();
+            let a_mouse_tx = fast_mouse_tx.clone();
+            let a_input_tx = fast_input_tx.clone();
+            let a_discrete_seq = discrete_seq.clone();
+            let a_idr = idr_requested.clone();
+            let a_mouse_seq = last_mouse_seq.clone();
+            let a_rel_seq = last_rel_seq.clone();
+            let a_wheel_seq = last_wheel_seq.clone();
+            Some(
+                tokio::spawn(async move {
+                    let accept_newer = |atom: &AtomicU32, seq: u32| -> bool {
+                        let mut cur = atom.load(AtomicOrdering::Relaxed);
+                        loop {
+                            let newer = cur == 0 || (seq != cur && seq.wrapping_sub(cur) < 0x8000_0000);
+                            if !newer {
+                                return false;
+                            }
+                            match atom.compare_exchange_weak(
+                                cur,
+                                seq,
+                                AtomicOrdering::AcqRel,
+                                AtomicOrdering::Relaxed,
+                            ) {
+                                Ok(_) => return true,
+                                Err(actual) => cur = actual,
+                            }
+                        }
+                    };
+                    while let Some(wire) = rx.recv().await {
+                        let Some((kind, pt)) = assist_ch.open(&wire) else {
+                            continue;
+                        };
+                        let live_caps = a_caps.load(AtomicOrdering::Acquire);
+                        match kind {
+                            ASSIST_TYPE_STATE_HINT => {
+                                if let Some(&flag) = pt.first() {
+                                    assist_ch.apply_peer_state_hint(flag != 0);
+                                }
+                            }
+                            ASSIST_TYPE_IDR => {
+                                if qlink_proto::capability::caps_allow(
+                                    live_caps,
+                                    qlink_proto::capability::CAP_VIEW,
+                                ) {
+                                    a_idr.store(true, AtomicOrdering::Release);
+                                }
+                            }
+                            ASSIST_TYPE_DATAGRAM => {
+                                let dgram = bytes::Bytes::from(pt);
+                                if let Some(nack) = NackShardsDatagram::decode(dgram.clone()) {
+                                    if qlink_proto::capability::caps_allow(
+                                        live_caps,
+                                        qlink_proto::capability::CAP_VIEW,
+                                    ) {
+                                        let _ = a_pacer.handle_nack(nack);
+                                    }
+                                    continue;
+                                }
+                                if !qlink_proto::capability::caps_allow(
+                                    live_caps,
+                                    qlink_proto::capability::CAP_CONTROL,
+                                ) {
+                                    continue;
+                                }
+                                if let Some(m) = FastMouseDatagram::decode(dgram.clone()) {
+                                    if accept_newer(&a_mouse_seq, m.seq) {
+                                        let _ = a_mouse_tx.send(Some((m.seq, m.x, m.y)));
+                                    }
+                                    continue;
+                                }
+                                if let Some(rel) = FastMouseRelDatagram::decode(dgram.clone()) {
+                                    if accept_newer(&a_rel_seq, rel.seq) {
+                                        let _ = a_input_tx.try_send(InputEvent {
+                                            event: Some(InputKind::MouseRel(MouseMoveRel {
+                                                dx: rel.dx,
+                                                dy: rel.dy,
+                                            })),
+                                        });
+                                    }
+                                    continue;
+                                }
+                                if let Some(wh) = FastWheelDatagram::decode(dgram.clone()) {
+                                    if accept_newer(&a_wheel_seq, wh.seq) {
+                                        let _ = a_input_tx.try_send(InputEvent {
+                                            event: Some(InputKind::MouseWheel(MouseWheel {
+                                                dx: wh.dx as i32,
+                                                dy: wh.dy as i32,
+                                            })),
+                                        });
+                                    }
+                                    continue;
+                                }
+                                if let Some(disc) = FastDiscreteInputDatagram::decode(dgram) {
+                                    if a_input_tx.capacity() >= 65 {
+                                        let ready = {
+                                            let mut guard = a_discrete_seq
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            guard.push_datagram(disc)
+                                        };
+                                        for ev in ready {
+                                            let _ = a_input_tx.send(ev).await;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+                .abort_handle(),
+            )
+        }
+        _ => None,
+    };
+
     let dg_conn = conn.clone();
     let dg_input_tx = fast_input_tx.clone();
     let dg_discrete_seq = discrete_seq.clone();
     let dg_pacer = pacer.clone();
     let dg_cap_mask = capability_mask.clone();
+    let dg_mouse_seq = last_mouse_seq.clone();
+    let dg_rel_seq = last_rel_seq.clone();
+    let dg_wheel_seq = last_wheel_seq.clone();
     tokio::spawn(async move {
-        let mut last_mouse_seq: Option<u32> = None;
-        let mut last_rel_seq: Option<u32> = None;
-        let mut last_wheel_seq: Option<u32> = None;
+        let accept_newer = |atom: &AtomicU32, seq: u32| -> bool {
+            let mut cur = atom.load(AtomicOrdering::Relaxed);
+            loop {
+                let newer = cur == 0 || (seq != cur && seq.wrapping_sub(cur) < 0x8000_0000);
+                if !newer {
+                    return false;
+                }
+                match atom.compare_exchange_weak(
+                    cur,
+                    seq,
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Relaxed,
+                ) {
+                    Ok(_) => return true,
+                    Err(actual) => cur = actual,
+                }
+            }
+        };
         while let Ok(dgram) = dg_conn.read_datagram().await {
             let live_caps = dg_cap_mask.load(AtomicOrdering::Acquire);
             if let Some(nack) = NackShardsDatagram::decode(dgram.clone()) {
@@ -1611,12 +1802,7 @@ async fn accept_peer_session(
                 if !qlink_proto::capability::caps_allow(live_caps, qlink_proto::capability::CAP_CONTROL) {
                     continue;
                 }
-                let is_newer = match last_mouse_seq {
-                    None => true,
-                    Some(prev) => m.seq != prev && m.seq.wrapping_sub(prev) < 0x8000_0000,
-                };
-                if is_newer {
-                    last_mouse_seq = Some(m.seq);
+                if accept_newer(&dg_mouse_seq, m.seq) {
                     // Latest-wins overwrite: NEVER drops newest coordinates when receiver is busy!
                     let _ = fast_mouse_tx.send(Some((m.seq, m.x, m.y)));
                 }
@@ -1626,12 +1812,7 @@ async fn accept_peer_session(
                 if !qlink_proto::capability::caps_allow(live_caps, qlink_proto::capability::CAP_CONTROL) {
                     continue;
                 }
-                let is_newer = match last_rel_seq {
-                    None => true,
-                    Some(prev) => rel.seq != prev && rel.seq.wrapping_sub(prev) < 0x8000_0000,
-                };
-                if is_newer {
-                    last_rel_seq = Some(rel.seq);
+                if accept_newer(&dg_rel_seq, rel.seq) {
                     let _ = dg_input_tx.try_send(InputEvent {
                         event: Some(InputKind::MouseRel(MouseMoveRel {
                             dx: rel.dx,
@@ -1645,12 +1826,7 @@ async fn accept_peer_session(
                 if !qlink_proto::capability::caps_allow(live_caps, qlink_proto::capability::CAP_CONTROL) {
                     continue;
                 }
-                let is_newer = match last_wheel_seq {
-                    None => true,
-                    Some(prev) => wh.seq != prev && wh.seq.wrapping_sub(prev) < 0x8000_0000,
-                };
-                if is_newer {
-                    last_wheel_seq = Some(wh.seq);
+                if accept_newer(&dg_wheel_seq, wh.seq) {
                     let _ = dg_input_tx.try_send(InputEvent {
                         event: Some(InputKind::MouseWheel(MouseWheel {
                             dx: wh.dx as i32,
@@ -1879,14 +2055,16 @@ async fn accept_peer_session(
         governor,
         fec_ratio: Arc::new(Mutex::new(if cellular_link { 0.10 } else { 0.08 })),
         idr_requested,
-        pacing_bitrate_kbps: Arc::new(AtomicU32::new(16_000)),
-        pacing_fps: Arc::new(AtomicU32::new(60)),
+        pacing_bitrate_kbps: Arc::new(AtomicU32::new(if cellular_link { 4_000 } else { 16_000 })),
+        pacing_fps: Arc::new(AtomicU32::new(if cellular_link { 30 } else { 60 })),
         last_idr_state: Arc::new(Mutex::new(None)),
         session_started: Instant::now(),
         pacer,
         max_shard_payload,
         capability_mask,
         _probe_responder: probe_responder_handle,
+        _assist_pump: assist_pump_handle,
+        bgp_assist,
         _portmap_lease: host_portmap_lease,
     };
     let _ = peer_tx.send(peer).await;
@@ -2273,6 +2451,8 @@ async fn accept_direct_lan_connection(
         max_shard_payload,
         capability_mask,
         _probe_responder: None,
+        _assist_pump: None,
+        bgp_assist: None,
         _portmap_lease: Arc::new(Mutex::new(None)),
     };
     let _ = peer_tx.send(peer).await;
@@ -2309,6 +2489,7 @@ mod relay_negotiation_tests {
                 relay_tls_addr: String::new(),
                 session_token: vec![7; 16],
                 expires_at_unix: 0,
+                ..Default::default()
             }))
             .unwrap();
         });
@@ -2329,9 +2510,9 @@ mod relay_negotiation_tests {
     #[test]
     fn red_team_post_idr_backlog_grace_prevents_self_oscillating_idr_storm() {
         let t0 = Instant::now();
-        // Normal cross-network P2P at 12 Mbps, 60fps: 96 KiB floor protects 1440p P-frames + RS-FEC
+        // Normal cross-network P2P at 12 Mbps, 60fps: 112 KiB floor protects 1440p/4K P-frames + RS-FEC
         let steady = compute_backlog_limit(RouteKind::Ipv4P2p, false, 12_000, 60, None, t0);
-        assert_eq!(steady, 96 * 1024);
+        assert_eq!(steady, 112 * 1024);
         // Right after emitting a 200 KiB IDR, P1 arriving 16ms later sees grace ceiling = 264 KiB
         // so P1 is NOT dropped by the IDR's own in-flight bytes!
         let during_grace = compute_backlog_limit(
@@ -2352,7 +2533,7 @@ mod relay_negotiation_tests {
             Some((t0, 200 * 1024)),
             t0 + Duration::from_millis(60),
         );
-        assert_eq!(after_grace, 96 * 1024);
+        assert_eq!(after_grace, 112 * 1024);
 
         // Keyframe backlog ceiling must keep >= 160 KiB recovery headroom on P2P (never 48 KiB deadlock!)
         let kf_p2p = compute_keyframe_backlog_limit(RouteKind::Ipv6Direct, false, steady);

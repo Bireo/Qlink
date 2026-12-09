@@ -29,10 +29,15 @@ if [[ ! -f /etc/qlink/hub.env ]]; then
   cat >/etc/qlink/hub.env <<EOF
 QLINK_HUB_WS_BIND=127.0.0.1:9000
 QLINK_HUB_STUN_BIND=0.0.0.0:3478
+QLINK_HUB_STUN2_BIND=0.0.0.0:3480
 QLINK_HUB_RELAY_BIND=0.0.0.0:3479
 QLINK_HUB_PUBLIC_HOST=${PUBLIC_HOST}
 QLINK_HUB_DATA_FILE=/var/lib/qlink/accounts.json
-QLINK_RELAY_MAX_MBPS=50
+QLINK_RELAY_MAX_MBPS=12
+QLINK_HUB_GLOBAL_MAX_MBPS=18
+QLINK_ASSIST_MAX_KBPS=512
+QLINK_ENABLE_BGP_ASSIST=true
+QLINK_RELAY_WORKERS=2
 QLINK_CF_RELAY_WS_URL=
 QLINK_CF_RELAY_HMAC_SECRET=
 QLINK_TRUSTED_PROXIES=127.0.0.1,::1
@@ -118,17 +123,30 @@ nginx -t
 systemctl enable nginx
 systemctl restart nginx
 
-echo "=== [5/5] Opening host firewall ports (80/tcp, 443/tcp, 3478/udp, 3479/udp) ==="
+echo "=== [5/5] Kernel UDP/BBR tuning & firewall ports (80/tcp, 443/tcp, 3478/udp, 3479/udp, 3480/udp) ==="
+cat >/etc/sysctl.d/99-qlink.conf <<'EOF'
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.core.rmem_default = 2097152
+net.core.wmem_default = 2097152
+net.core.netdev_max_backlog = 16384
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+sysctl --system >/dev/null 2>&1 || true
+
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
   ufw allow 80/tcp || true
   ufw allow 443/tcp || true
   ufw allow 3478/udp || true
   ufw allow 3479/udp || true
+  ufw allow 3480/udp || true
 elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
   firewall-cmd --permanent --add-port=80/tcp || true
   firewall-cmd --permanent --add-port=443/tcp || true
   firewall-cmd --permanent --add-port=3478/udp || true
   firewall-cmd --permanent --add-port=3479/udp || true
+  firewall-cmd --permanent --add-port=3480/udp || true
   firewall-cmd --reload || true
 fi
 
