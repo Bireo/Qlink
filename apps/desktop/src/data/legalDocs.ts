@@ -17,8 +17,8 @@ export const QLINK_LEGAL_META = {
   websiteUrl: "https://qlinkapp.top",
   contactEmail: "3347567186@qq.com",
   miitUrl: "https://beian.miit.gov.cn/",
-  // 备案已通过省通管局审核（订单号 2030894898639）；填入正式备案号即可直接展示
-  icpNumber: "",
+  // 已通过省通管局备案审核（订单号 2030894898639）
+  icpNumber: "黔ICP备2026023958号-1",
   publicSecurityNumber: "",
 } as const;
 

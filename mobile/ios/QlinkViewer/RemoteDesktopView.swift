@@ -4212,8 +4212,8 @@ private enum IOSLegalDocKind: String, Identifiable {
 }
 
 private enum IOSLegalDocs {
-    // 备案已通过省通管局审核（订单号 2030894898639）；填入正式备案号即可直接展示
-    static let icpNumber: String = ""
+    // 已通过省通管局备案审核（订单号 2030894898639）
+    static let icpNumber: String = "黔ICP备2026023958号-1"
     static var icpDisplayText: String {
         icpNumber.isEmpty ? "已通过省通管局备案审核（待填入正式备案号）" : icpNumber
     }

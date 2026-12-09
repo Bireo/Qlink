@@ -5506,8 +5506,8 @@ private fun saveRecentConnections(context: Context, items: List<RecentConnection
         .apply()
 }
 
-// 备案已通过省通管局审核（订单号 2030894898639）；填入正式备案号即可直接展示
-private const val QLINK_ICP_NUMBER = ""
+// 已通过省通管局备案审核（订单号 2030894898639）
+private const val QLINK_ICP_NUMBER = "黔ICP备2026023958号-1"
 private val QLINK_ICP_DISPLAY_TEXT: String
     get() = QLINK_ICP_NUMBER.ifBlank { "已通过省通管局备案审核（待填入正式备案号）" }
 
