@@ -717,11 +717,11 @@ fn apply_low_latency_dscp(sock: &socket2::Socket, is_v6: bool) {
     // priority queue, cutting LAN/Wi-Fi contention jitter by 3-12ms. Best-effort: ignored if OS denies.
     const DSCP_AF41_TOS: u32 = 0x88;
     let _ = sock.set_tos(DSCP_AF41_TOS);
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if is_v6 {
         let _ = sock.set_tclass_v6(DSCP_AF41_TOS);
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = is_v6;
 }
 
