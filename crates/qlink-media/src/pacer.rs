@@ -464,14 +464,21 @@ impl MicroPacer {
             return EnqueueOutcome::DirectSent;
         }
         let now = Instant::now();
-        // M4: Fix BOTH LAN burst short-circuits — LAN frames > 36 shards use light 1.5-4.0ms pacing!
-        let low_rtt_bypass = (is_lan && shards.len() <= LAN_DIRECT_BURST_SHARDS)
-            || (!is_lan
-                && !is_relay
-                && shards.len() <= 16
-                && rtt_ms.is_finite()
-                && rtt_ms > 0.0
-                && rtt_ms < 15.0);
+        let total_bytes: usize = shards.iter().map(|s| s.len()).sum();
+        // Distinguish ultra-clean wired LAN (<4.5ms) from routed/Wi-Fi LAN (>=4.5ms) so 9-20ms
+        // Wi-Fi/campus LANs never blast 34-60 shard frames in 19us microbursts, and small
+        // multi-shard FEC frames (<=1350B) never coalesce data+parity into a single UDP packet.
+        let is_wired_lan = is_lan && (!rtt_ms.is_finite() || rtt_ms <= 0.0 || rtt_ms < 4.5);
+        let small_coalesce_risk = shards.len() >= 2 && shards.len() <= 6 && total_bytes <= 1350;
+        let low_rtt_bypass = !small_coalesce_risk
+            && ((is_wired_lan && shards.len() <= LAN_DIRECT_BURST_SHARDS)
+                || (!is_lan
+                    && !is_relay
+                    && !is_keyframe
+                    && shards.len() <= 12
+                    && rtt_ms.is_finite()
+                    && rtt_ms > 0.0
+                    && rtt_ms < 15.0));
 
         let (lock, cv) = &*self.shared;
         let mut outcome = EnqueueOutcome::Queued;
@@ -488,12 +495,11 @@ impl MicroPacer {
                 outcome = EnqueueOutcome::DirectSent;
                 Some(shards)
             } else {
-                let total_bytes: usize = shards.iter().map(|s| s.len()).sum();
                 let smooth_on = smooth_pacer_enabled();
                 let fps_hint = st.pacing_fps_hint.clamp(15, 144);
                 let spread = if shards.len() <= 1 || low_rtt_bypass {
                     Duration::ZERO
-                } else if is_lan {
+                } else if is_wired_lan {
                     Self::compute_lan_light_spread_window(shards.len())
                 } else if smooth_on {
                     Self::compute_spread_window_smooth(
@@ -506,11 +512,14 @@ impl MicroPacer {
                 } else {
                     Self::compute_spread_window_for_route(total_bytes, wire_kbps, is_keyframe, is_relay)
                 };
-                let step = if shards.len() > 1 && !spread.is_zero() {
+                let mut step = if shards.len() > 1 && !spread.is_zero() {
                     spread / (shards.len() as u32)
                 } else {
                     Duration::ZERO
                 };
+                if small_coalesce_risk && step < Duration::from_micros(1500) {
+                    step = Duration::from_micros(1500);
+                }
                 // Smooth cross-frame token-bucket carry: prevent stacking new P-frames on top of an
                 // in-flight IDR tail while still bounding max carry to <=0.9 frame intervals.
                 let max_carry_ms = if smooth_on && !is_lan {
@@ -705,6 +714,42 @@ impl MicroPacer {
         st.stats.frames_enqueued += 1;
         st.stats.lan_bypass_frames += 1;
         st.stats.shards_sent += shards.len() as u64;
+    }
+
+    /// Schedules delayed parity shards on the pacer thread so small-frame FEC parity never
+    /// coalesces into the same QUIC UDP packet as its data shards (0ms added clean latency).
+    pub fn enqueue_delayed_shards(
+        &self,
+        frame_id: u32,
+        is_keyframe: bool,
+        shards: Vec<Bytes>,
+        initial_delay: Duration,
+        step: Duration,
+        is_lan: bool,
+    ) {
+        if shards.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        let total = shards.len().min(u16::MAX as usize) as u16;
+        for (i, payload) in shards.into_iter().enumerate() {
+            if st.paced_queue.len() >= MAX_PACED_QUEUE_SHARDS {
+                break;
+            }
+            let release_at = now + initial_delay + step.saturating_mul(i as u32);
+            st.paced_queue.push_back(PacedShard {
+                frame_id,
+                payload,
+                release_at,
+                is_keyframe,
+                shard_idx: i.min(u16::MAX as usize) as u16,
+                total_shards: total,
+                is_lan,
+            });
+        }
+        cv.notify_one();
     }
 
     /// Handles an incoming 14-byte `0x24` `NackShardsDatagram` (default low-RTT direct context).
@@ -1347,5 +1392,37 @@ mod tests {
         );
         let slow_wan_kf = MicroPacer::compute_spread_window_smooth(150_000, 1_000, 30, true, false);
         assert!(slow_wan_kf <= Duration::from_millis(350));
+    }
+
+    #[test]
+    fn wifi_lan_large_burst_and_small_fec_frames_never_bypass_pacer() {
+        let sent = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let sent_c = sent.clone();
+        let pacer = MicroPacer::new(Arc::new(move |_b| {
+            sent_c.lock().unwrap().push(Instant::now());
+        }));
+        // 10ms Wi-Fi/campus LAN with 34 shards must NOT bypass onto 19us microburst!
+        let large_shards: Vec<Bytes> = (0..34).map(|_| Bytes::from(vec![0xAAu8; 1080])).collect();
+        let out_large = pacer.enqueue_frame_routed_checked(100, false, large_shards, 35_000, 10.0, true, false);
+        assert_eq!(out_large, EnqueueOutcome::Queued, "10ms Wi-Fi LAN 34-shard frame must be paced");
+
+        // Small k=1,m=1 (2x 204B = 408B <= 1350B) must NOT bypass so Quinn cannot coalesce data+parity into 1 UDP pkt!
+        let small_fec: Vec<Bytes> = (0..2).map(|_| Bytes::from(vec![0x55u8; 204])).collect();
+        let out_small = pacer.enqueue_frame_routed_checked(101, false, small_fec, 35_000, 9.5, false, false);
+        assert_eq!(out_small, EnqueueOutcome::Queued, "small k=1,m=1 FEC frame must be staggered, not coalesced");
+
+        // Verify enqueue_delayed_shards delivers staggered parity asynchronously
+        let t0 = Instant::now();
+        pacer.enqueue_delayed_shards(
+            102,
+            false,
+            vec![Bytes::from_static(b"parity0")],
+            Duration::from_millis(3),
+            Duration::from_millis(1),
+            true,
+        );
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(sent.lock().unwrap().len() >= 37);
+        assert!(t0.elapsed() >= Duration::from_millis(3));
     }
 }

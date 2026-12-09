@@ -262,7 +262,12 @@ export const DevMonitorDrawer: React.FC<DevMonitorDrawerProps> = ({
   const anomalySummary = useMemo(() => {
     const map = new Map<string, { count: number; latest: DevTelemetryItem }>();
     for (const ev of events) {
-      const key = ev.tag || (ev.level === "ERROR" ? "ERROR" : "");
+      let key = ev.tag || (ev.level === "ERROR" ? "ERROR" : "");
+      if (!key && ev.level === "WARN" && ev.action === "viewer_hud") {
+        const d = (ev.data || {}) as Record<string, unknown>;
+        if (typeof d.fps === "number" && d.fps < 10) key = "LOW_FPS_FREEZE";
+        else if (Number(d.dropped_frames || 0) > 0 || Number(d.fec_unrec_pct || 0) > 0) key = "NET_DROP_STALL";
+      }
       if (!key) continue;
       const cur = map.get(key);
       map.set(key, { count: (cur?.count || 0) + 1, latest: ev });

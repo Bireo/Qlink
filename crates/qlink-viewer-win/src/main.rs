@@ -185,21 +185,52 @@ fn default_identity_path() -> PathBuf {
 fn install_viewer_crash_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if let Some(base) = directories::ProjectDirs::from("io", "qlink", "Qlink") {
-            let dir = base.data_local_dir().join("crashes");
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".into());
+        let bt = std::backtrace::Backtrace::force_capture();
+        let body = format!(
+            "ts={ts}\ncomponent=qlink-viewer-win\nlocation={loc}\ninfo={info}\nbacktrace:\n{bt}\n"
+        );
+        let crash_dir = std::env::var_os("QLINK_DEV_LOG_DIR")
+            .map(|d| PathBuf::from(d).join("crashes"))
+            .or_else(|| {
+                let app_name = if std::env::var("QLINK_CHANNEL")
+                    .map(|c| c.eq_ignore_ascii_case("dev"))
+                    .unwrap_or(false)
+                {
+                    "QlinkDev"
+                } else {
+                    "Qlink"
+                };
+                directories::ProjectDirs::from("io", "qlink", app_name)
+                    .map(|b| b.data_local_dir().join("crashes"))
+            });
+        if let Some(dir) = crash_dir {
             let _ = std::fs::create_dir_all(&dir);
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let path = dir.join(format!("viewer-panic-{ts}.log"));
-            let loc = info
-                .location()
-                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-                .unwrap_or_else(|| "unknown".into());
-            let body = format!("ts={ts}\ncomponent=qlink-viewer-win\nlocation={loc}\ninfo={info}\n");
-            let _ = std::fs::write(path, body);
+            let _ = std::fs::write(dir.join(format!("viewer-panic-{ts}.log")), &body);
         }
+        let msg = serde_json::json!({
+            "location": loc,
+            "info": info.to_string(),
+        })
+        .to_string();
+        qlink_media::diagnostics::dev_telemetry().emit(
+            "ERROR",
+            "CRASH",
+            "viewer.crash",
+            "panic",
+            "err",
+            0,
+            "",
+            "",
+            &msg,
+        );
         prev(info);
     }));
 }
@@ -659,8 +690,11 @@ async fn main() -> Result<()> {
     let legacy_decode_queue = std::env::var("QLINK_LEGACY_DECODE_QUEUE")
         .map(|v| v.trim() == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    // Match fec.rs reorder burst capacity (up to 12 deferred P-frames at 120fps) so a single
+    // reorder flush never overflows the decode queue into a spurious WaitingForIdr freeze;
+    // BatchDecodeScheduler still drains all queued frames and presents only the newest picture.
     let (dec_in_tx, mut dec_in_rx) =
-        qlink_media::pipeline::frame_queue::<ReconstructedFrame>(if legacy_decode_queue { 4 } else { 3 });
+        qlink_media::pipeline::frame_queue::<ReconstructedFrame>(if legacy_decode_queue { 8 } else { 12 });
     let (idr_req_tx, mut idr_req_rx) = mpsc::channel::<u32>(8);
     let (hud_res_tx, mut hud_res_rx) = mpsc::channel::<(u32, u32)>(8);
     let dec_ms_tenths = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -696,7 +730,7 @@ async fn main() -> Result<()> {
             let mut scheduler = if legacy_decode_queue {
                 BatchDecodeScheduler::<ReconstructedFrame>::default()
             } else {
-                BatchDecodeScheduler::<ReconstructedFrame>::with_limits(8, 4, Duration::from_millis(4))
+                BatchDecodeScheduler::<ReconstructedFrame>::with_limits(12, 6, Duration::from_millis(4))
             };
             #[cfg(windows)]
             let av_waiter = qlink_win_codec::timer::HiResWaiter::new();

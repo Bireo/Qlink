@@ -1138,10 +1138,12 @@ export default function App() {
         if (cancelled) return;
         const activeSet = new Set(activeList);
 
-        // Release leases for viewer windows that have exited
+        // Release leases for viewer windows that have exited (track justReleased so the stale-lease healer below doesn't double-fire)
+        const justReleased = new Set<string>();
         for (const prevId of Array.from(trackedViewersRef.current)) {
           if (!activeSet.has(prevId)) {
             trackedViewersRef.current.delete(prevId);
+            justReleased.add(prevId);
             void hubControlSession(
               prefsRef.current.hubHttp,
               token,
@@ -1163,7 +1165,8 @@ export default function App() {
             dev.controlled_by_id &&
             canonicalId(dev.controlled_by_id) === canonicalId(localInfo.device_id) &&
             !activeSet.has(dev.device_id) &&
-            !trackedViewersRef.current.has(dev.device_id)
+            !trackedViewersRef.current.has(dev.device_id) &&
+            !justReleased.has(dev.device_id)
           ) {
             void hubControlSession(
               prefsRef.current.hubHttp,

@@ -102,7 +102,7 @@ pub fn optimal_parity_shards(k: usize, loss_pct: f32, is_keyframe: bool, congest
     let raw_m = (mean + z * sigma).ceil() as usize;
     let min_m = if is_keyframe {
         if p >= 0.01 { 2 } else { 1 }
-    } else if p >= 0.03 && k >= 3 {
+    } else if (p >= 0.03 && k >= 3) || (p >= 0.015 && k >= 10) {
         2
     } else if p >= 0.005 {
         1
@@ -543,8 +543,13 @@ impl FecDecoder {
     }
 
     fn pframe_effective_grace(&self, assembly: &FrameAssembly) -> Duration {
-        if assembly.nack_sent_at.is_some() && self.rtt_ms > 0.0 && self.rtt_ms < PFRAME_NACK_MAX_RTT_MS {
-            let nack_ms = (self.rtt_ms * 1.65).clamp(self.reorder_grace.as_millis() as f64, 60.0) as u64;
+        if assembly.nack_sent_at.is_some()
+            && self.rtt_ms.is_finite()
+            && self.rtt_ms > 0.0
+            && self.rtt_ms < PFRAME_NACK_MAX_RTT_MS
+        {
+            let floor_ms = self.reorder_grace.as_millis() as f64;
+            let nack_ms = (self.rtt_ms * 1.65).min(60.0).max(floor_ms) as u64;
             Duration::from_millis(nack_ms)
         } else {
             self.reorder_grace
@@ -1710,5 +1715,39 @@ mod tests {
         // Duplicate of same late shard must NOT double-credit
         let o3 = dec.push_datagram(shards[1].clone(), t0 + Duration::from_millis(4));
         assert_eq!(o3.reordered_late_shards, 0);
+    }
+
+    #[test]
+    fn pframe_effective_grace_never_panics_when_reorder_grace_exceeds_60ms() {
+        // Regression (Dec 9 PC-to-PC crash): jitter >= 31ms pushes reorder_grace > 60ms (e.g. 64-74ms)
+        // while rtt_ms < 40ms. Sending a P-frame NACK previously panicked inside f64::clamp(min=70, max=60).
+        let mut dec = FecDecoder::new();
+        dec.set_network_conditions(12.0, 40.0);
+        assert!(dec.reorder_grace.as_millis() > 60);
+
+        let t0 = Instant::now();
+        let payload = vec![0xA5u8; 10 * 1000]; // multi-shard P-frame
+        let meta = FrameMeta {
+            codec: 2,
+            display_index: 0,
+            frame_id: 2296,
+            rtp_ts_90k: 90_000,
+            keyframe: false,
+            new_frame: true,
+        };
+        let shards = encode_frame_v2(&payload, meta, FrameTelemetryV2::default(), 0.10).unwrap();
+        // Drop two mid shards so holes > parity triggers a P-frame NACK
+        for (i, sh) in shards.iter().enumerate() {
+            if i == 5 || i == 6 {
+                continue;
+            }
+            let _ = dec.push_datagram(sh.clone(), t0 + Duration::from_micros((i as u64) * 20));
+        }
+        // Trigger expire/grace checks with active NACK and reorder_grace > 60ms: must NOT panic!
+        let _ = dec.expire(t0 + Duration::from_millis(20));
+        let _ = dec.expire(t0 + Duration::from_millis(90));
+        // Also verify P-frame burst floor for k>=10 under 2% loss gets m>=2
+        let (k, m, _) = plan_shards_adaptive(12 * 1050, 2.0, false, false, 0.08, 1128);
+        assert!(k >= 10 && m >= 2, "expected m>=2 for k={k} at 2% loss, got m={m}");
     }
 }

@@ -722,10 +722,11 @@ impl NetSqc {
             }
             let prev = self.total_budget_kbps;
             self.pre_drop_budget_kbps.get_or_insert((prev, now));
+            let lan_lo = 2_000.0_f32.min(ceiling as f32);
             self.total_budget_kbps = ((self.total_budget_kbps as f32)
                 * self.tuning.lan_gentle_backoff_factor)
                 .round()
-                .clamp(2_000.0, ceiling as f32) as u32;
+                .clamp(lan_lo, ceiling as f32) as u32;
             self.fec_ratio = (s.transport_loss_pct / 100.0 * 1.4).clamp(0.0, 0.15);
             self.lan_loss_streak = 0;
             self.lan_rtt_streak = 0;
@@ -841,9 +842,10 @@ impl NetSqc {
             let reason = if random_cooled && need_trim {
                 // Gentle -8% safety trim only on heavy unrecovered random bursts (never cliff-drop)
                 self.pre_drop_budget_kbps.get_or_insert((prev, now));
+                let rand_lo = 1_500.0_f32.min(ceiling as f32);
                 self.total_budget_kbps = ((self.total_budget_kbps as f32) * 0.92)
                     .round()
-                    .clamp(1_500.0, ceiling as f32) as u32;
+                    .clamp(rand_lo, ceiling as f32) as u32;
                 self.last_backoff_at = Some(now);
                 budget_trimmed = true;
                 emit_decision_trace(
@@ -927,15 +929,16 @@ impl NetSqc {
         } else {
             self.tuning.wan_loss_backoff_factor.max(0.78)
         };
+        let cong_lo = 1_200u32.min(ceiling);
         let mut next_budget = ((self.total_budget_kbps as f32) * factor)
             .round()
-            .clamp(1_200.0, ceiling as f32) as u32;
+            .clamp(cong_lo as f32, ceiling as f32) as u32;
         if s.actual_bitrate_kbps >= 1_000 && (s.actual_bitrate_kbps as f32) < (next_budget as f32) {
             // Pull oversized target closer to delivered BWE so queues actually drain
-            let bwe_anchor = ((s.actual_bitrate_kbps as f32) * 1.10).max(1_200.0) as u32;
+            let bwe_anchor = ((s.actual_bitrate_kbps as f32) * 1.10).max(cong_lo as f32) as u32;
             next_budget = next_budget.min(bwe_anchor.max(next_budget * 3 / 4));
         }
-        self.total_budget_kbps = next_budget.clamp(1_200, ceiling);
+        self.total_budget_kbps = next_budget.clamp(cong_lo, ceiling);
         self.record_congestion_ceiling(prev, self.total_budget_kbps, true, now);
         if self.anti_osc {
             self.estimated_bw_kbps = self.estimated_bw_kbps.min(self.total_budget_kbps as f32 * 1.05);

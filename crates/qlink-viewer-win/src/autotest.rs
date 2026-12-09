@@ -141,10 +141,23 @@ fn summarize_stage(
     let mut decs = Vec::new();
     let mut codecs = std::collections::BTreeSet::new();
     let mut local_drops = 0u64;
+    let mut dropped_frames_sum = 0u64;
+    let mut zero_fps_samples = 0usize;
+    let mut stalls = Vec::new();
     for s in snaps {
         if let Some(v) = s.get("fps").and_then(|v| v.as_f64()) {
             fpss.push(v);
+            if v < 1.0 {
+                zero_fps_samples += 1;
+            }
         }
+        if let Some(v) = s.get("stall_ratio_pct").and_then(|v| v.as_f64()) {
+            stalls.push(v.max(0.0));
+        }
+        dropped_frames_sum += s
+            .get("dropped_frames")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         if let Some(v) = s.get("rtt_ms").and_then(|v| v.as_f64()) {
             if v > 0.0 {
                 rtts.push(v);
@@ -181,6 +194,9 @@ fn summarize_stage(
     if fps_p50 < 12.0 {
         fails.push(format!("low_fps_p50:{fps_p50:.1}"));
     }
+    if zero_fps_samples >= 2 {
+        fails.push(format!("freeze_fps_zero:{zero_fps_samples}_samples"));
+    }
     let rtt_lim = if id.contains("T7") || id.contains("T9") {
         450.0
     } else {
@@ -200,6 +216,8 @@ fn summarize_stage(
         "kbps_p50": pct(&kbss, 50.0).round(),
         "kbps_max": kbss.iter().cloned().fold(0.0_f64, f64::max).round(),
         "loss_p95_pct": (loss_p95 * 100.0).round() / 100.0,
+        "stall_p95_pct": (pct(&stalls, 95.0) * 10.0).round() / 10.0,
+        "dropped_frames_sum": dropped_frames_sum,
         "dec_p50_ms": (pct(&decs, 50.0) * 10.0).round() / 10.0,
         "local_drop_sum": local_drops,
         "codecs": codecs.into_iter().collect::<Vec<_>>(),

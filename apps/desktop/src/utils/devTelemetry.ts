@@ -243,21 +243,44 @@ export async function uploadDevDiagBundleToHub(
     bytes[i] = binStr.charCodeAt(i);
   }
   const base = hubHttp.trim().replace(/\/+$/, "");
-  const resp = await fetch(`${base}/api/dev/diag-upload`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/zip",
-      "X-Qlink-Platform": "win-desktop",
-      "X-Qlink-Device-Id": deviceId || "nodev",
-      "X-Qlink-Session-Id": sessionId || "idle",
-      "X-Qlink-Slice": sliceOnly ? "1" : "0",
-    },
-    body: bytes,
-  });
+  const startedAt = performance.now();
+  let resp: Response;
+  try {
+    resp = await fetch(`${base}/api/dev/diag-upload`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/zip",
+        "X-Qlink-Platform": "win-desktop",
+        "X-Qlink-Device-Id": deviceId || "nodev",
+        "X-Qlink-Session-Id": sessionId || "idle",
+        "X-Qlink-Slice": sliceOnly ? "1" : "0",
+      },
+      body: bytes,
+    });
+  } catch (e: unknown) {
+    devRecord("ERROR", "http.api", "POST /api/dev/diag-upload", "err", performance.now() - startedAt, {
+      bytes: bytes.length,
+      sliceOnly,
+      error: e instanceof Error ? e.message : String(e),
+    });
+    throw e;
+  }
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
+    devRecord("ERROR", "http.api", "POST /api/dev/diag-upload", "err", performance.now() - startedAt, {
+      status: resp.status,
+      bytes: bytes.length,
+      sliceOnly,
+      error: data?.error || resp.statusText,
+    });
     throw new Error(data?.error || `上传诊断包失败 (${resp.status})`);
   }
+  devRecord("INFO", "http.api", "POST /api/dev/diag-upload", "ok", performance.now() - startedAt, {
+    status: resp.status,
+    id: String(data.id || ""),
+    bytes: Number(data.bytes || bytes.length),
+    sliceOnly,
+  });
   return { id: String(data.id || ""), file: String(data.file || ""), bytes: Number(data.bytes || bytes.length) };
 }

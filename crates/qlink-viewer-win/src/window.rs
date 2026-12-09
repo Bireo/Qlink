@@ -4386,7 +4386,9 @@ mod win_impl {
 
                                 if max_scroll > 1.0 {
                                     let track_x = in_r - sb_track_w;
-                                    let thumb_bar_h = (view_h * (view_h / content_h)).clamp(24.0 * s, view_h * 0.85);
+                                    let max_thumb = (view_h * 0.85).max(1.0);
+                                    let min_thumb = (24.0 * s).min(max_thumb);
+                                    let thumb_bar_h = (view_h * (view_h / content_h)).clamp(min_thumb, max_thumb);
                                     let bar_y = grid_top + (scroll_y / max_scroll) * (view_h - thumb_bar_h);
                                     fill_rrect(
                                         &rt,

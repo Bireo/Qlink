@@ -451,16 +451,27 @@ impl HostVideoSender {
         } else {
             quinn_free >= QUIC_DGRAM_SEND_BUF_BYTES.saturating_sub(WAN_QUINN_VIDEO_CAP_PFRAME)
         };
+        let wired_lan = live_route == RouteKind::LanDirect
+            && (!rtt_ms.is_finite() || rtt_ms <= 0.0 || rtt_ms < 4.5);
+        let wifi_lan_small_clean = live_route == RouteKind::LanDirect
+            && link_is_clean
+            && !congested
+            && !meta.keyframe
+            && count <= 12;
         let low_rtt_direct = quinn_fifo_shallow
             && self.pacer.is_queue_empty()
-            && ((live_route == RouteKind::LanDirect
+            && ((wired_lan
+                && link_is_clean
+                && !congested
                 && count <= qlink_media::pacer::LAN_DIRECT_BURST_SHARDS)
+                || wifi_lan_small_clean
                 || (!is_relay
                     && !startup_pacing
                     && !meta.keyframe
                     && ((allow_tiny_bypass && count <= 4)
                         || (!self.hotspot_link
                             && link_is_clean
+                            && !congested
                             && count <= 16
                             && rtt_ms > 0.0
                             && rtt_ms < 25.0))));
@@ -476,9 +487,28 @@ impl HostVideoSender {
 
         if low_rtt_direct {
             // LAN & low-RTT direct P2P: populate RetransmitRing for 0x24 NACK rescue, then emit with
-            // zero timer sleeps & 24-shard cooperative yields so concurrent control/input tasks never stall!
+            // zero timer sleeps & 8-shard cooperative yields so concurrent control/input tasks never stall!
+            // Anti-coalescing guard: when a small frame has FEC parity (`m > 0`) and fits within ~1 UDP
+            // packet, emit data shards `0..k` immediately (0ms added latency) and stagger parity shards
+            // `+2ms` via MicroPacer so Quinn never packs data+parity into the same UDP packet!
             self.pacer
                 .record_lan_fast_frame(meta.frame_id, meta.keyframe, &shards, rtt_ms);
+            let mut shards = shards;
+            let delayed_parity = if count >= 2 && wire_bytes <= effective_mtu.saturating_add(256) {
+                if let Some((vh0, _)) = qlink_proto::media::VideoShardHeader::decode(shards[0].clone()) {
+                    let k = usize::from(vh0.data_shards);
+                    if vh0.parity_shards > 0 && k > 0 && k < shards.len() {
+                        Some(shards.split_off(k))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let direct_count = shards.len();
             let burst = if std::env::var("QLINK_S2_QUEUE_BACKPRESSURE")
                 .map(|v| v.trim() != "0" && !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(true)
@@ -510,9 +540,19 @@ impl HostVideoSender {
                     Err(quinn::SendDatagramError::TooLarge) => return Ok(0),
                     Err(e) => return Err(anyhow!(e)),
                 }
-                if count > burst && (idx + 1) % burst == 0 && idx + 1 < count {
+                if direct_count > burst && (idx + 1) % burst == 0 && idx + 1 < direct_count {
                     tokio::task::yield_now().await;
                 }
+            }
+            if let Some(parity) = delayed_parity {
+                self.pacer.enqueue_delayed_shards(
+                    meta.frame_id,
+                    meta.keyframe,
+                    parity,
+                    Duration::from_millis(2),
+                    Duration::from_millis(1),
+                    live_route == RouteKind::LanDirect,
+                );
             }
         } else {
             // Cross-network P2P / large LAN IDR (>36 shards) / Hotspot / Relay: MicroPacer dispersion.

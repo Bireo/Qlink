@@ -3996,6 +3996,46 @@ async fn dev_export_zip_bundle(
             extra_owned.push((format!("{prefix}latest.jsonl"), buf.into_bytes()));
         }
     }
+    // Include recent panic/crash logs from dev & legacy crash directories so crashes are never invisible in ZIPs.
+    let mut crash_dirs = vec![ldir.join("crashes")];
+    if let Some(parent) = ldir.parent() {
+        crash_dirs.push(parent.join("crashes"));
+    }
+    if let Some(prod_base) = directories::ProjectDirs::from("io", "qlink", "Qlink") {
+        let legacy_dir = prod_base.data_local_dir().join("crashes");
+        if !crash_dirs.contains(&legacy_dir) {
+            crash_dirs.push(legacy_dir);
+        }
+    }
+    let mut crash_files: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    for cdir in crash_dirs {
+        if let Ok(rd) = std::fs::read_dir(&cdir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let Ok(meta) = std::fs::metadata(&p) else { continue };
+                if !meta.is_file() || meta.len() == 0 || meta.len() > 512 * 1024 {
+                    continue;
+                }
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+                if name.ends_with(".log") || name.ends_with(".txt") {
+                    crash_files.push((
+                        meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+                        name.to_string(),
+                        p,
+                    ));
+                }
+            }
+        }
+    }
+    crash_files.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut seen_crash_names = std::collections::HashSet::new();
+    for (_, name, p) in crash_files.into_iter().take(12) {
+        if seen_crash_names.insert(name.clone()) {
+            if let Ok(bytes) = std::fs::read(&p) {
+                extra_owned.push((format!("crashes/{name}"), bytes));
+            }
+        }
+    }
     // Flush live Host & Viewer Stage 7 buffers (.pcapng / perf_trace / sqc_decisions / sys_resources) before zipping!
     broadcast_stage7_ipc(&state, r#"{"type":"flush_stage7"}"#);
     tokio::time::sleep(Duration::from_millis(120)).await;
