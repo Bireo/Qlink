@@ -164,6 +164,7 @@ struct AppState {
     prevent_sleep: Mutex<bool>,
     close_action: Mutex<String>,
     pending_update: Mutex<Option<PendingUpdateTask>>,
+    update_cancel: Arc<AtomicBool>,
     file_session_cache: Mutex<HashMap<String, FileWorker>>,
 }
 
@@ -3812,6 +3813,431 @@ fn is_safe_update_installer_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
+#[derive(Clone, Serialize)]
+struct UpdateDownloadProgress {
+    received: u64,
+    total: u64,
+    speed_bps: u64,
+}
+
+#[cfg(windows)]
+fn winhttp_download_to_file(
+    app: &AppHandle,
+    url: &str,
+    target_path: &std::path::Path,
+    expected_size: u64,
+    cancel: &AtomicBool,
+) -> Result<u64, String> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct UrlComponentsW {
+        dw_struct_size: u32,
+        lpsz_scheme: *mut u16,
+        dw_scheme_length: u32,
+        n_scheme: i32,
+        lpsz_host_name: *mut u16,
+        dw_host_name_length: u32,
+        n_port: u16,
+        lpsz_user_name: *mut u16,
+        dw_user_name_length: u32,
+        lpsz_password: *mut u16,
+        dw_password_length: u32,
+        lpsz_url_path: *mut u16,
+        dw_url_path_length: u32,
+        lpsz_extra_info: *mut u16,
+        dw_extra_info_length: u32,
+    }
+
+    #[link(name = "winhttp")]
+    extern "system" {
+        fn WinHttpOpen(
+            agent: *const u16,
+            access_type: u32,
+            proxy: *const u16,
+            proxy_bypass: *const u16,
+            flags: u32,
+        ) -> *mut c_void;
+        fn WinHttpSetTimeouts(
+            handle: *mut c_void,
+            resolve_timeout: i32,
+            connect_timeout: i32,
+            send_timeout: i32,
+            receive_timeout: i32,
+        ) -> i32;
+        fn WinHttpCrackUrl(
+            url: *const u16,
+            url_len: u32,
+            flags: u32,
+            components: *mut UrlComponentsW,
+        ) -> i32;
+        fn WinHttpConnect(
+            session: *mut c_void,
+            server_name: *const u16,
+            server_port: u16,
+            reserved: u32,
+        ) -> *mut c_void;
+        fn WinHttpOpenRequest(
+            connect: *mut c_void,
+            verb: *const u16,
+            object_name: *const u16,
+            version: *const u16,
+            referrer: *const u16,
+            accept_types: *const *const u16,
+            flags: u32,
+        ) -> *mut c_void;
+        fn WinHttpSendRequest(
+            request: *mut c_void,
+            headers: *const u16,
+            headers_len: u32,
+            optional: *const c_void,
+            optional_len: u32,
+            total_len: u32,
+            context: usize,
+        ) -> i32;
+        fn WinHttpReceiveResponse(request: *mut c_void, reserved: *mut c_void) -> i32;
+        fn WinHttpQueryHeaders(
+            request: *mut c_void,
+            info_level: u32,
+            name: *const u16,
+            buffer: *mut c_void,
+            buffer_len: *mut u32,
+            index: *mut u32,
+        ) -> i32;
+        fn WinHttpReadData(
+            request: *mut c_void,
+            buffer: *mut c_void,
+            bytes_to_read: u32,
+            bytes_read: *mut u32,
+        ) -> i32;
+        fn WinHttpCloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    struct WinHttpGuard(*mut c_void);
+    impl Drop for WinHttpGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
+    const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
+    const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+    const INTERNET_SCHEME_HTTPS: i32 = 2;
+    const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
+    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+
+    let url_w: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut host_buf = vec![0u16; 512];
+    let mut path_buf = vec![0u16; 2048];
+    let mut extra_buf = vec![0u16; 2048];
+    let mut comps = UrlComponentsW {
+        dw_struct_size: std::mem::size_of::<UrlComponentsW>() as u32,
+        lpsz_scheme: std::ptr::null_mut(),
+        dw_scheme_length: 0,
+        n_scheme: 0,
+        lpsz_host_name: host_buf.as_mut_ptr(),
+        dw_host_name_length: host_buf.len() as u32,
+        n_port: 0,
+        lpsz_user_name: std::ptr::null_mut(),
+        dw_user_name_length: 0,
+        lpsz_password: std::ptr::null_mut(),
+        dw_password_length: 0,
+        lpsz_url_path: path_buf.as_mut_ptr(),
+        dw_url_path_length: path_buf.len() as u32,
+        lpsz_extra_info: extra_buf.as_mut_ptr(),
+        dw_extra_info_length: extra_buf.len() as u32,
+    };
+    if unsafe { WinHttpCrackUrl(url_w.as_ptr(), 0, 0, &mut comps) } == 0 {
+        return Err("无效的更新下载地址".into());
+    }
+    let host_len = comps.dw_host_name_length as usize;
+    let host_w: Vec<u16> = host_buf[..host_len]
+        .iter()
+        .copied()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut object_w: Vec<u16> = path_buf[..comps.dw_url_path_length as usize].to_vec();
+    if comps.dw_extra_info_length > 0 {
+        object_w.extend_from_slice(&extra_buf[..comps.dw_extra_info_length as usize]);
+    }
+    if object_w.is_empty() {
+        object_w.push(b'/' as u16);
+    }
+    object_w.push(0);
+
+    let agent_w: Vec<u16> = "Qlink-Updater/2.1\0".encode_utf16().collect();
+    let mut h_session = unsafe {
+        WinHttpOpen(
+            agent_w.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        )
+    };
+    if h_session.is_null() {
+        h_session = unsafe {
+            WinHttpOpen(
+                agent_w.as_ptr(),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+            )
+        };
+    }
+    if h_session.is_null() {
+        return Err("初始化系统网络组件失败".into());
+    }
+    let _session_guard = WinHttpGuard(h_session);
+    unsafe {
+        WinHttpSetTimeouts(h_session, 10_000, 15_000, 30_000, 60_000);
+    }
+
+    let h_conn = unsafe { WinHttpConnect(h_session, host_w.as_ptr(), comps.n_port, 0) };
+    if h_conn.is_null() {
+        return Err("无法连接更新服务器".into());
+    }
+    let _conn_guard = WinHttpGuard(h_conn);
+
+    let verb_w: Vec<u16> = "GET\0".encode_utf16().collect();
+    let req_flags = if comps.n_scheme == INTERNET_SCHEME_HTTPS {
+        WINHTTP_FLAG_SECURE
+    } else {
+        0
+    };
+    let h_req = unsafe {
+        WinHttpOpenRequest(
+            h_conn,
+            verb_w.as_ptr(),
+            object_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            req_flags,
+        )
+    };
+    if h_req.is_null() {
+        return Err("创建下载请求失败".into());
+    }
+    let _req_guard = WinHttpGuard(h_req);
+
+    if unsafe {
+        WinHttpSendRequest(
+            h_req,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            0,
+            0,
+        )
+    } == 0
+    {
+        return Err(format!(
+            "连接更新服务器失败 ({})",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if unsafe { WinHttpReceiveResponse(h_req, std::ptr::null_mut()) } == 0 {
+        return Err(format!(
+            "等待更新服务器响应超时 ({})",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let mut status_code: u32 = 0;
+    let mut status_sz: u32 = std::mem::size_of::<u32>() as u32;
+    unsafe {
+        WinHttpQueryHeaders(
+            h_req,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            std::ptr::null(),
+            &mut status_code as *mut u32 as *mut c_void,
+            &mut status_sz,
+            std::ptr::null_mut(),
+        );
+    }
+    if status_code != 200 && status_code != 206 {
+        return Err(format!("下载更新包失败 (HTTP {status_code})"));
+    }
+
+    let mut cl_buf = [0u16; 64];
+    let mut cl_sz = (cl_buf.len() * 2) as u32;
+    let header_len = if unsafe {
+        WinHttpQueryHeaders(
+            h_req,
+            WINHTTP_QUERY_CONTENT_LENGTH,
+            std::ptr::null(),
+            cl_buf.as_mut_ptr() as *mut c_void,
+            &mut cl_sz,
+            std::ptr::null_mut(),
+        )
+    } != 0
+    {
+        let n = (cl_sz as usize / 2).min(cl_buf.len());
+        String::from_utf16_lossy(&cl_buf[..n])
+            .trim_matches('\0')
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let total = if header_len > 0 { header_len } else { expected_size };
+
+    let mut file =
+        std::fs::File::create(target_path).map_err(|e| format!("创建临时安装包失败: {e}"))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut received: u64 = 0;
+    let started = Instant::now();
+    let mut last_emit = Instant::now() - Duration::from_millis(200);
+
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            drop(file);
+            let _ = std::fs::remove_file(target_path);
+            return Err("已取消更新".into());
+        }
+        let mut bytes_read: u32 = 0;
+        let ok = unsafe {
+            WinHttpReadData(
+                h_req,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len() as u32,
+                &mut bytes_read,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "下载中断 ({})",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if bytes_read == 0 {
+            break;
+        }
+        file.write_all(&buf[..bytes_read as usize])
+            .map_err(|e| format!("写入更新包失败: {e}"))?;
+        received += bytes_read as u64;
+
+        if last_emit.elapsed() >= Duration::from_millis(80) {
+            last_emit = Instant::now();
+            let elapsed = started.elapsed().as_secs_f64().max(0.05);
+            let _ = app.emit_to(
+                "updater",
+                "update-download-progress",
+                UpdateDownloadProgress {
+                    received,
+                    total,
+                    speed_bps: (received as f64 / elapsed) as u64,
+                },
+            );
+        }
+    }
+
+    file.flush().map_err(|e| format!("刷新安装包失败: {e}"))?;
+    if received < 128 * 1024 {
+        return Err("下载的安装包数据不完整".into());
+    }
+    let elapsed = started.elapsed().as_secs_f64().max(0.05);
+    let _ = app.emit_to(
+        "updater",
+        "update-download-progress",
+        UpdateDownloadProgress {
+            received,
+            total: total.max(received),
+            speed_bps: (received as f64 / elapsed) as u64,
+        },
+    );
+    Ok(received)
+}
+
+#[tauri::command]
+async fn download_update_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    urls: Vec<String>,
+    file_name: String,
+    expected_size: Option<u64>,
+) -> Result<u64, String> {
+    let trimmed = file_name.trim().to_string();
+    if !is_safe_update_installer_name(&trimmed) {
+        return Err("无效的安装包文件名".into());
+    }
+    let valid_urls: Vec<String> = urls
+        .into_iter()
+        .map(|u| u.trim().to_string())
+        .filter(|u| {
+            u.starts_with("https://")
+                || u.starts_with("http://127.0.0.1")
+                || u.starts_with("http://localhost")
+        })
+        .collect();
+    if valid_urls.is_empty() {
+        return Err("未提供有效的 HTTPS 更新地址".into());
+    }
+
+    let dir = std::env::temp_dir().join(UPDATES_DIR_NAME);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
+    let target = dir.join(&trimmed);
+    let cancel = state.update_cancel.clone();
+    cancel.store(false, Ordering::Release);
+    let exp_size = expected_size.unwrap_or(0);
+
+    tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        {
+            let mut last_err = String::from("下载更新包失败");
+            for url in valid_urls {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("已取消更新".into());
+                }
+                match winhttp_download_to_file(&app, &url, &target, exp_size, &cancel) {
+                    Ok(n) => return Ok(n),
+                    Err(e) => {
+                        if cancel.load(Ordering::Acquire) {
+                            return Err("已取消更新".into());
+                        }
+                        last_err = e;
+                    }
+                }
+            }
+            Err(last_err)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (&app, &valid_urls, &target, exp_size, &cancel);
+            Err("当前平台不支持原生更新下载".into())
+        }
+    })
+    .await
+    .map_err(|e| format!("下载线程异常: {e}"))?
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") {
+        return Err("仅允许打开 HTTPS 链接".into());
+    }
+    #[cfg(windows)]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败: {e}"))?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn begin_update_download(file_name: String) -> Result<String, String> {
     let trimmed = file_name.trim();
@@ -3879,12 +4305,13 @@ async fn launch_standalone_updater(
     );
     let win = tauri::WebviewWindowBuilder::new(&app, "updater", url)
         .title("Qlink 更新")
-        .inner_size(440.0, 280.0)
-        .min_inner_size(440.0, 280.0)
-        .max_inner_size(440.0, 280.0)
+        .inner_size(396.0, 212.0)
+        .min_inner_size(396.0, 212.0)
+        .max_inner_size(396.0, 212.0)
         .resizable(false)
         .maximizable(false)
         .decorations(false)
+        .transparent(true)
         .shadow(false)
         .center()
         .visible(false)
@@ -3894,7 +4321,13 @@ async fn launch_standalone_updater(
             format!("创建独立更新窗口失败: {e}")
         })?;
 
-    apply_window_theme_chrome(&win, dark, false);
+    let icon_bytes = if dark { ICON_DARK_RGBA } else { ICON_LIGHT_RGBA };
+    let _ = win.set_icon(tauri::image::Image::new(icon_bytes, 64, 64));
+    let _ = win.set_theme(Some(if dark {
+        tauri::Theme::Dark
+    } else {
+        tauri::Theme::Light
+    }));
     let _ = win.show();
     let _ = win.set_focus();
     // Hide the main window ONLY after the updater mini-window really exists, so a failure can
@@ -3915,6 +4348,7 @@ async fn cancel_updater_and_restore_main(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    state.update_cancel.store(true, Ordering::Release);
     *lock_unpoisoned(&state.pending_update) = None;
     if let Some(main_win) = app.get_webview_window("main") {
         let _ = main_win.show();
@@ -4412,6 +4846,7 @@ pub fn run() {
         prevent_sleep: Mutex::new(false),
         close_action: Mutex::new("minimize".to_string()),
         pending_update: Mutex::new(None),
+        update_cancel: Arc::new(AtomicBool::new(false)),
         file_session_cache: Mutex::new(HashMap::new()),
     };
 
@@ -4533,6 +4968,8 @@ pub fn run() {
             dev_export_zip_bundle,
             sign_api_request,
             security_devtool_triggered,
+            download_update_file,
+            open_external_url,
             begin_update_download,
             append_update_chunk,
             launch_standalone_updater,

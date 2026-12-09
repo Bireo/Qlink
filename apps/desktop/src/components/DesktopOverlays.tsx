@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   Check,
   ChevronRight,
@@ -1606,9 +1607,21 @@ export const StandaloneUpdaterApp: React.FC<{
   const [version, setVersion] = useState("");
   const [stage, setStage] = useState<"downloading" | "verifying" | "installing" | "error">("downloading");
   const [progress, setProgress] = useState(6);
-  const [statusLine, setStatusLine] = useState("正在连接更新服务器...");
+  const [statusLine, setStatusLine] = useState("正在连接更新服务器");
+  const [statsLine, setStatsLine] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [taskManifest, setTaskManifest] = useState<UpdateManifest | null>(null);
+
+  const buildCandidateUrls = (manifest: UpdateManifest, fileName: string): string[] => {
+    const primary = manifest.windows?.url?.trim() || "";
+    const ver = manifest.version.replace(/[^0-9A-Za-z._-]/g, "");
+    const list = [
+      primary,
+      `https://hub.qlinkapp.top/downloads/${fileName}`,
+      ver ? `https://github.com/Bireo/Qlink/releases/download/v${ver}/${fileName}` : "",
+    ].filter((u) => u.startsWith("https://") || u.startsWith("http://127.0.0.1") || u.startsWith("http://localhost"));
+    return Array.from(new Set(list));
+  };
 
   const runDownloadAndInstall = async (manifest: UpdateManifest, isDark: boolean) => {
     const asset = manifest.windows;
@@ -1616,210 +1629,59 @@ export const StandaloneUpdaterApp: React.FC<{
       setStage("error");
       setErrorMsg("服务端未提供 Windows 安装包下载地址");
       setStatusLine("更新未能完成");
+      setStatsLine("");
       return;
     }
 
-    try {
-      const parsed = new URL(asset.url);
-      if (
-        parsed.protocol !== "https:" &&
-        parsed.hostname !== "127.0.0.1" &&
-        parsed.hostname !== "localhost"
-      ) {
-        throw new Error("仅支持从受信任的 HTTPS 地址下载更新包");
-      }
+    const safeVer = manifest.version.replace(/[^0-9A-Za-z.-]/g, "") || "latest";
+    const fileName = `Qlink_${safeVer}_x64-setup.exe`;
+    const candidateUrls = buildCandidateUrls(manifest, fileName);
+    if (candidateUrls.length === 0) {
+      setStage("error");
+      setErrorMsg("仅支持从受信任的 HTTPS 地址下载更新包");
+      setStatusLine("更新未能完成");
+      return;
+    }
 
+    let unlisten: (() => void) | null = null;
+    try {
       setStage("downloading");
       setErrorMsg(null);
       setProgress(6);
-      setStatusLine(`正在连接更新服务器 v${manifest.version}...`);
+      setStatusLine("正在下载更新包");
+      setStatsLine("连接中...");
 
-      const safeVer = manifest.version.replace(/[^0-9A-Za-z.-]/g, "") || "latest";
-      const fileName = `Qlink_${safeVer}_x64-setup.exe`;
-      await native.beginUpdateDownload(fileName);
-
-      const startedAt = performance.now();
-      let lastUiUpdateAt = 0;
-      const reportProgress = (received: number, total: number, force = false) => {
-        const now = performance.now();
-        if (!force && now - lastUiUpdateAt < 120) return;
-        lastUiUpdateAt = now;
-        const elapsedSec = Math.max(0.2, (now - startedAt) / 1000);
-        const speedMb = received / (1024 * 1024) / elapsedSec;
-        if (total > 0) {
-          const pct = Math.min(88, Math.max(8, Math.round((received / total) * 88)));
-          setProgress(pct);
-          setStatusLine(
-            `正在下载更新 v${manifest.version} · ${pct}% (${formatMb(received)} / ${formatMb(total)} · ${speedMb.toFixed(1)} MB/s)`
-          );
-        } else {
-          const pct = Math.min(84, 12 + Math.round((received / (8 * 1024 * 1024)) * 72));
-          setProgress(pct);
-          setStatusLine(
-            `正在下载更新 v${manifest.version} · ${formatMb(received)} (${speedMb.toFixed(1)} MB/s)`
-          );
-        }
-      };
-
-      const writeSlicesPipelined = async (buf: Uint8Array) => {
-        const sliceSize = 2 * 1024 * 1024;
-        for (let off = 0; off < buf.length; off += sliceSize) {
-          const slice = buf.subarray(off, Math.min(buf.length, off + sliceSize));
-          await native.appendUpdateChunk(fileName, bytesToBase64(slice));
-        }
-      };
-
-      // Fast path: probe Range support via HEAD and run 4 parallel HTTP Range connections
-      // to saturate WAN/cross-ISP links (2-4x faster than single TCP stream), with clean fallback.
-      let parallelSucceeded = false;
-      try {
-        const headRes = await fetch(asset.url, { method: "HEAD" });
-        const headLen = Number(headRes.headers.get("content-length") || asset.size || 0);
-        const acceptRanges = (headRes.headers.get("accept-ranges") || "").toLowerCase();
-        if (headRes.ok && headLen >= 4 * 1024 * 1024 && acceptRanges.includes("bytes")) {
-          const segCount = 4;
-          const segSize = Math.ceil(headLen / segCount);
-          const segBytes = new Array<number>(segCount).fill(0);
-          const segBuffers = new Array<Uint8Array>(segCount);
-
-          const fetchSegment = async (idx: number) => {
-            const start = idx * segSize;
-            const end = Math.min(headLen - 1, start + segSize - 1);
-            const expectedLen = end - start + 1;
-            let lastErr: unknown = null;
-            for (let attempt = 0; attempt < 3; attempt++) {
-              try {
-                const r = await fetch(asset.url, {
-                  method: "GET",
-                  headers: { Range: `bytes=${start}-${end}` },
-                });
-                if (r.status !== 206) {
-                  throw new Error(`HTTP ${r.status}`);
-                }
-                const out = new Uint8Array(expectedLen);
-                const rdr = r.body?.getReader();
-                if (!rdr) {
-                  const ab = new Uint8Array(await r.arrayBuffer());
-                  if (ab.length !== expectedLen) throw new Error("segment size mismatch");
-                  out.set(ab, 0);
-                  segBytes[idx] = expectedLen;
-                  reportProgress(segBytes.reduce((a, b) => a + b, 0), headLen);
-                  segBuffers[idx] = out;
-                  return;
-                }
-                let pos = 0;
-                while (true) {
-                  const { done, value } = await rdr.read();
-                  if (done) break;
-                  if (!value || value.length === 0) continue;
-                  out.set(value, pos);
-                  pos += value.length;
-                  segBytes[idx] = pos;
-                  reportProgress(segBytes.reduce((a, b) => a + b, 0), headLen);
-                }
-                if (pos !== expectedLen) throw new Error(`segment truncated ${pos}/${expectedLen}`);
-                segBuffers[idx] = out;
-                return;
-              } catch (err) {
-                lastErr = err;
-                segBytes[idx] = 0;
-                await new Promise((res) => setTimeout(res, 350 * (attempt + 1)));
-              }
-            }
-            throw lastErr ?? new Error("range download failed");
-          };
-
-          await Promise.all(Array.from({ length: segCount }, (_, i) => fetchSegment(i)));
-          reportProgress(headLen, headLen, true);
-          for (let i = 0; i < segCount; i++) {
-            await writeSlicesPipelined(segBuffers[i]);
-          }
-          parallelSucceeded = true;
-        }
-      } catch {
-        // Silently fall back to single-stream pipelined download below
-        await native.beginUpdateDownload(fileName);
-      }
-
-      if (!parallelSucceeded) {
-        let singleOk = false;
-        let lastErr: unknown = null;
-        for (let attempt = 0; attempt < 2 && !singleOk; attempt++) {
-          try {
-            if (attempt > 0) {
-              await native.beginUpdateDownload(fileName);
-            }
-            const res = await fetch(asset.url, { method: "GET" });
-            if (!res.ok) {
-              throw new Error(`下载更新包失败 (HTTP ${res.status})`);
-            }
-            const contentLength = Number(res.headers.get("content-length") || asset.size || 0);
-            const reader = res.body?.getReader();
-            if (!reader) {
-              const buf = new Uint8Array(await res.arrayBuffer());
-              reportProgress(buf.length, contentLength || buf.length, true);
-              await writeSlicesPipelined(buf);
-            } else {
-              let received = 0;
-              let pendingChunks: Uint8Array[] = [];
-              let pendingBytes = 0;
-              let inflightWrite: Promise<unknown> = Promise.resolve();
-
-              const enqueueFlush = () => {
-                if (pendingBytes === 0) return;
-                const merged = new Uint8Array(pendingBytes);
-                let offset = 0;
-                for (const c of pendingChunks) {
-                  merged.set(c, offset);
-                  offset += c.length;
-                }
-                pendingChunks = [];
-                pendingBytes = 0;
-                const b64 = bytesToBase64(merged);
-                // Pipeline IPC write with network read so TCP never stalls waiting on disk!
-                inflightWrite = inflightWrite.then(() => native.appendUpdateChunk(fileName, b64));
-              };
-
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                if (!value || value.length === 0) continue;
-                received += value.length;
-                pendingChunks.push(value);
-                pendingBytes += value.length;
-
-                if (pendingBytes >= 2 * 1024 * 1024) {
-                  await inflightWrite;
-                  enqueueFlush();
-                }
-                reportProgress(received, contentLength);
-              }
-              await inflightWrite;
-              enqueueFlush();
-              await inflightWrite;
-              reportProgress(received, contentLength, true);
-            }
-            singleOk = true;
-          } catch (err) {
-            lastErr = err;
-            if (attempt === 0) {
-              await new Promise((r) => setTimeout(r, 400));
-            }
+      unlisten = await listen<{ received: number; total: number; speed_bps: number }>(
+        "update-download-progress",
+        (ev) => {
+          const { received, total, speed_bps } = ev.payload || { received: 0, total: 0, speed_bps: 0 };
+          const speedMb = speed_bps / (1024 * 1024);
+          if (total > 0) {
+            const pct = Math.min(88, Math.max(8, Math.round((received / total) * 88)));
+            setProgress(pct);
+            setStatsLine(`${formatMb(received)} / ${formatMb(total)} · ${speedMb.toFixed(1)} MB/s`);
+          } else {
+            const pct = Math.min(84, 12 + Math.round((received / (16 * 1024 * 1024)) * 72));
+            setProgress(pct);
+            setStatsLine(`${formatMb(received)} · ${speedMb.toFixed(1)} MB/s`);
           }
         }
-        if (!singleOk) {
-          throw lastErr ?? new Error("下载更新包失败");
-        }
-      }
+      );
+
+      await native.downloadUpdateFile(candidateUrls, fileName, asset.size || 0);
+      unlisten?.();
+      unlisten = null;
 
       setStage("verifying");
-      setProgress(90);
-      setStatusLine("正在校验安装包完整性...");
-      await new Promise((r) => setTimeout(r, 180));
+      setProgress(92);
+      setStatusLine("正在校验安装包完整性");
+      setStatsLine("SHA-256 校验");
+      await new Promise((r) => setTimeout(r, 140));
 
       setStage("installing");
-      setProgress(91);
-      setStatusLine(`正在准备安装 Qlink v${manifest.version}...`);
+      setProgress(97);
+      setStatusLine("正在启动安装程序");
+      setStatsLine("即将重启");
       await native.commitAndLaunchUpdate(
         fileName,
         asset.sha256,
@@ -1829,16 +1691,20 @@ export const StandaloneUpdaterApp: React.FC<{
         manifest.ed25519_sig
       );
     } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : String(e || "自动更新失败");
+      unlisten?.();
+      const raw = e instanceof Error ? e.message : String(e || "自动更新失败");
+      if (raw.includes("已取消")) return;
       setStage("error");
-      setErrorMsg(msg);
-      setStatusLine("更新未能完成，请重试或返回原版 Qlink");
+      setErrorMsg(raw);
+      setStatusLine("更新未能完成");
+      setStatsLine("");
     }
   };
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
-    document.documentElement.style.background = theme === "dark" ? "#12161f" : "#f8fbff";
+    document.documentElement.style.background = "transparent";
+    document.body.style.background = "transparent";
   }, [theme]);
 
   useEffect(() => {
@@ -1871,85 +1737,114 @@ export const StandaloneUpdaterApp: React.FC<{
   }, []);
 
   const displayPct = Math.max(6, Math.min(100, progress));
+  const stageBadge =
+    stage === "error"
+      ? "失败"
+      : stage === "installing"
+      ? "安装中"
+      : stage === "verifying"
+      ? "校验中"
+      : `${displayPct}%`;
+  const browserDownloadUrl = taskManifest?.windows?.url || "";
 
   return (
-    <div
-      className={`qlink-standalone-updater ${theme === "dark" ? "is-dark" : "is-light"}`}
-      data-tauri-drag-region
-    >
-      <div className="qlink-launch-glow-a" aria-hidden="true" />
-      <div className="qlink-launch-glow-b" aria-hidden="true" />
+    <div className={`qlink-standalone-updater ${theme === "dark" ? "is-dark" : "is-light"}`}>
+      <div className="qlink-updater-card" data-tauri-drag-region>
+        <div className="qlink-updater-head" data-tauri-drag-region>
+          <div className="qlink-updater-brand" data-tauri-drag-region>
+            <img
+              src="/qlink-logo-dark.png"
+              alt="Qlink"
+              width={36}
+              height={36}
+              draggable={false}
+              className="qlink-updater-icon"
+            />
+            <div className="qlink-updater-title-col" data-tauri-drag-region>
+              <div className="qlink-updater-title-row" data-tauri-drag-region>
+                <span className="qlink-updater-name">Qlink</span>
+                {version && <span className="qlink-standalone-ver-badge">v{version}</span>}
+              </div>
+              <span className="qlink-updater-sub">{statusLine}</span>
+            </div>
+          </div>
 
-      {stage === "error" && (
-        <button
-          type="button"
-          className="tb-icon-btn qlink-update-close"
-          onClick={() => void native.cancelUpdaterAndRestoreMain()}
-          aria-label="关闭并返回 Qlink"
-          title="返回打开原版 Qlink"
-        >
-          <X size={15} />
-        </button>
-      )}
-
-      <div className="qlink-update-inner" data-tauri-drag-region>
-        <div className="qlink-launch-lockup" data-tauri-drag-region>
-          <img
-            src="/qlink-logo-dark.png"
-            alt="Qlink"
-            width={60}
-            height={60}
-            draggable={false}
-            className="qlink-launch-icon"
-          />
-          <div className="qlink-standalone-wordmark-row" data-tauri-drag-region>
-            <span className="qlink-launch-wordmark" style={{ fontSize: 40 }}>
-              Qlink
+          <div className="qlink-updater-head-right">
+            <span className={`qlink-updater-pct ${stage === "error" ? "is-error" : ""}`}>
+              {stageBadge}
             </span>
-            {version && <span className="qlink-standalone-ver-badge">v{version}</span>}
+            <button
+              type="button"
+              className="qlink-updater-close-btn"
+              onClick={() => void native.cancelUpdaterAndRestoreMain()}
+              aria-label="取消并返回 Qlink"
+              title="取消并返回 Qlink"
+            >
+              <X size={13} />
+            </button>
           </div>
         </div>
 
         <div
-          className="qlink-launch-progress-track"
-          style={{ width: 256, marginTop: 10 }}
+          className="qlink-updater-track"
           role="progressbar"
           aria-valuenow={displayPct}
           aria-valuemin={0}
           aria-valuemax={100}
         >
           <div
-            className={`qlink-launch-progress-fill ${stage === "error" ? "is-error" : ""}`}
+            className={`qlink-updater-fill ${stage === "error" ? "is-error" : stage === "installing" || stage === "verifying" ? "is-ready" : ""}`}
             style={{ width: `${displayPct}%` }}
           />
         </div>
 
-        <div className="qlink-update-status">{statusLine}</div>
-
-        {stage === "error" && errorMsg && (
-          <div className="qlink-update-error">{errorMsg}</div>
-        )}
-
-        {stage === "error" && (
-          <div className="qlink-update-actions">
-            {taskManifest && (
+        {stage === "error" ? (
+          <div className="qlink-updater-footer is-error">
+            <div className="qlink-updater-err-text" title={errorMsg || ""}>
+              {errorMsg || "网络异常，请重试"}
+            </div>
+            <div className="qlink-updater-btn-row">
+              {taskManifest && (
+                <button
+                  type="button"
+                  className="qlink-updater-btn primary"
+                  onClick={() => void runDownloadAndInstall(taskManifest, theme === "dark")}
+                >
+                  重试更新
+                </button>
+              )}
+              {browserDownloadUrl && (
+                <button
+                  type="button"
+                  className="qlink-updater-btn subtle"
+                  onClick={() => void native.openExternalUrl(browserDownloadUrl)}
+                >
+                  浏览器下载
+                </button>
+              )}
               <button
                 type="button"
-                className="login-primary-btn compact"
-                style={{ minWidth: 118, borderRadius: 999 }}
-                onClick={() => void runDownloadAndInstall(taskManifest, theme === "dark")}
+                className="qlink-updater-btn ghost"
+                onClick={() => void native.cancelUpdaterAndRestoreMain()}
               >
-                重试更新
+                返回
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="qlink-updater-footer">
+            <span className="qlink-updater-meta">
+              {statsLine || "完成后将自动安装并重启"}
+            </span>
+            {stage === "downloading" && (
+              <button
+                type="button"
+                className="qlink-updater-btn ghost compact"
+                onClick={() => void native.cancelUpdaterAndRestoreMain()}
+              >
+                取消
               </button>
             )}
-            <button
-              type="button"
-              className="login-secondary-btn"
-              style={{ borderRadius: 999 }}
-              onClick={() => void native.cancelUpdaterAndRestoreMain()}
-            >
-              返回打开 Qlink
-            </button>
           </div>
         )}
       </div>

@@ -343,6 +343,10 @@ export default {
         if (val) respHeaders.set(h, val);
       }
       respHeaders.set("Cache-Control", "public, max-age=3600");
+      respHeaders.set("Access-Control-Allow-Origin", "*");
+      respHeaders.set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+      respHeaders.set("Access-Control-Allow-Headers", "Range, If-Range, Content-Type");
+      respHeaders.set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, ETag");
       return new Response(request.method === "HEAD" ? null : up.body, {
         status: up.status,
         headers: respHeaders,

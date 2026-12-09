@@ -1140,6 +1140,13 @@ export const native = {
       assistCode: assistCode ?? null,
       proxyUrl: proxyUrl ?? null,
     }),
+  downloadUpdateFile: (urls: string[], fileName: string, expectedSize?: number) =>
+    auditedInvoke<number>("download_update_file", {
+      urls,
+      fileName,
+      expectedSize: expectedSize ?? null,
+    }),
+  openExternalUrl: (url: string) => auditedInvoke<void>("open_external_url", { url }),
   beginUpdateDownload: (fileName: string) =>
     auditedInvoke<string>("begin_update_download", { fileName }),
   appendUpdateChunk: (fileName: string, chunkBase64: string) =>
