@@ -90,7 +90,10 @@ impl NetSqc {
     #[inline]
     pub fn video_bitrate_for_budget(total_budget_kbps: u32, fec_ratio: f32) -> u32 {
         let denom = 1.0 + fec_ratio.clamp(0.0, 0.50);
-        ((total_budget_kbps as f32) / denom).round().max(800.0) as u32
+        ((total_budget_kbps as f32) / denom)
+            .floor()
+            .max(800.0)
+            .min(total_budget_kbps as f32) as u32
     }
 
     /// Unified send-side pressure signal (replaces direct `video_tx_task` mutations of `target_bitrate`!).
@@ -110,7 +113,7 @@ impl NetSqc {
             && cooled
             && (queue_delta >= 150.0 || rtt_ms >= 360.0 || backlog_streak >= 3)
         {
-            self.total_budget_kbps = ((self.total_budget_kbps as f32) * 0.78).round().max(500.0) as u32;
+            self.total_budget_kbps = ((self.total_budget_kbps as f32) * 0.80).round().max(1_450.0) as u32;
             self.last_backoff_at = Some(now);
             self.clean_windows = 0;
             reason = "sqc_send_pressure_backoff";
@@ -209,7 +212,7 @@ impl NetSqc {
             self.total_budget_kbps = ((self.total_budget_kbps as f32)
                 * self.tuning.lan_gentle_backoff_factor)
                 .round()
-                .clamp(2_000.0, ceiling as f32) as u32;
+                .clamp(6_000.0, ceiling as f32) as u32;
             self.fec_ratio = (s.transport_loss_pct / 100.0 * 1.4).clamp(0.0, 0.15);
             self.lan_loss_streak = 0;
             self.lan_rtt_streak = 0;
@@ -260,20 +263,22 @@ impl NetSqc {
         } else {
             self.tuning.wan_loss_backoff_factor.max(0.78)
         };
-        // 4G weak-signal floor = 500 kbps (down from 1,200 kbps) so 1-2 bar LTE links can drain
-        // eNodeB RLC bufferbloat cleanly instead of saturating into multi-second stalls!
+        // Readability floor: total budget >= 1,450 kbps guarantees >= 1,200 kbps video after <=18% FEC
+        // while strictly preserving the wire invariant `video * (1 + fec) <= total_budget`!
         self.total_budget_kbps = ((self.total_budget_kbps as f32) * factor)
             .round()
-            .clamp(500.0, ceiling as f32) as u32;
-        // Congestion-collapse FEC guard: cap FEC to 16% during severe 4G queue explosion / >=18% loss
-        // so parity doesn't amplify bufferbloat while bitrate is draining.
-        let raw_fec = ((s.transport_loss_pct / 100.0) * 1.8).clamp(0.08, 0.35);
+            .clamp(1_450.0, ceiling as f32) as u32;
+        // Congestion-collapse & low-bitrate FEC guard: cap FEC to 16% during severe queue/loss
+        // or when total budget <= 3 Mbps so parity doesn't bloat IDRs and worsen latency.
+        let raw_fec = ((s.transport_loss_pct / 100.0) * 1.8).clamp(0.06, 0.35);
         self.fec_ratio = if s.transport_loss_pct >= 18.0 || rtt_delta >= 120.0 {
             raw_fec.min(0.16)
+        } else if self.total_budget_kbps <= 3_000 {
+            raw_fec.min(0.18)
         } else {
             raw_fec
         };
-        let step_down_op = self.total_budget_kbps <= 1_500
+        let step_down_op = self.total_budget_kbps <= 2_500
             && (s.transport_loss_pct >= 4.0 || rtt_delta >= 80.0);
         self.clean_windows = 0;
         self.last_backoff_at = Some(now);
@@ -319,14 +324,25 @@ impl NetSqc {
             s.actual_bitrate_kbps as f32 / self.total_budget_kbps.max(1) as f32
         };
 
-        // Do NOT blindly inflate bitrate cap on static screens where actual_bitrate < 55% of cap!
+        // Exempt static-screen utilization gate whenever budget is below route readability
+        // baseline so a brief dip can NEVER trap static office screens in permanent low bitrate!
+        let readability_baseline = match self.route {
+            SqcRouteKind::LanDirect => 16_000,
+            SqcRouteKind::DirectP2p => 10_000,
+            SqcRouteKind::RelayBackup => 8_000,
+        };
+        let below_readability = self.total_budget_kbps < readability_baseline;
         if self.clean_windows >= 2
             && ramp_cooled
             && self.total_budget_kbps < ceiling
-            && util >= self.tuning.ramp_up_utilization_floor
+            && (below_readability || util >= self.tuning.ramp_up_utilization_floor)
         {
             let prev = self.total_budget_kbps;
-            let step = ((self.total_budget_kbps as f32) * 0.12).max(500.0) as u32;
+            let step = if below_readability {
+                ((self.total_budget_kbps as f32) * 0.22).max(1_000.0) as u32
+            } else {
+                ((self.total_budget_kbps as f32) * 0.12).max(500.0) as u32
+            };
             self.total_budget_kbps = (self.total_budget_kbps + step).min(ceiling);
             self.last_ramp_at = Some(now);
             emit_decision_trace(
@@ -551,5 +567,29 @@ mod tests {
             t0 + Duration::from_millis(200),
         ));
         assert_eq!(rec.conflicts(), 1);
+    }
+
+    #[test]
+    fn static_screen_below_readability_baseline_still_ramps_up() {
+        let t0 = Instant::now();
+        let mut sqc = NetSqc::new(SqcRouteKind::DirectP2p, 2_000, TuningProfile::default());
+        // Simulate static office desktop outputting only 300 kbps (util = 15% < 55% floor):
+        // must still recover smoothly back toward 10 Mbps readability baseline!
+        let mut last = 2_000u32;
+        for i in 0..8u64 {
+            let d = sqc.on_telemetry(
+                TelemetrySampleV2 {
+                    transport_loss_pct: 0.0,
+                    fec_unrec_frames: 0,
+                    local_drop_frames: 0,
+                    rtt_ms: 25.0,
+                    actual_bitrate_kbps: 300,
+                    bitrate_ceiling_kbps: 24_000,
+                },
+                t0 + Duration::from_secs(i),
+            );
+            last = d.total_budget_kbps;
+        }
+        assert!(last >= 6_000, "static desktop must recover out of low-bitrate dip, stuck at {last}");
     }
 }

@@ -208,6 +208,45 @@ pub struct NvencEncoder {
 
 unsafe impl Send for NvencEncoder {}
 
+/// Shared NVENC rate-control & VBV sizing helper so initial open, live `set_rate_and_qp`,
+/// and `reconfigure_resolution` always apply identical burst ceiling & VBV headroom.
+fn compute_nvenc_rc_params(bitrate_kbps: u32, fps: u32, tight_vbv: bool) -> (u32, u32, u32) {
+    let clamped_kbps = bitrate_kbps.clamp(1_000, 150_000);
+    let clamped_fps = fps.clamp(5, 240);
+    let avg_bps = clamped_kbps.saturating_mul(1000);
+    // Tight 1.12x VBR burst ceiling keeps 1440p/4K scrolling bitrate fluctuations within +-12%.
+    let max_bps = (avg_bps / 25).saturating_mul(28).min(150_000_000).max(avg_bps);
+    let high_tier_floor = if clamped_kbps >= 45_000 {
+        2_800_000
+    } else if clamped_kbps >= 32_000 {
+        2_200_000
+    } else if clamped_kbps >= 20_000 {
+        1_600_000
+    } else {
+        256_000
+    };
+    let vbv_buf = if tight_vbv {
+        ((avg_bps / clamped_fps.max(30)).saturating_mul(3)).clamp(high_tier_floor, 4_000_000)
+    } else {
+        ((avg_bps / clamped_fps.max(30)).saturating_mul(4)).clamp(high_tier_floor, 5_500_000)
+    };
+    (avg_bps, max_bps, vbv_buf)
+}
+
+fn initial_nvenc_qp_bounds(bitrate_kbps: u32) -> (u32, u32) {
+    if bitrate_kbps >= 50_000 {
+        (4, 22)
+    } else if bitrate_kbps >= 34_000 {
+        (5, 24)
+    } else if bitrate_kbps >= 20_000 {
+        (7, 28)
+    } else if bitrate_kbps >= 11_000 {
+        (10, 32)
+    } else {
+        (13, 34)
+    }
+}
+
 impl NvencEncoder {
     /// Opens an isolated native NVENC session bound to `device` (must be an NVIDIA D3D11 device).
     /// Any missing DLL, non-NVIDIA device (Optimus iGPU), or unsupported cap returns `Err` cleanly
@@ -360,18 +399,8 @@ impl NvencEncoder {
         enc_config.frameFieldMode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
 
         let fps = opts.fps.clamp(5, 240);
-        let avg_bps = opts.bitrate_kbps.clamp(500, 150_000).saturating_mul(1000);
-        let max_bps = (avg_bps / 4).saturating_mul(5).min(150_000_000).max(avg_bps);
-        // Scale VBV floor with bitrate tier for dark-scene fidelity, while capping upper VBV at
-        // 4.5 Mbit (562 KB) so fast 3D game / video motion never blasts 1-2 MB spikes into Pacer!
-        let vbv_floor = if opts.bitrate_kbps >= 35_000 {
-            2_400_000
-        } else if opts.bitrate_kbps >= 20_000 {
-            1_600_000
-        } else {
-            192_000
-        };
-        let vbv_buf = ((avg_bps / fps.max(30)).saturating_mul(3)).clamp(vbv_floor, 4_500_000);
+        let (avg_bps, max_bps, vbv_buf) = compute_nvenc_rc_params(opts.bitrate_kbps, fps, false);
+        let (init_min_qp, init_max_qp) = initial_nvenc_qp_bounds(opts.bitrate_kbps);
 
         enc_config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
         enc_config.rcParams.averageBitRate = avg_bps;
@@ -387,7 +416,7 @@ impl NvencEncoder {
         };
         enc_config.rcParams.set_zero_reorder_delay(true);
         enc_config.rcParams.set_spatial_aq(opts.enable_spatial_aq, 8);
-        enc_config.rcParams.set_qp_bounds(10, 34);
+        enc_config.rcParams.set_qp_bounds(init_min_qp, init_max_qp);
 
         let ir_period = (fps * 2).clamp(30, 240);
         let ir_cnt = 10u32;
@@ -847,7 +876,7 @@ impl VideoEncoder for NvencEncoder {
         let Ok(mut st_guard) = self.reconfig.lock() else {
             return false;
         };
-        let clamped_kbps = bitrate_kbps.clamp(500, 150_000);
+        let clamped_kbps = bitrate_kbps.clamp(1_000, 150_000);
         let clamped_min_qp = min_qp.clamp(4, 46);
         let clamped_max_qp = max_qp.clamp(clamped_min_qp, 51);
         let clamped_fps = fps.clamp(5, 240);
@@ -859,25 +888,8 @@ impl VideoEncoder for NvencEncoder {
         {
             return true;
         }
-        let avg_bps = clamped_kbps.saturating_mul(1000);
-        // Tighter 1.12x VBR burst ceiling keeps 1440p/4K scrolling bitrate fluctuations within +-12%.
-        let max_bps = (avg_bps / 25).saturating_mul(28).min(150_000_000).max(avg_bps);
-        // Ensure high-FPS (144/240Hz) UHD/Original/4K streams retain dark-scene headroom while
-        // keeping VBV tightly bounded (<=4.5 Mbit) so heavy game/video motion never explodes queues!
-        let high_tier_floor = if clamped_kbps >= 40_000 {
-            2_600_000
-        } else if clamped_kbps >= 20_000 {
-            1_600_000
-        } else {
-            192_000
-        };
-        let vbv_buf = if tight_vbv {
-            ((avg_bps / clamped_fps.max(30)).saturating_mul(3))
-                .clamp(high_tier_floor, 3_600_000)
-        } else {
-            ((avg_bps / clamped_fps.max(30)).saturating_mul(4))
-                .clamp(high_tier_floor, 5_500_000)
-        };
+        let (avg_bps, max_bps, vbv_buf) =
+            compute_nvenc_rc_params(clamped_kbps, clamped_fps, tight_vbv);
         st_guard.enc_config.rcParams.averageBitRate = avg_bps;
         st_guard.enc_config.rcParams.maxBitRate = max_bps;
         st_guard.enc_config.rcParams.vbvBufferSize = vbv_buf;
@@ -942,14 +954,12 @@ impl VideoEncoder for NvencEncoder {
             let Ok(mut st_guard) = self.reconfig.lock() else {
                 return false;
             };
-            let clamped_kbps = bitrate_kbps.clamp(500, 150_000);
-            let avg_bps = clamped_kbps.saturating_mul(1000);
-            let max_bps = (avg_bps / 4).saturating_mul(5).min(150_000_000).max(avg_bps);
-            let vbv_buf = if st_guard.current_tight_vbv {
-                ((avg_bps / st_guard.current_fps.max(30)).saturating_mul(2)).clamp(128_000, 3_200_000)
-            } else {
-                ((avg_bps / st_guard.current_fps.max(30)).saturating_mul(3)).clamp(128_000, 4_000_000)
-            };
+            let clamped_kbps = bitrate_kbps.clamp(1_000, 150_000);
+            let (avg_bps, max_bps, vbv_buf) = compute_nvenc_rc_params(
+                clamped_kbps,
+                st_guard.current_fps,
+                st_guard.current_tight_vbv,
+            );
             st_guard.enc_config.rcParams.averageBitRate = avg_bps;
             st_guard.enc_config.rcParams.maxBitRate = max_bps;
             st_guard.enc_config.rcParams.vbvBufferSize = vbv_buf;

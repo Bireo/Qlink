@@ -9,9 +9,10 @@
 
 use std::time::{Duration, Instant};
 
-/// 4G weak-signal bitrate floor (500 kbps allows smooth 540p/480p @ 24-30fps on 1-2 bar LTE).
-pub const FLOOR_KBPS: u32 = 500;
-pub const AUTO_CEILING_KBPS: u32 = 12_000;
+/// Hard weak-signal readability floor (1.2 Mbps keeps 720p@24-30fps desktop text legible
+/// instead of collapsing into 500 kbps unreadable mosaic).
+pub const FLOOR_KBPS: u32 = 1_200;
+pub const AUTO_CEILING_KBPS: u32 = 16_000;
 const FPS_LADDER: [u32; 15] = [240, 165, 144, 120, 90, 60, 45, 30, 24, 20, 15, 12, 10, 8, 5];
 
 const DECREASE_AFTER: Duration = Duration::from_secs(3);
@@ -65,8 +66,8 @@ pub struct Governor {
     fast_ramp: bool,
 }
 
-/// Auto-quality bitrate ceiling per route. Relay keeps the conservative 12 Mbps cap (shared,
-/// metered bandwidth); direct paths may climb to near-lossless quality.
+/// Auto-quality bitrate ceiling per route. Relay keeps a bounded 16 Mbps cap; direct paths may
+/// climb to near-lossless quality.
 pub fn auto_ceiling_for(is_lan: bool, is_direct: bool) -> u32 {
     if is_lan {
         60_000
@@ -74,6 +75,18 @@ pub fn auto_ceiling_for(is_lan: bool, is_direct: bool) -> u32 {
         35_000
     } else {
         AUTO_CEILING_KBPS
+    }
+}
+
+/// Auto/Smart mode readability floor per route so desktop text stays crisp instead of collapsing
+/// into mosaic under mild wireless jitter (extreme sustained collapse may still drain to `FLOOR_KBPS`).
+pub fn auto_readability_floor_for(is_lan: bool, is_direct: bool) -> u32 {
+    if is_lan {
+        6_000
+    } else if is_direct {
+        2_500
+    } else {
+        2_000
     }
 }
 
@@ -251,14 +264,16 @@ impl Governor {
         let soft_congested =
             loss_percent >= SOFT_LOSS_PERCENT || self.rtt_over >= rtt_req;
         let congested = severe_loss || soft_congested;
-        // Congestion-collapse FEC guard: when massive loss (>=20%) or RTT queue explosion occurs,
-        // piling +50% extra FEC parity onto an already saturated link worsens packet loss & latency.
-        // Cap FEC to 16% during congestion collapse so bitrate backoff can drain the bottleneck!
+        // Congestion-collapse & low-bitrate FEC guard: when massive loss (>=20%), RTT queue
+        // explosion, or low bitrate (<=3 Mbps) occurs, piling +44-50% extra FEC parity onto a
+        // constrained link inflates IDRs and worsens latency. Cap FEC so bitrate backoff drains cleanly.
         let fec_parity_ratio = if loss_percent >= 20.0
             || severe_rtt
             || (loss_percent >= 12.0 && self.rtt_over >= 1)
         {
             fec_parity_ratio.min(0.16)
+        } else if !is_lan && current <= 3_000 {
+            fec_parity_ratio.min(0.18)
         } else {
             fec_parity_ratio
         };
@@ -295,13 +310,37 @@ impl Governor {
             let can_decrease = self
                 .decreased_at
                 .is_none_or(|at| now.duration_since(at) >= gate);
+            // Prioritize readability under congestion: once bitrate approaches the readability
+            // band (<= 3 Mbps on non-LAN, <= 6 Mbps on LAN) and FPS is still > 30, step FPS down
+            // immediately alongside/before crushing bitrate further so per-frame bpp doubles!
+            let fps_relief_thresh = if is_lan { 6_000 } else { 3_000 };
+            let fps_relief = if fps_adapt_enabled
+                && reduced <= fps_relief_thresh
+                && current_fps > 30
+            {
+                let next_down = FPS_LADDER
+                    .iter()
+                    .filter(|&&s| s < current_fps && s >= 30)
+                    .max()
+                    .copied();
+                self.step_fps(next_down, Duration::from_millis(1500), now).map(Some)
+            } else {
+                None
+            };
             if reduced != current && can_decrease {
                 self.decreased_at = Some(now);
                 self.applied = Some(now);
                 self.cap = Some(reduced);
                 return GovernorDecision {
                     bitrate_kbps: Some(reduced),
-                    fps: None,
+                    fps: fps_relief,
+                    fec_parity_ratio,
+                };
+            }
+            if fps_relief.is_some() {
+                return GovernorDecision {
+                    bitrate_kbps: None,
+                    fps: fps_relief,
                     fec_parity_ratio,
                 };
             }
@@ -326,9 +365,9 @@ impl Governor {
 
         if clean {
             self.clean_streak = self.clean_streak.saturating_add(1);
-            // Once the link stays genuinely clean for 6+ ticks, clear stale `broken_at` ceiling
-            // so a transient 5G dip can never trap Auto mode at 1000kbps / 432p!
-            if self.clean_streak >= 6 && self.broken_at.is_some() {
+            // Once the link stays genuinely clean for 4+ ticks, clear stale `broken_at` ceiling
+            // so a transient 5G dip can never trap Auto mode in low-bitrate mosaic!
+            if self.clean_streak >= 4 && self.broken_at.is_some() {
                 self.broken_at = None;
             }
             let effective_aim = self
@@ -475,7 +514,22 @@ mod tests {
             }
         }
         assert_eq!(last, 60_000);
-        assert_eq!(auto_ceiling_for(false, false), AUTO_CEILING_KBPS, "relay keeps 12 Mbps cap");
+        assert_eq!(auto_ceiling_for(false, false), AUTO_CEILING_KBPS, "relay keeps AUTO_CEILING_KBPS cap");
+    }
+
+    #[test]
+    fn readability_floor_and_fps_relief_prevent_mosaic_collapse() {
+        assert_eq!(FLOOR_KBPS, 1_200);
+        assert_eq!(auto_readability_floor_for(true, true), 6_000);
+        assert_eq!(auto_readability_floor_for(false, true), 2_500);
+        assert_eq!(auto_readability_floor_for(false, false), 2_000);
+        let t0 = Instant::now();
+        let mut g = Governor::default();
+        g.sync_current(3_000);
+        let d = g.observe(10.0, Some(120.0), 16_000, 60, 60, true, false, t0);
+        assert_eq!(d.bitrate_kbps, Some(1_500));
+        assert_eq!(d.fps, Some(Some(45)), "must step FPS down for readability relief before crushing below 1.2M");
+        assert!(d.fec_parity_ratio <= 0.18, "low-bitrate FEC must stay capped to prevent IDR bloat");
     }
 
     #[test]

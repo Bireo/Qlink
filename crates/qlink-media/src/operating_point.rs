@@ -134,10 +134,13 @@ pub fn effective_max_dimensions(
     }
 }
 
-const SCALE_LADDER_PCT: [u32; 6] = [100, 85, 75, 67, 50, 38];
-const DOWNSCALE_DWELL: Duration = Duration::from_secs(3);
-const UPSCALE_DWELL: Duration = Duration::from_secs(3);
-const SWITCH_COOLDOWN: Duration = Duration::from_millis(2500);
+// Readability-first scale ladder:
+// - 50% allows crisp 2x2 integer 4K->1080p and 1440p->720p downscaling on constrained links,
+//   while `dims_for_tier` enforces a hard 1280x720 floor so 1080p NEVER collapses into mosaic!
+const SCALE_LADDER_PCT: [u32; 5] = [100, 88, 75, 67, 50];
+const DOWNSCALE_DWELL: Duration = Duration::from_secs(4);
+const UPSCALE_DWELL: Duration = Duration::from_secs(2);
+const SWITCH_COOLDOWN: Duration = Duration::from_millis(2200);
 
 #[derive(Clone, Debug)]
 pub struct OperatingPointSelector {
@@ -174,16 +177,18 @@ impl OperatingPointSelector {
     }
 
     fn bpp_bounds(codec: VideoCodec, intent: QualityIntentMode, content: ContentClass) -> (f32, f32) {
+        // Tighten upscale threshold to ~1.25x bpp_low (instead of ~1.9x) so Auto/Smart recovers
+        // back to 100% native sharpness quickly once bandwidth rebounds!
         let (base_low, base_high) = match codec {
-            VideoCodec::H265 => (0.022, 0.040),
-            VideoCodec::Av1 => (0.016, 0.032),
-            _ => (0.038, 0.072), // H.264
+            VideoCodec::H265 => (0.022, 0.028),
+            VideoCodec::Av1 => (0.016, 0.021),
+            _ => (0.036, 0.045), // H.264
         };
         let scale = match (intent, content) {
             (QualityIntentMode::OfficeText, _) => 1.15,
             (QualityIntentMode::Gaming, _) => 0.85,
             (QualityIntentMode::PowerSave, _) => 1.0,
-            (QualityIntentMode::Auto, ContentClass::OfficeText) => 1.08,
+            (QualityIntentMode::Auto, ContentClass::OfficeText) => 1.05,
             (QualityIntentMode::Auto, ContentClass::Motion) => 0.90,
             (QualityIntentMode::Auto, ContentClass::Static) => 1.0,
         };
@@ -192,25 +197,26 @@ impl OperatingPointSelector {
 
     pub fn qp_bounds_for(codec: VideoCodec, bitrate_kbps: u32, intent: QualityIntentMode) -> (u32, u32) {
         let low_br = bitrate_kbps < 4_500;
+        let is_hevc_or_av1 = matches!(codec, VideoCodec::H265 | VideoCodec::Av1);
         match intent {
-            QualityIntentMode::OfficeText => (8, if low_br { 30 } else { 24 }),
-            QualityIntentMode::Gaming => (14, if low_br { 38 } else { 34 }),
-            QualityIntentMode::PowerSave => (18, 38),
+            QualityIntentMode::OfficeText => (6, if low_br { 26 } else { 22 }),
+            QualityIntentMode::Gaming => (12, if low_br { 34 } else { 30 }),
+            QualityIntentMode::PowerSave => (16, 34),
             QualityIntentMode::Auto => {
-                // Strongly differentiate HD (12M), UHD (22M), Original (35M), and 4K Ultra (55M+)
-                // minQP floors for crisp dark scenes & text, while keeping maxQP ceilings generous
-                // enough (28..38) that fast 3D games / 4K video pans never emit 400KB+ VBV explosions!
-                let is_hevc_or_av1 = matches!(codec, VideoCodec::H265 | VideoCodec::Av1);
-                if bitrate_kbps >= 45_000 {
-                    (4, 28)
-                } else if bitrate_kbps >= 30_000 {
-                    (6, 31)
-                } else if bitrate_kbps >= 18_000 {
-                    (9, 34)
-                } else if bitrate_kbps >= 8_000 {
-                    (if is_hevc_or_av1 { 12 } else { 13 }, 38)
+                // Six-tier aligned crisp QP floors & tightened maxQP ceilings (<= 34, never 42!)
+                // so desktop text stays legible even under weak-network Auto/Smart mode.
+                if bitrate_kbps >= 50_000 {
+                    (4, 22)
+                } else if bitrate_kbps >= 34_000 {
+                    (5, 24)
+                } else if bitrate_kbps >= 20_000 {
+                    (7, 28)
+                } else if bitrate_kbps >= 11_000 {
+                    (10, 32)
+                } else if bitrate_kbps >= 5_000 {
+                    (13, 34)
                 } else {
-                    (16, if low_br { 42 } else { 38 })
+                    (15, if is_hevc_or_av1 { 32 } else { 34 })
                 }
             }
         }
@@ -225,8 +231,11 @@ impl OperatingPointSelector {
         if pct >= 100 {
             return (base_w, base_h);
         }
-        let sw = ((u64::from(base_w) * u64::from(pct)) / 100).max(640) as u32;
-        let sh = ((u64::from(base_h) * u64::from(pct)) / 100).max(360) as u32;
+        // Hard readability floor: never shrink below 1280x720 when the source display is >= 720p!
+        let min_w = base_w.min(1280);
+        let min_h = base_h.min(720);
+        let sw = ((u64::from(base_w) * u64::from(pct)) / 100).max(u64::from(min_w)) as u32;
+        let sh = ((u64::from(base_h) * u64::from(pct)) / 100).max(u64::from(min_h)) as u32;
         align16_bounded(sw, sh, base_w, base_h)
     }
 
@@ -248,12 +257,17 @@ impl OperatingPointSelector {
         link_clean: bool,
         now: Instant,
     ) -> OperatingPoint {
-        // OfficeText at >=8 Mbps preserves native 4K pixels; Auto at >=8 Mbps unlocks native 2K (2560x1440)
-        // so phone screen height (1179px) never triggers blurry 0.81x Host-side downscaling!
-        let (eff_pmw, eff_pmh) = if intent == QualityIntentMode::OfficeText && bitrate_kbps >= 8_000 {
-            (peer_max_w.max(3840), peer_max_h.max(2160))
-        } else if intent != QualityIntentMode::PowerSave && bitrate_kbps >= 8_000 {
-            (peer_max_w.max(2560), peer_max_h.max(1440))
+        // OfficeText at >=6 Mbps preserves native 4K pixels; Auto/Gaming at >=4 Mbps lifts phone
+        // screen caps (when peer_max > 0) to native 2K (2560x1440) without imposing a 2K cap when
+        // peer_max == 0 (unbounded desktop)!
+        let (eff_pmw, eff_pmh) = if peer_max_w > 0 && peer_max_h > 0 {
+            if intent == QualityIntentMode::OfficeText && bitrate_kbps >= 6_000 {
+                (peer_max_w.max(3840), peer_max_h.max(2160))
+            } else if intent != QualityIntentMode::PowerSave && bitrate_kbps >= 4_000 {
+                (peer_max_w.max(2560), peer_max_h.max(1440))
+            } else {
+                (peer_max_w, peer_max_h)
+            }
         } else {
             (peer_max_w, peer_max_h)
         };
@@ -270,10 +284,7 @@ impl OperatingPointSelector {
                 eff_fps = eff_fps.min(30);
             }
             QualityIntentMode::OfficeText => {
-                // Honor explicit user FPS selection (e.g. 90/144fps) instead of silently clamping to 60.
-            }
-            QualityIntentMode::Auto if content == ContentClass::Static && bitrate_kbps < 15_000 => {
-                eff_fps = eff_fps.min(30);
+                // Honor explicit user FPS selection (e.g. 90/144fps) and preserve 100% pixel clarity.
             }
             _ => {}
         }
@@ -281,14 +292,36 @@ impl OperatingPointSelector {
         let (bpp_low, bpp_high) = Self::bpp_bounds(codec, intent, content);
         let (mut min_qp, max_qp) = Self::qp_bounds(codec, bitrate_kbps, intent);
         if intent == QualityIntentMode::Auto && content == ContentClass::Static {
-            min_qp = min_qp.min(10);
+            min_qp = min_qp.min(8);
         }
 
-        // Startup instant pick: immediately choose the highest tier whose bpp >= bpp_low so
-        // 4K@4Mbps starts sharp on frame 1 instead of blurry for 3 seconds.
+        // OfficeText strictly locks 100% native pixels so small IDE/document fonts never blur.
+        if intent == QualityIntentMode::OfficeText {
+            self.tier_index = 0;
+            self.initialized = true;
+            return OperatingPoint {
+                width: base_w,
+                height: base_h,
+                fps: eff_fps,
+                min_qp,
+                max_qp,
+                tier_index: 0,
+            };
+        }
+
+        // Allow 4K displays (base_w >= 3200) or severe weak cellular (< 2.5 Mbps) to reach 50%
+        // (clean 1080p for 4K; clamped to >= 720p hard floor for 1080p/1440p). Normal 1080p/2K
+        // stays >= 75% to keep text crisp!
+        let max_tier = if base_w >= 3200 || bitrate_kbps < 2_500 {
+            SCALE_LADDER_PCT.len() - 1
+        } else {
+            2
+        };
+
+        // Startup instant pick: choose the highest tier whose bpp >= bpp_low (bounded by `max_tier`).
         if !self.initialized {
-            let mut chosen = SCALE_LADDER_PCT.len() - 1;
-            for idx in 0..SCALE_LADDER_PCT.len() {
+            let mut chosen = max_tier;
+            for idx in 0..=max_tier {
                 let (tw, th) = Self::dims_for_tier(base_w, base_h, idx);
                 if compute_bpp(bitrate_kbps, tw, th, eff_fps) >= bpp_low {
                     chosen = idx;
@@ -315,12 +348,12 @@ impl OperatingPointSelector {
             .last_switch
             .is_some_and(|t| now.saturating_duration_since(t) < SWITCH_COOLDOWN);
 
-        if cur_bpp < bpp_low && self.tier_index + 1 < SCALE_LADDER_PCT.len() {
+        if cur_bpp < bpp_low && self.tier_index < max_tier {
             self.above_since = None;
             let since = *self.below_since.get_or_insert(now);
             if !in_cooldown && now.saturating_duration_since(since) >= DOWNSCALE_DWELL {
-                let step = if cur_bpp < bpp_low * 0.5 { 2 } else { 1 };
-                self.tier_index = (self.tier_index + step).min(SCALE_LADDER_PCT.len() - 1);
+                // Always step down by 1 tier (never double-jump into instant mosaic!)
+                self.tier_index = (self.tier_index + 1).min(max_tier);
                 self.below_since = None;
                 self.last_switch = Some(now);
             }
@@ -377,15 +410,16 @@ mod tests {
     fn respects_viewer_max_width_and_downscales_4k_at_4mbps() {
         let mut sel = OperatingPointSelector::new();
         let t0 = Instant::now();
-        // 4K Host + 1440p mobile Viewer @ 4 Mbps H.264 60fps must NEVER encode 4K or 1440p!
+        // 4K Host + 1440p mobile Viewer @ 4 Mbps H.264 60fps steps down to 75% (1920x1072) without
+        // collapsing below 720p readability floor!
         let op_h264 = sel.select(
             3840, 2160, 3840, 2160, 2560, 1440, 4_000, 60,
             VideoCodec::H264, QualityIntentMode::Auto, ContentClass::OfficeText, true, t0,
         );
-        assert!(op_h264.width <= 1600, "4Mbps H.264 must downscale below 1080p, got {}x{}", op_h264.width, op_h264.height);
-        assert!(compute_bpp(4_000, op_h264.width, op_h264.height, op_h264.fps) >= 0.045);
+        assert!(op_h264.width <= 1920, "4Mbps H.264 must step down from 1440p, got {}x{}", op_h264.width, op_h264.height);
+        assert!(op_h264.height >= 720, "Auto must never collapse below 720p readability floor, got {}x{}", op_h264.width, op_h264.height);
 
-        // Same 4 Mbps with HEVC supports sharper resolution (1080p/900p) cleanly
+        // Same 4 Mbps with HEVC supports sharper resolution cleanly
         let mut sel_hevc = OperatingPointSelector::new();
         let op_hevc = sel_hevc.select(
             3840, 2160, 3840, 2160, 2560, 1440, 4_000, 60,
@@ -393,6 +427,18 @@ mod tests {
         );
         assert!(op_hevc.width >= op_h264.width, "HEVC should sustain >= H.264 resolution at 4 Mbps");
         assert!(op_hevc.width <= 2560, "must never exceed mobile viewer max_width 2560");
+    }
+
+    #[test]
+    fn auto_mode_never_collapses_below_720p_readability_floor() {
+        let mut sel = OperatingPointSelector::new();
+        let t0 = Instant::now();
+        let op = sel.select(
+            1920, 1080, 3840, 2160, 1920, 1080, 1_200, 60,
+            VideoCodec::H264, QualityIntentMode::Auto, ContentClass::OfficeText, false, t0,
+        );
+        assert!(op.width >= 1280 && op.height >= 720, "must keep >=720p readability floor, got {}x{}", op.width, op.height);
+        assert!(op.max_qp <= 34, "max_qp must stay <= 34 to keep text sharp, got {}", op.max_qp);
     }
 
     #[test]
@@ -412,21 +458,22 @@ mod tests {
         );
         assert_eq!(op1.tier_index, op0.tier_index);
 
-        // Sustained >4s dip after cooldown triggers downscale cleanly
+        // Sustained >5s dip after cooldown triggers downscale cleanly
         let op2 = sel.select(
             1920, 1080, 3840, 2160, 1920, 1080, 1_500, 60,
-            VideoCodec::H265, QualityIntentMode::Auto, ContentClass::OfficeText, false, t0 + Duration::from_secs(5),
+            VideoCodec::H265, QualityIntentMode::Auto, ContentClass::OfficeText, false, t0 + Duration::from_secs(6),
         );
         assert!(op2.tier_index > op0.tier_index);
     }
 
     #[test]
     fn intents_and_high_presets_differentiate_qp_fps_and_native_pixels() {
-        let (q_smooth, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 5_000, QualityIntentMode::Auto);
-        let (q_hd, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 12_000, QualityIntentMode::Auto);
-        let (q_uhd, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 22_000, QualityIntentMode::Auto);
-        let (q_orig, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 35_000, QualityIntentMode::Auto);
-        assert!(q_smooth > q_hd && q_hd > q_uhd && q_uhd > q_orig);
+        let (q_smooth, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 6_000, QualityIntentMode::Auto);
+        let (q_hd, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 14_000, QualityIntentMode::Auto);
+        let (q_uhd, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 24_000, QualityIntentMode::Auto);
+        let (q_orig, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 40_000, QualityIntentMode::Auto);
+        let (q_4k, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 60_000, QualityIntentMode::Auto);
+        assert!(q_smooth > q_hd && q_hd > q_uhd && q_uhd > q_orig && q_orig > q_4k);
 
         let mut sel = OperatingPointSelector::new();
         let t0 = Instant::now();
@@ -443,6 +490,6 @@ mod tests {
         );
         assert_eq!((off.width, off.height), (2560, 1440));
         assert_eq!(off.fps, 120);
-        assert_eq!(off.min_qp, 8);
+        assert_eq!(off.min_qp, 6);
     }
 }

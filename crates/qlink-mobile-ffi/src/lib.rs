@@ -1706,23 +1706,17 @@ pub unsafe extern "C" fn qlink_client_report_thermal_state(
     client
         .thermal_level
         .store(clamped, std::sync::atomic::Ordering::Release);
-    // Under Serious (2) or Critical (3) thermal pressure, automatically hint PowerSave mode
-    // AND fall back audio DSP to native platform hardware AEC to save mobile CPU power!
+    // Under Serious (2) or Critical (3) thermal pressure, switch audio DSP to native hardware AEC
+    // to reduce mobile CPU load, and let Host apply a reversible soft FPS cap via Telemetry
+    // `thermal_level` WITHOUT clobbering the user's explicit UHD/Original/4K quality tier!
     if clamped >= 2 {
         client
             .audio_dsp_mode
             .store(1, std::sync::atomic::Ordering::Release);
-        let cap_fps = if clamped >= 3 { 30 } else { 60 };
-        try_send_cmd(
-            client,
-            OutboundCmd::QualityIntent(qlink_proto::control::QualityIntent {
-                mode: qlink_proto::control::QualityIntentMode::PowerSave as i32,
-                manual_bitrate_kbps: 0,
-                max_fps: cap_fps,
-                manual_scale_pct: 100,
-                allow_444: false,
-            }),
-        );
+    } else if clamped == 0 {
+        client
+            .audio_dsp_mode
+            .store(0, std::sync::atomic::Ordering::Release);
     }
 }
 

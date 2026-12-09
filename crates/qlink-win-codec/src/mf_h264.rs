@@ -671,9 +671,9 @@ impl MfH264Encoder {
         try_set_codec_bool(&mft, &CODECAPI_AV_LOW_LATENCY_MODE, true);
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, 0);
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_MPV_GOP_SIZE, gop_size);
-        // CBR + QVS=35 + no QP clamp: PC-VBR/QVS=50/Min-Max QP measurably broke 4M-vs-24M bitrate separation (<1.8x gate).
+        let qvs = if bitrate_bps >= 20_000_000 { 45 } else { 38 };
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, 0); // CBR
-        try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, 35); // Crisp text, zero lookahead
+        try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, qvs); // Crisp text, zero lookahead
         if codec == VideoCodecKind::H264 {
             try_set_codec_bool(&mft, &CODECAPI_AV_ENC_H264_CABAC_ENABLE, true);
         }
@@ -746,7 +746,7 @@ impl MfH264Encoder {
         try_set_codec_bool(&mft, &CODECAPI_AV_LOW_LATENCY_MODE, true);
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, 0);
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_MPV_GOP_SIZE, gop_size);
-        try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, 35);
+        try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, qvs);
         if codec == VideoCodecKind::H264 {
             try_set_codec_bool(&mft, &CODECAPI_AV_ENC_H264_CABAC_ENABLE, true);
         }
@@ -842,9 +842,9 @@ impl MfH264Encoder {
     /// Returns `true` if the MFT accepted the live mean-bitrate update, or `false` if the driver
     /// rejected/ignored runtime `ICodecAPI` updates (caller may smoothly rebuild the encoder).
     pub fn set_bitrate_kbps(&self, bitrate_kbps: u32) -> bool {
-        let bps = bitrate_kbps.clamp(400, 100_000) * 1000;
+        let bps = bitrate_kbps.clamp(1_000, 100_000) * 1000;
         let max_bps = ((bps as u64) * 5 / 4).min(110_000_000) as u32;
-        let vbv_bytes = (bps / 4).clamp(128_000, 8_000_000);
+        let vbv_bytes = (bps / 4).clamp(160_000, 8_000_000);
         let accepted = try_set_codec_u32(&self.mft, &CODECAPI_AV_ENC_COMMON_MEAN_BITRATE, bps);
         let _ = try_set_codec_u32(&self.mft, &CODECAPI_AV_ENC_COMMON_MAX_BITRATE, max_bps);
         let _ = try_set_codec_u32(&self.mft, &CODECAPI_AV_ENC_COMMON_BUFFER_SIZE, vbv_bytes);

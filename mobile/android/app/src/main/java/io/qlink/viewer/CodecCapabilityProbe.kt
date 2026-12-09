@@ -33,16 +33,40 @@ object CodecCapabilityProbe {
         }
 
         val (physW, physH, maxFps) = readDisplayBounds(context)
-        // Ensure landscape orientation (long edge x short edge) for remote desktop stream caps
-        val longEdge = maxOf(physW, physH).coerceIn(1280, 3840)
-        val shortEdge = minOf(physW, physH).coerceIn(720, 2160)
+        // Ensure landscape orientation (long edge x short edge) for physical display fallback
+        val dispLong = maxOf(physW, physH).coerceIn(1280, 3840)
+        val dispShort = minOf(physW, physH).coerceIn(720, 2160)
+        // Probe REAL hardware decoder 4K support so UHD / Original / 4K presets are NEVER clamped
+        // by a phone's physical short edge (e.g. 1080px / 1179px) on capable SoCs!
+        val hw4kSupported = supportsHardware4kDecode(hwHevcName)
+        val capW = if (hw4kSupported) 3840 else dispLong
+        val capH = if (hw4kSupported) 2160 else dispShort
         return ProbedVideoCaps(
             codecMask = mask,
-            maxWidth = longEdge,
-            maxHeight = shortEdge,
+            maxWidth = capW,
+            maxHeight = capH,
             maxFps = maxFps.coerceIn(60, 120),
             hwHevcDecoderName = hwHevcName,
         )
+    }
+
+    fun supportsHardware4kDecode(hwHevcName: String? = findHardwareHevcDecoderName()): Boolean {
+        return runCatching {
+            val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            val targetMime = if (hwHevcName != null) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+            infos.any { info ->
+                if (info.isEncoder) return@any false
+                if (hwHevcName != null && !info.name.equals(hwHevcName, ignoreCase = true)) return@any false
+                val name = info.name
+                val isKnownSw = name.startsWith("c2.android.", ignoreCase = true) ||
+                    name.startsWith("OMX.google.", ignoreCase = true) ||
+                    name.contains(".sw.", ignoreCase = true)
+                if (isKnownSw) return@any false
+                if (!info.supportedTypes.any { it.equals(targetMime, ignoreCase = true) }) return@any false
+                val vc = info.getCapabilitiesForType(targetMime)?.videoCapabilities ?: return@any false
+                vc.isSizeSupported(3840, 2160)
+            }
+        }.getOrDefault(false)
     }
 
     fun findHardwareHevcDecoderName(): String? {

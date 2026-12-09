@@ -14,11 +14,12 @@ import org.json.JSONObject
 
 enum class ControlInputMode { TOUCH, MOUSE_POINTER }
 enum class QualityPreset(val label: String, val subLabel: String, val bitrateKbps: Int, val isAuto: Boolean) {
-    AUTO("自动", "--", 12000, true),
-    SMOOTH("流畅", "5M", 5000, false),
-    HD("高清", "12M", 12000, false),
-    UHD("超清", "22M", 22000, false),
-    ORIGINAL("原画", "35M", 35000, false),
+    AUTO("自动", "智能", 14000, true),
+    SMOOTH("流畅", "6M", 6000, false),
+    HD("高清", "14M", 14000, false),
+    UHD("超清", "24M", 24000, false),
+    ORIGINAL("原画", "40M", 40000, false),
+    ULTRA_4K("4K", "60M", 60000, false),
 }
 enum class PrivacyMode(val code: Int, val label: String) {
     OFF(0, "不启用"),
@@ -108,6 +109,9 @@ class RemoteSessionController(
     var showDrawer by mutableStateOf(false)
     @Volatile
     var lastVideoFrameAtMs: Long = 0L
+    /** Monotonic elapsedRealtime lease during which external pickers/permissions must NOT trigger background auto-disconnect. */
+    @Volatile
+    var suppressBackgroundDisconnectUntilMs: Long = 0L
     var showKeyboard by mutableStateOf(false)
     var showKeymapEditor by mutableStateOf(false)
     var showFileTransferModal by mutableStateOf(false)
@@ -292,8 +296,9 @@ class RemoteSessionController(
     fun pushQualityToHost() {
         persist()
         val isAuto = !customBitrateMode && qualityPreset.isAuto
-        val br = effectiveBitrateKbps.coerceIn(1000, 50_000)
-        // Smooth preset drops host render scale to 75%; HD fits phone 1:1; UHD/Original unlock native 2K/4K on Host.
+        val br = effectiveBitrateKbps.coerceIn(2000, 60_000)
+        // Smooth preset drops host render scale to 75% (Host enforces >=720p readability floor);
+        // HD/UHD/Original/4K use 100% scale and unlock native 2K/4K per hardware decode capability.
         val presetScale = if (!customBitrateMode && qualityPreset == QualityPreset.SMOOTH) {
             minOf(selectedScalePct, 75)
         } else {

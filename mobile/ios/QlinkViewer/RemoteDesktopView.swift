@@ -2955,6 +2955,7 @@ private struct IOSProfileTab: View {
         case 2: return "高清"
         case 3: return "超清"
         case 4: return "原画"
+        case 5: return "4K"
         default: return "自动"
         }
     }
@@ -3660,11 +3661,12 @@ private struct IOSProfileTab: View {
                                     Text("高清").tag(2)
                                     Text("超清").tag(3)
                                     Text("原画").tag(4)
+                                    Text("4K").tag(5)
                                 }
                                 .pickerStyle(.segmented)
                                 .onChange(of: prefQualityPreset) { _ in
                                     // Clear any prior drawer custom bitrate override so Settings preset truly takes effect!
-                                    UserDefaults.standard.set(false, forKey: "qlink.bitrate.custom")
+                                    UserDefaults.standard.set(false, forKey: "qlink.custom.br.mode")
                                 }
 
                                 Text("默认帧率上限").font(.caption.weight(.semibold)).foregroundStyle(qTextSecondary)
@@ -3677,7 +3679,7 @@ private struct IOSProfileTab: View {
                                 .pickerStyle(.segmented)
 
                                 Divider()
-                                Text("预设将在下次发起远程控制时自动生效（超清 22M / 原画 35M；iOS VideoToolbox 硬解采用 HEVC 4:2:0）。")
+                                Text("预设将在下次发起远程控制时自动生效（流畅 6M / 高清 14M / 超清 24M / 原画 40M / 4K 60M；iOS VideoToolbox 硬解采用 HEVC 4:2:0）。")
                                     .font(.caption)
                                     .foregroundStyle(qTextSecondary)
                             }

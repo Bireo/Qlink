@@ -11,6 +11,7 @@ enum IOSQualityPreset: Int, CaseIterable, Identifiable {
     case hd = 2
     case uhd = 3
     case original = 4
+    case ultra4k = 5
 
     var id: Int { rawValue }
     var label: String {
@@ -20,24 +21,27 @@ enum IOSQualityPreset: Int, CaseIterable, Identifiable {
         case .hd: return "高清"
         case .uhd: return "超清"
         case .original: return "原画"
+        case .ultra4k: return "4K"
         }
     }
     var subLabel: String {
         switch self {
-        case .auto: return "--"
-        case .smooth: return "5M"
-        case .hd: return "12M"
-        case .uhd: return "22M"
-        case .original: return "35M"
+        case .auto: return "智能"
+        case .smooth: return "6M"
+        case .hd: return "14M"
+        case .uhd: return "24M"
+        case .original: return "40M"
+        case .ultra4k: return "60M"
         }
     }
     var bitrateKbps: Int {
         switch self {
-        case .auto: return 12000
-        case .smooth: return 5000
-        case .hd: return 12000
-        case .uhd: return 22000
-        case .original: return 35000
+        case .auto: return 14000
+        case .smooth: return 6000
+        case .hd: return 14000
+        case .uhd: return 24000
+        case .original: return 40000
+        case .ultra4k: return 60000
         }
     }
     var isAuto: Bool { self == .auto }
@@ -285,7 +289,7 @@ final class RemoteSessionStore: ObservableObject {
     func syncPrefsFromDefaults() {
         let savedFps = defaults.integer(forKey: "qlink.fps")
         targetFps = savedFps > 0 ? savedFps : 60
-        customBitrateMode = defaults.bool(forKey: "qlink.bitrate.custom")
+        customBitrateMode = defaults.bool(forKey: "qlink.custom.br.mode")
         qualityPreset = IOSQualityPreset(rawValue: defaults.integer(forKey: "qlink.quality.preset")) ?? .auto
         trueColor444 = defaults.bool(forKey: "qlink.truecolor")
         qualityIntentMode = max(0, min(3, defaults.integer(forKey: "qlink.quality.intent")))
@@ -358,8 +362,9 @@ final class RemoteSessionStore: ObservableObject {
     func pushQuality(to bridge: QlinkBridge) {
         persist()
         let isAuto = !customBitrateMode && qualityPreset.isAuto
-        let br = max(1000, min(50_000, effectiveBitrateKbps))
-        // Smooth preset drops host render scale to 75%; HD fits phone 1:1; UHD/Original unlock native 2K/4K on Host.
+        let br = max(2000, min(60_000, effectiveBitrateKbps))
+        // Smooth preset drops host render scale to 75% (Host enforces >=720p readability floor);
+        // HD/UHD/Original/4K keep 100% scale and unlock native 2K/4K per hardware decode capability.
         let presetScale = (!customBitrateMode && qualityPreset == .smooth) ? min(selectedScalePct, 75) : selectedScalePct
         let hostScale = min(100, max(50, presetScale))
         // iOS VideoToolbox HW decoder is 4:2:0 only; never advertise a misleading 4:4:4 request.

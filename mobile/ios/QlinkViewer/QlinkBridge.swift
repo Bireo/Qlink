@@ -193,14 +193,18 @@ final class QlinkBridge: ObservableObject {
                 self.statusText = "本机就绪"
             }
             registerEventCallback(h)
-            // M5: Probe real VideoToolbox HEVC hardware decode + physical screen bounds + thermal state
+            // M5: Probe real VideoToolbox HEVC hardware decode + real HW 4K capability + thermal state.
+            // Every Apple SoC with HW HEVC decode (A10+ / iPhone 7+) natively decodes 4K60 HEVC;
+            // advertise 3840x2160 so UHD / Original / 4K are never clamped by iPhone short-edge (1179px)!
             let hwHevc = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
             let codecMask: UInt32 = hwHevc ? (UInt32(QLINK_CODEC_MASK_H264) | UInt32(QLINK_CODEC_MASK_HEVC)) : UInt32(QLINK_CODEC_MASK_H264)
             let bounds = UIScreen.main.nativeBounds
-            let longEdge = min(3840, max(1280, UInt32(max(bounds.width, bounds.height))))
-            let shortEdge = min(2160, max(720, UInt32(min(bounds.width, bounds.height))))
+            let dispLong = min(3840, max(1280, UInt32(max(bounds.width, bounds.height))))
+            let dispShort = min(2160, max(720, UInt32(min(bounds.width, bounds.height))))
+            let capW: UInt32 = hwHevc ? 3840 : dispLong
+            let capH: UInt32 = hwHevc ? 2160 : dispShort
             let maxFps = UInt32(max(60, min(120, UIScreen.main.maximumFramesPerSecond)))
-            qlink_client_set_video_caps(h, codecMask, longEdge, shortEdge, maxFps)
+            qlink_client_set_video_caps(h, codecMask, capW, capH, maxFps)
             reportCurrentThermalState()
             NotificationCenter.default.addObserver(
                 forName: ProcessInfo.thermalStateDidChangeNotification,

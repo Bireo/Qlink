@@ -48,6 +48,14 @@ class H264SurfaceDecoder(
     private var codecProfile: Int = PROFILE_HW_LOW_LATENCY
     private var firstIdrSubmittedMs: Long = 0L
     private var hevcFallbackRequested: Boolean = false
+    @Volatile
+    private var lastOutputRenderedMs: Long = 0L
+    @Volatile
+    private var lastFrameSubmittedMs: Long = 0L
+    @Volatile
+    private var framesSubmittedSinceOutput: Int = 0
+    private var midSessionStallCount: Int = 0
+    private var configuredHevcSps: ByteArray? = null
 
     private var waitingKeyframe = true
     @Volatile
@@ -91,6 +99,11 @@ class H264SurfaceDecoder(
             codecProfile = PROFILE_HW_LOW_LATENCY
             firstIdrSubmittedMs = 0L
             hevcFallbackRequested = false
+            lastOutputRenderedMs = 0L
+            lastFrameSubmittedMs = 0L
+            framesSubmittedSinceOutput = 0
+            midSessionStallCount = 0
+            configuredHevcSps = null
             waitingKeyframe = true
             notifiedFirstFrame = false
             cachedVps = null
@@ -270,11 +283,12 @@ class H264SurfaceDecoder(
 
     private fun decodeLoop() {
         while (running.get()) {
-            // Check 1.2s low-latency / HEVC stall watchdog (5-level observable degradation chain):
+            // Check 1.2s startup + mid-session 0-FPS stall watchdog (5-level observable degradation chain):
             // HW_HEVC_LL -> HW_HEVC_STD -> CodecFallback(H264) -> HW_AVC_LL -> HW_AVC_STD -> SW_AVC
             val activeMc = synchronized(queueLock) { codec }
+            val nowMs = SystemClock.elapsedRealtime()
             if (activeMc != null && !notifiedFirstFrame && firstIdrSubmittedMs > 0L) {
-                val stalledMs = SystemClock.elapsedRealtime() - firstIdrSubmittedMs
+                val stalledMs = nowMs - firstIdrSubmittedMs
                 if (stalledMs >= 1200L) {
                     if (activeCodecType == CODEC_HEVC && codecProfile >= PROFILE_HW_COMPAT) {
                         if (!hevcFallbackRequested) {
@@ -289,6 +303,35 @@ class H264SurfaceDecoder(
                         firstIdrSubmittedMs = 0L
                         waitingKeyframe = true
                         teardownCodec()
+                        triggerIdrThrottled(force = true)
+                    }
+                }
+            } else if (activeMc != null && notifiedFirstFrame && framesSubmittedSinceOutput >= 2 && lastFrameSubmittedMs > 0L) {
+                // Mid-session 0-FPS self-heal watchdog: catches driver stalls after first frame rendered!
+                val sinceOutMs = nowMs - maxOf(lastOutputRenderedMs, firstIdrSubmittedMs)
+                val activeInputRecent = (nowMs - lastFrameSubmittedMs) < 1500L
+                if (activeInputRecent && sinceOutMs >= 1200L) {
+                    framesSubmittedSinceOutput = 0
+                    lastOutputRenderedMs = nowMs
+                    midSessionStallCount += 1
+                    if (midSessionStallCount >= 2) {
+                        midSessionStallCount = 0
+                        if (activeCodecType == CODEC_HEVC && codecProfile >= PROFILE_HW_COMPAT && !hevcFallbackRequested) {
+                            hevcFallbackRequested = true
+                            teardownCodec()
+                            waitingKeyframe = true
+                            onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_midsession_stall")
+                        } else {
+                            if (codecProfile < PROFILE_SW_COMPAT) codecProfile += 1
+                            teardownCodec()
+                            waitingKeyframe = true
+                            triggerIdrThrottled(force = true)
+                        }
+                    } else {
+                        synchronized(codecFlushLock) {
+                            runCatching { activeMc.flush() }
+                        }
+                        waitingKeyframe = true
                         triggerIdrThrottled(force = true)
                     }
                 }
@@ -361,6 +404,9 @@ class H264SurfaceDecoder(
                     val presentMs = (((afterRenderNs - renderStartNs) / 1_000_000.0).toFloat() + 4.0f).coerceIn(0.2f, 100f)
                     onDecodePresent?.invoke(decMs, presentMs)
                 }
+                lastOutputRenderedMs = SystemClock.elapsedRealtime()
+                framesSubmittedSinceOutput = 0
+                midSessionStallCount = 0
                 if (!notifiedFirstFrame) {
                     notifiedFirstFrame = true
                     onFirstFrameRendered?.invoke()
@@ -570,6 +616,7 @@ class H264SurfaceDecoder(
             activeCodecType = codecType
             codecProfile = usedProfile
             firstIdrSubmittedMs = 0L
+            configuredHevcSps = if (isHevc) sps.copyOf() else null
         }
         spawnOutputThread(mc)
         return mc
@@ -718,12 +765,21 @@ class H264SurfaceDecoder(
             waitingKeyframe = false
         }
 
-        // If SPS resolution changed mid-session (e.g. host monitor switch), recreate MediaCodec cleanly on IDR
-        if (!isHevc && scan.hasIdr && scan.sps != null) {
-            parseSpsDimensions(scan.sps)?.let { (w, h) ->
-                if (configuredWidth > 0 && configuredHeight > 0 && (w != configuredWidth || h != configuredHeight)) {
-                    configuredWidth = w
-                    configuredHeight = h
+        // If SPS resolution/params changed mid-session (e.g. host monitor switch or hot resize),
+        // recreate MediaCodec cleanly on IDR for BOTH H.264 and HEVC!
+        if (scan.hasIdr && scan.sps != null) {
+            if (!isHevc) {
+                parseSpsDimensions(scan.sps)?.let { (w, h) ->
+                    if (configuredWidth > 0 && configuredHeight > 0 && (w != configuredWidth || h != configuredHeight)) {
+                        configuredWidth = w
+                        configuredHeight = h
+                        teardownCodec()
+                    }
+                }
+            } else {
+                val prevHevcSps = configuredHevcSps
+                if (prevHevcSps != null && !scan.sps.contentEquals(prevHevcSps)) {
+                    configuredHevcSps = null
                     teardownCodec()
                 }
             }
@@ -740,8 +796,11 @@ class H264SurfaceDecoder(
         runCatching {
             val ok = submitPayloadToCodec(mc, payload, scan.hasIdr, isHevc)
             if (ok) {
+                val subNow = SystemClock.elapsedRealtime()
+                lastFrameSubmittedMs = subNow
+                framesSubmittedSinceOutput += 1
                 if (scan.hasIdr && firstIdrSubmittedMs == 0L) {
-                    firstIdrSubmittedMs = SystemClock.elapsedRealtime()
+                    firstIdrSubmittedMs = subNow
                 }
             } else {
                 synchronized(codecFlushLock) {

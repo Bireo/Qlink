@@ -18,8 +18,8 @@ targets:
       properties:
         CFBundleDevelopmentRegion: zh_CN
         CFBundleDisplayName: "Qlink 远程"
-        CFBundleShortVersionString: "2.1.5"
-        CFBundleVersion: "21500"
+        CFBundleShortVersionString: "2.1.6"
+        CFBundleVersion: "21600"
         LSRequiresIPhoneOS: true
         LSApplicationQueriesSchemes:
           - altstore
@@ -41,8 +41,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.qlink.ios
         PRODUCT_NAME: Qlink
-        MARKETING_VERSION: "2.1.5"
-        CURRENT_PROJECT_VERSION: "21500"
+        MARKETING_VERSION: "2.1.6"
+        CURRENT_PROJECT_VERSION: "21600"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.9"
         SWIFT_INCLUDE_PATHS: "$(PROJECT_DIR)/QlinkCore"
@@ -64,9 +64,9 @@ targets:
       properties:
         CFBundleDevelopmentRegion: zh_CN
         CFBundleDisplayName: "Qlink Dev"
-        CFBundleShortVersionString: "2.1.5"
-        CFBundleVersion: "21500"
-        QlinkFullVersion: "2.1.5-dev"
+        CFBundleShortVersionString: "2.1.6"
+        CFBundleVersion: "21600"
+        QlinkFullVersion: "2.1.6-dev"
         LSRequiresIPhoneOS: true
         LSApplicationQueriesSchemes:
           - altstore
@@ -88,8 +88,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.qlink.ios.dev
         PRODUCT_NAME: QlinkDev
-        MARKETING_VERSION: "2.1.5"
-        CURRENT_PROJECT_VERSION: "21500"
+        MARKETING_VERSION: "2.1.6"
+        CURRENT_PROJECT_VERSION: "21600"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.9"
         SWIFT_INCLUDE_PATHS: "$(PROJECT_DIR)/QlinkCore"

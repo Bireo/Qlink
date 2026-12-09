@@ -33,9 +33,9 @@ pub struct TuningProfile {
 impl Default for TuningProfile {
     fn default() -> Self {
         Self {
-            lan_startup_1080p_kbps: 6_000,
-            lan_startup_1440p_kbps: 9_000,
-            lan_startup_4k_kbps: 12_000,
+            lan_startup_1080p_kbps: 10_000,
+            lan_startup_1440p_kbps: 16_000,
+            lan_startup_4k_kbps: 24_000,
             lan_direct_burst_shards: 36,
             lan_light_spread_min_ms: 1.5,
             lan_light_spread_max_ms: 4.0,
@@ -115,9 +115,9 @@ mod tests {
     #[test]
     fn tuning_profile_tiers_lan_startup_bitrate_and_parses_overrides() {
         let p = TuningProfile::default();
-        assert_eq!(p.lan_startup_bitrate_kbps(1920, 1080), 6_000);
-        assert_eq!(p.lan_startup_bitrate_kbps(2560, 1440), 9_000);
-        assert_eq!(p.lan_startup_bitrate_kbps(3840, 2160), 12_000);
+        assert_eq!(p.lan_startup_bitrate_kbps(1920, 1080), 10_000);
+        assert_eq!(p.lan_startup_bitrate_kbps(2560, 1440), 16_000);
+        assert_eq!(p.lan_startup_bitrate_kbps(3840, 2160), 24_000);
         assert_eq!(p.lan_direct_burst_shards, 36);
 
         let ov = TuningProfile::from_json_overrides(

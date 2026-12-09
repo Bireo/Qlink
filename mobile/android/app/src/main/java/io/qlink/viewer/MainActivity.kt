@@ -3985,6 +3985,7 @@ private fun ProfileTab(
         2 -> "高清"
         3 -> "超清"
         4 -> "原画"
+        5 -> "4K"
         else -> "自动"
     }
 
@@ -4553,8 +4554,8 @@ private fun ProfileTab(
                                     verticalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
                                     Text("默认画质档位", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TextSecondary)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
-                                        listOf(0 to "自动", 1 to "流畅", 2 to "高清", 3 to "超清", 4 to "原画").forEach { (idx, lbl) ->
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                                        listOf(0 to "自动", 1 to "流畅", 2 to "高清", 3 to "超清", 4 to "原画", 5 to "4K").forEach { (idx, lbl) ->
                                             val sel = prefQualityIdx == idx
                                             Surface(
                                                 onClick = {
@@ -4597,7 +4598,7 @@ private fun ProfileTab(
 
                                     HorizontalDivider(color = DividerGray)
                                     Text(
-                                        "预设将在下次发起远程控制时自动生效（超清 22M / 原画 35M；移动端硬解采用 HEVC 4:2:0）。",
+                                        "预设将在下次发起远程控制时自动生效（流畅 6M / 高清 14M / 超清 24M / 原画 40M / 4K 60M；移动端硬解采用 HEVC 4:2:0）。",
                                         fontSize = 12.sp,
                                         color = TextSecondary,
                                     )

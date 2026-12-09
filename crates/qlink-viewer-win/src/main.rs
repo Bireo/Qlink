@@ -398,13 +398,13 @@ async fn main() -> Result<()> {
     let init_auto = !args.no_auto_quality;
     let mut quality_idx = if init_auto {
         0u8
-    } else if init_bitrate <= 6_000 {
+    } else if init_bitrate <= 8_000 {
         1u8
-    } else if init_bitrate <= 16_000 {
+    } else if init_bitrate <= 18_000 {
         2u8
-    } else if init_bitrate <= 27_000 {
+    } else if init_bitrate <= 30_000 {
         3u8
-    } else if init_bitrate <= 42_000 {
+    } else if init_bitrate <= 48_000 {
         4u8
     } else {
         5u8
@@ -830,12 +830,18 @@ async fn main() -> Result<()> {
                             last_output_at = Instant::now();
                         } else {
                             fed_since_output = fed_since_output.saturating_add(1);
-                            if fed_since_output >= 24 && last_output_at.elapsed() >= Duration::from_millis(1200) {
+                            let stalled_elapsed = last_output_at.elapsed();
+                            let decoder_stalled = (fed_since_output >= 6
+                                && stalled_elapsed >= Duration::from_millis(1200))
+                                || (fed_since_output >= 2
+                                    && stalled_elapsed >= Duration::from_millis(2200));
+                            if decoder_stalled {
                                 tracing::warn!(
                                     codec = incoming_codec.label(),
                                     fed_since_output,
+                                    elapsed_ms = stalled_elapsed.as_millis() as u64,
                                     use_zero_copy,
-                                    "Decoder produced 0 outputs for >1.2s; flushing & requesting fresh IDR"
+                                    "Decoder produced 0 outputs; flushing & requesting fresh IDR"
                                 );
                                 dec.flush();
                                 waiting_keyframe = true;
@@ -1533,11 +1539,11 @@ async fn main() -> Result<()> {
         cli_intent: Option<qlink_proto::control::QualityIntentMode>,
     ) {
         let (auto_i, br) = match quality_idx {
-            1 => (0, 5_000),
-            2 => (0, 12_000),
-            3 => (0, 22_000),
-            4 => (0, init_bitrate.max(35_000)),
-            5 => (0, init_bitrate.max(55_000)),
+            1 => (0, 6_000),
+            2 => (0, 14_000),
+            3 => (0, 24_000),
+            4 => (0, 40_000),
+            5 => (0, 60_000),
             _ => (1, init_bitrate),
         };
         let sc = scale_pct.clamp(50, 100);

@@ -2823,7 +2823,7 @@ dependencies = [
 
 [[package]]
 name = "qlink-desktop"
-version = "2.1.5"
+version = "2.1.6"
 dependencies = [
  "base64 0.22.1",
  "directories",

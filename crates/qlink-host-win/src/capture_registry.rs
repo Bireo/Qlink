@@ -21,7 +21,8 @@ pub const MAX_CONCURRENT_VIEWERS: usize = 4;
 pub const CAPTURE_GRACE_PERIOD: Duration = Duration::from_secs(10);
 #[cfg(test)]
 pub const RENDITION_GRACE_PERIOD: Duration = Duration::from_secs(5);
-const SUBSCRIBER_QUEUE_CAP: usize = 12;
+// Tight 4-frame subscriber channel eliminates 12-frame stale backlog spirals (>180ms age drop -> IDR storm)
+const SUBSCRIBER_QUEUE_CAP: usize = 4;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ActiveStreamState {
@@ -55,6 +56,9 @@ pub struct VideoProducerControl {
     pub peer_is_mobile: Arc<AtomicBool>,
     pub auto_quality: Arc<AtomicBool>,
     pub manual_tier_kbps: Arc<AtomicU32>,
+    /// Reversible soft FPS ceiling applied when mobile telemetry reports Serious(2) / Critical(3)
+    /// thermal state (`0` = no thermal cap). Never clobbers user's manual quality tier!
+    pub thermal_fps_cap: Arc<AtomicU32>,
     pub link_clean: Arc<AtomicBool>,
     pub quality_intent_mode: Arc<AtomicU8>,
     pub target_min_qp: Arc<AtomicU32>,
@@ -114,6 +118,7 @@ impl VideoProducerControl {
             peer_is_mobile: Arc::new(AtomicBool::new(false)),
             auto_quality: Arc::new(AtomicBool::new(auto_quality)),
             manual_tier_kbps: Arc::new(AtomicU32::new(if auto_quality { 0 } else { init_bitrate_kbps })),
+            thermal_fps_cap: Arc::new(AtomicU32::new(0)),
             link_clean: Arc::new(AtomicBool::new(true)),
             quality_intent_mode: Arc::new(AtomicU8::new(QualityIntentMode::Auto as u8)),
             target_min_qp: Arc::new(AtomicU32::new(10)),

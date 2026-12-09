@@ -127,13 +127,14 @@ const QUALITY_INTENTS = [
   { id: "power_save", label: "省电模式", sub: "低功耗" },
 ] as const;
 
-// Aligned 1:1 with PC Viewer Top Bar & Host QP/4K thresholds (12M HD, 22M UHD QP9, 35M Original QP6, 55M 4K QP4)
+// Aligned 1:1 with PC Viewer Top Bar & Host QP/4K thresholds (6M Smooth, 14M HD, 24M UHD, 40M Original, 60M 4K)
 const QUALITY_PRESETS = [
-  { id: "auto", label: "自动", sub: "智能", autoQuality: true, bitrateKbps: 12000 },
-  { id: "hd", label: "高清", sub: "12M", autoQuality: false, bitrateKbps: 12000 },
-  { id: "uhd", label: "超清", sub: "22M", autoQuality: false, bitrateKbps: 22000 },
-  { id: "original", label: "原画", sub: "35M", autoQuality: false, bitrateKbps: 35000 },
-  { id: "4k", label: "4K", sub: "55M", autoQuality: false, bitrateKbps: 55000 },
+  { id: "auto", label: "自动", sub: "智能", autoQuality: true, bitrateKbps: 14000 },
+  { id: "smooth", label: "流畅", sub: "6M", autoQuality: false, bitrateKbps: 6000 },
+  { id: "hd", label: "高清", sub: "14M", autoQuality: false, bitrateKbps: 14000 },
+  { id: "uhd", label: "超清", sub: "24M", autoQuality: false, bitrateKbps: 24000 },
+  { id: "original", label: "原画", sub: "40M", autoQuality: false, bitrateKbps: 40000 },
+  { id: "4k", label: "4K", sub: "60M", autoQuality: false, bitrateKbps: 60000 },
 ] as const;
 
 // 0 represents PC-to-PC Unlimited FPS (bypasses capture rate-limiter & VSync for native 165/240/360Hz+)
@@ -2713,11 +2714,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     )
                   }
                 >
-                  <option value={5000}>5 Mbps (流畅)</option>
-                  <option value={12000}>12 Mbps (高清)</option>
-                  <option value={22000}>22 Mbps (超清)</option>
-                  <option value={35000}>35 Mbps (原画)</option>
-                  <option value={55000}>55 Mbps (4K 超原画)</option>
+                  <option value={6000}>6 Mbps (流畅)</option>
+                  <option value={14000}>14 Mbps (高清)</option>
+                  <option value={24000}>24 Mbps (超清)</option>
+                  <option value={40000}>40 Mbps (原画)</option>
+                  <option value={60000}>60 Mbps (4K 极致)</option>
                   <option value={80000}>80 Mbps (极客无损)</option>
                   <option value={100000}>100 Mbps (局域网满血)</option>
                 </select>

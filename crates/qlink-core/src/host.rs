@@ -254,7 +254,7 @@ impl HostVideoSender {
     /// Updates live rate hints so non-LAN pacing & backlog ceiling adapt immediately to bitrate/FPS changes.
     pub fn set_rate_hints(&self, bitrate_kbps: u32, fps: u32) {
         self.pacing_bitrate_kbps
-            .store(bitrate_kbps.clamp(800, qlink_proto::quality::MAX_BITRATE_KBPS), AtomicOrdering::Relaxed);
+            .store(bitrate_kbps.clamp(1_200, qlink_proto::quality::MAX_BITRATE_KBPS), AtomicOrdering::Relaxed);
         let eff_fps = if fps >= qlink_proto::quality::UNLIMITED_FPS { 240 } else { fps.clamp(5, 240) };
         self.pacing_fps
             .store(eff_fps, AtomicOrdering::Relaxed);
@@ -349,12 +349,16 @@ impl HostVideoSender {
             return Ok(0);
         }
         let base_ratio = *self.fec_ratio.lock().unwrap_or_else(|e| e.into_inner());
+        let wire_hint_kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
         let ratio = if meta.keyframe {
             if route == RouteKind::LanDirect && base_ratio < 0.01 {
                 // Clean LAN: lightweight 8% IDR FEC cuts keyframe encode & transmit time by ~3-5ms
                 0.08
+            } else if wire_hint_kbps <= 3_000 {
+                // Low-bitrate weak-net guard: cap keyframe FEC at 12% so recovery IDRs don't bloat queues
+                base_ratio.clamp(0.08, 0.12)
             } else {
-                base_ratio.max(0.18)
+                base_ratio.max(0.16)
             }
         } else {
             base_ratio
@@ -795,7 +799,7 @@ impl HostPeer {
             );
             ceiling_kbps.min(route_ceiling)
         } else if route == RouteKind::RelayBackup {
-            ceiling_kbps.min(12_000)
+            ceiling_kbps.min(qlink_media::governor::AUTO_CEILING_KBPS)
         } else {
             ceiling_kbps
         };

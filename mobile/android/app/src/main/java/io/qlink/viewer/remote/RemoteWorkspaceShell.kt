@@ -147,6 +147,9 @@ fun RemoteWorkspaceShell(
     var landscapeRailWidthPx by remember { mutableIntStateOf(0) }
     val shellScope = rememberCoroutineScope()
     var resumeWatchdogJob by remember { mutableStateOf<Job?>(null) }
+    var bgTimeoutJob by remember { mutableStateOf<Job?>(null) }
+    val bgEpoch = remember { java.util.concurrent.atomic.AtomicLong(0L) }
+    var bgEnteredMonoMs by remember { mutableLongStateOf(0L) }
     var micPermissionGranted by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -437,24 +440,71 @@ fun RemoteWorkspaceShell(
         }
     }
 
-    // Issue 6: Seamless background -> foreground recovery (prevents black screen & stuck disconnect after switching apps)
+    // Native Android Background Lifecycle Guard (35s grace window, zero false-kill):
+    // - Only triggers on true ON_STOP (NEVER on ON_PAUSE dialogs/IME/notification-shade/split-screen).
+    // - Exempts PiP, configuration changes (rotation/foldable), active file-transfer modal, and external picker leases.
+    // - Uses monotonic elapsedRealtime + atomic bgEpoch to prevent stale timer races & Doze ghost freezes.
     val curConnected by rememberUpdatedState(isConnected)
     val curInPip by rememberUpdatedState(controller.isPipMode)
     val curReconnect by rememberUpdatedState(onToggleRelayReconnect)
+    val curExit by rememberUpdatedState(onExit)
+    val bgAutoDisconnectMs = 35_000L
     DisposableEffect(activity) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_STOP -> {
-                    if (!curInPip) {
+                    val inAndroidPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity.isInPictureInPictureMode
+                    val exempt = curInPip ||
+                        inAndroidPip ||
+                        activity.isChangingConfigurations ||
+                        controller.isExiting ||
+                        controller.showFileTransferModal ||
+                        android.os.SystemClock.elapsedRealtime() < controller.suppressBackgroundDisconnectUntilMs
+                    if (!exempt && curConnected) {
                         wasBackgrounded = true
                         middleButtonHeld = false
                         resumeWatchdogJob?.cancel()
+                        bgTimeoutJob?.cancel()
+                        val token = bgEpoch.incrementAndGet()
+                        bgEnteredMonoMs = android.os.SystemClock.elapsedRealtime()
+                        bgTimeoutJob = shellScope.launch {
+                            delay(bgAutoDisconnectMs)
+                            // Re-verify all anti-false-kill guards right before disconnecting
+                            val stillExempt = curInPip ||
+                                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity.isInPictureInPictureMode) ||
+                                activity.isChangingConfigurations ||
+                                controller.isExiting ||
+                                controller.showFileTransferModal ||
+                                android.os.SystemClock.elapsedRealtime() < controller.suppressBackgroundDisconnectUntilMs
+                            if (token == bgEpoch.get() && wasBackgrounded && curConnected && !stillExempt) {
+                                wasBackgrounded = false
+                                bgEnteredMonoMs = 0L
+                                controller.micActive = false
+                                controller.inlineToast = "后台停留已超过 35 秒，已自动断开远控"
+                                curExit()
+                            }
+                        }
                     }
                 }
                 Lifecycle.Event.ON_RESUME -> {
+                    // Immediately invalidate any pending background disconnect timer first!
+                    bgEpoch.incrementAndGet()
+                    bgTimeoutJob?.cancel()
+                    bgTimeoutJob = null
                     if (wasBackgrounded && !curInPip) {
+                        val elapsedBgMs = if (bgEnteredMonoMs > 0L) {
+                            android.os.SystemClock.elapsedRealtime() - bgEnteredMonoMs
+                        } else {
+                            0L
+                        }
                         wasBackgrounded = false
-                        if (!curConnected) {
+                        bgEnteredMonoMs = 0L
+                        if (curConnected && elapsedBgMs >= bgAutoDisconnectMs) {
+                            // System Doze suspended the coroutine beyond 35s: cleanly disconnect to avoid ghost freeze!
+                            controller.micActive = false
+                            controller.inlineToast = "后台停留已超过 35 秒，已自动断开远控"
+                            curExit()
+                        } else if (!curConnected) {
                             curReconnect(controller.forceRelayBoost)
                         } else {
                             val beforeTs = controller.lastVideoFrameAtMs
@@ -474,6 +524,8 @@ fun RemoteWorkspaceShell(
         }
         activity.lifecycle.addObserver(observer)
         onDispose {
+            bgEpoch.incrementAndGet()
+            bgTimeoutJob?.cancel()
             resumeWatchdogJob?.cancel()
             activity.lifecycle.removeObserver(observer)
         }

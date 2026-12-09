@@ -553,7 +553,7 @@ private fun QualitySubPage(
                 onSelect = {
                     controller.qualityIntentMode = it
                     when (it) {
-                        1 -> if (controller.targetFps > 60) controller.targetFps = 60
+                        1 -> {} // 办公锐利: keep user's chosen FPS (including 90/144fps) with crisp 100% pixels
                         2 -> if (controller.targetFps < 90) controller.targetFps = 90
                         3 -> controller.targetFps = 30
                         else -> if (controller.targetFps < 60) controller.targetFps = 60
@@ -595,8 +595,8 @@ private fun QualitySubPage(
                     } else {
                         RemoteSliderCardRow(
                             title = "峰值码率",
-                            value = controller.customBitrateKbps.toFloat(),
-                            valueRange = 2000f..50000f,
+                            value = controller.customBitrateKbps.toFloat().coerceIn(2000f, 60000f),
+                            valueRange = 2000f..60000f,
                             valueLabel = "${controller.customBitrateKbps}Kbps",
                             onValueChange = {
                                 controller.customBitrateKbps = (it / 500f).toInt() * 500

@@ -523,8 +523,8 @@ struct IOSRemoteActionDrawerHost: View {
                     ) { idx in
                         store.qualityIntentMode = idx
                         switch idx {
-                        case 1: // 办公锐利: native pixels + QP8 @ <=60fps
-                            if store.targetFps > 60 { store.targetFps = 60 }
+                        case 1: // 办公锐利: native 100% pixels + crisp QP, preserve user FPS (60/90/144)
+                            break
                         case 2: // 电竞极速: boost to >=90fps + tight VBV
                             if store.targetFps < 90 { store.targetFps = 90 }
                         case 3: // 省电: cap Host & screen to 30fps
@@ -543,8 +543,6 @@ struct IOSRemoteActionDrawerHost: View {
                         let chosenFps = fpsList[idx]
                         store.targetFps = chosenFps
                         if store.qualityIntentMode == 3 && chosenFps > 30 {
-                            store.qualityIntentMode = 0
-                        } else if store.qualityIntentMode == 1 && chosenFps > 60 {
                             store.qualityIntentMode = 0
                         }
                         store.pushQuality(to: bridge)
@@ -572,7 +570,7 @@ struct IOSRemoteActionDrawerHost: View {
                             RemoteSliderRowView(
                                 title: "峰值码率",
                                 value: $store.customBitrateKbps,
-                                range: 2000...50000,
+                                range: 2000...60000,
                                 valueLabel: "\(Int(store.customBitrateKbps))Kbps"
                             ) { store.pushQuality(to: bridge) }
                         }

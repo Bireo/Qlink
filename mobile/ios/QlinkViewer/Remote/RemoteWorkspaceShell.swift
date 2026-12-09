@@ -221,6 +221,10 @@ struct IOSRemoteWorkspaceShell: View {
     @State private var middleButtonHeld = false
     @State private var wasBackgrounded = false
     @State private var resumeWatchdogTask: Task<Void, Never>? = nil
+    @State private var bgTimeoutTask: Task<Void, Never>? = nil
+    @State private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+    @State private var bgEpoch: UInt64 = 0
+    @State private var bgEnteredAt: Date? = nil
     @State private var connectHapticPlayed = false
 
     @State private var touchStartTime: Date = .distantPast
@@ -1399,26 +1403,102 @@ struct IOSRemoteWorkspaceShell: View {
             }
         }
         .onChange(of: scenePhase) { phase in
-            // Issue 6: Seamless recovery when returning from background (prevents black screen / stuck disconnect)
-            if phase == .background && !store.isPipMode {
-                wasBackgrounded = true
-                releaseHeldDragIfNeeded()
-                middleButtonHeld = false
-                resumeWatchdogTask?.cancel()
-            } else if phase == .active && wasBackgrounded && !store.isPipMode {
-                wasBackgrounded = false
-                videoController.flush()
-                if !bridge.isConnected {
-                    onToggleRelayReconnect(store.forceRelayBoost)
-                } else {
-                    let prevFrameAt = bridge.lastVideoFrameAt
-                    bridge.requestIdr()
+            // Native iOS Background Lifecycle Guard:
+            // - Respects iOS `beginBackgroundTask` budget (~25-30s) plus a 35s soft ceiling.
+            // - Exempts PiP, file-transfer sheet, and user-initiated exit (zero false-kill!).
+            // - Gracefully releases inputs, audio, and Host control before iOS suspends or times out.
+            let bgAutoDisconnectSec: TimeInterval = 35.0
+            if phase == .background {
+                let exempt = store.isPipMode || pipManager.isActive || store.isExiting || store.showFileTransferModal
+                if !exempt && bridge.isConnected {
+                    wasBackgrounded = true
+                    releaseHeldDragIfNeeded()
+                    middleButtonHeld = false
                     resumeWatchdogTask?.cancel()
-                    resumeWatchdogTask = Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 1_500_000_000)
-                        guard !Task.isCancelled else { return }
-                        if !bridge.isConnected || bridge.lastVideoFrameAt <= prevFrameAt {
+                    bgTimeoutTask?.cancel()
+                    bgEpoch &+= 1
+                    let token = bgEpoch
+                    bgEnteredAt = Date()
+                    if bgTaskId != .invalid {
+                        UIApplication.shared.endBackgroundTask(bgTaskId)
+                        bgTaskId = .invalid
+                    }
+                    bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "io.qlink.remote.bggrace") {
+                        Task { @MainActor in
+                            guard token == bgEpoch, wasBackgrounded, bridge.isConnected else {
+                                if bgTaskId != .invalid {
+                                    UIApplication.shared.endBackgroundTask(bgTaskId)
+                                    bgTaskId = .invalid
+                                }
+                                return
+                            }
+                            let stillExempt = store.isPipMode || pipManager.isActive || store.isExiting || store.showFileTransferModal
+                            if !stillExempt {
+                                wasBackgrounded = false
+                                bgEnteredAt = nil
+                                bgTimeoutTask?.cancel()
+                                store.micActive = false
+                                bridge.setMicCaptureEnabled(false)
+                                store.inlineToast = "后台保活时间已到，已自动安全断开远控"
+                                onExit()
+                            }
+                            if bgTaskId != .invalid {
+                                UIApplication.shared.endBackgroundTask(bgTaskId)
+                                bgTaskId = .invalid
+                            }
+                        }
+                    }
+                    bgTimeoutTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: UInt64(bgAutoDisconnectSec * 1_000_000_000))
+                        guard !Task.isCancelled, token == bgEpoch, wasBackgrounded, bridge.isConnected else { return }
+                        let stillExempt = store.isPipMode || pipManager.isActive || store.isExiting || store.showFileTransferModal
+                        if !stillExempt {
+                            wasBackgrounded = false
+                            bgEnteredAt = nil
+                            store.micActive = false
+                            bridge.setMicCaptureEnabled(false)
+                            store.inlineToast = "后台停留已超过 35 秒，已自动断开远控"
+                            onExit()
+                        }
+                        if bgTaskId != .invalid {
+                            UIApplication.shared.endBackgroundTask(bgTaskId)
+                            bgTaskId = .invalid
+                        }
+                    }
+                }
+            } else if phase == .active {
+                // Immediately invalidate any pending background timer & release UIBackgroundTask first!
+                bgEpoch &+= 1
+                bgTimeoutTask?.cancel()
+                bgTimeoutTask = nil
+                if bgTaskId != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTaskId)
+                    bgTaskId = .invalid
+                }
+                if wasBackgrounded && !store.isPipMode {
+                    let elapsedBgSec = bgEnteredAt.map { Date().timeIntervalSince($0) } ?? 0
+                    wasBackgrounded = false
+                    bgEnteredAt = nil
+                    if bridge.isConnected && elapsedBgSec >= bgAutoDisconnectSec {
+                        store.micActive = false
+                        bridge.setMicCaptureEnabled(false)
+                        store.inlineToast = "后台停留已超过 35 秒，已自动断开远控"
+                        onExit()
+                    } else {
+                        videoController.flush()
+                        if !bridge.isConnected {
                             onToggleRelayReconnect(store.forceRelayBoost)
+                        } else {
+                            let prevFrameAt = bridge.lastVideoFrameAt
+                            bridge.requestIdr()
+                            resumeWatchdogTask?.cancel()
+                            resumeWatchdogTask = Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                                guard !Task.isCancelled else { return }
+                                if !bridge.isConnected || bridge.lastVideoFrameAt <= prevFrameAt {
+                                    onToggleRelayReconnect(store.forceRelayBoost)
+                                }
+                            }
                         }
                     }
                 }
@@ -1472,6 +1552,14 @@ struct IOSRemoteWorkspaceShell: View {
             }
         }
         .onDisappear {
+            bgEpoch &+= 1
+            bgTimeoutTask?.cancel()
+            bgTimeoutTask = nil
+            resumeWatchdogTask?.cancel()
+            if bgTaskId != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTaskId)
+                bgTaskId = .invalid
+            }
             releaseHeldDragIfNeeded()
             pipManager.teardown()
             bridge.setMicCaptureEnabled(false)
