@@ -43,6 +43,7 @@ struct RemoteTelemetry: Equatable {
     var frameDelayMs: Float = 0
     var lossPct: Float = 0
     var fecRecovered: UInt32 = 0
+    var activeHeight: UInt32 = 0
     var bytesRxTotal: UInt64 = 0
     var connectedSecs: UInt64 = 0
     var hostIp: String = "-"
@@ -250,6 +251,7 @@ final class QlinkBridge: ObservableObject {
             if let v = obj["kbps"] as? NSNumber { t.kbps = v.floatValue }
             if let v = obj["loss_pct"] as? NSNumber { t.lossPct = v.floatValue }
             if let v = obj["fec_recovered"] as? NSNumber { t.fecRecovered = v.uint32Value }
+            if let v = obj["active_height"] as? NSNumber, v.uint32Value >= 240 { t.activeHeight = v.uint32Value }
             if let v = obj["bytes_rx_total"] as? NSNumber { t.bytesRxTotal = v.uint64Value }
             if let v = obj["connected_secs"] as? NSNumber { t.connectedSecs = v.uint64Value }
             if let s = obj["route"] as? String, !s.isEmpty { t.routeName = s }

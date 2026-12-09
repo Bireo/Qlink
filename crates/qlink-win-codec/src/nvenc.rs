@@ -853,12 +853,14 @@ impl VideoEncoder for NvencEncoder {
             return true;
         }
         let avg_bps = clamped_kbps.saturating_mul(1000);
-        let max_bps = (avg_bps / 4).saturating_mul(5).min(150_000_000).max(avg_bps);
-        // Gaming intent uses tight 2-frame VBV to cap burst jitter; Office/Auto uses 0.25s VBV for smooth quality.
+        // Tighter 1.15x VBR burst ceiling prevents 1440p IDR/complex P-frames from overflowing WAN queues.
+        let max_bps = (avg_bps / 20).saturating_mul(23).min(150_000_000).max(avg_bps);
+        // WAN/Gaming uses 4-frame VBV (~66ms @ 60fps) instead of over-tight 2-frame VBV so complex
+        // 1440p scenes don't spike QP to 34-36; LAN Auto/Office uses 0.25s VBV for ultra-smooth quality.
         let vbv_buf = if tight_vbv {
-            ((avg_bps / clamped_fps.max(30)).saturating_mul(2)).clamp(128_000, 4_000_000)
+            ((avg_bps / clamped_fps.max(30)).saturating_mul(4)).clamp(192_000, 6_000_000)
         } else {
-            (avg_bps / 4).clamp(128_000, 16_000_000)
+            (avg_bps / 4).clamp(192_000, 16_000_000)
         };
         st_guard.enc_config.rcParams.averageBitRate = avg_bps;
         st_guard.enc_config.rcParams.maxBitRate = max_bps;

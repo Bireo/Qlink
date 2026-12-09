@@ -185,6 +185,18 @@ pub struct Pong {
     pub ts_ms: u64,
 }
 
+/// Authenticated out-of-band power action ("shutdown" | "reboot") pushed by Hub over signaling WS
+/// so users can power off / reboot an online Host directly from device list without opening a video session.
+#[derive(Clone, PartialEq, Message)]
+pub struct RemotePower {
+    #[prost(string, tag = "1")]
+    pub action: String,
+    #[prost(string, tag = "2")]
+    pub requester_device_id: String,
+    #[prost(uint64, tag = "3")]
+    pub ts_unix: u64,
+}
+
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum SignalBody {
     #[prost(message, tag = "1")]
@@ -201,16 +213,42 @@ pub enum SignalBody {
     Ping(Ping),
     #[prost(message, tag = "7")]
     Pong(Pong),
+    #[prost(message, tag = "8")]
+    RemotePower(RemotePower),
 }
 
 #[derive(Clone, PartialEq, Message)]
 pub struct SignalEnvelope {
-    #[prost(oneof = "SignalBody", tags = "1, 2, 3, 4, 5, 6, 7")]
+    #[prost(oneof = "SignalBody", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
     pub body: Option<SignalBody>,
 }
 
 impl SignalEnvelope {
     pub fn wrap(body: SignalBody) -> Self {
         Self { body: Some(body) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_power_envelope_round_trip() {
+        let env = SignalEnvelope::wrap(SignalBody::RemotePower(RemotePower {
+            action: "shutdown".to_string(),
+            requester_device_id: "viewer-dev-1".to_string(),
+            ts_unix: 1_765_000_000,
+        }));
+        let bytes = env.encode_to_vec();
+        let decoded = SignalEnvelope::decode(bytes.as_slice()).expect("decode RemotePower");
+        match decoded.body {
+            Some(SignalBody::RemotePower(rp)) => {
+                assert_eq!(rp.action, "shutdown");
+                assert_eq!(rp.requester_device_id, "viewer-dev-1");
+                assert_eq!(rp.ts_unix, 1_765_000_000);
+            }
+            other => panic!("expected RemotePower, got {other:?}"),
+        }
     }
 }

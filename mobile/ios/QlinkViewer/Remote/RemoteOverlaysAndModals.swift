@@ -11,7 +11,9 @@ struct IOSRemoteNetworkHudView: View {
     var body: some View {
         let t = bridge.telemetry
         let activeDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex })
-        let resText = activeDisp.map { "\($0.height)P" } ?? "1080P"
+        let encH = t.activeHeight > 0 ? t.activeHeight : (activeDisp?.height ?? 1080)
+        let tierTag = store.customBitrateMode ? "自定义" : store.qualityPreset.label
+        let resText = "\(encH)P · \(tierTag)"
         let relayWarn = t.isRelayOnly
 
         Button {
@@ -307,13 +309,13 @@ struct IOSFloatingMouseOrbsView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                // Lower-right group: Compact Middle button + Slim draggable scroll slider
+                // Lower-right group: Compact Middle button + Slim draggable scroll slider (inset safely from right edge)
                 HStack(spacing: 10) {
                     mouseCircleButton(zone: .middle, btn: 3, size: 40, pressed: $midDown)
                     scrollSliderTrack
                 }
                 .position(
-                    x: geo.size.width - 56,
+                    x: geo.size.width - max(62, geo.safeAreaInsets.trailing + 46),
                     y: isLandscape ? geo.size.height * 0.56 : geo.size.height * 0.68
                 )
 
@@ -324,7 +326,7 @@ struct IOSFloatingMouseOrbsView: View {
                 }
                 .position(
                     x: isLandscape ? geo.size.width * 0.62 : geo.size.width * 0.48,
-                    y: isLandscape ? geo.size.height - 42 : geo.size.height * 0.84
+                    y: isLandscape ? geo.size.height - max(46, geo.safeAreaInsets.bottom + 28) : geo.size.height * 0.84
                 )
             }
         }
@@ -394,7 +396,7 @@ struct IOSFloatingMouseOrbsView: View {
                 )
             UuMouseButtonIcon(zone: zone, size: size * 0.52)
         }
-        .frame(width: size, height: size)
+        .frame(width: max(44, size), height: max(44, size))
         .scaleEffect(pressed.wrappedValue ? 0.96 : 1.0)
         .contentShape(Circle())
         .gesture(
@@ -409,7 +411,7 @@ struct IOSFloatingMouseOrbsView: View {
                 .onEnded { _ in
                     if pressed.wrappedValue {
                         pressed.wrappedValue = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.026) {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) {
                             onButton(btn, false)
                         }
                     }

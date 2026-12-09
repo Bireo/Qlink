@@ -53,6 +53,7 @@ import {
   hubMe,
   hubRefreshToken,
   hubNudgeDevice,
+  hubPowerDevice,
   hubUnbindDevice,
   hubUpdateDevice,
   hubUpdateProfile,
@@ -1148,6 +1149,33 @@ export default function App() {
       }
     },
     [token, localInfo?.device_id, localDisplayName, nudgingId, prefs.hubHttp, showToast, refreshDevices]
+  );
+
+  const handleRemotePower = useCallback(
+    async (d: AccountDevice, action: "shutdown" | "reboot") => {
+      if (!token) return;
+      if (d.device_id === localInfo?.device_id) {
+        showToast("不支持通过远控按钮关闭当前本机");
+        return;
+      }
+      if (!d.online) {
+        showToast("设备当前离线，无法执行远程关机/重启");
+        return;
+      }
+      const verb = action === "reboot" ? "重启" : "关机";
+      const label = d.alias || d.hostname || formatShortId(d.device_id);
+      if (!window.confirm(`确认远程${verb}「${label}」吗？\n请确保远端重要工作已保存。`)) {
+        return;
+      }
+      try {
+        const res = await hubPowerDevice(prefs.hubHttp, token, d.device_id, action, localInfo?.device_id);
+        showToast(res.message || `已向「${label}」下发${verb}指令`);
+        setTimeout(() => void refreshDevices(true), 2500);
+      } catch (e: unknown) {
+        showToast(e instanceof Error ? e.message : String(e));
+      }
+    },
+    [token, localInfo?.device_id, prefs.hubHttp, showToast, refreshDevices]
   );
 
   const devicesRef = useRef<AccountDevice[]>([]);
@@ -3310,6 +3338,8 @@ export default function App() {
               .then(() => showToast("已锁定远端屏幕"))
               .catch((e) => showToast(String(e)))
           }
+          isSelf={activeDevice.device_id === localInfo?.device_id}
+          onRemotePower={(action) => void handleRemotePower(activeDevice, action)}
           onSendWol={() =>
             void native
               .sendWol(activeDevice.mac_address)

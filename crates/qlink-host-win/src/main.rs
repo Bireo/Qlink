@@ -21,7 +21,7 @@ mod system_ops;
 
 use anyhow::Result;
 use clap::Parser;
-use qlink_core::host::{run_host_agent, HostAgentConfig, HostPeer};
+use qlink_core::host::{run_host_agent_with_power, HostAgentConfig, HostPeer};
 use qlink_core::{DeviceIdentity, FrameMeta};
 use qlink_media::pipeline::WallClockTimeline;
 use qlink_proto::control::{ControlPayload, VideoCodec};
@@ -581,8 +581,29 @@ async fn main() -> Result<()> {
         p2p_grace: Duration::from_millis(args.p2p_grace_ms),
     };
 
+    let allow_remote_power = !matches!(
+        args.local_preset.trim().to_ascii_lowercase().as_str(),
+        "view_only" | "viewonly" | "view-only" | "file_only" | "fileonly" | "file-only"
+    );
+    let power_cb: Option<Arc<dyn Fn(String) + Send + Sync>> = Some(Arc::new(move |action: String| {
+        if !allow_remote_power {
+            tracing::warn!(action = %action, "Ignored out-of-band RemotePower due to restricted local_preset");
+            return;
+        }
+        std::thread::spawn(move || match action.as_str() {
+            "reboot" => {
+                tracing::info!("Executing out-of-band remote reboot via Hub signaling");
+                let _ = system_ops::reboot_host();
+            }
+            "shutdown" => {
+                tracing::info!("Executing out-of-band remote shutdown via Hub signaling");
+                let _ = system_ops::shutdown_host();
+            }
+            _ => {}
+        });
+    }));
     tokio::spawn(async move {
-        let _ = run_host_agent(identity, cfg, peer_tx).await;
+        let _ = run_host_agent_with_power(identity, cfg, peer_tx, power_cb).await;
     });
 
     let parsed_preset = match args.local_preset.trim().to_ascii_lowercase().as_str() {
@@ -1920,8 +1941,9 @@ async fn serve_peer(
                         .is_some_and(|mut a| {
                             a.request(qlink_media::idr::IdrReason::BacklogDrop, Instant::now())
                         });
-                    // Never starve recovery if `dropping` has already been active >250ms!
-                    if idr_allowed || last_backlog_idr.elapsed() >= Duration::from_millis(300) {
+                    // Respect IdrArbiter pacing on backlog drops (fallback guard raised from 300ms to 800ms
+                    // so transient WAN queue dips never trigger >3 IDRs/sec bitrate storms).
+                    if idr_allowed || last_backlog_idr.elapsed() >= Duration::from_millis(800) {
                         last_backlog_idr = Instant::now();
                         video_idr.store(true, Ordering::Release);
                     }
@@ -3221,15 +3243,17 @@ async fn serve_peer(
                             };
                             base_bitrate_kbps.store(br, Ordering::Relaxed);
                             user_bitrate_ceiling.store(br, Ordering::Relaxed);
-                            // On non-LAN startup (<3s), cap initial rate gently (P2P <=8 Mbps to unlock 2K
-                            // immediately without frame-1 burst collapse; Relay/Hotspot <=4 Mbps).
+                            producer_ctrl.manual_tier_kbps.store(br, Ordering::Release);
+                            // On non-LAN startup (<3s), cap initial rate gently (P2P <=14 Mbps so UHD/Original
+                            // immediately unlock 2K/4K sharpness and ramp smoothly to 22M/35M; Relay/Hotspot <=4 Mbps).
+                            let qi_route = peer.current_route();
                             let is_startup_sync = peer.session_elapsed() < Duration::from_secs(3);
-                            let init_br = if peer.path.route.is_lan() || !is_startup_sync {
-                                if peer.path.route.is_relay() { br.min(10_000) } else { br }
-                            } else if peer.path.route.is_relay() || peer.path.hotspot_link {
+                            let init_br = if qi_route.is_lan() || !is_startup_sync {
+                                if qi_route.is_relay() { br.min(10_000) } else { br }
+                            } else if qi_route.is_relay() || peer.path.hotspot_link {
                                 br.min(4_000)
                             } else {
-                                br.min(8_000)
+                                br.min(14_000)
                             };
                             target_bitrate.store(init_br, Ordering::Relaxed);
                             peer.on_manual_bitrate_change(init_br);
@@ -3239,6 +3263,7 @@ async fn serve_peer(
                             video_sender_ctrl.set_rate_hints(init_br, target_fps.load(Ordering::Relaxed));
                         } else {
                             user_bitrate_ceiling.store(50_000, Ordering::Relaxed);
+                            producer_ctrl.manual_tier_kbps.store(0, Ordering::Release);
                             // Only reset bitrate & Governor when transitioning FROM manual -> auto.
                             // If already in Auto mode (e.g. user only changed encode scale 100%->75%),
                             // keep the converged bitrate smoothly with zero stutter!
@@ -3492,54 +3517,60 @@ async fn serve_peer(
                             t.loss_percent
                         };
                         let rtt_queue_ms = (host_rtt_ms - host_dl_base_rtt_ms).max(0.0);
-                        // Prefer Viewer's real 1s sliding-window downlink shard loss (`viewer_dl_loss`)
+                        // Trust Viewer's real 1s sliding-window downlink shard loss (`viewer_dl_loss`)
                         // whenever v2 telemetry has active video packets: Quinn's `qpath.lost_packets`
-                        // double-counts reordered/PTO packets on high-RTT links (~2x inflated).
+                        // double-counts reordered/PTO packets on high-RTT links (~2x inflated) and
+                        // previously added +3% onto mild 2-2.8% wireless loss, causing sawtooth collapses.
                         let base_dl_loss = if t.telemetry_schema_ver >= 2 && t.received_packets >= 10 {
-                            if host_dl_loss_valid {
-                                // Cap upward influence of noisy host loss to at most +3% above viewer truth
-                                viewer_dl_loss.max(host_dl_loss_pct.min(viewer_dl_loss + 3.0))
-                            } else {
-                                viewer_dl_loss
-                            }
+                            viewer_dl_loss
                         } else if host_dl_loss_valid {
                             host_dl_loss_pct
                         } else {
                             viewer_dl_loss
                         };
-                        // Maintain proactive 0-RTT RS-FEC parity on WAN/5G (`0.15` baseline, `0.24` burst
-                        // boost) regardless of whether `fec_unrec_1s` spikes, so 2-shard cellular drops
-                        // recover in 0ms without 200-320ms NACK/IDR gaps.
-                        let wan_base_fec = if !peer.path.route.is_lan()
-                            && (effective_rtt_ms >= 45.0 || base_dl_loss >= 1.2 || peer.path.hotspot_link)
-                        {
-                            0.15
+                        // Maintain proactive 0-RTT RS-FEC parity on WAN/5G (`0.18` baseline on >=1.5% loss,
+                        // `0.15` on >=45ms RTT, `0.26` burst boost) so 2-3% wireless drops recover in 0-RTT
+                        // without breaking P-frame chains or forcing bitrate drops.
+                        let wan_base_fec = if !live_route.is_lan() {
+                            if base_dl_loss >= 2.0 {
+                                0.22
+                            } else if base_dl_loss >= 1.2 {
+                                0.18
+                            } else if effective_rtt_ms >= 45.0 || peer.path.hotspot_link {
+                                0.15
+                            } else {
+                                0.0
+                            }
                         } else {
                             0.0
                         };
                         if fec_unrec_1s >= 2 || base_dl_loss >= 6.0 {
                             fec_boost_until = Some(now_telem + Duration::from_millis(2500));
-                            peer.set_dynamic_fec_floor(if peer.path.route.is_lan() { 0.10 } else { 0.24 });
+                            peer.set_dynamic_fec_floor(if live_route.is_lan() { 0.10 } else { 0.26 });
                         } else if fec_boost_until.is_none_or(|u| now_telem >= u) {
                             fec_boost_until = None;
                             peer.set_dynamic_fec_floor(wan_base_fec);
                         }
-                        let raw_dl_loss = if base_dl_loss < 5.0 && rtt_queue_ms < 55.0 && fec_unrec_1s <= 3 {
-                            base_dl_loss
+                        // Separate random wireless loss from real congestion:
+                        // When queuing delay is low (`<25ms`), FEC absorbed all drops (`fec_unrec_1s == 0`),
+                        // and loss is <=4.0%, keep congestion loss at 0.0 so bitrate never sawtooth-crashes
+                        // under normal 2-3% 5G/Wi-Fi wireless loss!
+                        let wireless_random_loss_only = !live_route.is_lan()
+                            && rtt_queue_ms < 25.0
+                            && fec_unrec_1s == 0
+                            && base_dl_loss <= 4.0;
+                        let v2_transport_loss = if wireless_random_loss_only {
+                            0.0
+                        } else if base_dl_loss < 5.0 && rtt_queue_ms < 55.0 && fec_unrec_1s <= 2 {
+                            base_dl_loss.min(3.5)
                         } else {
+                            let _ = dl_loss_window_fresh;
                             base_dl_loss.max(t.fec_unrecoverable_percent)
                         };
-                        // Prevent feeding the SAME stale 1s `host_dl_loss_pct` 5 times per second into
-                        // NetSqc/Governor: only surface loss > 0.8% on the exact tick the 1s window rolls
-                        // over (or when real unrecoverable frames / RTT queuing occur).
-                        let v2_transport_loss = if fec_unrec_1s <= 3
-                            && rtt_queue_ms < 55.0
-                            && (raw_dl_loss < 5.5 || !dl_loss_window_fresh)
-                        {
-                            raw_dl_loss.min(0.8)
-                        } else {
-                            raw_dl_loss
-                        };
+                        let link_currently_clean = rtt_queue_ms < 45.0
+                            && fec_unrec_1s <= 1
+                            && (wireless_random_loss_only || base_dl_loss < 5.0);
+                        producer_ctrl.link_clean.store(link_currently_clean, Ordering::Relaxed);
                         // Only treat `local_drop_frames` as a true decode/render bottleneck when the
                         // Viewer actually shows elevated decode or present latency (never punish a
                         // sub-millisecond hardware decoder for transient WAN packet-burst clumping!).
@@ -3586,7 +3617,7 @@ async fn serve_peer(
                                 "host_rtt_ms": host_rtt_ms,
                                 "viewer_rtt_ms": t.rtt_ms,
                                 "transport_loss_pct": v2_transport_loss,
-                                "raw_dl_loss_pct": raw_dl_loss,
+                                "raw_dl_loss_pct": base_dl_loss,
                                 "host_dl_loss_pct": host_dl_loss_pct,
                                 "viewer_dl_loss_pct": viewer_dl_loss,
                                 "host_dl_sent_pkts": dl_d_sent,
@@ -3715,11 +3746,23 @@ async fn serve_peer(
                             );
                             continue;
                         }
+                        // Single Total Wire Budget invariant: feed Governor the total wire rate
+                        // (`video * (1 + active_fec)`) and divide back by `(1 + next_fec)` ONCE at the
+                        // output boundary — eliminates the compounding -40%..-63% recursive FEC collapse!
+                        let prev_fec = if !live_route.is_lan() {
+                            peer.current_fec_ratio().clamp(0.0, 0.50)
+                        } else {
+                            0.0
+                        };
+                        let wire_cur_br = ((f64::from(cur_br) * (1.0 + f64::from(prev_fec))).round() as u32)
+                            .clamp(1_000, 65_000);
+                        let wire_br_cap = ((f64::from(br_cap) * (1.0 + f64::from(prev_fec))).round() as u32)
+                            .clamp(1_000, 65_000);
                         let decision = peer.apply_telemetry(
                             v2_transport_loss,
                             Some(effective_rtt_ms),
-                            br_cap,
-                            cur_br,
+                            wire_br_cap,
+                            wire_cur_br,
                             cur_fps,
                             fps_cap,
                             is_auto_q,
@@ -3727,47 +3770,41 @@ async fn serve_peer(
                         // In Auto Quality mode, always follow Governor.
                         // In Manual Quality mode, ONLY engage emergency congestion protection under
                         // true sustained link overload (loss >=10% over 1s, >=8 unrec frames/s, RTT
-                        // queue >=120ms, or pure relay), with a non-relay floor of max(2500, ceil/3)
-                        // and smooth upward recovery all the way back to `user_ceil`!
-                        if let Some(kbps) = decision.bitrate_kbps {
-                            // Judge severe congestion strictly by queuing delay (`rtt_queue_ms`),
-                            // real unrecoverable frames, or high packet loss — NEVER an absolute
-                            // RTT >= 240ms wall that permanently locks overseas/proxy links at 1000kbps!
+                        // queue >=120ms, or pure relay), with smooth upward recovery all the way back to `br_cap`!
+                        if let Some(wire_kbps) = decision.bitrate_kbps {
                             let raw_manual_severe = fec_unrec_1s >= 8
                                 || base_dl_loss >= 10.0
                                 || rtt_queue_ms >= 120.0;
-                            // Under real congestion (`raw_manual_severe`) or Relay, NEVER enforce a 3 Mbps floor
-                            // that yanks a 1.2 Mbps congested link back up to 3 Mbps every second!
                             let manual_floor = if live_route.is_relay() || raw_manual_severe {
                                 1_000
                             } else {
                                 (br_cap / 3).clamp(1_000, 3_000)
                             };
                             let min_allowed = if is_auto_q { 1_000 } else { manual_floor };
-                            // Enforce Total Wire Budget Invariant on congested WAN/Relay links:
-                            // carve heavy FEC parity (>=12%) out of the wire budget instead of
-                            // stacking +44..50% FEC on top of encoder bitrate!
-                            let active_fec = peer.current_fec_ratio().clamp(0.0, 0.50);
-                            let budget_adjusted = if !live_route.is_lan() && active_fec >= 0.12 {
-                                ((f64::from(kbps) / (1.0 + f64::from(active_fec))).round() as u32)
+                            let next_fec = if !live_route.is_lan() {
+                                peer.current_fec_ratio().clamp(0.0, 0.50)
+                            } else {
+                                0.0
+                            };
+                            let video_kbps = if !live_route.is_lan() && next_fec >= 0.05 {
+                                ((f64::from(wire_kbps) / (1.0 + f64::from(next_fec))).round() as u32)
                                     .max(min_allowed)
                             } else {
-                                kbps
+                                wire_kbps
                             };
-                            let clamped = budget_adjusted.clamp(min_allowed, br_cap.max(1_000));
+                            let clamped = video_kbps.clamp(min_allowed, br_cap.max(1_000));
                             manual_severe_streak = if raw_manual_severe {
                                 manual_severe_streak.saturating_add(1)
                             } else {
                                 0
                             };
-                            // Gate upward ramp by queuing delay & real loss (not absolute RTT < 220ms!)
-                            // so 240ms+ cross-region links can smoothly recover back up to target bitrate.
-                            let link_clean_for_ramp =
-                                rtt_queue_ms < 60.0 && base_dl_loss < 4.5 && fec_unrec_1s <= 1;
+                            // Allow upward ramp whenever queuing delay is low and FEC absorbs any mild wireless loss
+                            // so manual UHD (22M) / Original (35M) smoothly climb to target instead of locking at 8M!
+                            let link_clean_for_ramp = link_currently_clean;
                             let allow_manual_adapt = !is_auto_q
                                 && ((clamped < cur_br
                                     && (manual_severe_streak >= 2
-                                        || peer.path.route.is_relay()))
+                                        || live_route.is_relay()))
                                     || (clamped > cur_br && cur_br < br_cap && link_clean_for_ramp));
                             if (is_auto_q && (clamped <= cur_br || link_clean_for_ramp)) || allow_manual_adapt {
                                 target_bitrate.store(clamped, Ordering::Relaxed);
@@ -4795,6 +4832,8 @@ fn run_win_capture_encode_loop(
     let peer_max_w = ctrl.peer_max_w.clone();
     let peer_max_h = ctrl.peer_max_h.clone();
     let auto_quality = ctrl.auto_quality.clone();
+    let manual_tier_kbps = ctrl.manual_tier_kbps.clone();
+    let link_clean_flag = ctrl.link_clean.clone();
     let quality_intent_mode = ctrl.quality_intent_mode.clone();
     let target_min_qp = ctrl.target_min_qp.clone();
     let target_max_qp = ctrl.target_max_qp.clone();
@@ -5440,7 +5479,7 @@ fn run_win_capture_encode_loop(
                     proto_codec,
                     intent,
                     content_probe.current(),
-                    true,
+                    link_clean_flag.load(Ordering::Relaxed),
                     Instant::now(),
                 );
                 debug_assert_eq!(encode_sqc.recorder.conflicts(), 0);
@@ -5449,14 +5488,22 @@ fn run_win_capture_encode_loop(
                 (op.width, op.height, op.fps)
             } else {
                 // Manual quality tiers + Scene Intent truly differentiate resolution, QP, and FPS:
+                // Use the user's explicit tier (`manual_tier_kbps`) whenever current rate stays above
+                // the 6 Mbps congestion fallback so transient WAN dips never revoke 2K/4K or inflate minQP!
+                let user_tier_br = manual_tier_kbps.load(Ordering::Acquire);
+                let eff_tier_br = if user_tier_br > 0 && br_now >= 6_000 {
+                    user_tier_br.max(br_now)
+                } else {
+                    br_now
+                };
                 // - Smooth (<=7M / scale 75): scaled phone-fit
-                // - HD (>=8M) & UHD (>=18M): unlocks native Host 2K (up to 2560x1440) so GPU skips blurry 0.81x downscale!
+                // - HD (>=8M) & UHD (>=18M): unlocks native Host 2K (up to 2560x1440) + minQP=10 (UHD)
                 // - Original (>=28M) or OfficeText (>=8M): unlocks native Host 4K (up to 3840x2160) + minQP=8
-                let (eff_pmw, eff_pmh) = if br_now >= 28_000
-                    || (intent == qlink_proto::control::QualityIntentMode::OfficeText && br_now >= 8_000)
+                let (eff_pmw, eff_pmh) = if eff_tier_br >= 28_000
+                    || (intent == qlink_proto::control::QualityIntentMode::OfficeText && eff_tier_br >= 8_000)
                 {
                     (pmw.max(3840), pmh.max(2160))
-                } else if br_now >= 8_000 {
+                } else if eff_tier_br >= 8_000 {
                     (pmw.max(2560), pmh.max(1440))
                 } else {
                     (pmw, pmh)
@@ -5478,7 +5525,7 @@ fn run_win_capture_encode_loop(
                     _ => {}
                 }
                 let (min_qp, max_qp) = qlink_media::operating_point::OperatingPointSelector::qp_bounds_for(
-                    proto_codec, br_now, intent,
+                    proto_codec, eff_tier_br, intent,
                 );
                 target_min_qp.store(min_qp, Ordering::Relaxed);
                 target_max_qp.store(max_qp, Ordering::Relaxed);

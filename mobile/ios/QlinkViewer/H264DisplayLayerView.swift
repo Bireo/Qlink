@@ -644,6 +644,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
     let controller: H264DisplayLayerController
     @Binding var zoomScale: CGFloat
     @Binding var panOffset: CGPoint
+    var keyboardPanY: CGFloat = 0
     let pinchZoomEnabled: Bool
     let resetZoomTick: Int
     let onTouch: (_ x: Float, _ y: Float, _ relDx: Float, _ relDy: Float, _ phase: UITouch.Phase) -> Void
@@ -681,6 +682,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
         } else {
             uiView.applyExternalPanIfNeeded(panOffset)
         }
+        uiView.setKeyboardPanY(keyboardPanY)
     }
 
     final class TouchDisplayView: UIView, UIGestureRecognizerDelegate {
@@ -694,6 +696,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
 
         private var scale: CGFloat = 1.0
         private var panOffset: CGPoint = .zero
+        private var keyboardPanY: CGFloat = 0
         private var pinchStartScale: CGFloat = 1.0
         private var panStartOffset: CGPoint = .zero
         private var lastTwoFingerPt: CGPoint = .zero
@@ -784,6 +787,12 @@ struct H264DisplayLayerView: UIViewRepresentable {
             applyTransform(animated: false)
         }
 
+        func setKeyboardPanY(_ targetY: CGFloat) {
+            guard abs(keyboardPanY - targetY) > 0.5 else { return }
+            keyboardPanY = targetY
+            applyTransform(animated: true)
+        }
+
         private func cancelActiveSingleTouch() {
             activeSingleTouch = nil
             lastSingleViewPt = nil
@@ -824,7 +833,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
                     applyTransform(animated: true)
                     onViewportChanged?(1.0, .zero)
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
                     self?.isMultiTouchGestureActive = false
                     self?.twoFingerMoved = false
                 }
@@ -844,9 +853,12 @@ struct H264DisplayLayerView: UIViewRepresentable {
                 scrollAccumY = 0
             case .changed:
                 let tr = gr.translation(in: self)
-                if hypot(tr.x, tr.y) >= 8.0 {
+                // 14pt deadzone protects 2-finger tap right-click from tiny finger wobble
+                if !twoFingerMoved && hypot(tr.x, tr.y) >= 14.0 {
                     twoFingerMoved = true
+                    lastTwoFingerPt = tr
                 }
+                guard twoFingerMoved else { return }
                 if pinchZoomEnabled && scale > 1.02 {
                     panOffset = CGPoint(x: panStartOffset.x + tr.x, y: panStartOffset.y + tr.y)
                     clampPan()
@@ -876,7 +888,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
                     }
                 }
             case .ended, .cancelled, .failed:
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
                     self?.isMultiTouchGestureActive = false
                     self?.twoFingerMoved = false
                 }
@@ -894,9 +906,9 @@ struct H264DisplayLayerView: UIViewRepresentable {
         private func applyTransform(animated: Bool) {
             CATransaction.begin()
             CATransaction.setDisableActions(!animated)
-            CATransaction.setAnimationDuration(0.20)
+            CATransaction.setAnimationDuration(0.24)
             var t = CATransform3DIdentity
-            t = CATransform3DTranslate(t, panOffset.x, panOffset.y, 0)
+            t = CATransform3DTranslate(t, panOffset.x, panOffset.y + keyboardPanY, 0)
             t = CATransform3DScale(t, scale, scale, 1)
             controller.displayLayer.transform = t
             CATransaction.commit()
@@ -918,12 +930,12 @@ struct H264DisplayLayerView: UIViewRepresentable {
             return ((bw - vidW) * 0.5, (bh - vidH) * 0.5, max(1, vidW), max(1, vidH))
         }
 
-        /// Maps touch point through inverse zoom/pan transform into true normalized [0..1] desktop coords!
+        /// Maps touch point through inverse zoom/pan (+ keyboard auto-pan) into true normalized [0..1] desktop coords!
         private func normalizedDesktopPoint(from viewPoint: CGPoint) -> (Float, Float) {
             let bw = max(1, bounds.width)
             let bh = max(1, bounds.height)
             let unzoomedX = (viewPoint.x - bw * 0.5 - panOffset.x) / max(1.0, scale) + bw * 0.5
-            let unzoomedY = (viewPoint.y - bh * 0.5 - panOffset.y) / max(1.0, scale) + bh * 0.5
+            let unzoomedY = (viewPoint.y - bh * 0.5 - (panOffset.y + keyboardPanY)) / max(1.0, scale) + bh * 0.5
             let (vx0, vy0, vidW, vidH) = fittedVideoSize()
             let nx = Float(max(0, min(1, (unzoomedX - vx0) / vidW)))
             let ny = Float(max(0, min(1, (unzoomedY - vy0) / vidH)))

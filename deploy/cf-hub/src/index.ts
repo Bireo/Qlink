@@ -16,6 +16,7 @@ import {
   encodeHostGrantEcho,
   encodePong,
   encodeRegisterAck,
+  encodeRemotePower,
   fieldString,
   getBytesField,
   getStringField,
@@ -2293,6 +2294,47 @@ export class QlinkHubDO extends DurableObject<Env> {
           controlled_by_name: active.controller_name,
           message: `已提醒正在控制此设备的「${active.controller_name}」`,
         });
+      }
+
+      // POST /api/devices/:id/power  (out-of-band shutdown/reboot over online Host WS without entering desktop)
+      if (subPath.endsWith("/power") && request.method === "POST") {
+        const rawId = decodeURIComponent(subPath.slice(0, -"/power".length));
+        const targetId = this.resolveTargetDeviceId(rawId) || rawId;
+        const body = (await request.json().catch(() => ({}))) as {
+          action?: string;
+          from_device_id?: string;
+        };
+        const action = (body.action || "").trim().toLowerCase();
+        if (action !== "shutdown" && action !== "reboot") {
+          return jsonResp({ error: "不支持的电源指令，仅支持 shutdown / reboot" }, 400);
+        }
+        const row = this.sql
+          .exec(`SELECT owner_account_id, allow_control FROM devices WHERE device_id = ?`, targetId)
+          .toArray()[0] as { owner_account_id: string; allow_control: number } | undefined;
+        if (!row || row.owner_account_id !== user.id) {
+          return jsonResp({ error: "无权操作此设备（仅限本人账号已绑定设备）" }, 403);
+        }
+        if (!row.allow_control) {
+          return jsonResp({ error: "该设备已关闭允许远程控制开关" }, 403);
+        }
+        const fromId = (body.from_device_id || "").trim().slice(0, 96);
+        if (fromId && fromId === targetId) {
+          return jsonResp({ error: "不支持通过远控接口关闭当前本机" }, 400);
+        }
+        if (!this.checkRateLimit(`power:${targetId}`, 1, 10_000)) {
+          return jsonResp({ error: "电源指令刚刚已下发，请 10 秒后再试" }, 429);
+        }
+        const host = this.getOnlineHosts().get(targetId);
+        if (!host) {
+          return jsonResp({ error: "设备当前离线，无法执行远程关机/重启" }, 409);
+        }
+        try {
+          host.ws.send(encodeRemotePower(action, fromId, Math.floor(Date.now() / 1000)));
+        } catch {
+          return jsonResp({ error: "被控端信令通道异常，请稍后重试" }, 503);
+        }
+        const verb = action === "reboot" ? "重启" : "关机";
+        return jsonResp({ ok: true, delivered: true, action, message: `已向设备下发${verb}指令` });
       }
 
       // POST /api/devices/:id/unbind  (HTTP-method-safe alias for DELETE /api/devices/:id)

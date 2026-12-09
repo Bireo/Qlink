@@ -620,6 +620,22 @@ object HubAccountClient {
         )
     }
 
+    suspend fun powerDevice(
+        hubHttp: String,
+        token: String,
+        targetDeviceId: String,
+        action: String,
+        fromDeviceId: String = "",
+    ): String {
+        val encoded = java.net.URLEncoder.encode(targetDeviceId, "UTF-8").replace("+", "%20")
+        val body = JSONObject().apply {
+            put("action", action)
+            if (fromDeviceId.isNotBlank()) put("from_device_id", fromDeviceId)
+        }
+        val obj = request(hubHttp, "POST", "/api/devices/$encoded/power", body, token)
+        return obj.optString("message", if (action == "reboot") "已下发重启指令" else "已下发关机指令")
+    }
+
     private fun parseUser(u: JSONObject) = AccountUser(
         id = u.getString("id"),
         username = u.getString("username"),

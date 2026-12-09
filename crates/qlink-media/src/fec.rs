@@ -32,8 +32,10 @@ const MAX_DEFERRED_P_FRAMES: usize = 6;
 /// Maximum number of completed newer P-frames preserved behind an in-flight recovering keyframe
 /// (covers a full 150-200ms WAN/5G NACK RTT at 60fps without evicting `KF + 1` and breaking the GOP).
 const MAX_DEFERRED_BEHIND_KEYFRAME: usize = 20;
-/// Strict R9 RTT threshold above which P-frame NACK is suppressed (only IDR keyframe NACK allowed).
-pub const PFRAME_NACK_MAX_RTT_MS: f64 = 40.0;
+/// RTT threshold above which P-frame NACK is suppressed (only IDR keyframe NACK allowed).
+/// Raised to 85ms so typical 60-80ms IPv6/5G P2P links recover 1-2 lost P-frame shards via
+/// selective NACK instead of breaking the reference chain and triggering 250KB IDR storms.
+pub const PFRAME_NACK_MAX_RTT_MS: f64 = 85.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct FrameMeta {

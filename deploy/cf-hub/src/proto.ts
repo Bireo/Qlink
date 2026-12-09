@@ -159,6 +159,14 @@ export function encodeHostGrantEcho(sessionId: string, hostPublicKey: Uint8Array
   return wrapEnvelope(4, concatBytes(...parts));
 }
 
+export function encodeRemotePower(action: string, requesterDeviceId: string, tsUnix: number): Uint8Array {
+  const parts: Uint8Array[] = [];
+  if (action) parts.push(fieldString(1, action));
+  if (requesterDeviceId) parts.push(fieldString(2, requesterDeviceId));
+  if (tsUnix > 0) parts.push(fieldVarint(3, tsUnix));
+  return wrapEnvelope(8, concatBytes(...parts));
+}
+
 /**
  * Strips any client-spoofed tag 9 (`same_account`) from a raw ConnectRequest
  * and authoritatively appends `same_account = true` when verified by Hub.

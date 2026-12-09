@@ -332,6 +332,7 @@ pub struct HubState {
     control_leases: RwLock<HashMap<String, ActiveControlLease>>,
     control_nudges: RwLock<HashMap<String, Vec<ControlNudgeItem>>>,
     nudge_cooldowns: RwLock<HashMap<(String, String), u64>>,
+    power_cooldowns: RwLock<HashMap<String, u64>>,
     qr_sessions: RwLock<HashMap<String, QrSession>>,
     otp_store: Arc<OtpStore>,
     otp_gateways: Arc<OtpGatewayConfig>,
@@ -436,6 +437,7 @@ pub async fn start_hub_with_security(
         control_leases: RwLock::new(HashMap::new()),
         control_nudges: RwLock::new(HashMap::new()),
         nudge_cooldowns: RwLock::new(HashMap::new()),
+        power_cooldowns: RwLock::new(HashMap::new()),
         qr_sessions: RwLock::new(HashMap::new()),
         otp_store: Arc::new(OtpStore::new()),
         otp_gateways: Arc::new(OtpGatewayConfig::from_env()),
@@ -524,6 +526,7 @@ pub async fn start_hub_with_security(
             .route("/api/devices/bind", post(bind_device_handler))
             .route("/api/devices/{device_id}/control-session", post(control_session_handler))
             .route("/api/devices/{device_id}/nudge", post(nudge_device_handler))
+            .route("/api/devices/{device_id}/power", post(power_device_handler))
             .route("/api/devices/{device_id}/unbind", post(unbind_device_handler))
             .route("/api/devices/{device_id}", patch(update_device_handler))
             .route("/api/devices/{device_id}", delete(unbind_device_handler))
@@ -2034,6 +2037,125 @@ async fn nudge_device_handler(
             "ok": true,
             "controlled_by_name": active.controller_name,
             "message": format!("已提醒正在控制此设备的「{}」", active.controller_name),
+        })),
+    )
+}
+
+#[derive(Deserialize)]
+struct PowerDeviceBody {
+    action: String,
+    #[serde(default)]
+    from_device_id: Option<String>,
+}
+
+const REMOTE_POWER_COOLDOWN_MS: u64 = 10_000;
+
+async fn power_device_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    axum::extract::Path(device_id): axum::extract::Path<String>,
+    Json(body): Json<PowerDeviceBody>,
+) -> impl IntoResponse {
+    let user = match require_account(&state, &headers) {
+        Ok(u) => u,
+        Err(err) => return err,
+    };
+    let action = body.action.trim().to_ascii_lowercase();
+    if action != "shutdown" && action != "reboot" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "不支持的电源指令，仅支持 shutdown / reboot" })),
+        );
+    }
+    let raw_target = device_id.trim();
+    if raw_target.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "缺少目标设备 ID" })),
+        );
+    }
+    let owned = state
+        .accounts
+        .devices_for_account(&user.id)
+        .into_iter()
+        .find(|d| d.device_id == raw_target || d.short_id == raw_target);
+    let Some(dev) = owned else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "无权操作此设备（仅限本人账号已绑定设备）" })),
+        );
+    };
+    if !dev.allow_control {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "该设备已关闭允许远程控制开关" })),
+        );
+    }
+    let requester_id = body
+        .from_device_id
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(96)
+        .collect::<String>();
+    if !requester_id.is_empty() && requester_id == dev.device_id {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "不支持通过远控接口关闭当前本机" })),
+        );
+    }
+    let now_ms = now_unix_ms();
+    {
+        let mut cds = state.power_cooldowns.write().await;
+        if let Some(&last) = cds.get(&dev.device_id) {
+            if now_ms.saturating_sub(last) < REMOTE_POWER_COOLDOWN_MS {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({ "error": "电源指令刚刚已下发，请 10 秒后再试" })),
+                );
+            }
+        }
+        cds.insert(dev.device_id.clone(), now_ms);
+    }
+    let host_tx = {
+        let hosts = state.hosts.read().await;
+        hosts.get(&dev.device_id).map(|h| h.tx.clone())
+    };
+    let Some(host_tx) = host_tx else {
+        state.power_cooldowns.write().await.remove(&dev.device_id);
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "设备当前离线，无法执行远程关机/重启" })),
+        );
+    };
+    let msg = SignalEnvelope::wrap(SignalBody::RemotePower(
+        qlink_proto::signaling::RemotePower {
+            action: action.clone(),
+            requester_device_id: requester_id,
+            ts_unix: now_ms / 1000,
+        },
+    ));
+    if host_tx.try_send(WsOutFrame::Signal(msg)).is_err() {
+        state.power_cooldowns.write().await.remove(&dev.device_id);
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "被控端信令通道拥塞，请稍后重试" })),
+        );
+    }
+    let verb = if action == "reboot" { "重启" } else { "关机" };
+    tracing::info!(
+        target_device_id = %dev.device_id,
+        account_id = %user.id,
+        action = %action,
+        "Delivered out-of-band RemotePower command via Hub signaling WS"
+    );
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "delivered": true,
+            "action": action,
+            "message": format!("已向设备下发{}指令", verb),
         })),
     )
 }

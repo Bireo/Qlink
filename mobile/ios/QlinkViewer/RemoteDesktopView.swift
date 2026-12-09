@@ -52,6 +52,8 @@ struct RemoteDesktopView: View {
     @State private var controlLeaseTask: Task<Void, Never>? = nil
     @State private var devicePollTask: Task<Void, Never>? = nil
     @State private var nudgingDeviceId: String? = nil
+    @State private var pendingPowerDevice: AccountDevice? = nil
+    @State private var pendingPowerAction: String = "shutdown"
     @State private var boundSessionKey: String = ""
     @State private var recentlyRemovedDeviceIds: [String: Date] = [:]
     @State private var detailPopProgress: CGFloat = 0
@@ -246,18 +248,18 @@ struct RemoteDesktopView: View {
                                     case "terminal": detailTerminalTarget = mDev
                                     case "wol": showToast("请在电脑端绑定 MAC 后发送 WoL 魔术包")
                                     case "reboot":
-                                        if bridge.isConnected && activeTargetId == mDev.device_id {
-                                            bridge.sendHostCommand(action: QLINK_HOST_ACTION_REBOOT, enabled: true)
-                                            showToast("已下发重启指令")
+                                        if !mDev.online {
+                                            showToast("设备当前离线，无法执行重启")
                                         } else {
-                                            showToast("请先进入远控桌面后再执行重启")
+                                            pendingPowerAction = "reboot"
+                                            pendingPowerDevice = mDev
                                         }
                                     case "shutdown":
-                                        if bridge.isConnected && activeTargetId == mDev.device_id {
-                                            bridge.sendHostCommand(action: QLINK_HOST_ACTION_SHUTDOWN, enabled: true)
-                                            showToast("已下发关机指令")
+                                        if !mDev.online {
+                                            showToast("设备当前离线，无法执行关机")
                                         } else {
-                                            showToast("请先进入远控桌面后再执行关机")
+                                            pendingPowerAction = "shutdown"
+                                            pendingPowerDevice = mDev
                                         }
                                     default: break
                                     }
@@ -271,6 +273,23 @@ struct RemoteDesktopView: View {
                                 remoteStore.persist()
                                 detailMoreToolsTarget = nil
                             }
+                        }
+                        .alert(
+                            pendingPowerAction == "reboot" ? "确认远程重启" : "确认远程关机",
+                            isPresented: Binding(
+                                get: { pendingPowerDevice != nil },
+                                set: { if !$0 { pendingPowerDevice = nil } }
+                            ),
+                            presenting: pendingPowerDevice
+                        ) { pDev in
+                            Button("取消", role: .cancel) { pendingPowerDevice = nil }
+                            Button(pendingPowerAction == "reboot" ? "确认重启" : "确认关机", role: .destructive) {
+                                let act = pendingPowerAction
+                                pendingPowerDevice = nil
+                                executeOutsideRemotePower(device: pDev, action: act)
+                            }
+                        } message: { pDev in
+                            Text("确定要远程\(pendingPowerAction == "reboot" ? "重启" : "关机")「\(pDev.displayLabel)」吗？请确认远端重要文件已保存。")
                         }
                         .transition(.move(edge: .trailing))
                         .zIndex(2)
@@ -557,6 +576,39 @@ struct RemoteDesktopView: View {
             try? await Task.sleep(nanoseconds: 3_200_000_000)
             if nudgingDeviceId == dev.device_id {
                 nudgingDeviceId = nil
+            }
+        }
+    }
+
+    private func executeOutsideRemotePower(device: AccountDevice, action: String) {
+        let verb = action == "reboot" ? "重启" : "关机"
+        if bridge.isConnected && activeTargetId == device.device_id {
+            let code = action == "reboot" ? QLINK_HOST_ACTION_REBOOT : QLINK_HOST_ACTION_SHUTDOWN
+            bridge.sendHostCommand(action: code, enabled: true)
+            showToast("已下发\(verb)指令")
+            return
+        }
+        guard !authToken.isEmpty else {
+            showToast("请先登录账号")
+            return
+        }
+        let hub = hubHttp
+        let tok = authToken
+        let fromId = bridge.localDeviceId
+        Task {
+            do {
+                let msg = try await HubAccountClient.powerDevice(
+                    hubHttp: hub,
+                    token: tok,
+                    targetDeviceId: device.device_id,
+                    action: action,
+                    fromDeviceId: fromId
+                )
+                showToast(msg)
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                await refreshDevices(silent: true)
+            } catch {
+                showToast(error.localizedDescription)
             }
         }
     }
@@ -3525,6 +3577,10 @@ private struct IOSProfileTab: View {
                                     Text("原画").tag(4)
                                 }
                                 .pickerStyle(.segmented)
+                                .onChange(of: prefQualityPreset) { _ in
+                                    // Clear any prior drawer custom bitrate override so Settings preset truly takes effect!
+                                    UserDefaults.standard.set(false, forKey: "qlink.bitrate.custom")
+                                }
 
                                 Text("默认帧率上限").font(.caption.weight(.semibold)).foregroundStyle(qTextSecondary)
                                 Picker("默认帧率", selection: $prefTargetFps) {

@@ -556,6 +556,33 @@ enum HubAccountClient {
         )
     }
 
+    private struct PowerDeviceResp: Codable {
+        let ok: Bool?
+        let message: String?
+        let error: String?
+    }
+
+    static func powerDevice(
+        hubHttp: String,
+        token: String,
+        targetDeviceId: String,
+        action: String,
+        fromDeviceId: String = ""
+    ) async throws -> String {
+        let encoded = targetDeviceId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? targetDeviceId
+        let res: PowerDeviceResp = try await request(
+            hubHttp: hubHttp,
+            method: "POST",
+            path: "/api/devices/\(encoded)/power",
+            body: [
+                "action": action,
+                "from_device_id": fromDeviceId,
+            ],
+            token: token
+        )
+        return res.message ?? (action == "reboot" ? "已下发重启指令" : "已下发关机指令")
+    }
+
     private struct RelayPolicyResp: Codable {
         let ok: Bool?
         let allow_pure_relay: Bool

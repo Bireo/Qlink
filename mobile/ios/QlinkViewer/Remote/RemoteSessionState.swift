@@ -284,6 +284,7 @@ final class RemoteSessionStore: ObservableObject {
     func syncPrefsFromDefaults() {
         let savedFps = defaults.integer(forKey: "qlink.fps")
         targetFps = savedFps > 0 ? savedFps : 60
+        customBitrateMode = defaults.bool(forKey: "qlink.bitrate.custom")
         qualityPreset = IOSQualityPreset(rawValue: defaults.integer(forKey: "qlink.quality.preset")) ?? .auto
         trueColor444 = defaults.bool(forKey: "qlink.truecolor")
         qualityIntentMode = max(0, min(3, defaults.integer(forKey: "qlink.quality.intent")))

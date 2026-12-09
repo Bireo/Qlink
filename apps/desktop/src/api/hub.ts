@@ -927,6 +927,50 @@ export async function hubNudgeDevice(
   return data;
 }
 
+export interface PowerDeviceResult {
+  ok: boolean;
+  delivered?: boolean;
+  action?: string;
+  message?: string;
+  error?: string;
+}
+
+export async function hubPowerDevice(
+  hubHttp: string,
+  token: string,
+  targetDeviceId: string,
+  action: "shutdown" | "reboot",
+  fromDeviceId?: string
+): Promise<PowerDeviceResult> {
+  const path = `/api/devices/${encodeURIComponent(targetDeviceId)}/power`;
+  const bodyStr = JSON.stringify({
+    action,
+    from_device_id: fromDeviceId || "",
+  });
+  const secHeaders = await buildRequestSecurityHeaders("POST", path, bodyStr);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 12_000);
+  try {
+    const res = await fetch(`${normalizeHttpBase(hubHttp)}${path}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...secHeaders,
+        Authorization: `Bearer ${token}`,
+      },
+      body: bodyStr,
+      signal: ctrl.signal,
+    });
+    const data = (await res.json().catch(() => ({}))) as PowerDeviceResult;
+    if (!res.ok) {
+      throw new Error(data.error || data.message || `HTTP ${res.status}`);
+    }
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export interface DiagExportResult {
   path: string;
   bytes: number;

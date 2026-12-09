@@ -1027,6 +1027,8 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             });
 
             let mut stats_tick = tokio::time::interval(Duration::from_millis(500));
+            let mut hud_ema_fps: f32 = 0.0;
+            let mut hud_ema_kbps: f32 = 0.0;
             let mut audio_drain_tick = tokio::time::interval(Duration::from_millis(20));
             audio_drain_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let connected_at = Instant::now();
@@ -1282,8 +1284,21 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 reconnect_attempts = 0;
                             }
                             let rtt_ms = session.conn.rtt().as_secs_f32() * 1000.0;
-                            let fps = frames as f32 / secs;
-                            let kbps = (bytes as f32 * 8.0) / (secs * 1000.0);
+                            let raw_fps = frames as f32 / secs;
+                            let raw_kbps = (bytes as f32 * 8.0) / (secs * 1000.0);
+                            // Smooth 500ms bucket metrics with EMA so single 200KB IDRs don't create false ±3 Mbps HUD spikes.
+                            if hud_ema_fps <= 0.01 {
+                                hud_ema_fps = raw_fps;
+                            } else {
+                                hud_ema_fps = hud_ema_fps * 0.60 + raw_fps * 0.40;
+                            }
+                            if hud_ema_kbps <= 0.01 {
+                                hud_ema_kbps = raw_kbps;
+                            } else {
+                                hud_ema_kbps = hud_ema_kbps * 0.65 + raw_kbps * 0.35;
+                            }
+                            let fps = hud_ema_fps;
+                            let kbps = hud_ema_kbps;
                             let qpath = session.conn.stats().path;
                             let _ = qpath.lost_packets.saturating_sub(prev_lost_pkts);
                             let _ = qpath.sent_packets.saturating_sub(prev_sent_pkts);
@@ -1302,7 +1317,15 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             } else {
                                 0.0
                             };
-                            let frame_delay_ms = rtt_ms + if fps > 1.0 { (1000.0 / fps).min(40.0) * 0.35 } else { 8.0 };
+                            // Report true segmented one-way pipeline latency (cap + enc + net/FEC + dec + present)
+                            // instead of synthetic `full_rtt + 0.35*frame_ms` that double-counted the return path.
+                            let frame_delay_ms = if lat.total_p50_ms > 0.5 {
+                                lat.total_p50_ms
+                            } else {
+                                (rtt_ms * 0.5)
+                                    + lat.dec_p50_ms.max(4.0)
+                                    + if fps > 1.0 { (1000.0 / fps).min(40.0) * 0.35 } else { 6.0 }
+                            };
                             with_live_cb(&task_cb, |cb| {
                                 if let Some(f) = cb.on_telemetry {
                                     unsafe {

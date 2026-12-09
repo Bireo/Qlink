@@ -211,6 +211,10 @@ struct IOSRemoteWorkspaceShell: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var zoomScale: CGFloat = 1.0
     @State private var panOffset: CGPoint = .zero
+    @State private var imeKeyboardHeight: CGFloat = 0
+    @State private var customKeyboardHeight: CGFloat = 0
+    @State private var keyboardPanY: CGFloat = 0
+    @State private var preKeyboardPan: CGPoint? = nil
     @State private var liveAspect: CGFloat = 16.0 / 9.0
     @State private var stageSize: CGSize = UIScreen.main.bounds.size
     @State private var resetZoomTick: Int = 0
@@ -220,7 +224,9 @@ struct IOSRemoteWorkspaceShell: View {
     @State private var connectHapticPlayed = false
 
     @State private var touchStartTime: Date = .distantPast
+    @State private var lastTouchMoveTime: CFTimeInterval = 0
     @State private var touchMovedDist: CGFloat = 0
+    @State private var touchMovedPt: CGFloat = 0
     @State private var lastTapEndedAt: Date = .distantPast
     @State private var isPotentialDoubleTapDrag = false
     @State private var dragButtonHeld = false
@@ -321,6 +327,52 @@ struct IOSRemoteWorkspaceShell: View {
         if store.privacyMode != .off { store.applyPrivacy(store.privacyMode, bridge: bridge) }
         if store.lockOnDisconnect { store.applyLockOnDisconnect(true, bridge: bridge) }
         bridge.setMicCaptureEnabled(store.micActive && !store.viewOnly)
+    }
+
+    /// Automatically shifts the remote desktop upward above the soft keyboard / virtual keyboard panel
+    /// so the active text input area remains clearly visible, and smoothly restores the exact prior
+    /// viewport position once the keyboard is dismissed. Never resizes `AVSampleBufferDisplayLayer`.
+    private func updateKeyboardViewportPan() {
+        let occludedH: CGFloat = store.showKeyboard
+            ? max(imeKeyboardHeight + 46, customKeyboardHeight)
+            : imeKeyboardHeight
+        if occludedH <= 16 {
+            if abs(keyboardPanY) > 0.5 || preKeyboardPan != nil {
+                let restorePan = preKeyboardPan
+                preKeyboardPan = nil
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
+                    keyboardPanY = 0
+                    if let rp = restorePan, zoomScale > 1.01 {
+                        panOffset = rp
+                    }
+                }
+            }
+            return
+        }
+        if preKeyboardPan == nil {
+            preKeyboardPan = panOffset
+        }
+        let bw = max(1, stageSize.width)
+        let bh = max(1, stageSize.height)
+        let aspect = max(0.3, min(4.0, liveAspect))
+        let vidH = (bw / bh > aspect) ? bh : bw / aspect
+        let vy0 = (bh - vidH) * 0.5
+        let baseY = vy0 + cursorModel.norm.y * vidH
+        let anchorScreenY = (baseY - bh * 0.5) * max(1.0, zoomScale) + bh * 0.5 + panOffset.y
+        let safeBottomY = max(58, bh - occludedH - 44)
+        let targetPanY: CGFloat
+        if anchorScreenY > safeBottomY {
+            let needed = -(anchorScreenY - safeBottomY)
+            let maxShift = -min(bh * 0.78, occludedH + 44)
+            targetPanY = max(maxShift, needed)
+        } else {
+            targetPanY = 0
+        }
+        if abs(targetPanY - keyboardPanY) > 1.0 {
+            withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
+                keyboardPanY = targetPanY
+            }
+        }
     }
 
     /// Req 8a: When zoomed in (`zoomScale > 1.01`), automatically pan viewport when virtual cursor approaches screen edges.
@@ -509,33 +561,36 @@ struct IOSRemoteWorkspaceShell: View {
         case .began:
             let now = Date()
             touchStartTime = now
+            lastTouchMoveTime = CACurrentMediaTime()
             touchMovedDist = 0
+            touchMovedPt = 0
             longPressFired = false
             longPressTask?.cancel()
 
             if store.inputMode == .touch {
                 cursorModel.norm = pt
                 bridge.sendMouseAbs(x: x, y: y)
+                if store.showKeyboard || imeKeyboardHeight > 16 {
+                    updateKeyboardViewportPan()
+                }
                 if store.tabletTouchMode {
                     isPotentialDoubleTapDrag = false
                     dragButtonHeld = true
                     bridge.sendMouseButton(1, pressed: true)
                 } else {
                     // Support double-tap-and-drag in direct touch mode (drag windows / select text)
-                    isPotentialDoubleTapDrag = now.timeIntervalSince(lastTapEndedAt) < 0.32
+                    isPotentialDoubleTapDrag = now.timeIntervalSince(lastTapEndedAt) < 0.30
                 }
             } else {
                 // Disable swipe-after-tap accidental drag in virtual mouse mode; long-press drag stays available.
                 isPotentialDoubleTapDrag = false
             }
 
-            // Req 8c: 600ms strictly stationary long-press activates Left-Button Drag Selection mode!
-            // User can hold & drag to select text, drag files, or resize windows; lifting releases left click.
+            // 380ms stationary long-press activates Left-Button Drag Selection mode with 10pt jitter tolerance.
             if !(store.inputMode == .touch && store.tabletTouchMode) {
-                let lpTol: CGFloat = (store.inputMode == .mousePointer) ? 0.012 : 0.025
                 longPressTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 600_000_000)
-                    guard !Task.isCancelled, !longPressFired, !dragButtonHeld, touchMovedDist < lpTol else { return }
+                    try? await Task.sleep(nanoseconds: 380_000_000)
+                    guard !Task.isCancelled, !longPressFired, !dragButtonHeld, touchMovedPt < 10.0 else { return }
                     longPressFired = true
                     dragButtonHeld = true
                     store.triggerHapticClick()
@@ -545,26 +600,42 @@ struct IOSRemoteWorkspaceShell: View {
             }
 
         case .moved:
+            let nowTs = CACurrentMediaTime()
+            let dt = max(0.004, min(0.05, nowTs - lastTouchMoveTime))
+            lastTouchMoveTime = nowTs
+            let bw = max(1, stageSize.width)
+            let bh = max(1, stageSize.height)
+            let aspect = max(0.3, min(4.0, liveAspect))
+            let vidW = (bw / bh > aspect) ? bh * aspect : bw
+            let vidH = (bw / bh > aspect) ? bh : bw / aspect
+            let dxPt = CGFloat(relDx) * vidW * max(1.0, zoomScale)
+            let dyPt = CGFloat(relDy) * vidH * max(1.0, zoomScale)
+            let stepPt = hypot(dxPt, dyPt)
             let stepMag = CGFloat(hypot(relDx, relDy))
             touchMovedDist += stepMag
-            let lpTol: CGFloat = (store.inputMode == .mousePointer) ? 0.012 : 0.025
-            if touchMovedDist >= lpTol {
+            touchMovedPt += stepPt
+            if touchMovedPt >= 10.0 {
                 longPressTask?.cancel()
             }
 
             if store.inputMode == .mousePointer {
+                // Frame-rate-independent velocity curve (120Hz ProMotion == 60Hz feel!) + isotropic axis speed
+                let velPtsPerSec = stepPt / CGFloat(dt)
                 let baseGain = CGFloat(store.pointerSpeed)
-                let accel: CGFloat = store.smartMouseEnabled ? (1.0 + min(0.75, stepMag * 9.0)) : 1.0
+                let accel: CGFloat = store.smartMouseEnabled
+                    ? (1.0 + min(0.95, max(0, velPtsPerSec - 90.0) / 720.0))
+                    : 1.0
                 let gain = baseGain * accel
+                let isoDenom = max(160.0, min(vidW, vidH) * max(1.0, zoomScale))
                 let next = CGPoint(
-                    x: min(1, max(0, cursorModel.norm.x + CGFloat(relDx) * gain)),
-                    y: min(1, max(0, cursorModel.norm.y + CGFloat(relDy) * gain))
+                    x: min(1, max(0, cursorModel.norm.x + (dxPt / (isoDenom * aspect)) * gain)),
+                    y: min(1, max(0, cursorModel.norm.y + (dyPt / isoDenom) * gain))
                 )
                 cursorModel.norm = next
                 autoPanViewportForCursor(next)
                 bridge.sendMouseAbs(x: Float(next.x), y: Float(next.y))
             } else {
-                if isPotentialDoubleTapDrag && !dragButtonHeld && touchMovedDist >= 0.012 {
+                if isPotentialDoubleTapDrag && !dragButtonHeld && touchMovedPt >= 8.0 {
                     dragButtonHeld = true
                     store.triggerHapticClick()
                     bridge.sendMouseAbs(x: x, y: y)
@@ -582,14 +653,16 @@ struct IOSRemoteWorkspaceShell: View {
                 dragButtonHeld = false
                 isPotentialDoubleTapDrag = false
                 bridge.sendMouseButton(1, pressed: false)
-            } else if !longPressFired && touchMovedDist < 0.042 {
-                // Always sync cursor coordinates right before click & hold 18ms so Windows never drops rapid taps
-                // while minimizing jitter-stretched accidental drag selection on WAN/5G.
+            } else if !longPressFired && touchMovedPt < 12.0 {
+                // Consistent 12pt physical tap slop across portrait & landscape + crisp 14ms click pulse.
                 bridge.sendMouseAbs(x: Float(cursorModel.norm.x), y: Float(cursorModel.norm.y))
                 bridge.sendMouseButton(1, pressed: true)
                 Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 18_000_000)
+                    try? await Task.sleep(nanoseconds: 14_000_000)
                     bridge.sendMouseButton(1, pressed: false)
+                }
+                if store.showKeyboard || imeKeyboardHeight > 16 {
+                    updateKeyboardViewportPan()
                 }
                 lastTapEndedAt = Date()
                 if store.fullscreenWindowGuideActive {
@@ -889,6 +962,19 @@ struct IOSRemoteWorkspaceShell: View {
                             }
                             bumpUiActivity()
                         }
+                        .background(
+                            GeometryReader { kbGeo in
+                                Color.clear
+                                    .onAppear {
+                                        customKeyboardHeight = kbGeo.size.height
+                                        updateKeyboardViewportPan()
+                                    }
+                                    .onChange(of: kbGeo.size.height) { newH in
+                                        customKeyboardHeight = newH
+                                        updateKeyboardViewportPan()
+                                    }
+                            }
+                        )
                         .padding(.horizontal, store.isLandscape ? 10 : 6)
                         .padding(.bottom, 2)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -1210,25 +1296,25 @@ struct IOSRemoteWorkspaceShell: View {
             )
             .edgeSwipeBack { store.showPortForwardModal = false }
         }
-        .edgeSwipeBack(
-            enabled: !store.showKeymapEditor && !store.showFileTransferModal && !store.showTerminalModal && !store.showPortForwardModal
-        ) {
-            if store.showGuideOverlay {
-                store.showGuideOverlay = false
-            } else if store.annotateMode {
-                store.annotateMode = false
-                currentAnnStroke.removeAll()
-                annStrokes.removeAll()
-                annSentCount = 0
-            } else if store.showKeyboard {
-                withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                    store.showKeyboard = false
-                }
-            } else if store.showDrawer {
-                dismissDrawerSmoothly()
-            } else {
-                showExitConfirm = true
+        // Strictly NEVER attach `.edgeSwipeBack` onto IOSRemoteWorkspaceShell (it hijacks the entire
+        // 24pt leading edge of the remote canvas!). Defer iOS system edge gestures during remote control.
+        .defersSystemGestures(on: .all)
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            guard let endFrame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+            let screenH = UIScreen.main.bounds.height
+            let h = max(0, screenH - endFrame.minY)
+            imeKeyboardHeight = h > 20 ? h : 0
+            updateKeyboardViewportPan()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            imeKeyboardHeight = 0
+            updateKeyboardViewportPan()
+        }
+        .onChange(of: store.showKeyboard) { shown in
+            if !shown {
+                customKeyboardHeight = 0
             }
+            updateKeyboardViewportPan()
         }
         .alert("退出远程控制？", isPresented: $showExitConfirm) {
             Button("继续远控", role: .cancel) { showExitConfirm = false }
@@ -1373,6 +1459,7 @@ struct IOSRemoteWorkspaceShell: View {
                     controller: videoController,
                     zoomScale: $zoomScale,
                     panOffset: $panOffset,
+                    keyboardPanY: keyboardPanY,
                     pinchZoomEnabled: store.pinchZoomEnabled,
                     resetZoomTick: resetZoomTick,
                     onTouch: handleCanvasTouch,
@@ -1385,14 +1472,19 @@ struct IOSRemoteWorkspaceShell: View {
                             bridge.sendMouseAbs(x: Float(cursorModel.norm.x), y: Float(cursorModel.norm.y))
                             bridge.sendMouseButton(2, pressed: true)
                             Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 28_000_000)
+                                try? await Task.sleep(nanoseconds: 20_000_000)
                                 bridge.sendMouseButton(2, pressed: false)
                             }
                         }
                     }
                 )
                 .onAppear { stageSize = geo.size }
-                .onChange(of: geo.size) { newSize in stageSize = newSize }
+                .onChange(of: geo.size) { newSize in
+                    stageSize = newSize
+                    if store.showKeyboard || imeKeyboardHeight > 16 {
+                        updateKeyboardViewportPan()
+                    }
+                }
 
                 // Zoom-aware Windows-11-style Virtual Cursor Overlay (hidden in Watch-Only Mode — Req 8b & 14)
                 if !store.viewOnly && bridge.isConnected && bridge.hasFirstVideoFrame && (store.inputMode == .mousePointer || store.virtualMouseInTouch) {
@@ -1403,7 +1495,7 @@ struct IOSRemoteWorkspaceShell: View {
                         size: geo.size,
                         videoAspect: effectiveAspect,
                         zoomScale: zoomScale,
-                        panOffset: panOffset
+                        panOffset: CGPoint(x: panOffset.x, y: panOffset.y + keyboardPanY)
                     )
                     .allowsHitTesting(false)
                 }

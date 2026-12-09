@@ -413,10 +413,10 @@ fun FloatingMouseOrbsBar(
         val bw = boxSize.width.coerceAtLeast(1).toFloat()
         val bh = boxSize.height.coerceAtLeast(1).toFloat()
 
-        // Lower-right group: Compact Middle button + Slim draggable scroll slider
-        val rightGroupW = with(density) { 80.dp.toPx() }
+        // Lower-right group: Middle button + Slim draggable scroll slider (24dp from right edge to avoid OS back gesture)
+        val rightGroupW = with(density) { 84.dp.toPx() }
         val rightGroupH = with(density) { 104.dp.toPx() }
-        val rightX = (bw - rightGroupW - with(density) { 12.dp.toPx() }).coerceAtLeast(0f)
+        val rightX = (bw - rightGroupW - with(density) { 24.dp.toPx() }).coerceAtLeast(0f)
         val rightY = ((if (isLandscape) bh * 0.56f else bh * 0.68f) - rightGroupH * 0.5f).coerceIn(0f, (bh - rightGroupH).coerceAtLeast(0f))
 
         Row(
@@ -459,7 +459,7 @@ private fun FixedMouseCircleOrb(
         color = if (pressed) Color(0xDC3A3D45) else Color(0xC4202227),
         border = BorderStroke(0.9.dp, if (pressed) RemoteColors.PrimaryBlue.copy(alpha = 0.78f) else Color(0x20FFFFFF)),
         modifier = Modifier
-            .size(40.dp)
+            .size(44.dp)
             .pointerInput(btn) {
                 detectTapGestures(
                     onPress = {
@@ -475,8 +475,8 @@ private fun FixedMouseCircleOrb(
                         try {
                             tryAwaitRelease()
                             val elapsed = android.os.SystemClock.uptimeMillis() - downAt
-                            if (elapsed < 26L) {
-                                delay(26L - elapsed)
+                            if (elapsed < 12L) {
+                                delay(12L - elapsed)
                             }
                         } finally {
                             curOnButton(btn, false)
@@ -510,6 +510,7 @@ private fun VisualScrollSliderTrack(
             .background(Color(0xCC202227))
             .pointerInput(Unit) {
                 var accumY = 0f
+                val stepPx = with(density) { 9.dp.toPx() }
                 detectDragGestures(
                     onDragStart = { accumY = 0f },
                     onDragEnd = {
@@ -524,7 +525,7 @@ private fun VisualScrollSliderTrack(
                     change.consume()
                     thumbOffsetY = (thumbOffsetY + dragAmount.y).coerceIn(-maxTravelPx, maxTravelPx)
                     accumY += dragAmount.y
-                    if (abs(accumY) >= 12f) {
+                    if (abs(accumY) >= stepPx) {
                         onScroll(if (accumY > 0f) -120 else 120)
                         accumY = 0f
                     }

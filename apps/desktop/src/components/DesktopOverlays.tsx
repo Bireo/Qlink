@@ -903,6 +903,8 @@ export const DeviceMoreToolsModal: React.FC<{
   onEnterMuted: () => void;
   onEnterGamepad: () => void;
   onLockHost: () => void;
+  onRemotePower?: (action: "shutdown" | "reboot") => void;
+  isSelf?: boolean;
   onSendWol: () => void;
   onOpenFiles: () => void;
   onOpenForwards: () => void;
@@ -918,6 +920,8 @@ export const DeviceMoreToolsModal: React.FC<{
   onEnterMuted,
   onEnterGamepad,
   onLockHost,
+  onRemotePower,
+  isSelf = false,
   onSendWol,
   onOpenFiles,
   onOpenForwards,
@@ -1065,6 +1069,43 @@ export const DeviceMoreToolsModal: React.FC<{
                 </div>
               </div>
             </button>
+
+            {onRemotePower && !isSelf && (
+              <>
+                <button
+                  className="more-tool-tile"
+                  disabled={!device.online}
+                  onClick={() => {
+                    onClose();
+                    onRemotePower("reboot");
+                  }}
+                >
+                  <span className="more-tile-icon amber">
+                    <Power size={17} />
+                  </span>
+                  <div className="more-tile-text">
+                    <div className="more-tile-title">远程重启电脑</div>
+                    <div className="more-tile-desc">无需进入远控桌面</div>
+                  </div>
+                </button>
+                <button
+                  className="more-tool-tile"
+                  disabled={!device.online}
+                  onClick={() => {
+                    onClose();
+                    onRemotePower("shutdown");
+                  }}
+                >
+                  <span className="more-tile-icon" style={{ background: "rgba(239,68,68,0.14)", color: "#ef4444" }}>
+                    <Power size={17} />
+                  </span>
+                  <div className="more-tile-text">
+                    <div className="more-tile-title" style={{ color: "#ef4444" }}>远程关机</div>
+                    <div className="more-tile-desc">无需进入远控桌面</div>
+                  </div>
+                </button>
+              </>
+            )}
           </div>
 
           {/* Section 3: Device & Network Management */}

@@ -134,9 +134,9 @@ impl Governor {
         if loss_percent < 0.5 {
             0.0
         } else if loss_percent < 2.0 {
-            0.12
+            0.14
         } else if loss_percent < 5.0 {
-            0.22
+            0.25
         } else if loss_percent < 8.0 {
             0.34
         } else if loss_percent < 9.5 {
@@ -541,5 +541,26 @@ mod tests {
             cur >= 12_000,
             "clean 248ms physical-RTT link must ramp up cleanly instead of stalling at 1000kbps (got {cur})"
         );
+    }
+
+    #[test]
+    fn wan_direct_path_switch_keeps_smooth_ramp_when_fast_ramp_disabled() {
+        let mut t = Instant::now();
+        let mut g = Governor::default();
+        g.on_path_switched(false, true);
+        // Host runtime enforces `set_fast_ramp(is_lan)` after promotion so WAN IPv6 stays smooth.
+        g.set_fast_ramp(false);
+        g.sync_current(12_000);
+        // Initial clean tick steps +25% (12_000 -> 15_000, not +50% -> 18_000)
+        let d0 = g.observe(0.0, Some(70.0), 24_000, 60, 60, true, false, t);
+        assert_eq!(d0.bitrate_kbps, Some(15_000));
+        // At +2s (< INCREASE_AFTER = 3s), WAN direct must NOT ramp again
+        t += Duration::from_secs(2);
+        let d1 = g.observe(0.0, Some(70.0), 24_000, 60, 60, true, false, t);
+        assert_eq!(d1.bitrate_kbps, None, "WAN direct must wait full INCREASE_AFTER gate");
+        // At +4s (>= 3s), steps smoothly again
+        t += Duration::from_secs(2);
+        let d2 = g.observe(0.0, Some(70.0), 24_000, 60, 60, true, false, t);
+        assert_eq!(d2.bitrate_kbps, Some(18_750));
     }
 }

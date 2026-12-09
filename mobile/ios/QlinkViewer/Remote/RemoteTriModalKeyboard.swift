@@ -22,6 +22,39 @@ let iosDefaultShortcuts: [IOSShortcutTile] = [
     IOSShortcutTile(id: "cad", topLabel: "Ctrl+Alt+Del", subLabel: "安全菜单", vks: [0x11, 0x12, 0x2E]),
 ]
 
+private let iosCustomShortcutsDefaultsKey = "qlink.custom.shortcuts.v1"
+
+private func loadIOSPersistedShortcuts() -> [IOSShortcutTile] {
+    guard let data = UserDefaults.standard.data(forKey: iosCustomShortcutsDefaultsKey),
+          let decoded = try? JSONDecoder().decode([IOSShortcutTile].self, from: data),
+          !decoded.isEmpty else {
+        return iosDefaultShortcuts
+    }
+    return decoded
+}
+
+private func saveIOSPersistedShortcuts(_ tiles: [IOSShortcutTile]) {
+    if let data = try? JSONEncoder().encode(tiles) {
+        UserDefaults.standard.set(data, forKey: iosCustomShortcutsDefaultsKey)
+    }
+}
+
+private struct IOSPickedKey: Equatable, Identifiable {
+    let vk: UInt32
+    let label: String
+    var id: UInt32 { vk }
+}
+
+private func iosIsModifierVk(_ vk: UInt32) -> Bool {
+    vk == 0x11 || vk == 0x10 || vk == 0x12 || vk == 0x5B
+}
+
+private func iosOrderedChordVks(_ vks: [UInt32]) -> [UInt32] {
+    let mods = vks.filter { iosIsModifierVk($0) }
+    let normals = vks.filter { !iosIsModifierVk($0) }
+    return mods + normals
+}
+
 /// Compact Flat Tri-Modal Keyboard Panel (Zero Liquid Glass):
 /// - Enforces `viewOnly` guard
 /// - One-shot sticky modifiers (`Ctrl/Shift/Alt/Win`) by default + optional lock mode (`锁定修饰`)
@@ -38,7 +71,10 @@ struct IOSTriModalKeyboardPanel: View {
     @State private var dockCollapsed = false
     @State private var editingShortcuts = false
     @State private var showAddShortcut = false
-    @State private var shortcuts = iosDefaultShortcuts
+    @State private var shortcuts = loadIOSPersistedShortcuts()
+    @State private var customPickMode = false
+    @State private var pickedKeys: [IOSPickedKey] = []
+    @State private var customShortcutName = ""
 
     @State private var lockModifiers = false
     @State private var fnPage = false
@@ -67,6 +103,78 @@ struct IOSTriModalKeyboardPanel: View {
         store.triggerHapticClick()
         state.wrappedValue.toggle()
         bridge.sendKey(vk: vk, pressed: state.wrappedValue)
+    }
+
+    private func togglePickedKey(label: String, vk: UInt32) {
+        store.triggerHapticClick()
+        if let idx = pickedKeys.firstIndex(where: { $0.vk == vk }) {
+            pickedKeys.remove(at: idx)
+        } else if pickedKeys.count >= 4 {
+            store.showTransientToast("最多支持同时联动 4 个按键")
+        } else {
+            pickedKeys.append(IOSPickedKey(vk: vk, label: label))
+        }
+    }
+
+    private func savePickedCustomShortcut() {
+        guard !pickedKeys.isEmpty else { return }
+        let ordered = pickedKeys.sorted { lhs, rhs in
+            let lm = iosIsModifierVk(lhs.vk)
+            let rm = iosIsModifierVk(rhs.vk)
+            if lm != rm { return lm }
+            return false
+        }
+        let comboLabel = ordered.map(\.label).joined(separator: "+")
+        let trimmedName = customShortcutName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sub = trimmedName.isEmpty ? "自定义" : String(trimmedName.prefix(8))
+        let tile = IOSShortcutTile(
+            id: "custom_\(Int(Date().timeIntervalSince1970 * 1000))",
+            topLabel: comboLabel,
+            subLabel: sub,
+            vks: ordered.map(\.vk)
+        )
+        shortcuts.append(tile)
+        saveIOSPersistedShortcuts(shortcuts)
+        pickedKeys.removeAll()
+        customShortcutName = ""
+        customPickMode = false
+        editingShortcuts = false
+        activeTab = 1
+        store.showTransientToast("已添加快捷键：\(comboLabel)")
+    }
+
+    private func executeShortcutTile(_ tile: IOSShortcutTile) {
+        guard ensureControllable() else { return }
+        store.triggerHapticClick()
+        let vkSet = Set(tile.vks)
+        if vkSet == Set([0x11, 0x12, 0x2E]) {
+            bridge.sendHostCommand(action: QLINK_HOST_ACTION_QUALITY, enabled: true, arg: "sys:cad")
+            return
+        }
+        let ordered = iosOrderedChordVks(tile.vks)
+        guard !ordered.isEmpty else { return }
+        for vk in ordered {
+            bridge.sendKey(vk: vk, pressed: true)
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            for vk in ordered.reversed() {
+                bridge.sendKey(vk: vk, pressed: false)
+            }
+        }
+    }
+
+    private func handlePcKeyAction(label: String, vk: UInt32) {
+        if customPickMode {
+            togglePickedKey(label: label, vk: vk)
+        } else {
+            tapKey(vk)
+        }
+    }
+
+    private func pickedOrderIndex(for vk: UInt32) -> Int? {
+        guard customPickMode else { return nil }
+        return pickedKeys.firstIndex(where: { $0.vk == vk }).map { $0 + 1 }
     }
 
     private func tapKey(_ vk: UInt32) {
@@ -314,60 +422,74 @@ struct IOSTriModalKeyboardPanel: View {
             IOSShortcutTile(id: "exp", topLabel: "Win+E", subLabel: "资源管理", vks: [0x5B, 0x45]),
             IOSShortcutTile(id: "snip", topLabel: "Win+Shift+S", subLabel: "截图", vks: [0x5B, 0x10, 0x53]),
         ]
+        let colCount = isLandscape ? 6 : 4
+        let gridCols = Array(repeating: GridItem(.flexible(), spacing: 5), count: colCount)
         return VStack(spacing: 6) {
-            let row1 = Array(shortcuts.prefix(5))
-            let row2 = Array(shortcuts.dropFirst(5).prefix(6))
-
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 Button {
                     withAnimation { editingShortcuts.toggle() }
                 } label: {
-                    VStack(spacing: 2) {
+                    HStack(spacing: 4) {
                         Image(systemName: editingShortcuts ? "checkmark" : "pencil")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(RemotePalette.primaryBlue)
-                        Text(editingShortcuts ? "完成" : "编辑")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(RemotePalette.primaryBlue)
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(editingShortcuts ? "完成" : "管理")
+                            .font(.system(size: 11, weight: .medium))
                     }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 44)
-                    .background(RemotePalette.cardSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .foregroundStyle(RemotePalette.primaryBlue)
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .background(RemotePalette.cardSurface, in: Capsule())
                 }
                 .buttonStyle(.plain)
 
-                ForEach(row1) { tile in
-                    shortcutTileView(tile)
+                Button {
+                    releaseSticky()
+                    pickedKeys.removeAll()
+                    customShortcutName = ""
+                    customPickMode = true
+                    editingShortcuts = false
+                    activeTab = 2
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text("键盘自定义 (1-4键)")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 11)
+                    .frame(height: 28)
+                    .background(RemotePalette.primaryBlue, in: Capsule())
                 }
-            }
+                .buttonStyle(.plain)
 
-            HStack(spacing: 5) {
-                ForEach(row2) { tile in
-                    shortcutTileView(tile)
-                }
                 if editingShortcuts {
                     Button { showAddShortcut.toggle() } label: {
-                        Text("+ 新增")
-                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("常用预设")
+                            .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 44)
-                            .background(RemotePalette.primaryBlue, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .padding(.horizontal, 9)
+                            .frame(height: 28)
+                            .background(RemotePalette.cardSurfaceAlt, in: Capsule())
                     }
                     .buttonStyle(.plain)
 
                     if shortcuts != iosDefaultShortcuts {
-                        Button { shortcuts = iosDefaultShortcuts } label: {
-                            Text("恢复")
+                        Button {
+                            shortcuts = iosDefaultShortcuts
+                            saveIOSPersistedShortcuts(shortcuts)
+                        } label: {
+                            Text("恢复默认")
                                 .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(.white)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 44)
-                                .background(RemotePalette.cardSurfaceAlt, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .foregroundStyle(Color.white.opacity(0.85))
+                                .padding(.horizontal, 9)
+                                .frame(height: 28)
+                                .background(RemotePalette.cardSurface, in: Capsule())
                         }
                         .buttonStyle(.plain)
                     }
                 }
+                Spacer()
             }
 
             if showAddShortcut && editingShortcuts {
@@ -376,6 +498,7 @@ struct IOSTriModalKeyboardPanel: View {
                         ForEach(extraPresets.filter { p in !shortcuts.contains(where: { $0.id == p.id }) }) { preset in
                             Button("+ \(preset.subLabel) (\(preset.topLabel))") {
                                 shortcuts.append(preset)
+                                saveIOSPersistedShortcuts(shortcuts)
                             }
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(.white)
@@ -386,32 +509,42 @@ struct IOSTriModalKeyboardPanel: View {
                     }
                 }
             }
+
+            ScrollView(.vertical, showsIndicators: false) {
+                LazyVGrid(columns: gridCols, spacing: 5) {
+                    ForEach(shortcuts) { tile in
+                        shortcutTileView(tile)
+                    }
+                }
+            }
+            .frame(maxHeight: isLandscape ? 106 : 148)
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 8)
+        .padding(.vertical, 7)
     }
 
     private func shortcutTileView(_ tile: IOSShortcutTile) -> some View {
         Button {
             if editingShortcuts {
                 shortcuts.removeAll { $0.id == tile.id }
+                saveIOSPersistedShortcuts(shortcuts)
             } else {
-                guard ensureControllable() else { return }
-                store.triggerHapticClick()
-                bridge.sendMultiChord(tile.vks)
+                executeShortcutTile(tile)
             }
         } label: {
             ZStack(alignment: .topTrailing) {
                 VStack(spacing: 1.5) {
                     Text(tile.topLabel)
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: tile.topLabel.count > 10 ? 9 : 10, weight: .semibold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                     Text(tile.subLabel)
                         .font(.system(size: 9))
                         .foregroundStyle(Color.white.opacity(0.72))
                         .lineLimit(1)
                 }
+                .padding(.horizontal, 3)
                 .frame(maxWidth: .infinity)
                 .frame(height: 44)
                 .background(RemotePalette.cardSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -431,41 +564,162 @@ struct IOSTriModalKeyboardPanel: View {
         .buttonStyle(.plain)
     }
 
+    private var customShortcutPickerBar: some View {
+        VStack(spacing: 5) {
+            HStack(spacing: 5) {
+                Text("联动按键 (\(pickedKeys.count)/4)")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(RemotePalette.primaryBlue)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        if pickedKeys.isEmpty {
+                            Text("点选下方电脑键盘按键（最多 4 键同时联动）")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Color.white.opacity(0.55))
+                        } else {
+                            ForEach(Array(pickedKeys.enumerated()), id: \.element.id) { idx, item in
+                                Button {
+                                    pickedKeys.removeAll { $0.vk == item.vk }
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Text("\(idx + 1).\(item.label)")
+                                            .font(.system(size: 10, weight: .semibold))
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 8, weight: .bold))
+                                    }
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3.5)
+                                    .background(RemotePalette.primaryBlue, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+
+                if !pickedKeys.isEmpty {
+                    Button("清空") { pickedKeys.removeAll() }
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.75))
+                        .buttonStyle(.plain)
+                }
+            }
+
+            HStack(spacing: 6) {
+                TextField("按钮备注名（可选）", text: $customShortcutName)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .background(RemotePalette.cardSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                Button("取消") {
+                    pickedKeys.removeAll()
+                    customShortcutName = ""
+                    customPickMode = false
+                    activeTab = 1
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Color.white.opacity(0.8))
+                .padding(.horizontal, 10)
+                .frame(height: 26)
+                .background(RemotePalette.cardSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .buttonStyle(.plain)
+
+                Button("保存到快捷键") {
+                    savePickedCustomShortcut()
+                }
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .frame(height: 26)
+                .background(
+                    pickedKeys.isEmpty ? RemotePalette.cardSurfaceAlt.opacity(0.6) : RemotePalette.primaryBlue,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .disabled(pickedKeys.isEmpty)
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 5)
+        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
     private var pcKeyboardTabBody: some View {
-        let numRow: [(String, UInt32)] = shiftHeld
+        let numRow: [(String, UInt32)] = (shiftHeld && !customPickMode)
             ? [("!", 0x31), ("@", 0x32), ("#", 0x33), ("$", 0x34), ("%", 0x35), ("^", 0x36), ("&", 0x37), ("*", 0x38), ("(", 0x39), (")", 0x30)]
             : [("1", 0x31), ("2", 0x32), ("3", 0x33), ("4", 0x34), ("5", 0x35), ("6", 0x36), ("7", 0x37), ("8", 0x38), ("9", 0x39), ("0", 0x30)]
-        let symRow: [(String, UInt32)] = shiftHeld
+        let symRow: [(String, UInt32)] = (shiftHeld && !customPickMode)
             ? [("_", 0xBD), ("+", 0xBB), ("{", 0xDB), ("}", 0xDD), ("|", 0xDC), (":", 0xBA), ("\"", 0xDE), ("<", 0xBC), (">", 0xBE), ("?", 0xBF)]
             : [("-", 0xBD), ("=", 0xBB), ("[", 0xDB), ("]", 0xDD), ("\\", 0xDC), (";", 0xBA), ("'", 0xDE), (",", 0xBC), (".", 0xBE), ("/", 0xBF)]
 
         return VStack(spacing: 4) {
+            if customPickMode {
+                customShortcutPickerBar
+            }
+
             HStack(spacing: 4) {
-                pcCap("Esc") { tapKey(0x1B) }
-                pcCap("Tab") { tapKey(0x09) }
-                pcCap("Ctrl", active: ctrlHeld) { toggleMod(vk: 0x11, state: $ctrlHeld) }
-                pcCap("Shift", active: shiftHeld) { toggleMod(vk: 0x10, state: $shiftHeld) }
-                pcCap("Alt", active: altHeld) { toggleMod(vk: 0x12, state: $altHeld) }
-                pcCap("Win", active: winHeld) { toggleMod(vk: 0x5B, state: $winHeld) }
-                Button {
-                    lockModifiers.toggle()
-                    if !lockModifiers { releaseSticky() }
-                } label: {
-                    HStack(spacing: 2) {
-                        Image(systemName: lockModifiers ? "lock.fill" : "lock.open")
-                            .font(.system(size: 9.5))
-                        Text("锁定")
-                            .font(.system(size: 10, weight: .medium))
-                    }
-                    .foregroundStyle(lockModifiers ? .white : RemotePalette.textSecondary)
-                    .padding(.horizontal, 7)
-                    .frame(height: 29)
-                    .background(
-                        lockModifiers ? RemotePalette.primaryBlue : RemotePalette.cardSurface,
-                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    )
+                pcCap("Esc", active: pickedOrderIndex(for: 0x1B) != nil, badge: pickedOrderIndex(for: 0x1B)) {
+                    handlePcKeyAction(label: "Esc", vk: 0x1B)
                 }
-                .buttonStyle(.plain)
+                pcCap("Tab", active: pickedOrderIndex(for: 0x09) != nil, badge: pickedOrderIndex(for: 0x09)) {
+                    handlePcKeyAction(label: "Tab", vk: 0x09)
+                }
+                pcCap("Ctrl", active: customPickMode ? (pickedOrderIndex(for: 0x11) != nil) : ctrlHeld, badge: pickedOrderIndex(for: 0x11)) {
+                    if customPickMode { togglePickedKey(label: "Ctrl", vk: 0x11) }
+                    else { toggleMod(vk: 0x11, state: $ctrlHeld) }
+                }
+                pcCap("Shift", active: customPickMode ? (pickedOrderIndex(for: 0x10) != nil) : shiftHeld, badge: pickedOrderIndex(for: 0x10)) {
+                    if customPickMode { togglePickedKey(label: "Shift", vk: 0x10) }
+                    else { toggleMod(vk: 0x10, state: $shiftHeld) }
+                }
+                pcCap("Alt", active: customPickMode ? (pickedOrderIndex(for: 0x12) != nil) : altHeld, badge: pickedOrderIndex(for: 0x12)) {
+                    if customPickMode { togglePickedKey(label: "Alt", vk: 0x12) }
+                    else { toggleMod(vk: 0x12, state: $altHeld) }
+                }
+                pcCap("Win", active: customPickMode ? (pickedOrderIndex(for: 0x5B) != nil) : winHeld, badge: pickedOrderIndex(for: 0x5B)) {
+                    if customPickMode { togglePickedKey(label: "Win", vk: 0x5B) }
+                    else { toggleMod(vk: 0x5B, state: $winHeld) }
+                }
+                if !customPickMode {
+                    Button {
+                        lockModifiers.toggle()
+                        if !lockModifiers { releaseSticky() }
+                    } label: {
+                        HStack(spacing: 2) {
+                            Image(systemName: lockModifiers ? "lock.fill" : "lock.open")
+                                .font(.system(size: 9.5))
+                            Text("锁定")
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .foregroundStyle(lockModifiers ? .white : RemotePalette.textSecondary)
+                        .padding(.horizontal, 6)
+                        .frame(height: 29)
+                        .background(
+                            lockModifiers ? RemotePalette.primaryBlue : RemotePalette.cardSurface,
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        releaseSticky()
+                        pickedKeys.removeAll()
+                        customShortcutName = ""
+                        customPickMode = true
+                    } label: {
+                        Text("+快捷")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .frame(height: 29)
+                            .background(RemotePalette.primaryBlue.opacity(0.9), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
             }
 
             if !fnPage {
@@ -474,10 +728,16 @@ struct IOSTriModalKeyboardPanel: View {
                 pcRow([("A", 0x41), ("S", 0x53), ("D", 0x44), ("F", 0x46), ("G", 0x47), ("H", 0x48), ("J", 0x4A), ("K", 0x4B), ("L", 0x4C), ("⌫", 0x08)])
                 HStack(spacing: 4) {
                     ForEach([("Z", UInt32(0x5A)), ("X", 0x58), ("C", 0x43), ("V", 0x56), ("B", 0x42), ("N", 0x4E), ("M", 0x4D)], id: \.0) { k in
-                        pcCap(k.0) { tapKey(k.1) }
+                        pcCap(k.0, active: pickedOrderIndex(for: k.1) != nil, badge: pickedOrderIndex(for: k.1)) {
+                            handlePcKeyAction(label: k.0, vk: k.1)
+                        }
                     }
-                    pcCap("Space") { tapKey(0x20) }.frame(minWidth: 46)
-                    pcCap("↵") { tapKey(0x0D) }.frame(minWidth: 36)
+                    pcCap("Space", active: pickedOrderIndex(for: 0x20) != nil, badge: pickedOrderIndex(for: 0x20)) {
+                        handlePcKeyAction(label: "Space", vk: 0x20)
+                    }.frame(minWidth: 46)
+                    pcCap("↵", active: pickedOrderIndex(for: 0x0D) != nil, badge: pickedOrderIndex(for: 0x0D)) {
+                        handlePcKeyAction(label: "Enter", vk: 0x0D)
+                    }.frame(minWidth: 36)
                     pcCap("Fn/符", accent: true) { fnPage = true }.frame(minWidth: 42)
                 }
             } else {
@@ -485,13 +745,20 @@ struct IOSTriModalKeyboardPanel: View {
                 pcRow([("Caps", 0x14), ("Ins", 0x2D), ("Del", 0x2E), ("Home", 0x24), ("End", 0x23), ("PgUp", 0x21), ("PgDn", 0x22), ("Prt", 0x2C), ("ScrLk", 0x91), ("Pause", 0x13)])
                 pcRow(symRow)
                 HStack(spacing: 4) {
-                    pcCap(shiftHeld ? "~" : "`") { tapKey(0xC0) }
-                    pcCap("←") { tapKey(0x25) }
-                    pcCap("↑") { tapKey(0x26) }
-                    pcCap("↓") { tapKey(0x28) }
-                    pcCap("→") { tapKey(0x27) }
-                    pcCap("Space") { tapKey(0x20) }.frame(minWidth: 48)
-                    pcCap("↵") { tapKey(0x0D) }
+                    let tildeLbl = (shiftHeld && !customPickMode) ? "~" : "`"
+                    pcCap(tildeLbl, active: pickedOrderIndex(for: 0xC0) != nil, badge: pickedOrderIndex(for: 0xC0)) {
+                        handlePcKeyAction(label: "`", vk: 0xC0)
+                    }
+                    pcCap("←", active: pickedOrderIndex(for: 0x25) != nil, badge: pickedOrderIndex(for: 0x25)) { handlePcKeyAction(label: "←", vk: 0x25) }
+                    pcCap("↑", active: pickedOrderIndex(for: 0x26) != nil, badge: pickedOrderIndex(for: 0x26)) { handlePcKeyAction(label: "↑", vk: 0x26) }
+                    pcCap("↓", active: pickedOrderIndex(for: 0x28) != nil, badge: pickedOrderIndex(for: 0x28)) { handlePcKeyAction(label: "↓", vk: 0x28) }
+                    pcCap("→", active: pickedOrderIndex(for: 0x27) != nil, badge: pickedOrderIndex(for: 0x27)) { handlePcKeyAction(label: "→", vk: 0x27) }
+                    pcCap("Space", active: pickedOrderIndex(for: 0x20) != nil, badge: pickedOrderIndex(for: 0x20)) {
+                        handlePcKeyAction(label: "Space", vk: 0x20)
+                    }.frame(minWidth: 48)
+                    pcCap("↵", active: pickedOrderIndex(for: 0x0D) != nil, badge: pickedOrderIndex(for: 0x0D)) {
+                        handlePcKeyAction(label: "Enter", vk: 0x0D)
+                    }
                     pcCap("ABC", accent: true) { fnPage = false }.frame(minWidth: 42)
                 }
             }
@@ -503,27 +770,40 @@ struct IOSTriModalKeyboardPanel: View {
     private func pcRow(_ keys: [(String, UInt32)]) -> some View {
         HStack(spacing: 3.5) {
             ForEach(Array(keys.enumerated()), id: \.offset) { _, item in
-                pcCap(item.0) { tapKey(item.1) }
+                let badge = pickedOrderIndex(for: item.1)
+                pcCap(item.0, active: badge != nil, badge: badge) {
+                    handlePcKeyAction(label: item.0 == "⌫" ? "Back" : item.0, vk: item.1)
+                }
             }
         }
     }
 
-    private func pcCap(_ label: String, active: Bool = false, accent: Bool = false, action: @escaping () -> Void) -> some View {
+    private func pcCap(_ label: String, active: Bool = false, accent: Bool = false, badge: Int? = nil, action: @escaping () -> Void) -> some View {
         let fill: Color = active
             ? RemotePalette.primaryBlue
             : (accent ? RemotePalette.cardSurfaceAlt : RemotePalette.cardSurface)
         return Button(action: action) {
-            Text(label)
-                .font(.system(size: label.count > 3 ? 9.5 : 11.5, weight: .medium))
-                .foregroundStyle(.white)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity)
-                .frame(height: 29)
-                .background(fill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(active ? Color.white.opacity(0.28) : RemotePalette.border, lineWidth: 0.5)
-                )
+            ZStack(alignment: .topTrailing) {
+                Text(label)
+                    .font(.system(size: label.count > 3 ? 9.5 : 11.5, weight: .medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 29)
+                    .background(fill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(active ? Color.white.opacity(0.35) : RemotePalette.border, lineWidth: 0.6)
+                    )
+                if let b = badge {
+                    Text("\(b)")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(RemotePalette.primaryBlue)
+                        .frame(width: 12, height: 12)
+                        .background(Color.white, in: Circle())
+                        .offset(x: -1, y: 1)
+                }
+            }
         }
         .buttonStyle(.plain)
     }

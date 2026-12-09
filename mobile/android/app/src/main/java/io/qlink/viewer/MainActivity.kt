@@ -556,6 +556,7 @@ private fun QlinkAndroidRoot(
     }
 
     var nudgingDeviceId by remember { mutableStateOf<String?>(null) }
+    var pendingPowerConfirm by remember { mutableStateOf<Pair<AccountDevice, String>?>(null) }
     val localDisplayName = remember(devices, localDeviceId, deviceModelName) {
         devices.firstOrNull { it.deviceId == localDeviceId }?.label?.takeIf { it.isNotBlank() }
             ?: deviceModelName.ifBlank { "Android 设备" }
@@ -1179,24 +1180,63 @@ private fun QlinkAndroidRoot(
                                     "terminal" -> detailTerminalTarget = mtDev
                                     "wol" -> showToast("请在电脑端绑定 MAC 后发送 WoL 魔术包")
                                     "reboot" -> {
-                                        if (isConnected && activeRemoteTargetId == mtDev.deviceId) {
-                                            nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_REBOOT, true, "")
-                                            showToast("已下发重启指令")
+                                        if (!mtDev.online) {
+                                            showToast("设备当前离线，无法执行重启")
                                         } else {
-                                            showToast("请先进入远控桌面后再执行重启")
+                                            pendingPowerConfirm = mtDev to "reboot"
                                         }
                                     }
                                     "shutdown" -> {
-                                        if (isConnected && activeRemoteTargetId == mtDev.deviceId) {
-                                            nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_SHUTDOWN, true, "")
-                                            showToast("已下发关机指令")
+                                        if (!mtDev.online) {
+                                            showToast("设备当前离线，无法执行关机")
                                         } else {
-                                            showToast("请先进入远控桌面后再执行关机")
+                                            pendingPowerConfirm = mtDev to "shutdown"
                                         }
                                     }
                                 }
                             },
                             onDismiss = { detailMoreToolsTarget = null },
+                        )
+                    }
+                    pendingPowerConfirm?.let { (pDev, pAction) ->
+                        val verb = if (pAction == "reboot") "重启" else "关机"
+                        AlertDialog(
+                            onDismissRequest = { pendingPowerConfirm = null },
+                            title = { Text("确认远程$verb") },
+                            text = { Text("确定要远程$verb「${pDev.label}」吗？请确认远端重要文件已保存。") },
+                            confirmButton = {
+                                TextButton(
+                                    onClick = {
+                                        pendingPowerConfirm = null
+                                        if (isConnected && activeRemoteTargetId == pDev.deviceId) {
+                                            val code = if (pAction == "reboot") QlinkNative.HOST_ACTION_REBOOT else QlinkNative.HOST_ACTION_SHUTDOWN
+                                            nativeClient.sendHostCommand(code, true, "")
+                                            showToast("已下发${verb}指令")
+                                        } else {
+                                            scope.launch {
+                                                runCatching {
+                                                    HubAccountClient.powerDevice(
+                                                        hubHttp = hubHttp,
+                                                        token = authToken,
+                                                        targetDeviceId = pDev.deviceId,
+                                                        action = pAction,
+                                                        fromDeviceId = localDeviceId,
+                                                    )
+                                                }.onSuccess { msg ->
+                                                    showToast(msg)
+                                                    delay(2500)
+                                                    refreshDevices(silent = true)
+                                                }.onFailure { err ->
+                                                    showToast(err.message ?: "${verb}指令发送失败")
+                                                }
+                                            }
+                                        }
+                                    }
+                                ) { Text("确认$verb", color = Color(0xFFEF4444)) }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { pendingPowerConfirm = null }) { Text("取消") }
+                            },
                         )
                     }
                 }
@@ -4421,7 +4461,10 @@ private fun ProfileTab(
                                             Surface(
                                                 onClick = {
                                                     prefQualityIdx = idx
-                                                    remotePrefs.edit().putInt("quality_preset", idx).apply()
+                                                    remotePrefs.edit()
+                                                        .putInt("quality_preset", idx)
+                                                        .putBoolean("custom_bitrate_mode", false)
+                                                        .apply()
                                                 },
                                                 shape = RoundedCornerShape(10.dp),
                                                 color = if (sel) BrandBlue else Color(0xFFF0F2F6),

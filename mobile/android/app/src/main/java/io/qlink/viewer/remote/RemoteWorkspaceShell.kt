@@ -54,7 +54,9 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
@@ -138,6 +140,8 @@ fun RemoteWorkspaceShell(
     var drawerDragging by remember { mutableStateOf(false) }
     var drawerDragDeltaPx by remember { mutableFloatStateOf(0f) }
     var portraitStageHeightPx by remember { mutableIntStateOf(1600) }
+    var stageWidthPx by remember { mutableIntStateOf(1080) }
+    var keyboardPanelHeightPx by remember { mutableIntStateOf(0) }
     var portraitBarHeightPx by remember { mutableIntStateOf(0) }
     var landscapeRailWidthPx by remember { mutableIntStateOf(0) }
     val shellScope = rememberCoroutineScope()
@@ -512,7 +516,13 @@ fun RemoteWorkspaceShell(
         }
     }
 
-    val safeMod = if (controller.adaptiveNotchAvoidance) Modifier.safeDrawingPadding() else Modifier
+    // Exclude WindowInsets.ime from stage padding so soft keyboard NEVER squashes/shrinks the desktop video;
+    // instead we smoothly pan the desktop upward via GPU `keyboardPanY` and restore on keyboard dismiss!
+    val safeMod = if (controller.adaptiveNotchAvoidance) {
+        Modifier.windowInsetsPadding(WindowInsets.displayCutout.union(WindowInsets.systemBars))
+    } else {
+        Modifier
+    }
     val activeDisp = controller.displays.firstOrNull { it.index == controller.activeDisplayIndex }
     val fallbackAspect = activeDisp?.let {
         it.width.coerceAtLeast(1).toFloat() / it.height.coerceAtLeast(1).toFloat()
@@ -520,6 +530,49 @@ fun RemoteWorkspaceShell(
     val effectiveAspect = if (hasDecoderAspect) decoderAspect else fallbackAspect
 
     val shellDensity = LocalDensity.current
+    val imeBottomPx = WindowInsets.ime.getBottom(shellDensity)
+    val activeKeyboardPanelPx = if (controller.showKeyboard) keyboardPanelHeightPx else 0
+    val imeBarReservePx = with(shellDensity) { 46.dp.toPx() }.roundToInt()
+    val occludedKeyboardPx = if (controller.showKeyboard) {
+        maxOf(imeBottomPx + imeBarReservePx, activeKeyboardPanelPx)
+    } else {
+        imeBottomPx
+    }
+    val targetKeyboardPanY = remember(
+        occludedKeyboardPx,
+        cursorY,
+        zoomScale,
+        panOffset.y,
+        portraitStageHeightPx,
+        stageWidthPx,
+        effectiveAspect,
+    ) {
+        if (occludedKeyboardPx <= 16) {
+            0f
+        } else {
+            val bw = stageWidthPx.coerceAtLeast(1).toFloat()
+            val bh = portraitStageHeightPx.coerceAtLeast(1).toFloat()
+            val aspect = effectiveAspect.coerceIn(0.3f, 4.0f)
+            val vidH = if (bw / bh > aspect) bh else (bw / aspect)
+            val vy0 = (bh - vidH) * 0.5f
+            val baseY = vy0 + cursorY * vidH
+            val anchorY = (baseY - bh * 0.5f) * zoomScale.coerceAtLeast(1f) + bh * 0.5f + panOffset.y
+            val marginPx = with(shellDensity) { 44.dp.toPx() }
+            val safeBottomY = maxOf(with(shellDensity) { 56.dp.toPx() }, bh - occludedKeyboardPx - marginPx)
+            if (anchorY > safeBottomY) {
+                val needed = -(anchorY - safeBottomY)
+                val maxShift = -minOf(bh * 0.78f, occludedKeyboardPx + marginPx)
+                needed.coerceAtLeast(maxShift)
+            } else {
+                0f
+            }
+        }
+    }
+    val animatedKeyboardPanY by animateFloatAsState(
+        targetValue = targetKeyboardPanY,
+        animationSpec = spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow),
+        label = "keyboard_viewport_pan_y",
+    )
     val showActionBar = !isInAndroidPip && !controller.viewOnly && !controller.toolbarCollapsed &&
         !controller.showKeyboard && !controller.showKeymapEditor && isConnected && hasFirstVideoFrame
     val stageEndPad = if (controller.isLandscape && showActionBar) {
@@ -544,7 +597,10 @@ fun RemoteWorkspaceShell(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(end = stageEndPad, bottom = stageBottomPad)
-                .onSizeChanged { portraitStageHeightPx = it.height.coerceAtLeast(1) }
+                .onSizeChanged {
+                    stageWidthPx = it.width.coerceAtLeast(1)
+                    portraitStageHeightPx = it.height.coerceAtLeast(1)
+                }
                 .then(safeMod),
         ) {
             RemoteVideoTouchStage(
@@ -555,6 +611,7 @@ fun RemoteWorkspaceShell(
                 videoAspect = effectiveAspect,
                 zoomScale = zoomScale,
                 panOffset = panOffset,
+                keyboardPanY = animatedKeyboardPanY,
                 cursorX = cursorX,
                 cursorY = cursorY,
                 onCursorMoved = { nx, ny -> cursorX = nx; cursorY = ny },
@@ -984,12 +1041,15 @@ fun RemoteWorkspaceShell(
                     animationSpec = tween(200),
                     targetOffsetY = { it },
                 ) + fadeOut(tween(150)),
-                modifier = Modifier.align(Alignment.BottomCenter),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .onSizeChanged { keyboardPanelHeightPx = it.height },
             ) {
                 TriModalKeyboardPanel(
                     controller = controller,
                     onClose = {
                         controller.showKeyboard = false
+                        keyboardPanelHeightPx = 0
                         bumpUiActivity()
                     },
                 )
@@ -1287,6 +1347,7 @@ private fun RemoteVideoTouchStage(
     videoAspect: Float,
     zoomScale: Float,
     panOffset: Offset,
+    keyboardPanY: Float = 0f,
     cursorX: Float,
     cursorY: Float,
     onCursorMoved: (Float, Float) -> Unit,
@@ -1312,6 +1373,7 @@ private fun RemoteVideoTouchStage(
     val curCursorY by rememberUpdatedState(cursorY)
     val curZoom by rememberUpdatedState(zoomScale)
     val curPan by rememberUpdatedState(panOffset)
+    val curKeyboardPanY by rememberUpdatedState(keyboardPanY)
     val curAspect by rememberUpdatedState(videoAspect.coerceIn(0.3f, 4.0f))
 
     fun computeFittedVideoRect(size: IntSize, aspect: Float): FloatArray {
@@ -1336,7 +1398,7 @@ private fun RemoteVideoTouchStage(
         val bh = localSize.height.coerceAtLeast(1).toFloat()
         val z = curZoom.coerceAtLeast(1f)
         val unzoomedX = (pt.x - bw * 0.5f - curPan.x) / z + bw * 0.5f
-        val unzoomedY = (pt.y - bh * 0.5f - curPan.y) / z + bh * 0.5f
+        val unzoomedY = (pt.y - bh * 0.5f - (curPan.y + curKeyboardPanY)) / z + bh * 0.5f
         val rect = computeFittedVideoRect(localSize, curAspect)
         val nx = ((unzoomedX - rect[0]) / rect[2]).coerceIn(0f, 1f)
         val ny = ((unzoomedY - rect[1]) / rect[3]).coerceIn(0f, 1f)
@@ -1382,6 +1444,18 @@ private fun RemoteVideoTouchStage(
         modifier = Modifier
             .fillMaxSize()
             .onSizeChanged { localSize = it }
+            .systemGestureExclusion { coords ->
+                // Shield left/right remote canvas edges from Android predictive back-swipe conflicts
+                val w = coords.size.width.toFloat()
+                val h = coords.size.height.toFloat()
+                val edge = with(density) { 28.dp.toPx() }.coerceAtMost(w * 0.15f)
+                val top = h * 0.10f
+                val bot = h * 0.92f
+                listOf(
+                    Rect(0f, top, edge, bot),
+                    Rect((w - edge).coerceAtLeast(0f), top, w, bot),
+                )
+            }
             .pointerInput(
                 controller.inputMode,
                 controller.viewOnly,
@@ -1389,9 +1463,11 @@ private fun RemoteVideoTouchStage(
                 controller.tabletTouchMode,
                 controller.fullscreenWindowGuideActive,
             ) {
-                val tapSlopPx = with(density) { 14.dp.toPx() }
-                val longPressSlopPx = with(density) { 6.dp.toPx() }
-                val twoFingerSlopPx = with(density) { 18.dp.toPx() }
+                val tapSlopPx = with(density) { 12.dp.toPx() }
+                val longPressSlopPx = with(density) { 10.dp.toPx() }
+                val twoFingerSlopPx = with(density) { 16.dp.toPx() }
+                val twoFingerScrollDeadzonePx = with(density) { 12.dp.toPx() }
+                val scrollStepPx = with(density) { 10.dp.toPx() }
                 val doubleTapDragSlopPx = with(density) { 8.dp.toPx() }
                 var lastTapUpMs = 0L
                 awaitEachGesture {
@@ -1399,18 +1475,23 @@ private fun RemoteVideoTouchStage(
                     val downPos = down.position
                     val downTime = System.currentTimeMillis()
                     var prevPos = downPos
+                    var prevMoveTimeMs = downTime
                     var movedTotalPx = 0f
                     var multiTouch = false
                     var maxTouchCount = 1
                     var twoFingerMovedPx = 0f
+                    var twoFingerScrollUnlocked = false
                     var scrollAccumX = 0f
                     var scrollAccumY = 0f
                     var longPressFired = false
                     var dragButtonHeld = false
                     var liveCursorX = curCursorX
                     var liveCursorY = curCursorY
-                    // Disable quick-swipe double-tap-drag in virtual mouse mode so normal swiping never triggers accidental drag/text selection.
-                    val isPotentialDoubleTapDrag = false
+                    // Support double-tap-and-drag in direct TOUCH mode (matches iOS), while keeping
+                    // virtual mouse mode free from accidental swipe-after-tap selection.
+                    val isPotentialDoubleTapDrag = controller.inputMode == ControlInputMode.TOUCH &&
+                        !controller.tabletTouchMode &&
+                        (downTime - lastTapUpMs) < 300L
 
                     if (!controller.viewOnly && controller.inputMode == ControlInputMode.TOUCH) {
                         val (nx, ny) = mapTouchToDesktop(downPos)
@@ -1424,11 +1505,11 @@ private fun RemoteVideoTouchStage(
                         }
                     }
 
-                    // Req 8c: 600ms strictly stationary long-press activates Left-Button Drag Selection mode!
+                    // 380ms stationary long-press activates Left-Button Drag Selection with 10dp thumb jitter tolerance.
                     var longPressJob: Job? = null
                     if (!controller.viewOnly && !(controller.inputMode == ControlInputMode.TOUCH && controller.tabletTouchMode)) {
                         longPressJob = scope.launch {
-                            delay(600L)
+                            delay(380L)
                             if (!multiTouch && !dragButtonHeld && movedTotalPx < longPressSlopPx) {
                                 longPressFired = true
                                 dragButtonHeld = true
@@ -1468,51 +1549,58 @@ private fun RemoteVideoTouchStage(
                                     val nextPan = clampPanOffset(curPan + panChange, curZoom)
                                     onZoomPanChanged(curZoom, nextPan)
                                 } else if (!controller.viewOnly) {
-                                    scrollAccumX += panChange.x
-                                    scrollAccumY += panChange.y
-                                    val stepPx = 18f
-                                    var wx = 0
-                                    var wy = 0
-                                    if (abs(scrollAccumY) >= stepPx) {
-                                        val ticks = (scrollAccumY / stepPx).toInt()
-                                        wy = ticks * 60
-                                        scrollAccumY -= ticks * stepPx
+                                    if (!twoFingerScrollUnlocked && twoFingerMovedPx >= twoFingerScrollDeadzonePx) {
+                                        twoFingerScrollUnlocked = true
                                     }
-                                    if (abs(scrollAccumX) >= stepPx) {
-                                        val ticks = (scrollAccumX / stepPx).toInt()
-                                        wx = -ticks * 60
-                                        scrollAccumX -= ticks * stepPx
-                                    }
-                                    if (wx != 0 || wy != 0) {
-                                        controller.nativeClient.sendMouseWheel(wx, wy)
+                                    if (twoFingerScrollUnlocked) {
+                                        scrollAccumX += panChange.x
+                                        scrollAccumY += panChange.y
+                                        var wx = 0
+                                        var wy = 0
+                                        if (abs(scrollAccumY) >= scrollStepPx) {
+                                            val ticks = (scrollAccumY / scrollStepPx).toInt()
+                                            wy = ticks * 60
+                                            scrollAccumY -= ticks * scrollStepPx
+                                        }
+                                        if (abs(scrollAccumX) >= scrollStepPx) {
+                                            val ticks = (scrollAccumX / scrollStepPx).toInt()
+                                            wx = -ticks * 60
+                                            scrollAccumX -= ticks * scrollStepPx
+                                        }
+                                        if (wx != 0 || wy != 0) {
+                                            controller.nativeClient.sendMouseWheel(wx, wy)
+                                        }
                                     }
                                 }
                                 active.forEach { it.consume() }
                             } else if (!multiTouch && !controller.viewOnly) {
                                 val cur = active[0].position
+                                val nowMoveMs = System.currentTimeMillis()
+                                val dtSec = ((nowMoveMs - prevMoveTimeMs).coerceIn(4L, 50L)) / 1000f
+                                prevMoveTimeMs = nowMoveMs
                                 val dx = cur.x - prevPos.x
                                 val dy = cur.y - prevPos.y
-                                movedTotalPx += hypot(dx, dy)
+                                val stepPx = hypot(dx, dy)
+                                movedTotalPx += stepPx
                                 prevPos = cur
                                 if (movedTotalPx >= longPressSlopPx) {
                                     longPressJob?.cancel()
                                 }
 
                                 if (controller.inputMode == ControlInputMode.MOUSE_POINTER) {
-                                    if (isPotentialDoubleTapDrag && !dragButtonHeld && movedTotalPx >= doubleTapDragSlopPx) {
-                                        dragButtonHeld = true
-                                        triggerClickVibration(context, controller.keyClickHaptic)
-                                        controller.nativeClient.sendMouseAbs(liveCursorX, liveCursorY)
-                                        controller.nativeClient.sendMouseButton(1, true)
-                                    }
                                     val rect = computeFittedVideoRect(localSize, curAspect)
-                                    val denomW = (rect[2] * curZoom).coerceAtLeast(180f)
-                                    val denomH = (rect[3] * curZoom).coerceAtLeast(180f)
-                                    val relDx = dx / denomW
-                                    val relDy = dy / denomH
-                                    val stepMag = hypot(relDx, relDy)
-                                    val accel = if (controller.smartMouseEnabled) (1f + min(0.75f, stepMag * 9f)) else 1f
+                                    // Frame-rate-independent velocity acceleration (120Hz == 60Hz) + isotropic axis speed
+                                    val stepDp = stepPx / density.density.coerceAtLeast(1f)
+                                    val velDpPerSec = stepDp / dtSec
+                                    val accel = if (controller.smartMouseEnabled) {
+                                        1f + min(0.95f, maxOf(0f, velDpPerSec - 90f) / 720f)
+                                    } else {
+                                        1f
+                                    }
                                     val gain = controller.pointerSpeed * accel
+                                    val isoDenom = (minOf(rect[2], rect[3]) * curZoom).coerceAtLeast(160f)
+                                    val relDx = dx / (isoDenom * curAspect)
+                                    val relDy = dy / isoDenom
                                     val nx = (liveCursorX + relDx * gain).coerceIn(0f, 1f)
                                     val ny = (liveCursorY + relDy * gain).coerceIn(0f, 1f)
                                     liveCursorX = nx
@@ -1521,6 +1609,13 @@ private fun RemoteVideoTouchStage(
                                     autoPanForCursor(nx, ny)
                                     controller.nativeClient.sendMouseAbs(nx, ny)
                                 } else {
+                                    if (isPotentialDoubleTapDrag && !dragButtonHeld && movedTotalPx >= doubleTapDragSlopPx) {
+                                        dragButtonHeld = true
+                                        activeDragSelect = true
+                                        triggerClickVibration(context, controller.keyClickHaptic)
+                                        controller.nativeClient.sendMouseAbs(liveCursorX, liveCursorY)
+                                        controller.nativeClient.sendMouseButton(1, true)
+                                    }
                                     val (nx, ny) = mapTouchToDesktop(cur)
                                     liveCursorX = nx
                                     liveCursorY = ny
@@ -1539,14 +1634,14 @@ private fun RemoteVideoTouchStage(
                             activeDragSelect = false
                             controller.nativeClient.sendMouseButton(1, false)
                         } else if (multiTouch && maxTouchCount == 2 && twoFingerMovedPx < twoFingerSlopPx && totalDur < 340L && !controller.viewOnly) {
-                            // 2-finger tap -> Right Click with synchronized cursor & 28ms hold!
+                            // 2-finger tap -> Right Click with synchronized cursor & crisp 20ms hold!
                             val cx = liveCursorX
                             val cy = liveCursorY
                             triggerClickVibration(context, controller.keyClickHaptic)
                             scope.launch {
                                 controller.nativeClient.sendMouseAbs(cx, cy)
                                 controller.nativeClient.sendMouseButton(2, true)
-                                delay(28L)
+                                delay(20L)
                                 controller.nativeClient.sendMouseButton(2, false)
                             }
                         } else if (!multiTouch && !longPressFired && movedTotalPx < tapSlopPx && !controller.viewOnly) {
@@ -1562,7 +1657,7 @@ private fun RemoteVideoTouchStage(
                             scope.launch {
                                 controller.nativeClient.sendMouseAbs(clickCoords.first, clickCoords.second)
                                 controller.nativeClient.sendMouseButton(1, true)
-                                delay(28L)
+                                delay(14L)
                                 controller.nativeClient.sendMouseButton(1, false)
                             }
                             lastTapUpMs = System.currentTimeMillis()
@@ -1596,7 +1691,7 @@ private fun RemoteVideoTouchStage(
                     scaleX = zoomScale
                     scaleY = zoomScale
                     translationX = panOffset.x
-                    translationY = panOffset.y
+                    translationY = panOffset.y + keyboardPanY
                 },
             contentAlignment = Alignment.Center,
         ) {
@@ -1685,7 +1780,7 @@ private fun RemoteVideoTouchStage(
             val baseX = fitted[0] + cursorX * fitted[2]
             val baseY = fitted[1] + cursorY * fitted[3]
             val screenX = ((baseX - bw * 0.5f) * zoomScale + bw * 0.5f + panOffset.x).coerceIn(2f, bw - 2f)
-            val screenY = ((baseY - bh * 0.5f) * zoomScale + bh * 0.5f + panOffset.y).coerceIn(2f, bh - 2f)
+            val screenY = ((baseY - bh * 0.5f) * zoomScale + bh * 0.5f + panOffset.y + keyboardPanY).coerceIn(2f, bh - 2f)
             val shapeId = if (middleButtonHeld) 12 else controller.cursorShapeId
             val centeredCursor = shapeId != 0 && shapeId != 2 && shapeId != 11
             val cursorDp = if (shapeId == 11) 21.dp else 17.dp

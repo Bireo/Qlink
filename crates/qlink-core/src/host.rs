@@ -150,13 +150,13 @@ fn compute_backlog_limit(
             .max((kbps as usize).saturating_mul(32) / 8)
             .min(768 * 1024)
     } else {
-        // Tight ~20 ms wire-rate P-frame backlog budget (floor 32 KiB) so slow links stay
-        // responsive without queueing 200ms+ of stale delta frames inside Quinn's buffer.
-        let dynamic_20ms = ((kbps as usize).saturating_mul(20) / 8).clamp(32 * 1024, 192 * 1024);
+        // Smooth ~30 ms wire-rate P-frame backlog budget (floor 96 KiB on P2P so a single 1440p
+        // P-frame + 20-25% RS-FEC never trips spurious backlog drops & cascading IDR storms).
+        let dynamic_30ms = ((kbps as usize).saturating_mul(30) / 8).clamp(96 * 1024, 256 * 1024);
         match route {
-            RouteKind::RelayBackup => dynamic_20ms.clamp(64 * 1024, 96 * 1024),
-            _ if hotspot_link => dynamic_20ms.min(112 * 1024),
-            _ => dynamic_20ms,
+            RouteKind::RelayBackup => dynamic_30ms.clamp(64 * 1024, 112 * 1024),
+            _ if hotspot_link => dynamic_30ms.min(144 * 1024),
+            _ => dynamic_30ms,
         }
     };
     let fps_clamped = fps.clamp(15, 144) as u64;
@@ -501,6 +501,8 @@ impl HostPeer {
     pub fn on_path_switched(&self, is_lan: bool, is_direct: bool) {
         if let Ok(mut g) = self.governor.lock() {
             g.on_path_switched(is_lan, is_direct);
+            // Keep aggressive +50%/1.5s fast ramp strictly LAN-only so WAN/IPv6 promotion avoids sawtooths.
+            g.set_fast_ramp(is_lan);
         }
         qlink_media::metrics::emit_decision_trace(
             qlink_media::metrics::ControllerSource::PathMigration,
@@ -835,13 +837,24 @@ pub async fn run_host_agent(
     cfg: HostAgentConfig,
     peer_tx: mpsc::Sender<HostPeer>,
 ) -> Result<()> {
+    run_host_agent_with_power(identity, cfg, peer_tx, None).await
+}
+
+/// Runs the Host agent signaling loop with an optional callback for out-of-band `RemotePower`
+/// (`"shutdown"` | `"reboot"`) commands pushed by Hub while the Host is online without an active Viewer.
+pub async fn run_host_agent_with_power(
+    identity: DeviceIdentity,
+    cfg: HostAgentConfig,
+    peer_tx: mpsc::Sender<HostPeer>,
+    on_remote_power: Option<Arc<dyn Fn(String) + Send + Sync>>,
+) -> Result<()> {
     let mut attempt: u32 = 0;
     loop {
         if peer_tx.is_closed() {
             return Ok(());
         }
         let started = Instant::now();
-        match run_host_once(&identity, &cfg, &peer_tx).await {
+        match run_host_once(&identity, &cfg, &peer_tx, on_remote_power.as_ref()).await {
             Ok(()) if peer_tx.is_closed() => return Ok(()),
             Ok(()) => {
                 // Unexpected clean EOF of signaling channel while Host is still alive -> reconnect!
@@ -872,6 +885,7 @@ async fn run_host_once(
     identity: &DeviceIdentity,
     cfg: &HostAgentConfig,
     peer_tx: &mpsc::Sender<HostPeer>,
+    on_remote_power: Option<&Arc<dyn Fn(String) + Send + Sync>>,
 ) -> Result<()> {
     let (sig_tx, mut sig_rx) = connect_signaling(&cfg.hub_ws_url).await?;
 
@@ -1009,6 +1023,17 @@ async fn run_host_once(
                         .cloned();
                     if let Some(tx) = tx_opt {
                         let _ = tx.try_send(TrickleUpdate::from_proto(t));
+                    }
+                }
+                Some(SignalBody::RemotePower(rp)) => {
+                    let action = rp.action.trim().to_ascii_lowercase();
+                    tracing::info!(
+                        action = %action,
+                        requester = %rp.requester_device_id,
+                        "Received out-of-band RemotePower command from Hub signaling"
+                    );
+                    if let Some(cb) = on_remote_power {
+                        cb(action);
                     }
                 }
                 Some(SignalBody::ConnectRequest(req)) => {
@@ -1507,22 +1532,30 @@ async fn accept_peer_session(
     })));
     let max_shard_payload = Arc::new(AtomicUsize::new(MAX_SHARD_PAYLOAD));
 
-    // Phase 2.3: On direct LAN links whose QUIC endpoint supports >1200B datagrams,
-    // asynchronously run DF-flag PMTU probe (unlocks ~1394..1410B shards vs 1140B safe fallback).
-    if won.route == RouteKind::LanDirect
+    // Phase 2.3: On direct LAN & P2P/IPv6 links whose QUIC endpoint supports >1200B datagrams,
+    // asynchronously run DF-flag PMTU probe (LAN up to 1410B, WAN/IPv6 capped safely at 1340B
+    // to cut 1440p shard count by ~18% without risking IPv6 1280B/PPPoE fragmentation).
+    if won.route != RouteKind::RelayBackup
         && actual_remote != RELAY_VIRTUAL_PEER_V4
-        && conn.max_datagram_size().unwrap_or(0) >= 1360
+        && conn.max_datagram_size().unwrap_or(0) >= 1280
     {
         let mtu_slot = max_shard_payload.clone();
         let peer_ip_port = actual_remote;
+        let is_lan_probe = won.route == RouteKind::LanDirect;
         tokio::spawn(async move {
-            let res = qlink_net::pmtu::probe_lan_pmtu(peer_ip_port, Duration::from_millis(120)).await;
+            let timeout = if is_lan_probe { Duration::from_millis(120) } else { Duration::from_millis(250) };
+            let res = qlink_net::pmtu::probe_lan_pmtu(peer_ip_port, timeout).await;
             if res.df_verified {
-                mtu_slot.store(res.max_shard_payload, AtomicOrdering::Relaxed);
+                let safe_payload = if is_lan_probe {
+                    res.max_shard_payload
+                } else {
+                    res.max_shard_payload.min(1340)
+                };
+                mtu_slot.store(safe_payload, AtomicOrdering::Relaxed);
                 tracing::info!(
-                    peer = %peer_ip_port,
-                    shard_payload = res.max_shard_payload,
-                    "LAN DF-PMTU verified; upgraded video shard payload"
+                    is_lan = is_lan_probe,
+                    payload = safe_payload,
+                    "DF-PMTU verified; upgraded video shard payload"
                 );
             }
         });
@@ -1765,6 +1798,7 @@ async fn accept_peer_session(
                     ctrl_live_route.store(route_to_u8(promoted_route), AtomicOrdering::Release);
                     if let Ok(mut g) = ctrl_gov.lock() {
                         g.on_path_switched(sw.route_kind == 0, sw.route_kind <= 2);
+                        g.set_fast_ramp(sw.route_kind == 0);
                     }
                     qlink_media::metrics::emit_decision_trace(
                         qlink_media::metrics::ControllerSource::PathMigration,
