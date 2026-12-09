@@ -709,9 +709,11 @@ struct H264DisplayLayerView: UIViewRepresentable {
         private var scrollInertiaTimer: Timer? = nil
         private var lastSingleViewPt: CGPoint? = nil
         private weak var activeSingleTouch: UITouch? = nil
+        private enum TwoFingerMode { case undecided, pinch, scrollOrPan }
         private var isMultiTouchGestureActive = false
         private var multiTouchWaitingZero = false
         private var twoFingerMoved = false
+        private var twoFingerMode: TwoFingerMode = .undecided
 
         init(controller: H264DisplayLayerController) {
             self.controller = controller
@@ -821,30 +823,30 @@ struct H264DisplayLayerView: UIViewRepresentable {
 
         private func startScrollInertia(vx: CGFloat, vy: CGFloat) {
             stopScrollInertia()
-            guard hypot(vx, vy) >= 180 else { return }
+            guard hypot(vx, vy) >= 120 else { return }
             scrollVelX = vx * 0.016
             scrollVelY = vy * 0.016
             scrollInertiaTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
                 guard let self else { return }
-                self.scrollVelX *= 0.88
-                self.scrollVelY *= 0.88
-                if hypot(self.scrollVelX, self.scrollVelY) < 0.7 {
+                self.scrollVelX *= 0.90
+                self.scrollVelY *= 0.90
+                if hypot(self.scrollVelX, self.scrollVelY) < 0.55 {
                     self.stopScrollInertia()
                     return
                 }
                 self.scrollAccumX += self.scrollVelX
                 self.scrollAccumY += self.scrollVelY
-                let step: CGFloat = 8.0
+                let step: CGFloat = 4.0
                 var wx: Int32 = 0
                 var wy: Int32 = 0
                 if abs(self.scrollAccumY) >= step {
                     let ticks = Int32(self.scrollAccumY / step)
-                    wy = ticks * 40
+                    wy = ticks * 20
                     self.scrollAccumY -= CGFloat(ticks) * step
                 }
                 if abs(self.scrollAccumX) >= step {
                     let ticks = Int32(self.scrollAccumX / step)
-                    wx = -ticks * 40
+                    wx = -ticks * 20
                     self.scrollAccumX -= CGFloat(ticks) * step
                 }
                 if wx != 0 || wy != 0 {
@@ -856,7 +858,8 @@ struct H264DisplayLayerView: UIViewRepresentable {
         private func finishMultiTouchSafely() {
             multiTouchWaitingZero = true
             twoFingerMoved = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) { [weak self] in
+            twoFingerMode = .undecided
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.07) { [weak self] in
                 guard let self, self.multiTouchWaitingZero else { return }
                 self.multiTouchWaitingZero = false
                 self.isMultiTouchGestureActive = false
@@ -870,12 +873,20 @@ struct H264DisplayLayerView: UIViewRepresentable {
                 stopScrollInertia()
                 isMultiTouchGestureActive = true
                 multiTouchWaitingZero = false
-                twoFingerMoved = true
                 cancelActiveSingleTouch()
                 pinchStartScale = scale
                 pinchStartPan = panOffset
                 pinchAnchor = gr.location(in: self)
             case .changed:
+                if twoFingerMode == .scrollOrPan { return }
+                if twoFingerMode == .undecided {
+                    guard abs(gr.scale - 1.0) >= 0.045 else { return }
+                    twoFingerMode = .pinch
+                    pinchStartScale = scale
+                    pinchStartPan = panOffset
+                    pinchAnchor = gr.location(in: self)
+                    gr.scale = 1.0
+                }
                 twoFingerMoved = true
                 let nextScale = max(1.0, min(5.0, pinchStartScale * gr.scale))
                 let ratio = nextScale / max(1.0, pinchStartScale)
@@ -919,15 +930,23 @@ struct H264DisplayLayerView: UIViewRepresentable {
                 scrollAccumX = 0
                 scrollAccumY = 0
             case .changed:
+                if twoFingerMode == .pinch { return }
                 let tr = gr.translation(in: self)
-                // 12pt deadzone protects 2-finger tap right-click from tiny finger wobble
-                if !twoFingerMoved && hypot(tr.x, tr.y) >= 12.0 {
+                // Crisp 5pt deadzone: protects 2-finger tap right-click while engaging trackpad scroll instantly
+                if !twoFingerMoved && hypot(tr.x, tr.y) >= 5.0 {
                     twoFingerMoved = true
+                    if twoFingerMode == .undecided {
+                        twoFingerMode = .scrollOrPan
+                    }
+                    panStartOffset = panOffset
                     lastTwoFingerPt = tr
                 }
                 guard twoFingerMoved else { return }
                 if pinchZoomEnabled && scale > 1.02 {
-                    panOffset = CGPoint(x: panStartOffset.x + tr.x, y: panStartOffset.y + tr.y)
+                    let stepX = tr.x - lastTwoFingerPt.x
+                    let stepY = tr.y - lastTwoFingerPt.y
+                    lastTwoFingerPt = tr
+                    panOffset = CGPoint(x: panOffset.x + stepX, y: panOffset.y + stepY)
                     clampPan()
                     applyTransform(animated: false)
                     onViewportChanged?(scale, panOffset)
@@ -937,17 +956,17 @@ struct H264DisplayLayerView: UIViewRepresentable {
                     lastTwoFingerPt = tr
                     scrollAccumX += stepX
                     scrollAccumY += stepY
-                    let threshold: CGFloat = 8.0
+                    let threshold: CGFloat = 4.0
                     var wx: Int32 = 0
                     var wy: Int32 = 0
                     if abs(scrollAccumY) >= threshold {
                         let ticks = Int32(scrollAccumY / threshold)
-                        wy = ticks * 40
+                        wy = ticks * 20
                         scrollAccumY -= CGFloat(ticks) * threshold
                     }
                     if abs(scrollAccumX) >= threshold {
                         let ticks = Int32(scrollAccumX / threshold)
-                        wx = -ticks * 40
+                        wx = -ticks * 20
                         scrollAccumX -= CGFloat(ticks) * threshold
                     }
                     if wx != 0 || wy != 0 {
@@ -955,7 +974,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
                     }
                 }
             case .ended, .cancelled, .failed:
-                if gr.state == .ended && twoFingerMoved && (!pinchZoomEnabled || scale <= 1.02) {
+                if gr.state == .ended && twoFingerMoved && twoFingerMode != .pinch && (!pinchZoomEnabled || scale <= 1.02) {
                     let v = gr.velocity(in: self)
                     startScrollInertia(vx: v.x, vy: v.y)
                 }
@@ -998,15 +1017,20 @@ struct H264DisplayLayerView: UIViewRepresentable {
             return ((bw - vidW) * 0.5, (bh - vidH) * 0.5, max(1, vidW), max(1, vidH))
         }
 
-        /// Maps touch point through inverse zoom/pan (+ keyboard auto-pan) into true normalized [0..1] desktop coords!
+        /// Maps touch point through inverse zoom/pan (+ keyboard auto-pan) into true normalized [0..1] desktop coords,
+        /// with 16pt magnetic edge snapping so Windows Start / Close corners & scrollbars are effortless to reach.
         private func normalizedDesktopPoint(from viewPoint: CGPoint) -> (Float, Float) {
             let bw = max(1, bounds.width)
             let bh = max(1, bounds.height)
-            let unzoomedX = (viewPoint.x - bw * 0.5 - panOffset.x) / max(1.0, scale) + bw * 0.5
-            let unzoomedY = (viewPoint.y - bh * 0.5 - (panOffset.y + keyboardPanY)) / max(1.0, scale) + bh * 0.5
+            let z = max(1.0, scale)
+            let unzoomedX = (viewPoint.x - bw * 0.5 - panOffset.x) / z + bw * 0.5
+            let unzoomedY = (viewPoint.y - bh * 0.5 - (panOffset.y + keyboardPanY)) / z + bh * 0.5
             let (vx0, vy0, vidW, vidH) = fittedVideoSize()
-            let nx = Float(max(0, min(1, (unzoomedX - vx0) / vidW)))
-            let ny = Float(max(0, min(1, (unzoomedY - vy0) / vidH)))
+            let edgeSnap = 16.0 / z
+            let relX = unzoomedX - vx0
+            let relY = unzoomedY - vy0
+            let nx: Float = relX <= edgeSnap ? 0.0 : (relX >= vidW - edgeSnap ? 1.0 : Float(max(0, min(1, relX / vidW))))
+            let ny: Float = relY <= edgeSnap ? 0.0 : (relY >= vidH - edgeSnap ? 1.0 : Float(max(0, min(1, relY / vidH))))
             return (nx, ny)
         }
 

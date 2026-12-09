@@ -372,10 +372,9 @@ async fn main() -> Result<()> {
     let av_clock_origin = std::sync::Arc::new(qlink_media::av_sync::SessionClock::new());
     let is_lan_route_live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    // P4 Smart Relay-Assisted P2P default: enabled when not `--force-relay`.
-    // Costs 0 bytes on Aliyun when LAN/IPv6/Cone wins direct, while enabling <320ms Aliyun UDP
-    // warm-start + 1.0-2.5s P2P promotion on hard Symmetric NAT / 4G-5G hotspot links.
-    let mut relay_assist_session = !args.force_relay;
+    // Session-scoped "中转优化辅助" toggle: defaults OFF (silent fast warm-start still runs on
+    // hard NAT and exits Aliyun immediately upon P2P promotion; toggling ON enables persistent 0x06 BGP Assist).
+    let mut relay_assist_session = false;
     let mut cli_force_relay_active = args.force_relay;
     let mut reconnect_attempts: u32 = 0;
 
@@ -979,16 +978,11 @@ async fn main() -> Result<()> {
         connect_fut.await?
     };
 
-    let is_relay_only = session.path.route.is_relay();
     is_lan_route_live.store(
-        session.path.route.is_lan(),
+        session.current_route_live().is_lan(),
         std::sync::atomic::Ordering::Relaxed,
     );
-    let route_label = if relay_assist_session && !is_relay_only {
-        format!("{} (中转辅助)", session.path.route.label())
-    } else {
-        session.path.route.label().to_string()
-    };
+    let route_label = session.current_route_label();
     let session_latency = session.latency_tracker();
     if let Ok(mut slot) = active_latency_slot.lock() {
         *slot = Some(session_latency.clone());
@@ -1492,8 +1486,8 @@ async fn main() -> Result<()> {
                 true_color_444: tc444,
                 scale_pct,
                 relay_assist,
-                is_relay_only,
-                route_label: route_label.clone(),
+                is_relay_only: session.current_route_live().is_relay(),
+                route_label: session.current_route_label(),
                 fps,
                 mbps,
                 rtt_ms,
@@ -2749,11 +2743,13 @@ async fn main() -> Result<()> {
                     last_loss_pct = loss_pct;
                     let mode_tag = if live_view_only { " [观看模式]" } else { "" };
                     let mute_tag = if local_audio_muted.load(std::sync::atomic::Ordering::Relaxed) { " [静音]" } else { "" };
-                    let relay_tag = if is_relay_only { " [⚠纯中转]" } else { "" };
+                    let live_route_label = session.current_route_label();
+                    let live_is_relay_only = session.current_route_live().is_relay();
+                    let relay_tag = if live_is_relay_only { " [⚠纯中转]" } else { "" };
                     let hud = if show_net_hud {
                         format!(
                             "Qlink — {} [{}]{}{}{} | {}x{} | {:.1} FPS | {:.2} Mbps | RTT {:.1}ms | 丢包 {:.1}% | 丢帧 {} | FEC {} | {}",
-                            target, route_label, relay_tag, mode_tag, mute_tag, current_res.0, current_res.1, fps, mbps, rtt, loss_pct, dropped_frames, fec_frames, active_codec_label
+                            target, live_route_label, relay_tag, mode_tag, mute_tag, current_res.0, current_res.1, fps, mbps, rtt, loss_pct, dropped_frames, fec_frames, active_codec_label
                         )
                     } else {
                         format!("Qlink — {}{}{}", target, mode_tag, mute_tag)

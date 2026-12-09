@@ -487,6 +487,14 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    // Elevate Host process priority to ABOVE_NORMAL (beats normal 3D games & video players without
+    // interfering with Windows `audiodg.exe` realtime Pro Audio scheduling).
+    unsafe {
+        let _ = windows::Win32::System::Threading::SetPriorityClass(
+            windows::Win32::System::Threading::GetCurrentProcess(),
+            windows::Win32::System::Threading::ABOVE_NORMAL_PRIORITY_CLASS,
+        );
+    }
     // Initialize persistent rotating JSONL telemetry sink when running in `Qlink Dev` channel or with explicit log dir.
     let dev_channel = cfg!(feature = "dev-telemetry")
         || std::env::var("QLINK_CHANNEL")
@@ -1747,6 +1755,8 @@ async fn serve_peer(
     let mut video_idr = force_idr_flag.clone();
     let video_proto_v2 = peer_protocol_v2.clone();
     let video_target_bitrate = target_bitrate.clone();
+    let video_manual_tier = producer_ctrl.manual_tier_kbps.clone();
+    let video_auto_flag = auto_quality_flag.clone();
     let video_target_fps = target_fps.clone();
     let video_perms = session_perms.clone();
     let video_tx_task = tokio::spawn(async move {
@@ -1798,7 +1808,7 @@ async fn serve_peer(
                 continue;
             }
             let age = ready.encoded_at.elapsed();
-            if !ready.keyframe && age > Duration::from_millis(90) {
+            if !ready.keyframe && age > Duration::from_millis(180) {
                 if !dropping {
                     dropping_since = Some(Instant::now());
                 }
@@ -1843,6 +1853,7 @@ async fn serve_peer(
             // toward user_ceil once the queue drains!).
             let live_tx_route = video_sender.current_route();
             if live_tx_route != last_tx_route {
+                let promoted_from_relay = last_tx_route.is_relay() && !live_tx_route.is_relay();
                 last_tx_route = live_tx_route;
                 tx_base_rtt_ms = 0.0;
                 tx_base_rtt_at = Instant::now();
@@ -1850,6 +1861,27 @@ async fn serve_peer(
                 tx_win_start = Instant::now();
                 tx_empty_high_rtt_since = None;
                 high_q_since = None;
+                // P1: When warm-start Relay hot-promotes to Direct P2P, immediately restore
+                // the user's selected UHD/Original/4K manual bitrate instead of slowly ramping
+                // from 4 Mbps over 30 seconds!
+                if promoted_from_relay && !video_auto_flag.load(Ordering::Relaxed) {
+                    let want_tier = video_manual_tier.load(Ordering::Acquire);
+                    if want_tier > video_target_bitrate.load(Ordering::Relaxed) {
+                        video_target_bitrate.store(want_tier, Ordering::Relaxed);
+                        if let Ok(mut sqc) = net_sqc_tx.lock() {
+                            sqc.sync_manual_bitrate(want_tier);
+                        }
+                        video_sender.set_rate_hints(
+                            want_tier,
+                            video_target_fps.load(Ordering::Relaxed),
+                        );
+                        tracing::info!(
+                            bitrate_kbps = want_tier,
+                            route = live_tx_route.label(),
+                            "Restored full manual quality tier immediately after Relay -> Direct P2P promotion"
+                        );
+                    }
+                }
                 video_idr.store(true, Ordering::Release);
             }
             let tx_rtt_ms = video_sender.rtt_ms();
@@ -1901,10 +1933,10 @@ async fn serve_peer(
                 } else if tx_rtt_q < 60.0 {
                     high_q_since = None;
                 }
-                let severe_queue = tx_rtt_q >= 220.0;
-                let extreme_queue = tx_rtt_q >= 300.0;
+                let severe_queue = tx_rtt_q >= 260.0;
+                let extreme_queue = tx_rtt_q >= 380.0;
                 let sustained_queue = high_q_since
-                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(500));
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(600));
                 if video_perms.is_controller() && (severe_queue || sustained_queue) {
                     let min_cd = if severe_queue {
                         Duration::from_millis(900)
@@ -1919,8 +1951,14 @@ async fn serve_peer(
                             // Step down proportionally from `cur_br` instead of importing a
                             // stale/collapsed NetSqc budget (prevents 35M->1.5M 95% cliff drops
                             // on single transient 5G RTT spikes!).
-                            let scale_num = if severe_queue { 68u32 } else { 82u32 };
-                            let floor_kbps = if extreme_queue { 1_200u32 } else { 2_000u32 };
+                            let scale_num = if severe_queue { 72u32 } else { 84u32 };
+                            let floor_kbps = if video_auto_flag.load(Ordering::Relaxed) {
+                                if extreme_queue { 500u32 } else { 800u32 }
+                            } else if extreme_queue {
+                                1_200u32
+                            } else {
+                                2_500u32
+                            };
                             let target_cut = ((cur_br as u64 * scale_num as u64) / 100) as u32;
                             let bounded = target_cut.max(floor_kbps);
                             if bounded < cur_br {
@@ -1945,10 +1983,10 @@ async fn serve_peer(
                         dropping_since = Some(Instant::now());
                     }
                     dropping = true;
-                    // Never allow permanent 0-FPS deadlock: permit a survival keyframe every 1.2s
+                    // Never allow permanent 0-FPS deadlock: permit a survival keyframe every 650ms
                     // so QUIC keeps receiving fresh ACKs to decay stale SRTT!
-                    if !(ready.keyframe && last_backlog_idr.elapsed() >= Duration::from_millis(1200)) {
-                        if last_backlog_idr.elapsed() >= Duration::from_millis(1200) {
+                    if !(ready.keyframe && last_backlog_idr.elapsed() >= Duration::from_millis(650)) {
+                        if last_backlog_idr.elapsed() >= Duration::from_millis(650) {
                             last_backlog_idr = Instant::now();
                             video_idr.store(true, Ordering::Release);
                         }
@@ -1960,8 +1998,8 @@ async fn serve_peer(
                         dropping_since = Some(Instant::now());
                     }
                     dropping = true;
-                    if dropping_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(900))
-                        && last_backlog_idr.elapsed() >= Duration::from_millis(900)
+                    if dropping_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(450))
+                        && last_backlog_idr.elapsed() >= Duration::from_millis(450)
                     {
                         last_backlog_idr = Instant::now();
                         video_idr.store(true, Ordering::Release);
@@ -2336,6 +2374,11 @@ async fn serve_peer(
                         let want_444 = cap_444 && user_allow_444.load(Ordering::Relaxed);
                         let prev_444 = peer_hevc_444_decode.load(Ordering::Acquire);
                         if can_mutate_producer {
+                            let is_mobile = matches!(
+                                h.platform.to_ascii_lowercase().as_str(),
+                                "android" | "ios"
+                            );
+                            producer_ctrl.peer_is_mobile.store(is_mobile, Ordering::Release);
                             peer_protocol_v2.store(v2, Ordering::Release);
                             if h.max_width >= 640 && h.max_height >= 360 {
                                 let pw = peer_max_w.swap(h.max_width, Ordering::AcqRel);
@@ -3614,16 +3657,16 @@ async fn serve_peer(
                         } else {
                             viewer_dl_loss
                         };
-                        // Maintain proactive 0-RTT RS-FEC parity on WAN/5G (`0.18` baseline on >=1.5% loss,
-                        // `0.15` on >=45ms RTT, `0.26` burst boost) so 2-3% wireless drops recover in 0-RTT
-                        // without breaking P-frame chains or forcing bitrate drops.
+                        // Adaptive zero-waste RS-FEC on WAN/4G/5G: keep a light 4% floor on clean
+                        // >=45ms links (returning +11% real bitrate to video clarity!) and surge
+                        // immediately to 14%-26% the instant real loss or unrecovered frames appear.
                         let wan_base_fec = if !live_route.is_lan() {
                             if base_dl_loss >= 2.0 {
-                                0.22
-                            } else if base_dl_loss >= 1.2 {
-                                0.18
+                                0.20
+                            } else if base_dl_loss >= 1.0 {
+                                0.14
                             } else if effective_rtt_ms >= 45.0 || peer.path.hotspot_link {
-                                0.15
+                                0.04
                             } else {
                                 0.0
                             }
@@ -3842,9 +3885,9 @@ async fn serve_peer(
                         };
                         let cap_fec = prev_fec.max(wan_base_fec).clamp(0.0, 0.50);
                         let wire_cur_br = ((f64::from(cur_br) * (1.0 + f64::from(prev_fec))).round() as u32)
-                            .clamp(1_000, 65_000);
+                            .clamp(500, 130_000);
                         let wire_br_cap = ((f64::from(br_cap) * (1.0 + f64::from(cap_fec))).round() as u32)
-                            .clamp(1_000, 75_000);
+                            .clamp(500, 130_000);
                         let decision = peer.apply_telemetry(
                             v2_transport_loss,
                             Some(effective_rtt_ms),
@@ -3867,7 +3910,8 @@ async fn serve_peer(
                             } else {
                                 (br_cap / 3).clamp(1_000, 3_000)
                             };
-                            let min_allowed = if is_auto_q { 1_000 } else { manual_floor };
+                            // Auto mode honors full 4G weak-signal 500 kbps floor end-to-end!
+                            let min_allowed = if is_auto_q { 500 } else { manual_floor };
                             let next_fec = if !live_route.is_lan() {
                                 peer.current_fec_ratio().clamp(0.0, 0.50)
                             } else {
@@ -3879,7 +3923,7 @@ async fn serve_peer(
                             } else {
                                 wire_kbps
                             };
-                            let clamped = video_kbps.clamp(min_allowed, br_cap.max(1_000));
+                            let clamped = video_kbps.clamp(min_allowed, br_cap.max(500));
                             manual_severe_streak = if raw_manual_severe {
                                 manual_severe_streak.saturating_add(1)
                             } else {
@@ -3898,7 +3942,14 @@ async fn serve_peer(
                                 // (which previously locked 14M startup at 14M * 0.90 = 12.6 Mbps!).
                                 peer.on_manual_hold(wire_cur_br);
                             }
-                            if (is_auto_q && (clamped <= cur_br || link_clean_for_ramp)) || allow_manual_adapt {
+                            // Manual-tier ±5% deadzone prevents micro-jitter bitrate rewrites when
+                            // already locked near target on a clean link.
+                            let manual_jitter_noop = !is_auto_q
+                                && clamped < cur_br
+                                && (cur_br.saturating_sub(clamped) as f64) / (cur_br.max(1) as f64) < 0.05;
+                            if !manual_jitter_noop
+                                && ((is_auto_q && (clamped <= cur_br || link_clean_for_ramp)) || allow_manual_adapt)
+                            {
                                 target_bitrate.store(clamped, Ordering::Relaxed);
                                 if let Ok(mut sqc) = net_sqc.lock() {
                                     sqc.sync_manual_bitrate(clamped);
@@ -4928,6 +4979,7 @@ fn run_win_capture_encode_loop(
     let max_encode_h = ctrl.max_encode_h.clone();
     let peer_max_w = ctrl.peer_max_w.clone();
     let peer_max_h = ctrl.peer_max_h.clone();
+    let peer_is_mobile = ctrl.peer_is_mobile.clone();
     let auto_quality = ctrl.auto_quality.clone();
     let manual_tier_kbps = ctrl.manual_tier_kbps.clone();
     let link_clean_flag = ctrl.link_clean.clone();
@@ -4948,7 +5000,14 @@ fn run_win_capture_encode_loop(
     let frame_seq = ctrl.frame_seq.clone();
 
     let startup_started = Instant::now();
-    // Keep desktop capture at normal OS priority so WGC never starves Windows `audiodg.exe`.
+    // Elevate capture+encode worker to ABOVE_NORMAL (keeps capture responsive under 99% game/video
+    // CPU load while staying strictly below Windows `audiodg.exe` realtime Pro Audio priority).
+    unsafe {
+        let _ = windows::Win32::System::Threading::SetThreadPriority(
+            windows::Win32::System::Threading::GetCurrentThread(),
+            windows::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL,
+        );
+    }
     let waiter = qlink_win_codec::timer::HiResWaiter::new();
 
     // Declared before capture resources so their handles are dropped before desktop restoration.
@@ -5621,12 +5680,19 @@ fn run_win_capture_encode_loop(
                 };
                 // - Smooth (<=7M / scale 75): scaled phone-fit
                 // - HD (8M..19M): unlocks native Host 2K (up to 2560x1440) + minQP=12
-                // - UHD (>=20M), Original (>=30M), 4K (>=45M), or OfficeText (>=8M): unlocks full native
-                //   4K (3840x2160) with progressively sharper QP floors (9 -> 6 -> 4)!
+                // - UHD (>=20M), Original (>=30M), 4K (>=45M):
+                //   * Desktop clients unlock full native 4K (3840x2160).
+                //   * Mobile clients unlock crisp native 2K (2560x1440, or higher ONLY if phone's
+                //     Hello explicitly advertised >=3840) so mobile HW decoders stay locked at 60-120 FPS!
+                let is_mobile = peer_is_mobile.load(Ordering::Acquire);
                 let (eff_pmw, eff_pmh) = if eff_tier_br >= 20_000
                     || (intent == qlink_proto::control::QualityIntentMode::OfficeText && eff_tier_br >= 8_000)
                 {
-                    (pmw.max(3840), pmh.max(2160))
+                    if is_mobile {
+                        (pmw.max(2560), pmh.max(1440))
+                    } else {
+                        (pmw.max(3840), pmh.max(2160))
+                    }
                 } else if eff_tier_br >= 8_000 {
                     (pmw.max(2560), pmh.max(1440))
                 } else {

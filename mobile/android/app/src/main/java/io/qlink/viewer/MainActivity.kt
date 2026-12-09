@@ -27,6 +27,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
@@ -722,6 +723,7 @@ private fun QlinkAndroidRoot(
             val effectiveRelayAssist = (relayAssistOverride ?: false) && !effectiveForceRelay
             recordRecentConnection(activity, targetId, title)
             sessionRelayBoost = effectiveRelayAssist
+            remoteController.isExiting = false
             activeRemoteTargetId = targetId
             activeRemoteName = title
             activeViewOnly = viewOnly
@@ -932,31 +934,38 @@ private fun QlinkAndroidRoot(
             }
         }
         (activity as? MainActivity)?.remoteInputPassthroughActive = false
-        // Phase 1: Close overlays & dismiss remote view with smooth scale-fade FIRST (zero black flash!).
+        // Phase 1: Suppress connecting overlay & overlays, restore portrait upfront, and dissolve
+        // remote layer cleanly over solid Home screen (zero cross-fade ghosting / double-rotation flash!).
+        remoteController.isExiting = true
         remoteController.showKeyboard = false
         remoteController.showDrawer = false
         remoteController.authChallengeRequired = false
         remoteController.authRejectedMessage = null
         remoteController.controlNudgeBanner = null
-        isConnected = false
-        hasFirstVideoFrame = false
         sessionRelayBoost = false
         remoteController.forceRelayBoost = false
+        if (remoteController.isLandscape) {
+            remoteController.isLandscape = false
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
         activeRemoteTargetId = null
 
-        // Phase 2: Tear down decoder, audio & native QUIC session off the UI thread so exit animation stays 120fps.
+        // Phase 2: Tear down decoder, audio & native QUIC session right after the 140ms dissolve finishes
+        // so the frozen last video frame never flashes black/disconnected mid-transition.
         val oldDec = surfaceDecoderRef.getAndSet(null)
         surfaceDecoder = null
-        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            runCatching { oldDec?.stop() }
-            runCatching { audioPlayer.release() }
-            runCatching { nativeClient.disconnect() }
-        }
-        // Phase 3: Restore portrait orientation smoothly AFTER the 220ms exit transition finishes.
         scope.launch {
-            kotlinx.coroutines.delay(240L)
+            kotlinx.coroutines.delay(165L)
             if (activeRemoteTargetId == null) {
+                isConnected = false
+                hasFirstVideoFrame = false
+                remoteController.isExiting = false
                 activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { oldDec?.stop() }
+                runCatching { audioPlayer.release() }
+                runCatching { nativeClient.disconnect() }
             }
         }
     }
@@ -1011,8 +1020,11 @@ private fun QlinkAndroidRoot(
                     targetState == "remote" ->
                         fadeIn(tween(200)) togetherWith (fadeOut(tween(180)) + scaleOut(targetScale = 0.96f, animationSpec = tween(180)))
                     initialState == "remote" ->
-                        (fadeIn(tween(220)) + scaleIn(initialScale = 0.96f, animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = 0.88f))) togetherWith
-                            (fadeOut(tween(200)) + scaleOut(targetScale = 0.94f, animationSpec = tween(200)))
+                        ContentTransform(
+                            targetContentEnter = EnterTransition.None,
+                            initialContentExit = fadeOut(tween(140, easing = FastOutSlowInEasing)),
+                            targetContentZIndex = -1f,
+                        )
                     targetState == "detail" || targetState == "qr_confirm" ->
                         (slideInHorizontally(spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = 0.86f)) { it / 3 } + fadeIn(tween(220))) togetherWith
                             (slideOutHorizontally(tween(200)) { -it / 6 } + fadeOut(tween(180)))
@@ -4922,7 +4934,7 @@ private fun ProfileTab(
                                     ) {
                                         Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                                             Text("协议与隐私保护", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                                            Text("官网 qlinkapp.top · 3347567186@qq.com", fontSize = 11.5.sp, color = TextSecondary)
+                                            Text("官方网站 qlinkapp.top · 轻连 Qlink 团队", fontSize = 11.5.sp, color = TextSecondary)
                                         }
                                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                             Surface(
@@ -4937,30 +4949,8 @@ private fun ProfileTab(
                                                 shape = CircleShape,
                                                 color = BrandBlueSoft,
                                             ) {
-                                                Text("隐私政策", color = BrandBlue, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                                                Text("隐私指引", color = BrandBlue, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
                                             }
-                                        }
-                                    }
-                                    HorizontalDivider(color = DividerGray)
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                                            Text("互联网信息服务 ICP 备案", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                                            Text(QLINK_ICP_DISPLAY_TEXT, fontSize = 11.5.sp, color = TextSecondary)
-                                        }
-                                        Surface(
-                                            onClick = {
-                                                runCatching {
-                                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://beian.miit.gov.cn/")))
-                                                }
-                                            },
-                                            shape = CircleShape,
-                                            color = BrandBlueSoft,
-                                        ) {
-                                            Text("工信部查询", color = BrandBlue, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
                                         }
                                     }
                                     aboutLegalDoc?.let { kind ->
@@ -5506,11 +5496,6 @@ private fun saveRecentConnections(context: Context, items: List<RecentConnection
         .apply()
 }
 
-// 已通过省通管局备案审核（订单号 2030894898639）
-private const val QLINK_ICP_NUMBER = "黔ICP备2026023958号-1"
-private val QLINK_ICP_DISPLAY_TEXT: String
-    get() = QLINK_ICP_NUMBER.ifBlank { "已通过省通管局备案审核（待填入正式备案号）" }
-
 @Composable
 private fun LegalDocumentDialog(
     kind: String,
@@ -5521,19 +5506,21 @@ private fun LegalDocumentDialog(
     val isTerms = kind == "terms"
     val sections = if (isTerms) {
         listOf(
-            "一、协议主体与适用范围" to "本协议是您与轻连 Qlink 运营主体（蔡兴伟，邮箱：3347567186@qq.com，官网：https://qlinkapp.top）之间就下载、注册、登录及使用轻连 Qlink 软件与相关网络服务订立的有效协议。勾选同意或使用本服务即视为您接受本协议及《隐私保护政策》。",
-            "二、账号安全与设备密钥" to "请使用有效邮箱注册并妥善保管密码、验证码、协助码与本地设备密钥。每台设备本地独立生成 Ed25519 非对称密钥对（私钥绝不上传），用于 QUIC 双向身份认证与防冒充保护。",
-            "三、服务内容与分布式架构" to "本服务提供跨平台低延迟远程桌面音视频传输、键鼠触控输入、文件传输、远程 ConPTY 终端与端口转发。中国内地核心节点仅用于公网打洞（STUN）、账号数据境内安全存储与轻量信令桥接；复杂网络优先桥接 Cloudflare 边缘密文中继；安装包与更新通过 GitHub Releases 与边缘镜像分发。",
-            "四、合法授权红线与合规义务" to "您承诺仅在本人拥有合法所有权或已获得设备合法使用人明确授权的设备上启用被控与发起远控。严禁用于未经授权的入侵、窃取、恶意程序传播或违反《网络安全法》《数据安全法》《个人信息保护法》的行为。",
-            "五、端到端加密与操作风险" to "远程会话采用 TLS 1.3 + Ed25519 端到端加密，服务器不解密、不录制、不留存任何屏幕画面、音频或剪贴板明文。执行远程关机、重启或终端命令前请确认远端重要文件已保存。",
-            "六、开源声明、注销与管辖" to "核心代码遵循 MIT 开源协议。您可随时解绑设备或致信 3347567186@qq.com 申请彻底注销账号（15 个工作日内办结）。本协议适用中华人民共和国法律。",
+            "导言与重要提示" to "欢迎使用轻连 Qlink 软件及服务。请在使用前仔细阅读本协议全部内容，重点关注合法授权边界、账号安全与免责提示。如您未满 18 周岁，请在法定监护人陪同下阅读。",
+            "一、协议范围与生效" to "本协议是您与轻连 Qlink 团队（官方站点：https://qlinkapp.top）之间就下载、注册、登录及使用轻连 Qlink 软件与相关网络服务订立的协议。勾选同意或实际使用本服务，即视为您接受本协议及《轻连 Qlink 隐私保护指引》。",
+            "二、关于本服务" to "本服务提供跨平台低延迟远程桌面音视频传输、键鼠触控与手柄输入、文件传输、远程终端与端口转发。连接遵循直连优先策略，复杂网络下可按需通过中继节点协助连通。",
+            "三、账号安全与设备密钥" to "请妥善保管账号密码、验证码、协助码及设备授权凭证。每台设备在本地独立生成 Ed25519 非对称密钥对，私钥仅存本地且不上传服务器，用于双向身份核验。",
+            "四、合法授权与行为规范" to "您承诺仅在本人合法拥有或已取得设备合法使用人明确同意的设备上启用被控与发起远控。严禁用于未经授权的入侵控制、信息窃取、恶意程序传播或违反国家法律法规的行为。",
+            "五、会话安全与风险提示" to "远程会话采用端到端加密机制，服务器不解密、不录制、不留存屏幕画面、音频或剪贴板明文。执行远程关机、重启或终端命令前请确认远端重要文件已保存。",
+            "六、开源声明、注销与管辖" to "核心代码遵循 MIT 开源协议，禁止冒用官方名义分发篡改安装包。您可随时解绑设备或通过官网服务通道申请注销账号（15 个工作日内处理完毕）。本协议适用中华人民共和国法律。",
         )
     } else {
         listOf(
-            "一、信息收集最小化清单" to "1. 账号鉴权：仅收集电子邮箱及单向加盐哈希后的密码摘要（不存明文密码）。\n2. 设备与打洞元数据：仅同步设备唯一 ID、Ed25519 公钥指纹、设备备注、系统基础参数及临时打洞候选地址（断开即内存销毁）。\n3. 零画面留存承诺：屏幕视频、系统音频、麦克风语音、剪贴板、文件与终端内容均端到端加密直传或密文中转，服务器绝不留存明文。\n4. 诊断日志纯本地化：脱敏诊断日志仅存本地，绝不后台静默上传。",
-            "二、Android 系统权限说明" to "• 网络与 Wi-Fi 状态：用于连接建立与切网自愈。\n• 相机权限：仅扫码登录/连接时按需申请。\n• 麦克风权限：仅主动开启远程传声时按需申请。\n• 存储与安装应用权限：仅用于文件传输及确认升级官方新版 APK。\n• 振动权限：用于手势反馈与游戏手柄震动。",
-            "三、第三方基础设施（零广告 SDK）" to "• 阿里云（中国内地节点）：STUN 公网打洞、账号数据境内存储与信令桥接。\n• Cloudflare 边缘网络：无状态密文中继与更新分发加速，无法解密会话密文。\n• GitHub Releases：托管开源代码与经 SHA-256 校验的各平台安装包。",
-            "四、存储安全、法定权利与联系" to "账号核心数据存储于中国境内，Android 本地令牌存于应用私有沙盒。依据《个人信息保护法》，您享有查询、更正、解绑、导出及彻底注销账号权利。隐私咨询或注销申请请联系：3347567186@qq.com（蔡兴伟），15 个工作日内办结。未满 18 周岁请在监护人同意与指导下使用。",
+            "隐私保护摘要" to "轻连 Qlink 团队遵循合法、正当、必要和诚信原则，仅收集实现远程连接与账号服务所必需的最少信息，不接入任何第三方商业广告或行为画像 SDK。",
+            "一、我们收集和使用的信息" to "1. 账号鉴权：仅收集电子邮箱及单向加盐哈希后的密码摘要（不存明文密码）。\n2. 设备与连接协商：仅处理设备唯一标识、Ed25519 公钥指纹、设备备注、系统基础参数及临时网络候选地址（协商结束后即从内存清除）。\n3. 会话内容零留存：屏幕视频、系统音频、麦克风语音、剪贴板、文件与终端数据均端到端加密传输，服务器不留存明文。\n4. 本地诊断日志：脱敏诊断日志仅存本机，绝不后台静默上传。",
+            "二、Android 系统权限说明" to "• 网络与 Wi-Fi 状态：用于连接建立、局域网发现与切网恢复。\n• 相机权限：仅扫码登录或快捷连接时按需申请。\n• 麦克风权限：仅主动开启远程语音时按需申请。\n• 存储与安装权限：仅用于文件传输及确认升级官方新版安装包。\n• 振动权限：用于手势反馈与游戏手柄震动。上述权限均可随时在系统设置中撤回。",
+            "三、信息存储、安全与基础设施" to "账号基础数据依法存储于中国境内服务器，Android 本地会话凭证存于应用私有沙盒。必要云基础设施仅提供打洞协商、轻量信令、受限网络无状态密文中继与安装包分发，不接触会话明文。",
+            "四、您的权利与未成年人保护" to "依据《个人信息保护法》，您享有查询、更正、解绑设备、撤回权限及彻底注销账号的权利。如需注销账号或隐私咨询，可通过官网（https://qlinkapp.top）服务通道联系我们，我们将在 15 个工作日内办结。未满 18 周岁请在监护人同意与指导下使用。",
         )
     }
     AlertDialog(
@@ -5542,13 +5529,13 @@ private fun LegalDocumentDialog(
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    if (isTerms) "轻连 Qlink 用户服务协议" else "轻连 Qlink 隐私保护政策",
+                    if (isTerms) "轻连 Qlink 软件许可及服务协议" else "轻连 Qlink 隐私保护指引",
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
                     color = TextPrimary,
                 )
                 Text(
-                    "生效日期：2026 年 12 月 9 日 · 运营主体：蔡兴伟（轻连 Qlink）",
+                    "更新日期：2026 年 12 月 9 日 · 轻连 Qlink 团队",
                     fontSize = 11.sp,
                     color = TextSecondary,
                 )
@@ -5569,7 +5556,7 @@ private fun LegalDocumentDialog(
         },
         dismissButton = {
             TextButton(onClick = onSwitch) {
-                Text(if (isTerms) "查看隐私政策" else "查看用户协议", color = BrandBlue)
+                Text(if (isTerms) "查看隐私指引" else "查看用户协议", color = BrandBlue)
             }
         },
         confirmButton = {

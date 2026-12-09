@@ -129,17 +129,20 @@ pub struct BgpAssistChannel {
 
 impl BgpAssistChannel {
     /// Derives E2EE keys directly from the active QUIC TLS 1.3 session (`0` extra handshake RTT).
+    /// `user_opt_in`: must be `true` on Viewer ONLY when the user explicitly turned on the
+    /// "中转优化辅助" toggle (otherwise after Direct P2P is established, 0 bytes go to Aliyun).
     pub fn from_quic_connection(
         conn: &quinn::Connection,
         session_id: &str,
         is_viewer: bool,
         mux: MuxHandle,
         is_lan: bool,
+        user_opt_in: bool,
     ) -> Option<Self> {
         let mut master = [0u8; 32];
         conn.export_keying_material(&mut master, b"qlink-bgp-assist-v1", session_id.as_bytes())
             .ok()?;
-        Some(Self::from_master_key(master, is_viewer, mux, is_lan))
+        Some(Self::from_master_key(master, is_viewer, mux, is_lan, user_opt_in))
     }
 
     pub fn from_master_key(
@@ -147,13 +150,14 @@ impl BgpAssistChannel {
         is_viewer: bool,
         mux: MuxHandle,
         is_lan: bool,
+        user_opt_in: bool,
     ) -> Self {
         let (tx_dir, rx_dir) = if is_viewer {
             ("v2h", "h2v")
         } else {
             ("h2v", "v2h")
         };
-        let enabled = bgp_assist_enabled_by_env() && !is_lan;
+        let enabled = user_opt_in && bgp_assist_enabled_by_env() && !is_lan;
         Self {
             mux,
             tx_keys: DirectionKeys::derive(&master, tx_dir),
@@ -404,8 +408,8 @@ mod tests {
         let (_ms1, mux1, _ch1) = bind_mux_socket(0).unwrap();
         let (_ms2, mux2, _ch2) = bind_mux_socket(0).unwrap();
         let master = [0x42u8; 32];
-        let viewer = BgpAssistChannel::from_master_key(master, true, mux1, false);
-        let host = BgpAssistChannel::from_master_key(master, false, mux2, false);
+        let viewer = BgpAssistChannel::from_master_key(master, true, mux1, false, true);
+        let host = BgpAssistChannel::from_master_key(master, false, mux2, false, true);
 
         let sealed = viewer.seal(ASSIST_TYPE_DATAGRAM, b"hello-nack-0x24").unwrap();
         // Ciphertext must not contain plaintext
@@ -427,7 +431,7 @@ mod tests {
     #[tokio::test]
     async fn hysteresis_activates_on_loss_and_sleeps_on_clean_link() {
         let (_ms, mux, _ch) = bind_mux_socket(0).unwrap();
-        let ch = BgpAssistChannel::from_master_key([0x11u8; 32], true, mux, false);
+        let ch = BgpAssistChannel::from_master_key([0x11u8; 32], true, mux, false, true);
         // Single loss tick does not flap immediately
         assert_eq!(ch.update_telemetry(3.5, 40.0), None);
         // Second consecutive loss tick activates

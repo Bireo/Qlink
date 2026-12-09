@@ -541,15 +541,14 @@ impl ViewerSession {
             } else {
                 opts.p2p_grace.min(Duration::from_millis(350))
             }
+        } else if !opts.force_relay && has_full_udp_relay && (no_v6_sym || on_hotspot) {
+            // Silent fast connect warm-start on hard NAT / 4G-5G CGNAT: instant <320ms warm-start
+            // via Aliyun 3479/UDP, then background PunchSync + Birthday hot-promotes to Direct P2P
+            // within 1.0-2.5s and exits Aliyun completely (0 bytes unless user enabled BGP Assist!).
+            opts.p2p_grace.min(Duration::from_millis(320))
         } else if relay_assist && !opts.force_relay && has_full_udp_relay {
-            if no_v6_sym || on_hotspot {
-                // Hard NAT / 4G-5G CGNAT: instant <320ms warm-start via Aliyun 3479/UDP, then
-                // background PunchSync + Birthday hot-promotes to Direct P2P within 1.0-2.5s!
-                opts.p2p_grace.min(Duration::from_millis(320))
-            } else {
-                // Easy NAT: give direct LAN/IPv6/Cone P2P a brisk 1.2s window (0 bytes on Aliyun)
-                opts.p2p_grace.min(Duration::from_millis(1200))
-            }
+            // Easy NAT with user assist toggle: give direct LAN/IPv6/Cone P2P a brisk 1.2s window
+            opts.p2p_grace.min(Duration::from_millis(1200))
         } else {
             opts.p2p_grace
         };
@@ -954,13 +953,15 @@ impl ViewerSession {
         };
         mux_handle.set_logical_peer_alias(actual_remote, initial_physical, armed_relay);
 
-        // P4: Decoupled E2EE BGP Assist channel (`0x06`, 0 bps on LAN or clean P2P, <=512 kbps on degraded WAN/4G).
+        // P4: Decoupled E2EE BGP Assist channel (`0x06`): strictly gated by explicit user
+        // `relay_assist` switch! When OFF, after Direct P2P is established 0 bytes go to Aliyun.
         let bgp_assist = BgpAssistChannel::from_quic_connection(
             &conn,
             &session_id,
             true,
             mux_handle.clone(),
             won.route == RouteKind::LanDirect,
+            relay_assist && !opts.force_relay,
         );
 
         // Open Control Stream 0 (explicit QUIC priority = 0; Bi-Stream 2 Input = +10; File Transfer = -10)
@@ -2021,6 +2022,44 @@ impl ViewerSession {
 
     pub fn mux_handle(&self) -> MuxHandle {
         self._mux.clone()
+    }
+
+    /// True ONLY when the user explicitly opted into "中转优化辅助" AND the `0x06` BGP side-channel
+    /// is actively mirroring packets on a currently degraded Direct P2P link right now.
+    pub fn is_bgp_assist_active(&self) -> bool {
+        self.bgp_assist.as_ref().is_some_and(|a| a.is_active())
+    }
+
+    /// Live physical route classification reflecting real-time Relay <-> P2P hot promotion/rescue.
+    pub fn current_route_live(&self) -> RouteKind {
+        let Some(alias) = self._mux.alias_snapshot() else {
+            return self.path.route;
+        };
+        match alias.active {
+            PhysicalTarget::UdpRelay(_) | PhysicalTarget::WsRelay => RouteKind::RelayBackup,
+            PhysicalTarget::Direct(sa) => match sa {
+                SocketAddr::V4(v4) if v4.ip().is_private() || v4.ip().is_loopback() => {
+                    RouteKind::LanDirect
+                }
+                SocketAddr::V6(v6) if qlink_net::nic::is_public_v6(*v6.ip()) => {
+                    RouteKind::Ipv6Direct
+                }
+                SocketAddr::V6(_) => RouteKind::LanDirect,
+                SocketAddr::V4(_) => RouteKind::Ipv4P2p,
+            },
+        }
+    }
+
+    /// Accurate live HUD route label (no "免费" clutter; never falsely claims "中转辅助" when direct!).
+    pub fn current_route_label(&self) -> String {
+        let live = self.current_route_live();
+        if live.is_relay() {
+            live.label().to_string()
+        } else if self.is_bgp_assist_active() {
+            format!("{} · 中转辅助", live.label())
+        } else {
+            live.label().to_string()
+        }
     }
 
     /// Monotonic counter incremented every time this interactive session migrates/promotes paths

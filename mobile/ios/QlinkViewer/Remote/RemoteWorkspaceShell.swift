@@ -579,18 +579,18 @@ struct IOSRemoteWorkspaceShell: View {
                     bridge.sendMouseButton(1, pressed: true)
                 } else {
                     // Support double-tap-and-drag in direct touch mode (drag windows / select text)
-                    isPotentialDoubleTapDrag = now.timeIntervalSince(lastTapEndedAt) < 0.30
+                    isPotentialDoubleTapDrag = now.timeIntervalSince(lastTapEndedAt) < 0.26
                 }
             } else {
                 // Disable swipe-after-tap accidental drag in virtual mouse mode; long-press drag stays available.
                 isPotentialDoubleTapDrag = false
             }
 
-            // 310ms crisp long-press activates Left-Button Drag Selection mode with 10pt jitter tolerance.
+            // 240ms crisp long-press activates Left-Button Drag Selection mode with 8pt jitter tolerance.
             if !(store.inputMode == .touch && store.tabletTouchMode) {
                 longPressTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 310_000_000)
-                    guard !Task.isCancelled, !longPressFired, !dragButtonHeld, touchMovedPt < 10.0 else { return }
+                    try? await Task.sleep(nanoseconds: 240_000_000)
+                    guard !Task.isCancelled, !longPressFired, !dragButtonHeld, touchMovedPt < 8.0 else { return }
                     longPressFired = true
                     dragButtonHeld = true
                     store.triggerHapticClick()
@@ -614,7 +614,7 @@ struct IOSRemoteWorkspaceShell: View {
             let stepMag = CGFloat(hypot(relDx, relDy))
             touchMovedDist += stepMag
             touchMovedPt += stepPt
-            if touchMovedPt >= 10.0 {
+            if touchMovedPt >= 8.0 {
                 longPressTask?.cancel()
             }
 
@@ -806,16 +806,16 @@ struct IOSRemoteWorkspaceShell: View {
                         VStack(spacing: 0) {
                             Spacer()
                             VStack(spacing: 0) {
-                                // Wide 36pt global-space Apple Sheet Grabber Handle
+                                // Generous 44pt global-space Apple Sheet Grabber Handle
                                 ZStack {
-                                    Color.clear.frame(height: 36)
+                                    Color.clear.frame(height: 44)
                                     Capsule()
                                         .fill(Color.white.opacity(drawerDragging ? 0.58 : 0.32))
                                         .frame(width: drawerDragging ? 46 : 38, height: 4.5)
                                 }
                                 .contentShape(Rectangle())
                                 .gesture(
-                                    DragGesture(minimumDistance: 5, coordinateSpace: .global)
+                                    DragGesture(minimumDistance: 4, coordinateSpace: .global)
                                         .onChanged { value in
                                             guard !drawerDismissing else { return }
                                             drawerDragging = true
@@ -827,28 +827,28 @@ struct IOSRemoteWorkspaceShell: View {
                                             let predicted = value.predictedEndTranslation.height
                                             drawerDragging = false
 
-                                            if drawerCanExpand && (dy < -36 || predicted < -90) {
+                                            if drawerCanExpand && (dy < -28 || predicted < -70) {
                                                 // Expand smoothly to 2/3 height
                                                 if !drawerExpanded {
                                                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                                 }
-                                                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
                                                     drawerExpanded = true
                                                     drawerDragOffset = 0
                                                 }
                                             } else if effectiveExpanded {
                                                 // Expanded state: collapse gracefully to 1/3 height first;
                                                 // only dismiss directly if dragged far past compact height.
-                                                if dy > expandedH * 0.62 {
+                                                if dy > expandedH * 0.58 {
                                                     dismissDrawerSmoothly()
-                                                } else if dy > 42 || predicted > 105 {
+                                                } else if dy > 32 || predicted > 85 {
                                                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
                                                         drawerExpanded = false
                                                         drawerDragOffset = 0
                                                     }
                                                 } else {
-                                                    withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                                                    withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
                                                         drawerDragOffset = 0
                                                     }
                                                 }
@@ -1672,7 +1672,8 @@ struct IOSRemoteWorkspaceShell: View {
                 }
 
                 // Req 2 & Issue 6: Pure-Black Connecting Screen with concise Chinese status & instant reconnect option
-                if !bridge.isConnected || !bridge.hasFirstVideoFrame {
+                // Never flash connecting/disconnected overlay during exit dissolve!
+                if !store.isExiting && (!bridge.isConnected || !bridge.hasFirstVideoFrame) {
                     let isDisconnectedOrFailed = !bridge.isConnected && (bridge.statusText.contains("断开") || bridge.statusText.contains("失败") || bridge.statusText.contains("超时") || bridge.statusText.contains("不在线"))
                     IOSBlackConnectingOverlay(
                         statusText: bridge.authChallengeRequired

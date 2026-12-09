@@ -117,6 +117,7 @@ class RemoteSessionController(
     var guideStep by mutableIntStateOf(0)
     var isPipMode by mutableStateOf(false)
     var isLandscape by mutableStateOf(false)
+    var isExiting by mutableStateOf(false)
     var fullscreenWindowGuideActive by mutableStateOf(false)
     var inlineToast by mutableStateOf<String?>(null)
 

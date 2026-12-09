@@ -1137,7 +1137,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             </div>
 
-            {/* 关于、协议与 ICP 备案合规公示 */}
+            {/* 关于、协议与隐私 */}
             <div className="set-card">
               <div className="set-item">
                 <div className="set-item-left">
@@ -1147,7 +1147,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <div className="set-meta">
                     <div className="set-title">关于轻连 Qlink · 协议与隐私</div>
                     <div className="set-sub">
-                      官方网站 {QLINK_LEGAL_META.domain} · 联系邮箱 {QLINK_LEGAL_META.contactEmail}
+                      官方网站 {QLINK_LEGAL_META.domain} · {QLINK_LEGAL_META.operator}
                     </div>
                   </div>
                 </div>
@@ -1156,33 +1156,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     用户协议
                   </button>
                   <button className="btn btn-sm" onClick={() => setLegalModal("privacy")}>
-                    隐私政策
+                    隐私指引
                   </button>
                 </div>
-              </div>
-              <div className="set-item">
-                <div className="set-item-left">
-                  <span className="set-icon">
-                    <Globe size={17} />
-                  </span>
-                  <div className="set-meta">
-                    <div className="set-title">互联网信息服务 ICP 备案</div>
-                    <div className="set-sub">
-                      {QLINK_LEGAL_META.icpNumber
-                        ? QLINK_LEGAL_META.icpNumber
-                        : "已通过省通管局备案审核（待填入正式备案号）"}
-                    </div>
-                  </div>
-                </div>
-                <a
-                  href={QLINK_LEGAL_META.miitUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="btn btn-sm"
-                  style={{ textDecoration: "none" }}
-                >
-                  工信部备案查询
-                </a>
               </div>
             </div>
 
@@ -1233,7 +1209,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         className="login-legal-link"
                         onClick={() => setLegalModal(legalModal === "terms" ? "privacy" : "terms")}
                       >
-                        切换查看{legalModal === "terms" ? "《隐私保护政策》" : "《用户服务协议》"}
+                        切换查看{legalModal === "terms" ? "《隐私保护指引》" : "《软件许可及服务协议》"}
                       </button>
                       <button
                         type="button"

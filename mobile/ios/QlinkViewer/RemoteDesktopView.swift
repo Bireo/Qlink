@@ -88,7 +88,8 @@ struct RemoteDesktopView: View {
                     },
                     onExit: { exitRemoteSession() }
                 )
-                .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                .transition(.opacity)
+                .zIndex(20)
             } else if authToken.isEmpty {
                 IOSLoginView(
                     hubHttp: $hubHttp,
@@ -389,6 +390,8 @@ struct RemoteDesktopView: View {
                         .zIndex(4)
                     }
                 }
+                .transition(.identity)
+                .zIndex(0)
             }
 
             #if QLINK_DEV_CHANNEL
@@ -689,6 +692,7 @@ struct RemoteDesktopView: View {
             let effectiveForceRelay = allowPureRelay ? (forceRelayOverride ?? forceRelay) : false
             let effectiveRelayAssist = (relayAssistOverride ?? false) && !effectiveForceRelay
             sessionRelayBoost = effectiveRelayAssist
+            remoteStore.isExiting = false
             activeTargetId = targetId
             activeTargetName = title
             activeViewOnly = viewOnly
@@ -797,24 +801,30 @@ struct RemoteDesktopView: View {
                 await refreshDevices(silent: true)
             }
         }
-        // Phase 1: Close overlays & dismiss remote view smoothly while keeping last video frame visible (zero black flash!).
+        // Phase 1: Suppress connecting overlay & overlays, restore portrait upfront, and dissolve
+        // remote layer cleanly over solid Home screen (zero cross-fade ghosting / double-rotation flash!).
+        remoteStore.isExiting = true
         remoteStore.showKeyboard = false
         remoteStore.showDrawer = false
         remoteStore.controlNudgeBanner = nil
         sessionRelayBoost = false
         remoteStore.forceRelayBoost = false
         UIApplication.shared.isIdleTimerDisabled = false
-        withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+        bridge.audioEngine.stop()
+        if remoteStore.isLandscape {
+            remoteStore.isLandscape = false
+            QlinkOrientationManager.setLandscape(false)
+        }
+        withAnimation(.easeOut(duration: 0.15)) {
             activeTargetId = nil
         }
-        // Phase 2: Disconnect network & audio asynchronously off the UI transition frame.
-        bridge.disconnect()
-        bridge.audioEngine.stop()
-        // Phase 3: After scale-fade completes (260ms), flush display layer & unlock portrait cleanly.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) {
+        // Phase 2: Disconnect network & flush display layer right after the 150ms dissolve completes
+        // so the frozen last video frame never flashes black/disconnected mid-transition.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.17) {
+            guard activeTargetId == nil else { return }
+            bridge.disconnect()
             bridge.videoController.flush()
-            QlinkOrientationManager.setLandscape(false)
-            remoteStore.isLandscape = false
+            remoteStore.isExiting = false
         }
     }
 
@@ -3965,7 +3975,7 @@ private struct IOSProfileTab: View {
                                         Text("协议与隐私保护")
                                             .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(qTextPrimary)
-                                        Text("官方网站 qlinkapp.top · 联系 3347567186@qq.com")
+                                        Text("官方网站 qlinkapp.top · 轻连 Qlink 团队")
                                             .font(.caption)
                                             .foregroundStyle(qTextSecondary)
                                     }
@@ -3976,36 +3986,12 @@ private struct IOSProfileTab: View {
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 6)
                                         .background(qBrandBlueSoft, in: Capsule())
-                                    Button("隐私政策") { aboutLegalDoc = .privacy }
+                                    Button("隐私指引") { aboutLegalDoc = .privacy }
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(qBrandBlue)
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 6)
                                         .background(qBrandBlueSoft, in: Capsule())
-                                }
-
-                                Divider()
-
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("互联网信息服务 ICP 备案")
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(qTextPrimary)
-                                        Text(IOSLegalDocs.icpDisplayText)
-                                            .font(.caption)
-                                            .foregroundStyle(qTextSecondary)
-                                    }
-                                    Spacer()
-                                    Button("工信部查询") {
-                                        if let url = URL(string: "https://beian.miit.gov.cn/") {
-                                            UIApplication.shared.open(url)
-                                        }
-                                    }
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(qBrandBlue)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(qBrandBlueSoft, in: Capsule())
                                 }
                             }
                         }
@@ -4212,26 +4198,22 @@ private enum IOSLegalDocKind: String, Identifiable {
 }
 
 private enum IOSLegalDocs {
-    // 已通过省通管局备案审核（订单号 2030894898639）
-    static let icpNumber: String = "黔ICP备2026023958号-1"
-    static var icpDisplayText: String {
-        icpNumber.isEmpty ? "已通过省通管局备案审核（待填入正式备案号）" : icpNumber
-    }
-
     static let termsSections: [(String, String)] = [
-        ("一、协议主体与适用范围", "本协议是您与轻连 Qlink 运营主体（蔡兴伟，邮箱：3347567186@qq.com，官网：https://qlinkapp.top）之间就下载、注册、登录及使用轻连 Qlink 软件及相关云信令服务订立的有效协议。勾选同意或使用本服务即视为您接受本协议及《隐私保护政策》。"),
-        ("二、账号安全与设备密钥管理", "请使用有效邮箱注册并妥善保管账号密码、验证码、协助码及本地设备密钥。每台设备本地独立生成 Ed25519 非对称密钥对（私钥绝不上传），用于双向身份认证与防冒充校验。"),
-        ("三、服务内容与分布式基础设施", "本服务提供跨平台低延迟远程桌面音视频传输、键鼠触控输入、文件传输、远程 ConPTY 终端与端口转发。中国内地核心节点仅用于公网打洞（STUN）、账号数据境内安全存储与轻量信令桥接；复杂网络优先桥接 Cloudflare 边缘密文中继；安装包与更新通过 GitHub Releases 及边缘镜像分发。"),
-        ("四、合法授权红线与合规义务", "您承诺仅在本人拥有合法所有权或已获得设备合法使用人明确授权的设备上启用被控与发起远程控制。严禁用于未经授权的系统入侵、信息窃取、恶意程序传播或违反《网络安全法》《数据安全法》《个人信息保护法》的行为。"),
-        ("五、端到端加密与操作风险提示", "远程会话采用 TLS 1.3 + Ed25519 端到端加密，服务器不解密、不录制、不留存任何屏幕画面、音频或剪贴板明文。执行远程关机、重启、终端命令前请确认远端重要文件已保存。"),
-        ("六、开源声明、注销与争议管辖", "本软件核心代码遵循 MIT 开源协议。您可随时解绑设备或致信 3347567186@qq.com 申请彻底注销账号（15 个工作日内完成）。本协议适用中华人民共和国法律。"),
+        ("导言与重要提示", "欢迎使用轻连 Qlink 软件及服务。请在使用前仔细阅读本协议全部内容，重点关注合法授权边界、账号安全与免责提示。如您未满 18 周岁，请在法定监护人陪同下阅读。"),
+        ("一、协议范围与生效", "本协议是您与轻连 Qlink 团队（官方站点：https://qlinkapp.top）之间就下载、注册、登录及使用轻连 Qlink 软件及相关网络服务订立的协议。勾选同意或实际使用本服务，即视为您接受本协议及《轻连 Qlink 隐私保护指引》。"),
+        ("二、关于本服务", "本服务提供跨平台低延迟远程桌面音视频传输、键鼠触控与手柄输入、文件传输、远程终端与端口转发。连接遵循直连优先策略，复杂网络下可按需通过中继节点协助连通。"),
+        ("三、账号安全与设备密钥", "请妥善保管账号密码、验证码、协助码及本地设备密钥。每台设备在本地独立生成 Ed25519 非对称密钥对，私钥仅存本地且不上传服务器，用于双向身份核验。"),
+        ("四、合法授权与行为规范", "您承诺仅在本人合法拥有或已取得设备合法使用人明确同意的设备上启用被控与发起远程控制。严禁用于未经授权的系统入侵、信息窃取、恶意程序传播或违反国家法律法规的行为。"),
+        ("五、会话安全与风险提示", "远程会话采用端到端加密机制，服务器不解密、不录制、不留存任何屏幕画面、音频或剪贴板明文。执行远程关机、重启或终端命令前请确认远端重要文件已保存。"),
+        ("六、开源声明、注销与管辖", "本软件核心代码遵循 MIT 开源协议，禁止冒用官方名义分发篡改安装包。您可随时解绑设备或通过官网服务通道申请彻底注销账号（15 个工作日内完成）。本协议适用中华人民共和国法律。"),
     ]
 
     static let privacySections: [(String, String)] = [
-        ("一、信息收集最小化清单", "1. 账号鉴权：仅收集电子邮箱及单向加盐哈希后的密码摘要（不存明文密码）。\n2. 设备与打洞元数据：仅同步设备唯一 ID、Ed25519 公钥指纹、设备备注、系统基础参数及临时打洞候选地址（断开即从内存销毁）。\n3. 零画面留存承诺：屏幕视频、系统音频、麦克风语音、剪贴板、文件与终端内容均端到端加密直传或密文中转，服务器绝不留存明文。\n4. 诊断日志纯本地化：脱敏诊断日志仅存本地，绝不后台静默上传。"),
-        ("二、iOS 系统权限调用说明", "• 本地网络权限：用于局域网毫秒级直连发现与打洞。\n• 相机权限：仅点击扫码登录/连接时申请。\n• 麦克风权限：仅主动开启远程麦克风传声时申请。\n• 文件/照片访问：仅用于主动文件传输与导出诊断包。上述权限均按需申请且可随时在系统设置中关闭。"),
-        ("三、第三方基础设施（零广告追踪 SDK）", "• 阿里云（中国内地节点）：STUN 公网打洞、账号数据境内存储与信令桥接。\n• Cloudflare 边缘网络：无状态密文中继与更新分发加速，无法解密会话密文。\n• GitHub Releases：托管开源代码与各平台正式安装包。"),
-        ("四、存储安全、法定权利与联系我们", "账号数据存储于中国境内；iOS 本地令牌采用系统 Keychain 安全存储。依据《个人信息保护法》，您享有查询、更正、解绑、导出及彻底注销账号权利。隐私咨询或注销申请请联系：3347567186@qq.com（蔡兴伟），15 个工作日内办结。未满 18 周岁请在监护人同意与指导下使用。"),
+        ("隐私保护摘要", "轻连 Qlink 团队遵循合法、正当、必要和诚信原则，仅收集实现远程连接与账号服务所必需的最少信息，不接入任何第三方商业广告或行为画像 SDK。"),
+        ("一、我们收集和使用的信息", "1. 账号鉴权：仅收集电子邮箱及单向加盐哈希后的密码摘要（不存明文密码）。\n2. 设备与连接协商：仅处理设备唯一标识、Ed25519 公钥指纹、设备备注、系统基础参数及临时网络候选地址（协商结束后即从内存清除）。\n3. 会话内容零留存：屏幕视频、系统音频、麦克风语音、剪贴板、文件与终端数据均端到端加密传输，服务器不留存明文。\n4. 本地诊断日志：脱敏诊断日志仅存本机，绝不后台静默上传。"),
+        ("二、iOS 系统权限调用说明", "• 本地网络权限：用于局域网设备发现与低延迟直连。\n• 相机权限：仅点击扫码登录或快捷连接时按需申请。\n• 麦克风权限：仅主动开启远程语音时按需申请。\n• 文件与照片访问：仅用于主动文件传输与导出本地诊断包。上述权限均可随时在系统设置中关闭。"),
+        ("三、信息存储、安全与基础设施", "账号基础数据依法存储于中国境内服务器，iOS 本地凭证采用系统 Keychain 安全存储。必要云基础设施仅提供打洞协商、轻量信令、受限网络无状态密文中继与安装包分发，不接触会话明文。"),
+        ("四、您的权利与未成年人保护", "依据《个人信息保护法》，您享有查询、更正、解绑设备、撤回权限及彻底注销账号的权利。如需注销账号或隐私咨询，可通过官网（https://qlinkapp.top）服务通道联系我们，我们将在 15 个工作日内办结。未满 18 周岁请在监护人同意与指导下使用。"),
     ]
 }
 
@@ -4250,7 +4232,7 @@ private struct IOSLegalDocumentSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("生效日期：2026 年 12 月 9 日 · 运营主体：蔡兴伟（轻连 Qlink）")
+                    Text("更新日期：2026 年 12 月 9 日 · 轻连 Qlink 团队")
                         .font(.caption)
                         .foregroundStyle(qTextSecondary)
                     ForEach(current == .terms ? IOSLegalDocs.termsSections : IOSLegalDocs.privacySections, id: \.0) { item in
@@ -4271,11 +4253,11 @@ private struct IOSLegalDocumentSheet: View {
                 .padding(16)
             }
             .background(qBgCanvas.ignoresSafeArea())
-            .navigationTitle(current == .terms ? "轻连 Qlink 用户服务协议" : "轻连 Qlink 隐私保护政策")
+            .navigationTitle(current == .terms ? "轻连 Qlink 软件许可及服务协议" : "轻连 Qlink 隐私保护指引")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button(current == .terms ? "查看隐私政策" : "查看用户协议") {
+                    Button(current == .terms ? "查看隐私指引" : "查看用户协议") {
                         current = current == .terms ? .privacy : .terms
                     }
                     .font(.footnote)

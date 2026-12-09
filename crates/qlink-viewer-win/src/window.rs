@@ -135,12 +135,14 @@ pub struct ViewerUiState {
     pub fps: f64,
     pub mbps: f64,
     pub rtt_ms: f64,
+    #[allow(dead_code)]
     pub frame_delay_ms: f64,
     pub loss_pct: f64,
     pub res_w: u32,
     pub res_h: u32,
     pub fec_frames: u64,
     pub bytes_rx_total: u64,
+    #[allow(dead_code)]
     pub elapsed_secs: u64,
     pub host_encoder: String,
     pub host_encoder_hw: bool,
@@ -407,12 +409,14 @@ mod win_impl {
         ConnectingExit,
         FabToggle,
         RailToggleDrawer,
+        #[allow(dead_code)]
         RailHide,
         TopbarTogglePin,
         TopbarHoverHandle,
         TopbarOpenQuality,
         TopbarOpenNetwork,
         SelectDisplay(u32),
+        #[allow(dead_code)]
         HudToggleCompact,
         NudgeDisconnect,
         NudgeDismiss,
@@ -554,6 +558,7 @@ mod win_impl {
         }
     }
 
+    #[allow(dead_code)]
     fn format_duration(secs: u64) -> String {
         format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
     }
@@ -567,6 +572,8 @@ mod win_impl {
         topbar_anim: f32,
         /// Smooth 120Hz hover-reveal grace timestamp when unpinned.
         topbar_hover_until: Instant,
+        /// Dwell timestamp for centered top-edge hover reveal (prevents browser-tab misfires).
+        topbar_dwell_since: Option<Instant>,
         page: DrawerPage,
         /// Legacy field kept for compatibility with shortcut hooks.
         rail_anim: f32,
@@ -666,6 +673,7 @@ mod win_impl {
         1.0 - u * u * u * u * u
     }
 
+    #[allow(dead_code)]
     #[inline]
     fn ease_out_cubic(t: f32) -> f32 {
         ease_out_quint(t)
@@ -679,6 +687,7 @@ mod win_impl {
                 topbar_pinned: true,
                 topbar_anim: 1.0,
                 topbar_hover_until: Instant::now() - Duration::from_secs(1),
+                topbar_dwell_since: None,
                 page: DrawerPage::Main,
                 rail_anim: 1.0,
                 sidebar_anim: 0.0,
@@ -5095,6 +5104,7 @@ mod win_impl {
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                     let mut rc = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rc);
+                    let cw = (rc.right - rc.left).max(1) as f32;
                     let ch = (rc.bottom - rc.top).max(1) as f32;
 
                     let mut handled_by_ui = false;
@@ -5114,13 +5124,31 @@ mod win_impl {
                         ov.mouse_y = y;
                         ov.mouse_in_client = true;
 
-                        // Auto-reveal unpinned UU-style Top Bar when cursor approaches top edge or hovers bar!
-                        if !ov.topbar_pinned && (y <= 14.0 || pt_in_d2d(ov.topbar_rect, x, y)) {
-                            let was_hidden = Instant::now() >= ov.topbar_hover_until;
-                            ov.topbar_hover_until = Instant::now() + Duration::from_millis(1600);
-                            if was_hidden {
-                                ov.last_anim_tick = Instant::now();
-                                need_repaint = true;
+                        // Auto-reveal unpinned UU-style Top Bar only on centered 360px x 6px dwell (>=120ms)
+                        // or while hovering expanded bar (+14px vertical hysteresis), avoiding browser-tab misfires!
+                        if !ov.topbar_pinned {
+                            let now = Instant::now();
+                            let bar_visible = now < ov.topbar_hover_until || ov.topbar_anim > 0.15;
+                            let in_center_trigger = y <= 6.0 && (x - cw * 0.5).abs() <= 180.0;
+                            let in_bar_hysteresis = bar_visible
+                                && x >= ov.topbar_rect.left - 10.0
+                                && x <= ov.topbar_rect.right + 10.0
+                                && y <= ov.topbar_rect.bottom + 14.0;
+                            if in_bar_hysteresis {
+                                ov.topbar_dwell_since = None;
+                                ov.topbar_hover_until = now + Duration::from_millis(350);
+                            } else if in_center_trigger {
+                                let since = *ov.topbar_dwell_since.get_or_insert(now);
+                                if now.saturating_duration_since(since) >= Duration::from_millis(120) {
+                                    let was_hidden = now >= ov.topbar_hover_until;
+                                    ov.topbar_hover_until = now + Duration::from_millis(1200);
+                                    if was_hidden {
+                                        ov.last_anim_tick = now;
+                                        need_repaint = true;
+                                    }
+                                }
+                            } else {
+                                ov.topbar_dwell_since = None;
                             }
                         }
                         if ov.fab_dragging {

@@ -198,18 +198,19 @@ impl OperatingPointSelector {
             QualityIntentMode::PowerSave => (18, 38),
             QualityIntentMode::Auto => {
                 // Strongly differentiate HD (12M), UHD (22M), Original (35M), and 4K Ultra (55M+)
-                // QP ceilings/floors so dark-scene banding & macroblocking vanish on high tiers!
+                // minQP floors for crisp dark scenes & text, while keeping maxQP ceilings generous
+                // enough (28..38) that fast 3D games / 4K video pans never emit 400KB+ VBV explosions!
                 let is_hevc_or_av1 = matches!(codec, VideoCodec::H265 | VideoCodec::Av1);
                 if bitrate_kbps >= 45_000 {
-                    (4, 18)
+                    (4, 28)
                 } else if bitrate_kbps >= 30_000 {
-                    (6, 22)
+                    (6, 31)
                 } else if bitrate_kbps >= 18_000 {
-                    (9, 26)
+                    (9, 34)
                 } else if bitrate_kbps >= 8_000 {
-                    (if is_hevc_or_av1 { 12 } else { 13 }, 32)
+                    (if is_hevc_or_av1 { 12 } else { 13 }, 38)
                 } else {
-                    (16, if low_br { 40 } else { 36 })
+                    (16, if low_br { 42 } else { 38 })
                 }
             }
         }

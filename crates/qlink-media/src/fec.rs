@@ -28,7 +28,9 @@ const KEYFRAME_EXPIRE: Duration = Duration::from_millis(320);
 /// never triggers false frame drops or spurious IDR storms, while bounding tail-loss stalls.
 const REORDER_GRACE: Duration = Duration::from_millis(12);
 /// Maximum number of completed newer P-frames held behind a stalled P-frame before fast-fail.
-const MAX_DEFERRED_P_FRAMES: usize = 6;
+/// Max deferred P-frames held behind an in-flight older P-frame (14 frames covers ~230ms @ 60fps
+/// or ~100ms @ 144fps so brief WAN/Wi-Fi NACK rescues never flush into false 1-2 FPS IDR storms!).
+const MAX_DEFERRED_P_FRAMES: usize = 14;
 /// Maximum number of completed newer P-frames preserved behind an in-flight recovering keyframe
 /// (covers a full 150-200ms WAN/5G NACK RTT at 60fps without evicting `KF + 1` and breaking the GOP).
 const MAX_DEFERRED_BEHIND_KEYFRAME: usize = 20;

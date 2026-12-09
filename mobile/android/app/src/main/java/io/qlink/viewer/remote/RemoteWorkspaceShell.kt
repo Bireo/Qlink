@@ -915,27 +915,30 @@ fun RemoteWorkspaceShell(
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(34.dp)
+                                    .height(44.dp)
                                     .pointerInput(drawerCanExpand, drawerExpanded, portraitStageHeightPx) {
-                                        val expandThreshPx = with(density) { 36.dp.toPx() }
-                                        val collapseThreshPx = with(density) { 44.dp.toPx() }
-                                        val dismissThreshPx = with(density) { 38.dp.toPx() }
+                                        val expandThreshPx = with(density) { 28.dp.toPx() }
+                                        val collapseThreshPx = with(density) { 34.dp.toPx() }
+                                        val dismissThreshPx = with(density) { 30.dp.toPx() }
+                                        val flingVelPx = with(density) { 10.dp.toPx() }
                                         val maxDragPx = with(density) { 260.dp.toPx() }
+                                        var lastStepPx = 0f
                                         detectVerticalDragGestures(
                                             onDragStart = {
                                                 drawerDragging = true
                                                 drawerDragDeltaPx = 0f
+                                                lastStepPx = 0f
                                             },
                                             onDragEnd = {
                                                 val delta = drawerDragDeltaPx
                                                 val currentH = portraitStageHeightPx.coerceAtLeast(1).toFloat()
                                                 val endFrac = (baseFrac - delta / currentH)
                                                 when {
-                                                    drawerCanExpand && (delta < -expandThreshPx || endFrac > 0.50f) -> {
+                                                    drawerCanExpand && (delta < -expandThreshPx || lastStepPx < -flingVelPx || endFrac > 0.48f) -> {
                                                         drawerExpanded = true
                                                         triggerClickVibration(context, controller.keyClickHaptic)
                                                     }
-                                                    delta > collapseThreshPx || (!drawerExpanded && delta > dismissThreshPx) -> {
+                                                    delta > collapseThreshPx || lastStepPx > flingVelPx || (!drawerExpanded && delta > dismissThreshPx) -> {
                                                         if (drawerExpanded) {
                                                             drawerExpanded = false
                                                             triggerClickVibration(context, controller.keyClickHaptic)
@@ -947,12 +950,15 @@ fun RemoteWorkspaceShell(
                                                 }
                                                 drawerDragging = false
                                                 drawerDragDeltaPx = 0f
+                                                lastStepPx = 0f
                                             },
                                             onDragCancel = {
                                                 drawerDragging = false
                                                 drawerDragDeltaPx = 0f
+                                                lastStepPx = 0f
                                             },
                                         ) { _, dragAmount ->
+                                            lastStepPx = dragAmount
                                             drawerDragDeltaPx = (drawerDragDeltaPx + dragAmount).coerceIn(-maxDragPx, maxDragPx)
                                         }
                                     }
@@ -1421,8 +1427,19 @@ private fun RemoteVideoTouchStage(
         val unzoomedX = (pt.x - bw * 0.5f - curPan.x) / z + bw * 0.5f
         val unzoomedY = (pt.y - bh * 0.5f - (curPan.y + curKeyboardPanY)) / z + bh * 0.5f
         val rect = computeFittedVideoRect(localSize, curAspect)
-        val nx = ((unzoomedX - rect[0]) / rect[2]).coerceIn(0f, 1f)
-        val ny = ((unzoomedY - rect[1]) / rect[3]).coerceIn(0f, 1f)
+        val edgeSnapPx = with(density) { 16.dp.toPx() } / z
+        val relX = unzoomedX - rect[0]
+        val relY = unzoomedY - rect[1]
+        val nx = when {
+            relX <= edgeSnapPx -> 0f
+            relX >= rect[2] - edgeSnapPx -> 1f
+            else -> (relX / rect[2]).coerceIn(0f, 1f)
+        }
+        val ny = when {
+            relY <= edgeSnapPx -> 0f
+            relY >= rect[3] - edgeSnapPx -> 1f
+            else -> (relY / rect[3]).coerceIn(0f, 1f)
+        }
         return nx to ny
     }
 
@@ -1490,12 +1507,12 @@ private fun RemoteVideoTouchStage(
                 controller.tabletTouchMode,
                 controller.fullscreenWindowGuideActive,
             ) {
-                val tapSlopPx = with(density) { 10.dp.toPx() }
-                val longPressSlopPx = with(density) { 10.dp.toPx() }
-                val twoFingerSlopPx = with(density) { 16.dp.toPx() }
-                val twoFingerScrollDeadzonePx = with(density) { 10.dp.toPx() }
-                val scrollStepPx = with(density) { 8.dp.toPx() }
-                val doubleTapDragSlopPx = with(density) { 8.dp.toPx() }
+                val tapSlopPx = with(density) { 8.dp.toPx() }
+                val longPressSlopPx = with(density) { 8.dp.toPx() }
+                val twoFingerSlopPx = with(density) { 14.dp.toPx() }
+                val twoFingerScrollDeadzonePx = with(density) { 5.dp.toPx() }
+                val scrollStepPx = with(density) { 4.dp.toPx() }
+                val doubleTapDragSlopPx = with(density) { 6.dp.toPx() }
                 var lastTapUpMs = 0L
                 var scrollInertiaJob: Job? = null
                 awaitEachGesture {
@@ -1510,6 +1527,8 @@ private fun RemoteVideoTouchStage(
                     var multiTouch = false
                     var maxTouchCount = 1
                     var twoFingerMovedPx = 0f
+                    var twoFingerZoomAccum = 1f
+                    var twoFingerMode = 0 // 0=undecided, 1=pinch, 2=scrollOrPan
                     var twoFingerScrollUnlocked = false
                     var scrollAccumX = 0f
                     var scrollAccumY = 0f
@@ -1524,7 +1543,7 @@ private fun RemoteVideoTouchStage(
                     // virtual mouse mode free from accidental swipe-after-tap selection.
                     val isPotentialDoubleTapDrag = controller.inputMode == ControlInputMode.TOUCH &&
                         !controller.tabletTouchMode &&
-                        (downTime - lastTapUpMs) < 280L
+                        (downTime - lastTapUpMs) < 260L
 
                     if (!controller.viewOnly && controller.inputMode == ControlInputMode.TOUCH) {
                         val (nx, ny) = mapTouchToDesktop(downPos)
@@ -1538,11 +1557,11 @@ private fun RemoteVideoTouchStage(
                         }
                     }
 
-                    // 310ms crisp long-press activates Left-Button Drag Selection with 10dp thumb jitter tolerance.
+                    // 240ms crisp long-press activates Left-Button Drag Selection with 8dp thumb jitter tolerance.
                     var longPressJob: Job? = null
                     if (!controller.viewOnly && !(controller.inputMode == ControlInputMode.TOUCH && controller.tabletTouchMode)) {
                         longPressJob = scope.launch {
-                            delay(310L)
+                            delay(240L)
                             if (!multiTouch && !dragButtonHeld && movedTotalPx < longPressSlopPx) {
                                 longPressFired = true
                                 dragButtonHeld = true
@@ -1573,8 +1592,16 @@ private fun RemoteVideoTouchStage(
                                 val panChange = event.calculatePan()
                                 val centroid = event.calculateCentroid(useCurrent = true)
                                 twoFingerMovedPx += hypot(panChange.x, panChange.y)
+                                twoFingerZoomAccum *= zoomChange
+                                if (twoFingerMode == 0) {
+                                    if (controller.pinchZoomEnabled && abs(twoFingerZoomAccum - 1f) >= 0.045f) {
+                                        twoFingerMode = 1
+                                    } else if (twoFingerMovedPx >= twoFingerScrollDeadzonePx) {
+                                        twoFingerMode = 2
+                                    }
+                                }
 
-                                if (controller.pinchZoomEnabled && abs(zoomChange - 1f) > 0.008f) {
+                                if (controller.pinchZoomEnabled && twoFingerMode == 1) {
                                     val rawZ = (curZoom * zoomChange).coerceIn(1f, 5f)
                                     val clampedZ = if (rawZ < 1.03f) 1f else rawZ
                                     val nextPan = if (clampedZ <= 1f) {
@@ -1592,36 +1619,32 @@ private fun RemoteVideoTouchStage(
                                         clampPanOffset(focused, clampedZ)
                                     }
                                     onZoomPanChanged(clampedZ, nextPan)
-                                } else if (controller.pinchZoomEnabled && curZoom > 1.02f) {
+                                } else if (controller.pinchZoomEnabled && curZoom > 1.02f && twoFingerMode == 2) {
                                     val nextPan = clampPanOffset(curPan + panChange, curZoom)
                                     onZoomPanChanged(curZoom, nextPan)
-                                } else if (!controller.viewOnly) {
-                                    if (!twoFingerScrollUnlocked && twoFingerMovedPx >= twoFingerScrollDeadzonePx) {
-                                        twoFingerScrollUnlocked = true
+                                } else if (!controller.viewOnly && twoFingerMode == 2) {
+                                    twoFingerScrollUnlocked = true
+                                    val nowMs = System.currentTimeMillis()
+                                    val dtS = ((nowMs - lastScrollTsMs).coerceIn(4L, 60L)) / 1000f
+                                    lastScrollTsMs = nowMs
+                                    scrollVelX = scrollVelX * 0.45f + (panChange.x / dtS) * 0.55f
+                                    scrollVelY = scrollVelY * 0.45f + (panChange.y / dtS) * 0.55f
+                                    scrollAccumX += panChange.x
+                                    scrollAccumY += panChange.y
+                                    var wx = 0
+                                    var wy = 0
+                                    if (abs(scrollAccumY) >= scrollStepPx) {
+                                        val ticks = (scrollAccumY / scrollStepPx).toInt()
+                                        wy = ticks * 20
+                                        scrollAccumY -= ticks * scrollStepPx
                                     }
-                                    if (twoFingerScrollUnlocked) {
-                                        val nowMs = System.currentTimeMillis()
-                                        val dtS = ((nowMs - lastScrollTsMs).coerceIn(4L, 60L)) / 1000f
-                                        lastScrollTsMs = nowMs
-                                        scrollVelX = scrollVelX * 0.45f + (panChange.x / dtS) * 0.55f
-                                        scrollVelY = scrollVelY * 0.45f + (panChange.y / dtS) * 0.55f
-                                        scrollAccumX += panChange.x
-                                        scrollAccumY += panChange.y
-                                        var wx = 0
-                                        var wy = 0
-                                        if (abs(scrollAccumY) >= scrollStepPx) {
-                                            val ticks = (scrollAccumY / scrollStepPx).toInt()
-                                            wy = ticks * 40
-                                            scrollAccumY -= ticks * scrollStepPx
-                                        }
-                                        if (abs(scrollAccumX) >= scrollStepPx) {
-                                            val ticks = (scrollAccumX / scrollStepPx).toInt()
-                                            wx = -ticks * 40
-                                            scrollAccumX -= ticks * scrollStepPx
-                                        }
-                                        if (wx != 0 || wy != 0) {
-                                            controller.nativeClient.sendMouseWheel(wx, wy)
-                                        }
+                                    if (abs(scrollAccumX) >= scrollStepPx) {
+                                        val ticks = (scrollAccumX / scrollStepPx).toInt()
+                                        wx = -ticks * 20
+                                        scrollAccumX -= ticks * scrollStepPx
+                                    }
+                                    if (wx != 0 || wy != 0) {
+                                        controller.nativeClient.sendMouseWheel(wx, wy)
                                     }
                                 }
                                 active.forEach { it.consume() }
@@ -1700,32 +1723,32 @@ private fun RemoteVideoTouchStage(
                                 delay(20L)
                                 controller.nativeClient.sendMouseButton(2, false)
                             }
-                        } else if (multiTouch && twoFingerScrollUnlocked && !controller.viewOnly && (!controller.pinchZoomEnabled || curZoom <= 1.02f)) {
-                            // 60fps inertial scroll decay on release (trackpad feel)
+                        } else if (multiTouch && twoFingerScrollUnlocked && twoFingerMode == 2 && !controller.viewOnly && (!controller.pinchZoomEnabled || curZoom <= 1.02f)) {
+                            // 60fps inertial scroll decay on release (finer trackpad feel)
                             var vx = scrollVelX * 0.016f
                             var vy = scrollVelY * 0.016f
-                            val minStartPx = with(density) { 2.8.dp.toPx() }
+                            val minStartPx = with(density) { 1.8.dp.toPx() }
                             if (hypot(vx, vy) >= minStartPx) {
                                 scrollInertiaJob = scope.launch {
                                     var accX = 0f
                                     var accY = 0f
-                                    repeat(48) {
+                                    repeat(54) {
                                         delay(16L)
-                                        vx *= 0.88f
-                                        vy *= 0.88f
-                                        if (hypot(vx, vy) < 0.7f) return@launch
+                                        vx *= 0.90f
+                                        vy *= 0.90f
+                                        if (hypot(vx, vy) < 0.55f) return@launch
                                         accX += vx
                                         accY += vy
                                         var wx = 0
                                         var wy = 0
                                         if (abs(accY) >= scrollStepPx) {
                                             val ticks = (accY / scrollStepPx).toInt()
-                                            wy = ticks * 40
+                                            wy = ticks * 20
                                             accY -= ticks * scrollStepPx
                                         }
                                         if (abs(accX) >= scrollStepPx) {
                                             val ticks = (accX / scrollStepPx).toInt()
-                                            wx = -ticks * 40
+                                            wx = -ticks * 20
                                             accX -= ticks * scrollStepPx
                                         }
                                         if (wx != 0 || wy != 0) {
@@ -2082,7 +2105,8 @@ private fun RemoteVideoTouchStage(
         }
 
         // Req 2 & Issue 6: Pure-Black Connecting Screen with concise Chinese status & instant reconnect button
-        if (!isConnected || !hasFirstVideoFrame) {
+        // Never flash connecting overlay during exit dissolve!
+        if (!controller.isExiting && (!isConnected || !hasFirstVideoFrame)) {
             val isDisconnectedOrFailed = !isConnected && (statusText.contains("断开") || statusText.contains("失败") || statusText.contains("超时") || statusText.contains("不在线"))
             BlackConnectingOverlay(
                 statusText = when {

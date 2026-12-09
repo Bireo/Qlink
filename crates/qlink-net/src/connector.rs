@@ -142,10 +142,10 @@ pub enum RouteKind {
 impl RouteKind {
     pub fn label(self) -> &'static str {
         match self {
-            Self::LanDirect => "LAN直连 (免费)",
-            Self::Ipv6Direct => "IPv6直连 (免费)",
-            Self::Ipv4P2p => "IPv4 P2P打洞 (免费)",
-            Self::RelayBackup => "纯中转 (Relay)",
+            Self::LanDirect => "局域网直连",
+            Self::Ipv6Direct => "IPv6 直连",
+            Self::Ipv4P2p => "P2P 直连",
+            Self::RelayBackup => "中转通道",
         }
     }
 
@@ -2498,7 +2498,7 @@ mod tests {
         .expect("relay_assist must fall back cleanly to pure Relay when P2P is impossible");
         assert_eq!(won.route, RouteKind::RelayBackup);
         assert!(won.route.is_relay());
-        assert_eq!(won.route.label(), "纯中转 (Relay)");
+        assert_eq!(won.route.label(), "中转通道");
         drop(silent_peer);
     }
 

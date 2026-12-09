@@ -707,7 +707,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   className="login-legal-link"
                   onClick={() => setLegalDoc(legalDoc === "terms" ? "privacy" : "terms")}
                 >
-                  切换查看{legalDoc === "terms" ? "《隐私保护政策》" : "《用户服务协议》"}
+                  切换查看{legalDoc === "terms" ? "《隐私保护指引》" : "《软件许可及服务协议》"}
                 </button>
                 <button
                   type="button"

@@ -1564,12 +1564,14 @@ async fn accept_peer_session(
     }
     mux_handle.set_logical_peer_alias(actual_remote, initial_physical, armed_relay);
 
+    // Host stays dormant at 0 bps unless Viewer explicitly opts into BGP Assist and sends a hint.
     let bgp_assist = BgpAssistChannel::from_quic_connection(
         &conn,
         &req.session_id,
         false,
         mux_handle.clone(),
         won.route == RouteKind::LanDirect,
+        true,
     );
 
     // Phase 2.1: Dedicated persistent OS Micro-Pacer thread + 120ms/320ms RetransmitRing + NACK preemption.

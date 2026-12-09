@@ -21,7 +21,7 @@ pub const MAX_CONCURRENT_VIEWERS: usize = 4;
 pub const CAPTURE_GRACE_PERIOD: Duration = Duration::from_secs(10);
 #[cfg(test)]
 pub const RENDITION_GRACE_PERIOD: Duration = Duration::from_secs(5);
-const SUBSCRIBER_QUEUE_CAP: usize = 4;
+const SUBSCRIBER_QUEUE_CAP: usize = 12;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ActiveStreamState {
@@ -50,6 +50,9 @@ pub struct VideoProducerControl {
     pub max_encode_h: Arc<AtomicU32>,
     pub peer_max_w: Arc<AtomicU32>,
     pub peer_max_h: Arc<AtomicU32>,
+    /// True when the active controller is a mobile client (`android`/`ios`), so manual UHD/Original
+    /// unlocks crisp 2K (2560x1440) without forcing 4K beyond the phone's hardware decoder budget.
+    pub peer_is_mobile: Arc<AtomicBool>,
     pub auto_quality: Arc<AtomicBool>,
     pub manual_tier_kbps: Arc<AtomicU32>,
     pub link_clean: Arc<AtomicBool>,
@@ -108,6 +111,7 @@ impl VideoProducerControl {
             max_encode_h: Arc::new(AtomicU32::new(max_h)),
             peer_max_w: Arc::new(AtomicU32::new(0)),
             peer_max_h: Arc::new(AtomicU32::new(0)),
+            peer_is_mobile: Arc::new(AtomicBool::new(false)),
             auto_quality: Arc::new(AtomicBool::new(auto_quality)),
             manual_tier_kbps: Arc::new(AtomicU32::new(if auto_quality { 0 } else { init_bitrate_kbps })),
             link_clean: Arc::new(AtomicBool::new(true)),
@@ -566,15 +570,19 @@ impl CaptureRegistry {
             .store(frame.data.len(), Ordering::Relaxed);
         self.total_encoded_bytes
             .fetch_add(frame.data.len() as u64, Ordering::Relaxed);
-        let senders: Vec<SubscriberSender> = {
+        let (senders, producer_idr): (Vec<SubscriberSender>, Option<Arc<AtomicBool>>) = {
             let g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
             let Some(rend) = g.get(&display_index).and_then(|d| d.renditions.get(&tier)) else {
                 return (0, 0);
             };
-            rend.subscribers.values().cloned().collect()
+            (
+                rend.subscribers.values().cloned().collect(),
+                rend.producer.as_ref().map(|p| p.force_idr.clone()),
+            )
         };
         let mut delivered = 0usize;
         let mut dropped = 0usize;
+        let mut any_needs_idr = false;
         for sub in senders {
             // Invariant I5: never deliver a P-frame before the subscriber receives its first IDR.
             if sub.needs_idr.load(Ordering::Acquire) {
@@ -588,9 +596,18 @@ impl CaptureRegistry {
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     sub.dropped_frames.fetch_add(1, Ordering::Relaxed);
                     sub.needs_idr.store(true, Ordering::Release);
+                    any_needs_idr = true;
                     dropped += 1;
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
+        }
+        // CRITICAL: Wake producer to emit a recovery IDR immediately whenever a subscriber's
+        // bounded queue overflows — prevents the 850ms-1200ms 0-FPS blackout deadlock under
+        // high-motion video/gaming bursts where NVENC uses NV_ENC_INFINITE_GOPLENGTH!
+        if any_needs_idr {
+            if let Some(idr) = producer_idr {
+                idr.store(true, Ordering::Release);
             }
         }
         (delivered, dropped)

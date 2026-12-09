@@ -20,8 +20,9 @@ pub const PFRAME_RETRANSMIT_TTL: Duration = Duration::from_millis(120);
 pub const KEYFRAME_RETRANSMIT_TTL: Duration = Duration::from_millis(320);
 /// Hard memory cap for the sender retransmit ring (4 MiB).
 pub const DEFAULT_RING_MAX_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum queued regular video shards before dropping stale tail shards to prevent sender bloat.
-const MAX_PACED_QUEUE_SHARDS: usize = 512;
+/// Maximum queued regular video shards before dropping stale tail shards (1536 shards ~= 1.7 MiB,
+/// preventing 4K/Original IDRs + back-to-back motion P-frames from tripping overflow IDR storms!).
+const MAX_PACED_QUEUE_SHARDS: usize = 1536;
 /// Minimum per-shard retransmission cooldown to prevent duplicate NACK amplification.
 const SHARD_NACK_COOLDOWN: Duration = Duration::from_millis(12);
 
@@ -277,7 +278,9 @@ impl MicroPacer {
                 raw_ms.clamp(4.0, 95.0)
             }
         } else {
-            raw_ms.clamp(1.0, 5.0)
+            // Allow up to 11ms P-frame dispersion so heavy 35-55 Mbps video/game frames pace smoothly
+            // across the frame interval instead of bursting 3x wire rate into Wi-Fi/4G/router FIFOs!
+            raw_ms.clamp(1.0, 11.0)
         };
         Duration::from_secs_f64(clamped_ms / 1000.0)
     }
@@ -840,9 +843,10 @@ mod tests {
     #[test]
     fn pframe_overflow_behind_protected_keyframe_never_exceeds_queue_cap() {
         let pacer = MicroPacer::new(Arc::new(|_| {}));
-        // Enqueue two large keyframes at slow wire speed so paced_queue stays full with protected keyframes.
-        let kf1: Vec<Bytes> = (0..300u16).map(|i| Bytes::from(vec![(i & 0xFF) as u8; 1100])).collect();
-        let kf2: Vec<Bytes> = (0..220u16).map(|i| Bytes::from(vec![(i & 0xFF) as u8; 1100])).collect();
+        // Enqueue two large keyframes at slow wire speed so paced_queue stays saturated with protected keyframes.
+        let half = (MAX_PACED_QUEUE_SHARDS / 2) + 64;
+        let kf1: Vec<Bytes> = (0..half).map(|i| Bytes::from(vec![(i & 0xFF) as u8; 1100])).collect();
+        let kf2: Vec<Bytes> = (0..half).map(|i| Bytes::from(vec![(i & 0xFF) as u8; 1100])).collect();
         pacer.enqueue_frame(1, true, kf1, 2_000, 120.0, false);
         pacer.enqueue_frame(2, true, kf2, 2_000, 120.0, false);
         // Flood incoming P-frames while protected keyframes occupy the head of the queue.

@@ -426,6 +426,11 @@ impl GpuConverter {
             if let Ok(mt) = device.cast::<ID3D11Multithread>() {
                 let _ = mt.SetMultithreadProtected(true);
             }
+            // Elevate WDDM GPU scheduling priority (max = 7, matching OBS/Sunshine/Parsec) so
+            // 99%-GPU 3D games & hardware video players NEVER starve DXGI capture + NV12 + NVENC!
+            if let Ok(dxgi_dev) = device.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>() {
+                let _ = dxgi_dev.SetGPUThreadPriority(7);
+            }
             let context = device.GetImmediateContext()?;
             let vd: ID3D11VideoDevice = device.cast()?;
             let video: ID3D11VideoContext = context.cast()?;

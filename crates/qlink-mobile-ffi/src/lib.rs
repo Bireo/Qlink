@@ -725,9 +725,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     }
                 }
             };
-            // P4 Smart Assist on mobile: always enable fast warm-start + background P2P promotion
-            // unless `--force-relay` is explicitly forced (0 Aliyun bytes on Wi-Fi/Cone direct).
-            let effective_relay_assist = !force_relay && (relay_assist || allow_pure_relay);
+            // User's explicit "中转优化辅助" toggle controls persistent `0x06` BGP Assist only;
+            // silent fast connect warm-start on hard NAT runs automatically inside ViewerSession.
+            let effective_relay_assist = relay_assist && !force_relay;
             let session = ViewerSession::connect_with_policy(
                 &identity,
                 ViewerConnectOptions {
@@ -780,12 +780,8 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 };
                 coord.set_route(b_route);
             }
-            let connected_route_label = if effective_relay_assist && !route.is_relay() {
-                format!("{} (中转辅助)", route.label())
-            } else {
-                route.label().to_string()
-            };
-            last_route_label = route.label();
+            let connected_route_label = session.current_route_label();
+            last_route_label = session.current_route_live().label();
             let host_ip_str = session.conn.remote_address().ip().to_string();
             let client_ip_str = session
                 .conn
@@ -1408,15 +1404,11 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 "present_p99_ms": lat.present_p99_ms,
                                 "bytes_rx_total": total_rx_bytes,
                                 "connected_secs": connected_at.elapsed().as_secs(),
-                                "route_code": route_code(route),
-                                "route": if effective_relay_assist && !route.is_relay() {
-                                    format!("{} (中转辅助)", route.label())
-                                } else {
-                                    route.label().to_string()
-                                },
+                                "route_code": route_code(session.current_route_live()),
+                                "route": session.current_route_label(),
                                 "path_epoch": session.path_epoch(),
-                                "is_relay_only": route.is_relay(),
-                                "relay_assisted_p2p": effective_relay_assist && !route.is_relay(),
+                                "is_relay_only": session.current_route_live().is_relay(),
+                                "relay_assisted_p2p": session.is_bgp_assist_active(),
                                 "host_ip": host_ip_str,
                                 "client_ip": client_ip_str,
                                 "codec": last_codec_name,

@@ -236,7 +236,7 @@ fn build_verdict(
 ) -> (String, Vec<String>) {
     let mut recs = Vec::new();
     let mut verdict: String = match nat {
-        NatType::OpenInternet => "极佳 — 公网 IPv4 直连，几乎 100% 免费 P2P 满速".into(),
+        NatType::OpenInternet => "极佳 — 公网 IPv4 直连，几乎 100% P2P 满速".into(),
         NatType::Cone if has_v6 || has_upnp => {
             "极佳 — 锥型 NAT + IPv6/UPnP 双重加持，跨网 P2P 直连成功率极高".into()
         }
@@ -250,7 +250,7 @@ fn build_verdict(
             "良好 — 顺序对称 NAT，已启用步长预测 + 96 端口生日攻击，对端非对称 NAT 时高概率直连".into()
         }
         NatType::Symmetric { stride: None } if has_v6 => {
-            "良好 — IPv4 为随机对称 NAT，将优先走免费公网 IPv6 直连，次选生日攻击打洞".into()
+            "良好 — IPv4 为随机对称 NAT，将优先走公网 IPv6 直连，次选生日攻击打洞".into()
         }
         NatType::Symmetric { stride: None } => {
             "一般 — 随机对称 NAT 且无公网 IPv6；已启用生日攻击打洞，若双端均对称 NAT 将回落中转".into()
@@ -266,7 +266,7 @@ fn build_verdict(
         if !has_v6 {
             recs.push("热点无 IPv6：已自动启用「CGNAT 激进打洞（90ms 步长预测 + 220ms 生日攻击）」+ 6% FEC 底限 + 小突发平滑发包；若仍走中转，请尽量让对端使用 IPv6/宽带，或部署国内 UDP 中转".into());
         } else {
-            recs.push("热点已有 IPv6：将优先走免费 IPv6 直连；已自动启用 6% FEC 底限与小突发平滑发包".into());
+            recs.push("热点已有 IPv6：将优先走 IPv6 直连；已自动启用 6% FEC 底限与小突发平滑发包".into());
         }
         recs.push("手机热点稳定性建议：保持手机亮屏或关闭省电/流量节省、热点设为 5GHz 并靠近电脑、避免手机同时大流量后台下载".into());
     }

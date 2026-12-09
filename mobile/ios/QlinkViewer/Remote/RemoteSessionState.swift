@@ -149,6 +149,7 @@ final class RemoteSessionStore: ObservableObject {
     @Published var guideStep = 0
     @Published var isPipMode = false
     @Published var isLandscape = false
+    @Published var isExiting = false
     @Published var fullscreenWindowGuideActive = false
     @Published var toolbarCollapsed = false
     @Published var inlineToast: String? = nil
