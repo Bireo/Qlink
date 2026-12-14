@@ -141,6 +141,13 @@ export interface RemoteDirEntry {
   name: string;
   is_dir: boolean;
   size: number;
+  modified_unix_s?: number;
+}
+
+export interface MobileDirResult {
+  path: string;
+  entries: RemoteDirEntry[];
+  permission_needed?: boolean;
 }
 
 export interface LocalDirResult {
@@ -982,6 +989,76 @@ export async function hubPowerDevice(
   }
 }
 
+async function mobileFilePost<T>(
+  hubHttp: string,
+  token: string,
+  endpoint: string,
+  targetDeviceId: string,
+  path: string
+): Promise<T> {
+  const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = ac ? setTimeout(() => ac.abort(), 25_000) : null;
+  try {
+    return await apiFetch<T>(
+      hubHttp,
+      endpoint,
+      {
+        method: "POST",
+        body: JSON.stringify({ target_device_id: targetDeviceId, path }),
+        signal: ac?.signal,
+      },
+      token
+    );
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function mobileListDir(
+  hubHttp: string,
+  token: string,
+  targetDeviceId: string,
+  path: string
+): Promise<MobileDirResult> {
+  return mobileFilePost<MobileDirResult>(
+    hubHttp,
+    token,
+    "/api/mobile-files/list",
+    targetDeviceId,
+    path
+  );
+}
+
+export function mobileMkdir(
+  hubHttp: string,
+  token: string,
+  targetDeviceId: string,
+  path: string
+): Promise<{ ok: boolean }> {
+  return mobileFilePost<{ ok: boolean }>(
+    hubHttp,
+    token,
+    "/api/mobile-files/mkdir",
+    targetDeviceId,
+    path
+  );
+}
+
+export function mobileDelete(
+  hubHttp: string,
+  token: string,
+  targetDeviceId: string,
+  path: string
+): Promise<{ ok: boolean }> {
+  return mobileFilePost<{ ok: boolean }>(
+    hubHttp,
+    token,
+    "/api/mobile-files/delete",
+    targetDeviceId,
+    path
+  );
+}
+
 export interface DiagExportResult {
   path: string;
   bytes: number;
@@ -1126,6 +1203,38 @@ export const native = {
       remotePath,
       assistCode: assistCode ?? null,
       proxyUrl: proxyUrl ?? null,
+      tag: progressTag ?? null,
+    }),
+  mobileDownloadFile: (
+    hubHttp: string,
+    token: string,
+    targetDeviceId: string,
+    remotePath: string,
+    localSavePath: string,
+    progressTag?: string
+  ) =>
+    auditedInvoke<number>("mobile_download_file", {
+      hubHttp,
+      token,
+      targetDeviceId,
+      remotePath,
+      localSavePath,
+      tag: progressTag ?? null,
+    }),
+  mobileUploadFile: (
+    hubHttp: string,
+    token: string,
+    targetDeviceId: string,
+    remoteDir: string,
+    localFilePath: string,
+    progressTag?: string
+  ) =>
+    auditedInvoke<number>("mobile_upload_file", {
+      hubHttp,
+      token,
+      targetDeviceId,
+      remoteDir,
+      localFilePath,
       tag: progressTag ?? null,
     }),
   remoteLockHost: (

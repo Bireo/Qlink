@@ -1100,6 +1100,9 @@ fn classify_route(kind: CandidateKind, addr: SocketAddr) -> RouteKind {
     if kind == CandidateKind::Relay {
         return RouteKind::RelayBackup;
     }
+    // Always unwrap IPv4-mapped IPv6 (`[::ffff:10.x.x.x]`) before route classification so dual-stack
+    // sockets on phone hotspots / Wi-Fi LAN are never misclassified as WAN IPv6 Direct!
+    let addr = crate::mux::unwrap_v4_mapped(addr);
     // Physical address takes precedence over candidate label: if a STUN/UPnP candidate
     // actually resolves/responds over loopback or RFC1918 LAN, it IS a LAN direct link
     // and must receive full zero-pacing LAN bitrate & latency instead of throttled WAN P2P!
@@ -1918,10 +1921,10 @@ pub async fn race_free_first_with_trickle(
                                 rtt_ms,
                                 hotspot_link: path_hotspot(route, pkt.from),
                             };
-                            // Immediate win for LAN or fast <=35ms direct P2P (0ms extra handshake delay).
-                            // If first PONG is a slower cross-carrier detour (e.g. 80ms IPv6), hold 90ms
-                            // so any faster parallel IPv4 P2P candidate can win by lower RTT!
-                            if route == RouteKind::LanDirect || rtt_ms <= 35.0 {
+                            // Immediate win ONLY for LAN Direct or ultra-low <=12ms P2P.
+                            // Never let a 25-35ms carrier IPv6/IPv4 hairpin abort a pending 5ms
+                            // same-hotspot / same-Wi-Fi LAN candidate before it replies!
+                            if route == RouteKind::LanDirect || rtt_ms <= 12.0 {
                                 aux_guard.abort_all();
                                 mux.set_relay_route(None);
                                 tracing::info!(

@@ -650,6 +650,7 @@ struct RemoteDesktopView: View {
         .task(id: "\(hubHttp)|\(authToken)|\(bridge.localDeviceId)|\(scenePhase == .active ? "1" : "0")") {
             guard scenePhase == .active, !authToken.isEmpty, bridge.localDeviceId.hasPrefix("QL-") else { return }
             var boundOk = await ensureDeviceBound()
+            var didInitialRefresh = false
             while !Task.isCancelled {
                 if !boundOk {
                     boundOk = await ensureDeviceBound()
@@ -662,7 +663,20 @@ struct RemoteDesktopView: View {
                         online: true,
                         hardware: IOSDeviceHardwareCollector.collectPayload()
                     )
-                    if outcome == .unsupportedRoute {
+                    if outcome == .ok {
+                        let localId = bridge.localDeviceId
+                        if let idx = devices.firstIndex(where: { $0.device_id == localId }), !devices[idx].online {
+                            devices[idx].online = true
+                        }
+                        if var cur = selectedDevice, cur.device_id == localId, !cur.online {
+                            cur.online = true
+                            selectedDevice = cur
+                        }
+                        if !didInitialRefresh {
+                            didInitialRefresh = true
+                            await refreshDevices(silent: true)
+                        }
+                    } else if outcome == .unsupportedRoute {
                         break
                     } else if outcome == .deviceMissing {
                         boundSessionKey = ""
@@ -671,6 +685,15 @@ struct RemoteDesktopView: View {
                 }
                 try? await Task.sleep(nanoseconds: 25_000_000_000)
             }
+        }
+        .task(id: "\(hubHttp)|\(authToken)|\(bridge.localDeviceId)|\(scenePhase == .active ? "1" : "0")|mobile-files") {
+            guard scenePhase == .active, !authToken.isEmpty, bridge.localDeviceId.hasPrefix("QL-") else { return }
+            _ = await ensureDeviceBound()
+            await MobileFileAgent.runLoop(
+                hubHttp: hubHttp,
+                token: authToken,
+                deviceId: bridge.localDeviceId
+            )
         }
         .onChange(of: scenePhase) { phase in
             if phase == .background, !authToken.isEmpty, bridge.localDeviceId.hasPrefix("QL-") {
@@ -771,7 +794,22 @@ struct RemoteDesktopView: View {
             let now = Date()
             recentlyRemovedDeviceIds = recentlyRemovedDeviceIds.filter { $0.value > now }
             let rawList = try await HubAccountClient.listMyDevices(hubHttp: hubHttp, token: authToken)
-            let list = rawList.filter { recentlyRemovedDeviceIds[$0.device_id] == nil }
+            let localId = bridge.localDeviceId
+            let isForeground = scenePhase == .active
+            let list = rawList
+                .filter { recentlyRemovedDeviceIds[$0.device_id] == nil }
+                .map { dev -> AccountDevice in
+                    if isForeground && dev.device_id == localId && !dev.online {
+                        var copy = dev
+                        copy.online = true
+                        return copy
+                    }
+                    return dev
+                }
+                .sorted {
+                    if $0.online != $1.online { return $0.online }
+                    return ($0.is_favorite ?? false) && !($1.is_favorite ?? false)
+                }
             if devices != list {
                 devices = list
             }
@@ -1121,6 +1159,7 @@ struct RemoteDesktopView: View {
                     qBgCanvas.ignoresSafeArea()
                     IOSRemoteAssistTab(
                         favorites: devices.filter { $0.is_favorite ?? false },
+                        localDeviceId: bridge.localDeviceId,
                         onConnectPartner: { pid, code in
                             startRemoteSession(targetId: pid, title: pid, viewOnly: false, assistCode: code)
                         },
@@ -1139,6 +1178,7 @@ struct RemoteDesktopView: View {
                     IOSFileTransferView(
                         bridge: bridge,
                         hubHttp: hubHttp,
+                        authToken: authToken,
                         devices: devices,
                         localDeviceId: bridge.localDeviceId,
                         onToast: showToast
@@ -1223,6 +1263,7 @@ struct RemoteDesktopView: View {
                 } else if activeTab == 1 {
                     IOSRemoteAssistTab(
                         favorites: devices.filter { $0.is_favorite ?? false },
+                        localDeviceId: bridge.localDeviceId,
                         onConnectPartner: { pid, code in
                             startRemoteSession(targetId: pid, title: pid, viewOnly: false, assistCode: code)
                         },
@@ -1236,6 +1277,7 @@ struct RemoteDesktopView: View {
                     IOSFileTransferView(
                         bridge: bridge,
                         hubHttp: hubHttp,
+                        authToken: authToken,
                         devices: devices,
                         localDeviceId: bridge.localDeviceId,
                         onToast: showToast
@@ -2972,6 +3014,7 @@ private struct IOSQrAuthConfirmView: View {
 // MARK: - 5. Remote Assist & Clean Folded "我的" Tab
 private struct IOSRemoteAssistTab: View {
     let favorites: [AccountDevice]
+    var localDeviceId: String = ""
     let onConnectPartner: (String, String) -> Void
     let onOpenDevice: (AccountDevice) -> Void
     @State private var partnerId = ""
@@ -3054,7 +3097,7 @@ private struct IOSRemoteAssistTab: View {
                 if !favorites.isEmpty {
                     Text("常用收藏").font(.subheadline.weight(.semibold)).foregroundStyle(qTextSecondary)
                     ForEach(favorites) { dev in
-                        IOSDeviceCard(device: dev, isSelf: false) { onOpenDevice(dev) }
+                        IOSDeviceCard(device: dev, isSelf: dev.device_id == localDeviceId, localDeviceId: localDeviceId) { onOpenDevice(dev) }
                     }
                 }
             }
@@ -3159,13 +3202,14 @@ private struct IOSRemoteAssistTab: View {
                                         showFavoritesSheet = false
                                         onOpenDevice(dev)
                                     } label: {
+                                        let effectiveOnline = dev.online || dev.device_id == localDeviceId
                                         HStack(spacing: 12) {
-                                            OnlinePulseDot(online: dev.online, size: 8)
+                                            OnlinePulseDot(online: effectiveOnline, size: 8)
                                             VStack(alignment: .leading, spacing: 2) {
                                                 Text(dev.displayLabel)
                                                     .font(.subheadline.weight(.semibold))
                                                     .foregroundStyle(qTextPrimary)
-                                                Text("ID \(dev.formattedShortId) · \(dev.online ? "在线" : "离线")")
+                                                Text("ID \(dev.formattedShortId) · \(effectiveOnline ? "在线" : "离线")")
                                                     .font(.caption2.monospaced())
                                                     .foregroundStyle(qTextSecondary)
                                             }

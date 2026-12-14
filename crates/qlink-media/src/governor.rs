@@ -70,9 +70,9 @@ pub struct Governor {
 /// climb to near-lossless quality.
 pub fn auto_ceiling_for(is_lan: bool, is_direct: bool) -> u32 {
     if is_lan {
-        60_000
+        80_000
     } else if is_direct {
-        35_000
+        50_000
     } else {
         AUTO_CEILING_KBPS
     }
@@ -447,9 +447,13 @@ pub fn map_fps_decision(
     current_fps: u32,
     ceiling_fps: u32,
 ) -> Option<u32> {
-    let ceiling = ceiling_fps.clamp(15, 144);
+    let ceiling = if ceiling_fps >= qlink_proto::quality::UNLIMITED_FPS {
+        qlink_proto::quality::UNLIMITED_FPS
+    } else {
+        ceiling_fps.clamp(15, 240)
+    };
     match decision? {
-        Some(step) => Some(step.clamp(15, ceiling)),
+        Some(step) => Some(step.clamp(15, ceiling.min(240))),
         None => Some(ceiling).filter(|&c| c != current_fps),
     }
 }
@@ -513,7 +517,7 @@ mod tests {
                 last = b;
             }
         }
-        assert_eq!(last, 60_000);
+        assert_eq!(last, 80_000);
         assert_eq!(auto_ceiling_for(false, false), AUTO_CEILING_KBPS, "relay keeps AUTO_CEILING_KBPS cap");
     }
 

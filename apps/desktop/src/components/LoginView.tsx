@@ -675,7 +675,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
               <div className="login-modal-head">
                 <div>
                   <h3>{doc.title}</h3>
-                  <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                  <div style={{ fontSize: 11, color: "var(--text-tertiary)", marginTop: 2 }}>
                     生效日期：{doc.effectiveDate} · {QLINK_LEGAL_META.operator}
                   </div>
                 </div>

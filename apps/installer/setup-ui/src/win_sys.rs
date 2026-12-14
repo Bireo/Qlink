@@ -30,6 +30,7 @@ fn to_wide_path(p: &Path) -> Vec<u16> {
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 mod win_chrome {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -289,21 +290,15 @@ static ICON_LIGHT_RGBA: &[u8] = include_bytes!("../../icons/icon-light-64.rgba")
 static ICON_DARK_RGBA: &[u8] = include_bytes!("../../icons/icon-dark-64.rgba");
 
 pub fn apply_window_theme_chrome(win: &tauri::WebviewWindow, dark: bool) {
-    let bg = if dark {
-        tauri::window::Color(22, 27, 38, 255)
-    } else {
-        tauri::window::Color(248, 251, 255, 255)
-    };
     let _ = win.set_theme(Some(if dark {
         tauri::Theme::Dark
     } else {
         tauri::Theme::Light
     }));
-    let _ = win.set_background_color(Some(bg));
+    // Keep WebView2 + Win32 host strictly transparent so the 24px CSS rounded card has zero gray backdrop.
+    let _ = win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
     let icon_bytes = if dark { ICON_DARK_RGBA } else { ICON_LIGHT_RGBA };
     let _ = win.set_icon(tauri::image::Image::new(icon_bytes, 64, 64));
-    #[cfg(windows)]
-    win_chrome::apply(win, dark);
 }
 
 #[cfg(windows)]

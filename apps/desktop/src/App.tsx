@@ -446,12 +446,10 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, []);
 
-  // Native drag-and-drop into the dedicated sidebar File Transfer page
+  // Native drag-and-drop into the dedicated sidebar File Transfer page (supports both PC and Mobile)
   const dropCandidates = useMemo(
     () =>
-      devices.filter(
-        (d) => d.online && d.device_id !== localInfo?.device_id && !isMobileOs(d.os_name)
-      ),
+      devices.filter((d) => d.online && d.device_id !== localInfo?.device_id),
     [devices, localInfo?.device_id]
   );
   const routeRef = useRef(route);
@@ -1794,10 +1792,10 @@ export default function App() {
                   className="popover-action-btn"
                   onClick={() => {
                     setActivePopover(null);
-                    setRoute({ kind: "settings", tab: "security" });
+                    setRoute({ kind: "settings", tab: "account" });
                   }}
                 >
-                  <Settings size={13} /> 账号与安全设置
+                  <Settings size={13} /> 账号与安全
                 </button>
                 {prefs.clientLockEnabled && prefs.clientLockPinHash && (
                   <button
@@ -2191,13 +2189,23 @@ export default function App() {
               </div>
             </div>
 
-            {/* Pinned Bottom Settings */}
+            {/* Pinned Bottom Account & Settings */}
             <div className="uu-sidebar-bottom">
               <button
-                className={`uu-settings-btn ${route.kind === "settings" ? "active" : ""}`}
+                className={`uu-settings-btn uu-account-btn ${route.kind === "settings" && route.tab === "account" ? "active" : ""}`}
+                onClick={() => setRoute({ kind: "settings", tab: "account" })}
+                title="账号与安全"
+              >
+                <span className="uu-account-dot" aria-hidden="true">
+                  {user.avatar || (user.display_name || user.username || "Q").slice(0, 1).toUpperCase()}
+                </span>
+                <span className="uu-nav-label">{user.display_name || user.username}</span>
+              </button>
+              <button
+                className={`uu-settings-btn ${route.kind === "settings" && route.tab !== "account" ? "active" : ""}`}
                 onClick={() => setRoute({ kind: "settings", tab: "general" })}
               >
-                <AnimatedGearSvg size={15} active={route.kind === "settings"} />
+                <AnimatedGearSvg size={15} active={route.kind === "settings" && route.tab !== "account"} />
                 <span>设置</span>
               </button>
             </div>
@@ -2608,6 +2616,7 @@ export default function App() {
                   <FileTransferView
                     devices={devices}
                     localDeviceId={localInfo?.device_id}
+                    authToken={token}
                     selectedDeviceId={route.deviceId || fileTransferDeviceId}
                     onSelectDevice={(id) => setFileTransferDeviceId(id)}
                     initialRemoteDir={route.initialDir}
@@ -2794,6 +2803,18 @@ export default function App() {
                                 ) : (
                                   <>
                                     <button
+                                      className="btn btn-sm"
+                                      disabled={!d.online}
+                                      title={d.online ? "与该手机双向传输文件" : "设备当前离线"}
+                                      onClick={() => {
+                                        setFileTransferDeviceId(d.device_id);
+                                        setRoute({ kind: "files", deviceId: d.device_id });
+                                      }}
+                                    >
+                                      <FolderOpen size={12.5} />
+                                      <span>文件传输</span>
+                                    </button>
+                                    <button
                                       className="tb-icon-btn"
                                       title="查看设备信息"
                                       onClick={() => setInspectDevice(d)}
@@ -2887,16 +2908,14 @@ export default function App() {
                                   await updatePrefs({ assistAuthMode: mode }, true);
                                   showToast("已切换至自定义固定安全码");
                                 } else {
-                                  setRoute({ kind: "settings", tab: "security" });
-                                  showToast("请先在安全设置中配置自定义固定安全码");
+                                  setRoute({ kind: "settings", tab: "account" });
+                                  showToast("请先配置固定安全码");
                                 }
                               } else {
                                 await native.refreshAssistCode().catch(() => {});
                                 await refreshLocalInfo();
                                 await updatePrefs({ assistAuthMode: mode }, true);
-                                showToast(
-                                  "已切换为临时验证码（同账号设备始终免验证码）"
-                                );
+                                showToast("已切换为临时验证码");
                               }
                             }}
                           >
@@ -2905,39 +2924,41 @@ export default function App() {
                           </select>
                         </div>
 
-                        <div className="inline-row" style={{ gap: 8, marginTop: 4, flexWrap: "nowrap" }}>
+                        <div className="assist-action-row">
                           <span className="assist-code-display">
                             {showAssistCode ? localInfo?.assist_code || "---" : "••••••"}
                           </span>
-                          <button
-                            className="tb-icon-btn"
-                            title={showAssistCode ? "隐藏验证码" : "显示验证码"}
-                            onClick={() => setShowAssistCode((v) => !v)}
-                          >
-                            {showAssistCode ? <Eye size={15} /> : <EyeOff size={15} />}
-                          </button>
-                          <button
-                            className="tb-icon-btn"
-                            title="刷新验证码"
-                            onClick={async () => {
-                              await native.refreshAssistCode();
-                              await refreshLocalInfo();
-                              await applyHostPrefs(prefs);
-                              showToast("已刷新临时验证码");
-                            }}
-                          >
-                            <RefreshCw size={14} />
-                          </button>
-                          <button
-                            className="tb-icon-btn"
-                            title="前往安全设置自定义"
-                            onClick={() => setRoute({ kind: "settings", tab: "security" })}
-                          >
-                            <Settings size={14} />
-                          </button>
+                          <div className="inline-row" style={{ gap: 6 }}>
+                            <button
+                              className="tb-icon-btn"
+                              title={showAssistCode ? "隐藏验证码" : "显示验证码"}
+                              onClick={() => setShowAssistCode((v) => !v)}
+                            >
+                              {showAssistCode ? <Eye size={15} /> : <EyeOff size={15} />}
+                            </button>
+                            <button
+                              className="tb-icon-btn"
+                              title="刷新验证码"
+                              onClick={async () => {
+                                await native.refreshAssistCode();
+                                await refreshLocalInfo();
+                                await applyHostPrefs(prefs);
+                                showToast("已刷新临时验证码");
+                              }}
+                            >
+                              <RefreshCw size={14} />
+                            </button>
+                            <button
+                              className="tb-icon-btn"
+                              title="账号与安全设置"
+                              onClick={() => setRoute({ kind: "settings", tab: "account" })}
+                            >
+                              <Settings size={14} />
+                            </button>
+                          </div>
                           <button
                             className="btn btn-sm"
-                            style={{ marginLeft: 2, padding: "0 14px", whiteSpace: "nowrap", flexShrink: 0 }}
+                            style={{ padding: "0 14px", whiteSpace: "nowrap", flexShrink: 0 }}
                             onClick={() => {
                               const idStr = selfDevice
                                 ? formatShortId(selfDevice.short_id)
@@ -2946,7 +2967,7 @@ export default function App() {
                               void navigator.clipboard.writeText(inviteText);
                               setCopiedAssist(true);
                               setTimeout(() => setCopiedAssist(false), 1800);
-                              showToast("已复制协助邀请信息");
+                              showToast("已复制协助邀请");
                             }}
                           >
                             {copiedAssist ? (
@@ -2961,7 +2982,7 @@ export default function App() {
                         <div className="assist-code-hint">
                           {prefs.assistAuthMode === "custom_fixed"
                             ? "当前为固定安全码"
-                            : "重启不变，点击刷新可更换"}
+                            : "点击刷新可更换验证码"}
                         </div>
                       </div>
                     </div>
@@ -3017,27 +3038,27 @@ export default function App() {
 
                     <div className="assist-partner-body">
                       <div className="assist-field-label" style={{ marginBottom: 8 }}>
-                        伙伴的设备ID
+                        伙伴设备 ID
                       </div>
-                      <div className="inline-row" style={{ gap: 10 }}>
+                      <div className="assist-partner-row">
                         <input
                           className="input mono"
-                          style={{ maxWidth: 220 }}
+                          style={{ flex: "1 1 180px", maxWidth: 230 }}
                           value={partnerId}
                           onChange={(e) => handlePartnerInputChange(e.target.value)}
                           placeholder="请输入设备ID"
                         />
                         <input
                           className="input mono"
-                          style={{ width: 146, flexShrink: 0 }}
+                          style={{ width: 152, flexShrink: 0 }}
                           value={partnerCode}
                           onChange={(e) => setPartnerCode(e.target.value)}
-                          placeholder="设备验证码（可选）"
+                          placeholder="验证码（可选）"
                           maxLength={16}
                         />
                         <button
                           className="btn btn-primary"
-                          style={{ minWidth: 112, flexShrink: 0 }}
+                          style={{ minWidth: 104, flexShrink: 0 }}
                           disabled={!partnerId.trim()}
                           onClick={() =>
                             void handleEnterDesktop(partnerId, {
@@ -3069,9 +3090,9 @@ export default function App() {
                           display: "flex",
                           alignItems: "center",
                           justifyContent: "center",
-                          marginTop: 14,
-                          paddingTop: 10,
-                          borderTop: "1px solid var(--border)",
+                          marginTop: 16,
+                          paddingTop: 12,
+                          borderTop: "1px solid var(--border-hairline)",
                         }}
                       >
                         <button
@@ -3100,7 +3121,7 @@ export default function App() {
                                 <div
                                   key={rc.deviceId}
                                   className="fav-pick-row"
-                                  style={{ padding: "8px 12px", borderRadius: 10, border: "1px solid var(--border)" }}
+                                  style={{ padding: "8px 12px", borderRadius: 10, border: "1px solid var(--border-hairline)" }}
                                 >
                                   <div style={{ minWidth: 0 }}>
                                     <div className="set-title" style={{ fontSize: 13.5 }}>{rc.alias}</div>
@@ -3287,6 +3308,7 @@ export default function App() {
                   onUpdatePrefs={updatePrefs}
                   onToggleAllowHost={toggleAllowHost}
                   onLockNow={() => setIsClientLocked(true)}
+                  onOpenProfile={() => setShowProfileModal(true)}
                   onUserUpdated={(updatedUser, nextToken) => {
                     setUser(updatedUser);
                     localStorage.setItem("qlink_user_v3", JSON.stringify(updatedUser));
@@ -3338,9 +3360,6 @@ export default function App() {
           onClose={() => setShowMoreToolsModal(false)}
           onEnterPrivacy={() =>
             void handleEnterDesktop(activeDevice.device_id, { privacy: true, mute: true })
-          }
-          onEnterViewOnly={() =>
-            void handleEnterDesktop(activeDevice.device_id, { viewOnly: true })
           }
           onEnterGamepad={() =>
             void handleEnterDesktop(activeDevice.device_id, { gamepad: true, mic: true })
@@ -3416,6 +3435,14 @@ export default function App() {
           onOpenDetail={
             !isMobileOs(inspectDevice.os_name)
               ? () => setRoute({ kind: "device", deviceId: inspectDevice.device_id })
+              : undefined
+          }
+          onFileTransfer={
+            inspectDevice.device_id !== localInfo?.device_id && inspectDevice.online
+              ? () => {
+                  setFileTransferDeviceId(inspectDevice.device_id);
+                  setRoute({ kind: "files", deviceId: inspectDevice.device_id });
+                }
               : undefined
           }
           onEdit={() => setEditDevice(inspectDevice)}

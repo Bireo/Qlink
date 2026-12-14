@@ -1,0 +1,8 @@
+version: 1
+bundleID: io.qlink.ios
+product: Qlink
+iconPath: QlinkViewer/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png
+infoPath: xtool-Info.plist
+resources:
+  - QlinkViewer/Assets.xcassets/QlinkLogo.imageset/QlinkLogo.png
+  - QlinkViewer/Assets.xcassets/QlinkLogo.imageset/QlinkLogoLight.png

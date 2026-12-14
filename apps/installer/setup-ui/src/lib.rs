@@ -343,9 +343,9 @@ fn pick_install_dir(current: String) -> Option<DirProbeResult> {
 
 #[tauri::command]
 fn resize_setup_window(app: AppHandle, height: f64) -> Result<(), String> {
-    let clamped = height.clamp(280.0, 460.0);
+    let clamped = height.clamp(212.0, 360.0);
     if let Some(win) = app.get_webview_window("main") {
-        win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(440.0, clamped)))
+        win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(396.0, clamped)))
             .map_err(|e| format!("调整窗口尺寸失败: {e}"))?;
     }
     Ok(())

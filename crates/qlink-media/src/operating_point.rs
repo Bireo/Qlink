@@ -260,6 +260,9 @@ impl OperatingPointSelector {
         } else {
             fps_ceiling.clamp(15, 240)
         };
+        // Evaluate resolution bpp against <=120 FPS so selecting 144/240/Unlimited on mostly-static
+        // desktop streams never forces an instant startup downscale to 75%/50%.
+        let bpp_fps = eff_fps.min(120);
 
         let (bpp_low, bpp_high) = Self::bpp_bounds(codec, intent, content);
         let (mut min_qp, max_qp) = Self::qp_bounds(codec, bitrate_kbps, intent);
@@ -281,7 +284,7 @@ impl OperatingPointSelector {
             let mut chosen = max_tier;
             for idx in 0..=max_tier {
                 let (tw, th) = Self::dims_for_tier(base_w, base_h, idx);
-                if compute_bpp(bitrate_kbps, tw, th, eff_fps) >= bpp_low {
+                if compute_bpp(bitrate_kbps, tw, th, bpp_fps) >= bpp_low {
                     chosen = idx;
                     break;
                 }
@@ -301,7 +304,7 @@ impl OperatingPointSelector {
         }
 
         let (cur_w, cur_h) = Self::dims_for_tier(base_w, base_h, self.tier_index);
-        let cur_bpp = compute_bpp(bitrate_kbps, cur_w, cur_h, eff_fps);
+        let cur_bpp = compute_bpp(bitrate_kbps, cur_w, cur_h, bpp_fps);
         let in_cooldown = self
             .last_switch
             .is_some_and(|t| now.saturating_duration_since(t) < SWITCH_COOLDOWN);
@@ -318,7 +321,7 @@ impl OperatingPointSelector {
         } else if link_clean && self.tier_index > 0 {
             self.below_since = None;
             let (up_w, up_h) = Self::dims_for_tier(base_w, base_h, self.tier_index - 1);
-            let next_bpp = compute_bpp(bitrate_kbps, up_w, up_h, eff_fps);
+            let next_bpp = compute_bpp(bitrate_kbps, up_w, up_h, bpp_fps);
             if next_bpp >= bpp_high {
                 let since = *self.above_since.get_or_insert(now);
                 if !in_cooldown && now.saturating_duration_since(since) >= UPSCALE_DWELL {

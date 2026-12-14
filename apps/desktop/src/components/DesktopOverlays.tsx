@@ -201,10 +201,11 @@ export const DeviceInfoModal: React.FC<{
   localProfile: SystemProfile | null;
   onClose: () => void;
   onOpenDetail?: () => void;
+  onFileTransfer?: () => void;
   onEdit?: () => void;
   onRemove?: () => Promise<void> | void;
   onToast: (msg: string) => void;
-}> = ({ device, isSelf, localProfile, onClose, onOpenDetail, onEdit, onRemove, onToast }) => {
+}> = ({ device, isSelf, localProfile, onClose, onOpenDetail, onFileTransfer, onEdit, onRemove, onToast }) => {
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [removing, setRemoving] = useState(false);
   const isMobile = isMobileOs(device.os_name);
@@ -332,6 +333,17 @@ export const DeviceInfoModal: React.FC<{
                 }}
               >
                 <Pencil size={12} /> 编辑
+              </button>
+            )}
+            {onFileTransfer && (
+              <button
+                className={`btn btn-sm ${onOpenDetail ? "" : "btn-primary"}`}
+                onClick={() => {
+                  onClose();
+                  onFileTransfer();
+                }}
+              >
+                <FolderOpen size={12} /> 文件传输
               </button>
             )}
             {onOpenDetail && (
@@ -641,7 +653,7 @@ export const QuickLaunchModal: React.FC<{
               gap: 4,
               padding: 3,
               borderRadius: 10,
-              background: "var(--surface-subtle, rgba(120,120,128,0.12))",
+              background: "var(--bg-subtle)",
               marginBottom: 12,
             }}
           >
@@ -677,8 +689,8 @@ export const QuickLaunchModal: React.FC<{
                   maxHeight: 340,
                   overflowY: "auto",
                   borderRadius: 14,
-                  border: "1px solid var(--border)",
-                  background: "var(--surface)",
+                  border: "1px solid var(--border-hairline)",
+                  background: "var(--bg-card)",
                 }}
               >
                 {filteredApps.length === 0 ? (
@@ -700,7 +712,7 @@ export const QuickLaunchModal: React.FC<{
                           cursor: already ? "default" : "pointer",
                           opacity: already ? 0.55 : 1,
                           borderBottom:
-                            idx === filteredApps.length - 1 ? "none" : "1px solid var(--border)",
+                            idx === filteredApps.length - 1 ? "none" : "1px solid var(--border-hairline)",
                         }}
                       >
                         <input
@@ -972,7 +984,6 @@ export const DeviceMoreToolsModal: React.FC<{
   device: AccountDevice;
   onClose: () => void;
   onEnterPrivacy: () => void;
-  onEnterViewOnly: () => void;
   onEnterGamepad: () => void;
   onLockHost: () => void;
   onRemotePower?: (action: "shutdown" | "reboot") => void;
@@ -983,7 +994,6 @@ export const DeviceMoreToolsModal: React.FC<{
   device,
   onClose,
   onEnterPrivacy,
-  onEnterViewOnly,
   onEnterGamepad,
   onLockHost,
   onRemotePower,
@@ -1031,24 +1041,7 @@ export const DeviceMoreToolsModal: React.FC<{
               </span>
               <div className="more-tile-text">
                 <div className="more-tile-title">隐私黑屏</div>
-                <div className="more-tile-desc">远端黑屏静音防旁观</div>
-              </div>
-            </button>
-
-            <button
-              className="more-tool-tile"
-              disabled={!device.online}
-              onClick={() => {
-                onClose();
-                onEnterViewOnly();
-              }}
-            >
-              <span className="more-tile-icon teal">
-                <Eye size={17} />
-              </span>
-              <div className="more-tile-text">
-                <div className="more-tile-title">仅观看</div>
-                <div className="more-tile-desc">只看不控，避免误触</div>
+                <div className="more-tile-desc">远端黑屏防窥</div>
               </div>
             </button>
 
@@ -1065,7 +1058,7 @@ export const DeviceMoreToolsModal: React.FC<{
               </span>
               <div className="more-tile-text">
                 <div className="more-tile-title">手柄模式</div>
-                <div className="more-tile-desc">透传手柄与语音麦克风</div>
+                <div className="more-tile-desc">手柄与语音透传</div>
               </div>
             </button>
           </div>
@@ -1166,7 +1159,7 @@ export const PortForwardModal: React.FC<{
   onClose: () => void;
   onToast: (msg: string) => void;
 }> = ({ deviceName, specs, onAddSpec, onRemoveSpec, onClose, onToast }) => {
-  const [draft, setDraft] = useState("18080:127.0.0.1:8080");
+  const [draft, setDraft] = useState("");
 
   const handleAdd = () => {
     const check = validateForwardSpec(draft);
@@ -1176,7 +1169,7 @@ export const PortForwardModal: React.FC<{
     }
     onAddSpec(check.value);
     setDraft("");
-    onToast("已添加端口映射规则，进入桌面时自动生效");
+    onToast("已添加端口映射规则");
   };
 
   return (
@@ -1188,19 +1181,19 @@ export const PortForwardModal: React.FC<{
               <Network size={15} />
             </span>
             <div>
-              <div style={{ fontSize: 15, fontWeight: 700 }}>QUIC 端口映射</div>
+              <div style={{ fontSize: 15, fontWeight: 700 }}>端口映射</div>
               <div className="set-sub" style={{ marginTop: 1 }}>
-                {deviceName} · 内网服务免公网 IP 加密穿透
+                {deviceName} · QUIC 加密转发
               </div>
             </div>
           </div>
-          <button className="tb-icon-btn" onClick={onClose}>
+          <button className="tb-icon-btn" onClick={onClose} aria-label="关闭">
             <X size={15} />
           </button>
         </div>
 
         <div className="modal-body">
-          <div className="field-label">添加映射规则（本地端口:远端地址:远端端口）</div>
+          <div className="field-label">映射规则（本地端口:远端地址:远端端口）</div>
           <div className="inline-row" style={{ marginBottom: 14 }}>
             <input
               className="input mono"
@@ -1263,6 +1256,8 @@ export const DeviceEditModal: React.FC<{
   const [alias, setAlias] = useState(device.alias || device.hostname);
   const [mac, setMac] = useState(device.mac_address || "");
   const [saving, setSaving] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [removing, setRemoving] = useState(false);
 
   const handleSave = async () => {
     let nextMac = "";
@@ -1328,14 +1323,41 @@ export const DeviceEditModal: React.FC<{
         </div>
 
         <div className="modal-foot" style={{ justifyContent: "space-between" }}>
-          <div>
+          <div className="inline-row" style={{ gap: 6 }}>
             {!isSelf && onRemove && (
-              <button
-                className="btn btn-danger btn-sm"
-                onClick={() => void onRemove().then(onClose)}
-              >
-                <Trash2 size={12} /> 移除设备
-              </button>
+              confirmRemove ? (
+                <>
+                  <button
+                    className="btn btn-danger btn-sm"
+                    disabled={removing}
+                    onClick={async () => {
+                      setRemoving(true);
+                      try {
+                        await onRemove();
+                        onClose();
+                      } finally {
+                        setRemoving(false);
+                      }
+                    }}
+                  >
+                    {removing ? "移除中..." : "确认移除？"}
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    disabled={removing}
+                    onClick={() => setConfirmRemove(false)}
+                  >
+                    取消
+                  </button>
+                </>
+              ) : (
+                <button
+                  className="btn btn-danger btn-sm"
+                  onClick={() => setConfirmRemove(true)}
+                >
+                  <Trash2 size={12} /> 移除设备
+                </button>
+              )
             )}
           </div>
           <div className="inline-row" style={{ gap: 8 }}>
@@ -1665,9 +1687,12 @@ export const StandaloneUpdaterApp: React.FC<{
   };
 
   useEffect(() => {
+    document.documentElement.setAttribute("data-window", "updater");
     document.documentElement.setAttribute("data-theme", theme);
     document.documentElement.style.background = "transparent";
     document.body.style.background = "transparent";
+    const rootEl = document.getElementById("root");
+    if (rootEl) rootEl.style.background = "transparent";
   }, [theme]);
 
   useEffect(() => {

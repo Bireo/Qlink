@@ -602,8 +602,8 @@ async fn main() -> Result<()> {
     drop(fast_wheel_tx);
     drop(shortcut_tx);
 
-    // Dedicated OS thread for GPU DXVA Media Foundation H.264 decoding with 4-slot keyframe-priority queue
-    let (dec_in_tx, mut dec_in_rx) = qlink_media::pipeline::frame_queue::<ReconstructedFrame>(4);
+    // Dedicated OS thread for GPU DXVA Media Foundation decoding with 8-slot keyframe-priority queue
+    let (dec_in_tx, mut dec_in_rx) = qlink_media::pipeline::frame_queue::<ReconstructedFrame>(8);
     let (idr_req_tx, mut idr_req_rx) = mpsc::channel::<u32>(8);
     let (hud_res_tx, mut hud_res_rx) = mpsc::channel::<(u32, u32)>(8);
     let dec_ms_tenths = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -884,13 +884,6 @@ async fn main() -> Result<()> {
                             let now_wall = av_clock_for_dec.now_us();
                             let est_audio_us = a_pts.saturating_add(now_wall.saturating_sub(a_wall).min(80_000));
                             match qlink_media::av_sync::evaluate_av_sync(last_video_pts_us, est_audio_us) {
-                                qlink_media::av_sync::AvSyncAction::HoldVideoMs(hold_ms) => {
-                                    // Keep P2P interactive mouse/gaming snappy: cap hold at 8ms instead of 16ms.
-                                    let clamped_ms = hold_ms.min(8);
-                                    if clamped_ms >= 2 {
-                                        std::thread::sleep(Duration::from_millis(u64::from(clamped_ms)));
-                                    }
-                                }
                                 qlink_media::av_sync::AvSyncAction::DropLateVideo
                                     if !dec_in_rx.is_empty() && consecutive_av_drops < 2 =>
                                 {
@@ -1000,9 +993,9 @@ async fn main() -> Result<()> {
     if let Some(ref w) = gui {
         w.set_latency_tracker(session_latency.clone());
         w.set_connection_status("正在加载桌面画面...");
-        // Auto-enable zero-VSync direct tearing flip on LAN or Unlimited FPS to hit single-digit ms
-        // glass-to-glass latency (eliminates 4-16ms VBlank wait; user can still re-enable VSync anytime).
-        if session.path.route.is_lan() || target_fps_sel >= qlink_proto::quality::UNLIMITED_FPS {
+        // Auto-disable VSync on direct routes (LAN/P2P) or >60 FPS to avoid 4-16ms VBlank latency
+        // and false decode-drop telemetry; users can still manually enable VSync anytime in Quality.
+        if !session.current_route_live().is_relay() || target_fps_sel > 60 {
             w.set_vsync(false);
         }
     }
@@ -1619,11 +1612,6 @@ async fn main() -> Result<()> {
                 }))
                 .await;
         }
-        let _ = sess
-            .send_control(ControlPayload::RequestIdr(RequestIdr {
-                last_received_frame_id: 0,
-            }))
-            .await;
     }
 
     let mut host_supports_fast_mouse = false;
@@ -2169,7 +2157,7 @@ async fn main() -> Result<()> {
                             _ => 60,
                         };
                         #[cfg(windows)]
-                        if target_fps_sel >= qlink_proto::quality::UNLIMITED_FPS {
+                        if target_fps_sel > 60 {
                             if let Some(ref w) = gui {
                                 w.set_vsync(false);
                             }
@@ -2748,8 +2736,13 @@ async fn main() -> Result<()> {
                     last_loss_pct = loss_pct;
                     let mode_tag = if live_view_only { " [观看模式]" } else { "" };
                     let mute_tag = if local_audio_muted.load(std::sync::atomic::Ordering::Relaxed) { " [静音]" } else { "" };
+                    let live_route_now = session.current_route_live();
+                    is_lan_route_live.store(
+                        live_route_now.is_lan(),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                     let live_route_label = session.current_route_label();
-                    let live_is_relay_only = session.current_route_live().is_relay();
+                    let live_is_relay_only = live_route_now.is_relay();
                     let relay_tag = if live_is_relay_only { " [⚠纯中转]" } else { "" };
                     let hud = if show_net_hud {
                         format!(

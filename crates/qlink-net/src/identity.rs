@@ -279,6 +279,12 @@ fn low_latency_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportCo
     // carrier CGNAT / Wi-Fi roaming / brief Windows sleep-resume jitter.
     transport.max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into()?));
     transport.keep_alive_interval(Some(std::time::Duration::from_millis(2500)));
+    // Cut QUIC default 25ms delayed-ACK stall down to 2ms so unidirectional media streams
+    // report true physical RTT and detect packet loss ~20ms faster on LAN/hotspot/5G P2P.
+    let mut ack_freq = quinn::AckFrequencyConfig::default();
+    ack_freq.max_ack_delay(Some(std::time::Duration::from_millis(2)));
+    ack_freq.ack_eliciting_threshold(quinn::VarInt::from_u32(2));
+    transport.ack_frequency_config(Some(ack_freq));
     // Use 5ms initial RTT on verified LAN DF-PMTU (>1200B) for immediate single-digit ms LAN
     // convergence; use 65ms on WAN/5G P2P to prevent premature PTO storms on 80-150ms cellular links.
     let init_rtt_ms = if initial_mtu > 1200 { 5 } else { 65 };

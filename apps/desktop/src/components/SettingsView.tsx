@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
+import QRCode from "qrcode";
 import {
   Activity,
   ArrowLeftRight,
@@ -17,6 +18,7 @@ import {
   KeyRound,
   Keyboard,
   Lock,
+  LogOut,
   Mail,
   Mic,
   Monitor,
@@ -113,6 +115,7 @@ interface SettingsViewProps {
   onUpdatePrefs: (patch: Partial<Prefs>, applyHost?: boolean) => Promise<void> | void;
   onToggleAllowHost: () => Promise<void>;
   onLockNow: () => void;
+  onOpenProfile?: () => void;
   onUserUpdated: (user: AccountUser, newToken?: string) => void;
   onLoggedOut: () => void;
   onResetDefaults: () => void;
@@ -121,7 +124,7 @@ interface SettingsViewProps {
   onToast: (msg: string) => void;
 }
 
-export type SettingsTab = "general" | "security" | "keyboard" | "network" | "media";
+export type SettingsTab = "general" | "account" | "media" | "control" | "network";
 
 // Aligned 1:1 with PC Viewer Top Bar & Host QP/4K thresholds (6M Smooth, 14M HD, 24M UHD, 40M Original, 60M 4K)
 const QUALITY_PRESETS = [
@@ -153,6 +156,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onUpdatePrefs,
   onToggleAllowHost,
   onLockNow,
+  onOpenProfile,
   onUserUpdated,
   onLoggedOut,
   onResetDefaults,
@@ -162,6 +166,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 }) => {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [autostart, setAutostart] = useState(false);
+  const [appVersion, setAppVersion] = useState("");
 
   // General helpers
   const [editingDownloadDir, setEditingDownloadDir] = useState(false);
@@ -206,6 +211,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const [totpSecret, setTotpSecret] = useState<string | null>(null);
   const [totpUri, setTotpUri] = useState<string | null>(null);
+  const [totpQrUrl, setTotpQrUrl] = useState<string | null>(null);
+  const [totpCopied, setTotpCopied] = useState(false);
   const [totpCodeDraft, setTotpCodeDraft] = useState("");
   const [totpBusy, setTotpBusy] = useState(false);
   const [showTotpDisable, setShowTotpDisable] = useState(false);
@@ -245,10 +252,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   useEffect(() => {
-    if (tab === "security" || tab === "media") {
+    if (tab === "media") {
       void refreshVddStatus();
     }
   }, [tab]);
+
+  useEffect(() => {
+    void getVersion().then(setAppVersion).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!totpUri) {
+      setTotpQrUrl(null);
+      return;
+    }
+    let cancelled = false;
+    void QRCode.toDataURL(totpUri, {
+      width: 148,
+      margin: 1,
+      color: { dark: "#111827", light: "#ffffff" },
+    })
+      .then((url) => {
+        if (!cancelled) setTotpQrUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setTotpQrUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [totpUri]);
 
   useEffect(() => {
     setTab(initialTab);
@@ -741,11 +774,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const tabs: { id: SettingsTab; label: string }[] = [
     { id: "general", label: "常规" },
-    { id: "security", label: "安全" },
-    { id: "keyboard", label: "键盘" },
-    { id: "network", label: "网络" },
-    { id: "media", label: "画面" },
+    { id: "account", label: "账号与安全" },
+    { id: "media", label: "画面与音频" },
+    { id: "control", label: "操控与剪贴板" },
+    { id: "network", label: "网络与节点" },
   ];
+
+  const bitrateMbps = Math.min(100, Math.max(6, Math.round(prefs.bitrateKbps / 1000)));
+  const formattedTotpSecret = totpSecret
+    ? totpSecret.replace(/\s+/g, "").replace(/(.{4})/g, "$1 ").trim()
+    : "";
 
   return (
     <div className="stage-anim">
@@ -774,7 +812,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         {/* ==================== TAB: 常规 ==================== */}
         {tab === "general" && (
           <div className="settings-stack">
-            {/* Grouped Card: 开机自动启动 + 远程开机 */}
+            {/* 启动与电源 */}
             <div className="set-card">
               <div className="set-item">
                 <div className="set-item-left">
@@ -797,15 +835,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div className="set-item set-item-indented">
                 <div className="set-item-left">
                   <div className="set-meta">
-                    <div className="set-title">允许通过远程开机启动</div>
+                    <div className="set-title">远程唤醒 (WoL)</div>
                     <div className="set-sub">
-                      配置远程唤醒
+                      支持远程开机
                       <button
                         type="button"
                         className="inline-link-btn"
                         onClick={() => void handleOpenWolAssist()}
                       >
-                        {showWolAssist ? "收起协助" : "开始协助"}
+                        {showWolAssist ? "收起网卡" : "配置网卡"}
                       </button>
                     </div>
                   </div>
@@ -814,7 +852,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <button
                     className={`switch ${prefs.wolEnabled ? "on" : ""}`}
                     onClick={() => void handleToggleWolEnabled()}
-                    aria-label="允许通过远程开机启动"
+                    aria-label="远程唤醒 (WoL)"
                   />
                 </div>
               </div>
@@ -822,13 +860,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {showWolAssist && (
                 <div className="set-subpanel panel-anim">
                   <div className="set-subpanel-title">
-                    <Power size={14} /> 本机网卡 MAC 地址（用于配置设备 WoL）
+                    <Power size={14} /> 本机物理网卡 MAC
                   </div>
                   {loadingMacs ? (
                     <div className="set-sub">正在检测物理网卡...</div>
                   ) : localMacs.length === 0 ? (
                     <div className="set-sub">
-                      未检测到物理网卡，请在主板 BIOS 开启「Wake on PCI-E / LAN」并在网卡属性启用魔术封包唤醒。
+                      未检测到物理网卡，请在 BIOS 与网卡属性中启用 Wake on LAN。
                     </div>
                   ) : (
                     <div className="wol-mac-list">
@@ -859,7 +897,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 className="btn btn-sm btn-primary"
                                 onClick={() => void handleBindWolMac(mac || "")}
                               >
-                                绑定云端
+                                绑定
                               </button>
                             </div>
                           </div>
@@ -869,170 +907,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   )}
                 </div>
               )}
-            </div>
 
-            {/* 防止电脑休眠 */}
-            <div className="set-card">
               <div className="set-item">
                 <div className="set-item-left">
                   <span className="set-icon">
                     <Sun size={18} />
                   </span>
                   <div className="set-meta">
-                    <div className="set-title">防止电脑休眠</div>
+                    <div className="set-title">防止系统休眠</div>
                   </div>
                 </div>
                 <div className="set-item-right">
                   <button
                     className={`switch ${prefs.preventSleep ? "on" : ""}`}
                     onClick={() => void handleTogglePreventSleep()}
-                    aria-label="防止电脑休眠"
+                    aria-label="防止系统休眠"
                   />
                 </div>
               </div>
             </div>
 
-            {/* 自动更新 */}
-            <div className="set-card">
-              <div className="set-item">
-                <div className="set-item-left">
-                  <span className="set-icon">
-                    <RefreshCw size={17} />
-                  </span>
-                  <div className="set-meta">
-                    <div className="set-title">自动更新</div>
-                    <div className="set-sub">{updateStatus || "闲时自动更新"}</div>
-                  </div>
-                </div>
-                <div className="set-item-right" style={{ gap: 8 }}>
-                  {availableUpdate && onOpenUpdater && (
-                    <button
-                      className="btn btn-primary btn-sm"
-                      onClick={() =>
-                        onOpenUpdater(availableUpdate.manifest, availableUpdate.currentVer, true)
-                      }
-                    >
-                      一键更新 v{availableUpdate.manifest.version}
-                    </button>
-                  )}
-                  <button
-                    className="btn btn-sm"
-                    disabled={checkingUpdate}
-                    onClick={() => void handleCheckUpdate()}
-                  >
-                    {checkingUpdate ? "检查中..." : "检查更新"}
-                  </button>
-                  <button
-                    className={`switch ${prefs.autoUpdate ? "on" : ""}`}
-                    onClick={() => {
-                      const next = !prefs.autoUpdate;
-                      void onUpdatePrefs({ autoUpdate: next });
-                      if (next) void handleCheckUpdate();
-                      else onToast("已关闭闲时自动更新");
-                    }}
-                    aria-label="自动更新"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* 远程协助剪贴板识别 */}
-            <div className="set-card">
-              <div className="set-item">
-                <div className="set-item-left">
-                  <span className="set-icon">
-                    <ClipboardCheck size={18} />
-                  </span>
-                  <div className="set-meta">
-                    <div className="set-title">远程协助剪贴板识别</div>
-                    <div className="set-sub">自动识别协助邀请</div>
-                  </div>
-                </div>
-                <div className="set-item-right">
-                  <button
-                    className={`switch ${prefs.clipboardAssistDetect ? "on" : ""}`}
-                    onClick={() =>
-                      void onUpdatePrefs({ clipboardAssistDetect: !prefs.clipboardAssistDetect })
-                    }
-                    aria-label="远程协助剪贴板识别"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* 文件传输存储路径 */}
-            <div className="set-card">
-              <div className="set-item">
-                <div className="set-item-left" style={{ minWidth: 0, flex: 1 }}>
-                  <span className="set-icon">
-                    <HardDriveDownload size={18} />
-                  </span>
-                  <div className="set-meta" style={{ minWidth: 0, flex: 1 }}>
-                    <div className="set-title">传输文件默认存储路径</div>
-                    {editingDownloadDir ? (
-                      <div className="inline-row" style={{ marginTop: 6 }}>
-                        <input
-                          className="input mono"
-                          value={downloadDirDraft}
-                          onChange={(e) => setDownloadDirDraft(e.target.value)}
-                          placeholder="例如 C:\Users\YourName\Downloads\Qlink"
-                        />
-                        <button
-                          className="btn btn-primary btn-sm"
-                          style={{ flexShrink: 0 }}
-                          onClick={() => void handleSaveDownloadDir()}
-                        >
-                          保存
-                        </button>
-                        <button
-                          className="btn btn-sm"
-                          style={{ flexShrink: 0 }}
-                          onClick={() => {
-                            setDownloadDirDraft(prefs.downloadDir);
-                            setEditingDownloadDir(false);
-                          }}
-                        >
-                          取消
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="set-sub mono" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                        {prefs.downloadDir || "默认下载目录"}
-                      </div>
-                    )}
-                  </div>
-                </div>
-                {!editingDownloadDir && (
-                  <div className="set-item-right" style={{ gap: 4 }}>
-                    <button
-                      className="tb-icon-btn"
-                      title="修改存储路径"
-                      onClick={() => setEditingDownloadDir(true)}
-                    >
-                      <Pencil size={15} />
-                    </button>
-                    <button
-                      className="tb-icon-btn"
-                      title="打开文件夹"
-                      onClick={async () => {
-                        try {
-                          const target =
-                            prefs.downloadDir || (await native.getDefaultDownloadDir());
-                          if (!target) return;
-                          await native.openLocalFolder(target);
-                        } catch (e: unknown) {
-                          onToast(String(e));
-                        }
-                      }}
-                    >
-                      <FolderOpen size={15} />
-                    </button>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* 外观主题 + 关闭窗口时 */}
+            {/* 界面与窗口 */}
             <div className="set-card">
               <div className="set-item">
                 <div className="set-item-left">
@@ -1040,7 +935,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <Moon size={17} />
                   </span>
                   <div className="set-meta">
-                    <div className="set-title">界面外观</div>
+                    <div className="set-title">外观主题</div>
                   </div>
                 </div>
                 <div
@@ -1079,7 +974,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <Monitor size={17} />
                   </span>
                   <div className="set-meta">
-                    <div className="set-title">关闭窗口时</div>
+                    <div className="set-title">关闭按钮行为</div>
                   </div>
                 </div>
                 <select
@@ -1091,8 +986,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     void onUpdatePrefs({ closeAction: action });
                     onToast(
                       action === "minimize"
-                        ? "关闭窗口时将最小化至任务栏"
-                        : "关闭窗口时将直接退出程序"
+                        ? "关闭窗口时最小化至任务栏"
+                        : "关闭窗口时直接退出程序"
                     );
                   }}
                 >
@@ -1102,45 +997,197 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             </div>
 
-            {/* 账号状态卡片（类似截图 6 底部身份认证卡片） */}
+            {/* 更新与传输 */}
             <div className="set-card">
               <div className="set-item">
                 <div className="set-item-left">
                   <span className="set-icon">
-                    <UserCheck size={18} />
+                    <RefreshCw size={17} />
                   </span>
                   <div className="set-meta">
-                    <div className="set-title">账号认证状态</div>
-                    <div className="set-sub">
-                      {user.display_name}（{user.username}）
+                    <div className="set-title">
+                      自动检查更新
+                      {appVersion && (
+                        <span className="pill-status" style={{ marginLeft: 8 }}>
+                          v{appVersion}
+                        </span>
+                      )}
                     </div>
+                    {updateStatus && <div className="set-sub">{updateStatus}</div>}
                   </div>
                 </div>
-                <button
-                  className="status-pill-btn"
-                  onClick={() => setTab("security")}
-                  title="管理账号绑定与安全"
-                >
-                  <BadgeCheck size={14} />
-                  {user.phone_verified || user.email_verified
-                    ? "已通过 Qlink 账号认证"
-                    : "前往完善安全绑定"}
-                </button>
+                <div className="set-item-right" style={{ gap: 8 }}>
+                  {availableUpdate && onOpenUpdater && (
+                    <button
+                      className="btn btn-primary btn-sm"
+                      onClick={() =>
+                        onOpenUpdater(availableUpdate.manifest, availableUpdate.currentVer, true)
+                      }
+                    >
+                      更新 v{availableUpdate.manifest.version}
+                    </button>
+                  )}
+                  <button
+                    className="btn btn-sm"
+                    disabled={checkingUpdate}
+                    onClick={() => void handleCheckUpdate()}
+                  >
+                    {checkingUpdate ? "检查中..." : "检查更新"}
+                  </button>
+                  <button
+                    className={`switch ${prefs.autoUpdate ? "on" : ""}`}
+                    onClick={() => {
+                      const next = !prefs.autoUpdate;
+                      void onUpdatePrefs({ autoUpdate: next });
+                      if (next) void handleCheckUpdate();
+                      else onToast("已关闭自动更新");
+                    }}
+                    aria-label="自动检查更新"
+                  />
+                </div>
+              </div>
+
+              <div className="set-item">
+                <div className="set-item-left" style={{ minWidth: 0, flex: 1 }}>
+                  <span className="set-icon">
+                    <HardDriveDownload size={18} />
+                  </span>
+                  <div className="set-meta" style={{ minWidth: 0, flex: 1 }}>
+                    <div className="set-title">下载目录</div>
+                    {editingDownloadDir ? (
+                      <div className="inline-row" style={{ marginTop: 6 }}>
+                        <input
+                          className="input mono"
+                          value={downloadDirDraft}
+                          onChange={(e) => setDownloadDirDraft(e.target.value)}
+                          placeholder="例如 C:\Users\YourName\Downloads\Qlink"
+                        />
+                        <button
+                          className="btn btn-primary btn-sm"
+                          style={{ flexShrink: 0 }}
+                          onClick={() => void handleSaveDownloadDir()}
+                        >
+                          保存
+                        </button>
+                        <button
+                          className="btn btn-sm"
+                          style={{ flexShrink: 0 }}
+                          onClick={() => {
+                            setDownloadDirDraft(prefs.downloadDir);
+                            setEditingDownloadDir(false);
+                          }}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="set-sub mono" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                        {prefs.downloadDir || "默认下载目录"}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                {!editingDownloadDir && (
+                  <div className="set-item-right" style={{ gap: 4 }}>
+                    <button
+                      className="tb-icon-btn"
+                      title="修改目录"
+                      onClick={() => setEditingDownloadDir(true)}
+                    >
+                      <Pencil size={15} />
+                    </button>
+                    <button
+                      className="tb-icon-btn"
+                      title="打开目录"
+                      onClick={async () => {
+                        try {
+                          const target =
+                            prefs.downloadDir || (await native.getDefaultDownloadDir());
+                          if (!target) return;
+                          await native.openLocalFolder(target);
+                        } catch (e: unknown) {
+                          onToast(String(e));
+                        }
+                      }}
+                    >
+                      <FolderOpen size={15} />
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="set-item">
+                <div className="set-item-left">
+                  <span className="set-icon">
+                    <ClipboardCheck size={18} />
+                  </span>
+                  <div className="set-meta">
+                    <div className="set-title">剪贴板自动识别</div>
+                    <div className="set-sub">自动识别协助邀请码</div>
+                  </div>
+                </div>
+                <div className="set-item-right">
+                  <button
+                    className={`switch ${prefs.clipboardAssistDetect ? "on" : ""}`}
+                    onClick={() =>
+                      void onUpdatePrefs({ clipboardAssistDetect: !prefs.clipboardAssistDetect })
+                    }
+                    aria-label="剪贴板自动识别"
+                  />
+                </div>
               </div>
             </div>
 
-            {/* 关于、协议与隐私 */}
+            {/* 本机信息 */}
             <div className="set-card">
+              <div className="set-item">
+                <div className="set-item-left">
+                  <span className="set-icon">
+                    <KeyRound size={17} />
+                  </span>
+                  <div className="set-meta">
+                    <div className="set-title">本机永久设备标识</div>
+                    <div className="set-sub mono">{localInfo?.device_id || "---"}</div>
+                  </div>
+                </div>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => {
+                    if (!localInfo?.device_id) return;
+                    void navigator.clipboard.writeText(localInfo.device_id);
+                    setCopiedId(true);
+                    setTimeout(() => setCopiedId(false), 1600);
+                    onToast("已复制设备标识");
+                  }}
+                >
+                  {copiedId ? <AnimatedCheckSvg size={13} color="#30d158" /> : <Copy size={13} />}
+                  {copiedId ? "已复制" : "复制"}
+                </button>
+              </div>
+
+              <div className="set-item">
+                <div className="set-item-left">
+                  <span className="set-icon">
+                    <RotateCcw size={17} />
+                  </span>
+                  <div className="set-meta">
+                    <div className="set-title">重置所有偏好设置</div>
+                    <div className="set-sub">恢复默认配置</div>
+                  </div>
+                </div>
+                <button className="btn btn-sm btn-danger" onClick={onResetDefaults}>
+                  恢复默认
+                </button>
+              </div>
+
               <div className="set-item">
                 <div className="set-item-left">
                   <span className="set-icon">
                     <ShieldCheck size={18} />
                   </span>
                   <div className="set-meta">
-                    <div className="set-title">关于轻连 Qlink · 协议与隐私</div>
-                    <div className="set-sub">
-                      官方网站 {QLINK_LEGAL_META.domain} · {QLINK_LEGAL_META.operator}
-                    </div>
+                    <div className="set-title">用户协议与隐私政策</div>
+                    <div className="set-sub">{QLINK_LEGAL_META.domain}</div>
                   </div>
                 </div>
                 <div className="set-item-right" style={{ gap: 8 }}>
@@ -1148,7 +1195,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     用户协议
                   </button>
                   <button className="btn btn-sm" onClick={() => setLegalModal("privacy")}>
-                    隐私指引
+                    隐私政策
                   </button>
                 </div>
               </div>
@@ -1166,7 +1213,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <div className="login-modal-head">
                       <div>
                         <h3>{doc.title}</h3>
-                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                        <div style={{ fontSize: 11, color: "var(--text-tertiary)", marginTop: 2 }}>
                           生效日期：{doc.effectiveDate} · {QLINK_LEGAL_META.operator}
                         </div>
                       </div>
@@ -1201,7 +1248,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         className="login-legal-link"
                         onClick={() => setLegalModal(legalModal === "terms" ? "privacy" : "terms")}
                       >
-                        切换查看{legalModal === "terms" ? "《隐私保护指引》" : "《软件许可及服务协议》"}
+                        查看{legalModal === "terms" ? "《隐私保护指引》" : "《软件许可及服务协议》"}
                       </button>
                       <button
                         type="button"
@@ -1218,465 +1265,52 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         )}
 
-        {/* ==================== TAB: 安全 ==================== */}
-        {tab === "security" && (
+        {/* ==================== TAB: 账号与安全 ==================== */}
+        {tab === "account" && (
           <div className="settings-stack">
-            {/* 允许同账号控制本设备 */}
+            {/* 账号信息卡片 */}
             <div className="set-card">
-              <div className="set-item">
-                <div className="set-item-left">
-                  <span className="set-icon">
-                    <Monitor size={18} />
-                  </span>
-                  <div className="set-meta">
-                    <div className="set-title">允许同账号控制本设备</div>
-                    <div className="set-sub">同账号设备免码直连</div>
+              <div className="set-item account-hero-item">
+                <div className="set-item-left" style={{ minWidth: 0, flex: 1 }}>
+                  <div className="account-avatar" aria-hidden="true">
+                    {user.avatar || (user.display_name || user.username || "Q").slice(0, 1).toUpperCase()}
                   </div>
-                </div>
-                <div className="set-item-right">
-                  <button
-                    className={`switch ${localInfo?.host_running ? "on" : ""}`}
-                    onClick={() => void onToggleAllowHost()}
-                    aria-label="允许同账号控制本设备"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* 允许他人远程协助 */}
-            <div className="set-card">
-              <div className="set-item">
-                <div className="set-item-left">
-                  <span className="set-icon">
-                    <ShieldCheck size={18} />
-                  </span>
-                  <div className="set-meta">
-                    <div className="set-title">允许他人远程协助</div>
-                    <div className="set-sub">关闭后拒绝协助连接</div>
-                  </div>
-                </div>
-                <div className="set-item-right">
-                  <button
-                    className={`switch ${prefs.allowRemoteAssist ? "on" : ""}`}
-                    onClick={() => {
-                      const next = !prefs.allowRemoteAssist;
-                      void onUpdatePrefs({ allowRemoteAssist: next }, true);
-                      onToast(next ? "已允许他人远程协助" : "已暂停他人远程协助");
-                    }}
-                    aria-label="允许他人远程协助"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* 远程协助连接方式 + 验证码连接（组合卡片，还原截图 7） */}
-            <div className="set-card">
-              <div className="set-item">
-                <div className="set-item-left">
-                  <span className="set-icon">
-                    <Shield size={18} />
-                  </span>
-                  <div className="set-meta">
-                    <div className="set-title">远程协助连接方式</div>
-                    <div className="set-sub">凭设备 ID 与验证码连接</div>
-                  </div>
-                </div>
-              </div>
-
-              <div className="set-item set-item-indented">
-                <div className="set-item-left">
-                  <div className="set-meta">
-                    <div className="set-title">验证码连接</div>
-                    <div className="set-sub mono">
-                      当前验证码：{localInfo?.assist_code || "---"}
-                    </div>
-                  </div>
-                </div>
-                <div className="inline-row" style={{ gap: 8 }}>
-                  <select
-                    className="uu-select"
-                    value={prefs.assistAuthMode}
-                    onChange={async (e) => {
-                      const mode = e.target.value as AssistAuthMode;
-                      if (mode === "custom_fixed") {
-                        if (prefs.customAssistCode) {
-                          try {
-                            await native.setAssistCode(prefs.customAssistCode);
-                            await onRefreshLocal();
-                            await onUpdatePrefs({ assistAuthMode: mode }, true);
-                            onToast("已切换至已保存的自定义固定安全码");
-                          } catch {
-                            setShowCustomAssist(true);
-                          }
-                        } else {
-                          setShowCustomAssist(true);
-                          await onUpdatePrefs({ assistAuthMode: mode });
-                        }
-                      } else {
-                        await native.refreshAssistCode().catch(() => {});
-                        await onRefreshLocal();
-                        await onUpdatePrefs({ assistAuthMode: mode }, true);
-                        onToast("已切换为临时验证码并刷新");
-                      }
-                    }}
-                  >
-                    <option value="temp_only">临时验证码</option>
-                    <option value="custom_fixed">使用自定义固定安全码</option>
-                  </select>
-                  <button
-                    className="btn btn-sm"
-                    title="自定义安全码"
-                    onClick={() => {
-                      if (!showCustomAssist && prefs.customAssistCode && !assistDraft) {
-                        setAssistDraft(prefs.customAssistCode);
-                      }
-                      setShowCustomAssist((v) => !v);
-                    }}
-                  >
-                    自定义
-                  </button>
-                  <button
-                    className="tb-icon-btn"
-                    title="刷新临时验证码"
-                    onClick={async () => {
-                      await native.refreshAssistCode();
-                      await onRefreshLocal();
-                      const nextMode =
-                        prefs.assistAuthMode === "custom_fixed"
-                          ? "temp_only"
-                          : prefs.assistAuthMode;
-                      await onUpdatePrefs({ assistAuthMode: nextMode }, true);
-                      onToast("安全码已刷新");
-                    }}
-                  >
-                    <RefreshCw size={14} />
-                  </button>
-                </div>
-              </div>
-
-              {showCustomAssist && (
-                <div className="set-subpanel panel-anim">
-                  <div className="inline-row">
-                    <input
-                      className="input mono"
-                      value={assistDraft}
-                      onChange={(e) => setAssistDraft(e.target.value)}
-                      placeholder="输入 4~16 位字母或数字安全码"
-                      maxLength={16}
-                    />
-                    <button
-                      className="btn btn-sm btn-primary"
-                      style={{ flexShrink: 0 }}
-                      onClick={async () => {
-                        try {
-                          const applied = await native.setAssistCode(assistDraft);
-                          await onRefreshLocal();
-                          await onUpdatePrefs(
-                            { assistAuthMode: "custom_fixed", customAssistCode: applied },
-                            true
-                          );
-                          setAssistDraft("");
-                          setShowCustomAssist(false);
-                          onToast("自定义安全码已持久化并生效");
-                        } catch (e: unknown) {
-                          onToast(String(e));
-                        }
-                      }}
-                    >
-                      应用
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* 被远程协助时允许文件互传 */}
-            <div className="set-card">
-              <div className="set-item">
-                <div className="set-item-left">
-                  <span className="set-icon">
-                    <FolderOpen size={18} />
-                  </span>
-                  <div className="set-meta">
-                    <div className="set-title">协助时允许文件互传</div>
-                    <div className="set-sub">仅限他人协助生效</div>
-                  </div>
-                </div>
-                <div className="set-item-right">
-                  <button
-                    className={`switch ${prefs.allowAssistFileTransfer ? "on" : ""}`}
-                    onClick={() =>
-                      void onUpdatePrefs(
-                        { allowAssistFileTransfer: !prefs.allowAssistFileTransfer },
-                        true
-                      )
-                    }
-                    aria-label="协助时允许文件互传"
-                  />
-                </div>
-              </div>
-
-              <div className="set-item">
-                <div className="set-item-left">
-                  <span className="set-icon">
-                    <EyeOff size={18} />
-                  </span>
-                  <div className="set-meta">
-                    <div className="set-title">被控时默认开启隐私屏</div>
-                    <div className="set-sub">防旁人窥视画面</div>
-                  </div>
-                </div>
-                <div className="set-item-right">
-                  <button
-                    className="privacy-wp-pill"
-                    onClick={() => setShowPrivacyWallpaperConfig((v) => !v)}
-                    title="选择隐私屏保壁纸"
-                  >
-                    <span>{getPrivacyWallpaperLabel(prefs.privacyWallpaper)}</span>
-                    <ChevronDown
-                      size={14}
-                      style={{
-                        transform: showPrivacyWallpaperConfig ? "rotate(180deg)" : "none",
-                        transition: "transform 0.2s",
-                      }}
-                    />
-                  </button>
-                  <button
-                    className={`switch ${prefs.privacyScreen ? "on" : ""}`}
-                    onClick={() =>
-                      void onUpdatePrefs({ privacyScreen: !prefs.privacyScreen }, true)
-                    }
-                    aria-label="防窥隐私屏"
-                  />
-                </div>
-              </div>
-
-              {showPrivacyWallpaperConfig && (
-                <div className="set-subpanel panel-anim">
-                  <div className="set-sub" style={{ marginBottom: 10 }}>
-                    按 Ctrl+Alt+P 可随时解除隐私屏
-                  </div>
-                  <div className="privacy-wp-grid">
-                    {PRIVACY_WALLPAPER_PRESETS.map((wp) => {
-                      const active = prefs.privacyWallpaper === wp.id;
-                      return (
-                        <button
-                          key={wp.id}
-                          type="button"
-                          className={`privacy-wp-card ${active ? "active" : ""}`}
-                          onClick={() => {
-                            void onUpdatePrefs({ privacyWallpaper: wp.id }, true);
-                            onToast(`隐私屏保壁纸已设为「${wp.label}」`);
-                          }}
-                        >
-                          <div className="privacy-wp-thumb">
-                            {wp.thumb ? (
-                              <img src={wp.thumb} alt={wp.label} loading="lazy" />
-                            ) : (
-                              <div className="privacy-wp-solid-black">
-                                <Lock size={15} />
-                              </div>
-                            )}
-                            {active && (
-                              <span className="privacy-wp-badge" aria-hidden="true">
-                                <Check size={11} />
-                              </span>
-                            )}
-                          </div>
-                          <span className="privacy-wp-name">{wp.label}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-              <div className="set-item">
-                <div className="set-item-left">
-                  <span className="set-icon">
-                    <MonitorCog size={18} />
-                  </span>
-                  <div className="set-meta">
-                    <div className="set-title">
-                      虚拟显示器
-                      <span
-                        style={{
-                          marginLeft: 8,
-                          fontSize: 11,
-                          padding: "2px 7px",
-                          borderRadius: 999,
-                          background:
-                            vddStatus?.status === "active" || vddStatus?.status === "ready"
-                              ? "rgba(56,189,248,0.16)"
-                              : "rgba(148,163,184,0.16)",
-                          color:
-                            vddStatus?.status === "active" || vddStatus?.status === "ready"
-                              ? "#38bdf8"
-                              : "var(--text-sec)",
-                        }}
-                      >
-                        {vddStatus?.status === "active"
-                          ? vddStatus.solo_mode_active
-                            ? "独占熄屏"
-                            : "运行中"
-                          : vddStatus?.status === "ready"
-                          ? "就绪"
-                          : "未安装驱动"}
+                  <div className="set-meta" style={{ minWidth: 0, flex: 1 }}>
+                    <div className="set-title" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <span>{user.display_name || user.username}</span>
+                      <span className={`pill-status ${user.email_verified || user.phone_verified ? "ok" : ""}`}>
+                        <BadgeCheck size={11} />
+                        {user.email_verified || user.phone_verified ? "已验证" : "未绑定邮箱"}
                       </span>
                     </div>
-                    <div className="set-sub">
-                      {vddStatus?.render_gpu_name
-                        ? `无屏自动建屏 · ${vddStatus.render_gpu_name}`
-                        : "无屏或合盖自动建屏"}
+                    <div className="set-sub" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                      {user.username}
+                      {user.email ? ` · ${user.email}` : ""}
                     </div>
                   </div>
                 </div>
                 <div className="set-item-right" style={{ gap: 8 }}>
-                  <button
-                    className="btn-ghost"
-                    style={{ height: 28, padding: "0 10px", fontSize: 12 }}
-                    disabled={vddBusy}
-                    onClick={() => void refreshVddStatus()}
-                  >
-                    {vddBusy ? "检测中..." : "刷新状态"}
-                  </button>
-                  {vddStatus?.solo_mode_active && (
-                    <button
-                      className="btn-ghost"
-                      style={{ height: 28, padding: "0 10px", fontSize: 12, color: "#f87171" }}
-                      onClick={async () => {
-                        await native.emergencyRestoreVdd();
-                        await refreshVddStatus();
-                        onToast("已恢复本机实体显示器拓扑");
-                      }}
-                    >
-                      恢复实体屏
+                  {onOpenProfile && (
+                    <button className="btn btn-sm" onClick={onOpenProfile}>
+                      <Pencil size={12} /> 编辑资料
                     </button>
                   )}
-                  <button
-                    className={`switch ${prefs.autoHeadlessVdd ? "on" : ""}`}
-                    onClick={() =>
-                      void onUpdatePrefs({ autoHeadlessVdd: !prefs.autoHeadlessVdd }, true)
-                    }
-                    aria-label="无显示器自动创建虚拟显示器"
-                    title="无物理显示器或合盖主机自动启用虚拟屏"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* 客户端锁定（带真实 PIN 保护，还原截图 7 底部） */}
-            <div className="set-card">
-              <div className="set-item">
-                <div className="set-item-left">
-                  <span className="set-icon">
-                    <Lock size={18} />
-                  </span>
-                  <div className="set-meta">
-                    <div className="set-title">客户端锁定</div>
-                    <div className="set-sub">锁定时需密码解锁</div>
-                  </div>
-                </div>
-                <div className="set-item-right">
-                  <button
-                    className={`switch ${prefs.clientLockEnabled ? "on" : ""}`}
-                    onClick={() => void handleToggleClientLock()}
-                    aria-label="客户端锁定"
-                  />
-                  <button
-                    className="tb-icon-btn"
-                    title="配置锁屏密码"
-                    onClick={() => setShowLockConfig((v) => !v)}
-                  >
-                    <ChevronDown
-                      size={15}
-                      style={{
-                        transform: showLockConfig ? "rotate(180deg)" : "none",
-                        transition: "transform 0.2s",
-                      }}
-                    />
+                  <button className="btn btn-sm btn-danger" onClick={onLoggedOut}>
+                    <LogOut size={12} /> 退出登录
                   </button>
                 </div>
               </div>
 
-              {showLockConfig && (
-                <div className="set-subpanel panel-anim">
-                  <div className="set-sub" style={{ marginBottom: 8 }}>
-                    {prefs.clientLockPinHash
-                      ? "输入当前密码以修改或关闭锁定"
-                      : "首次启用请设置 4~16 位解锁密码"}
-                  </div>
-                  <div className="field-group" style={{ gap: 8 }}>
-                    {prefs.clientLockPinHash && (
-                      <input
-                        className="input"
-                        type="password"
-                        value={lockCurPin}
-                        onChange={(e) => setLockCurPin(e.target.value)}
-                        placeholder="当前锁屏密码"
-                        maxLength={16}
-                      />
-                    )}
-                    <div className="inline-row">
-                      <input
-                        className="input"
-                        type="password"
-                        value={lockNewPin}
-                        onChange={(e) => setLockNewPin(e.target.value)}
-                        placeholder="新锁屏密码（4~16 位字母/数字）"
-                        maxLength={16}
-                      />
-                      <input
-                        className="input"
-                        type="password"
-                        value={lockConfirmPin}
-                        onChange={(e) => setLockConfirmPin(e.target.value)}
-                        placeholder="确认新密码"
-                        maxLength={16}
-                      />
-                    </div>
-                    <div className="inline-row" style={{ justifyContent: "space-between" }}>
-                      <div className="inline-row">
-                        <button
-                          className="btn btn-primary btn-sm"
-                          disabled={lockBusy}
-                          onClick={() => void handleSaveClientPin()}
-                        >
-                          {prefs.clientLockPinHash ? "更新密码并开启" : "保存并开启锁定"}
-                        </button>
-                        {prefs.clientLockEnabled && (
-                          <button className="btn btn-sm" onClick={onLockNow}>
-                            <Lock size={12} /> 立即锁定
-                          </button>
-                        )}
-                      </div>
-                      {prefs.clientLockEnabled && (
-                        <button
-                          className="btn btn-danger btn-sm"
-                          disabled={lockBusy}
-                          onClick={() => void handleDisableClientLock()}
-                        >
-                          验证密码并关闭
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* 账号与密码管理 */}
-            <div className="set-card">
               <div className="set-item">
                 <div className="set-item-left">
                   <span className="set-icon">
-                    <UserCheck size={18} />
+                    <UserCheck size={17} />
                   </span>
                   <div className="set-meta">
                     <div className="set-title">账号昵称</div>
-                    <div className="set-sub">{user.username}</div>
                   </div>
                 </div>
-                <div className="inline-row" style={{ width: 220 }}>
+                <div className="inline-row" style={{ width: 220, flexWrap: "nowrap" }}>
                   <input
                     className="input"
                     value={displayDraft}
@@ -1726,7 +1360,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       className="input"
                       value={bindTarget}
                       onChange={(e) => setBindTarget(e.target.value)}
-                      placeholder={bindChannel === "sms" ? "输入手机号" : "输入邮箱地址"}
+                      placeholder="输入邮箱地址"
                     />
                     <button
                       className="btn btn-sm"
@@ -1760,14 +1394,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </div>
               )}
+            </div>
 
+            {/* 登录与安全 */}
+            <div className="set-card">
               <div className="set-item">
                 <div className="set-item-left">
                   <span className="set-icon">
                     <KeyRound size={17} />
                   </span>
                   <div className="set-meta">
-                    <div className="set-title">登录密码</div>
+                    <div className="set-title">修改登录密码</div>
                   </div>
                 </div>
                 <button className="btn btn-sm" onClick={() => setShowPwForm((v) => !v)}>
@@ -1837,6 +1474,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       if (totpSecret) {
                         setTotpSecret(null);
                         setTotpUri(null);
+                        setTotpQrUrl(null);
                         setTotpCodeDraft("");
                         return;
                       }
@@ -1859,40 +1497,82 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
               {totpSecret && !user.totp_enabled && (
                 <div className="set-subpanel panel-anim">
-                  <div className="set-sub" style={{ marginBottom: 6 }}>
-                    请在验证器中手动添加密钥 <code>{totpSecret}</code>
-                    {totpUri ? `（或 URI：${totpUri}）` : ""}
-                  </div>
-                  <div className="inline-form">
-                    <input
-                      className="input"
-                      maxLength={6}
-                      value={totpCodeDraft}
-                      onChange={(e) => setTotpCodeDraft(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                      placeholder="输入 6 位动态码确认启用"
-                    />
-                    <button
-                      className="btn btn-sm btn-primary"
-                      style={{ flexShrink: 0 }}
-                      disabled={totpBusy || totpCodeDraft.length !== 6}
-                      onClick={async () => {
-                        setTotpBusy(true);
-                        try {
-                          await hubTotpConfirm(prefs.hubHttp, token, totpCodeDraft);
-                          setTotpSecret(null);
-                          setTotpUri(null);
-                          setTotpCodeDraft("");
-                          onUserUpdated({ ...user, totp_enabled: true });
-                          onToast("已开启两步验证 (TOTP)");
-                        } catch (e: unknown) {
-                          onToast(e instanceof Error ? e.message : "启用失败");
-                        } finally {
-                          setTotpBusy(false);
-                        }
-                      }}
-                    >
-                      确认开启
-                    </button>
+                  <div className="totp-setup-card">
+                    <div className="totp-qr-box">
+                      {totpQrUrl ? (
+                        <img src={totpQrUrl} alt="两步验证二维码" width={148} height={148} />
+                      ) : (
+                        <div className="totp-qr-placeholder">
+                          <ArcSpinnerSvg size={20} />
+                        </div>
+                      )}
+                    </div>
+                    <div className="totp-setup-right">
+                      <div className="set-sub" style={{ marginTop: 0 }}>
+                        扫描二维码或复制密钥至验证器
+                      </div>
+                      <div className="totp-secret-row">
+                        <code className="totp-secret-code">{formattedTotpSecret}</code>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(totpSecret);
+                            setTotpCopied(true);
+                            setTimeout(() => setTotpCopied(false), 2000);
+                            onToast("已复制密钥");
+                          }}
+                        >
+                          {totpCopied ? <AnimatedCheckSvg size={12} color="#30d158" /> : <Copy size={12} />}
+                          {totpCopied ? "已复制" : "复制密钥"}
+                        </button>
+                        {totpUri && (
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            onClick={() => {
+                              void navigator.clipboard.writeText(totpUri);
+                              onToast("已复制 URI");
+                            }}
+                          >
+                            复制 URI
+                          </button>
+                        )}
+                      </div>
+                      <div className="inline-form">
+                        <input
+                          className="input mono"
+                          maxLength={6}
+                          inputMode="numeric"
+                          value={totpCodeDraft}
+                          onChange={(e) => setTotpCodeDraft(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                          placeholder="输入 6 位动态码"
+                        />
+                        <button
+                          className="btn btn-sm btn-primary"
+                          style={{ flexShrink: 0 }}
+                          disabled={totpBusy || totpCodeDraft.length !== 6}
+                          onClick={async () => {
+                            setTotpBusy(true);
+                            try {
+                              await hubTotpConfirm(prefs.hubHttp, token, totpCodeDraft);
+                              setTotpSecret(null);
+                              setTotpUri(null);
+                              setTotpQrUrl(null);
+                              setTotpCodeDraft("");
+                              onUserUpdated({ ...user, totp_enabled: true });
+                              onToast("已开启两步验证");
+                            } catch (e: unknown) {
+                              onToast(e instanceof Error ? e.message : "启用失败");
+                            } finally {
+                              setTotpBusy(false);
+                            }
+                          }}
+                        >
+                          确认开启
+                        </button>
+                      </div>
+                    </div>
                   </div>
                 </div>
               )}
@@ -1901,11 +1581,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div className="set-subpanel panel-anim">
                   <div className="inline-form">
                     <input
-                      className="input"
+                      className="input mono"
                       maxLength={6}
+                      inputMode="numeric"
                       value={totpCodeDraft}
                       onChange={(e) => setTotpCodeDraft(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                      placeholder="输入当前 6 位动态码以关闭 2FA"
+                      placeholder="输入 6 位动态码以关闭 2FA"
                     />
                     <button
                       className="btn btn-sm btn-danger"
@@ -1969,7 +1650,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {showSessions && (
                 <div className="set-subpanel panel-anim">
                   {sessionsList.length === 0 ? (
-                    <div className="set-sub">暂无其他活跃会话记录</div>
+                    <div className="set-sub">暂无其他活跃会话</div>
                   ) : (
                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                       {sessionsList.map((s) => (
@@ -1984,8 +1665,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           }}
                         >
                           <span>
-                            会话 {s.sid.slice(0, 8)} · 登录于{" "}
-                            {new Date(s.created_at_ms).toLocaleString()}
+                            会话 {s.sid.slice(0, 8)} · {new Date(s.created_at_ms).toLocaleString()}
                           </span>
                           <button
                             className="btn btn-sm btn-danger"
@@ -1993,9 +1673,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               try {
                                 await hubRevokeSession(prefs.hubHttp, token, s.sid);
                                 setSessionsList((prev) => prev.filter((x) => x.sid !== s.sid));
-                                onToast(`已吊销会话 ${s.sid.slice(0, 8)}`);
+                                onToast(`已下线会话 ${s.sid.slice(0, 8)}`);
                               } catch (e: unknown) {
-                                onToast(e instanceof Error ? e.message : "吊销失败");
+                                onToast(e instanceof Error ? e.message : "下线失败");
                               }
                             }}
                           >
@@ -2029,17 +1709,441 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     }
                   }}
                 >
-                  全部退出
+                  全部下线
                 </button>
               </div>
+            </div>
+
+            {/* 本机防护与协助 */}
+            <div className="set-card">
+              <div className="set-item">
+                <div className="set-item-left">
+                  <span className="set-icon">
+                    <Lock size={18} />
+                  </span>
+                  <div className="set-meta">
+                    <div className="set-title">客户端锁定 PIN</div>
+                    <div className="set-sub">锁定时需密码解锁</div>
+                  </div>
+                </div>
+                <div className="set-item-right">
+                  <button
+                    className={`switch ${prefs.clientLockEnabled ? "on" : ""}`}
+                    onClick={() => void handleToggleClientLock()}
+                    aria-label="客户端锁定"
+                  />
+                  <button
+                    className="tb-icon-btn"
+                    title="配置锁屏密码"
+                    onClick={() => setShowLockConfig((v) => !v)}
+                  >
+                    <ChevronDown
+                      size={15}
+                      style={{
+                        transform: showLockConfig ? "rotate(180deg)" : "none",
+                        transition: "transform 0.2s",
+                      }}
+                    />
+                  </button>
+                </div>
+              </div>
+
+              {showLockConfig && (
+                <div className="set-subpanel panel-anim">
+                  <div className="set-sub" style={{ marginBottom: 8 }}>
+                    {prefs.clientLockPinHash
+                      ? "输入当前密码修改或关闭锁定"
+                      : "设置 4~16 位解锁密码"}
+                  </div>
+                  <div className="field-group" style={{ gap: 8 }}>
+                    {prefs.clientLockPinHash && (
+                      <input
+                        className="input"
+                        type="password"
+                        value={lockCurPin}
+                        onChange={(e) => setLockCurPin(e.target.value)}
+                        placeholder="当前锁屏密码"
+                        maxLength={16}
+                      />
+                    )}
+                    <div className="inline-row">
+                      <input
+                        className="input"
+                        type="password"
+                        value={lockNewPin}
+                        onChange={(e) => setLockNewPin(e.target.value)}
+                        placeholder="新密码（4~16 位）"
+                        maxLength={16}
+                      />
+                      <input
+                        className="input"
+                        type="password"
+                        value={lockConfirmPin}
+                        onChange={(e) => setLockConfirmPin(e.target.value)}
+                        placeholder="确认新密码"
+                        maxLength={16}
+                      />
+                    </div>
+                    <div className="inline-row" style={{ justifyContent: "space-between" }}>
+                      <div className="inline-row">
+                        <button
+                          className="btn btn-primary btn-sm"
+                          disabled={lockBusy}
+                          onClick={() => void handleSaveClientPin()}
+                        >
+                          {prefs.clientLockPinHash ? "更新并开启" : "保存并开启"}
+                        </button>
+                        {prefs.clientLockEnabled && (
+                          <button className="btn btn-sm" onClick={onLockNow}>
+                            <Lock size={12} /> 立即锁定
+                          </button>
+                        )}
+                      </div>
+                      {prefs.clientLockEnabled && (
+                        <button
+                          className="btn btn-danger btn-sm"
+                          disabled={lockBusy}
+                          onClick={() => void handleDisableClientLock()}
+                        >
+                          关闭锁定
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="set-item">
+                <div className="set-item-left">
+                  <span className="set-icon">
+                    <Monitor size={18} />
+                  </span>
+                  <div className="set-meta">
+                    <div className="set-title">允许同账号设备控制</div>
+                    <div className="set-sub">同账号免码直连</div>
+                  </div>
+                </div>
+                <div className="set-item-right">
+                  <button
+                    className={`switch ${localInfo?.host_running ? "on" : ""}`}
+                    onClick={() => void onToggleAllowHost()}
+                    aria-label="允许同账号设备控制"
+                  />
+                </div>
+              </div>
+
+              <div className="set-item">
+                <div className="set-item-left">
+                  <span className="set-icon">
+                    <ShieldCheck size={18} />
+                  </span>
+                  <div className="set-meta">
+                    <div className="set-title">允许他人远程协助</div>
+                    <div className="set-sub">关闭后拒绝协助连接</div>
+                  </div>
+                </div>
+                <div className="set-item-right">
+                  <button
+                    className={`switch ${prefs.allowRemoteAssist ? "on" : ""}`}
+                    onClick={() => {
+                      const next = !prefs.allowRemoteAssist;
+                      void onUpdatePrefs({ allowRemoteAssist: next }, true);
+                      onToast(next ? "已允许他人远程协助" : "已暂停他人远程协助");
+                    }}
+                    aria-label="允许他人远程协助"
+                  />
+                </div>
+              </div>
+
+              <div className="set-item set-item-indented">
+                <div className="set-item-left">
+                  <div className="set-meta">
+                    <div className="set-title">协助验证码策略</div>
+                    <div className="set-sub mono">
+                      当前：{localInfo?.assist_code || "---"}
+                    </div>
+                  </div>
+                </div>
+                <div className="inline-row" style={{ gap: 8 }}>
+                  <select
+                    className="uu-select"
+                    value={prefs.assistAuthMode}
+                    onChange={async (e) => {
+                      const mode = e.target.value as AssistAuthMode;
+                      if (mode === "custom_fixed") {
+                        if (prefs.customAssistCode) {
+                          try {
+                            await native.setAssistCode(prefs.customAssistCode);
+                            await onRefreshLocal();
+                            await onUpdatePrefs({ assistAuthMode: mode }, true);
+                            onToast("已切换至固定安全码");
+                          } catch {
+                            setShowCustomAssist(true);
+                          }
+                        } else {
+                          setShowCustomAssist(true);
+                          await onUpdatePrefs({ assistAuthMode: mode });
+                        }
+                      } else {
+                        await native.refreshAssistCode().catch(() => {});
+                        await onRefreshLocal();
+                        await onUpdatePrefs({ assistAuthMode: mode }, true);
+                        onToast("已切换为临时验证码");
+                      }
+                    }}
+                  >
+                    <option value="temp_only">临时验证码</option>
+                    <option value="custom_fixed">固定安全码</option>
+                  </select>
+                  <button
+                    className="btn btn-sm"
+                    title="自定义安全码"
+                    onClick={() => {
+                      if (!showCustomAssist && prefs.customAssistCode && !assistDraft) {
+                        setAssistDraft(prefs.customAssistCode);
+                      }
+                      setShowCustomAssist((v) => !v);
+                    }}
+                  >
+                    自定义
+                  </button>
+                  <button
+                    className="tb-icon-btn"
+                    title="刷新临时验证码"
+                    onClick={async () => {
+                      await native.refreshAssistCode();
+                      await onRefreshLocal();
+                      const nextMode =
+                        prefs.assistAuthMode === "custom_fixed"
+                          ? "temp_only"
+                          : prefs.assistAuthMode;
+                      await onUpdatePrefs({ assistAuthMode: nextMode }, true);
+                      onToast("安全码已刷新");
+                    }}
+                  >
+                    <RefreshCw size={14} />
+                  </button>
+                </div>
+              </div>
+
+              {showCustomAssist && (
+                <div className="set-subpanel panel-anim">
+                  <div className="inline-row">
+                    <input
+                      className="input mono"
+                      value={assistDraft}
+                      onChange={(e) => setAssistDraft(e.target.value)}
+                      placeholder="4~16 位字母或数字安全码"
+                      maxLength={16}
+                    />
+                    <button
+                      className="btn btn-sm btn-primary"
+                      style={{ flexShrink: 0 }}
+                      onClick={async () => {
+                        try {
+                          const applied = await native.setAssistCode(assistDraft);
+                          await onRefreshLocal();
+                          await onUpdatePrefs(
+                            { assistAuthMode: "custom_fixed", customAssistCode: applied },
+                            true
+                          );
+                          setAssistDraft("");
+                          setShowCustomAssist(false);
+                          onToast("自定义安全码已生效");
+                        } catch (e: unknown) {
+                          onToast(String(e));
+                        }
+                      }}
+                    >
+                      应用
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="set-item">
+                <div className="set-item-left">
+                  <span className="set-icon">
+                    <FolderOpen size={18} />
+                  </span>
+                  <div className="set-meta">
+                    <div className="set-title">协助时允许文件互传</div>
+                    <div className="set-sub">仅限他人协助生效</div>
+                  </div>
+                </div>
+                <div className="set-item-right">
+                  <button
+                    className={`switch ${prefs.allowAssistFileTransfer ? "on" : ""}`}
+                    onClick={() =>
+                      void onUpdatePrefs(
+                        { allowAssistFileTransfer: !prefs.allowAssistFileTransfer },
+                        true
+                      )
+                    }
+                    aria-label="协助时允许文件互传"
+                  />
+                </div>
+              </div>
+
+              <div className="set-item">
+                <div className="set-item-left">
+                  <span className="set-icon">
+                    <EyeOff size={18} />
+                  </span>
+                  <div className="set-meta">
+                    <div className="set-title">被控默认开启防窥隐私屏</div>
+                    <div className="set-sub">防旁人窥视画面</div>
+                  </div>
+                </div>
+                <div className="set-item-right">
+                  <button
+                    className="privacy-wp-pill"
+                    onClick={() => setShowPrivacyWallpaperConfig((v) => !v)}
+                    title="选择隐私屏保壁纸"
+                  >
+                    <span>{getPrivacyWallpaperLabel(prefs.privacyWallpaper)}</span>
+                    <ChevronDown
+                      size={14}
+                      style={{
+                        transform: showPrivacyWallpaperConfig ? "rotate(180deg)" : "none",
+                        transition: "transform 0.2s",
+                      }}
+                    />
+                  </button>
+                  <button
+                    className={`switch ${prefs.privacyScreen ? "on" : ""}`}
+                    onClick={() =>
+                      void onUpdatePrefs({ privacyScreen: !prefs.privacyScreen }, true)
+                    }
+                    aria-label="防窥隐私屏"
+                  />
+                </div>
+              </div>
+
+              {showPrivacyWallpaperConfig && (
+                <div className="set-subpanel panel-anim">
+                  <div className="set-sub" style={{ marginBottom: 10 }}>
+                    按 Ctrl+Alt+P 可随时解除隐私屏
+                  </div>
+                  <div className="privacy-wp-grid">
+                    {PRIVACY_WALLPAPER_PRESETS.map((wp) => {
+                      const active = prefs.privacyWallpaper === wp.id;
+                      return (
+                        <button
+                          key={wp.id}
+                          type="button"
+                          className={`privacy-wp-card ${active ? "active" : ""}`}
+                          onClick={() => {
+                            void onUpdatePrefs({ privacyWallpaper: wp.id }, true);
+                            onToast(`隐私壁纸已设为「${wp.label}」`);
+                          }}
+                        >
+                          <div className="privacy-wp-thumb">
+                            {wp.thumb ? (
+                              <img src={wp.thumb} alt={wp.label} loading="lazy" />
+                            ) : (
+                              <div className="privacy-wp-solid-black">
+                                <Lock size={15} />
+                              </div>
+                            )}
+                            {active && (
+                              <span className="privacy-wp-badge" aria-hidden="true">
+                                <Check size={11} />
+                              </span>
+                            )}
+                          </div>
+                          <span className="privacy-wp-name">{wp.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}
 
-        {/* ==================== TAB: 键盘（还原截图 8, 9, 10, 11） ==================== */}
-        {tab === "keyboard" && (
+        {/* ==================== TAB: 操控与剪贴板 ==================== */}
+        {tab === "control" && (
           <div className="settings-stack">
-            {/* 仅控制端响应的快捷键 */}
+            {/* 剪贴板同步 */}
+            <div className="set-card">
+              <div className="set-item">
+                <div className="set-item-left">
+                  <span className="set-icon">
+                    <ClipboardCheck size={18} />
+                  </span>
+                  <div className="set-meta">
+                    <div className="set-title">双向剪贴板同步</div>
+                  </div>
+                </div>
+                <div className="set-item-right">
+                  <button
+                    className={`switch ${prefs.clipboard ? "on" : ""}`}
+                    onClick={() => void onUpdatePrefs({ clipboard: !prefs.clipboard }, true)}
+                  />
+                </div>
+              </div>
+
+              {prefs.clipboard && (
+                <>
+                  <div className="set-item">
+                    <div className="set-item-left">
+                      <span className="set-icon">
+                        <ArrowLeftRight size={17} />
+                      </span>
+                      <div className="set-meta">
+                        <div className="set-title">同步方向</div>
+                      </div>
+                    </div>
+                    <div className="set-item-right">
+                      <div className="chip-group">
+                        {(
+                          [
+                            { id: "bidirectional", label: "双向" },
+                            { id: "send_only", label: "仅发送" },
+                            { id: "receive_only", label: "仅接收" },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            className={`chip-btn ${prefs.clipboardDirection === opt.id ? "active" : ""}`}
+                            onClick={() => void onUpdatePrefs({ clipboardDirection: opt.id }, true)}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="set-item">
+                    <div className="set-item-left">
+                      <span className="set-icon">
+                        <ShieldCheck size={18} />
+                      </span>
+                      <div className="set-meta">
+                        <div className="set-title">敏感内容拦截</div>
+                        <div className="set-sub">阻止密钥跨设备同步</div>
+                      </div>
+                    </div>
+                    <div className="set-item-right">
+                      <button
+                        className={`switch ${prefs.clipboardBlockSensitive ? "on" : ""}`}
+                        onClick={() =>
+                          void onUpdatePrefs(
+                            { clipboardBlockSensitive: !prefs.clipboardBlockSensitive },
+                            true
+                          )
+                        }
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* 本地快捷键 */}
             <div className="set-card">
               <div className="set-item">
                 <div className="set-item-left">
@@ -2047,7 +2151,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <Keyboard size={18} />
                   </span>
                   <div className="set-meta">
-                    <div className="set-title">仅控制端响应的快捷键</div>
+                    <div className="set-title">本地快捷键</div>
                     <div className="set-sub">仅在本机生效</div>
                   </div>
                 </div>
@@ -2058,13 +2162,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     setRecordingLocalOnly((v) => !v);
                   }}
                 >
-                  {recordingLocalOnly ? "请按下组合键 (Esc 取消)" : "添加"}
+                  {recordingLocalOnly ? "按下组合键 (Esc 取消)" : "添加"}
                 </button>
               </div>
 
               {prefs.localOnlyShortcuts.length === 0 ? (
                 <div className="set-item set-item-indented">
-                  <span className="set-sub">当前暂无配置</span>
+                  <span className="set-sub">暂无配置</span>
                 </div>
               ) : (
                 prefs.localOnlyShortcuts.map((combo) => {
@@ -2117,7 +2221,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     onToast("已还原默认功能快捷键");
                   }}
                 >
-                  <RotateCcw size={12} /> 还原默认按键
+                  <RotateCcw size={12} /> 还原默认
                 </button>
               </div>
 
@@ -2132,7 +2236,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <div className="inline-row" style={{ gap: 6 }}>
                       {isRec ? (
                         <>
-                          <span className="keycap-recording">请按下组合键... (Esc 取消)</span>
+                          <span className="keycap-recording">按下组合键 (Esc 取消)</span>
                           {keys.length > 0 && (
                             <button
                               className="tb-icon-btn"
@@ -2181,7 +2285,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               })}
             </div>
 
-            {/* 远控 macOS 按键映射 */}
+            {/* macOS 按键映射 */}
             <div className="set-card">
               <div className="set-item">
                 <div className="set-item-left">
@@ -2189,7 +2293,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <Command size={18} />
                   </span>
                   <div className="set-meta">
-                    <div className="set-title">远控 macOS 按键映射</div>
+                    <div className="set-title">macOS 按键映射</div>
                   </div>
                 </div>
                 <button
@@ -2199,7 +2303,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     onToast("已还原 macOS 默认按键映射");
                   }}
                 >
-                  还原默认按键
+                  <RotateCcw size={12} /> 还原默认
                 </button>
               </div>
 
@@ -2416,9 +2520,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         <Globe size={18} />
                       </span>
                       <div className="set-meta">
-                        <div className="set-title">强制中转连接</div>
+                        <div className="set-title">强制纯中转模式</div>
                         <div className="set-sub">
-                          {effectiveAllowRelay ? "全程走服务器中转" : "中转服务维护中"}
+                          {effectiveAllowRelay
+                            ? "默认关闭：连接时自动打洞，仅辅助提速并及时释放"
+                            : "中转服务维护中"}
                         </div>
                       </div>
                     </div>
@@ -2492,7 +2598,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             onToast(
                               nextAllow
                                 ? "已开启全网纯服务器中转"
-                                : "已关闭纯服务器中转（客户端将提示中转服务维护中）"
+                                : "已关闭纯服务器中转"
                             );
                           } catch (e: unknown) {
                             onToast(`切换失败: ${e instanceof Error ? e.message : String(e)}`);
@@ -2504,40 +2610,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </div>
                   </div>
 
-                  <div className="set-item" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
-                    <div className="set-title">服务器节点（管理员）</div>
-                  <div className="inline-row">
-                    <input
-                      className="input mono"
-                      value={serverDraft}
-                      onChange={(e) => setServerDraft(e.target.value)}
-                    />
-                    <button
-                      className="btn btn-sm"
-                      style={{ flexShrink: 0 }}
-                      onClick={() => setServerDraft(DEFAULT_HUB_HTTP)}
-                    >
-                      默认
-                    </button>
-                    <button
-                      className="btn btn-sm btn-primary"
-                      style={{ flexShrink: 0 }}
-                      onClick={async () => {
-                        const candidate = serverDraft.trim() || DEFAULT_HUB_HTTP;
-                        const check = validateHubHttpUrl(candidate);
-                        if (!check.ok) {
-                          onToast(check.error);
-                          return;
-                        }
-                        await onUpdatePrefs({ hubHttp: check.value }, true);
-                        await runHealthCheck(check.value);
-                        onToast("服务器地址已保存");
-                      }}
-                    >
-                      保存
-                    </button>
+                  <div className="set-item is-stacked">
+                    <div className="set-title">节点配置（管理员）</div>
+                    <div className="inline-row">
+                      <input
+                        className="input mono"
+                        value={serverDraft}
+                        onChange={(e) => setServerDraft(e.target.value)}
+                      />
+                      <button
+                        className="btn btn-sm"
+                        style={{ flexShrink: 0 }}
+                        onClick={() => setServerDraft(DEFAULT_HUB_HTTP)}
+                      >
+                        默认
+                      </button>
+                      <button
+                        className="btn btn-sm btn-primary"
+                        style={{ flexShrink: 0 }}
+                        onClick={async () => {
+                          const candidate = serverDraft.trim() || DEFAULT_HUB_HTTP;
+                          const check = validateHubHttpUrl(candidate);
+                          if (!check.ok) {
+                            onToast(check.error);
+                            return;
+                          }
+                          await onUpdatePrefs({ hubHttp: check.value }, true);
+                          await runHealthCheck(check.value);
+                          onToast("节点地址已保存");
+                        }}
+                      >
+                        保存
+                      </button>
+                    </div>
                   </div>
-                </div>
                 </>
               ) : (
                 <div className="set-item">
@@ -2546,7 +2652,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <Server size={17} />
                     </span>
                     <div className="set-meta">
-                      <div className="set-title">服务器节点</div>
+                      <div className="set-title">节点配置</div>
                       <div className="set-sub">官方加密加速节点</div>
                     </div>
                   </div>
@@ -2554,57 +2660,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               )}
             </div>
-
-            {/* 本机标识与重置 */}
-            <div className="set-card">
-              <div className="set-item">
-                <div className="set-item-left">
-                  <span className="set-icon">
-                    <KeyRound size={17} />
-                  </span>
-                  <div className="set-meta">
-                    <div className="set-title">本机永久设备标识</div>
-                    <div className="set-sub mono">{localInfo?.device_id || "---"}</div>
-                  </div>
-                </div>
-                <button
-                  className="btn btn-sm"
-                  onClick={() => {
-                    if (!localInfo?.device_id) return;
-                    void navigator.clipboard.writeText(localInfo.device_id);
-                    setCopiedId(true);
-                    setTimeout(() => setCopiedId(false), 1600);
-                    onToast("已复制设备标识");
-                  }}
-                >
-                  {copiedId ? <AnimatedCheckSvg size={13} color="#30d158" /> : <Copy size={13} />}
-                  {copiedId ? "已复制" : "复制"}
-                </button>
-              </div>
-
-              <div className="set-item">
-                <div className="set-item-left">
-                  <span className="set-icon">
-                    <RotateCcw size={17} />
-                  </span>
-                  <div className="set-meta">
-                    <div className="set-title">重置所有偏好设置</div>
-                    <div className="set-sub">恢复为默认设置</div>
-                  </div>
-                </div>
-                <button className="btn btn-sm btn-danger" onClick={onResetDefaults}>
-                  恢复默认
-                </button>
-              </div>
-            </div>
           </div>
         )}
 
-        {/* ==================== TAB: 画面与音频（Qlink 核心串流引擎） ==================== */}
+        {/* ==================== TAB: 画面与音频 ==================== */}
         {tab === "media" && (
           <div className="settings-stack">
             <div className="set-card">
-              <div className="set-item">
+              <div className="set-item is-stacked">
                 <div className="set-item-left">
                   <span className="set-icon">
                     <Monitor size={18} />
@@ -2614,7 +2677,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <div className="set-sub">按需选择清晰度</div>
                   </div>
                 </div>
-                <div className="inline-row" style={{ gap: 6 }}>
+                <div className="chip-group">
                   {QUALITY_PRESETS.map((p) => (
                     <button
                       key={p.id}
@@ -2641,44 +2704,53 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     }}
                   >
                     <span>自定义</span>
-                    <span className="chip-sub">码率</span>
+                    <span className="chip-sub">{bitrateMbps}M</span>
                   </button>
                 </div>
               </div>
 
               {(customBitrateOpen || (!prefs.autoQuality && !activePreset)) && (
-                <div className="set-item">
-                  <div className="set-item-left">
-                    <span className="set-icon">
-                      <SlidersHorizontal size={17} />
-                    </span>
-                    <div className="set-meta">
-                      <div className="set-title">自定义码率上限</div>
-                      <div className="set-sub">当前 {(prefs.bitrateKbps / 1000).toFixed(0)} Mbps</div>
+                <div className="set-item is-stacked">
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                    <div className="set-item-left">
+                      <span className="set-icon">
+                        <SlidersHorizontal size={17} />
+                      </span>
+                      <div className="set-meta">
+                        <div className="set-title">自定义码率上限</div>
+                      </div>
                     </div>
+                    <span className="bitrate-value-pill mono">{bitrateMbps} Mbps</span>
                   </div>
-                  <select
-                    className="uu-select"
-                    value={prefs.bitrateKbps}
-                    onChange={(e) =>
-                      void onUpdatePrefs(
-                        { autoQuality: false, bitrateKbps: Number(e.target.value) },
-                        true
-                      )
-                    }
-                  >
-                    <option value={6000}>6 Mbps</option>
-                    <option value={14000}>14 Mbps</option>
-                    <option value={24000}>24 Mbps</option>
-                    <option value={40000}>40 Mbps</option>
-                    <option value={60000}>60 Mbps</option>
-                    <option value={80000}>80 Mbps</option>
-                    <option value={100000}>100 Mbps</option>
-                  </select>
+                  <div className="bitrate-slider-row">
+                    <span className="set-sub mono" style={{ marginTop: 0 }}>6M</span>
+                    <input
+                      type="range"
+                      className="bitrate-slider"
+                      min={6}
+                      max={100}
+                      step={2}
+                      value={bitrateMbps}
+                      onChange={(e) => {
+                        const mbps = Number(e.target.value);
+                        void onUpdatePrefs({ autoQuality: false, bitrateKbps: mbps * 1000 }, false);
+                      }}
+                      onPointerUp={(e) => {
+                        const mbps = Number((e.target as HTMLInputElement).value);
+                        void onUpdatePrefs({ autoQuality: false, bitrateKbps: mbps * 1000 }, true);
+                      }}
+                      onKeyUp={(e) => {
+                        const mbps = Number((e.target as HTMLInputElement).value);
+                        void onUpdatePrefs({ autoQuality: false, bitrateKbps: mbps * 1000 }, true);
+                      }}
+                      aria-label="自定义码率上限"
+                    />
+                    <span className="set-sub mono" style={{ marginTop: 0 }}>100M</span>
+                  </div>
                 </div>
               )}
 
-              <div className="set-item">
+              <div className="set-item is-stacked">
                 <div className="set-item-left">
                   <span className="set-icon">
                     <Activity size={18} />
@@ -2688,7 +2760,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <div className="set-sub">支持无限制原生高刷</div>
                   </div>
                 </div>
-                <div className="inline-row" style={{ gap: 6 }}>
+                <div className="chip-group">
                   {FPS_OPTIONS.map((f) => (
                     <button
                       key={f}
@@ -2720,96 +2792,98 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   />
                 </div>
               </div>
+
+              <div className="set-item">
+                <div className="set-item-left">
+                  <span className="set-icon">
+                    <MonitorCog size={18} />
+                  </span>
+                  <div className="set-meta">
+                    <div className="set-title">
+                      虚拟显示器
+                      <span
+                        className={`pill-status ${vddStatus?.status === "active" || vddStatus?.status === "ready" ? "ok" : ""}`}
+                        style={{ marginLeft: 8 }}
+                      >
+                        {vddStatus?.status === "active"
+                          ? vddStatus.solo_mode_active
+                            ? "独占熄屏"
+                            : "运行中"
+                          : vddStatus?.status === "ready"
+                            ? "就绪"
+                            : "未安装驱动"}
+                      </span>
+                    </div>
+                    <div className="set-sub">
+                      {vddStatus?.render_gpu_name
+                        ? `无屏自动建屏 · ${vddStatus.render_gpu_name}`
+                        : "无屏或合盖自动建屏"}
+                    </div>
+                  </div>
+                </div>
+                <div className="set-item-right" style={{ gap: 8 }}>
+                  <button
+                    className="btn-ghost"
+                    disabled={vddBusy}
+                    onClick={() => void refreshVddStatus()}
+                  >
+                    {vddBusy ? "检测中..." : "刷新"}
+                  </button>
+                  {vddStatus?.solo_mode_active && (
+                    <button
+                      className="btn-ghost"
+                      style={{ color: "var(--red)" }}
+                      onClick={async () => {
+                        await native.emergencyRestoreVdd();
+                        await refreshVddStatus();
+                        onToast("已恢复实体显示器");
+                      }}
+                    >
+                      恢复实体屏
+                    </button>
+                  )}
+                  <button
+                    className={`switch ${prefs.autoHeadlessVdd ? "on" : ""}`}
+                    onClick={() =>
+                      void onUpdatePrefs({ autoHeadlessVdd: !prefs.autoHeadlessVdd }, true)
+                    }
+                    aria-label="无显示器自动创建虚拟显示器"
+                  />
+                </div>
+              </div>
             </div>
 
             <div className="set-card">
               <div className="set-item">
                 <div className="set-item-left">
                   <span className="set-icon">
-                    <ClipboardCheck size={18} />
-                  </span>
-                  <div className="set-meta">
-                    <div className="set-title">双向剪贴板同步</div>
-                  </div>
-                </div>
-                <div className="set-item-right">
-                  <button
-                    className={`switch ${prefs.clipboard ? "on" : ""}`}
-                    onClick={() => void onUpdatePrefs({ clipboard: !prefs.clipboard }, true)}
-                  />
-                </div>
-              </div>
-
-              {prefs.clipboard && (
-                <>
-                  <div className="set-item">
-                    <div className="set-item-left">
-                      <span className="set-icon">
-                        <ArrowLeftRight size={17} />
-                      </span>
-                      <div className="set-meta">
-                        <div className="set-title">剪贴板同步方向</div>
-                      </div>
-                    </div>
-                    <div className="set-item-right">
-                      <div className="chip-group">
-                        {(
-                          [
-                            { id: "bidirectional", label: "双向" },
-                            { id: "send_only", label: "仅发送" },
-                            { id: "receive_only", label: "仅接收" },
-                          ] as const
-                        ).map((opt) => (
-                          <button
-                            key={opt.id}
-                            className={`chip-btn ${prefs.clipboardDirection === opt.id ? "active" : ""}`}
-                            onClick={() => void onUpdatePrefs({ clipboardDirection: opt.id }, true)}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="set-item">
-                    <div className="set-item-left">
-                      <span className="set-icon">
-                        <ShieldCheck size={18} />
-                      </span>
-                      <div className="set-meta">
-                        <div className="set-title">拦截敏感凭据剪贴板</div>
-                        <div className="set-sub">阻止密钥跨设备同步</div>
-                      </div>
-                    </div>
-                    <div className="set-item-right">
-                      <button
-                        className={`switch ${prefs.clipboardBlockSensitive ? "on" : ""}`}
-                        onClick={() =>
-                          void onUpdatePrefs(
-                            { clipboardBlockSensitive: !prefs.clipboardBlockSensitive },
-                            true
-                          )
-                        }
-                      />
-                    </div>
-                  </div>
-                </>
-              )}
-
-              <div className="set-item">
-                <div className="set-item-left">
-                  <span className="set-icon">
                     <VolumeX size={18} />
                   </span>
                   <div className="set-meta">
-                    <div className="set-title">被控时静音本机</div>
+                    <div className="set-title">被控端静音</div>
                   </div>
                 </div>
                 <div className="set-item-right">
                   <button
                     className={`switch ${prefs.muteHost ? "on" : ""}`}
                     onClick={() => void onUpdatePrefs({ muteHost: !prefs.muteHost }, true)}
+                  />
+                </div>
+              </div>
+
+              <div className="set-item">
+                <div className="set-item-left">
+                  <span className="set-icon">
+                    <Mic size={17} />
+                  </span>
+                  <div className="set-meta">
+                    <div className="set-title">远程麦克风</div>
+                  </div>
+                </div>
+                <div className="set-item-right">
+                  <button
+                    className={`switch ${prefs.mic ? "on" : ""}`}
+                    onClick={() => void onUpdatePrefs({ mic: !prefs.mic })}
                   />
                 </div>
               </div>
@@ -2828,23 +2902,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <button
                     className={`switch ${prefs.gamepad ? "on" : ""}`}
                     onClick={() => void onUpdatePrefs({ gamepad: !prefs.gamepad }, true)}
-                  />
-                </div>
-              </div>
-
-              <div className="set-item">
-                <div className="set-item-left">
-                  <span className="set-icon">
-                    <Mic size={17} />
-                  </span>
-                  <div className="set-meta">
-                    <div className="set-title">远程麦克风</div>
-                  </div>
-                </div>
-                <div className="set-item-right">
-                  <button
-                    className={`switch ${prefs.mic ? "on" : ""}`}
-                    onClick={() => void onUpdatePrefs({ mic: !prefs.mic })}
                   />
                 </div>
               </div>

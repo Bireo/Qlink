@@ -162,20 +162,20 @@ fn compute_backlog_limit(
     } else {
         // Smooth ~32 ms wire-rate P-frame backlog budget (floor 112 KiB on P2P, up to 640 KiB for
         // PC-to-PC 4K/Original 35-55M so large P-frames + RS-FEC never trip false backlog drops).
-        let dynamic_32ms = ((kbps as usize).saturating_mul(32) / 8).clamp(112 * 1024, 640 * 1024);
+        let dynamic_32ms = ((kbps as usize).saturating_mul(32) / 8).clamp(112 * 1024, 768 * 1024);
         match route {
-            RouteKind::RelayBackup => dynamic_32ms.clamp(64 * 1024, 112 * 1024),
-            _ if hotspot_link => dynamic_32ms.min(160 * 1024),
+            RouteKind::RelayBackup => dynamic_32ms.clamp(64 * 1024, 144 * 1024),
+            _ if hotspot_link => dynamic_32ms.min(448 * 1024),
             _ => dynamic_32ms,
         }
     };
     let fps_clamped = fps.clamp(15, 240) as u64;
     let grace = Duration::from_millis(((2000 / fps_clamped).clamp(20, 65)) as u64);
     let max_cap = match route {
-        RouteKind::RelayBackup => 192 * 1024,
+        RouteKind::RelayBackup => 224 * 1024,
         RouteKind::LanDirect => 1536 * 1024,
-        _ if hotspot_link => 256 * 1024,
-        _ => 896 * 1024,
+        _ if hotspot_link => 640 * 1024,
+        _ => 1024 * 1024,
     };
     if let Some((idr_at, idr_bytes)) = last_idr {
         if now.saturating_duration_since(idr_at) <= grace {
@@ -187,10 +187,10 @@ fn compute_backlog_limit(
 
 fn compute_keyframe_backlog_limit(route: RouteKind, hotspot_link: bool, limit: usize) -> usize {
     match route {
-        RouteKind::LanDirect => 1024 * 1024,
-        RouteKind::RelayBackup => limit.saturating_mul(2).clamp(160 * 1024, 320 * 1024),
-        _ if hotspot_link => limit.saturating_mul(3).clamp(256 * 1024, 512 * 1024),
-        _ => limit.saturating_mul(4).clamp(320 * 1024, 640 * 1024),
+        RouteKind::LanDirect => limit.max(2048 * 1024),
+        RouteKind::RelayBackup => limit.saturating_mul(2).clamp(192 * 1024, 384 * 1024),
+        _ if hotspot_link => limit.saturating_mul(3).clamp(384 * 1024, 960 * 1024),
+        _ => limit.saturating_mul(4).clamp(448 * 1024, 1280 * 1024),
     }
 }
 
@@ -215,24 +215,23 @@ impl HostAudioSender {
             timestamp_48k,
         };
         let encoded = hdr.encode(payload);
-        // Opus (0x20) + 0-RTT XOR-FEC (0x28) travel over zero-HOL QUIC Datagrams so audio never
-        // competes with video in BBR's reliable stream window; legacy ADPCM keeps STREAM_AUDIO_V2.
-        let prefer_dgram = kind == qlink_proto::media::MEDIA_AUDIO_OPUS
-            || kind == qlink_proto::media::MEDIA_AUDIO_OPUS_FEC;
-        if prefer_dgram {
-            if let Some(ref assist) = self.bgp_assist {
-                assist.mirror_datagram_if_active(&encoded);
-            }
-        } else {
-            if let Some(tx) = self.stream_tx.lock().ok().and_then(|g| g.clone()) {
-                match tx.try_send(encoded.clone()) {
-                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => return Ok(()),
-                    Err(mpsc::error::TrySendError::Closed(_)) => {}
-                }
-            }
+        // Send ALL real-time audio packets (Opus, Opus XOR-FEC, and 20ms Stereo ADPCM ~968B)
+        // over zero-HOL QUIC Datagrams so 3-8% Wi-Fi hotspot / 5G random packet drops never
+        // stall audio behind reliable-stream retransmissions (`AudioTrack` underruns!).
+        if let Some(ref assist) = self.bgp_assist {
+            assist.mirror_datagram_if_active(&encoded);
         }
-        self.conn.send_datagram(encoded)?;
-        Ok(())
+        match self.conn.send_datagram(encoded.clone()) {
+            Ok(()) => Ok(()),
+            Err(quinn::SendDatagramError::TooLarge) => {
+                if let Some(tx) = self.stream_tx.lock().ok().and_then(|g| g.clone()) {
+                    let _ = tx.try_send(encoded);
+                    return Ok(());
+                }
+                Err(anyhow!("audio datagram too large and no fallback stream"))
+            }
+            Err(e) => Err(anyhow!(e)),
+        }
     }
 }
 
@@ -397,9 +396,9 @@ impl HostVideoSender {
                     && !startup_pacing
                     && !meta.keyframe
                     && !self.hotspot_link
-                    && count <= 4
+                    && count <= 8
                     && rtt_ms > 0.0
-                    && rtt_ms < 40.0));
+                    && rtt_ms < 35.0));
         let raw_wire_kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
         let wire_kbps = if startup_pacing {
             let progress = (elapsed_ms as f32 / 800.0).clamp(0.0, 1.0);

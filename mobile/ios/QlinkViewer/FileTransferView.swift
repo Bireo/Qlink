@@ -6,6 +6,7 @@ import UIKit
 struct IOSFileTransferView: View {
     @ObservedObject var bridge: QlinkBridge
     let hubHttp: String
+    var authToken: String = ""
     let devices: [AccountDevice]
     let localDeviceId: String
     var lockedTargetId: String? = nil
@@ -23,6 +24,10 @@ struct IOSFileTransferView: View {
     @State private var busyText: String? = nil
     @State private var pausedTransfer: PausedIOSTransfer? = nil
     @State private var errorMsg: String? = nil
+    @State private var permissionHint: String? = nil
+    @State private var showCreateFolderAlert = false
+    @State private var newFolderName: String = ""
+    @State private var pendingDeleteEntry: RemoteDirEntry? = nil
 
     private struct PausedIOSTransfer: Equatable {
         let direction: String // "download" | "upload"
@@ -56,25 +61,43 @@ struct IOSFileTransferView: View {
         return ""
     }
 
+    private var activeDevice: AccountDevice? {
+        devices.first(where: { $0.device_id == activeDeviceId })
+    }
+
+    private var isActiveTargetMobile: Bool {
+        guard let dev = activeDevice else { return false }
+        return MobileFileAgent.isMobileOs(dev.os_name)
+    }
+
+    private var isActiveTargetIOS: Bool {
+        let lower = (activeDevice?.os_name ?? "").lowercased()
+        return lower.contains("ios") || lower.contains("iphone") || lower.contains("ipad")
+    }
+
+    private func isDeviceMobile(_ deviceId: String) -> Bool {
+        guard let dev = devices.first(where: { $0.device_id == deviceId }) else { return false }
+        return MobileFileAgent.isMobileOs(dev.os_name)
+    }
+
     private var filteredEntries: [RemoteDirEntry] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return entries }
-        let normQ = q.replacingOccurrences(of: "/", with: "\\")
+        let isMobile = isActiveTargetMobile
+        let normQ = isMobile ? q.replacingOccurrences(of: "\\", with: "/") : q.replacingOccurrences(of: "/", with: "\\")
         return entries.filter { entry in
             entry.name.localizedCaseInsensitiveContains(q) ||
-                joinWinPath(base: resolvedPath, name: entry.name).localizedCaseInsensitiveContains(normQ)
+                joinRemotePath(base: resolvedPath, name: entry.name, isMobile: isMobile).localizedCaseInsensitiveContains(normQ)
         }
     }
 
     private var activeDeviceName: String {
         if let n = lockedTargetName, !n.isEmpty { return n }
-        return devices.first(where: { $0.device_id == activeDeviceId })?.displayLabel ?? activeDeviceId
+        return activeDevice?.displayLabel ?? activeDeviceId
     }
 
     private var downloadsDir: URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let dir = docs.appendingPathComponent("QlinkDownloads", isDirectory: true)
+        let dir = MobileFileAgent.documentsRoot().appendingPathComponent("QlinkDownloads", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
@@ -88,6 +111,20 @@ struct IOSFileTransferView: View {
                     .foregroundStyle(textPrimary)
                 Spacer()
                 if subTab == 0 && !activeDeviceId.isEmpty {
+                    if isActiveTargetMobile {
+                        Button {
+                            newFolderName = ""
+                            showCreateFolderAlert = true
+                        } label: {
+                            Image(systemName: "folder.badge.plus")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(brandBlue)
+                                .frame(width: 34, height: 34)
+                                .liquidGlassCircle()
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(busyText != nil)
+                    }
                     Button {
                         showFileImporter = true
                     } label: {
@@ -131,9 +168,9 @@ struct IOSFileTransferView: View {
             .padding(.top, onClose == nil ? 12 : 16)
             .padding(.bottom, 10)
 
-            // Segmented Switch: Remote PC vs Local Downloads
+            // Segmented Switch: Remote Device vs Local Downloads
             HStack(spacing: 4) {
-                segmentPill("远程电脑", active: subTab == 0) { subTab = 0 }
+                segmentPill("远程设备", active: subTab == 0) { subTab = 0 }
                 segmentPill("本地文件 (\(localFiles.count))", active: subTab == 1) {
                     refreshLocalFiles()
                     subTab = 1
@@ -259,6 +296,9 @@ struct IOSFileTransferView: View {
         .onAppear {
             refreshLocalFiles()
             if !activeDeviceId.isEmpty {
+                if resolvedPath.isEmpty {
+                    currentPath = isActiveTargetMobile ? "/" : "DESKTOP"
+                }
                 Task { await loadRemoteDir(currentPath) }
             }
         }
@@ -269,7 +309,35 @@ struct IOSFileTransferView: View {
                 resolvedPath = ""
                 searchQuery = ""
                 errorMsg = nil
+                permissionHint = nil
             }
+        }
+        .alert("新建文件夹", isPresented: $showCreateFolderAlert) {
+            TextField("请输入文件夹名称", text: $newFolderName)
+            Button("取消", role: .cancel) { newFolderName = "" }
+            Button("创建") {
+                let name = newFolderName
+                newFolderName = ""
+                Task { await createRemoteMobileFolder(name) }
+            }
+        } message: {
+            Text("将在「\(resolvedPath.isEmpty ? "/" : resolvedPath)」下创建新文件夹")
+        }
+        .alert(
+            "确认删除",
+            isPresented: Binding(
+                get: { pendingDeleteEntry != nil },
+                set: { if !$0 { pendingDeleteEntry = nil } }
+            ),
+            presenting: pendingDeleteEntry
+        ) { entry in
+            Button("取消", role: .cancel) { pendingDeleteEntry = nil }
+            Button("删除", role: .destructive) {
+                pendingDeleteEntry = nil
+                Task { await deleteRemoteMobileEntry(entry) }
+            }
+        } message: { entry in
+            Text("确定删除远程设备上的「\(entry.name)」吗？此操作不可撤销。")
         }
         .fileImporter(
             isPresented: $showFileImporter,
@@ -300,10 +368,10 @@ struct IOSFileTransferView: View {
                     Image(systemName: "folder.badge.questionmark")
                         .font(.system(size: 38))
                         .foregroundStyle(brandBlue)
-                    Text("暂无在线电脑")
+                    Text("暂无在线设备")
                         .font(.headline)
                         .foregroundStyle(textPrimary)
-                    Text("请先在电脑端登录 Qlink，即可在手机与电脑间高速互传文件")
+                    Text("请先在电脑或另一台手机上登录 Qlink，即可在设备间高速互传文件")
                         .font(.footnote)
                         .foregroundStyle(textSecondary)
                         .multilineTextAlignment(.center)
@@ -315,12 +383,13 @@ struct IOSFileTransferView: View {
                 .padding(.top, 10)
             }
         } else {
-            // Device Selector Chips: tap computer name to select & browse, tap again to deselect
+            // Device Selector Chips: tap device name to select & browse, tap again to deselect
             if lockedTargetId == nil && !onlineComputers.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(onlineComputers) { dev in
                             let sel = dev.device_id == activeDeviceId
+                            let devIsMobile = MobileFileAgent.isMobileOs(dev.os_name)
                             Button {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 if sel {
@@ -330,21 +399,26 @@ struct IOSFileTransferView: View {
                                     entries = []
                                     resolvedPath = ""
                                     errorMsg = nil
+                                    permissionHint = nil
                                     loading = false
                                 } else {
+                                    let initialPath = devIsMobile ? "/" : "DESKTOP"
                                     selectedTargetId = dev.device_id
-                                    currentPath = "DESKTOP"
+                                    currentPath = initialPath
                                     searchQuery = ""
                                     entries = []
                                     resolvedPath = ""
                                     errorMsg = nil
-                                    Task { await loadRemoteDir("DESKTOP", clearExisting: true, overrideTargetId: dev.device_id) }
+                                    permissionHint = nil
+                                    Task { await loadRemoteDir(initialPath, clearExisting: true, overrideTargetId: dev.device_id) }
                                 }
                             } label: {
                                 HStack(spacing: 5) {
                                     Circle()
                                         .fill(sel ? Color(red: 0.53, green: 0.94, blue: 0.67) : Color.green)
                                         .frame(width: 6, height: 6)
+                                    Image(systemName: devIsMobile ? "iphone" : "desktopcomputer")
+                                        .font(.system(size: 11, weight: .semibold))
                                     Text(dev.displayLabel)
                                         .font(.caption.weight(.semibold))
                                 }
@@ -368,13 +442,13 @@ struct IOSFileTransferView: View {
             if activeDeviceId.isEmpty {
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 10) {
-                        Image(systemName: "desktopcomputer")
+                        Image(systemName: "laptopcomputer.and.iphone")
                             .font(.system(size: 34))
                             .foregroundStyle(brandBlue)
-                        Text("请选择一台在线电脑")
+                        Text("请选择一台在线设备")
                             .font(.headline)
                             .foregroundStyle(textPrimary)
-                        Text("点击上方电脑名称选中查看文件，再次点击可取消选择")
+                        Text("点击上方设备名称选中查看文件，支持电脑与手机双向互传")
                             .font(.footnote)
                             .foregroundStyle(textSecondary)
                             .multilineTextAlignment(.center)
@@ -386,12 +460,15 @@ struct IOSFileTransferView: View {
                     .padding(.top, 6)
                 }
             } else {
-                // Compact Capsule Search Bar (filter files or jump directly to remote PC path)
+                // Compact Capsule Search Bar (filter files or jump directly to remote path)
                 HStack(spacing: 7) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(textSecondary)
-                    TextField("搜索文件或输入路径 (如 D:\\Work)", text: $searchQuery)
+                    TextField(
+                        isActiveTargetMobile ? "搜索文件或输入路径 (如 /Download)" : "搜索文件或输入路径 (如 D:\\Work)",
+                        text: $searchQuery
+                    )
                         .font(.system(size: 13))
                         .foregroundStyle(textPrimary)
                         .textInputAutocapitalization(.never)
@@ -427,13 +504,24 @@ struct IOSFileTransferView: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, 8)
 
-                // Quick Location Shortcuts (桌面 / 下载 / 文档 / 磁盘)
+                // Quick Location Shortcuts
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        quickLocChip("桌面", "DESKTOP", icon: "desktopcomputer")
-                        quickLocChip("下载", "DOWNLOADS", icon: "arrow.down.circle")
-                        quickLocChip("文档", "DOCUMENTS", icon: "doc.text")
-                        quickLocChip("磁盘", "DRIVES", icon: "internaldrive")
+                        if isActiveTargetMobile {
+                            quickLocChip("根目录", "/", icon: "iphone")
+                            if isActiveTargetIOS {
+                                quickLocChip("下载", "/QlinkDownloads", icon: "arrow.down.circle")
+                            } else {
+                                quickLocChip("下载", "/Download", icon: "arrow.down.circle")
+                                quickLocChip("相册", "/DCIM", icon: "photo")
+                                quickLocChip("文档", "/Documents", icon: "doc.text")
+                            }
+                        } else {
+                            quickLocChip("桌面", "DESKTOP", icon: "desktopcomputer")
+                            quickLocChip("下载", "DOWNLOADS", icon: "arrow.down.circle")
+                            quickLocChip("文档", "DOCUMENTS", icon: "doc.text")
+                            quickLocChip("磁盘", "DRIVES", icon: "internaldrive")
+                        }
                     }
                     .padding(.horizontal, 16)
                 }
@@ -452,7 +540,11 @@ struct IOSFileTransferView: View {
                             .background(brandBlue.opacity(0.10), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(resolvedPath.isEmpty || resolvedPath == "DRIVES")
+                    .disabled(
+                        isActiveTargetMobile
+                            ? (resolvedPath.isEmpty || resolvedPath == "/")
+                            : (resolvedPath.isEmpty || resolvedPath == "DRIVES")
+                    )
 
                     Text(resolvedPath.isEmpty ? activeDeviceName : resolvedPath)
                         .font(.caption.monospaced())
@@ -463,6 +555,22 @@ struct IOSFileTransferView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 8)
+
+                if let hint = permissionHint, isActiveTargetMobile {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .foregroundStyle(.orange)
+                        Text(hint)
+                            .font(.caption)
+                            .foregroundStyle(textPrimary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+                }
 
                 if loading && entries.isEmpty {
                     Spacer()
@@ -514,44 +622,86 @@ struct IOSFileTransferView: View {
                                 .padding(28)
                             } else {
                                 ForEach(filteredEntries) { entry in
-                                    Button {
-                                        if entry.is_dir {
-                                            let nextPath = joinWinPath(base: resolvedPath, name: entry.name)
-                                            searchQuery = ""
-                                            currentPath = nextPath
-                                            Task { await loadRemoteDir(nextPath) }
-                                        } else {
-                                            Task { await downloadEntry(entry) }
-                                        }
-                                    } label: {
-                                        HStack(spacing: 12) {
-                                            Image(systemName: entry.is_dir ? "folder.fill" : iconForFile(entry.name))
-                                                .font(.system(size: 20))
-                                                .foregroundStyle(entry.is_dir ? brandBlue : textSecondary)
-                                                .frame(width: 30)
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(entry.name)
-                                                    .font(.subheadline.weight(.medium))
-                                                    .foregroundStyle(textPrimary)
-                                                    .lineLimit(1)
-                                                if !entry.is_dir {
-                                                    Text(formatBytes(entry.size))
-                                                        .font(.caption2)
-                                                        .foregroundStyle(textSecondary)
-                                                }
+                                    HStack(spacing: 0) {
+                                        Button {
+                                            if entry.is_dir {
+                                                let nextPath = joinRemotePath(base: resolvedPath, name: entry.name, isMobile: isActiveTargetMobile)
+                                                searchQuery = ""
+                                                currentPath = nextPath
+                                                Task { await loadRemoteDir(nextPath) }
+                                            } else {
+                                                Task { await downloadEntry(entry) }
                                             }
-                                            Spacer()
-                                            Image(systemName: entry.is_dir ? "chevron.right" : "arrow.down.circle")
-                                                .font(.system(size: 14, weight: .medium))
-                                                .foregroundStyle(entry.is_dir ? textSecondary.opacity(0.6) : brandBlue)
+                                        } label: {
+                                            HStack(spacing: 12) {
+                                                Image(systemName: entry.is_dir ? "folder.fill" : iconForFile(entry.name))
+                                                    .font(.system(size: 20))
+                                                    .foregroundStyle(entry.is_dir ? brandBlue : textSecondary)
+                                                    .frame(width: 30)
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text(entry.name)
+                                                        .font(.subheadline.weight(.medium))
+                                                        .foregroundStyle(textPrimary)
+                                                        .lineLimit(1)
+                                                    if !entry.is_dir {
+                                                        Text(formatBytes(entry.size))
+                                                            .font(.caption2)
+                                                            .foregroundStyle(textSecondary)
+                                                    }
+                                                }
+                                                Spacer()
+                                                Image(systemName: entry.is_dir ? "chevron.right" : "arrow.down.circle")
+                                                    .font(.system(size: 14, weight: .medium))
+                                                    .foregroundStyle(entry.is_dir ? textSecondary.opacity(0.6) : brandBlue)
+                                            }
+                                            .padding(.leading, 14)
+                                            .padding(.trailing, isActiveTargetMobile ? 8 : 14)
+                                            .padding(.vertical, 11)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .contentShape(Rectangle())
                                         }
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 11)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .contentShape(Rectangle())
+                                        .buttonStyle(.plain)
+                                        .disabled(busyText != nil)
+
+                                        if isActiveTargetMobile {
+                                            Button {
+                                                pendingDeleteEntry = entry
+                                            } label: {
+                                                Image(systemName: "trash")
+                                                    .font(.system(size: 13, weight: .medium))
+                                                    .foregroundStyle(Color.red.opacity(0.78))
+                                                    .frame(width: 34, height: 34)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .disabled(busyText != nil)
+                                            .padding(.trailing, 6)
+                                        }
                                     }
-                                    .buttonStyle(.plain)
-                                    .disabled(busyText != nil)
+                                    .contextMenu {
+                                        if entry.is_dir {
+                                            Button {
+                                                let nextPath = joinRemotePath(base: resolvedPath, name: entry.name, isMobile: isActiveTargetMobile)
+                                                searchQuery = ""
+                                                currentPath = nextPath
+                                                Task { await loadRemoteDir(nextPath) }
+                                            } label: {
+                                                Label("打开", systemImage: "folder")
+                                            }
+                                        } else {
+                                            Button {
+                                                Task { await downloadEntry(entry) }
+                                            } label: {
+                                                Label("下载到本机", systemImage: "arrow.down.circle")
+                                            }
+                                        }
+                                        if isActiveTargetMobile {
+                                            Button(role: .destructive) {
+                                                pendingDeleteEntry = entry
+                                            } label: {
+                                                Label("删除", systemImage: "trash")
+                                            }
+                                        }
+                                    }
 
                                     if entry.id != filteredEntries.last?.id {
                                         Divider().padding(.leading, 56)
@@ -606,6 +756,18 @@ struct IOSFileTransferView: View {
                                         .foregroundStyle(textSecondary)
                                 }
                                 Spacer()
+                                if !activeDeviceId.isEmpty {
+                                    Button {
+                                        Task { await uploadLocalDocumentFile(url) }
+                                    } label: {
+                                        Image(systemName: "arrow.up.circle")
+                                            .font(.system(size: 16, weight: .medium))
+                                            .foregroundStyle(brandBlue)
+                                            .frame(width: 34, height: 34)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(busyText != nil)
+                                }
                                 Button {
                                     shareURL = url
                                 } label: {
@@ -651,7 +813,9 @@ struct IOSFileTransferView: View {
     }
 
     private func quickLocChip(_ title: String, _ key: String, icon: String) -> some View {
-        let active = currentPath.uppercased() == key
+        let active = isActiveTargetMobile
+            ? (resolvedPath == key || currentPath == key)
+            : (currentPath.uppercased() == key)
         return Button {
             searchQuery = ""
             currentPath = key
@@ -668,6 +832,16 @@ struct IOSFileTransferView: View {
     }
 
     private func resolveSearchPath(_ raw: String) -> String? {
+        if isActiveTargetMobile {
+            let q = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\\", with: "/")
+            guard !q.isEmpty else { return nil }
+            if q == "/" { return "/" }
+            if q.hasPrefix("/") { return q }
+            if q.contains("/") {
+                return joinRemotePath(base: resolvedPath.isEmpty ? "/" : resolvedPath, name: q, isMobile: true)
+            }
+            return nil
+        }
         let q = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "/", with: "\\")
         guard !q.isEmpty else { return nil }
         switch q.uppercased() {
@@ -700,7 +874,7 @@ struct IOSFileTransferView: View {
             return
         }
         if let exactDir = entries.first(where: { $0.is_dir && $0.name.caseInsensitiveCompare(q) == .orderedSame }) {
-            let next = joinWinPath(base: resolvedPath, name: exactDir.name)
+            let next = joinRemotePath(base: resolvedPath, name: exactDir.name, isMobile: isActiveTargetMobile)
             currentPath = next
             searchQuery = ""
             Task { await loadRemoteDir(next, clearExisting: true) }
@@ -732,19 +906,42 @@ struct IOSFileTransferView: View {
         }
         loading = true
         errorMsg = nil
+        permissionHint = nil
         do {
-            let wsUrl = HubAccountClient.httpToWs(hubHttp)
-            let listing = try await bridge.listRemoteDir(
-                hubUrl: wsUrl,
-                targetId: targetId,
-                remotePath: path,
-                forceRelay: false
-            )
-            guard loadSeq == reqSeq, activeDeviceId == targetId else {
-                return
+            if isDeviceMobile(targetId) {
+                guard !authToken.isEmpty else {
+                    throw NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: "未登录，无法访问远程手机文件"])
+                }
+                let mobilePath = (path == "DESKTOP" || path == "DRIVES" || path.isEmpty) ? "/" : path
+                let listing = try await MobileFileAgent.listRemoteMobileDir(
+                    hubHttp: hubHttp,
+                    token: authToken,
+                    targetDeviceId: targetId,
+                    path: mobilePath
+                )
+                guard loadSeq == reqSeq, activeDeviceId == targetId else {
+                    return
+                }
+                resolvedPath = listing.path
+                currentPath = listing.path
+                entries = listing.entries
+                if listing.permissionNeeded {
+                    permissionHint = "对方手机尚未授予存储访问权限，请在对方手机上打开 Qlink 并授权文件访问"
+                }
+            } else {
+                let wsUrl = HubAccountClient.httpToWs(hubHttp)
+                let listing = try await bridge.listRemoteDir(
+                    hubUrl: wsUrl,
+                    targetId: targetId,
+                    remotePath: path,
+                    forceRelay: false
+                )
+                guard loadSeq == reqSeq, activeDeviceId == targetId else {
+                    return
+                }
+                resolvedPath = listing.path
+                entries = listing.entries
             }
-            resolvedPath = listing.path
-            entries = listing.entries
         } catch {
             if loadSeq == reqSeq, activeDeviceId == targetId {
                 errorMsg = error.localizedDescription
@@ -755,12 +952,39 @@ struct IOSFileTransferView: View {
         }
     }
 
+    @MainActor
     private func downloadEntry(_ entry: RemoteDirEntry) async {
         guard !activeDeviceId.isEmpty else { return }
-        let remotePath = joinWinPath(base: resolvedPath, name: entry.name)
         let safeName = (entry.name as NSString).lastPathComponent
         let cleanName = safeName.isEmpty ? "download.bin" : safeName
         let finalTarget = downloadsDir.appendingPathComponent(cleanName)
+
+        if isActiveTargetMobile {
+            guard !authToken.isEmpty else {
+                onToast("未登录，无法下载文件")
+                return
+            }
+            let remotePath = joinRemotePath(base: resolvedPath.isEmpty ? "/" : resolvedPath, name: entry.name, isMobile: true)
+            busyText = "正在从手机下载 \(entry.name)..."
+            do {
+                try await MobileFileAgent.downloadRemoteMobileFile(
+                    hubHttp: hubHttp,
+                    token: authToken,
+                    targetDeviceId: activeDeviceId,
+                    remotePath: remotePath,
+                    destinationURL: finalTarget
+                )
+                refreshLocalFiles()
+                onToast("已下载 \(entry.name)")
+                shareURL = finalTarget
+            } catch {
+                onToast("下载失败: \(error.localizedDescription)")
+            }
+            busyText = nil
+            return
+        }
+
+        let remotePath = joinWinPath(base: resolvedPath, name: entry.name)
         let partTarget = downloadsDir.appendingPathComponent(".\(cleanName).qlinkpart")
         await runDownload(
             targetId: activeDeviceId,
@@ -871,13 +1095,18 @@ struct IOSFileTransferView: View {
         defer { if granted { pickedUrl.stopAccessingSecurityScopedResource() } }
 
         let name = pickedUrl.lastPathComponent
-        let tmpCopy = FileManager.default.temporaryDirectory.appendingPathComponent("qlink_up_\(name)")
+        let tmpCopy = FileManager.default.temporaryDirectory.appendingPathComponent("qlink_up_\(UUID().uuidString)_\(name)")
         try? FileManager.default.removeItem(at: tmpCopy)
 
         do {
             try FileManager.default.copyItem(at: pickedUrl, to: tmpCopy)
         } catch {
             onToast("读取本地文件失败: \(error.localizedDescription)")
+            return
+        }
+
+        if isActiveTargetMobile {
+            await runMobileUpload(localFileURL: tmpCopy, fileName: name, removeAfter: true)
             return
         }
 
@@ -891,6 +1120,121 @@ struct IOSFileTransferView: View {
             remoteTarget: remoteTarget,
             expectedSize: fileSize
         )
+    }
+
+    @MainActor
+    private func uploadLocalDocumentFile(_ localUrl: URL) async {
+        guard !activeDeviceId.isEmpty else { return }
+        let name = localUrl.lastPathComponent
+        if isActiveTargetMobile {
+            await runMobileUpload(localFileURL: localUrl, fileName: name, removeAfter: false)
+            return
+        }
+        let tmpCopy = FileManager.default.temporaryDirectory.appendingPathComponent("qlink_up_\(UUID().uuidString)_\(name)")
+        try? FileManager.default.removeItem(at: tmpCopy)
+        do {
+            try FileManager.default.copyItem(at: localUrl, to: tmpCopy)
+        } catch {
+            onToast("读取本地文件失败: \(error.localizedDescription)")
+            return
+        }
+        let fileSize = (try? FileManager.default.attributesOfItem(atPath: tmpCopy.path)[.size] as? UInt64) ?? 0
+        let targetDir = (resolvedPath.isEmpty || resolvedPath == "DRIVES") ? "DESKTOP" : resolvedPath
+        let remoteTarget = joinWinPath(base: targetDir, name: name)
+        await runUpload(
+            targetId: activeDeviceId,
+            name: name,
+            localPath: tmpCopy.path,
+            remoteTarget: remoteTarget,
+            expectedSize: fileSize
+        )
+    }
+
+    @MainActor
+    private func runMobileUpload(localFileURL: URL, fileName: String, removeAfter: Bool) async {
+        defer {
+            if removeAfter {
+                try? FileManager.default.removeItem(at: localFileURL)
+            }
+        }
+        guard !authToken.isEmpty else {
+            onToast("未登录，无法上传文件")
+            return
+        }
+        let targetDir = resolvedPath.isEmpty ? "/" : resolvedPath
+        busyText = "正在上传至手机 \(fileName)..."
+        do {
+            try await MobileFileAgent.uploadRemoteMobileFile(
+                hubHttp: hubHttp,
+                token: authToken,
+                targetDeviceId: activeDeviceId,
+                remoteDir: targetDir,
+                fileName: fileName,
+                localFileURL: localFileURL
+            )
+            onToast("已上传 \(fileName)")
+            if subTab == 0 {
+                await loadRemoteDir(targetDir)
+            }
+        } catch {
+            onToast("上传失败: \(error.localizedDescription)")
+        }
+        busyText = nil
+    }
+
+    @MainActor
+    private func createRemoteMobileFolder(_ rawName: String) async {
+        guard !activeDeviceId.isEmpty, isActiveTargetMobile else { return }
+        guard !authToken.isEmpty else {
+            onToast("未登录，无法创建文件夹")
+            return
+        }
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains("\\"), trimmed != ".", trimmed != ".." else {
+            onToast("文件夹名称无效")
+            return
+        }
+        let targetDir = resolvedPath.isEmpty ? "/" : resolvedPath
+        let newPath = joinRemotePath(base: targetDir, name: trimmed, isMobile: true)
+        busyText = "正在创建文件夹..."
+        do {
+            try await MobileFileAgent.mkdirRemoteMobile(
+                hubHttp: hubHttp,
+                token: authToken,
+                targetDeviceId: activeDeviceId,
+                path: newPath
+            )
+            onToast("已创建文件夹 \(trimmed)")
+            await loadRemoteDir(targetDir)
+        } catch {
+            onToast("创建失败: \(error.localizedDescription)")
+        }
+        busyText = nil
+    }
+
+    @MainActor
+    private func deleteRemoteMobileEntry(_ entry: RemoteDirEntry) async {
+        guard !activeDeviceId.isEmpty, isActiveTargetMobile else { return }
+        guard !authToken.isEmpty else {
+            onToast("未登录，无法删除")
+            return
+        }
+        let targetDir = resolvedPath.isEmpty ? "/" : resolvedPath
+        let targetPath = joinRemotePath(base: targetDir, name: entry.name, isMobile: true)
+        busyText = "正在删除 \(entry.name)..."
+        do {
+            try await MobileFileAgent.deleteRemoteMobileFile(
+                hubHttp: hubHttp,
+                token: authToken,
+                targetDeviceId: activeDeviceId,
+                path: targetPath
+            )
+            onToast("已删除 \(entry.name)")
+            await loadRemoteDir(targetDir)
+        } catch {
+            onToast("删除失败: \(error.localizedDescription)")
+        }
+        busyText = nil
     }
 
     private func runUpload(
@@ -957,6 +1301,23 @@ struct IOSFileTransferView: View {
     }
 
     private func navigateUp() {
+        if isActiveTargetMobile {
+            let trimmed = resolvedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !trimmed.isEmpty else {
+                currentPath = "/"
+                Task { await loadRemoteDir("/") }
+                return
+            }
+            if let idx = trimmed.lastIndex(of: "/") {
+                let parent = "/" + String(trimmed[..<idx])
+                currentPath = parent
+                Task { await loadRemoteDir(parent) }
+            } else {
+                currentPath = "/"
+                Task { await loadRemoteDir("/") }
+            }
+            return
+        }
         let p = resolvedPath.trimmingCharacters(in: CharacterSet(charactersIn: "\\/"))
         if p.count <= 2 && p.hasSuffix(":") {
             currentPath = "DRIVES"
@@ -972,6 +1333,19 @@ struct IOSFileTransferView: View {
             currentPath = "DRIVES"
             Task { await loadRemoteDir("DRIVES") }
         }
+    }
+
+    private func joinRemotePath(base: String, name: String, isMobile: Bool) -> String {
+        if isMobile {
+            let cleanName = name.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let trimmedBase = base.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedBase.isEmpty || trimmedBase == "/" {
+                return "/" + cleanName
+            }
+            let b = trimmedBase.hasSuffix("/") ? String(trimmedBase.dropLast()) : trimmedBase
+            return b + "/" + cleanName
+        }
+        return joinWinPath(base: base, name: name)
     }
 
     private func joinWinPath(base: String, name: String) -> String {

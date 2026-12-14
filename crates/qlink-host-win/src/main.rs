@@ -1557,10 +1557,10 @@ async fn serve_peer(
     let start_kbps = if cfg.auto_quality && peer.path.route.is_lan() {
         tuning_profile.lan_startup_bitrate_kbps(cfg.max_width.min(3840), cfg.max_height.min(2160))
     } else if cfg.auto_quality && is_weak_cellular_start {
-        // 4G/cellular readable startup (3.5 Mbps): prevents frame-1 mosaic while avoiding eNodeB RLC bloat
-        cfg.bitrate_kbps.min(3_500)
+        // 5G/cellular readable startup (5 Mbps): crisp frame-1 desktop text without RLC bloat
+        cfg.bitrate_kbps.min(5_000)
     } else if cfg.auto_quality {
-        cfg.bitrate_kbps.min(5_500)
+        cfg.bitrate_kbps.min(8_000)
     } else {
         cfg.bitrate_kbps
     };
@@ -2007,15 +2007,15 @@ async fn serve_peer(
                 0.0
             };
             if !video_sender.is_lan() {
-                if tx_rtt_q >= 110.0 {
+                if tx_rtt_q >= 150.0 {
                     high_q_since.get_or_insert_with(Instant::now);
-                } else if tx_rtt_q < 60.0 {
+                } else if tx_rtt_q < 75.0 {
                     high_q_since = None;
                 }
-                let severe_queue = tx_rtt_q >= 260.0;
-                let extreme_queue = tx_rtt_q >= 380.0;
+                let severe_queue = tx_rtt_q >= 320.0;
+                let extreme_queue = tx_rtt_q >= 450.0;
                 let sustained_queue = high_q_since
-                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(750));
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(1000));
                 if video_perms.is_controller() && (severe_queue || sustained_queue) {
                     let min_cd = if severe_queue {
                         Duration::from_millis(1000)
@@ -3471,18 +3471,18 @@ async fn serve_peer(
                                 route_capped
                             } else if is_startup_sync {
                                 if peer.path.hotspot_link {
-                                    route_capped.min(8_000)
+                                    route_capped.min(16_000)
                                 } else {
-                                    route_capped.min(20_000)
+                                    route_capped.min(32_000)
                                 }
                             } else if route_capped > prev_br_live {
-                                // Instant jump up to 24 Mbps (or 1.5x current) on explicit tier switch,
-                                // then smooth AIMD ramp up to 32/40 Mbps without cellular bufferbloat!
+                                // Instant jump up to 36 Mbps (or 1.5x current) on explicit tier switch,
+                                // then smooth AIMD ramp up to user ceiling without cellular bufferbloat.
                                 let safe_jump = prev_br_live
-                                    .max(16_000)
+                                    .max(24_000)
                                     .saturating_mul(3)
                                     / 2;
-                                route_capped.min(safe_jump.max(24_000))
+                                route_capped.min(safe_jump.max(36_000))
                             } else {
                                 route_capped
                             };
@@ -3543,7 +3543,6 @@ async fn serve_peer(
                             })
                             .to_string(),
                         );
-                        force_reconfig_flag.store(true, Ordering::Release);
                     }
                     Some(ControlPayload::CodecFallback(fb)) => {
                         if !session_perms.is_controller()
@@ -3785,42 +3784,44 @@ async fn serve_peer(
                         } else {
                             viewer_dl_loss
                         };
-                        // Adaptive zero-waste RS-FEC on WAN/4G/5G: keep a light 4% floor on clean
-                        // >=45ms links (returning +11% real bitrate to video clarity!) and surge
-                        // immediately to 14%-26% the instant real loss or unrecovered frames appear.
-                        let wan_base_fec = if !live_route.is_lan() {
-                            if base_dl_loss >= 4.0 {
-                                0.18
-                            } else if base_dl_loss >= 2.0 {
-                                0.12
-                            } else if base_dl_loss >= 1.0 {
-                                0.08
-                            } else if peer_is_cellular.load(Ordering::Relaxed)
-                                || peer.path.hotspot_link
-                                || effective_rtt_ms >= 55.0
-                            {
-                                0.04
+                        // Adaptive zero-waste RS-FEC across LAN Wi-Fi/hotspot and WAN/5G:
+                        // Wired LAN (<1.5% loss) pays 0% FEC; Wi-Fi / hotspot LAN seeing 2-5% random
+                        // wireless drops gets light 6-10% 0-RTT FEC so frames recover without bitrate collapse!
+                        let wan_base_fec = if live_route.is_lan() {
+                            if base_dl_loss >= 3.0 {
+                                0.10
+                            } else if base_dl_loss >= 1.5 {
+                                0.06
                             } else {
                                 0.0
                             }
+                        } else if base_dl_loss >= 4.0 {
+                            0.18
+                        } else if base_dl_loss >= 2.0 {
+                            0.12
+                        } else if base_dl_loss >= 1.0 {
+                            0.08
+                        } else if peer_is_cellular.load(Ordering::Relaxed)
+                            || peer.path.hotspot_link
+                            || effective_rtt_ms >= 55.0
+                        {
+                            0.04
                         } else {
                             0.0
                         };
                         if fec_unrec_1s >= 2 || base_dl_loss >= 6.0 {
                             fec_boost_until = Some(now_telem + Duration::from_millis(2500));
-                            peer.set_dynamic_fec_floor(if live_route.is_lan() { 0.08 } else { 0.22 });
+                            peer.set_dynamic_fec_floor(if live_route.is_lan() { 0.12 } else { 0.22 });
                         } else if fec_boost_until.is_none_or(|u| now_telem >= u) {
                             fec_boost_until = None;
                             peer.set_dynamic_fec_floor(wan_base_fec);
                         }
-                        // Separate random wireless loss from real congestion:
-                        // When queuing delay is mild (`<40ms`), FEC absorbs drops (`fec_unrec_1s <= 1`),
-                        // and loss is <=4.5%, keep congestion loss at 0.0 so manual UHD (22M) / Original (35M)
-                        // never freeze below target under normal 2-3% 5G/Wi-Fi wireless loss!
-                        let wireless_random_loss_only = !live_route.is_lan()
-                            && rtt_queue_ms < 40.0
+                        // Separate random wireless loss from real congestion on BOTH Wi-Fi LAN/hotspot
+                        // AND WAN/5G P2P: when queuing delay is low and RS-FEC absorbs drops (`fec_unrec <= 1`),
+                        // keep congestion loss at 0.0 so a 5ms Wi-Fi hotspot never collapses from 100M to 6M!
+                        let wireless_random_loss_only = rtt_queue_ms < (if live_route.is_lan() { 25.0 } else { 40.0 })
                             && fec_unrec_1s <= 1
-                            && base_dl_loss <= 4.5;
+                            && base_dl_loss <= 5.0;
                         let v2_transport_loss = if wireless_random_loss_only {
                             0.0
                         } else if base_dl_loss < 5.0 && rtt_queue_ms < 55.0 && fec_unrec_1s <= 2 {
@@ -4907,8 +4908,11 @@ impl VramEncodeWorker {
                                 last_guard_applied_fps = None;
                                 enc_recovery_since = None;
                             }
+                            let raw_target_live = target_fps_live.load(Ordering::Relaxed);
+                            let is_unlimited_live =
+                                raw_target_live >= qlink_proto::quality::UNLIMITED_FPS;
                             let frame_budget_ms = 1000.0 / (cur_enc_fps.max(15) as f64);
-                            if enc_ewma_ms > frame_budget_ms * 0.90 {
+                            if !is_unlimited_live && enc_ewma_ms > frame_budget_ms * 0.90 {
                                 enc_recovery_since = None;
                                 enc_overload_since.get_or_insert(completed_at);
                                 if enc_overload_since.is_some_and(|t| {
@@ -4918,6 +4922,8 @@ impl VramEncodeWorker {
                                 {
                                     let raw_safe = (1000.0 / (enc_ewma_ms * 1.25)).floor() as u32;
                                     let safe_fps = match raw_safe {
+                                        f if f >= 165 => 165,
+                                        f if f >= 144 => 144,
                                         f if f >= 120 => 120,
                                         f if f >= 90 => 90,
                                         f if f >= 60 => 60,
@@ -7029,25 +7035,23 @@ mod tests {
     }
 
     #[test]
-    fn tier_encode_dimensions_gpu_upscales_1080p_without_changing_monitor() {
+    fn tier_encode_dimensions_preserves_native_resolution_without_upscaling() {
         assert_eq!(compute_tier_encode_dimensions(1920, 1080, 3840, 2160, 75, 6_000), (1440, 810));
         assert_eq!(compute_tier_encode_dimensions(1920, 1080, 3840, 2160, 100, 14_000), (1920, 1080));
-        assert_eq!(compute_tier_encode_dimensions(1920, 1080, 3840, 2160, 100, 24_000), (2560, 1440));
-        assert_eq!(compute_tier_encode_dimensions(1920, 1080, 3840, 2160, 100, 40_000), (3200, 1800));
-        assert_eq!(compute_tier_encode_dimensions(1920, 1080, 3840, 2160, 100, 60_000), (3840, 2160));
-        // Respects 2K-only decoder ceiling cleanly
-        assert_eq!(compute_tier_encode_dimensions(1920, 1080, 2560, 1440, 100, 60_000), (2560, 1440));
+        assert_eq!(compute_tier_encode_dimensions(1920, 1080, 3840, 2160, 100, 24_000), (1920, 1080));
+        assert_eq!(compute_tier_encode_dimensions(1920, 1080, 3840, 2160, 100, 60_000), (1920, 1080));
+        // Downscales 4K source cleanly to 2K-only decoder ceiling
+        assert_eq!(compute_tier_encode_dimensions(3840, 2160, 2560, 1440, 100, 60_000), (2560, 1440));
     }
 
     #[test]
-    fn route_manual_bitrate_cap_enforces_lan_60m_and_p2p_24_40m() {
+    fn route_manual_bitrate_cap_enforces_lan_and_p2p_full_range() {
         use qlink_net::connector::RouteKind;
+        assert_eq!(route_manual_bitrate_cap(RouteKind::LanDirect, 100_000), 100_000);
         assert_eq!(route_manual_bitrate_cap(RouteKind::LanDirect, 60_000), 60_000);
-        assert_eq!(route_manual_bitrate_cap(RouteKind::LanDirect, 40_000), 40_000);
-        assert_eq!(route_manual_bitrate_cap(RouteKind::Ipv6Direct, 60_000), 40_000);
-        assert_eq!(route_manual_bitrate_cap(RouteKind::Ipv6Direct, 40_000), 32_000);
-        assert_eq!(route_manual_bitrate_cap(RouteKind::Ipv6Direct, 24_000), 24_000);
-        assert_eq!(route_manual_bitrate_cap(RouteKind::Ipv4P2p, 14_000), 14_000);
+        assert_eq!(route_manual_bitrate_cap(RouteKind::Ipv6Direct, 60_000), 60_000);
+        assert_eq!(route_manual_bitrate_cap(RouteKind::Ipv6Direct, 40_000), 40_000);
+        assert_eq!(route_manual_bitrate_cap(RouteKind::Ipv4P2p, 24_000), 24_000);
         assert_eq!(route_manual_bitrate_cap(RouteKind::RelayBackup, 60_000), qlink_media::governor::AUTO_CEILING_KBPS);
     }
 }

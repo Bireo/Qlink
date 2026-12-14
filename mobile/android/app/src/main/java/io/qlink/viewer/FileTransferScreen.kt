@@ -15,6 +15,10 @@ import io.qlink.viewer.remote.FileTransferProgress
 import io.qlink.viewer.remote.RemoteSessionController
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -79,6 +83,7 @@ private data class PausedAndroidTransfer(
     val localPath: String,
     val doneBytes: Long,
     val totalBytes: Long,
+    val deleteLocalAfterUpload: Boolean = true,
 )
 
 private val FtBgCanvas = Color(0xFFF5F5F7)
@@ -97,6 +102,7 @@ fun AndroidFileTransferScreen(
     hubHttp: String,
     devices: List<AccountDevice>,
     localDeviceId: String,
+    authToken: String = "",
     lockedTargetId: String? = null,
     lockedTargetName: String? = null,
     activeTransfer: FileTransferProgress? = null,
@@ -105,20 +111,31 @@ fun AndroidFileTransferScreen(
     onToast: (String) -> Unit,
 ) {
     val ctx = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
 
-    val onlineComputers = remember(devices, localDeviceId) {
+    val onlineDevices = remember(devices, localDeviceId) {
         devices.filter { it.deviceId != localDeviceId && it.online }
     }
 
     var selectedTargetId by remember { mutableStateOf(lockedTargetId ?: "") }
-    val activeDeviceId = remember(lockedTargetId, selectedTargetId, onlineComputers) {
+    val activeDeviceId = remember(lockedTargetId, selectedTargetId, onlineDevices) {
         when {
             !lockedTargetId.isNullOrBlank() -> lockedTargetId
-            selectedTargetId.isNotBlank() && onlineComputers.any { it.deviceId == selectedTargetId } -> selectedTargetId
+            selectedTargetId.isNotBlank() && onlineDevices.any { it.deviceId == selectedTargetId } -> selectedTargetId
             else -> ""
         }
+    }
+    val activeDevice = remember(activeDeviceId, devices) {
+        devices.firstOrNull { it.deviceId == activeDeviceId }
+    }
+    val isTargetMobile = remember(activeDevice) {
+        activeDevice != null && MobileFileAgent.isMobileDevice(activeDevice.osName)
+    }
+    val isTargetIos = remember(activeDevice) {
+        val os = activeDevice?.osName?.lowercase().orEmpty()
+        os.contains("ios") || os.contains("iphone") || os.contains("ipad")
     }
     val activeDeviceName = remember(lockedTargetName, activeDeviceId, devices) {
         lockedTargetName?.takeIf { it.isNotBlank() }
@@ -126,11 +143,21 @@ fun AndroidFileTransferScreen(
             ?: activeDeviceId
     }
 
-    var subTab by remember { mutableIntStateOf(0) } // 0=远程电脑 1=本地已下载
-    var currentPath by remember { mutableStateOf("DESKTOP") }
+    fun isMobileTarget(targetId: String): Boolean {
+        val dev = devices.firstOrNull { it.deviceId == targetId } ?: return false
+        return MobileFileAgent.isMobileDevice(dev.osName)
+    }
+
+    var subTab by remember { mutableIntStateOf(0) } // 0=远程设备 1=本地文件
+    var currentPath by remember {
+        mutableStateOf(
+            if (lockedTargetId != null && isMobileTarget(lockedTargetId)) "" else "DESKTOP"
+        )
+    }
     var resolvedPath by remember { mutableStateOf("") }
     var searchQuery by remember { mutableStateOf("") }
     var entries by remember { mutableStateOf<List<RemoteFileEntry>>(emptyList()) }
+    var remotePermissionNeeded by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
     var loadSeq by remember { mutableIntStateOf(0) }
     var busyText by remember { mutableStateOf<String?>(null) }
@@ -139,6 +166,10 @@ fun AndroidFileTransferScreen(
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var localFiles by remember { mutableStateOf<List<DownloadedLocalFile>>(emptyList()) }
 
+    var showMkdirDialog by remember { mutableStateOf(false) }
+    var mkdirDraft by remember { mutableStateOf("") }
+    var pendingDeleteRemote by remember { mutableStateOf<RemoteFileEntry?>(null) }
+
     val legacyDownloadsDir = remember(ctx) {
         File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "QlinkDownloads").apply { mkdirs() }
     }
@@ -146,8 +177,66 @@ fun AndroidFileTransferScreen(
         File(ctx.cacheDir, "qlink_partials").apply { mkdirs() }
     }
 
+    // Local phone full-storage browsing state
+    val externalRootDir = remember { Environment.getExternalStorageDirectory() }
+    val publicDownloadDir = remember {
+        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+    }
+    var hasAllFilesPermission by remember { mutableStateOf(MobileFileAgent.hasAllFilesAccess(ctx)) }
+    var localBrowseMode by remember { mutableStateOf(hasAllFilesPermission) }
+    var localCurrentDir by remember {
+        mutableStateOf(
+            if (publicDownloadDir != null && publicDownloadDir.exists() && publicDownloadDir.isDirectory) {
+                publicDownloadDir
+            } else {
+                externalRootDir
+            }
+        )
+    }
+    var localDirEntries by remember { mutableStateOf<List<File>>(emptyList()) }
+
+    fun refreshLocalDirEntries(dir: File? = localCurrentDir) {
+        val target = dir ?: externalRootDir
+        localDirEntries = if (target != null && target.exists() && target.isDirectory && target.canRead()) {
+            target.listFiles()
+                ?.filterNot { it.name.startsWith(".qlink_pull_") || it.name.endsWith(".qlinkpart") }
+                ?.sortedWith(compareByDescending<File> { it.isDirectory }.thenBy { it.name.lowercase() })
+                ?: emptyList()
+        } else {
+            emptyList()
+        }
+    }
+
+    fun openLocalDir(dir: File) {
+        localBrowseMode = true
+        localCurrentDir = dir
+        refreshLocalDirEntries(dir)
+    }
+
     fun refreshLocalFiles() {
         localFiles = queryDownloadedFiles(ctx, legacyDownloadsDir)
+        if (hasAllFilesPermission && localBrowseMode) {
+            refreshLocalDirEntries(localCurrentDir)
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, ctx) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val granted = MobileFileAgent.hasAllFilesAccess(ctx)
+                val newlyGranted = granted && !hasAllFilesPermission
+                hasAllFilesPermission = granted
+                if (newlyGranted) {
+                    localBrowseMode = true
+                    val startDir = if (publicDownloadDir != null && publicDownloadDir.exists()) publicDownloadDir else externalRootDir
+                    if (startDir != null) openLocalDir(startDir)
+                } else if (granted && localBrowseMode) {
+                    refreshLocalDirEntries(localCurrentDir)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     fun joinWinPath(base: String, name: String): String {
@@ -155,17 +244,59 @@ fun AndroidFileTransferScreen(
         return if (base.endsWith("\\") || base.endsWith("/")) base + name else "$base\\$name"
     }
 
+    fun joinMobilePath(base: String, name: String): String {
+        val cleanBase = base.trim().replace('\\', '/').trim('/')
+        val cleanName = name.trim().replace('\\', '/').trim('/')
+        return if (cleanBase.isEmpty()) cleanName else "$cleanBase/$cleanName"
+    }
+
+    fun joinRemotePath(base: String, name: String, mobile: Boolean): String =
+        if (mobile) joinMobilePath(base, name) else joinWinPath(base, name)
+
     fun loadDir(path: String, clearExisting: Boolean = false, overrideTargetId: String? = null) {
         val targetId = overrideTargetId ?: activeDeviceId
         if (targetId.isBlank()) return
+        val mobile = isMobileTarget(targetId)
         val reqSeq = ++loadSeq
         if (clearExisting) {
             entries = emptyList()
             resolvedPath = ""
+            remotePermissionNeeded = false
         }
         scope.launch {
             loading = true
             errorMsg = null
+            if (mobile) {
+                if (authToken.isBlank()) {
+                    if (loadSeq == reqSeq && activeDeviceId == targetId) {
+                        errorMsg = "请先登录后再访问移动设备文件"
+                        loading = false
+                    }
+                    return@launch
+                }
+                val res = runCatching {
+                    MobileFileAgent.listRemoteMobileDir(hubHttp, authToken, targetId, path)
+                }
+                if (loadSeq != reqSeq || activeDeviceId != targetId) {
+                    return@launch
+                }
+                res.onSuccess { listRes ->
+                    resolvedPath = listRes.path
+                    remotePermissionNeeded = listRes.permissionNeeded
+                    entries = listRes.entries.map {
+                        RemoteFileEntry(
+                            name = it.name,
+                            isDir = it.isDir,
+                            size = it.size,
+                            modifiedUnixS = it.modifiedUnixS,
+                        )
+                    }
+                }.onFailure { err ->
+                    errorMsg = err.message ?: "读取移动设备目录失败"
+                }
+                loading = false
+                return@launch
+            }
             val wsUrl = HubAccountClient.httpToWs(hubHttp)
             val raw = withContext(Dispatchers.IO) {
                 nativeClient.fileList(wsUrl, targetId, path, false)
@@ -179,6 +310,7 @@ fun AndroidFileTransferScreen(
                     errorMsg = obj.optString("error", "读取目录失败")
                 } else {
                     resolvedPath = obj.optString("path", path)
+                    remotePermissionNeeded = false
                     val arr = obj.optJSONArray("entries")
                     val list = mutableListOf<RemoteFileEntry>()
                     if (arr != null) {
@@ -204,8 +336,18 @@ fun AndroidFileTransferScreen(
     }
 
     fun resolveSearchPath(raw: String): String? {
-        val q = raw.trim().replace('/', '\\')
-        if (q.isEmpty()) return null
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (isTargetMobile) {
+            return when (trimmed.uppercase()) {
+                "/", "ROOT", "根目录" -> ""
+                "DOWNLOAD", "DOWNLOADS", "下载" -> "Download"
+                "DCIM", "相册" -> "DCIM"
+                "DOCUMENTS", "文档" -> "Documents"
+                else -> if (trimmed.contains('/')) trimmed.trimStart('/') else null
+            }
+        }
+        val q = trimmed.replace('/', '\\')
         return when (q.uppercase()) {
             "DESKTOP", "桌面" -> "DESKTOP"
             "DOWNLOADS", "下载" -> "DOWNLOADS"
@@ -237,7 +379,7 @@ fun AndroidFileTransferScreen(
         val exactDir = entries.firstOrNull { it.isDir && it.name.equals(q, ignoreCase = true) }
         if (exactDir != null) {
             focusManager.clearFocus()
-            val next = joinWinPath(resolvedPath, exactDir.name)
+            val next = joinRemotePath(resolvedPath, exactDir.name, isTargetMobile)
             currentPath = next
             searchQuery = ""
             loadDir(next, clearExisting = true)
@@ -246,20 +388,28 @@ fun AndroidFileTransferScreen(
         focusManager.clearFocus()
     }
 
-    val filteredEntries = remember(entries, searchQuery, resolvedPath) {
+    val filteredEntries = remember(entries, searchQuery, resolvedPath, isTargetMobile) {
         val q = searchQuery.trim()
         if (q.isEmpty()) {
             entries
         } else {
-            val normQ = q.replace('/', '\\')
+            val normQ = if (isTargetMobile) q.replace('\\', '/') else q.replace('/', '\\')
             entries.filter { e ->
                 e.name.contains(q, ignoreCase = true) ||
-                    joinWinPath(resolvedPath, e.name).contains(normQ, ignoreCase = true)
+                    joinRemotePath(resolvedPath, e.name, isTargetMobile).contains(normQ, ignoreCase = true)
             }
         }
     }
 
     fun navigateUp() {
+        if (isTargetMobile) {
+            val clean = resolvedPath.trim().replace('\\', '/').trim('/')
+            val idx = clean.lastIndexOf('/')
+            val next = if (idx > 0) clean.substring(0, idx) else ""
+            currentPath = next
+            loadDir(next)
+            return
+        }
         val p = resolvedPath.trimEnd('\\', '/')
         if (p.length <= 2 && p.endsWith(":")) {
             currentPath = "DRIVES"
@@ -285,10 +435,36 @@ fun AndroidFileTransferScreen(
         expectedSize: Long,
     ) {
         if (targetId.isBlank()) return
+        val mobile = isMobileTarget(targetId)
         scope.launch {
             pausedTransfer = null
             lastCompletedDownload = null
             busyText = "正在下载 $name..."
+            if (mobile) {
+                val res = runCatching {
+                    MobileFileAgent.downloadRemoteMobileFile(
+                        hubHttp = hubHttp,
+                        token = authToken,
+                        targetDeviceId = targetId,
+                        remotePath = remote,
+                        destFile = partFile,
+                    )
+                }
+                res.onSuccess {
+                    val publishedUri = withContext(Dispatchers.IO) {
+                        publishFileToPublicDownloads(ctx, partFile, name, legacyDownloadsDir)
+                    }
+                    onClearActiveTransfer()
+                    refreshLocalFiles()
+                    lastCompletedDownload = name to publishedUri
+                    onToast("已保存到 Download/Qlink/$name")
+                }.onFailure { err ->
+                    withContext(Dispatchers.IO) { runCatching { partFile.delete() } }
+                    onToast("下载失败: ${err.message ?: "未知错误"}")
+                }
+                busyText = null
+                return@launch
+            }
             val wsUrl = HubAccountClient.httpToWs(hubHttp)
             val res = withContext(Dispatchers.IO) {
                 nativeClient.fileDownload(wsUrl, targetId, remote, partFile.absolutePath, false)
@@ -337,7 +513,7 @@ fun AndroidFileTransferScreen(
 
     fun downloadEntry(entry: RemoteFileEntry) {
         if (activeDeviceId.isBlank()) return
-        val remote = joinWinPath(resolvedPath, entry.name)
+        val remote = joinRemotePath(resolvedPath, entry.name, isTargetMobile)
         val safeName = entry.name.substringAfterLast('/').substringAfterLast('\\').ifBlank { "download.bin" }
         val partFile = File(partialsDir, "$safeName.qlinkpart")
         runDownload(activeDeviceId, safeName, remote, partFile, entry.size)
@@ -349,11 +525,38 @@ fun AndroidFileTransferScreen(
         localFile: File,
         remoteTarget: String,
         expectedSize: Long,
+        deleteLocalAfterUpload: Boolean = true,
+        mobileRemoteDir: String = "",
     ) {
         if (targetId.isBlank()) return
+        val mobile = isMobileTarget(targetId)
         scope.launch {
             pausedTransfer = null
             busyText = "正在上传 $name..."
+            if (mobile) {
+                val res = runCatching {
+                    MobileFileAgent.uploadRemoteMobileFile(
+                        hubHttp = hubHttp,
+                        token = authToken,
+                        targetDeviceId = targetId,
+                        remoteDir = mobileRemoteDir,
+                        fileName = name,
+                        localFile = localFile,
+                    )
+                }
+                res.onSuccess {
+                    if (deleteLocalAfterUpload) {
+                        withContext(Dispatchers.IO) { runCatching { localFile.delete() } }
+                    }
+                    onClearActiveTransfer()
+                    onToast("已上传 $name")
+                    loadDir(currentPath)
+                }.onFailure { err ->
+                    onToast("上传失败: ${err.message ?: "未知错误"}")
+                }
+                busyText = null
+                return@launch
+            }
             val wsUrl = HubAccountClient.httpToWs(hubHttp)
             val res = withContext(Dispatchers.IO) {
                 nativeClient.fileUpload(wsUrl, targetId, localFile.absolutePath, remoteTarget, false)
@@ -368,10 +571,13 @@ fun AndroidFileTransferScreen(
                         localPath = localFile.absolutePath,
                         doneBytes = activeTransfer?.doneBytes ?: 0L,
                         totalBytes = maxOf(expectedSize, activeTransfer?.totalBytes ?: 0L),
+                        deleteLocalAfterUpload = deleteLocalAfterUpload,
                     )
                     onToast("已暂停上传，点击继续可断点续传")
                 } else {
-                    withContext(Dispatchers.IO) { runCatching { localFile.delete() } }
+                    if (deleteLocalAfterUpload) {
+                        withContext(Dispatchers.IO) { runCatching { localFile.delete() } }
+                    }
                     onClearActiveTransfer()
                     onToast("已上传 $name")
                     loadDir(currentPath)
@@ -385,8 +591,44 @@ fun AndroidFileTransferScreen(
                     localPath = localFile.absolutePath,
                     doneBytes = activeTransfer?.doneBytes ?: 0L,
                     totalBytes = maxOf(expectedSize, activeTransfer?.totalBytes ?: 0L),
+                    deleteLocalAfterUpload = deleteLocalAfterUpload,
                 )
                 onToast("上传中断（可继续续传）: ${err.message ?: "未知错误"}")
+            }
+            busyText = null
+        }
+    }
+
+    fun deleteRemoteEntry(entry: RemoteFileEntry) {
+        if (activeDeviceId.isBlank() || !isTargetMobile) return
+        val remote = joinMobilePath(resolvedPath, entry.name)
+        scope.launch {
+            busyText = "正在删除 ${entry.name}..."
+            runCatching {
+                MobileFileAgent.deleteRemoteMobileFile(hubHttp, authToken, activeDeviceId, remote)
+            }.onSuccess {
+                onToast("已删除 ${entry.name}")
+                loadDir(currentPath)
+            }.onFailure { err ->
+                onToast("删除失败: ${err.message ?: "未知错误"}")
+            }
+            busyText = null
+        }
+    }
+
+    fun createRemoteFolder(folderName: String) {
+        val clean = folderName.trim().replace('/', '_').replace('\\', '_')
+        if (clean.isEmpty() || clean == "." || clean == ".." || activeDeviceId.isBlank() || !isTargetMobile) return
+        val targetPath = joinMobilePath(resolvedPath, clean)
+        scope.launch {
+            busyText = "正在创建文件夹..."
+            runCatching {
+                MobileFileAgent.mkdirRemoteMobile(hubHttp, authToken, activeDeviceId, targetPath)
+            }.onSuccess {
+                onToast("已创建 $clean")
+                loadDir(currentPath)
+            }.onFailure { err ->
+                onToast("创建失败: ${err.message ?: "未知错误"}")
             }
             busyText = null
         }
@@ -410,20 +652,47 @@ fun AndroidFileTransferScreen(
                 onToast("读取本地文件失败")
                 return@launch
             }
-            val targetDir = if (resolvedPath.isBlank() || resolvedPath == "DRIVES") "DESKTOP" else resolvedPath
-            val remoteTarget = joinWinPath(targetDir, name)
-            runUpload(activeDeviceId, name, tmpFile, remoteTarget, tmpFile.length())
+            if (isTargetMobile) {
+                val mobileDir = resolvedPath.trim().replace('\\', '/').trim('/')
+                runUpload(
+                    targetId = activeDeviceId,
+                    name = name,
+                    localFile = tmpFile,
+                    remoteTarget = joinMobilePath(mobileDir, name),
+                    expectedSize = tmpFile.length(),
+                    deleteLocalAfterUpload = true,
+                    mobileRemoteDir = mobileDir,
+                )
+            } else {
+                val targetDir = if (resolvedPath.isBlank() || resolvedPath == "DRIVES") "DESKTOP" else resolvedPath
+                val remoteTarget = joinWinPath(targetDir, name)
+                runUpload(
+                    targetId = activeDeviceId,
+                    name = name,
+                    localFile = tmpFile,
+                    remoteTarget = remoteTarget,
+                    expectedSize = tmpFile.length(),
+                    deleteLocalAfterUpload = true,
+                )
+            }
         }
     }
 
     LaunchedEffect(activeDeviceId) {
         refreshLocalFiles()
         if (activeDeviceId.isNotBlank()) {
-            loadDir(currentPath, clearExisting = true, overrideTargetId = activeDeviceId)
+            val initPath = if (isMobileTarget(activeDeviceId)) {
+                if (currentPath == "DESKTOP" || currentPath == "DRIVES") "" else currentPath
+            } else {
+                if (currentPath.isBlank()) "DESKTOP" else currentPath
+            }
+            currentPath = initPath
+            loadDir(initPath, clearExisting = true, overrideTargetId = activeDeviceId)
         } else {
             loadSeq += 1
             entries = emptyList()
             resolvedPath = ""
+            remotePermissionNeeded = false
             errorMsg = null
             searchQuery = ""
             loading = false
@@ -495,7 +764,7 @@ fun AndroidFileTransferScreen(
             }
         }
 
-        // Sub-Tab Switch: 远程电脑 | 本地文件
+        // Sub-Tab Switch: 远程设备 | 本地文件
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -503,7 +772,12 @@ fun AndroidFileTransferScreen(
                 .background(Color(0x14000000))
                 .padding(3.dp)
         ) {
-            listOf(0 to "远程电脑", 1 to "本地文件 (${localFiles.size})").forEach { (idx, label) ->
+            val localTabLabel = if (hasAllFilesPermission && localBrowseMode) {
+                "本地存储"
+            } else {
+                "本地文件 (${localFiles.size})"
+            }
+            listOf(0 to "远程设备", 1 to localTabLabel).forEach { (idx, label) ->
                 val sel = subTab == idx
                 Box(
                     modifier = Modifier
@@ -512,7 +786,10 @@ fun AndroidFileTransferScreen(
                         .background(if (sel) Color.White else Color.Transparent)
                         .clickable {
                             subTab = idx
-                            if (idx == 1) refreshLocalFiles()
+                            if (idx == 1) {
+                                hasAllFilesPermission = MobileFileAgent.hasAllFilesAccess(ctx)
+                                refreshLocalFiles()
+                            }
                         }
                         .padding(vertical = 7.dp),
                     contentAlignment = Alignment.Center
@@ -634,7 +911,14 @@ fun AndroidFileTransferScreen(
                                 if (paused.direction == "download") {
                                     runDownload(paused.targetId, paused.name, paused.remotePath, File(paused.localPath), paused.totalBytes)
                                 } else {
-                                    runUpload(paused.targetId, paused.name, File(paused.localPath), paused.remotePath, paused.totalBytes)
+                                    runUpload(
+                                        targetId = paused.targetId,
+                                        name = paused.name,
+                                        localFile = File(paused.localPath),
+                                        remoteTarget = paused.remotePath,
+                                        expectedSize = paused.totalBytes,
+                                        deleteLocalAfterUpload = paused.deleteLocalAfterUpload,
+                                    )
                                 }
                             },
                             shape = CircleShape,
@@ -651,7 +935,9 @@ fun AndroidFileTransferScreen(
                         }
                         IconButton(
                             onClick = {
-                                runCatching { File(paused.localPath).delete() }
+                                if (paused.direction == "download" || paused.deleteLocalAfterUpload) {
+                                    runCatching { File(paused.localPath).delete() }
+                                }
                                 pausedTransfer = null
                                 onClearActiveTransfer()
                             },
@@ -732,121 +1018,411 @@ fun AndroidFileTransferScreen(
         }
 
         if (subTab == 1) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("保存目录：Download/Qlink", color = FtTextSecondary, fontSize = 12.sp)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !hasAllFilesPermission) {
                 Surface(
-                    onClick = { openSystemFileManagerForDownloads(ctx, null, onToast) },
-                    shape = CircleShape,
+                    onClick = {
+                        runCatching { ctx.startActivity(MobileFileAgent.createAllFilesAccessIntent(ctx)) }
+                            .onFailure { onToast("请前往系统设置手动授予全部文件访问权限") }
+                    },
+                    shape = RoundedCornerShape(16.dp),
                     color = Color.White,
-                    border = BorderStroke(0.5.dp, Color(0x1A007AFF)),
+                    border = BorderStroke(1.dp, Color(0x2E007AFF)),
+                    shadowElevation = 1.dp,
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = FtBrandBlue, modifier = Modifier.size(14.dp))
-                        Text("打开文件管理器", color = FtBrandBlue, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(Color(0x14007AFF)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = FtBrandBlue, modifier = Modifier.size(19.dp))
+                        }
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                "授予手机全部文件访问权限",
+                                color = FtTextPrimary,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                "开启后可浏览手机全部文件夹，并允许电脑读取手机文件",
+                                color = FtTextSecondary,
+                                fontSize = 11.5.sp,
+                            )
+                        }
+                        Surface(
+                            shape = CircleShape,
+                            color = FtBrandBlue,
+                        ) {
+                            Text(
+                                "去授权",
+                                color = Color.White,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                            )
+                        }
                     }
                 }
             }
-            if (localFiles.isEmpty()) {
+
+            if (hasAllFilesPermission && externalRootDir != null) {
+                val quickLocalChips = remember(externalRootDir, publicDownloadDir, legacyDownloadsDir) {
+                    buildList<Pair<String, File?>> {
+                        if (publicDownloadDir != null) add("下载" to publicDownloadDir)
+                        add("全部存储" to externalRootDir)
+                        add("相册" to File(externalRootDir, "DCIM"))
+                        add("文档" to File(externalRootDir, "Documents"))
+                        add("Qlink下载" to null)
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    quickLocalChips.forEach { (title, targetDir) ->
+                        val isQlinkChip = targetDir == null
+                        val sel = if (isQlinkChip) {
+                            !localBrowseMode
+                        } else {
+                            localBrowseMode && localCurrentDir?.absolutePath == targetDir?.absolutePath
+                        }
+                        Surface(
+                            onClick = {
+                                if (isQlinkChip) {
+                                    localBrowseMode = false
+                                    refreshLocalFiles()
+                                } else if (targetDir != null) {
+                                    if (!targetDir.exists()) targetDir.mkdirs()
+                                    openLocalDir(targetDir)
+                                }
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (sel) FtBrandBlue else Color.White,
+                            border = if (sel) null else BorderStroke(0.5.dp, Color(0x16000000)),
+                        ) {
+                            Text(
+                                title,
+                                color = if (sel) Color.White else FtTextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (hasAllFilesPermission && localBrowseMode && externalRootDir != null) {
+                val curDir = localCurrentDir ?: externalRootDir
+                val rootCanon = remember(externalRootDir) { runCatching { externalRootDir.canonicalPath }.getOrDefault(externalRootDir.absolutePath) }
+                val curCanon = runCatching { curDir.canonicalPath }.getOrDefault(curDir.absolutePath)
+                val canGoUp = curCanon != rootCanon && curCanon.startsWith("$rootCanon${File.separator}")
+                val relLabel = if (curCanon == rootCanon) {
+                    "/"
+                } else {
+                    "/" + curCanon.removePrefix("$rootCanon${File.separator}").replace('\\', '/')
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    IconButton(
+                        onClick = {
+                            val parent = curDir.parentFile
+                            if (canGoUp && parent != null) openLocalDir(parent)
+                        },
+                        enabled = canGoUp,
+                        modifier = Modifier.size(28.dp).clip(CircleShape).background(Color(0x1A007AFF)),
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "上级",
+                            tint = if (canGoUp) FtBrandBlue else Color(0x66007AFF),
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                    Text(
+                        relLabel,
+                        color = FtTextSecondary,
+                        fontSize = 11.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Surface(
+                        onClick = { openSystemFileManagerForDownloads(ctx, null, onToast) },
+                        shape = CircleShape,
+                        color = Color.White,
+                        border = BorderStroke(0.5.dp, Color(0x1A007AFF)),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = FtBrandBlue, modifier = Modifier.size(13.dp))
+                            Text("文件管理", color = FtBrandBlue, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
+
                 Surface(
                     shape = RoundedCornerShape(18.dp),
                     color = Color.White,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().weight(1f),
                 ) {
-                    Column(
-                        modifier = Modifier.padding(32.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(Icons.Rounded.Inbox, contentDescription = null, tint = FtTextSecondary, modifier = Modifier.size(34.dp))
-                        Text("暂无已下载文件", color = FtTextSecondary, fontSize = 13.5.sp)
-                    }
-                }
-            } else {
-                Surface(shape = RoundedCornerShape(18.dp), color = Color.White, modifier = Modifier.fillMaxWidth()) {
-                    LazyColumn(modifier = Modifier.fillMaxWidth()) {
-                        items(localFiles, key = { it.key }) { item ->
-                            val dismissState = rememberSwipeToDismissBoxState(
-                                confirmValueChange = { value ->
-                                    if (value == SwipeToDismissBoxValue.EndToStart) {
-                                        val ok = deleteDownloadedFile(ctx, item)
-                                        if (ok) {
-                                            localFiles = localFiles.filterNot { it.key == item.key }
-                                            onToast("已删除 ${item.name}")
-                                            true
-                                        } else {
-                                            onToast("删除失败")
-                                            false
+                    if (localDirEntries.isEmpty()) {
+                        Box(Modifier.fillMaxSize().padding(28.dp), contentAlignment = Alignment.Center) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(Icons.Rounded.Inbox, contentDescription = null, tint = FtTextSecondary, modifier = Modifier.size(34.dp))
+                                Text("此文件夹为空", color = FtTextSecondary, fontSize = 13.5.sp)
+                            }
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(bottom = if (onClose == null) 96.dp else 16.dp),
+                        ) {
+                            items(localDirEntries, key = { it.absolutePath }) { f ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            if (f.isDirectory) {
+                                                openLocalDir(f)
+                                            } else {
+                                                openLocalStorageFile(ctx, f, onToast)
+                                            }
                                         }
-                                    } else {
-                                        false
+                                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Icon(
+                                        if (f.isDirectory) Icons.Rounded.Folder else Icons.Rounded.InsertDriveFile,
+                                        contentDescription = null,
+                                        tint = if (f.isDirectory) FtBrandBlue else FtTextSecondary,
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            f.name,
+                                            color = FtTextPrimary,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (!f.isDirectory) {
+                                            Text(formatFileSize(f.length()), color = FtTextSecondary, fontSize = 11.5.sp)
+                                        }
                                     }
-                                }
-                            )
-                            SwipeToDismissBox(
-                                state = dismissState,
-                                enableDismissFromStartToEnd = false,
-                                backgroundContent = {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .background(Color(0xFFFF3B30))
-                                            .padding(horizontal = 20.dp),
-                                        contentAlignment = Alignment.CenterEnd,
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        ) {
-                                            Icon(Icons.Rounded.Delete, contentDescription = "删除", tint = Color.White, modifier = Modifier.size(18.dp))
-                                            Text("删除", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                        }
-                                    }
-                                },
-                                content = {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .background(Color.White)
-                                            .clickable { openSystemFileManagerForDownloads(ctx, item.mediaUri, onToast) }
-                                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                    ) {
-                                        Icon(Icons.Rounded.InsertDriveFile, contentDescription = null, tint = FtBrandBlue, modifier = Modifier.size(22.dp))
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(item.name, color = FtTextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            Text("${formatFileSize(item.size)} · ${item.locationLabel}", color = FtTextSecondary, fontSize = 11.5.sp)
-                                        }
+                                    if (!f.isDirectory && activeDeviceId.isNotBlank() && busyText == null) {
                                         Surface(
-                                            onClick = { openSystemFileManagerForDownloads(ctx, item.mediaUri, onToast) },
+                                            onClick = {
+                                                if (isTargetMobile) {
+                                                    val mobileDir = resolvedPath.trim().replace('\\', '/').trim('/')
+                                                    runUpload(
+                                                        targetId = activeDeviceId,
+                                                        name = f.name,
+                                                        localFile = f,
+                                                        remoteTarget = joinMobilePath(mobileDir, f.name),
+                                                        expectedSize = f.length(),
+                                                        deleteLocalAfterUpload = false,
+                                                        mobileRemoteDir = mobileDir,
+                                                    )
+                                                } else {
+                                                    val targetDir = if (resolvedPath.isBlank() || resolvedPath == "DRIVES") "DESKTOP" else resolvedPath
+                                                    runUpload(
+                                                        targetId = activeDeviceId,
+                                                        name = f.name,
+                                                        localFile = f,
+                                                        remoteTarget = joinWinPath(targetDir, f.name),
+                                                        expectedSize = f.length(),
+                                                        deleteLocalAfterUpload = false,
+                                                    )
+                                                }
+                                            },
                                             shape = CircleShape,
                                             color = Color(0x14007AFF),
                                         ) {
                                             Text(
-                                                "查看",
+                                                "发送",
                                                 color = FtBrandBlue,
                                                 fontSize = 11.5.sp,
                                                 fontWeight = FontWeight.SemiBold,
                                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                                             )
                                         }
+                                    } else if (f.isDirectory) {
+                                        Icon(
+                                            Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                            contentDescription = null,
+                                            tint = Color(0x886E6E73),
+                                            modifier = Modifier.size(18.dp),
+                                        )
                                     }
                                 }
-                            )
-                            HorizontalDivider(color = Color(0x12000000), modifier = Modifier.padding(start = 48.dp))
+                                HorizontalDivider(color = Color(0x10000000), modifier = Modifier.padding(start = 48.dp))
+                            }
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("保存目录：Download/Qlink", color = FtTextSecondary, fontSize = 12.sp)
+                    Surface(
+                        onClick = { openSystemFileManagerForDownloads(ctx, null, onToast) },
+                        shape = CircleShape,
+                        color = Color.White,
+                        border = BorderStroke(0.5.dp, Color(0x1A007AFF)),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = FtBrandBlue, modifier = Modifier.size(14.dp))
+                            Text("打开文件管理器", color = FtBrandBlue, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
+                if (localFiles.isEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = Color.White,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(32.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Rounded.Inbox, contentDescription = null, tint = FtTextSecondary, modifier = Modifier.size(34.dp))
+                            Text("暂无已下载文件", color = FtTextSecondary, fontSize = 13.5.sp)
+                        }
+                    }
+                } else {
+                    Surface(shape = RoundedCornerShape(18.dp), color = Color.White, modifier = Modifier.fillMaxWidth()) {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(bottom = if (onClose == null) 96.dp else 16.dp),
+                        ) {
+                            items(localFiles, key = { it.key }) { item ->
+                                val dismissState = rememberSwipeToDismissBoxState(
+                                    confirmValueChange = { value ->
+                                        if (value == SwipeToDismissBoxValue.EndToStart) {
+                                            val ok = deleteDownloadedFile(ctx, item)
+                                            if (ok) {
+                                                localFiles = localFiles.filterNot { it.key == item.key }
+                                                onToast("已删除 ${item.name}")
+                                                true
+                                            } else {
+                                                onToast("删除失败")
+                                                false
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                )
+                                SwipeToDismissBox(
+                                    state = dismissState,
+                                    enableDismissFromStartToEnd = false,
+                                    backgroundContent = {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .background(Color(0xFFFF3B30))
+                                                .padding(horizontal = 20.dp),
+                                            contentAlignment = Alignment.CenterEnd,
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                Icon(Icons.Rounded.Delete, contentDescription = "删除", tint = Color.White, modifier = Modifier.size(18.dp))
+                                                Text("删除", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                            }
+                                        }
+                                    },
+                                    content = {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(Color.White)
+                                                .clickable {
+                                                    if (item.mediaUri != null) {
+                                                        openSystemFileManagerForDownloads(ctx, item.mediaUri, onToast)
+                                                    } else if (item.file != null) {
+                                                        openLocalStorageFile(ctx, item.file, onToast)
+                                                    } else {
+                                                        openSystemFileManagerForDownloads(ctx, null, onToast)
+                                                    }
+                                                }
+                                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.InsertDriveFile, contentDescription = null, tint = FtBrandBlue, modifier = Modifier.size(22.dp))
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(item.name, color = FtTextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text("${formatFileSize(item.size)} · ${item.locationLabel}", color = FtTextSecondary, fontSize = 11.5.sp)
+                                            }
+                                            Surface(
+                                                onClick = {
+                                                    if (item.mediaUri != null) {
+                                                        openSystemFileManagerForDownloads(ctx, item.mediaUri, onToast)
+                                                    } else if (item.file != null) {
+                                                        openLocalStorageFile(ctx, item.file, onToast)
+                                                    } else {
+                                                        openSystemFileManagerForDownloads(ctx, null, onToast)
+                                                    }
+                                                },
+                                                shape = CircleShape,
+                                                color = Color(0x14007AFF),
+                                            ) {
+                                                Text(
+                                                    "查看",
+                                                    color = FtBrandBlue,
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                )
+                                HorizontalDivider(color = Color(0x12000000), modifier = Modifier.padding(start = 48.dp))
+                            }
                         }
                     }
                 }
             }
-        } else if (lockedTargetId == null && onlineComputers.isEmpty()) {
+        } else if (lockedTargetId == null && onlineDevices.isEmpty()) {
             Surface(shape = RoundedCornerShape(20.dp), color = Color.White, modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(28.dp),
@@ -854,19 +1430,20 @@ fun AndroidFileTransferScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Icon(Icons.Rounded.FolderOff, contentDescription = null, tint = FtBrandBlue, modifier = Modifier.size(38.dp))
-                    Text("暂无在线电脑", color = FtTextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                    Text("请先在电脑端登录 Qlink，即可在手机与电脑间高速互传文件", color = FtTextSecondary, fontSize = 12.5.sp)
+                    Text("暂无在线设备", color = FtTextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    Text("请先在电脑或另一台手机上登录 Qlink，即可高速互传文件", color = FtTextSecondary, fontSize = 12.5.sp)
                 }
             }
         } else {
-            // Device Selector Chips: click computer name to select & browse, click again to deselect
-            if (lockedTargetId == null && onlineComputers.isNotEmpty()) {
+            // Device Selector Chips: click device name to select & browse, click again to deselect
+            if (lockedTargetId == null && onlineDevices.isNotEmpty()) {
                 Row(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    onlineComputers.forEach { dev ->
+                    onlineDevices.forEach { dev ->
                         val sel = dev.deviceId == activeDeviceId
+                        val devMobile = MobileFileAgent.isMobileDevice(dev.osName)
                         Surface(
                             onClick = {
                                 focusManager.clearFocus()
@@ -876,13 +1453,15 @@ fun AndroidFileTransferScreen(
                                     searchQuery = ""
                                     entries = emptyList()
                                     resolvedPath = ""
+                                    remotePermissionNeeded = false
                                     errorMsg = null
                                     loading = false
                                 } else {
-                                    currentPath = "DESKTOP"
+                                    currentPath = if (devMobile) "" else "DESKTOP"
                                     searchQuery = ""
                                     entries = emptyList()
                                     resolvedPath = ""
+                                    remotePermissionNeeded = false
                                     errorMsg = null
                                     selectedTargetId = dev.deviceId
                                 }
@@ -896,6 +1475,12 @@ fun AndroidFileTransferScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
+                                Icon(
+                                    if (devMobile) Icons.Rounded.Smartphone else Icons.Rounded.Computer,
+                                    contentDescription = null,
+                                    tint = if (sel) Color.White else FtBrandBlue,
+                                    modifier = Modifier.size(13.dp),
+                                )
                                 Box(
                                     modifier = Modifier
                                         .size(6.dp)
@@ -923,13 +1508,13 @@ fun AndroidFileTransferScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(Icons.Rounded.Computer, contentDescription = null, tint = FtBrandBlue, modifier = Modifier.size(34.dp))
-                        Text("请选择一台在线电脑", color = FtTextPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
-                        Text("点击上方电脑名称选中查看文件，再次点击可取消选择", color = FtTextSecondary, fontSize = 12.5.sp)
+                        Text("请选择一台在线设备", color = FtTextPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text("点击上方电脑或手机名称选中查看文件，再次点击可取消选择", color = FtTextSecondary, fontSize = 12.5.sp)
                     }
                 }
             } else {
-                // Compact Capsule Search Bar (filter files or jump directly to remote PC path)
-                val looksLikePath = remember(searchQuery) { resolveSearchPath(searchQuery) != null }
+                // Compact Capsule Search Bar (filter files or jump directly to remote path)
+                val looksLikePath = remember(searchQuery, isTargetMobile) { resolveSearchPath(searchQuery) != null }
                 Surface(
                     shape = CircleShape,
                     color = Color.White,
@@ -953,7 +1538,7 @@ fun AndroidFileTransferScreen(
                         ) {
                             if (searchQuery.isEmpty()) {
                                 Text(
-                                    "搜索文件或输入路径 (如 D:\\Work)",
+                                    if (isTargetMobile) "搜索文件或输入路径 (如 Download)" else "搜索文件或输入路径 (如 D:\\Work)",
                                     color = Color(0x996E6E73),
                                     fontSize = 12.5.sp,
                                     maxLines = 1,
@@ -1008,11 +1593,19 @@ fun AndroidFileTransferScreen(
                 Spacer(Modifier.height(8.dp))
 
                 // Quick Locations
+                val quickLocations = remember(isTargetMobile, isTargetIos) {
+                    when {
+                        isTargetMobile && isTargetIos -> listOf("根目录" to "")
+                        isTargetMobile -> listOf("根目录" to "", "下载" to "Download", "相册" to "DCIM", "文档" to "Documents")
+                        else -> listOf("桌面" to "DESKTOP", "下载" to "DOWNLOADS", "文档" to "DOCUMENTS", "磁盘" to "DRIVES")
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    listOf("桌面" to "DESKTOP", "下载" to "DOWNLOADS", "文档" to "DOCUMENTS", "磁盘" to "DRIVES").forEach { (title, key) ->
+                    quickLocations.forEach { (title, key) ->
                         val sel = currentPath.equals(key, ignoreCase = true)
                         Surface(
                             onClick = {
@@ -1033,11 +1626,64 @@ fun AndroidFileTransferScreen(
                             )
                         }
                     }
+                    if (isTargetMobile) {
+                        Surface(
+                            onClick = {
+                                if (busyText == null) {
+                                    mkdirDraft = ""
+                                    showMkdirDialog = true
+                                }
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            color = Color.White,
+                            border = BorderStroke(0.5.dp, Color(0x26007AFF)),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, tint = FtBrandBlue, modifier = Modifier.size(14.dp))
+                                Text("新建文件夹", color = FtBrandBlue, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+
+                if (isTargetMobile && remotePermissionNeeded) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0x1AFF9500))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(Icons.Rounded.Info, contentDescription = null, tint = Color(0xFFD97706), modifier = Modifier.size(15.dp))
+                        Text(
+                            "对方手机尚未授予全部文件权限，当前仅显示应用共享目录",
+                            color = Color(0xFF92400E),
+                            fontSize = 11.5.sp,
+                        )
+                    }
                 }
 
                 Spacer(Modifier.height(8.dp))
 
                 // Breadcrumb & Back
+                val canNavigateUpRemote = if (isTargetMobile) {
+                    resolvedPath.trim().replace('\\', '/').trim('/').isNotEmpty()
+                } else {
+                    resolvedPath.isNotBlank() && resolvedPath != "DRIVES"
+                }
+                val breadcrumbLabel = if (isTargetMobile) {
+                    val clean = resolvedPath.trim().replace('\\', '/').trim('/')
+                    if (clean.isEmpty()) "/" else "/$clean"
+                } else {
+                    resolvedPath.ifBlank { activeDeviceName }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1048,13 +1694,18 @@ fun AndroidFileTransferScreen(
                             searchQuery = ""
                             navigateUp()
                         },
-                        enabled = resolvedPath.isNotBlank() && resolvedPath != "DRIVES",
+                        enabled = canNavigateUpRemote,
                         modifier = Modifier.size(28.dp).clip(CircleShape).background(Color(0x1A007AFF))
                     ) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "上级", tint = FtBrandBlue, modifier = Modifier.size(15.dp))
+                        Icon(
+                            Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "上级",
+                            tint = if (canNavigateUpRemote) FtBrandBlue else Color(0x66007AFF),
+                            modifier = Modifier.size(15.dp)
+                        )
                     }
                     Text(
-                        resolvedPath.ifBlank { activeDeviceName },
+                        breadcrumbLabel,
                         color = FtTextSecondary,
                         fontSize = 11.5.sp,
                         fontFamily = FontFamily.Monospace,
@@ -1133,7 +1784,7 @@ fun AndroidFileTransferScreen(
                                                 .fillMaxWidth()
                                                 .clickable(enabled = busyText == null) {
                                                     if (entry.isDir) {
-                                                        val next = joinWinPath(resolvedPath, entry.name)
+                                                        val next = joinRemotePath(resolvedPath, entry.name, isTargetMobile)
                                                         searchQuery = ""
                                                         currentPath = next
                                                         loadDir(next)
@@ -1157,6 +1808,19 @@ fun AndroidFileTransferScreen(
                                                     Text(formatFileSize(entry.size), color = FtTextSecondary, fontSize = 11.5.sp)
                                                 }
                                             }
+                                            if (isTargetMobile) {
+                                                IconButton(
+                                                    onClick = { if (busyText == null) pendingDeleteRemote = entry },
+                                                    modifier = Modifier.size(28.dp),
+                                                ) {
+                                                    Icon(
+                                                        Icons.Rounded.DeleteOutline,
+                                                        contentDescription = "删除",
+                                                        tint = Color(0x99FF3B30),
+                                                        modifier = Modifier.size(17.dp),
+                                                    )
+                                                }
+                                            }
                                             Icon(
                                                 if (entry.isDir) Icons.AutoMirrored.Rounded.KeyboardArrowRight else Icons.Rounded.DownloadForOffline,
                                                 contentDescription = null,
@@ -1174,6 +1838,53 @@ fun AndroidFileTransferScreen(
                 Spacer(Modifier.height(10.dp))
             }
         }
+    }
+
+    if (showMkdirDialog) {
+        AlertDialog(
+            onDismissRequest = { showMkdirDialog = false },
+            title = { Text("新建文件夹") },
+            text = {
+                OutlinedTextField(
+                    value = mkdirDraft,
+                    onValueChange = { mkdirDraft = it },
+                    singleLine = true,
+                    placeholder = { Text("输入文件夹名称") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val name = mkdirDraft.trim()
+                        showMkdirDialog = false
+                        if (name.isNotEmpty()) createRemoteFolder(name)
+                    }
+                ) { Text("创建", color = FtBrandBlue) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showMkdirDialog = false }) { Text("取消") }
+            },
+        )
+    }
+
+    pendingDeleteRemote?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteRemote = null },
+            title = { Text("确认删除") },
+            text = { Text("确定要删除远端${if (target.isDir) "文件夹" else "文件"}「${target.name}」吗？") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDeleteRemote = null
+                        deleteRemoteEntry(target)
+                    }
+                ) { Text("删除", color = Color(0xFFFF3B30)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteRemote = null }) { Text("取消") }
+            },
+        )
     }
 }
 
@@ -1273,7 +1984,7 @@ private fun queryDownloadedFiles(ctx: Context, legacyDir: File): List<Downloaded
             }
         }
     }
-    legacyDir.listFiles()?.filter { it.isFile && !it.name.endsWith(".qlinkpart") }?.forEach { f ->
+    legacyDir.listFiles()?.filter { it.isFile && !it.name.endsWith(".qlinkpart") && !it.name.startsWith(".qlink_pull_") }?.forEach { f ->
         if (seenNames.add(f.name)) {
             out.add(
                 DownloadedLocalFile(
@@ -1298,6 +2009,28 @@ private fun deleteDownloadedFile(ctx: Context, item: DownloadedLocalFile): Boole
             item.file?.delete() ?: false
         }
     }.getOrDefault(false)
+}
+
+private fun openLocalStorageFile(
+    ctx: Context,
+    file: File,
+    onToast: (String) -> Unit,
+) {
+    val ext = file.name.substringAfterLast('.', "").lowercase()
+    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+    val uri = runCatching {
+        FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+    }.getOrNull()
+    if (uri != null) {
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (runCatching { ctx.startActivity(intent) }.isSuccess) {
+            return
+        }
+    }
+    onToast("未找到可打开 ${file.name} 的应用")
 }
 
 internal fun openSystemFileManagerForDownloads(

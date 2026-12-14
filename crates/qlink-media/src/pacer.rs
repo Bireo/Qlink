@@ -205,10 +205,9 @@ pub struct MicroPacer {
 }
 
 /// Maximum shards allowed on the zero-sleep LAN direct burst path (`M4`).
-/// Bounded to 8 shards (~10 KiB) so small P-frames fly with 0.0ms sleep while larger
-/// motion frames & IDRs smoothly disperse across 1.2-3.5ms instead of overflowing Wi-Fi APs
-/// and mobile kernel UDP buffers into tail-shard packet loss!
-pub const LAN_DIRECT_BURST_SHARDS: usize = 8;
+/// Bounded to 16 shards (~21 KiB) so normal LAN P-frames fly with 0.0ms sleep while larger
+/// 2K/4K motion frames & IDRs smoothly disperse across 1.2-3.5ms instead of overflowing Wi-Fi APs.
+pub const LAN_DIRECT_BURST_SHARDS: usize = 16;
 
 /// Outcome of enqueuing one frame into `MicroPacer` (enables upstream dependency/IDR feedback).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,14 +278,13 @@ impl MicroPacer {
         let raw_ms = (total_bytes as f64 * 8.0) / target_bps * 1000.0;
         let clamped_ms = if is_keyframe {
             if is_relay {
-                raw_ms.clamp(4.0, 120.0)
+                raw_ms.clamp(4.0, 100.0)
             } else {
-                raw_ms.clamp(4.0, 95.0)
+                raw_ms.clamp(3.0, 55.0)
             }
         } else {
-            // Allow up to 11ms P-frame dispersion so heavy 35-55 Mbps video/game frames pace smoothly
-            // across the frame interval instead of bursting 3x wire rate into Wi-Fi/4G/router FIFOs!
-            raw_ms.clamp(1.0, 11.0)
+            // Keep P-frame dispersion crisp (<=6ms) to minimize frame-to-frame latency on 5G/P2P
+            raw_ms.clamp(1.0, 6.0)
         };
         Duration::from_secs_f64(clamped_ms / 1000.0)
     }

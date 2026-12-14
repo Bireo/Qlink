@@ -776,10 +776,24 @@ struct IOSRemoteWorkspaceShell: View {
                     }
                 }
             } else {
-                // Virtual mouse pointer mode: NO single-finger long-press auto-drag-select!
-                // Use spatially-validated double-tap-hold (<= 24pt & <= 260ms) or the Left-button orb.
+                // Virtual mouse pointer mode: supports both double-tap-hold AND anti-misfire
+                // single-finger stationary long-press (520ms, <= 10pt jitter) for dragging images/text.
                 tapAnchorNorm = cursorModel.norm
                 isPotentialDoubleTapDrag = validDoubleTapHold
+                longPressTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 520_000_000)
+                    guard !Task.isCancelled,
+                          !longPressFired,
+                          !dragButtonHeld,
+                          !store.viewOnly,
+                          touchMaxDispPt < 10.0,
+                          touchMovedPt < 10.0 else { return }
+                    longPressFired = true
+                    dragButtonHeld = true
+                    store.triggerHapticClick()
+                    bridge.sendMouseAbs(x: Float(cursorModel.norm.x), y: Float(cursorModel.norm.y))
+                    bridge.sendMouseButton(1, pressed: true)
+                }
             }
 
         case .moved:
@@ -805,7 +819,8 @@ struct IOSRemoteWorkspaceShell: View {
             let stepMag = CGFloat(hypot(relDx, relDy))
             touchMovedDist += stepMag
             touchMovedPt += stepPt
-            if touchMaxDispPt >= 7.0 || touchMovedPt >= 8.0 {
+            let cancelSlop: CGFloat = store.inputMode == .mousePointer ? 10.0 : 7.0
+            if touchMaxDispPt >= cancelSlop || touchMovedPt >= cancelSlop {
                 longPressTask?.cancel()
             }
 

@@ -60,7 +60,9 @@ object CodecCapabilityProbe {
                 val name = info.name
                 val isKnownSw = name.startsWith("c2.android.", ignoreCase = true) ||
                     name.startsWith("OMX.google.", ignoreCase = true) ||
-                    name.contains(".sw.", ignoreCase = true)
+                    name.contains(".sw.", ignoreCase = true) ||
+                    name.endsWith(".secure", ignoreCase = true) ||
+                    name.contains(".secure.", ignoreCase = true)
                 if (isKnownSw) return@any false
                 if (!info.supportedTypes.any { it.equals(targetMime, ignoreCase = true) }) return@any false
                 val vc = info.getCapabilitiesForType(targetMime)?.videoCapabilities ?: return@any false
@@ -81,7 +83,9 @@ object CodecCapabilityProbe {
                 val name = info.name
                 val isKnownSw = name.startsWith("c2.android.", ignoreCase = true) ||
                     name.startsWith("OMX.google.", ignoreCase = true) ||
-                    name.contains(".sw.", ignoreCase = true)
+                    name.contains(".sw.", ignoreCase = true) ||
+                    name.endsWith(".secure", ignoreCase = true) ||
+                    name.contains(".secure.", ignoreCase = true)
                 if (isKnownSw) return@firstOrNull false
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     info.isHardwareAccelerated && !info.isSoftwareOnly

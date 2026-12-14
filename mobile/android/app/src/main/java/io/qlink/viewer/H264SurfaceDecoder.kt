@@ -93,7 +93,8 @@ class H264SurfaceDecoder(
         private set
 
     fun start(width: Int = 1920, height: Int = 1080) {
-        stop()
+        // NEVER release the brand-new Surface inside start()! Only stop prior threads if restarted.
+        stopInternal(releaseSurface = false)
         if (workerThread?.isAlive == true || outputThread?.isAlive == true || !surface.isValid) return
         synchronized(queueLock) {
             codec = null
@@ -838,7 +839,34 @@ class H264SurfaceDecoder(
         }
     }
 
+    /**
+     * Resets first-frame & keyframe gates when a new/reconnected session reuses the same live TextureView.
+     */
+    fun resetForNewSession() {
+        val activeMc = synchronized(queueLock) {
+            pendingQueue.clear()
+            waitingKeyframe = true
+            notifiedFirstFrame = false
+            firstIdrSubmittedMs = 0L
+            framesSubmittedSinceOutput = 0
+            midSessionStallCount = 0
+            hevcFallbackRequested = false
+            lastIdrReqMs = 0L
+            codec
+        }
+        if (activeMc != null) {
+            synchronized(codecFlushLock) {
+                runCatching { activeMc.flush() }
+            }
+        }
+        triggerIdrThrottled(force = true)
+    }
+
     fun stop() {
+        stopInternal(releaseSurface = true)
+    }
+
+    private fun stopInternal(releaseSurface: Boolean) {
         running.set(false)
         synchronized(queueLock) {
             pendingQueue.clear()
@@ -858,7 +886,9 @@ class H264SurfaceDecoder(
             workerThread = null
             outputThread = null
             codec = null
-            releaseSurfaceIfOwned()
+            if (releaseSurface) {
+                releaseSurfaceIfOwned()
+            }
         }
     }
 }

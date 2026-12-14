@@ -488,6 +488,7 @@ private fun QlinkAndroidRoot(
     val audioMutedRef = remember { java.util.concurrent.atomic.AtomicBoolean(prefs.getBoolean("default_muted", false)) }
     var surfaceDecoder by remember { mutableStateOf<H264SurfaceDecoder?>(null) }
     val surfaceDecoderRef = remember { java.util.concurrent.atomic.AtomicReference<H264SurfaceDecoder?>(null) }
+    val remoteSessionGenRef = remember { java.util.concurrent.atomic.AtomicLong(0L) }
     val lastTelemetryExMs = remember { java.util.concurrent.atomic.AtomicLong(0L) }
 
     LaunchedEffect(keepScreenOn) {
@@ -557,6 +558,7 @@ private fun QlinkAndroidRoot(
     val recentlyRemovedIds = remember { mutableMapOf<String, Long>() }
 
     fun logout() {
+        MobileFileAgent.stop()
         val prevToken = authToken
         val prevHub = hubHttp
         val prevId = localDeviceId
@@ -653,6 +655,7 @@ private fun QlinkAndroidRoot(
                 Lifecycle.Event.ON_START -> isAppStarted = true
                 Lifecycle.Event.ON_STOP -> {
                     isAppStarted = false
+                    MobileFileAgent.stop()
                     val tok = curAuthToken
                     val hub = curHubHttp
                     val devId = curLocalDeviceId
@@ -670,36 +673,6 @@ private fun QlinkAndroidRoot(
         activity.lifecycle.addObserver(observer)
         onDispose { activity.lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(authToken, hubHttp, localDeviceId, isAppStarted) {
-        if (authToken.isBlank() || !localDeviceId.startsWith("QL-") || !isAppStarted) return@LaunchedEffect
-        var boundOk = ensureDeviceBound()
-        while (true) {
-            if (!boundOk) {
-                boundOk = ensureDeviceBound()
-            }
-            if (boundOk) {
-                val hwJson = withContext(Dispatchers.IO) { collectLocalAndroidHardware(activity).toJson() }
-                val outcome = runCatching {
-                    HubAccountClient.heartbeatDevice(
-                        hubHttp = hubHttp,
-                        token = authToken,
-                        deviceId = localDeviceId,
-                        online = true,
-                        hardware = hwJson,
-                    )
-                }.getOrDefault(HubAccountClient.HeartbeatOutcome.OK)
-                when (outcome) {
-                    HubAccountClient.HeartbeatOutcome.UNSUPPORTED_ROUTE -> break
-                    HubAccountClient.HeartbeatOutcome.DEVICE_MISSING -> {
-                        boundSessionKey = ""
-                        boundOk = false
-                    }
-                    HubAccountClient.HeartbeatOutcome.OK -> Unit
-                }
-            }
-            delay(25_000L)
-        }
-    }
 
     fun refreshDevices(silent: Boolean = false) {
         if (authToken.isBlank()) return
@@ -711,7 +684,9 @@ private fun QlinkAndroidRoot(
             }.onSuccess { rawList ->
                 val nowMs = System.currentTimeMillis()
                 recentlyRemovedIds.entries.removeAll { it.value <= nowMs }
-                val list = rawList.filterNot { recentlyRemovedIds.containsKey(it.deviceId) }
+                val list = rawList
+                    .filterNot { recentlyRemovedIds.containsKey(it.deviceId) }
+                    .map { d -> if (isAppStarted && d.deviceId == localDeviceId) d.copy(online = true) else d }
                 devices = list
                 hasLoadedOnce = true
                 selectedDevice?.let { cur ->
@@ -727,6 +702,56 @@ private fun QlinkAndroidRoot(
                 if (!silent && activeRemoteTargetId == null) showToast(err.message ?: "刷新设备失败")
             }
             refreshing = false
+        }
+    }
+
+    LaunchedEffect(authToken, hubHttp, localDeviceId, isAppStarted) {
+        if (authToken.isBlank() || !localDeviceId.startsWith("QL-") || !isAppStarted) {
+            MobileFileAgent.stop()
+            return@LaunchedEffect
+        }
+        MobileFileAgent.start(hubHttp, authToken, localDeviceId, activity.applicationContext)
+        try {
+            var boundOk = ensureDeviceBound()
+            var firstHeartbeat = true
+            while (true) {
+                if (!boundOk) {
+                    boundOk = ensureDeviceBound()
+                }
+                if (boundOk) {
+                    val hwJson = withContext(Dispatchers.IO) { collectLocalAndroidHardware(activity).toJson() }
+                    val outcome = runCatching {
+                        HubAccountClient.heartbeatDevice(
+                            hubHttp = hubHttp,
+                            token = authToken,
+                            deviceId = localDeviceId,
+                            online = true,
+                            hardware = hwJson,
+                        )
+                    }.getOrNull()
+                    when (outcome) {
+                        HubAccountClient.HeartbeatOutcome.UNSUPPORTED_ROUTE -> break
+                        HubAccountClient.HeartbeatOutcome.DEVICE_MISSING -> {
+                            boundSessionKey = ""
+                            boundOk = false
+                        }
+                        HubAccountClient.HeartbeatOutcome.OK -> {
+                            devices = devices.map { if (it.deviceId == localDeviceId) it.copy(online = true) else it }
+                            if (selectedDevice?.deviceId == localDeviceId) {
+                                selectedDevice = selectedDevice?.copy(online = true)
+                            }
+                            if (firstHeartbeat) {
+                                firstHeartbeat = false
+                                refreshDevices(silent = true)
+                            }
+                        }
+                        null -> Unit
+                    }
+                }
+                delay(25_000L)
+            }
+        } finally {
+            MobileFileAgent.stop()
         }
     }
 
@@ -968,11 +993,13 @@ private fun QlinkAndroidRoot(
 
         // Phase 2: Tear down decoder, audio & native QUIC session right after the 140ms dissolve finishes
         // so the frozen last video frame never flashes black/disconnected mid-transition.
+        val exitGen = remoteSessionGenRef.incrementAndGet()
         val oldDec = surfaceDecoderRef.getAndSet(null)
         surfaceDecoder = null
         scope.launch {
             kotlinx.coroutines.delay(165L)
-            if (activeRemoteTargetId == null) {
+            val stillExited = (remoteSessionGenRef.get() == exitGen && activeRemoteTargetId == null)
+            if (stillExited) {
                 isConnected = false
                 hasFirstVideoFrame = false
                 remoteController.isExiting = false
@@ -980,8 +1007,10 @@ private fun QlinkAndroidRoot(
             }
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 runCatching { oldDec?.stop() }
-                runCatching { audioPlayer.release() }
-                runCatching { nativeClient.disconnect() }
+                if (stillExited) {
+                    runCatching { audioPlayer.release() }
+                    runCatching { nativeClient.disconnect() }
+                }
             }
         }
     }
@@ -1064,8 +1093,10 @@ private fun QlinkAndroidRoot(
             remoteController.inlineToast = null
             remoteController.toolbarCollapsed = (remoteController.autoHideToolbar == AutoHideToolbarMode.ALWAYS)
             (activity as? MainActivity)?.remoteInputPassthroughActive = !viewOnly
+            remoteSessionGenRef.incrementAndGet()
             isConnected = false
             hasFirstVideoFrame = false
+            surfaceDecoderRef.get()?.resetForNewSession()
             remoteController.lastVideoFrameAtMs = 0L
             lastTelemetryExMs.set(0L)
             telemetry = TelemetryState(routeName = "连接中")
@@ -1110,6 +1141,9 @@ private fun QlinkAndroidRoot(
                                     isRelayOnly = isRelay,
                                 )
                                 sessionStatus = "同步桌面画面..."
+                                if (!hasFirstVideoFrame) {
+                                    surfaceDecoderRef.get()?.resetForNewSession()
+                                }
                                 nativeClient.requestIdr()
                                 val appTarget = pendingLaunchAppTarget
                                 if (!appTarget.isNullOrBlank()) {
@@ -1661,6 +1695,7 @@ private fun QlinkAndroidRoot(
                                     2 -> AndroidFileTransferScreen(
                                         nativeClient = nativeClient,
                                         hubHttp = hubHttp,
+                                        authToken = authToken,
                                         devices = devices,
                                         localDeviceId = localDeviceId,
                                         activeTransfer = remoteController.activeFileTransfer,
@@ -4645,7 +4680,8 @@ private fun ProfileTab(
                         Text("退出登录", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFC63632))
                     }
                 }
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(104.dp))
+                Spacer(Modifier.navigationBarsPadding())
             }
         } else {
             // ==================== UNIFIED SECONDARY SETTINGS PAGE ====================

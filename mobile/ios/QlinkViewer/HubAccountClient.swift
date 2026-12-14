@@ -59,7 +59,7 @@ struct AccountDevice: Codable, Identifiable, Equatable {
     let alias: String
     let allow_control: Bool?
     let is_favorite: Bool?
-    let online: Bool
+    var online: Bool
     let in_control: Bool?
     let controlled_by_id: String?
     let controlled_by_name: String?

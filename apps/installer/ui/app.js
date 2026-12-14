@@ -2,12 +2,13 @@
   const { invoke } = window.__TAURI__.core;
   const { listen } = window.__TAURI__.event;
 
-  const shell = document.getElementById("app");
+  const host = document.getElementById("app");
   const btnClose = document.getElementById("btn-close");
   const versionBadge = document.getElementById("version-badge");
+  const headerSubtitle = document.getElementById("header-subtitle");
+  const headerBadge = document.getElementById("header-badge");
 
   const viewInstall = document.getElementById("view-install");
-  const installSubtitle = document.getElementById("install-subtitle");
   const btnInstallNow = document.getElementById("btn-install-now");
   const btnToggleCustom = document.getElementById("btn-toggle-custom");
   const customDrawer = document.getElementById("custom-drawer");
@@ -21,9 +22,10 @@
 
   const viewProgress = document.getElementById("view-progress");
   const progressFill = document.getElementById("progress-fill");
-  const progressTrack = document.querySelector(".progress-track");
-  const progressStatus = document.getElementById("progress-status");
+  const progressTrack = document.querySelector(".setup-track");
   const progressError = document.getElementById("progress-error");
+  const progressMetaRow = document.getElementById("progress-meta-row");
+  const progressMeta = document.getElementById("progress-meta");
   const progressActions = document.getElementById("progress-actions");
   const btnProgressPrimary = document.getElementById("btn-progress-primary");
   const btnProgressSecondary = document.getElementById("btn-progress-secondary");
@@ -54,15 +56,27 @@
     panel.classList.remove("hidden");
   }
 
-  function setProgress(pct, statusText, isError) {
-    const safePct = Math.max(4, Math.min(100, Math.round(pct)));
+  function setProgress(pct, statusText, isError, isDone) {
+    const safePct = Math.max(6, Math.min(100, Math.round(pct)));
     progressFill.style.width = `${safePct}%`;
     progressFill.classList.toggle("is-error", Boolean(isError));
+    progressFill.classList.toggle("is-ready", Boolean(isDone && !isError));
     if (progressTrack) {
       progressTrack.setAttribute("aria-valuenow", String(safePct));
     }
     if (statusText) {
-      progressStatus.textContent = statusText;
+      headerSubtitle.textContent = statusText;
+      progressMeta.textContent = statusText;
+    }
+    headerBadge.classList.remove("hidden", "is-error", "is-ready");
+    if (isError) {
+      headerBadge.textContent = "失败";
+      headerBadge.classList.add("is-error");
+    } else if (isDone || safePct >= 100) {
+      headerBadge.textContent = "完成";
+      headerBadge.classList.add("is-ready");
+    } else {
+      headerBadge.textContent = `${safePct}%`;
     }
   }
 
@@ -81,7 +95,7 @@
       pathHint.classList.add("is-error");
       pathHint.classList.remove("hidden");
     } else if (probe.requires_elevation) {
-      pathHint.textContent = "该目录受系统保护，点击安装时将请求管理员权限 (UAC)";
+      pathHint.textContent = "该目录需管理员权限 (UAC)";
       pathHint.classList.remove("is-error");
       pathHint.classList.remove("hidden");
     } else {
@@ -94,7 +108,7 @@
     customOpen = open;
     btnToggleCustom.classList.toggle("is-open", open);
     customDrawer.classList.toggle("hidden", !open);
-    await invoke("resize_setup_window", { height: open ? 420 : 280 }).catch(() => {});
+    await invoke("resize_setup_window", { height: open ? 344 : 212 }).catch(() => {});
   }
 
   async function beginInstall() {
@@ -103,17 +117,18 @@
     btnClose.classList.add("hidden");
     progressError.classList.add("hidden");
     progressActions.classList.add("hidden");
+    progressMetaRow.classList.remove("hidden");
 
     if (customOpen) {
       await setCustomDrawerOpen(false);
     }
     showOnly(viewProgress);
     const startPct = initData?.initial_progress || 10;
+    const isUpdate = initData?.mode === "update" || initData?.existing_installed;
     setProgress(
       startPct,
-      initData?.mode === "update"
-        ? `正在更新 Qlink v${initData.version}...`
-        : `正在安装 Qlink v${initData?.version || ""}...`,
+      isUpdate ? "正在更新 Qlink" : "正在安装 Qlink",
+      false,
       false
     );
 
@@ -127,19 +142,21 @@
         },
       });
       if (res === "elevating") {
-        setProgress(startPct, "正在等待管理员权限授权...", false);
+        setProgress(startPct, "等待管理员授权", false, false);
       }
     } catch (err) {
       busy = false;
       btnClose.classList.remove("hidden");
       if (initData?.mode === "install") {
+        headerBadge.classList.add("hidden");
         showOnly(viewInstall);
         pathHint.textContent = String(err);
         pathHint.classList.add("is-error");
         pathHint.classList.remove("hidden");
         if (!customOpen) await setCustomDrawerOpen(true);
       } else {
-        setProgress(startPct, "更新未能继续", true);
+        setProgress(startPct, "更新未能完成", true, false);
+        progressMetaRow.classList.add("hidden");
         progressError.textContent = String(err);
         progressError.classList.remove("hidden");
         btnProgressPrimary.textContent = "重试更新";
@@ -157,20 +174,22 @@
     btnClose.classList.add("hidden");
     progressError.classList.add("hidden");
     progressActions.classList.add("hidden");
+    progressMetaRow.classList.remove("hidden");
     showOnly(viewProgress);
-    setProgress(12, "正在准备卸载 Qlink...", false);
+    setProgress(12, "正在卸载 Qlink", false, false);
 
     try {
       const res = await invoke("start_uninstall", {
         req: { keep_data: Boolean(chkKeepData.checked) },
       });
       if (res === "elevating") {
-        setProgress(12, "正在等待管理员权限授权...", false);
+        setProgress(12, "等待管理员授权", false, false);
       }
     } catch (err) {
       busy = false;
       btnClose.classList.remove("hidden");
-      setProgress(12, "卸载未能继续", true);
+      setProgress(12, "卸载未能完成", true, false);
+      progressMetaRow.classList.add("hidden");
       progressError.textContent = String(err);
       progressError.classList.remove("hidden");
       btnProgressPrimary.textContent = "重试卸载";
@@ -229,8 +248,8 @@
     initData = await invoke("get_setup_init");
 
     const isDark = initData.theme === "dark";
-    shell.classList.toggle("is-dark", isDark);
-    shell.classList.toggle("is-light", !isDark);
+    host.classList.toggle("is-dark", isDark);
+    host.classList.toggle("is-light", !isDark);
     versionBadge.textContent = `v${initData.version}`;
 
     inputInstallDir.value = initData.default_install_dir;
@@ -253,7 +272,8 @@
       if (p.error) {
         busy = false;
         btnClose.classList.remove("hidden");
-        setProgress(p.progress || 12, p.status || "操作未能完成", true);
+        setProgress(p.progress || 12, p.status || "操作未能完成", true, false);
+        progressMetaRow.classList.add("hidden");
         progressError.textContent = p.error;
         progressError.classList.remove("hidden");
         btnProgressPrimary.textContent =
@@ -266,18 +286,19 @@
         return;
       }
 
-      setProgress(p.progress, p.status, false);
+      setProgress(p.progress, p.status, false, Boolean(p.done));
 
       if (p.done && !p.auto_launching) {
         busy = false;
         btnClose.classList.remove("hidden");
+        progressMetaRow.classList.add("hidden");
         if (initData.mode === "uninstall") {
           btnProgressPrimary.textContent = "完成";
           btnProgressPrimary.onclick = () => void invoke("close_setup");
           btnProgressSecondary.classList.add("hidden");
           progressActions.classList.remove("hidden");
         } else {
-          btnProgressPrimary.textContent = "立即打开 Qlink";
+          btnProgressPrimary.textContent = "打开 Qlink";
           btnProgressPrimary.onclick = () => void invoke("launch_qlink_and_exit");
           btnProgressSecondary.textContent = "完成";
           btnProgressSecondary.classList.remove("hidden");
@@ -291,6 +312,7 @@
       if (initData.auto_start) {
         void beginUninstall();
       } else {
+        headerSubtitle.textContent = "确认从当前电脑卸载 Qlink？";
         showOnly(viewUninstall);
       }
       return;
@@ -301,13 +323,12 @@
       return;
     }
 
-    // Manual install mode
     if (initData.existing_installed) {
       const prevVer = initData.existing_version ? ` v${initData.existing_version}` : "";
-      installSubtitle.textContent = `检测到已安装 Qlink${prevVer}，将自动覆盖升级`;
+      headerSubtitle.textContent = `已安装${prevVer}，将覆盖更新`;
       btnInstallNow.textContent = "立即更新";
     } else {
-      installSubtitle.textContent = "高速低延迟远程桌面 · 极简安装即刻使用";
+      headerSubtitle.textContent = "高速低延迟远程桌面";
       btnInstallNow.textContent = "一键安装";
     }
     showOnly(viewInstall);

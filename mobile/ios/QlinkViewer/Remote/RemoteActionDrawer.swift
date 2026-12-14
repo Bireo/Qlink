@@ -58,6 +58,7 @@ struct IOSRemoteActionDrawerHost: View {
     @State private var pwdDraft = ""
     @State private var showCreateProfileAlert = false
     @State private var newProfileNameDraft = ""
+    @State private var mouseSliderMode: Int = 0
     @State private var customBitrateDebounceTask: Task<Void, Never>? = nil
 
     private var current: IOSDrawerRoute { stack.last ?? .main }
@@ -303,42 +304,67 @@ struct IOSRemoteActionDrawerHost: View {
 
                         if store.inputMode == .mousePointer {
                             RemoteSwitchRowView(title: "显示鼠标按键", isOn: $store.showMouseButtons) { _ in store.persist() }
-                            if store.showMouseButtons {
-                                RemoteRowDividerView()
-                                RemoteSliderRowView(
-                                    title: "按键透明度",
-                                    value: $store.mouseButtonsOpacity,
-                                    range: 0.15...1.0,
-                                    valueLabel: "\(Int(round(store.mouseButtonsOpacity * 100)))%"
-                                ) { store.persist() }
-                                RemoteRowDividerView()
-                                Button {
-                                    store.resetMouseButtonPositions()
-                                    store.triggerHapticSelection()
-                                    store.showTransientToast("已重置鼠标按键位置")
-                                } label: {
-                                    HStack {
-                                        Text("重置按键位置")
-                                            .font(.system(size: 12.5, weight: .medium))
-                                            .foregroundStyle(RemotePalette.primaryBlue)
-                                        Spacer()
-                                        Image(systemName: "arrow.counterclockwise")
-                                            .font(.system(size: 12, weight: .semibold))
-                                            .foregroundStyle(RemotePalette.primaryBlue)
-                                    }
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 8.5)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                            }
                             RemoteRowDividerView()
-                            RemoteSliderRowView(
-                                title: "指针移动速度",
-                                value: $store.pointerSpeed,
-                                range: 0.4...2.5,
-                                valueLabel: String(format: "%.1fx", store.pointerSpeed)
-                            ) { store.persist() }
+                            let isOpacityMode = store.showMouseButtons && mouseSliderMode == 0
+                            VStack(spacing: 8) {
+                                HStack(spacing: 8) {
+                                    Text(isOpacityMode ? "按键透明度" : "指针移动速度")
+                                        .font(.system(size: 13.5, weight: .medium))
+                                        .foregroundStyle(RemotePalette.textPrimary)
+                                    if store.showMouseButtons {
+                                        Button {
+                                            mouseSliderMode = mouseSliderMode == 0 ? 1 : 0
+                                            store.triggerHapticSelection()
+                                        } label: {
+                                            HStack(spacing: 3) {
+                                                Image(systemName: "arrow.left.arrow.right")
+                                                    .font(.system(size: 9.5, weight: .semibold))
+                                                Text(isOpacityMode ? "指针速度" : "透明度")
+                                                    .font(.system(size: 11, weight: .semibold))
+                                            }
+                                            .foregroundStyle(RemotePalette.primaryBlue)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3.5)
+                                            .background(RemotePalette.primaryBlue.opacity(0.16), in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    Spacer()
+                                    Text(isOpacityMode ? "\(Int(round(store.mouseButtonsOpacity * 100)))%" : String(format: "%.1fx", store.pointerSpeed))
+                                        .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                                        .foregroundStyle(RemotePalette.textSecondary)
+                                }
+                                HStack(spacing: 10) {
+                                    if isOpacityMode {
+                                        Slider(value: $store.mouseButtonsOpacity, in: 0.15...1.0)
+                                            .tint(RemotePalette.primaryBlue)
+                                            .onChange(of: store.mouseButtonsOpacity) { _ in store.persist() }
+                                    } else {
+                                        Slider(value: $store.pointerSpeed, in: 0.4...2.5)
+                                            .tint(RemotePalette.primaryBlue)
+                                            .onChange(of: store.pointerSpeed) { _ in store.persist() }
+                                    }
+                                    Button {
+                                        store.resetMouseButtonPositions()
+                                        store.triggerHapticSelection()
+                                        store.showTransientToast("已重置鼠标按键位置")
+                                    } label: {
+                                        HStack(spacing: 3) {
+                                            Image(systemName: "arrow.counterclockwise")
+                                                .font(.system(size: 11, weight: .semibold))
+                                            Text("重置")
+                                                .font(.system(size: 11.5, weight: .semibold))
+                                        }
+                                        .foregroundStyle(RemotePalette.primaryBlue)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(RemotePalette.primaryBlue.opacity(0.14), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 9)
                         } else {
                             RemoteSwitchRowView(
                                 title: "平板触控模式",

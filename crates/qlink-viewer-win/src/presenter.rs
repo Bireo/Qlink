@@ -1217,7 +1217,13 @@ impl DedicatedPresenter {
 
             if presented_video {
                 let now = Instant::now();
-                let present_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                // Exclude VSync VBlank wait when vsync_enabled so Host telemetry never mistakes
+                // monitor refresh pacing for Viewer GPU/decode lag.
+                let present_ms = if vsync_enabled {
+                    t0.elapsed().as_secs_f32().min(0.008) * 1000.0
+                } else {
+                    t0.elapsed().as_secs_f32() * 1000.0
+                };
                 let jitter_opt = if let Some(prev) = last_present_at {
                     let dt_ms = now.saturating_duration_since(prev).as_secs_f32() * 1000.0;
                     if dt_ms < 80.0 {

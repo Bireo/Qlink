@@ -75,10 +75,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -1448,6 +1450,7 @@ private fun RemoteVideoTouchStage(
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
+    val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     var localSize by remember { mutableStateOf(IntSize(1, 1)) }
     var activeDragSelect by remember { mutableStateOf(false) }
@@ -1628,7 +1631,7 @@ private fun RemoteVideoTouchStage(
                 controller.fullscreenWindowGuideActive,
             ) {
                 val tapSlopPx = with(density) { 7.dp.toPx() }
-                val longPressSlopPx = with(density) { 8.dp.toPx() }
+                val longPressSlopPx = with(density) { 10.dp.toPx() }
                 val twoFingerTapSlopPx = with(density) { 10.dp.toPx() }
                 val twoFingerScrollDeadzonePx = with(density) { 12.dp.toPx() }
                 val scrollStepPx = with(density) { 9.5.dp.toPx() }
@@ -1670,12 +1673,15 @@ private fun RemoteVideoTouchStage(
                     var lastScrollTsMs = downTime
                     var longPressFired = false
                     var dragButtonHeld = false
+                    var activePointerCount = 1
                     var liveCursorX = curCursorX
                     var liveCursorY = curCursorY
                     var tapAnchorX = curCursorX
                     var tapAnchorY = curCursorY
+                    val isTabletDirectTouch =
+                        controller.inputMode == ControlInputMode.TOUCH && controller.tabletTouchMode
                     // Spatially-validated double-tap-and-hold drag in both Touch & Virtual Mouse modes
-                    val isPotentialDoubleTapDrag = !controller.tabletTouchMode &&
+                    val isPotentialDoubleTapDrag = !isTabletDirectTouch &&
                         lastTapUpPos != Offset.Unspecified &&
                         (downTime - lastTapUpMs) <= 260L &&
                         (downPos - lastTapUpPos).getDistance() <= doubleTapDistPx
@@ -1694,16 +1700,24 @@ private fun RemoteVideoTouchStage(
                         }
                     }
 
-                    // Single-finger long-press auto-drag-select ONLY in TOUCH mode (NEVER in MOUSE_POINTER mode!)
+                    // Single-finger stationary long-press holds Left Mouse Button for drag/select
+                    // in both Virtual Mouse & Touch modes with strict 520ms / 10dp anti-misfire gating.
                     var longPressJob: Job? = null
-                    if (!controller.viewOnly && controller.inputMode == ControlInputMode.TOUCH && !controller.tabletTouchMode) {
+                    if (!controller.viewOnly && !isTabletDirectTouch) {
                         longPressJob = scope.launch {
-                            delay(280L)
-                            if (!multiTouch && !dragButtonHeld && maxDispFromDownPx < longPressSlopPx && movedTotalPx < longPressSlopPx) {
+                            delay(520L)
+                            if (
+                                !multiTouch &&
+                                !dragButtonHeld &&
+                                !controller.viewOnly &&
+                                activePointerCount == 1 &&
+                                maxDispFromDownPx < longPressSlopPx &&
+                                movedTotalPx < longPressSlopPx
+                            ) {
                                 longPressFired = true
                                 dragButtonHeld = true
                                 activeDragSelect = true
-                                RemoteHaptics.medium(context, controller.keyClickHaptic)
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                 controller.nativeClient.sendMouseAbs(liveCursorX, liveCursorY)
                                 controller.nativeClient.sendMouseButton(1, true)
                             }
@@ -1714,6 +1728,7 @@ private fun RemoteVideoTouchStage(
                         while (true) {
                             val event = awaitPointerEvent()
                             val active = event.changes.filter { it.pressed }
+                            activePointerCount = active.size
                             if (active.isEmpty()) {
                                 // Guard against OS edge-back / notification-shade cancellation firing a bogus click
                                 if (event.changes.none { it.changedToUp() }) {
@@ -1820,13 +1835,16 @@ private fun RemoteVideoTouchStage(
                                 val dx = cur.x - prevPos.x
                                 val dy = cur.y - prevPos.y
                                 val stepPx = hypot(dx, dy)
+                                maxDispFromDownPx = maxOf(maxDispFromDownPx, (cur - downPos).getDistance())
+                                if (maxDispFromDownPx >= longPressSlopPx) {
+                                    longPressJob?.cancel()
+                                }
                                 // Stationary sub-pixel tremor deadzone prevents pointer drift while aiming or lifting off
-                                if (movedTotalPx < tremorGuardSpanPx && stepPx < tremorDeadzonePx) {
+                                if (movedTotalPx < tremorGuardSpanPx && maxDispFromDownPx < tremorGuardSpanPx && stepPx < tremorDeadzonePx) {
                                     active[0].consume()
                                     continue
                                 }
                                 movedTotalPx += stepPx
-                                maxDispFromDownPx = maxOf(maxDispFromDownPx, (cur - downPos).getDistance())
                                 if (maxDispFromDownPx >= contaminationSlopPx) {
                                     gestureContaminated = true
                                 }

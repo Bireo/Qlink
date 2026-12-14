@@ -21,6 +21,8 @@ targets:
         CFBundleShortVersionString: "2.1.8"
         CFBundleVersion: "21800"
         LSRequiresIPhoneOS: true
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         LSApplicationQueriesSchemes:
           - altstore
           - sidestore
@@ -68,6 +70,8 @@ targets:
         CFBundleVersion: "21800"
         QlinkFullVersion: "2.1.8-dev"
         LSRequiresIPhoneOS: true
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         LSApplicationQueriesSchemes:
           - altstore
           - sidestore

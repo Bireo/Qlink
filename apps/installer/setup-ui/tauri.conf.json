@@ -12,20 +12,20 @@
       {
         "label": "main",
         "title": "Qlink",
-        "width": 440,
-        "height": 280,
-        "minWidth": 440,
-        "minHeight": 280,
-        "maxWidth": 440,
-        "maxHeight": 460,
+        "width": 396,
+        "height": 212,
+        "minWidth": 396,
+        "minHeight": 212,
+        "maxWidth": 396,
+        "maxHeight": 360,
         "center": true,
         "resizable": false,
         "maximizable": false,
         "fullscreen": false,
         "decorations": false,
+        "transparent": true,
         "shadow": false,
-        "visible": false,
-        "backgroundColor": "#f8fbff"
+        "visible": false
       }
     ],
     "security": {

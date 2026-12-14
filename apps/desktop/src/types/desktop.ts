@@ -180,7 +180,7 @@ export const DEFAULT_PREFS: Prefs = {
   closeAction: "minimize",
   autoQuality: true,
   fps: 60,
-  bitrateKbps: 8000,
+  bitrateKbps: 14000,
   privacyScreen: false,
   privacyWallpaper: "tech_grid",
   autoHeadlessVdd: true,

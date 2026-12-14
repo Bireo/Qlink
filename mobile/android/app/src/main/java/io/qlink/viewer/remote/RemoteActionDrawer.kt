@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -237,6 +238,7 @@ private fun MainDrawerPage(
     onCloseDrawer: () -> Unit,
     onRequestExpand: () -> Unit = {},
 ) {
+    val context = LocalContext.current
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -376,57 +378,130 @@ private fun MainDrawerPage(
                             controller.persist()
                         },
                     )
-                    AnimatedVisibility(visible = controller.showMouseButtons) {
-                        Column {
-                            RemoteRowDivider()
-                            RemoteSliderCardRow(
-                                title = "按键透明度",
-                                value = controller.mouseButtonsOpacity,
-                                valueRange = 0.15f..1.0f,
-                                valueLabel = "${(controller.mouseButtonsOpacity * 100).toInt()}%",
-                                onValueChange = {
-                                    controller.mouseButtonsOpacity = it
+                    RemoteRowDivider()
+                    var sliderMode by remember { mutableIntStateOf(if (controller.showMouseButtons) 0 else 1) }
+                    LaunchedEffect(controller.showMouseButtons) {
+                        if (!controller.showMouseButtons) {
+                            sliderMode = 1
+                        }
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = if (sliderMode == 0) "按键透明度" else "指针移动速度",
+                                    color = RemoteColors.TextPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .height(24.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(RemoteColors.PrimaryBlue.copy(alpha = 0.16f))
+                                        .clickable {
+                                            sliderMode = if (sliderMode == 0) 1 else 0
+                                            RemoteHaptics.tick(context, controller.keyClickHaptic)
+                                        }
+                                        .padding(horizontal = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.SwapHoriz,
+                                        contentDescription = null,
+                                        tint = RemoteColors.PrimaryBlue,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                    Text(
+                                        text = if (sliderMode == 0) "速度" else "透明度",
+                                        color = RemoteColors.PrimaryBlue,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                            Text(
+                                text = if (sliderMode == 0) {
+                                    "${(controller.mouseButtonsOpacity * 100).toInt()}%"
+                                } else {
+                                    String.format("%.1fx", controller.pointerSpeed)
+                                },
+                                color = RemoteColors.TextSecondary,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            AppleCupertinoSlider(
+                                value = if (sliderMode == 0) {
+                                    controller.mouseButtonsOpacity.coerceIn(0.15f, 1.0f)
+                                } else {
+                                    controller.pointerSpeed.coerceIn(0.4f, 2.5f)
+                                },
+                                onValueChange = { next ->
+                                    if (sliderMode == 0) {
+                                        controller.mouseButtonsOpacity = next
+                                    } else {
+                                        controller.pointerSpeed = next
+                                    }
                                     controller.persist()
                                 },
+                                valueRange = if (sliderMode == 0) 0.15f..1.0f else 0.4f..2.5f,
+                                modifier = Modifier.weight(1f),
                             )
-                            RemoteRowDivider()
                             Row(
                                 modifier = Modifier
-                                    .fillMaxWidth()
+                                    .height(32.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(RemoteColors.CardSurfaceAlt)
                                     .clickable {
+                                        RemoteHaptics.click(context, controller.keyClickHaptic)
                                         controller.resetMouseButtonPositions()
                                         controller.inlineToast = "已重置鼠标按键位置"
                                     }
-                                    .padding(horizontal = 14.dp, vertical = 11.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                    .padding(horizontal = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                Text(
-                                    text = "重置按键位置",
-                                    color = RemoteColors.TextPrimary,
-                                    fontSize = 13.5.sp,
-                                    fontWeight = FontWeight.Medium,
+                                Icon(
+                                    imageVector = Icons.Rounded.RestartAlt,
+                                    contentDescription = "重置按键位置",
+                                    tint = RemoteColors.PrimaryBlue,
+                                    modifier = Modifier.size(14.dp),
                                 )
                                 Text(
-                                    text = "恢复默认",
-                                    color = RemoteColors.PrimaryBlue,
-                                    fontSize = 12.5.sp,
+                                    text = "重置",
+                                    color = RemoteColors.TextPrimary,
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false,
                                 )
                             }
                         }
                     }
-                    RemoteRowDivider()
-                    RemoteSliderCardRow(
-                        title = "指针移动速度",
-                        value = controller.pointerSpeed,
-                        valueRange = 0.4f..2.5f,
-                        valueLabel = String.format("%.1fx", controller.pointerSpeed),
-                        onValueChange = {
-                            controller.pointerSpeed = it
-                            controller.persist()
-                        },
-                    )
                 } else {
                     RemoteSwitchRow(
                         title = "平板触控模式",

@@ -511,6 +511,8 @@ mod win_impl {
         ChevronRight,
         ChevronLeft,
         Check,
+        Close,
+        Pin,
     }
 
     #[derive(Clone)]
@@ -2177,7 +2179,6 @@ mod win_impl {
                 if let Ok(mut ov) = state.interact.lock() {
                     ov.last_anim_tick = Instant::now();
                     ov.page = match ov.page {
-                        DrawerPage::Network => DrawerPage::More,
                         DrawerPage::PrivacyWallpaper => DrawerPage::Security,
                         _ => DrawerPage::Main,
                     };
@@ -2829,6 +2830,21 @@ mod win_impl {
                 ];
                 draw_poly(factory, rt, brush, st, &pts, false, None, Some((color, sw * 1.15)));
             }
+            IconKind::Close => {
+                let d = r * 0.48;
+                rt.DrawLine(d2d_pt(cx - d, cy - d), d2d_pt(cx + d, cy + d), brush, sw * 1.1, st);
+                rt.DrawLine(d2d_pt(cx + d, cy - d), d2d_pt(cx - d, cy + d), brush, sw * 1.1, st);
+            }
+            IconKind::Pin => {
+                // Top anchor bar + upward chevron (intuitive pin / auto-hide topbar icon)
+                rt.DrawLine(d2d_pt(cx - r * 0.52, cy - r * 0.46), d2d_pt(cx + r * 0.52, cy - r * 0.46), brush, sw * 1.05, st);
+                let pts = [
+                    (cx - r * 0.44, cy + r * 0.36),
+                    (cx, cy - r * 0.12),
+                    (cx + r * 0.44, cy + r * 0.36),
+                ];
+                draw_poly(factory, rt, brush, st, &pts, false, None, Some((color, sw * 1.05)));
+            }
         }
     }
 
@@ -3370,7 +3386,7 @@ mod win_impl {
                     let fps_short = if ui.target_fps >= qlink_proto::quality::UNLIMITED_FPS {
                         "无限制".to_string()
                     } else {
-                        format!("{}Hz", ui.target_fps)
+                        format!("{}fps", ui.target_fps)
                     };
                     let q_chip_txt = format!("{}·{}", q_short, fps_short);
                     let q_chip_w = (q_chip_txt.chars().count() as f32 * 7.8 + 22.0).max(84.0) * s;
@@ -3381,7 +3397,7 @@ mod win_impl {
                         format!("{:.0}K", (ui.mbps * 1000.0).max(0.0))
                     };
                     let net_txt = if ui.is_relay_only {
-                        format!("中转 {:.0}ms · {:.0}fps", ui.rtt_ms, ui.fps)
+                        format!("中转 {:.0}ms · {:.0}fps · {}", ui.rtt_ms, ui.fps, rate_txt)
                     } else {
                         format!("{:.0}ms · {:.0}fps · {}", ui.rtt_ms, ui.fps, rate_txt)
                     };
@@ -3625,22 +3641,26 @@ mod win_impl {
                     cx += div_w - gap;
 
                     // Segment 3: Quick Action Icon Buttons (Mute, Files, Privacy, Fullscreen, More, Pin, Exit)
-                    let mut icon_list: Vec<(UiHitId, IconKind, bool, bool)> = vec![
-                        (UiHitId::ToggleMute, if ui.muted { IconKind::SpeakerOff } else { IconKind::SpeakerOn }, !ui.muted, false),
+                    let mut icon_list: Vec<(UiHitId, IconKind, bool, bool, &str)> = vec![
+                        (UiHitId::ToggleMute, if ui.muted { IconKind::SpeakerOff } else { IconKind::SpeakerOn }, !ui.muted, false, if ui.muted { "取消静音" } else { "静音" }),
                     ];
                     if !ui.view_only {
-                        icon_list.push((UiHitId::OpenFiles, IconKind::Folder, false, false));
-                        icon_list.push((UiHitId::TogglePrivacy, IconKind::Shield, ui.privacy_active, false));
+                        icon_list.push((UiHitId::OpenFiles, IconKind::Folder, false, false, "文件传输"));
+                        icon_list.push((UiHitId::TogglePrivacy, IconKind::Shield, ui.privacy_active, false, "防窥隐私屏"));
                     }
-                    icon_list.push((UiHitId::ToggleFullscreen, IconKind::Fullscreen, is_fs, false));
-                    icon_list.push((UiHitId::RailToggleDrawer, IconKind::Sliders, sidebar_open_now && ov.page == DrawerPage::Main, false));
-                    icon_list.push((UiHitId::TopbarTogglePin, IconKind::Minimize, !ov.topbar_pinned, false));
-                    icon_list.push((UiHitId::ExitSession, IconKind::Power, false, true));
+                    icon_list.push((UiHitId::ToggleFullscreen, IconKind::Fullscreen, is_fs, false, if is_fs { "退出全屏" } else { "全屏" }));
+                    icon_list.push((UiHitId::RailToggleDrawer, IconKind::Sliders, sidebar_open_now && ov.page == DrawerPage::Main, false, "控制菜单"));
+                    icon_list.push((UiHitId::TopbarTogglePin, IconKind::Pin, ov.topbar_pinned, false, if ov.topbar_pinned { "自动隐藏顶栏" } else { "固定顶栏" }));
+                    icon_list.push((UiHitId::ExitSession, IconKind::Power, false, true, "退出远控"));
 
-                    for (id, ic, active, danger) in icon_list {
+                    let mut hovered_tip: Option<(f32, &str)> = None;
+                    for (id, ic, active, danger, tip) in icon_list {
                         if cx + icon_btn_w > bar_r_limit + 2.0 * s { break; }
                         let brc = d2d_rect(cx, item_y, cx + icon_btn_w, item_y + item_h);
                         let hov = bar_hovered == id;
+                        if hov && bar_ease > 0.7 && !sidebar_open_now {
+                            hovered_tip = Some(((brc.left + brc.right) * 0.5, tip));
+                        }
                         let bg = if danger && hov {
                             rgba(225, 52, 52, 0.90 * bar_ease)
                         } else if active {
@@ -3677,6 +3697,16 @@ mod win_impl {
                             ov.hit_boxes.push(HitBox { rect: brc, id });
                         }
                         cx += icon_btn_w + gap;
+                    }
+                    if let Some((tip_cx, tip_txt)) = hovered_tip {
+                        let tw = (tip_txt.chars().count() as f32 * 11.5 + 18.0) * s;
+                        let th = 24.0 * s;
+                        let tl = (tip_cx - tw * 0.5).clamp(12.0 * s, (cw - tw - 12.0 * s).max(12.0 * s));
+                        let tt = bar_y + bar_h + 6.0 * s;
+                        let trc = d2d_rect(tl, tt, tl + tw, tt + th);
+                        fill_rrect(&rt, &brush, trc, 7.0 * s, rgba(16, 18, 25, 0.94));
+                        stroke_rrect(&rt, &brush, trc, 7.0 * s, rgba(255, 255, 255, 0.12), 0.9 * s);
+                        draw_text(&rt, &brush, &fonts.sub, tip_txt, trc, rgba(242, 246, 255, 0.96), DWRITE_TEXT_ALIGNMENT_CENTER);
                     }
                 }
 
@@ -3746,18 +3776,28 @@ mod win_impl {
                     None
                 });
                 if let Some((nudge_txt, alpha)) = active_nudge {
-                    let disc_w = 68.0 * s;
+                    let is_control_req = nudge_txt.contains("想控制");
+                    let disc_w = if is_control_req { 68.0 * s } else { 0.0 };
                     let close_w = 22.0 * s;
                     let text_w = (nudge_txt.chars().count() as f32 * 11.5 + 28.0) * s;
                     let nw = (text_w + disc_w + close_w + 18.0 * s)
-                        .clamp(248.0 * s, (cw - 60.0 * s).max(248.0 * s));
+                        .clamp(196.0 * s, (cw - 60.0 * s).max(196.0 * s));
                     let nh = 34.0 * s;
                     let nx = (cw - nw) * 0.5;
                     let ny = topbar_bottom.max(12.0 * s) + 8.0 * s;
                     let nrc = d2d_rect(nx, ny, nx + nw, ny + nh);
                     fill_rrect(&rt, &brush, nrc, nh * 0.5, rgba(20, 22, 30, 0.94 * alpha));
-                    stroke_rrect(&rt, &brush, nrc, nh * 0.5, rgba(255, 179, 64, 0.58 * alpha), 1.0 * s);
-                    brush.SetColor(&rgba(255, 159, 10, alpha));
+                    let border_col = if is_control_req {
+                        rgba(255, 179, 64, 0.58 * alpha)
+                    } else {
+                        rgba(96, 165, 250, 0.45 * alpha)
+                    };
+                    stroke_rrect(&rt, &brush, nrc, nh * 0.5, border_col, 1.0 * s);
+                    brush.SetColor(&if is_control_req {
+                        rgba(255, 159, 10, alpha)
+                    } else {
+                        rgba(56, 189, 248, alpha)
+                    });
                     rt.FillEllipse(
                         &D2D1_ELLIPSE {
                             point: d2d_pt(nrc.left + 14.0 * s, nrc.top + nh * 0.5),
@@ -3767,12 +3807,17 @@ mod win_impl {
                         &brush,
                     );
                     let close_rc = d2d_rect(nrc.right - close_w - 6.0 * s, nrc.top + 5.0 * s, nrc.right - 6.0 * s, nrc.bottom - 5.0 * s);
-                    let disc_rc = d2d_rect(close_rc.left - disc_w - 6.0 * s, nrc.top + 4.0 * s, close_rc.left - 6.0 * s, nrc.bottom - 4.0 * s);
-                    draw_text(&rt, &brush, &fonts.body_bold, &nudge_txt, d2d_rect(nrc.left + 24.0 * s, nrc.top, disc_rc.left - 8.0 * s, nrc.bottom), rgba(248, 250, 255, 0.96 * alpha), DWRITE_TEXT_ALIGNMENT_LEADING);
-                    let disc_bg = if ov.hovered == UiHitId::NudgeDisconnect { rgba(255, 69, 58, 0.98 * alpha) } else { rgba(239, 68, 68, 0.88 * alpha) };
-                    fill_rrect(&rt, &brush, disc_rc, (nh - 8.0 * s) * 0.5, disc_bg);
-                    draw_text(&rt, &brush, &fonts.sub, "断开远控", disc_rc, rgba(255, 255, 255, 0.98 * alpha), DWRITE_TEXT_ALIGNMENT_CENTER);
-                    ov.hit_boxes.push(HitBox { rect: disc_rc, id: UiHitId::NudgeDisconnect });
+                    let text_r = if is_control_req {
+                        let disc_rc = d2d_rect(close_rc.left - disc_w - 6.0 * s, nrc.top + 4.0 * s, close_rc.left - 6.0 * s, nrc.bottom - 4.0 * s);
+                        let disc_bg = if ov.hovered == UiHitId::NudgeDisconnect { rgba(255, 69, 58, 0.98 * alpha) } else { rgba(239, 68, 68, 0.88 * alpha) };
+                        fill_rrect(&rt, &brush, disc_rc, (nh - 8.0 * s) * 0.5, disc_bg);
+                        draw_text(&rt, &brush, &fonts.sub, "断开远控", disc_rc, rgba(255, 255, 255, 0.98 * alpha), DWRITE_TEXT_ALIGNMENT_CENTER);
+                        ov.hit_boxes.push(HitBox { rect: disc_rc, id: UiHitId::NudgeDisconnect });
+                        disc_rc.left - 8.0 * s
+                    } else {
+                        close_rc.left - 6.0 * s
+                    };
+                    draw_text(&rt, &brush, &fonts.body_bold, &nudge_txt, d2d_rect(nrc.left + 24.0 * s, nrc.top, text_r, nrc.bottom), rgba(248, 250, 255, 0.96 * alpha), DWRITE_TEXT_ALIGNMENT_LEADING);
                     let close_color = if ov.hovered == UiHitId::NudgeDismiss { rgba(255, 255, 255, 0.95 * alpha) } else { rgba(255, 255, 255, 0.65 * alpha) };
                     draw_text(&rt, &brush, &fonts.sub, "×", close_rc, close_color, DWRITE_TEXT_ALIGNMENT_CENTER);
                     ov.hit_boxes.push(HitBox { rect: close_rc, id: UiHitId::NudgeDismiss });
@@ -3784,16 +3829,16 @@ mod win_impl {
                     let top_anchor = topbar_bottom.max(12.0 * s) + 8.0 * s;
                     let max_h = (ch - top_anchor - margin).max(260.0 * s);
                     let desired_h = match ov.page {
-                        DrawerPage::Main => if ui.view_only { 386.0 * s } else { 576.0 * s },
-                        DrawerPage::Quality => 436.0 * s,
+                        DrawerPage::Main => if ui.view_only { 360.0 * s } else { 548.0 * s },
+                        DrawerPage::Quality => 396.0 * s,
                         DrawerPage::Screen => 410.0 * s,
-                        DrawerPage::Peripherals => 232.0 * s,
+                        DrawerPage::Peripherals => 192.0 * s,
                         DrawerPage::Security => 388.0 * s,
                         DrawerPage::PrivacyWallpaper => 560.0 * s,
                         DrawerPage::Tools => 352.0 * s,
                         DrawerPage::More => 196.0 * s,
                         DrawerPage::SystemActions => 396.0 * s,
-                        DrawerPage::Network => 436.0 * s,
+                        DrawerPage::Network => 332.0 * s,
                     };
                     let sb_h = desired_h.min(max_h);
                     let sb_l = ((cw - sb_w) * 0.5).max(margin);
@@ -3844,22 +3889,23 @@ mod win_impl {
                         ov.hit_boxes.push(HitBox { rect, id });
                     };
 
-                    // Collapse button on top-right of drawer header
+                    // Close button on top-right of drawer header
                     let hdr_h = 28.0 * s;
                     let col_sz = 26.0 * s;
                     let col_rc = d2d_rect(in_r - col_sz, y, in_r, y + col_sz);
                     fill_rrect(&rt, &brush, col_rc, col_sz * 0.5, if hovered_now == UiHitId::DrawerCollapse { card_hov } else { card_bg });
-                    draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::ChevronRight, (col_rc.left + col_rc.right) * 0.5, (col_rc.top + col_rc.bottom) * 0.5, 12.0 * s, txt_pri);
+                    draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Close, (col_rc.left + col_rc.right) * 0.5, (col_rc.top + col_rc.bottom) * 0.5, 11.0 * s, txt_pri);
                     push_hit(col_rc, UiHitId::DrawerCollapse);
 
                     if cur_page == DrawerPage::Main {
-                        // Top Traffic & Connection Header (UU Remote / Mobile 1:1!)
-                        let dot_col = if ui.rtt_ms < 80.0 { rgba(48, 209, 88, 1.0) } else { rgba(255, 159, 10, 1.0) };
+                        // Top Live Route & Quality Header
+                        let dot_col = if ui.is_relay_only { rgba(255, 159, 10, 1.0) } else if ui.rtt_ms < 80.0 { rgba(48, 209, 88, 1.0) } else { rgba(255, 159, 10, 1.0) };
                         brush.SetColor(&dot_col);
                         rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt(in_l + 4.0 * s, y + hdr_h * 0.48), radiusX: 3.2 * s, radiusY: 3.2 * s }, &brush);
-                        draw_text(&rt, &brush, &fonts.sub, "本次已用流量", d2d_rect(in_l + 12.0 * s, y, in_l + 108.0 * s, y + hdr_h), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
-                        let mb_txt = format_bytes_mb(ui.bytes_rx_total);
-                        draw_text(&rt, &brush, &fonts.sub, &mb_txt, d2d_rect(in_l + 106.0 * s, y, col_rc.left - 8.0 * s, y + hdr_h), txt_pri, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                        let route_hdr = if ui.route_label.is_empty() { "直连".to_string() } else { ui.route_label.clone() };
+                        draw_text(&rt, &brush, &fonts.body_bold, &route_hdr, d2d_rect(in_l + 12.0 * s, y, in_l + 148.0 * s, y + hdr_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                        let live_meta = format!("{:.0}ms · {:.0}fps", ui.rtt_ms, ui.fps);
+                        draw_text(&rt, &brush, &fonts.sub, &live_meta, d2d_rect(in_l + 146.0 * s, y, col_rc.left - 8.0 * s, y + hdr_h), txt_sec, DWRITE_TEXT_ALIGNMENT_TRAILING);
                         y += hdr_h + 8.0 * s;
 
                         // Quick Action Icon Tiles Grid (Exact UU Remote / Mobile Tile Design!)
@@ -3925,46 +3971,28 @@ mod win_impl {
                             y += 6.0 * s;
                         }
 
-                        // Section 1: 偏好与控制 (2-row compact card so all 6 nav rows + SystemActions NEVER clip!)
+                        // Section 1: 剪贴板同步 (1-row compact card so ALL 6 nav rows + SystemActions never clip!)
                         let row_h = 40.0 * s;
                         if !ui.view_only {
-                            if y + 18.0 * s + row_h * 2.0 <= bottom_limit {
-                                draw_text(&rt, &brush, &fonts.section, "控制与同步", d2d_rect(in_l + 2.0 * s, y, in_r, y + 16.0 * s), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
-                                y += 20.0 * s;
-                                let card_rc = d2d_rect(in_l, y, in_r, y + row_h * 2.0);
-                                fill_rrect(&rt, &brush, card_rc, 11.0 * s, card_bg);
-
-                                let switches = [
-                                    (UiHitId::ToggleNetHud, IconKind::Signal, "网络状态浮窗", ui.show_net_hud),
-                                    (UiHitId::ToggleClipboard, IconKind::Clipboard, "双向剪贴板同步", ui.clipboard_enabled),
-                                ];
-                                for (i, (id, ic, title, val)) in switches.iter().enumerate() {
-                                    let ry = y + i as f32 * row_h;
-                                    let rrc = d2d_rect(in_l, ry, in_r, ry + row_h);
-                                    if hovered_now == *id {
-                                        fill_rrect(&rt, &brush, rrc, 9.0 * s, card_hov);
-                                    }
-                                    draw_vector_icon(&factory, &rt, &brush, st_ref, *ic, in_l + 18.0 * s, ry + row_h * 0.5, 15.0 * s, txt_sec);
-                                    draw_text(&rt, &brush, &fonts.body, title, d2d_rect(in_l + 36.0 * s, ry, in_r - 54.0 * s, ry + row_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
-                                    let sw_w = 36.0 * s;
-                                    let sw_h = 20.0 * s;
-                                    draw_toggle_switch(&rt, &brush, d2d_rect(in_r - 12.0 * s - sw_w, ry + (row_h - sw_h) * 0.5, in_r - 12.0 * s, ry + (row_h + sw_h) * 0.5), *val);
-                                    if i < switches.len() - 1 {
-                                        brush.SetColor(&div_col);
-                                        rt.DrawLine(d2d_pt(in_l + 36.0 * s, ry + row_h), d2d_pt(in_r - 10.0 * s, ry + row_h), &brush, 0.8 * s, None);
-                                    }
-                                    push_hit(rrc, *id);
-                                }
-                                y += row_h * 2.0 + 10.0 * s;
+                            if y + row_h <= bottom_limit {
+                                let card_rc = d2d_rect(in_l, y, in_r, y + row_h);
+                                fill_rrect(&rt, &brush, card_rc, 11.0 * s, if hovered_now == UiHitId::ToggleClipboard { card_hov } else { card_bg });
+                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Clipboard, in_l + 18.0 * s, y + row_h * 0.5, 15.0 * s, txt_sec);
+                                draw_text(&rt, &brush, &fonts.body, "双向剪贴板同步", d2d_rect(in_l + 36.0 * s, y, in_r - 54.0 * s, y + row_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                let sw_w = 36.0 * s;
+                                let sw_h = 20.0 * s;
+                                draw_toggle_switch(&rt, &brush, d2d_rect(in_r - 12.0 * s - sw_w, y + (row_h - sw_h) * 0.5, in_r - 12.0 * s, y + (row_h + sw_h) * 0.5), ui.clipboard_enabled);
+                                push_hit(card_rc, UiHitId::ToggleClipboard);
+                                y += row_h + 10.0 * s;
                             }
-                        } else if y + 48.0 * s <= bottom_limit {
-                            let info_rc = d2d_rect(in_l, y, in_r, y + 46.0 * s);
+                        } else if y + 40.0 * s <= bottom_limit {
+                            let info_rc = d2d_rect(in_l, y, in_r, y + 38.0 * s);
                             fill_rrect(&rt, &brush, info_rc, 10.0 * s, rgba(0, 122, 255, 0.12));
-                            draw_text(&rt, &brush, &fonts.sub, "当前为仅观看模式，已禁用操控输入；点击上方「仅观看」可恢复操控。", d2d_rect(info_rc.left + 10.0 * s, info_rc.top + 4.0 * s, info_rc.right - 10.0 * s, info_rc.bottom - 4.0 * s), rgba(168, 206, 255, 0.94), DWRITE_TEXT_ALIGNMENT_LEADING);
-                            y += 56.0 * s;
+                            draw_text(&rt, &brush, &fonts.sub, "仅观看模式 · 点击上方「仅观看」恢复操控", d2d_rect(info_rc.left + 10.0 * s, info_rc.top + 4.0 * s, info_rc.right - 10.0 * s, info_rc.bottom - 4.0 * s), rgba(168, 206, 255, 0.94), DWRITE_TEXT_ALIGNMENT_LEADING);
+                            y += 48.0 * s;
                         }
 
-                        // Section 2: Grouped Navigation Rows (Exact Mobile 1:1 push-stack!)
+                        // Section 2: Grouped Navigation Rows
                         let q_name = match ui.quality_idx {
                             1 => "流畅",
                             2 => "高清",
@@ -3976,24 +4004,24 @@ mod win_impl {
                         let q_fps_txt = if ui.target_fps >= qlink_proto::quality::UNLIMITED_FPS {
                             "无限制".to_string()
                         } else {
-                            format!("{} FPS", ui.target_fps)
+                            format!("{}fps", ui.target_fps)
                         };
                         let q_val = format!("{} · {}", q_name, q_fps_txt);
                         let scr_val = format!("{} · {}%", if ui.display_count > 1 { format!("屏{}/{}", ui.active_display + 1, ui.display_count) } else { "主屏".into() }, ui.scale_pct.max(50));
-                        let periph_val = if ui.mic_active { "麦克风开" } else { "外设" };
-                        let sec_val = if ui.privacy_active { "防窥已开" } else { "安全" };
-                        let more_val = format!("{:.0} ms", ui.rtt_ms);
+                        let periph_val = if ui.mic_active { "麦克风开" } else { "" };
+                        let sec_val = if ui.privacy_active { "防窥已开" } else { "" };
+                        let net_val = format!("{:.0}ms", ui.rtt_ms);
 
                         let mut nav_rows: Vec<(UiHitId, IconKind, &str, String)> = vec![
-                            (UiHitId::NavQuality, IconKind::QualityHd, "画质", q_val),
-                            (UiHitId::NavScreen, IconKind::Displays, "屏幕", scr_val),
+                            (UiHitId::NavQuality, IconKind::QualityHd, "画质与帧率", q_val),
+                            (UiHitId::NavScreen, IconKind::Displays, "屏幕显示", scr_val),
                         ];
                         if !ui.view_only {
-                            nav_rows.push((UiHitId::NavPeripherals, IconKind::Sliders, "外设", periph_val.to_string()));
-                            nav_rows.push((UiHitId::NavSecurity, IconKind::Shield, "安全", sec_val.to_string()));
-                            nav_rows.push((UiHitId::NavTools, IconKind::Folder, "工具", "快捷打开".to_string()));
+                            nav_rows.push((UiHitId::NavPeripherals, IconKind::Sliders, "外设与批注", periph_val.to_string()));
+                            nav_rows.push((UiHitId::NavSecurity, IconKind::Shield, "隐私与安全", sec_val.to_string()));
+                            nav_rows.push((UiHitId::NavTools, IconKind::Folder, "快捷工具", String::new()));
                         }
-                        nav_rows.push((UiHitId::NavMore, IconKind::Signal, "更多", more_val));
+                        nav_rows.push((UiHitId::NavNetwork, IconKind::Signal, "网络与管线", net_val));
 
                         let sys_card_reserve = if !ui.view_only {
                             if cfg!(feature = "dev-telemetry") {
@@ -4162,20 +4190,9 @@ mod win_impl {
                                     draw_text(&rt, &brush, &fonts.tile, sub, d2d_rect(qrc.left, qrc.top + 22.0 * s, qrc.right, qrc.bottom - 2.0 * s), if sel { rgba(235, 245, 255, 0.90) } else { txt_sec }, DWRITE_TEXT_ALIGNMENT_CENTER);
                                     push_hit(qrc, *id);
                                 }
-                                y += q_seg_h + 6.0 * s;
+                                y += q_seg_h + 8.0 * s;
 
-                                let est_mb_min: u32 = match ui.quality_idx {
-                                    1 => 38,
-                                    2 => 90,
-                                    3 => 165,
-                                    4 => 263,
-                                    5 => 412,
-                                    _ => 95,
-                                };
-                                draw_text(&rt, &brush, &fonts.sub, &format!("使用流量时，预估消耗：{} MB/分钟", est_mb_min), d2d_rect(in_l + 4.0 * s, y, in_r, y + 18.0 * s), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
-                                y += 20.0 * s;
-
-                                // True Color 4:4:4 Segmented Bar (常规 / 真彩 — independent left/right hit boxes!)
+                                // True Color 4:4:4 Segmented Bar (常规 / 真彩)
                                 fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + seg_h), 10.0 * s, card_bg);
                                 let half_w = (in_w - 6.0 * s) * 0.5;
                                 let c0 = d2d_rect(in_l + 3.0 * s, y + 3.0 * s, in_l + 3.0 * s + half_w, y + seg_h - 3.0 * s);
@@ -4187,40 +4204,39 @@ mod win_impl {
                                     fill_rrect(&rt, &brush, c1, 8.0 * s, accent);
                                     if hovered_now == UiHitId::ColorStandard { fill_rrect(&rt, &brush, c0, 8.0 * s, card_hov); }
                                 }
-                                draw_text(&rt, &brush, &fonts.body_bold, "常规", c0, if !ui.true_color_444 { rgba(255, 255, 255, 1.0) } else { txt_pri }, DWRITE_TEXT_ALIGNMENT_CENTER);
-                                draw_text(&rt, &brush, &fonts.body_bold, "真彩 (4:4:4)", c1, if ui.true_color_444 { rgba(255, 255, 255, 1.0) } else { txt_pri }, DWRITE_TEXT_ALIGNMENT_CENTER);
+                                draw_text(&rt, &brush, &fonts.body_bold, "常规 4:2:0", c0, if !ui.true_color_444 { rgba(255, 255, 255, 1.0) } else { txt_pri }, DWRITE_TEXT_ALIGNMENT_CENTER);
+                                draw_text(&rt, &brush, &fonts.body_bold, "真彩 4:4:4", c1, if ui.true_color_444 { rgba(255, 255, 255, 1.0) } else { txt_pri }, DWRITE_TEXT_ALIGNMENT_CENTER);
                                 push_hit(c0, UiHitId::ColorStandard);
                                 push_hit(c1, UiHitId::ColorTrue444);
                                 y += seg_h + 8.0 * s;
 
-                                // VSync Toggle Card (default ON: locks Present to display VBlank, zero tearing & jitter)
+                                // VSync Toggle Card
                                 let vsync_on = state.vsync_enabled.load(Ordering::Acquire);
                                 let vsync_h = 38.0 * s;
                                 let vsync_rc = d2d_rect(in_l, y, in_r, y + vsync_h);
                                 fill_rrect(&rt, &brush, vsync_rc, 10.0 * s, if hovered_now == UiHitId::ToggleVsync { card_hov } else { card_bg });
-                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::QualityHd, in_l + 18.0 * s, y + vsync_h * 0.5, 14.0 * s, if vsync_on { accent } else { txt_sec });
-                                draw_text(&rt, &brush, &fonts.body, "垂直同步 (稳帧防撕裂)", d2d_rect(in_l + 36.0 * s, y, in_r - 56.0 * s, y + vsync_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Displays, in_l + 18.0 * s, y + vsync_h * 0.5, 14.0 * s, if vsync_on { accent } else { txt_sec });
+                                draw_text(&rt, &brush, &fonts.body, "垂直同步 (防撕裂)", d2d_rect(in_l + 36.0 * s, y, in_r - 56.0 * s, y + vsync_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
                                 draw_toggle_switch(&rt, &brush, d2d_rect(in_r - 48.0 * s, y + 9.0 * s, in_r - 12.0 * s, y + 29.0 * s), vsync_on);
                                 push_hit(vsync_rc, UiHitId::ToggleVsync);
                                 y += vsync_h + 8.0 * s;
 
-                                // Relay-Assisted P2P Optimization Card (Session-only, auto-resets on exit!)
-                                // Uses wrap-enabled `fonts.sub` so the 2-line subtitle NEVER clips horizontally!
-                                let relay_h = 68.0 * s;
+                                // Relay-Assisted P2P Optimization Card (Session-only)
+                                let relay_h = 54.0 * s;
                                 let relay_rc = d2d_rect(in_l, y, in_r, y + relay_h);
                                 fill_rrect(&rt, &brush, relay_rc, 11.0 * s, if hovered_now == UiHitId::ToggleRelayAssist { card_hov } else { card_bg });
                                 if ui.relay_assist {
                                     stroke_rrect(&rt, &brush, relay_rc, 11.0 * s, if ui.is_relay_only { rgba(255, 180, 0, 0.72) } else { rgba(0, 122, 255, 0.65) }, 1.0 * s);
                                 }
                                 draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Signal, in_l + 18.0 * s, y + 18.0 * s, 15.0 * s, if ui.is_relay_only { rgba(255, 180, 0, 1.0) } else if ui.relay_assist { accent } else { txt_sec });
-                                draw_text(&rt, &brush, &fonts.body_bold, "使用中转改善网络", d2d_rect(in_l + 36.0 * s, y + 6.0 * s, in_r - 56.0 * s, y + 26.0 * s), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                draw_text(&rt, &brush, &fonts.body_bold, "中转辅助优化", d2d_rect(in_l + 36.0 * s, y + 6.0 * s, in_r - 56.0 * s, y + 24.0 * s), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
                                 draw_toggle_switch(&rt, &brush, d2d_rect(in_r - 48.0 * s, y + 8.0 * s, in_r - 12.0 * s, y + 28.0 * s), ui.relay_assist);
                                 let assist_sub = if ui.disallow_pure_relay {
-                                    "优先辅助P2P打洞提速；中转服务维护中，暂不切纯中转（仅本局生效）"
+                                    "持续辅助提速（仅本局）"
                                 } else {
-                                    "优先辅助P2P打洞提速，P2P不可用时切纯中转（仅本局生效）"
+                                    "辅助打洞并在直连失效时回退中转（仅本局）"
                                 };
-                                draw_text(&rt, &brush, &fonts.sub, assist_sub, d2d_rect(in_l + 12.0 * s, y + 28.0 * s, in_r - 12.0 * s, y + relay_h - 4.0 * s), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                draw_text(&rt, &brush, &fonts.sub, assist_sub, d2d_rect(in_l + 14.0 * s, y + 28.0 * s, in_r - 12.0 * s, y + relay_h - 4.0 * s), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
                                 push_hit(relay_rc, UiHitId::ToggleRelayAssist);
                                 y += relay_h + 8.0 * s;
 
@@ -4228,7 +4244,7 @@ mod win_impl {
                                     let idr_rc = d2d_rect(in_l, y, in_r, y + 36.0 * s);
                                     fill_rrect(&rt, &brush, idr_rc, 10.0 * s, if hovered_now == UiHitId::RequestIdr { card_hov } else { card_bg });
                                     draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Refresh, in_l + 18.0 * s, y + 18.0 * s, 14.0 * s, accent);
-                                    draw_text(&rt, &brush, &fonts.body, "立即刷新高清关键帧 (IDR)", d2d_rect(in_l + 36.0 * s, y, in_r - 12.0 * s, y + 36.0 * s), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                    draw_text(&rt, &brush, &fonts.body, "刷新清晰画面", d2d_rect(in_l + 36.0 * s, y, in_r - 12.0 * s, y + 36.0 * s), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
                                     push_hit(idr_rc, UiHitId::RequestIdr);
                                 }
                             }
@@ -4312,7 +4328,7 @@ mod win_impl {
                             DrawerPage::Peripherals => {
                                 let mouse_locked_now = state.mouse_locked.load(Ordering::Acquire);
                                 let ann_on_now = state.annotate_mode.load(Ordering::Acquire);
-                                fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + row_h * 4.0), 11.0 * s, card_bg);
+                                fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + row_h * 3.0), 11.0 * s, card_bg);
                                 let mic_r = d2d_rect(in_l, y, in_r, y + row_h);
                                 if hovered_now == UiHitId::ToggleMic { fill_rrect(&rt, &brush, mic_r, 9.0 * s, card_hov); }
                                 draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::SpeakerOn, in_l + 18.0 * s, y + row_h * 0.5, 15.0 * s, txt_sec);
@@ -4325,8 +4341,8 @@ mod win_impl {
                                 let lock_y = y + row_h;
                                 let lock_r = d2d_rect(in_l, lock_y, in_r, lock_y + row_h);
                                 if hovered_now == UiHitId::ToggleMouseLock { fill_rrect(&rt, &brush, lock_r, 9.0 * s, card_hov); }
-                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Sliders, in_l + 18.0 * s, lock_y + row_h * 0.5, 15.0 * s, if mouse_locked_now { accent } else { txt_sec });
-                                draw_text(&rt, &brush, &fonts.body, "游戏鼠标锁定 (Ctrl+Alt+L)", d2d_rect(in_l + 36.0 * s, lock_y, in_r - 56.0 * s, lock_y + row_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Lock, in_l + 18.0 * s, lock_y + row_h * 0.5, 15.0 * s, if mouse_locked_now { accent } else { txt_sec });
+                                draw_text(&rt, &brush, &fonts.body, "游戏锁鼠 (Ctrl+Alt+L)", d2d_rect(in_l + 36.0 * s, lock_y, in_r - 56.0 * s, lock_y + row_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
                                 draw_toggle_switch(&rt, &brush, d2d_rect(in_r - 48.0 * s, lock_y + 10.0 * s, in_r - 12.0 * s, lock_y + 30.0 * s), mouse_locked_now);
                                 push_hit(lock_r, UiHitId::ToggleMouseLock);
                                 brush.SetColor(&div_col);
@@ -4335,25 +4351,18 @@ mod win_impl {
                                 let ann_y = y + row_h * 2.0;
                                 let ann_r = d2d_rect(in_l, ann_y, in_r, ann_y + row_h);
                                 if hovered_now == UiHitId::ToggleAnnotate { fill_rrect(&rt, &brush, ann_r, 9.0 * s, card_hov); }
-                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Eye, in_l + 18.0 * s, ann_y + row_h * 0.5, 15.0 * s, if ann_on_now { accent } else { txt_sec });
-                                draw_text(&rt, &brush, &fonts.body, "屏幕批注画笔 (右键清除)", d2d_rect(in_l + 36.0 * s, ann_y, in_r - 56.0 * s, ann_y + row_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Sliders, in_l + 18.0 * s, ann_y + row_h * 0.5, 15.0 * s, if ann_on_now { accent } else { txt_sec });
+                                draw_text(&rt, &brush, &fonts.body, "屏幕批注 (右键清除)", d2d_rect(in_l + 36.0 * s, ann_y, in_r - 56.0 * s, ann_y + row_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
                                 draw_toggle_switch(&rt, &brush, d2d_rect(in_r - 48.0 * s, ann_y + 10.0 * s, in_r - 12.0 * s, ann_y + 30.0 * s), ann_on_now);
                                 push_hit(ann_r, UiHitId::ToggleAnnotate);
-                                brush.SetColor(&div_col);
-                                rt.DrawLine(d2d_pt(in_l + 36.0 * s, ann_y + row_h), d2d_pt(in_r - 10.0 * s, ann_y + row_h), &brush, 0.8 * s, None);
-
-                                let gp_y = y + row_h * 3.0;
-                                draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Sliders, in_l + 18.0 * s, gp_y + row_h * 0.5, 15.0 * s, txt_sec);
-                                draw_text(&rt, &brush, &fonts.body, "键鼠与手柄直通", d2d_rect(in_l + 36.0 * s, gp_y, in_r - 80.0 * s, gp_y + row_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
-                                draw_text(&rt, &brush, &fonts.sub, "已就绪", d2d_rect(in_r - 78.0 * s, gp_y, in_r - 12.0 * s, gp_y + row_h), rgba(48, 209, 88, 0.95), DWRITE_TEXT_ALIGNMENT_TRAILING);
                             }
                             DrawerPage::Security => {
                                 let rows = [
-                                    (UiHitId::ToggleLockOnDisconnect, IconKind::Lock, "远控结束后，被控端锁屏", ui.lock_on_disconnect),
+                                    (UiHitId::ToggleLockOnDisconnect, IconKind::Lock, "断开后锁定被控端", ui.lock_on_disconnect),
                                     (UiHitId::ToggleHostMute, IconKind::SpeakerOff, "被控端静音运行", ui.host_muted),
-                                    (UiHitId::TogglePrivacy, IconKind::Shield, "被控端防窥模式 (黑屏)", ui.privacy_active),
+                                    (UiHitId::TogglePrivacy, IconKind::Shield, "防窥隐私屏", ui.privacy_active),
                                     (UiHitId::ToggleClipboard, IconKind::Clipboard, "同步剪贴板", ui.clipboard_enabled),
-                                    (UiHitId::ToggleViewMode, IconKind::Eye, "仅观看模式 (禁止输入)", ui.view_only),
+                                    (UiHitId::ToggleViewMode, IconKind::Eye, "仅观看模式", ui.view_only),
                                 ];
                                 fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + row_h * rows.len() as f32), 11.0 * s, card_bg);
                                 for (i, (id, ic, lbl, val)) in rows.iter().enumerate() {
@@ -4636,14 +4645,12 @@ mod win_impl {
                             }
                             DrawerPage::Network => {
                                 let enc_tag = if ui.host_encoder.is_empty() {
-                                    "H.264".to_string()
-                                } else if ui.host_encoder_hw {
                                     "硬件编码".to_string()
                                 } else {
-                                    "软件编码".to_string()
+                                    ui.host_encoder.clone()
                                 };
                                 let pipe_label = if nv12_shader {
-                                    format!("{} · NV12+CAS", if ui.host_encoder_hw { "硬编" } else { "H.264" })
+                                    format!("{} · NV12", enc_tag)
                                 } else if dxgi_zc {
                                     format!("{} · DXGI", enc_tag)
                                 } else {
@@ -4651,35 +4658,26 @@ mod win_impl {
                                 };
                                 let kvs = [
                                     ("连接线路", if ui.route_label.is_empty() { "直连".into() } else { ui.route_label.clone() }),
-                                    ("编解码管线", pipe_label),
+                                    ("画面管线", pipe_label),
                                     ("网络延迟", format!("{:.1} ms", ui.rtt_ms)),
-                                    ("采集 Cap", format!("{:.1} / {:.1} ms", ui.cap_p50_ms, ui.cap_p99_ms)),
-                                    ("编码 Enc", format!("{:.1} / {:.1} ms", ui.enc_p50_ms, ui.enc_p99_ms)),
-                                    ("网络+FEC", format!("{:.1} / {:.1} ms", ui.net_fec_p50_ms, ui.net_fec_p99_ms)),
-                                    ("解码 Dec", format!("{:.1} / {:.1} ms", ui.dec_p50_ms, ui.dec_p99_ms)),
-                                    ("呈现 Pres", format!("{:.1}/{:.1}ms ±{:.1}", ui.present_p50_ms, ui.present_p99_ms, ui.present_jitter_p99_ms)),
-                                    ("光标模式", if ui.mouse_locked { "锁鼠 (C+A+S退出)".into() } else if ui.hw_cursor_active { "硬件光标 (0ms)".into() } else { "D2D 虚拟光标".into() }),
-                                    ("丢包率", format!("{:.1}% · FEC {}", ui.loss_pct, ui.fec_frames)),
-                                    ("当前帧率", format!("{:.0} FPS · {:.1}M", ui.fps, ui.mbps)),
-                                    ("画面分辨率", format!("{}×{} · {}", live_w, live_h, format_bytes_mb(ui.bytes_rx_total))),
+                                    ("采集 / 编码", format!("{:.1}ms / {:.1}ms", ui.cap_p50_ms, ui.enc_p50_ms)),
+                                    ("解码 / 呈现", format!("{:.1}ms / {:.1}ms", ui.dec_p50_ms, ui.present_p50_ms)),
+                                    ("光标模式", if ui.mouse_locked { "游戏锁鼠 (Ctrl+Alt+Shift 退出)".into() } else if ui.hw_cursor_active { "硬件光标".into() } else { "软件光标".into() }),
+                                    ("丢包 / 纠错", format!("{:.1}% · FEC {}", ui.loss_pct, ui.fec_frames)),
+                                    ("帧率 / 码率", format!("{:.0} FPS · {:.1} Mbps", ui.fps, ui.mbps)),
+                                    ("分辨率 / 流量", format!("{}×{} · {}", live_w, live_h, format_bytes_mb(ui.bytes_rx_total))),
                                 ];
-                                let kh = 24.5 * s;
+                                let kh = 28.0 * s;
                                 fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + kh * kvs.len() as f32), 11.0 * s, card_bg);
                                 for (i, (k, v)) in kvs.iter().enumerate() {
                                     let ry = y + i as f32 * kh;
-                                    draw_text(&rt, &brush, &fonts.sub, k, d2d_rect(in_l + 14.0 * s, ry, in_l + 110.0 * s, ry + kh), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
-                                    draw_text(&rt, &brush, &fonts.body_bold, v, d2d_rect(in_l + 108.0 * s, ry, in_r - 14.0 * s, ry + kh), txt_pri, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                                    draw_text(&rt, &brush, &fonts.sub, k, d2d_rect(in_l + 14.0 * s, ry, in_l + 114.0 * s, ry + kh), txt_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                    draw_text(&rt, &brush, &fonts.body_bold, v, d2d_rect(in_l + 112.0 * s, ry, in_r - 14.0 * s, ry + kh), txt_pri, DWRITE_TEXT_ALIGNMENT_TRAILING);
                                     if i < kvs.len() - 1 {
                                         brush.SetColor(&div_col);
                                         rt.DrawLine(d2d_pt(in_l + 14.0 * s, ry + kh), d2d_pt(in_r - 14.0 * s, ry + kh), &brush, 0.7 * s, None);
                                     }
                                 }
-                                y += kh * kvs.len() as f32 + 12.0 * s;
-                                let hud_r = d2d_rect(in_l, y, in_r, y + row_h);
-                                fill_rrect(&rt, &brush, hud_r, 11.0 * s, if hovered_now == UiHitId::ToggleNetHud { card_hov } else { card_bg });
-                                draw_text(&rt, &brush, &fonts.body, "左上角网络状态浮窗", d2d_rect(in_l + 14.0 * s, y, in_r - 56.0 * s, y + row_h), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
-                                draw_toggle_switch(&rt, &brush, d2d_rect(in_r - 48.0 * s, y + 10.0 * s, in_r - 12.0 * s, y + 30.0 * s), ui.show_net_hud);
-                                push_hit(hud_r, UiHitId::ToggleNetHud);
                             }
                             DrawerPage::Main => {}
                         }

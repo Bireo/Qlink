@@ -22,6 +22,10 @@
     <string>21800</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
+    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <true/>
     <key>LSApplicationQueriesSchemes</key>
     <array>
         <string>altstore</string>

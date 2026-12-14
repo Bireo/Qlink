@@ -1,6 +1,7 @@
 //! Qlink Hub Library: Signaling WebSocket + Account & Device Directory + Embedded STUN + Embedded Backup UDP Relay.
 
 pub mod accounts;
+pub mod mobile_files;
 pub mod otp;
 pub mod security;
 
@@ -540,6 +541,8 @@ pub struct HubState {
     hosts: RwLock<HashMap<String, PeerSlot>>,
     /// Ephemeral foreground/session heartbeat map for mobile clients (`device_id -> last_seen_ms`, 65s TTL).
     mobile_presence: RwLock<HashMap<String, u64>>,
+    /// Authenticated mobile file-bridge broker (PC <-> Mobile & Mobile <-> Mobile file browsing/transfer).
+    mobile_files: mobile_files::MobileFileBroker,
     pending_sessions: RwLock<HashMap<String, PendingSession>>,
     ws_relay_tunnels: RwLock<HashMap<String, WsRelayTunnel>>,
     relay_sessions: ShardedRelayMap,
@@ -736,6 +739,7 @@ pub async fn start_hub_with_security(
     let state = Arc::new(HubState {
         hosts: RwLock::new(HashMap::new()),
         mobile_presence: RwLock::new(HashMap::new()),
+        mobile_files: mobile_files::MobileFileBroker::new(),
         pending_sessions: RwLock::new(HashMap::new()),
         ws_relay_tunnels: RwLock::new(HashMap::new()),
         relay_sessions: ShardedRelayMap::new(),
@@ -811,6 +815,7 @@ pub async fn start_hub_with_security(
                 .await
                 .retain(|_, q| q.expires_at_ms > now_ms);
             // M-25: Prune control leases, nudges, nudge cooldowns, and login failures.
+            cleanup_state.mobile_files.prune_stale(now_ms).await;
             cleanup_state
                 .control_leases
                 .write()
@@ -904,6 +909,22 @@ pub async fn start_hub_with_security(
             .route("/api/telemetry/connect", post(ingest_connect_telemetry_handler))
             .layer(build_governor_layer(&cfg.api_quota, &cfg.trusted_proxies));
 
+        let mobile_file_routes = Router::new()
+            .route("/api/mobile-files/poll", get(mobile_files::mobile_files_poll_handler))
+            .route("/api/mobile-files/reply", post(mobile_files::mobile_files_reply_handler))
+            .route("/api/mobile-files/list", post(mobile_files::mobile_files_list_handler))
+            .route("/api/mobile-files/mkdir", post(mobile_files::mobile_files_mkdir_handler))
+            .route("/api/mobile-files/delete", post(mobile_files::mobile_files_delete_handler))
+            .route("/api/mobile-files/download", get(mobile_files::mobile_files_download_handler))
+            .route("/api/mobile-files/upload", post(mobile_files::mobile_files_upload_handler))
+            .route(
+                "/api/mobile-files/transfer/{transfer_id}",
+                get(mobile_files::mobile_files_transfer_pull_handler)
+                    .post(mobile_files::mobile_files_transfer_push_handler),
+            )
+            .layer(DefaultBodyLimit::disable())
+            .layer(build_governor_layer(&cfg.api_quota, &cfg.trusted_proxies));
+
         let ws_routes = Router::new()
             .route("/ws", get(ws_handler))
             .layer(build_governor_layer(&cfg.ws_quota, &cfg.trusted_proxies));
@@ -918,6 +939,7 @@ pub async fn start_hub_with_security(
             .merge(api_routes)
             .merge(dev_diag_upload_route)
             .merge(telemetry_routes)
+            .merge(mobile_file_routes)
             .merge(ws_routes)
     };
 

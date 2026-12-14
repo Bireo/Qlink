@@ -51,6 +51,7 @@ pub struct NetSqc {
     baseline_rtt_ms: f64,
     lan_loss_streak: u32,
     lan_rtt_streak: u32,
+    wan_jitter_streak: u32,
     clean_windows: u32,
     last_backoff_at: Option<Instant>,
     last_ramp_at: Option<Instant>,
@@ -66,6 +67,7 @@ impl NetSqc {
             baseline_rtt_ms: 0.0,
             lan_loss_streak: 0,
             lan_rtt_streak: 0,
+            wan_jitter_streak: 0,
             clean_windows: 0,
             last_backoff_at: None,
             last_ramp_at: None,
@@ -76,6 +78,7 @@ impl NetSqc {
         self.route = route;
         self.lan_loss_streak = 0;
         self.lan_rtt_streak = 0;
+        self.wan_jitter_streak = 0;
         self.baseline_rtt_ms = 0.0;
         if route == SqcRouteKind::LanDirect {
             self.fec_ratio = 0.0;
@@ -178,6 +181,7 @@ impl NetSqc {
         {
             self.lan_loss_streak = 0;
             self.lan_rtt_streak = 0;
+            self.wan_jitter_streak = 0;
             self.clean_windows = self.clean_windows.saturating_add(1);
             return self.maybe_ramp_up(s, ceiling, now);
         }
@@ -240,6 +244,29 @@ impl NetSqc {
         }
 
         // 4. WAN / P2P / Relay congestion response (bounded wire budget = video + FEC)
+        // On direct P2P / 5G links, require 2 consecutive mild-jitter windows before cutting
+        // bitrate so isolated 5G radio scheduling blips (20-89ms RTT delta, <3% loss) never
+        // stall bitrate climb; genuine packet loss or >=90ms RTT spike still reacts immediately.
+        if self.route == SqcRouteKind::DirectP2p
+            && s.transport_loss_pct < 3.0
+            && s.fec_unrec_frames <= 1
+            && rtt_delta < 90.0
+        {
+            self.wan_jitter_streak = self.wan_jitter_streak.saturating_add(1);
+            if self.wan_jitter_streak < 2 {
+                return SqcDecision {
+                    total_budget_kbps: self.total_budget_kbps.min(ceiling),
+                    video_bitrate_kbps: Self::video_bitrate_for_budget(
+                        self.total_budget_kbps.min(ceiling),
+                        self.fec_ratio,
+                    ),
+                    fec_ratio: self.fec_ratio,
+                    step_down_operating_point: false,
+                    reason: "p2p_5g_jitter_unconfirmed_hold",
+                };
+            }
+        }
+        self.wan_jitter_streak = 0;
         // Enforce a 1.5s backoff cooldown so a 500ms 5G RTT blip cannot multiply-collapse
         // budget 3-5x in a row at 5Hz (e.g. 48 Mbps -> 1 Mbps in 0.6s!).
         let wan_cooled = self
