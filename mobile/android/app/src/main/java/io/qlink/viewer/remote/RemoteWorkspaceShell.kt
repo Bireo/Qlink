@@ -48,6 +48,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -1664,7 +1665,7 @@ private fun RemoteVideoTouchStage(
                             val active = event.changes.filter { it.pressed }
                             if (active.isEmpty()) {
                                 // Guard against OS edge-back / notification-shade cancellation firing a bogus click
-                                if (event.changes.none { it.changedToUpIgnoreConsumed() }) {
+                                if (event.changes.none { it.changedToUp() }) {
                                     gestureCancelled = true
                                 }
                                 break
