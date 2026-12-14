@@ -412,7 +412,8 @@ enum HubAccountClient {
         token: String,
         deviceId: String,
         hostname: String,
-        pop: (publicKeyHex: String, timestamp: UInt64, signatureHex: String)?
+        pop: (publicKeyHex: String, timestamp: UInt64, signatureHex: String)?,
+        hardware: [String: Any]? = nil
     ) async -> Bool {
         struct Empty: Decodable {}
         var body: [String: Any] = [
@@ -426,6 +427,9 @@ enum HubAccountClient {
             body["bind_timestamp"] = pop.timestamp
             body["bind_signature_hex"] = pop.signatureHex
         }
+        if let hardware, !hardware.isEmpty {
+            body["hardware"] = hardware
+        }
         do {
             let _: Empty = try await request(
                 hubHttp: hubHttp, method: "POST", path: "/api/devices/bind",
@@ -435,6 +439,46 @@ enum HubAccountClient {
             return true
         } catch {
             return false
+        }
+    }
+
+    @discardableResult
+    enum HeartbeatOutcome {
+        case ok
+        case deviceMissing
+        case unsupportedRoute
+        case transientError
+    }
+
+    static func heartbeatDevice(
+        hubHttp: String,
+        token: String,
+        deviceId: String,
+        online: Bool,
+        hardware: [String: Any]? = nil
+    ) async -> HeartbeatOutcome {
+        struct Empty: Decodable {}
+        var body: [String: Any] = [
+            "device_id": deviceId,
+            "online": online
+        ]
+        if let hardware, !hardware.isEmpty {
+            body["hardware"] = hardware
+        }
+        do {
+            let _: Empty = try await request(
+                hubHttp: hubHttp, method: "POST", path: "/api/devices/heartbeat",
+                body: body,
+                token: token
+            )
+            return .ok
+        } catch let err as NSError where err.code == 404 {
+            if err.localizedDescription.contains("设备") {
+                return .deviceMissing
+            }
+            return .unsupportedRoute
+        } catch {
+            return .transientError
         }
     }
 

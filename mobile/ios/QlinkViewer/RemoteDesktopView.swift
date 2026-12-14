@@ -1,6 +1,140 @@
+import Darwin
 import QlinkCore
 import SwiftUI
 import UIKit
+
+/// Collects real iOS/iPadOS hardware specifications for Hub device registration, heartbeat, and local fallback display.
+private enum IOSDeviceHardwareCollector {
+    static func machineIdentifier() -> String {
+        var sys = utsname()
+        uname(&sys)
+        let mirror = Mirror(reflecting: sys.machine)
+        let raw = mirror.children.reduce(into: "") { acc, el in
+            guard let v = el.value as? Int8, v != 0 else { return }
+            acc.append(Character(UnicodeScalar(UInt8(bitPattern: v))))
+        }
+        return raw.isEmpty ? UIDevice.current.model : raw
+    }
+
+    static func modelAndChip(for id: String) -> (model: String, chip: String) {
+        switch id {
+        // iPhone 17 / Air family
+        case "iPhone18,1": return ("iPhone 17 Pro", "Apple A19 Pro")
+        case "iPhone18,2": return ("iPhone 17 Pro Max", "Apple A19 Pro")
+        case "iPhone18,3": return ("iPhone 17", "Apple A19")
+        case "iPhone18,4": return ("iPhone Air", "Apple A19 Pro")
+        // iPhone 16 family
+        case "iPhone17,1": return ("iPhone 16 Pro", "Apple A18 Pro")
+        case "iPhone17,2": return ("iPhone 16 Pro Max", "Apple A18 Pro")
+        case "iPhone17,3": return ("iPhone 16", "Apple A18")
+        case "iPhone17,4": return ("iPhone 16 Plus", "Apple A18")
+        case "iPhone17,5": return ("iPhone 16e", "Apple A18")
+        // iPhone 15 family
+        case "iPhone16,1": return ("iPhone 15 Pro", "Apple A17 Pro")
+        case "iPhone16,2": return ("iPhone 15 Pro Max", "Apple A17 Pro")
+        case "iPhone15,4": return ("iPhone 15", "Apple A16 Bionic")
+        case "iPhone15,5": return ("iPhone 15 Plus", "Apple A16 Bionic")
+        // iPhone 14 family
+        case "iPhone15,2": return ("iPhone 14 Pro", "Apple A16 Bionic")
+        case "iPhone15,3": return ("iPhone 14 Pro Max", "Apple A16 Bionic")
+        case "iPhone14,7": return ("iPhone 14", "Apple A15 Bionic")
+        case "iPhone14,8": return ("iPhone 14 Plus", "Apple A15 Bionic")
+        // iPhone 13 / SE 3 family
+        case "iPhone14,2": return ("iPhone 13 Pro", "Apple A15 Bionic")
+        case "iPhone14,3": return ("iPhone 13 Pro Max", "Apple A15 Bionic")
+        case "iPhone14,4": return ("iPhone 13 mini", "Apple A15 Bionic")
+        case "iPhone14,5": return ("iPhone 13", "Apple A15 Bionic")
+        case "iPhone14,6": return ("iPhone SE (3rd gen)", "Apple A15 Bionic")
+        // iPhone 12 family
+        case "iPhone13,1": return ("iPhone 12 mini", "Apple A14 Bionic")
+        case "iPhone13,2": return ("iPhone 12", "Apple A14 Bionic")
+        case "iPhone13,3": return ("iPhone 12 Pro", "Apple A14 Bionic")
+        case "iPhone13,4": return ("iPhone 12 Pro Max", "Apple A14 Bionic")
+        // iPhone 11 family
+        case "iPhone12,1": return ("iPhone 11", "Apple A13 Bionic")
+        case "iPhone12,3": return ("iPhone 11 Pro", "Apple A13 Bionic")
+        case "iPhone12,5": return ("iPhone 11 Pro Max", "Apple A13 Bionic")
+        // iPad Pro / Air / mini
+        case "iPad16,3", "iPad16,4": return ("iPad Pro 11\" (M4)", "Apple M4")
+        case "iPad16,5", "iPad16,6": return ("iPad Pro 13\" (M4)", "Apple M4")
+        case "iPad16,1", "iPad16,2": return ("iPad mini (A17 Pro)", "Apple A17 Pro")
+        case "iPad14,8", "iPad14,9": return ("iPad Air 11\" (M2)", "Apple M2")
+        case "iPad14,10", "iPad14,11": return ("iPad Air 13\" (M2)", "Apple M2")
+        case "iPad14,3", "iPad14,4": return ("iPad Pro 11\" (M2)", "Apple M2")
+        case "iPad14,5", "iPad14,6": return ("iPad Pro 12.9\" (M2)", "Apple M2")
+        case "iPad13,16", "iPad13,17": return ("iPad Air (M1)", "Apple M1")
+        case "iPad13,4", "iPad13,5", "iPad13,6", "iPad13,7": return ("iPad Pro 11\" (M1)", "Apple M1")
+        case "iPad13,8", "iPad13,9", "iPad13,10", "iPad13,11": return ("iPad Pro 12.9\" (M1)", "Apple M1")
+        case "iPad14,1", "iPad14,2": return ("iPad mini (6th gen)", "Apple A15 Bionic")
+        default:
+            if id.hasPrefix("iPad") { return (id, "Apple Silicon") }
+            if id.hasPrefix("iPhone") { return (id, "Apple A-Series") }
+            return (UIDevice.current.model, id)
+        }
+    }
+
+    static func lanIpAddress() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+        var fallbackEn: String?
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let ptr = cursor {
+            let iface = ptr.pointee
+            let flags = Int32(iface.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            if isUp && !isLoopback, let addr = iface.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
+                let name = String(cString: iface.ifa_name)
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: host)
+                    if !ip.isEmpty && !ip.hasPrefix("169.254.") {
+                        if name == "en0" { return ip }
+                        if name.hasPrefix("en") && fallbackEn == nil { fallbackEn = ip }
+                    }
+                }
+            }
+            cursor = iface.ifa_next
+        }
+        return fallbackEn
+    }
+
+    @MainActor
+    static func collectHardware() -> DeviceHardware {
+        let machine = machineIdentifier()
+        let (model, chip) = modelAndChip(for: machine)
+        let ramGb = max(1, Int(round(Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0)))
+        let nb = UIScreen.main.nativeBounds
+        let w = Int(round(nb.width))
+        let h = Int(round(nb.height))
+        let hz = max(60, UIScreen.main.maximumFramesPerSecond)
+        let screen = "\(w)×\(h) · \(hz)Hz"
+        let osVer = "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
+        let lanIp = lanIpAddress()
+        return DeviceHardware(
+            cpu: chip,
+            gpu: model,
+            ram_gb: ramGb,
+            os_version: osVer,
+            screen: screen,
+            lan_ip: lanIp
+        )
+    }
+
+    @MainActor
+    static func collectPayload() -> [String: Any] {
+        let hw = collectHardware()
+        var dict: [String: Any] = [:]
+        if let cpu = hw.cpu, !cpu.isEmpty { dict["cpu"] = cpu }
+        if let gpu = hw.gpu, !gpu.isEmpty { dict["gpu"] = gpu }
+        if let ram = hw.ram_gb, ram > 0 { dict["ram_gb"] = ram }
+        if let os = hw.os_version, !os.isEmpty { dict["os_version"] = os }
+        if let screen = hw.screen, !screen.isEmpty { dict["screen"] = screen }
+        if let ip = hw.lan_ip, !ip.isEmpty { dict["lan_ip"] = ip }
+        return dict
+    }
+}
 
 private let qBgCanvas = Color(red: 0.961, green: 0.961, blue: 0.969)
 private let qBrandBlue = Color(red: 0.0, green: 0.478, blue: 1.0)
@@ -11,6 +145,7 @@ private let qTextSecondary = Color(red: 0.431, green: 0.431, blue: 0.451)
 
 /// Qlink iOS application with Apple iOS 26 Native Liquid Glass & full modular remote suite.
 struct RemoteDesktopView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var bridge = QlinkBridge()
     @StateObject private var remoteStore = RemoteSessionStore()
     @StateObject private var updateManager = AppUpdateManager()
@@ -512,6 +647,54 @@ struct RemoteDesktopView: View {
                 }
             }
         }
+        .task(id: "\(hubHttp)|\(authToken)|\(bridge.localDeviceId)|\(scenePhase == .active ? "1" : "0")") {
+            guard scenePhase == .active, !authToken.isEmpty, bridge.localDeviceId.hasPrefix("QL-") else { return }
+            var boundOk = await ensureDeviceBound()
+            while !Task.isCancelled {
+                if !boundOk {
+                    boundOk = await ensureDeviceBound()
+                }
+                if boundOk {
+                    let outcome = await HubAccountClient.heartbeatDevice(
+                        hubHttp: hubHttp,
+                        token: authToken,
+                        deviceId: bridge.localDeviceId,
+                        online: true,
+                        hardware: IOSDeviceHardwareCollector.collectPayload()
+                    )
+                    if outcome == .unsupportedRoute {
+                        break
+                    } else if outcome == .deviceMissing {
+                        boundSessionKey = ""
+                        boundOk = false
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 25_000_000_000)
+            }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background, !authToken.isEmpty, bridge.localDeviceId.hasPrefix("QL-") {
+                let hub = hubHttp
+                let tok = authToken
+                let devId = bridge.localDeviceId
+                var bgId: UIBackgroundTaskIdentifier = .invalid
+                bgId = UIApplication.shared.beginBackgroundTask(withName: "io.qlink.ios.offline.heartbeat") {
+                    if bgId != .invalid {
+                        UIApplication.shared.endBackgroundTask(bgId)
+                        bgId = .invalid
+                    }
+                }
+                Task {
+                    _ = await HubAccountClient.heartbeatDevice(hubHttp: hub, token: tok, deviceId: devId, online: false)
+                    await MainActor.run {
+                        if bgId != .invalid {
+                            UIApplication.shared.endBackgroundTask(bgId)
+                            bgId = .invalid
+                        }
+                    }
+                }
+            }
+        }
         .task(id: "\(hubHttp)|\(autoCheckUpdate)|\(activeTargetId ?? "")") {
             guard autoCheckUpdate, activeTargetId == nil else { return }
             try? await Task.sleep(nanoseconds: 2_500_000_000)
@@ -569,7 +752,8 @@ struct RemoteDesktopView: View {
             token: authToken,
             deviceId: bridge.localDeviceId,
             hostname: UIDevice.current.name,
-            pop: pop
+            pop: pop,
+            hardware: IOSDeviceHardwareCollector.collectPayload()
         )
         if ok {
             boundSessionKey = bindKey
@@ -1109,6 +1293,14 @@ struct RemoteDesktopView: View {
     }
 
     private func logout() {
+        let oldHub = hubHttp
+        let oldTok = authToken
+        let devId = bridge.localDeviceId
+        if !oldTok.isEmpty && devId.hasPrefix("QL-") {
+            Task {
+                _ = await HubAccountClient.heartbeatDevice(hubHttp: oldHub, token: oldTok, deviceId: devId, online: false)
+            }
+        }
         exitRemoteSession()
         withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
             selectedDevice = nil
@@ -1464,8 +1656,11 @@ private struct IOSControllableDevicesTab: View {
     private var visibleDevices: [AccountDevice] {
         showAll ? devices : devices.filter { $0.device_id != localDeviceId }
     }
-    private var onlineList: [AccountDevice] { visibleDevices.filter(\.online) }
-    private var offlineList: [AccountDevice] { visibleDevices.filter { !$0.online } }
+    private func isEffectivelyOnline(_ dev: AccountDevice) -> Bool {
+        dev.online || dev.device_id == localDeviceId
+    }
+    private var onlineList: [AccountDevice] { visibleDevices.filter { isEffectivelyOnline($0) } }
+    private var offlineList: [AccountDevice] { visibleDevices.filter { !isEffectivelyOnline($0) } }
 
     var body: some View {
         ScrollView(showsIndicators: false) {
@@ -1586,6 +1781,10 @@ private struct IOSDeviceCard: View {
     var onNudge: (() -> Void)? = nil
     let onTap: () -> Void
 
+    private var effectiveOnline: Bool {
+        device.online || isSelf
+    }
+
     private var busyByOther: Bool {
         !isSelf && device.isControlledByOther(localDeviceId: localDeviceId)
     }
@@ -1597,7 +1796,7 @@ private struct IOSDeviceCard: View {
                     DeviceRealWallpaperView(
                         wallpaperB64: device.wallpaper_b64,
                         isDesktop: device.isDesktop,
-                        online: device.online
+                        online: effectiveOnline
                     )
                     if busyByOther {
                         HStack(spacing: 5) {
@@ -1612,7 +1811,7 @@ private struct IOSDeviceCard: View {
                         .padding(.vertical, 3)
                         .background(Color.black.opacity(0.68), in: Capsule())
                         .padding(8)
-                    } else if device.online {
+                    } else if effectiveOnline {
                         HStack(spacing: 5) {
                             OnlinePulseDot(online: true, size: 6)
                             Text("在线")
@@ -1633,7 +1832,7 @@ private struct IOSDeviceCard: View {
                         HStack(spacing: 6) {
                             Text(device.displayLabel)
                                 .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(device.online ? qTextPrimary : qTextSecondary)
+                                .foregroundStyle(effectiveOnline ? qTextPrimary : qTextSecondary)
                                 .lineLimit(1)
                             if isSelf {
                                 Text("本机")
@@ -1655,7 +1854,7 @@ private struct IOSDeviceCard: View {
                                     .font(.system(size: 11))
                                     .foregroundStyle(.white)
                                     .frame(width: 22, height: 22)
-                                    .background(device.online ? qBrandBlue : Color(red: 0.72, green: 0.75, blue: 0.80), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    .background(effectiveOnline ? qBrandBlue : Color(red: 0.72, green: 0.75, blue: 0.80), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                                 if let sid = device.short_id, !sid.isEmpty {
                                     Text(device.formattedShortId)
                                         .font(.system(size: 12, design: .monospaced))
@@ -1853,8 +2052,26 @@ private struct IOSDeviceDetailView: View {
     let onRemove: () async -> String?
     let onToast: (String) -> Void
 
+    private var effectiveOnline: Bool {
+        device.online || isSelf
+    }
+
     private var busyByOther: Bool {
-        !isSelf && device.isControlledByOther(localDeviceId: localDeviceId)
+        !isSelf && device.isDesktop && device.isControlledByOther(localDeviceId: localDeviceId)
+    }
+
+    private var resolvedHardware: DeviceHardware? {
+        if !isSelf { return device.hardware }
+        let local = IOSDeviceHardwareCollector.collectHardware()
+        let remote = device.hardware
+        return DeviceHardware(
+            cpu: (remote?.cpu?.isEmpty == false) ? remote?.cpu : local.cpu,
+            gpu: (remote?.gpu?.isEmpty == false) ? remote?.gpu : local.gpu,
+            ram_gb: ((remote?.ram_gb ?? 0) > 0) ? remote?.ram_gb : local.ram_gb,
+            os_version: (remote?.os_version?.isEmpty == false) ? remote?.os_version : local.os_version,
+            screen: (remote?.screen?.isEmpty == false) ? remote?.screen : local.screen,
+            lan_ip: (remote?.lan_ip?.isEmpty == false) ? remote?.lan_ip : local.lan_ip
+        )
     }
 
     @State private var showMoreSheet = false
@@ -1894,10 +2111,10 @@ private struct IOSDeviceDetailView: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.white)
                         } else {
-                            OnlinePulseDot(online: device.online, size: 7)
-                            Text(device.online ? "在线" : "离线")
+                            OnlinePulseDot(online: effectiveOnline, size: 7)
+                            Text(effectiveOnline ? "在线" : "离线")
                                 .font(.caption.weight(.medium))
-                                .foregroundStyle(device.online ? .white : qTextSecondary)
+                                .foregroundStyle(effectiveOnline ? .white : qTextSecondary)
                         }
                     }
                     .padding(.horizontal, 10)
@@ -1905,7 +2122,7 @@ private struct IOSDeviceDetailView: View {
                     .background(
                         busyByOther
                             ? Color(red: 0.22, green: 0.14, blue: 0.06)
-                            : (device.online ? Color(red: 0.10, green: 0.12, blue: 0.17) : Color(red: 0.86, green: 0.88, blue: 0.92)),
+                            : (effectiveOnline ? Color(red: 0.10, green: 0.12, blue: 0.17) : Color(red: 0.86, green: 0.88, blue: 0.92)),
                         in: Capsule()
                     )
 
@@ -1940,17 +2157,18 @@ private struct IOSDeviceDetailView: View {
                 }
                 .padding(.top, 6)
 
-                // Hero Real-Wallpaper Card + Working 4-Action Bar
+                // Hero Card (Desktop: wallpaper + Enter Desktop + 4-Action Bar; Mobile: clean status badge, no PC CTA)
                 VStack(spacing: 0) {
                     ZStack {
                         DeviceRealWallpaperView(
                             wallpaperB64: device.wallpaper_b64,
                             isDesktop: device.isDesktop,
-                            online: device.online
+                            online: effectiveOnline
                         )
-                        .frame(height: 214)
+                        .frame(height: device.isDesktop ? 214 : 156)
                         .contentShape(Rectangle())
                         .onTapGesture {
+                            guard device.isDesktop else { return }
                             if busyByOther {
                                 onToast("该设备正在被「\(device.controllerDisplayName)」控制中，可点击提醒对方")
                             } else if device.online {
@@ -1962,7 +2180,18 @@ private struct IOSDeviceDetailView: View {
 
                         VStack(spacing: 9) {
                             Spacer()
-                            if busyByOther {
+                            if !device.isDesktop {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "iphone")
+                                        .font(.caption.weight(.semibold))
+                                    Text(isSelf ? "当前本机 · 移动控制端" : (effectiveOnline ? "移动设备在线" : "移动设备离线"))
+                                        .font(.footnote.weight(.semibold))
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                                .darkLiquidGlass(in: Capsule(), interactive: false)
+                            } else if busyByOther {
                                 HStack(spacing: 6) {
                                     Circle()
                                         .fill(Color.orange)
@@ -2036,11 +2265,11 @@ private struct IOSDeviceDetailView: View {
                             Spacer()
                         }
 
-                        if let screen = device.hardware?.screen, !screen.isEmpty {
+                        if let screen = resolvedHardware?.screen, !screen.isEmpty {
                             VStack {
                                 Spacer()
                                 HStack {
-                                    Label(screen, systemImage: "display")
+                                    Label(screen, systemImage: device.isDesktop ? "display" : "iphone")
                                         .font(.system(size: 11, weight: .semibold))
                                         .foregroundStyle(.white.opacity(0.92))
                                         .padding(.horizontal, 10)
@@ -2054,127 +2283,131 @@ private struct IOSDeviceDetailView: View {
                         }
                     }
 
-                    HStack {
-                        detailStripItem("folder.badge.gearshape", "文件传输") {
-                            if device.online { onToast("ACTION_FILES") } else { onToast("设备当前离线") }
-                        }
-                        detailStripItem("play.rectangle", "观看模式") {
-                            if busyByOther {
-                                onToast("该设备正在被「\(device.controllerDisplayName)」控制中，可点击提醒对方")
-                            } else if device.online {
-                                onEnterDesktop(true, nil, nil, nil)
-                            } else {
-                                onToast("设备当前离线")
+                    if device.isDesktop {
+                        HStack {
+                            detailStripItem("folder.badge.gearshape", "文件传输") {
+                                if device.online { onToast("ACTION_FILES") } else { onToast("设备当前离线") }
+                            }
+                            detailStripItem("play.rectangle", "观看模式") {
+                                if busyByOther {
+                                    onToast("该设备正在被「\(device.controllerDisplayName)」控制中，可点击提醒对方")
+                                } else if device.online {
+                                    onEnterDesktop(true, nil, nil, nil)
+                                } else {
+                                    onToast("设备当前离线")
+                                }
+                            }
+                            detailStripItem("terminal", "终端") {
+                                if device.online { onToast("ACTION_TERMINAL") } else { onToast("设备当前离线") }
+                            }
+                            detailStripItem("square.grid.2x2", "更多") {
+                                onToast("ACTION_MORE_TOOLS")
                             }
                         }
-                        detailStripItem("terminal", "终端") {
-                            if device.online { onToast("ACTION_TERMINAL") } else { onToast("设备当前离线") }
-                        }
-                        detailStripItem("square.grid.2x2", "更多") {
-                            onToast("ACTION_MORE_TOOLS")
-                        }
+                        .padding(.vertical, 14)
                     }
-                    .padding(.vertical, 14)
                 }
                 .background(Color.white, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                 .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                 .shadow(color: Color.black.opacity(0.05), radius: 12, y: 4)
 
-                // Quick Launch Section (Req 5 & 11: real desktop apps + dedicated Add App & Manage Apps sheets)
-                HStack {
-                    Text("快速启动")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(qTextPrimary)
-                    Spacer()
-                    Button {
-                        showManageAppsSheet = true
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "square.grid.2x2")
-                                .font(.system(size: 11))
-                            Text("应用管理")
-                                .font(.system(size: 12, weight: .medium))
-                        }
-                        .foregroundStyle(qTextSecondary)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .liquidGlassCapsule()
-                    }
-                    .buttonStyle(AppleSpringButtonStyle())
-                }
-
-                if savedApps.isEmpty {
-                    Button {
-                        appSearchQuery = ""
-                        selectedAppIds.removeAll()
-                        showAddAppSheet = true
-                    } label: {
-                        VStack(spacing: 8) {
-                            Image(systemName: "plus")
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundStyle(qTextSecondary)
-                                .frame(width: 40, height: 40)
-                                .liquidGlassCircle()
-                            Text("添加应用")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(qTextSecondary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 126)
-                        .background(Color.white.opacity(0.62), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .strokeBorder(Color(red: 0.80, green: 0.83, blue: 0.88), style: StrokeStyle(lineWidth: 1, dash: [6, 4]))
-                        )
-                    }
-                    .buttonStyle(AppleSpringButtonStyle())
-                } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 74), spacing: 12)], spacing: 12) {
-                        ForEach(savedApps) { app in
-                            Button {
-                                if device.online {
-                                    onEnterDesktop(false, nil, nil, app.target)
-                                } else {
-                                    onToast("设备当前离线")
-                                }
-                            } label: {
-                                VStack(spacing: 6) {
-                                    DesktopAppIconBadge(app: app, size: 42)
-                                    Text(app.name)
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundStyle(qTextPrimary)
-                                        .lineLimit(1)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .padding(.horizontal, 6)
-                                .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                // Quick Launch Section (Desktop hosts only)
+                if device.isDesktop {
+                    HStack {
+                        Text("快速启动")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(qTextPrimary)
+                        Spacer()
+                        Button {
+                            showManageAppsSheet = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "square.grid.2x2")
+                                    .font(.system(size: 11))
+                                Text("应用管理")
+                                    .font(.system(size: 12, weight: .medium))
                             }
-                            .buttonStyle(AppleSpringButtonStyle())
+                            .foregroundStyle(qTextSecondary)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .liquidGlassCapsule()
                         }
+                        .buttonStyle(AppleSpringButtonStyle())
+                    }
 
+                    if savedApps.isEmpty {
                         Button {
                             appSearchQuery = ""
                             selectedAppIds.removeAll()
                             showAddAppSheet = true
                         } label: {
-                            VStack(spacing: 6) {
+                            VStack(spacing: 8) {
                                 Image(systemName: "plus")
                                     .font(.system(size: 18, weight: .semibold))
                                     .foregroundStyle(qTextSecondary)
-                                    .frame(width: 42, height: 42)
-                                    .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .frame(width: 40, height: 40)
+                                    .liquidGlassCircle()
                                 Text("添加应用")
-                                    .font(.system(size: 11.5, weight: .medium))
+                                    .font(.system(size: 13, weight: .medium))
                                     .foregroundStyle(qTextSecondary)
-                                    .lineLimit(1)
                             }
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                            .padding(.horizontal, 6)
-                            .background(Color.white.opacity(0.75), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .frame(height: 126)
+                            .background(Color.white.opacity(0.62), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                    .strokeBorder(Color(red: 0.80, green: 0.83, blue: 0.88), style: StrokeStyle(lineWidth: 1, dash: [6, 4]))
+                            )
                         }
                         .buttonStyle(AppleSpringButtonStyle())
+                    } else {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 74), spacing: 12)], spacing: 12) {
+                            ForEach(savedApps) { app in
+                                Button {
+                                    if device.online {
+                                        onEnterDesktop(false, nil, nil, app.target)
+                                    } else {
+                                        onToast("设备当前离线")
+                                    }
+                                } label: {
+                                    VStack(spacing: 6) {
+                                        DesktopAppIconBadge(app: app, size: 42)
+                                        Text(app.name)
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(qTextPrimary)
+                                            .lineLimit(1)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .padding(.horizontal, 6)
+                                    .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                }
+                                .buttonStyle(AppleSpringButtonStyle())
+                            }
+
+                            Button {
+                                appSearchQuery = ""
+                                selectedAppIds.removeAll()
+                                showAddAppSheet = true
+                            } label: {
+                                VStack(spacing: 6) {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 18, weight: .semibold))
+                                        .foregroundStyle(qTextSecondary)
+                                        .frame(width: 42, height: 42)
+                                        .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    Text("添加应用")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(qTextSecondary)
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .padding(.horizontal, 6)
+                                .background(Color.white.opacity(0.75), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            }
+                            .buttonStyle(AppleSpringButtonStyle())
+                        }
                     }
                 }
 
@@ -2199,20 +2432,21 @@ private struct IOSDeviceDetailView: View {
                     .buttonStyle(.plain)
                 }
 
+                let hw = resolvedHardware
                 VStack(spacing: 11) {
-                    kvRow("处理器", device.hardware?.cpu?.isEmpty == false ? device.hardware!.cpu! : "等待上报")
+                    kvRow(device.isDesktop ? "处理器" : "芯片", hw?.cpu?.isEmpty == false ? hw!.cpu! : "—")
                     Divider()
-                    kvRow("显卡", device.hardware?.gpu?.isEmpty == false ? device.hardware!.gpu! : "等待上报")
+                    kvRow(device.isDesktop ? "显卡" : "机型", hw?.gpu?.isEmpty == false ? hw!.gpu! : "—")
                     Divider()
-                    kvRow("内存", (device.hardware?.ram_gb ?? 0) > 0 ? "\(device.hardware!.ram_gb!) GB" : "—")
+                    kvRow("内存", (hw?.ram_gb ?? 0) > 0 ? "\(hw!.ram_gb!) GB" : "—")
                     Divider()
-                    kvRow("显示器", device.hardware?.screen?.isEmpty == false ? device.hardware!.screen! : "—")
+                    kvRow(device.isDesktop ? "显示器" : "屏幕", hw?.screen?.isEmpty == false ? hw!.screen! : "—")
                     Divider()
-                    kvRow("操作系统", device.hardware?.os_version?.isEmpty == false ? device.hardware!.os_version! : device.os_name.uppercased())
+                    kvRow(device.isDesktop ? "操作系统" : "系统", hw?.os_version?.isEmpty == false ? hw!.os_version! : device.os_name.uppercased())
                     Divider()
-                    kvRow("局域网 IP", device.hardware?.lan_ip?.isEmpty == false ? device.hardware!.lan_ip! : "—")
+                    kvRow("局域网 IP", hw?.lan_ip?.isEmpty == false ? hw!.lan_ip! : "—")
                     Divider()
-                    kvRow("主机名", device.hostname)
+                    kvRow(device.isDesktop ? "主机名" : "设备名称", device.hostname)
                 }
                 .padding(16)
                 .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -2588,7 +2822,7 @@ private struct DeviceInfoActionSheet: View {
                     tint: .orange,
                     action: onToggleFavorite
                 )
-                if device.online {
+                if device.isDesktop && device.online {
                     Divider().padding(.leading, 44)
                     sheetRow(icon: "network", title: "强制中转连接", tint: .indigo, action: onForceRelayConnect)
                 }
@@ -3722,7 +3956,7 @@ private struct IOSProfileTab: View {
                             VStack(spacing: 12) {
                                 Toggle("显示详细网络状态", isOn: $showHud).font(.subheadline).tint(qBrandBlue)
                                 Divider()
-                                Toggle("显示虚拟鼠标按键", isOn: $showMouseButtons).font(.subheadline).tint(qBrandBlue)
+                                Toggle("显示鼠标按键", isOn: $showMouseButtons).font(.subheadline).tint(qBrandBlue)
                                 Divider()
                                 Toggle("默认静音进入", isOn: $defaultMuted).font(.subheadline).tint(qBrandBlue)
                                 Divider()
@@ -3760,7 +3994,7 @@ private struct IOSProfileTab: View {
                                 .pickerStyle(.segmented)
 
                                 Divider()
-                                Text("预设将在下次发起远程控制时自动生效（流畅 6M / 高清 14M / 超清 24M / 原画 40M / 4K 60M；iOS VideoToolbox 硬解采用 HEVC 4:2:0）。")
+                                Text("预设将在下次连接时生效（硬解格式 HEVC 4:2:0）。")
                                     .font(.caption)
                                     .foregroundStyle(qTextSecondary)
                             }
@@ -3832,7 +4066,7 @@ private struct IOSProfileTab: View {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text("强制中转连接").font(.subheadline).foregroundStyle(qTextPrimary)
-                                        Text(effectiveAllowRelay ? "跳过直连与 P2P 打洞，全程走服务器中转" : "中转服务维护中，暂不可用（不影响 P2P 辅助打洞）")
+                                        Text(effectiveAllowRelay ? "跳过直连，全程使用服务器中转" : "中转服务维护中，暂不可用")
                                             .font(.caption2)
                                             .foregroundStyle(effectiveAllowRelay ? qTextSecondary : .orange)
                                     }
@@ -3859,7 +4093,7 @@ private struct IOSProfileTab: View {
                                     HStack {
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text("全局纯服务器中转（管理员）").font(.subheadline).foregroundStyle(qTextPrimary)
-                                            Text("关闭后全软件隐藏/禁用纯中转与中转回退（客户端提示维护中），仅保留 P2P 打洞辅助")
+                                            Text("关闭后全网禁用纯中转，仅保留 P2P 辅助")
                                                 .font(.caption2)
                                                 .foregroundStyle(qTextSecondary)
                                         }
@@ -3917,15 +4151,17 @@ private struct IOSProfileTab: View {
                     case .gestures:
                         subPageCard {
                             VStack(alignment: .leading, spacing: 11) {
-                                row("单指轻点", "鼠标左键单击")
+                                row("单指移动 / 轻点", "移动指针 / 左键单击")
                                 Divider()
-                                row("双指轻点 / 长按", "鼠标右键菜单")
+                                row("双击按住拖拽", "左键拖拽或框选")
                                 Divider()
-                                row("双指上下滑动", "页面平滑滚轮")
+                                row("双指轻点", "鼠标右键菜单")
                                 Divider()
-                                row("双指捏合", "自由缩放远端画面")
+                                row("三指轻点", "鼠标中键单击")
                                 Divider()
-                                row("画质 → 使用中转改善网络", "优先辅助 P2P 打洞提速，仅本局生效")
+                                row("双指滑动 / 捏合", "页面滚轮 / 画面缩放")
+                                Divider()
+                                row("悬浮鼠标按键", "短按点击 · 长按移位 · 配画布手指框选")
                             }
                         }
 

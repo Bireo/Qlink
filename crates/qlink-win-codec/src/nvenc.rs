@@ -258,10 +258,12 @@ fn compute_nvenc_rc_params(bitrate_kbps: u32, fps: u32, tight_vbv: bool) -> (u32
     let clamped_kbps = bitrate_kbps.clamp(1_000, 150_000);
     let clamped_fps = fps.clamp(5, 240);
     let avg_bps = clamped_kbps.saturating_mul(1000);
-    // Allow 1.35x VBR burst headroom on >=20M tiers so high-clarity UHD/Original/4K frames spend
-    // full budget on sharp desktop detail & motion without hitting a premature VBV ceiling.
+    // Allow 1.35x VBR burst headroom on >=20M tiers and 1.30x on 10-20M HD tiers so 1080p HD (14M)
+    // hits its full target bitrate cleanly instead of being starved to ~13 Mbps by tight VBV.
     let max_bps = if clamped_kbps >= 20_000 {
         (avg_bps / 20).saturating_mul(27).min(150_000_000).max(avg_bps)
+    } else if clamped_kbps >= 10_000 {
+        (avg_bps / 20).saturating_mul(26).min(150_000_000).max(avg_bps)
     } else {
         (avg_bps / 25).saturating_mul(30).min(150_000_000).max(avg_bps)
     };
@@ -271,13 +273,17 @@ fn compute_nvenc_rc_params(bitrate_kbps: u32, fps: u32, tight_vbv: bool) -> (u32
         3_400_000
     } else if clamped_kbps >= 20_000 {
         2_400_000
+    } else if clamped_kbps >= 10_000 {
+        1_200_000
     } else {
         320_000
     };
     let vbv_buf = if tight_vbv {
         ((avg_bps / clamped_fps.max(30)).saturating_mul(3)).clamp(high_tier_floor, 5_500_000)
-    } else {
+    } else if clamped_kbps >= 20_000 {
         ((avg_bps / clamped_fps.max(30)).saturating_mul(5)).clamp(high_tier_floor, 8_000_000)
+    } else {
+        ((avg_bps / clamped_fps.max(30)).saturating_mul(4)).clamp(high_tier_floor, 6_500_000)
     };
     (avg_bps, max_bps, vbv_buf)
 }
@@ -406,7 +412,7 @@ impl NvencEncoder {
         //   fine UI text at ~5ms/frame (avoiding P4's 8.2ms 2K latency).
         let preset_guid = if opts.fps >= 90 {
             NV_ENC_PRESET_P1_GUID
-        } else if opts.fps > 60 {
+        } else if opts.fps > 60 || opts.bitrate_kbps >= 10_000 {
             NV_ENC_PRESET_P2_GUID
         } else {
             NV_ENC_PRESET_P3_GUID
@@ -456,9 +462,9 @@ impl NvencEncoder {
         enc_config.rcParams.maxBitRate = max_bps;
         enc_config.rcParams.vbvBufferSize = vbv_buf;
         enc_config.rcParams.vbvInitialDelay = vbv_buf;
-        // Use zero-pass ULL single-pass encoding for high-FPS (>=90fps), >=1440p, or high-bitrate
-        // (>=20 Mbps UHD/Original) streams to shave ~1.5-2.5ms off every frame and stabilize frame pacing.
-        enc_config.rcParams.multiPass = if fps >= 90 || opts.bitrate_kbps >= 20_000 || opts.height >= 1440 {
+        // Use zero-pass ULL single-pass encoding for >=90fps, >=1440p, or >=10 Mbps (HD/UHD/Original)
+        // streams to shave ~1.5-2.5ms off every frame and hit target bitrates without 2-pass conservatism.
+        enc_config.rcParams.multiPass = if fps >= 90 || opts.bitrate_kbps >= 10_000 || opts.height >= 1440 {
             NV_ENC_MULTI_PASS_DISABLED
         } else {
             NV_ENC_TWO_PASS_QUARTER_RESOLUTION

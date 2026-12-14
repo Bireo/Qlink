@@ -5,6 +5,10 @@ import UIKit
 
 enum IOSControlInputMode: String { case touch, mousePointer }
 
+enum IOSMouseControlId: String, CaseIterable {
+    case left, right, middle, scroll
+}
+
 enum IOSQualityPreset: Int, CaseIterable, Identifiable {
     case auto = 0
     case smooth = 1
@@ -167,6 +171,9 @@ final class RemoteSessionStore: ObservableObject {
     @Published var keymapEnabled: Bool
     @Published var inputMode: IOSControlInputMode
     @Published var showMouseButtons: Bool
+    @Published var mouseButtonsOpacity: Double
+    @Published var mouseControlPosVersion: Int = 0
+    @Published var canvasExtraTouchActive: Bool = false
     @Published var tabletTouchMode: Bool
     @Published var virtualMouseInTouch: Bool
 
@@ -225,6 +232,8 @@ final class RemoteSessionStore: ObservableObject {
         keymapEnabled = defaults.bool(forKey: "qlink.km.enabled")
         inputMode = defaults.string(forKey: "qlink.input.mode") == "touch" ? .touch : .mousePointer
         showMouseButtons = defaults.object(forKey: "qlink.mouse.btns") as? Bool ?? true
+        let mop = defaults.object(forKey: "qlink.mouse.opacity") as? Double ?? 0.78
+        mouseButtonsOpacity = min(1.0, max(0.15, mop))
         tabletTouchMode = defaults.bool(forKey: "qlink.tablet.touch")
         virtualMouseInTouch = defaults.bool(forKey: "qlink.virtual.mouse")
 
@@ -257,8 +266,8 @@ final class RemoteSessionStore: ObservableObject {
         let savedScale = defaults.integer(forKey: "qlink.screen.scale")
         selectedScalePct = savedScale > 0 ? savedScale : 100
 
-        let op = defaults.double(forKey: "qlink.km.opacity")
-        keymapOpacity = op > 0.1 ? op : 0.78
+        let op = defaults.object(forKey: "qlink.km.opacity") as? Double ?? 0.78
+        keymapOpacity = op >= 0.15 ? min(1.0, op) : 0.78
         let sc = defaults.double(forKey: "qlink.km.scale")
         keymapScale = sc > 0.3 ? sc : 1.0
         let cs = defaults.double(forKey: "qlink.km.camsens")
@@ -290,6 +299,8 @@ final class RemoteSessionStore: ObservableObject {
         clipboardSyncEnabled = defaults.object(forKey: "qlink.sec.clip") as? Bool ?? true
         showDesktopNetworkHud = defaults.object(forKey: "qlink.hud.show") as? Bool ?? true
         showMouseButtons = defaults.object(forKey: "qlink.mouse.btns") as? Bool ?? true
+        let mop = defaults.object(forKey: "qlink.mouse.opacity") as? Double ?? 0.78
+        mouseButtonsOpacity = min(1.0, max(0.15, mop))
     }
 
     var effectiveBitrateKbps: Int {
@@ -347,6 +358,7 @@ final class RemoteSessionStore: ObservableObject {
         defaults.set(keymapEnabled, forKey: "qlink.km.enabled")
         defaults.set(inputMode.rawValue, forKey: "qlink.input.mode")
         defaults.set(showMouseButtons, forKey: "qlink.mouse.btns")
+        defaults.set(min(1.0, max(0.15, mouseButtonsOpacity)), forKey: "qlink.mouse.opacity")
         defaults.set(tabletTouchMode, forKey: "qlink.tablet.touch")
         defaults.set(virtualMouseInTouch, forKey: "qlink.virtual.mouse")
         defaults.set(targetFps, forKey: "qlink.fps")
@@ -370,7 +382,7 @@ final class RemoteSessionStore: ObservableObject {
         defaults.set(smartMouseEnabled, forKey: "qlink.smartmouse")
         defaults.set(pointerSpeed, forKey: "qlink.mouse.speed")
         defaults.set(selectedScalePct, forKey: "qlink.screen.scale")
-        defaults.set(keymapOpacity, forKey: "qlink.km.opacity")
+        defaults.set(min(1.0, max(0.15, keymapOpacity)), forKey: "qlink.km.opacity")
         defaults.set(keymapScale, forKey: "qlink.km.scale")
         defaults.set(cameraSensitivity, forKey: "qlink.km.camsens")
         defaults.set(pinchZoomEnabled, forKey: "qlink.km.pinch")
@@ -491,8 +503,68 @@ final class RemoteSessionStore: ObservableObject {
         }
     }
 
+    private func mouseControlPosKey(_ id: IOSMouseControlId, isLandscape: Bool) -> String {
+        "qlink.mouse.pos.\(isLandscape ? "land" : "port").\(id.rawValue)"
+    }
+
+    func defaultMouseControlPosition(for id: IOSMouseControlId, isLandscape: Bool) -> CGPoint {
+        switch (isLandscape, id) {
+        case (false, .left): return CGPoint(x: 0.36, y: 0.84)
+        case (false, .right): return CGPoint(x: 0.60, y: 0.84)
+        case (false, .middle): return CGPoint(x: 0.74, y: 0.68)
+        case (false, .scroll): return CGPoint(x: 0.88, y: 0.68)
+        case (true, .left): return CGPoint(x: 0.55, y: 0.86)
+        case (true, .right): return CGPoint(x: 0.69, y: 0.86)
+        case (true, .middle): return CGPoint(x: 0.84, y: 0.56)
+        case (true, .scroll): return CGPoint(x: 0.93, y: 0.56)
+        }
+    }
+
+    func mouseControlPosition(for id: IOSMouseControlId, isLandscape: Bool) -> CGPoint {
+        let key = mouseControlPosKey(id, isLandscape: isLandscape)
+        if let arr = defaults.array(forKey: key) as? [Double], arr.count == 2 {
+            return CGPoint(
+                x: min(0.96, max(0.04, arr[0])),
+                y: min(0.96, max(0.06, arr[1]))
+            )
+        }
+        return defaultMouseControlPosition(for: id, isLandscape: isLandscape)
+    }
+
+    func setMouseControlPosition(_ pt: CGPoint, for id: IOSMouseControlId, isLandscape: Bool) {
+        let nx = Double(min(0.96, max(0.04, pt.x)))
+        let ny = Double(min(0.96, max(0.06, pt.y)))
+        defaults.set([nx, ny], forKey: mouseControlPosKey(id, isLandscape: isLandscape))
+        mouseControlPosVersion &+= 1
+    }
+
+    func resetMouseButtonPositions() {
+        for id in IOSMouseControlId.allCases {
+            defaults.removeObject(forKey: mouseControlPosKey(id, isLandscape: false))
+            defaults.removeObject(forKey: mouseControlPosKey(id, isLandscape: true))
+        }
+        mouseControlPosVersion &+= 1
+    }
+
     func triggerHapticClick() {
         guard keyClickHaptic else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    func triggerHapticSelection() {
+        guard keyClickHaptic else { return }
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    func triggerHapticLock() {
+        guard keyClickHaptic else { return }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    func triggerHapticSuccess() {
+        guard keyClickHaptic else { return }
+        let gen = UINotificationFeedbackGenerator()
+        gen.prepare()
+        gen.notificationOccurred(.success)
     }
 }

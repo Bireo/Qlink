@@ -259,7 +259,11 @@ impl PathMigrationController {
             base_rescue_ms
         };
         let cfg_mbb_ms = self.cfg.make_before_break_after.as_millis() as u64;
-        let mbb_after_ms = if wan_extended {
+        // When pure relay is OFF (no armed relay bridge), give 5G cell handovers & brief tunnel fades
+        // 5.5s of patience instead of tearing down QUIC at 3.0s.
+        let mbb_after_ms = if wan_extended && alias.armed_relay.is_none() {
+            cfg_mbb_ms.max(5_500)
+        } else if wan_extended {
             cfg_mbb_ms.max(rescue_after_ms.saturating_add(1600))
         } else {
             cfg_mbb_ms

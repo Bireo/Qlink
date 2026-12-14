@@ -1,5 +1,6 @@
 package io.qlink.viewer
 
+import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -8,6 +9,9 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.graphics.Color as AndroidColor
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -128,6 +132,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.graphics.drawable.toBitmap
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -135,6 +141,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -155,6 +163,114 @@ private data class TelemetryState(
     val fecRecovered: Int = 0,
     val elapsedSec: Int = 0,
 )
+
+private fun isCellularNetworkActive(context: Context): Boolean {
+    return runCatching {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+        caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
+    }.getOrDefault(false)
+}
+
+private fun collectLocalAndroidHardware(context: Context): DeviceHardware {
+    val cpu = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Build.SOC_MODEL?.takeIf { it.isNotBlank() && !it.equals("unknown", ignoreCase = true) }
+        } else {
+            null
+        } ?: Build.HARDWARE.orEmpty()
+    }.getOrDefault(Build.HARDWARE.orEmpty())
+
+    val brand = Build.BRAND.orEmpty().trim()
+    val model = Build.MODEL.orEmpty().trim()
+    val gpuModel = when {
+        brand.isEmpty() -> model
+        model.startsWith(brand, ignoreCase = true) -> model
+        else -> "$brand $model".trim()
+    }
+
+    val ramGb = runCatching {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val mi = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(mi)
+        if (mi.totalMem > 0L) {
+            (mi.totalMem.toDouble() / (1024.0 * 1024.0 * 1024.0)).roundToInt().coerceAtLeast(1)
+        } else {
+            0
+        }
+    }.getOrDefault(0)
+
+    val screen = runCatching {
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        var realW = 0
+        var realH = 0
+        var refreshHz = 60
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val b = wm?.maximumWindowMetrics?.bounds
+            if (b != null) {
+                realW = b.width()
+                realH = b.height()
+            }
+            @Suppress("DEPRECATION")
+            val disp = runCatching { context.display }.getOrNull() ?: wm?.defaultDisplay
+            refreshHz = disp?.refreshRate?.roundToInt()?.coerceAtLeast(30) ?: 60
+        } else {
+            val dm = android.util.DisplayMetrics()
+            @Suppress("DEPRECATION")
+            val disp = wm?.defaultDisplay
+            @Suppress("DEPRECATION")
+            disp?.getRealMetrics(dm)
+            realW = dm.widthPixels
+            realH = dm.heightPixels
+            refreshHz = disp?.refreshRate?.roundToInt()?.coerceAtLeast(30) ?: 60
+        }
+        if (realW <= 0 || realH <= 0) {
+            val dm = context.resources.displayMetrics
+            realW = dm.widthPixels
+            realH = dm.heightPixels
+        }
+        if (realW > 0 && realH > 0) "${realW}x${realH} @ ${refreshHz}Hz" else ""
+    }.getOrDefault("")
+
+    val lanIp = runCatching {
+        var fallbackIp = ""
+        val ifaces = NetworkInterface.getNetworkInterfaces()
+        while (ifaces != null && ifaces.hasMoreElements()) {
+            val nif = ifaces.nextElement()
+            if (!nif.isUp || nif.isLoopback) continue
+            val addrs = nif.inetAddresses
+            while (addrs.hasMoreElements()) {
+                val addr = addrs.nextElement()
+                if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                    val ip = addr.hostAddress.orEmpty()
+                    if (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")) {
+                        return@runCatching ip
+                    }
+                    if (fallbackIp.isEmpty()) fallbackIp = ip
+                }
+            }
+        }
+        fallbackIp
+    }.getOrDefault("")
+
+    return DeviceHardware(
+        cpu = cpu,
+        gpu = gpuModel,
+        ramGb = ramGb,
+        osVersion = "Android ${Build.VERSION.RELEASE}",
+        screen = screen,
+        lanIp = lanIp,
+    )
+}
+
+private fun DeviceHardware.toJson(): JSONObject = JSONObject().apply {
+    if (cpu.isNotBlank()) put("cpu", cpu)
+    if (gpu.isNotBlank()) put("gpu", gpu)
+    if (ramGb > 0) put("ram_gb", ramGb)
+    if (osVersion.isNotBlank()) put("os_version", osVersion)
+    if (screen.isNotBlank()) put("screen", screen)
+    if (lanIp.isNotBlank()) put("lan_ip", lanIp)
+}
 
 class MainActivity : ComponentActivity() {
     private lateinit var nativeClient: QlinkNative
@@ -441,6 +557,14 @@ private fun QlinkAndroidRoot(
     val recentlyRemovedIds = remember { mutableMapOf<String, Long>() }
 
     fun logout() {
+        val prevToken = authToken
+        val prevHub = hubHttp
+        val prevId = localDeviceId
+        if (prevToken.isNotBlank() && prevId.startsWith("QL-")) {
+            scope.launch(Dispatchers.IO) {
+                runCatching { HubAccountClient.heartbeatDevice(prevHub, prevToken, prevId, online = false) }
+            }
+        }
         nativeClient.disconnect()
         activeRemoteTargetId = null
         selectedDevice = null
@@ -461,6 +585,7 @@ private fun QlinkAndroidRoot(
         val bindKey = "$authToken|$localDeviceId|$accountId"
         if (boundSessionKey == bindKey) return true
         val pop = nativeClient.signBindPop(accountId)
+        val hwJson = withContext(Dispatchers.IO) { collectLocalAndroidHardware(activity).toJson() }
         val ok = runCatching {
             HubAccountClient.bindDevice(
                 hubHttp = hubHttp,
@@ -470,10 +595,110 @@ private fun QlinkAndroidRoot(
                 publicKeyHex = pop?.publicKeyHex,
                 bindTimestamp = pop?.bindTimestamp,
                 bindSignatureHex = pop?.bindSignatureHex,
+                hardware = hwJson,
             )
         }.isSuccess
         if (ok) boundSessionKey = bindKey
         return ok
+    }
+
+    // Track real 5G/cellular transport state and forward network changes to native QUIC engine
+    DisposableEffect(activity, nativeClient) {
+        nativeClient.setCellularNetwork(isCellularNetworkActive(activity))
+        val cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        var registered = false
+        var initialized = false
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val isCell = runCatching {
+                    cm?.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
+                }.getOrDefault(isCellularNetworkActive(activity))
+                nativeClient.setCellularNetwork(isCell)
+                if (initialized) {
+                    nativeClient.notifyNetworkChanged()
+                }
+                initialized = true
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                val isCell = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                nativeClient.setCellularNetwork(isCell)
+            }
+
+            override fun onLost(network: Network) {
+                nativeClient.setCellularNetwork(isCellularNetworkActive(activity))
+            }
+        }
+        if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            registered = runCatching {
+                cm.registerDefaultNetworkCallback(cb)
+                true
+            }.getOrDefault(false)
+        }
+        onDispose {
+            if (registered) runCatching { cm?.unregisterNetworkCallback(cb) }
+        }
+    }
+
+    // Lifecycle-aware 25s mobile device presence heartbeat (online while STARTED, offline on ON_STOP)
+    var isAppStarted by remember {
+        mutableStateOf(activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
+    val curAuthToken by rememberUpdatedState(authToken)
+    val curHubHttp by rememberUpdatedState(hubHttp)
+    val curLocalDeviceId by rememberUpdatedState(localDeviceId)
+    DisposableEffect(activity) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> isAppStarted = true
+                Lifecycle.Event.ON_STOP -> {
+                    isAppStarted = false
+                    val tok = curAuthToken
+                    val hub = curHubHttp
+                    val devId = curLocalDeviceId
+                    if (tok.isNotBlank() && devId.startsWith("QL-")) {
+                        kotlinx.coroutines.CoroutineScope(
+                            kotlinx.coroutines.SupervisorJob() + Dispatchers.IO,
+                        ).launch {
+                            runCatching { HubAccountClient.heartbeatDevice(hub, tok, devId, online = false) }
+                        }
+                    }
+                }
+                else -> Unit
+            }
+        }
+        activity.lifecycle.addObserver(observer)
+        onDispose { activity.lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(authToken, hubHttp, localDeviceId, isAppStarted) {
+        if (authToken.isBlank() || !localDeviceId.startsWith("QL-") || !isAppStarted) return@LaunchedEffect
+        var boundOk = ensureDeviceBound()
+        while (true) {
+            if (!boundOk) {
+                boundOk = ensureDeviceBound()
+            }
+            if (boundOk) {
+                val hwJson = withContext(Dispatchers.IO) { collectLocalAndroidHardware(activity).toJson() }
+                val outcome = runCatching {
+                    HubAccountClient.heartbeatDevice(
+                        hubHttp = hubHttp,
+                        token = authToken,
+                        deviceId = localDeviceId,
+                        online = true,
+                        hardware = hwJson,
+                    )
+                }.getOrDefault(HubAccountClient.HeartbeatOutcome.OK)
+                when (outcome) {
+                    HubAccountClient.HeartbeatOutcome.UNSUPPORTED_ROUTE -> break
+                    HubAccountClient.HeartbeatOutcome.DEVICE_MISSING -> {
+                        boundSessionKey = ""
+                        boundOk = false
+                    }
+                    HubAccountClient.HeartbeatOutcome.OK -> Unit
+                }
+            }
+            delay(25_000L)
+        }
     }
 
     fun refreshDevices(silent: Boolean = false) {
@@ -845,7 +1070,8 @@ private fun QlinkAndroidRoot(
             lastTelemetryExMs.set(0L)
             telemetry = TelemetryState(routeName = "连接中")
             remoteController.telemetry = ExtendedTelemetry(routeName = "连接中", isRelayOnly = false)
-            sessionStatus = "正在连接服务器..."
+            sessionStatus = "连接信令服务..."
+            nativeClient.setCellularNetwork(isCellularNetworkActive(activity))
             val wsUrl = HubAccountClient.httpToWs(hubHttp)
             nativeClient.connect(
                 hubUrl = wsUrl,
@@ -858,17 +1084,18 @@ private fun QlinkAndroidRoot(
                 override fun onState(stateCode: Int, route: String, detail: String) {
                     fun localizeDetail(raw: String): String {
                         val t = raw.trim()
-                        if (t.isEmpty()) return "优化连接路径..."
+                        if (t.isEmpty()) return "连接信令服务..."
+                        // Preserve exact Chinese stage messages emitted by Rust core directly
+                        if (t.any { it.code in 0x4E00..0x9FFF }) return t
                         val low = t.lowercase()
                         return when {
-                            low.contains("connecting") -> "正在连接服务器..."
+                            low.contains("connecting") -> "连接信令服务..."
                             low.contains("timeout") || low.contains("timed out") -> "连接超时，请重试"
                             low.contains("offline") || low.contains("not found") -> "目标设备当前不在线"
                             low.contains("closed") || low.contains("disconnect") || low.contains("reset") -> "连接已断开"
                             low.contains("auth") || low.contains("code") -> "等待协助验证码验证..."
                             low.contains("relay") -> "正在建立加密中转通道..."
-                            t.any { it.code in 0x4E00..0x9FFF } -> t
-                            else -> "正在优化连接路径..."
+                            else -> "连接信令服务..."
                         }
                     }
                     activity.runOnUiThread {
@@ -882,7 +1109,7 @@ private fun QlinkAndroidRoot(
                                     routeName = effRoute,
                                     isRelayOnly = isRelay,
                                 )
-                                sessionStatus = "正在加载桌面画面..."
+                                sessionStatus = "同步桌面画面..."
                                 nativeClient.requestIdr()
                                 val appTarget = pendingLaunchAppTarget
                                 if (!appTarget.isNullOrBlank()) {
@@ -2089,8 +2316,8 @@ private fun ControllableDevicesTab(
     val filtered = remember(devices, showAllIncludingSelf, localDeviceId) {
         if (showAllIncludingSelf) devices else devices.filter { it.deviceId != localDeviceId }
     }
-    val onlineList = remember(filtered) { filtered.filter { it.online } }
-    val offlineList = remember(filtered) { filtered.filter { !it.online } }
+    val onlineList = remember(filtered, localDeviceId) { filtered.filter { it.online || it.deviceId == localDeviceId } }
+    val offlineList = remember(filtered, localDeviceId) { filtered.filter { !it.online && it.deviceId != localDeviceId } }
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
         // Header Row matching iOS Apple Glass aesthetics (no crowding on narrow screens)
@@ -2255,6 +2482,7 @@ private fun DeviceWallpaperCard(
     onClick: () -> Unit,
 ) {
     val isPc = device.osName.lowercase().contains("win") || device.osName.lowercase().contains("mac") || device.osName.lowercase().contains("linux")
+    val effectiveOnline = device.online || isSelf
     val busyByOther = !isSelf && device.isControlledByOther(localDeviceId)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
@@ -2284,7 +2512,7 @@ private fun DeviceWallpaperCard(
                 DeviceRealWallpaper(
                     wallpaperB64 = device.wallpaperB64,
                     isPc = isPc,
-                    online = device.online,
+                    online = effectiveOnline,
                     modifier = Modifier.fillMaxSize()
                 )
                 if (busyByOther) {
@@ -2300,7 +2528,7 @@ private fun DeviceWallpaperCard(
                         Spacer(Modifier.width(5.dp))
                         Text("被控中", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                     }
-                } else if (device.online) {
+                } else if (effectiveOnline) {
                     Row(
                         modifier = Modifier
                             .padding(8.dp)
@@ -2328,7 +2556,7 @@ private fun DeviceWallpaperCard(
                             device.label,
                             fontSize = 16.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = if (device.online) TextPrimary else TextSecondary,
+                            color = if (effectiveOnline) TextPrimary else TextSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false),
@@ -2360,7 +2588,7 @@ private fun DeviceWallpaperCard(
                                 modifier = Modifier
                                     .size(22.dp)
                                     .clip(RoundedCornerShape(6.dp))
-                                    .background(if (device.online) BrandBlue else Color(0xFFB5BDCB)),
+                                    .background(if (effectiveOnline) BrandBlue else Color(0xFFB5BDCB)),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
@@ -2763,11 +2991,30 @@ private fun DeviceDetailScreen(
     onQuickAction: (String) -> Unit,
 ) {
     val isPc = device.osName.lowercase().contains("win") || device.osName.lowercase().contains("mac") || device.osName.lowercase().contains("linux")
+    val effectiveOnline = device.online || isSelf
     val busyByOther = !isSelf && device.isControlledByOther(localDeviceId)
     val clipboard = LocalClipboardManager.current
+    val detailCtx = LocalContext.current
     var showMoreDialog by remember { mutableStateOf(false) }
     var aliasDraft by remember(device.deviceId, device.alias) { mutableStateOf(device.label) }
-    val hw = device.hardware
+    val localFallbackHw = remember(isSelf, detailCtx) {
+        if (isSelf) collectLocalAndroidHardware(detailCtx) else null
+    }
+    val hw = remember(device.hardware, localFallbackHw) {
+        val srv = device.hardware
+        if (localFallbackHw == null) {
+            srv
+        } else {
+            DeviceHardware(
+                cpu = srv?.cpu?.ifBlank { null } ?: localFallbackHw.cpu,
+                gpu = srv?.gpu?.ifBlank { null } ?: localFallbackHw.gpu,
+                ramGb = srv?.ramGb?.takeIf { it > 0 } ?: localFallbackHw.ramGb,
+                osVersion = srv?.osVersion?.ifBlank { null } ?: localFallbackHw.osVersion,
+                screen = srv?.screen?.ifBlank { null } ?: localFallbackHw.screen,
+                lanIp = srv?.lanIp?.ifBlank { null } ?: localFallbackHw.lanIp,
+            )
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -2803,7 +3050,7 @@ private fun DeviceDetailScreen(
                     .background(
                         when {
                             busyByOther -> Color(0xFF33210D)
-                            device.online -> Color(0xFF1A1F2B)
+                            effectiveOnline -> Color(0xFF1A1F2B)
                             else -> Color(0xFFD5DAE5)
                         }
                     )
@@ -2814,7 +3061,7 @@ private fun DeviceDetailScreen(
                     Modifier.size(7.dp).clip(CircleShape).background(
                         when {
                             busyByOther -> Color(0xFFFF9F0A)
-                            device.online -> OnlineGreen
+                            effectiveOnline -> OnlineGreen
                             else -> Color(0xFF8892A4)
                         }
                     )
@@ -2823,10 +3070,10 @@ private fun DeviceDetailScreen(
                 Text(
                     when {
                         busyByOther -> "被控中"
-                        device.online -> "在线"
+                        effectiveOnline -> "在线"
                         else -> "离线"
                     },
-                    color = if (device.online || busyByOther) Color.White else TextSecondary,
+                    color = if (effectiveOnline || busyByOther) Color.White else TextSecondary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
@@ -2880,7 +3127,7 @@ private fun DeviceDetailScreen(
             }
         }
 
-        // Hero Real-Wallpaper Card + Working 4-Action Strip
+        // Hero Real-Wallpaper Card + Working 4-Action Strip (PC only for remote desktop CTA & strip)
         Card(
             shape = RoundedCornerShape(20.dp),
             colors = CardDefaults.cardColors(containerColor = CardWhite),
@@ -2891,22 +3138,56 @@ private fun DeviceDetailScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(216.dp)
-                        .clickable {
-                            when {
-                                busyByOther -> onQuickAction("该设备正在被「${device.controllerLabel}」控制中，可点击提醒对方")
-                                device.online -> onEnterDesktop(false, null, null, null)
-                                else -> onQuickAction("设备当前离线，请确认电脑端 Qlink 正在运行")
+                        .height(if (isPc) 216.dp else 164.dp)
+                        .then(
+                            if (isPc) {
+                                Modifier.clickable {
+                                    when {
+                                        busyByOther -> onQuickAction("该设备正在被「${device.controllerLabel}」控制中，可点击提醒对方")
+                                        device.online -> onEnterDesktop(false, null, null, null)
+                                        else -> onQuickAction("设备当前离线，请确认电脑端 Qlink 正在运行")
+                                    }
+                                }
+                            } else {
+                                Modifier
                             }
-                        }
+                        )
                 ) {
                     DeviceRealWallpaper(
                         wallpaperB64 = device.wallpaperB64,
                         isPc = isPc,
-                        online = device.online,
+                        online = effectiveOnline,
                         modifier = Modifier.fillMaxSize()
                     )
-                    if (busyByOther) {
+                    if (!isPc) {
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color(0x75000000))
+                                .border(1.dp, Color(0x4DFFFFFF), RoundedCornerShape(999.dp))
+                                .padding(horizontal = 18.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (effectiveOnline) OnlineGreen else Color(0xFF9CA3AF))
+                            )
+                            Text(
+                                text = when {
+                                    isSelf -> "当前移动设备 · 在线"
+                                    effectiveOnline -> "移动设备 · 在线"
+                                    else -> "移动设备 · 离线"
+                                },
+                                color = Color.White,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    } else if (busyByOther) {
                         Column(
                             modifier = Modifier.align(Alignment.Center),
                             horizontalAlignment = Alignment.CenterHorizontally,
@@ -3026,37 +3307,40 @@ private fun DeviceDetailScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
-                            Icon(Icons.Rounded.DesktopWindows, contentDescription = null, tint = Color.White, modifier = Modifier.size(12.dp))
+                            Icon(if (isPc) Icons.Rounded.DesktopWindows else Icons.Rounded.Smartphone, contentDescription = null, tint = Color.White, modifier = Modifier.size(12.dp))
                             Text(hw!!.screen, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                         }
                     }
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    DetailStripAction(Icons.Rounded.FolderCopy, "文件传输", Modifier.weight(1f)) {
-                        if (device.online) onQuickAction("ACTION_FILES") else onQuickAction("设备当前离线")
-                    }
-                    DetailStripAction(Icons.Rounded.PlayCircleOutline, "观看模式", Modifier.weight(1f)) {
-                        when {
-                            busyByOther -> onQuickAction("该设备正在被「${device.controllerLabel}」控制中，可点击提醒对方")
-                            device.online -> onEnterDesktop(true, null, null, null)
-                            else -> onQuickAction("设备当前离线")
+                if (isPc) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        DetailStripAction(Icons.Rounded.FolderCopy, "文件传输", Modifier.weight(1f)) {
+                            if (device.online) onQuickAction("ACTION_FILES") else onQuickAction("设备当前离线")
                         }
-                    }
-                    DetailStripAction(Icons.Rounded.Terminal, "终端", Modifier.weight(1f)) {
-                        if (device.online) onQuickAction("ACTION_TERMINAL") else onQuickAction("设备当前离线")
-                    }
-                    DetailStripAction(Icons.Rounded.GridView, "更多", Modifier.weight(1f)) {
-                        onQuickAction("ACTION_MORE_TOOLS")
+                        DetailStripAction(Icons.Rounded.PlayCircleOutline, "观看模式", Modifier.weight(1f)) {
+                            when {
+                                busyByOther -> onQuickAction("该设备正在被「${device.controllerLabel}」控制中，可点击提醒对方")
+                                device.online -> onEnterDesktop(true, null, null, null)
+                                else -> onQuickAction("设备当前离线")
+                            }
+                        }
+                        DetailStripAction(Icons.Rounded.Terminal, "终端", Modifier.weight(1f)) {
+                            if (device.online) onQuickAction("ACTION_TERMINAL") else onQuickAction("设备当前离线")
+                        }
+                        DetailStripAction(Icons.Rounded.GridView, "更多", Modifier.weight(1f)) {
+                            onQuickAction("ACTION_MORE_TOOLS")
+                        }
                     }
                 }
             }
         }
 
-        // Req 5 & 11: Quick Launch Desktop Apps with dedicated Add App (Image 5) & App Manager sheets
+        // Req 5 & 11: Quick Launch Desktop Apps (PC devices only)
+        if (isPc) {
         val appCtx = LocalContext.current
         val appPrefs = remember(appCtx) { appCtx.getSharedPreferences("qlink_desktop_apps_v2", Context.MODE_PRIVATE) }
         val appKey = "apps_${device.deviceId}"
@@ -3442,6 +3726,7 @@ private fun DeviceDetailScreen(
                 }
             }
         }
+        } // end if (isPc) Quick Launch Desktop Apps
 
         // Detailed Hardware Configuration Card
         Row(
@@ -3472,19 +3757,33 @@ private fun DeviceDetailScreen(
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(11.dp)) {
-                InfoKvRow("处理器", hw?.cpu?.ifBlank { null } ?: "等待上报")
-                HorizontalDivider(color = DividerGray)
-                InfoKvRow("显卡", hw?.gpu?.ifBlank { null } ?: "等待上报")
-                HorizontalDivider(color = DividerGray)
-                InfoKvRow("内存", if ((hw?.ramGb ?: 0) > 0) "${hw!!.ramGb} GB" else "—")
-                HorizontalDivider(color = DividerGray)
-                InfoKvRow("显示器", hw?.screen?.ifBlank { null } ?: "—")
-                HorizontalDivider(color = DividerGray)
-                InfoKvRow("操作系统", hw?.osVersion?.ifBlank { null } ?: device.osName.uppercase())
-                HorizontalDivider(color = DividerGray)
-                InfoKvRow("局域网 IP", hw?.lanIp?.ifBlank { null } ?: "—")
-                HorizontalDivider(color = DividerGray)
-                InfoKvRow("主机名", device.hostname)
+                if (isPc) {
+                    InfoKvRow("处理器", hw?.cpu?.ifBlank { null } ?: "等待上报")
+                    HorizontalDivider(color = DividerGray)
+                    InfoKvRow("显卡", hw?.gpu?.ifBlank { null } ?: "等待上报")
+                    HorizontalDivider(color = DividerGray)
+                    InfoKvRow("内存", if ((hw?.ramGb ?: 0) > 0) "${hw!!.ramGb} GB" else "—")
+                    HorizontalDivider(color = DividerGray)
+                    InfoKvRow("显示器", hw?.screen?.ifBlank { null } ?: "—")
+                    HorizontalDivider(color = DividerGray)
+                    InfoKvRow("操作系统", hw?.osVersion?.ifBlank { null } ?: device.osName.uppercase())
+                    HorizontalDivider(color = DividerGray)
+                    InfoKvRow("局域网 IP", hw?.lanIp?.ifBlank { null } ?: "—")
+                    HorizontalDivider(color = DividerGray)
+                    InfoKvRow("主机名", device.hostname)
+                } else {
+                    InfoKvRow("芯片", hw?.cpu?.ifBlank { null } ?: "—")
+                    HorizontalDivider(color = DividerGray)
+                    InfoKvRow("机型", hw?.gpu?.ifBlank { null } ?: device.hostname)
+                    HorizontalDivider(color = DividerGray)
+                    InfoKvRow("内存", if ((hw?.ramGb ?: 0) > 0) "${hw!!.ramGb} GB" else "—")
+                    HorizontalDivider(color = DividerGray)
+                    InfoKvRow("屏幕", hw?.screen?.ifBlank { null } ?: "—")
+                    HorizontalDivider(color = DividerGray)
+                    InfoKvRow("系统", hw?.osVersion?.ifBlank { null } ?: device.osName.uppercase())
+                    HorizontalDivider(color = DividerGray)
+                    InfoKvRow("局域网 IP", hw?.lanIp?.ifBlank { null } ?: "—")
+                }
             }
         }
     }
@@ -4263,8 +4562,7 @@ private fun ProfileTab(
                     ProfileNavRow(
                         icon = Icons.Rounded.VerifiedUser,
                         title = "账号与安全",
-                        subtitle = if (user?.emailVerified == true) null else "昵称、邮箱验证与密码",
-                        trailingValue = if (user?.emailVerified == true) "已绑定验证" else null,
+                        trailingValue = if (user?.emailVerified == true) "已验证" else null,
                         onClick = { onChangeSubPage("account") },
                     )
                 }
@@ -4280,21 +4578,20 @@ private fun ProfileTab(
                         ProfileNavRow(
                             icon = Icons.Rounded.Tune,
                             title = "远控偏好",
-                            subtitle = "网络显示、虚拟鼠标与声音",
                             onClick = { onChangeSubPage("prefs") },
                         )
                         HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
                         ProfileNavRow(
                             icon = Icons.Rounded.HighQuality,
-                            title = "画质与性能预设",
-                            subtitle = "${prefQualityLabel}画质 · $prefTargetFps FPS" + if (prefTrueColor) " · 真彩" else "",
+                            title = "画质与帧率预设",
+                            trailingValue = "${prefQualityLabel} · ${prefTargetFps}帧",
                             onClick = { onChangeSubPage("quality_preset") },
                         )
                         HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
                         ProfileNavRow(
                             icon = Icons.Rounded.Public,
                             title = "网络与本机",
-                            subtitle = healthInfo?.let { "节点在线 · ${it.latencyMs} ms" } ?: "直连与 P2P 优先",
+                            trailingValue = healthInfo?.let { "${it.latencyMs} ms" },
                             onClick = { onChangeSubPage("network") },
                         )
                     }
@@ -4311,21 +4608,18 @@ private fun ProfileTab(
                         ProfileNavRow(
                             icon = Icons.Rounded.QrCodeScanner,
                             title = "扫码授权登录",
-                            subtitle = "快速扫描电脑端二维码完成安全登录",
                             onClick = onScanQr,
                         )
                         HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
                         ProfileNavRow(
                             icon = Icons.Rounded.TouchApp,
                             title = "操控与手势指南",
-                            subtitle = "单指点击、双指右键、双指缩放与滚动",
                             onClick = { onChangeSubPage("gestures") },
                         )
                         HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
                         ProfileNavRow(
                             icon = Icons.Rounded.CleaningServices,
                             title = "缓存与存储管理",
-                            subtitle = "临时下载与运行缓存",
                             trailingValue = cacheSizeText,
                             onClick = { onChangeSubPage("storage") },
                         )
@@ -4333,7 +4627,6 @@ private fun ProfileTab(
                         ProfileNavRow(
                             icon = Icons.Rounded.Info,
                             title = "关于 Qlink",
-                            subtitle = "端到端加密 · QUIC + RS-FEC 低延迟引擎",
                             trailingValue = "v$appVersionName",
                             onClick = { onChangeSubPage("about") },
                         )
@@ -4643,7 +4936,7 @@ private fun ProfileTab(
                                     }
                                     HorizontalDivider(color = DividerGray)
                                     Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                        Text("显示虚拟鼠标按键", fontSize = 14.5.sp, color = TextPrimary)
+                                        Text("显示鼠标按键", fontSize = 14.5.sp, color = TextPrimary)
                                         AppleCupertinoSwitch(checked = showMouseButtons, onCheckedChange = { onToggleMouseButtons() }, inactiveTrackColor = Color(0xFFE2E5EC))
                                     }
                                     HorizontalDivider(color = DividerGray)
@@ -4728,7 +5021,7 @@ private fun ProfileTab(
 
                                     HorizontalDivider(color = DividerGray)
                                     Text(
-                                        "预设将在下次发起远程控制时自动生效（流畅 6M / 高清 14M / 超清 24M / 原画 40M / 4K 60M；移动端硬解采用 HEVC 4:2:0）。",
+                                        "预设将在下次发起远程控制时自动生效。",
                                         fontSize = 12.sp,
                                         color = TextSecondary,
                                     )
@@ -4910,15 +5203,19 @@ private fun ProfileTab(
                                     modifier = Modifier.padding(18.dp),
                                     verticalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
-                                    InfoKvRow("单指轻点", "鼠标左键单击")
+                                    InfoKvRow("单指滑动", "移动光标")
                                     HorizontalDivider(color = DividerGray)
-                                    InfoKvRow("双指轻点 / 长按", "鼠标右键菜单")
+                                    InfoKvRow("单指轻点", "鼠标左键")
                                     HorizontalDivider(color = DividerGray)
-                                    InfoKvRow("双指上下滑动", "页面平滑滚轮")
+                                    InfoKvRow("双击按住滑动", "左键拖拽 / 框选")
                                     HorizontalDivider(color = DividerGray)
-                                    InfoKvRow("双指捏合", "自由缩放远端画面")
+                                    InfoKvRow("双指轻点", "鼠标右键")
                                     HorizontalDivider(color = DividerGray)
-                                    InfoKvRow("使用中转改善网络", "优先辅助 P2P 打洞，仅本局生效")
+                                    InfoKvRow("三指轻点", "鼠标中键")
+                                    HorizontalDivider(color = DividerGray)
+                                    InfoKvRow("双指滑动 / 捏合", "页面滚动与画面缩放")
+                                    HorizontalDivider(color = DividerGray)
+                                    InfoKvRow("长按静止悬浮键", "拖动调整按键位置")
                                 }
                             }
                         }
@@ -4975,9 +5272,9 @@ private fun ProfileTab(
                                     HorizontalDivider(color = DividerGray)
                                     InfoKvRow("系统环境", "Android ${Build.VERSION.RELEASE}")
                                     HorizontalDivider(color = DividerGray)
-                                    InfoKvRow("加密协议", "Ed25519 + TLS 1.3 QUIC")
+                                    InfoKvRow("安全传输", "端到端加密")
                                     HorizontalDivider(color = DividerGray)
-                                    InfoKvRow("网络架构", "LAN / IPv6 / P2P 打洞 / 中转热备")
+                                    InfoKvRow("连接模式", "局域网 / P2P 优先")
                                 }
                             }
 

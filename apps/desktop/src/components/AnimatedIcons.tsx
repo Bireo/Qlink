@@ -857,3 +857,16 @@ export const X = makeAppleIcon("", () => (
     <path d="m6 6 12 12" />
   </>
 ));
+
+export const Mic = makeAppleIcon("", () => (
+  <>
+    <rect x="9" y="2.5" width="6" height="11" rx="3" {...DF} />
+    <path d="M5.5 11a6.5 6.5 0 0 0 13 0" />
+    <line x1="12" x2="12" y1="17.5" y2="21.5" />
+    <line x1="8.5" x2="15.5" y1="21.5" y2="21.5" />
+  </>
+));
+
+export const Zap = makeAppleIcon("", () => (
+  <polygon points="13 2 3.5 13.5 11.5 13.5 10.5 22 20.5 10.5 12.5 10.5 13 2" {...DF} />
+));

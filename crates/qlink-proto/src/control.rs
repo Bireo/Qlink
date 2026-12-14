@@ -70,6 +70,9 @@ pub struct Hello {
     /// Explicit same-account takeover request: atomically kicks the current controller (zero concurrent encoders).
     #[prost(bool, tag = "17")]
     pub force_takeover: bool,
+    /// True when the viewer's active transport is 4G/5G cellular (Android TRANSPORT_CELLULAR / iOS NWPath cellular).
+    #[prost(bool, tag = "18")]
+    pub cellular_network: bool,
 }
 
 /// Reserved. Every field of a capture reconfiguration currently travels as an

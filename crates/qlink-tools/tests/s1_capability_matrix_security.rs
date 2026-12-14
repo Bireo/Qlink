@@ -454,6 +454,8 @@ fn s1_protobuf_unified_capabilities_wire_compat_with_legacy_win_and_mobile() {
             sender_name: "win-legacy".into(),
             supports_opus_audio: true,
             capabilities: None,
+            force_takeover: false,
+            cellular_network: false,
         })),
     };
     let wire = legacy_win_hello.encode_to_vec();

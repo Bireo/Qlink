@@ -631,6 +631,7 @@ struct NetworkSignalBarsView: View {
 /// Exact Image-2 pure-black connecting overlay with rotating white dual-arc spinner, small Chinese status, & "退出远控" pill.
 struct IOSBlackConnectingOverlay: View {
     let statusText: String
+    var stageIndex: Int = -1
     var showReconnect: Bool = false
     var onReconnect: (() -> Void)? = nil
     let onExit: () -> Void
@@ -657,12 +658,30 @@ struct IOSBlackConnectingOverlay: View {
                     }
                 }
 
-                Text(statusText.isEmpty ? "优化连接路径..." : statusText)
+                Text(statusText.isEmpty ? "连接信令服务..." : statusText)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.white.opacity(0.86))
                     .multilineTextAlignment(.center)
                     .padding(.top, 14)
                     .padding(.horizontal, 28)
+
+                if stageIndex >= 0 && !showReconnect {
+                    HStack(spacing: 6) {
+                        ForEach(0..<5, id: \.self) { idx in
+                            let isCurrent = idx == stageIndex
+                            let isDone = idx < stageIndex
+                            Capsule()
+                                .fill(
+                                    isCurrent
+                                        ? Color(red: 0.22, green: 0.52, blue: 1.0)
+                                        : (isDone ? Color.white.opacity(0.75) : Color.white.opacity(0.22))
+                                )
+                                .frame(width: isCurrent ? 16 : 5, height: 5)
+                        }
+                    }
+                    .padding(.top, 12)
+                    .animation(.easeInOut(duration: 0.22), value: stageIndex)
+                }
 
                 Spacer()
 
@@ -703,9 +722,12 @@ struct RemoteCursorArrowView: View {
 
     var hotspotOffset: CGSize {
         switch shapeId {
-        case 0: return CGSize(width: 5.5, height: 7.5)
-        case 2: return CGSize(width: 2.0, height: 6.5)
-        case 11: return CGSize(width: 9.0, height: 7.5)
+        // Arrow tip at (0.8, 0.8) inside 11.5x16.5 frame -> center (5.75, 8.25) => exact offset (4.95, 7.45)
+        case 0: return CGSize(width: 4.95, height: 7.45)
+        // Pointing hand tip at top-left ~(3.5, 1.5) inside 14x15 frame -> center (7.0, 7.5) => (3.5, 6.0)
+        case 2: return CGSize(width: 3.5, height: 6.0)
+        // AppStarting HStack: 11 + 1 + 9 = 21.0 wide x 16.5 tall -> center (10.5, 8.25) => (9.7, 7.45)
+        case 11: return CGSize(width: 9.7, height: 7.45)
         default: return .zero
         }
     }
@@ -747,6 +769,7 @@ struct RemoteCursorArrowView: View {
                 Image(systemName: "hand.point.up.left.fill")
                     .font(.system(size: 13.5, weight: .regular))
                     .foregroundStyle(.white)
+                    .frame(width: 14, height: 15)
                     .shadow(color: .black.opacity(0.95), radius: 0.65, x: 0, y: 0)
                     .shadow(color: .black.opacity(0.4), radius: 1.2, x: 0.3, y: 0.7)
 

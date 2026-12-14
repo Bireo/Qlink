@@ -183,6 +183,9 @@ struct RemoteSwitchRowView: View {
             Toggle("", isOn: Binding(
                 get: { isOn },
                 set: { newVal in
+                    if UserDefaults.standard.object(forKey: "qlink.km.haptic") as? Bool ?? true {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                    }
                     isOn = newVal
                     onChanged?(newVal)
                 }
@@ -218,6 +221,10 @@ struct RemoteSegmentedBarView: View {
             ForEach(options) { opt in
                 let isSel = opt.id == selectedIndex
                 Button {
+                    if opt.id != selectedIndex,
+                       UserDefaults.standard.object(forKey: "qlink.km.haptic") as? Bool ?? true {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                    }
                     withAnimation(.easeOut(duration: 0.16)) {
                         onSelect(opt.id)
                     }
@@ -264,7 +271,12 @@ struct RemoteQuickTileButton: View {
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
+        Button {
+            if UserDefaults.standard.object(forKey: "qlink.km.haptic") as? Bool ?? true {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.75)
+            }
+            action()
+        } label: {
             VStack(spacing: 5) {
                 ZStack {
                     Circle()

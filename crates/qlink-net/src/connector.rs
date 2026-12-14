@@ -1939,8 +1939,13 @@ pub async fn race_free_first_with_trickle(
                             if is_better {
                                 best_won = Some(candidate);
                             }
+                            let settle_ms = if rtt_ms > 60.0 {
+                                ((rtt_ms * 1.1) as u64).clamp(90, 220)
+                            } else {
+                                90
+                            };
                             rtt_settle_deadline.get_or_insert_with(|| {
-                                (tokio::time::Instant::now() + Duration::from_millis(90)).min(deadline)
+                                (tokio::time::Instant::now() + Duration::from_millis(settle_ms)).min(deadline)
                             });
                         }
                     }

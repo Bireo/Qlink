@@ -150,6 +150,13 @@ JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSetAllowPureRelay(
     qlink_client_set_allow_pure_relay((QlinkClient *)(uintptr_t)handle, allow == JNI_TRUE);
 }
 
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSetCellularNetwork(JNIEnv *env, jobject thiz, jlong handle, jboolean isCellular) {
+    (void)env;
+    (void)thiz;
+    if (!handle) return;
+    qlink_client_set_cellular_network((QlinkClient *)(uintptr_t)handle, isCellular == JNI_TRUE);
+}
+
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSetForceTakeover(JNIEnv *env, jobject thiz, jlong handle, jboolean enable) {
     (void)env;
     (void)thiz;

@@ -150,6 +150,10 @@ class QlinkNative(identityPath: String?) {
         if (isReady()) runCatching { nativeSetAllowPureRelay(handle, allow) }
     }
 
+    fun setCellularNetwork(isCellular: Boolean) {
+        if (isReady()) runCatching { nativeSetCellularNetwork(handle, isCellular) }
+    }
+
     fun setForceTakeover(enable: Boolean) {
         if (isReady()) runCatching { nativeSetForceTakeover(handle, enable) }
     }
@@ -375,6 +379,7 @@ class QlinkNative(identityPath: String?) {
     private external fun nativeDeviceId(handle: Long): String
     private external fun nativeSetAssistCode(handle: Long, code: String?)
     private external fun nativeSetAllowPureRelay(handle: Long, allow: Boolean)
+    private external fun nativeSetCellularNetwork(handle: Long, isCellular: Boolean)
     private external fun nativeSetForceTakeover(handle: Long, enable: Boolean)
     private external fun nativeSetSenderName(handle: Long, name: String)
     private external fun nativeSubmitAssistCode(handle: Long, code: String): Int

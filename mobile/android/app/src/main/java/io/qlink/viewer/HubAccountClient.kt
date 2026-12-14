@@ -448,6 +448,7 @@ object HubAccountClient {
         publicKeyHex: String? = null,
         bindTimestamp: Long? = null,
         bindSignatureHex: String? = null,
+        hardware: JSONObject? = null,
     ) {
         val body = JSONObject()
             .put("device_id", deviceId)
@@ -459,7 +460,41 @@ object HubAccountClient {
             body.put("bind_timestamp", bindTimestamp)
             body.put("bind_signature_hex", bindSignatureHex)
         }
+        if (hardware != null) {
+            body.put("hardware", hardware)
+        }
         request(hubHttp, "POST", "/api/devices/bind", body, token)
+    }
+
+    enum class HeartbeatOutcome { OK, DEVICE_MISSING, UNSUPPORTED_ROUTE }
+
+    suspend fun heartbeatDevice(
+        hubHttp: String,
+        token: String,
+        deviceId: String,
+        online: Boolean,
+        hardware: JSONObject? = null,
+    ): HeartbeatOutcome {
+        val body = JSONObject()
+            .put("device_id", deviceId)
+            .put("online", online)
+        if (hardware != null) {
+            body.put("hardware", hardware)
+        }
+        return try {
+            request(hubHttp, "POST", "/api/devices/heartbeat", body, token)
+            HeartbeatOutcome.OK
+        } catch (e: HubHttpException) {
+            if (e.statusCode == 404) {
+                if (e.message?.contains("设备") == true) {
+                    HeartbeatOutcome.DEVICE_MISSING
+                } else {
+                    HeartbeatOutcome.UNSUPPORTED_ROUTE
+                }
+            } else {
+                throw e
+            }
+        }
     }
 
     private fun encodePathSegment(raw: String): String =

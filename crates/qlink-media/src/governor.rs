@@ -23,7 +23,7 @@ const MIN_STEP_KBPS: u32 = 500;
 
 const CONGESTION_LOSS_PERCENT: f32 = 8.0;
 const SOFT_LOSS_PERCENT: f32 = 4.0;
-const CLEAN_LOSS_PERCENT: f32 = 1.2;
+const CLEAN_LOSS_PERCENT: f32 = 2.5;
 const CONGESTION_RTT_MS: f64 = 180.0;
 const CLEAN_RTT_MS: f64 = 110.0;
 /// Proactive bufferbloat guard: +35ms on low-RTT wired WAN (<50ms base), widened to +55ms on
@@ -149,8 +149,8 @@ impl Governor {
     }
 
     /// Computes recommended RS-FEC parity ratio from recent smoothed loss.
-    /// Phase 2.1: Raises severe burst-loss parity headroom (`8..12% -> 0.42`, `>=12% -> 0.48`)
-    /// so 150ms WAN + 10% random + 3-shard burst drops recover in 0-RTT without breaking P-frame chains.
+    /// Graduated parity headroom keeps 5G/WAN overhead lean at mild 1-4% loss (8-12% instead of 25%)
+    /// so video bitrate isn't starved while preserving strong 0-RTT burst recovery under heavy loss.
     pub fn recommended_fec_ratio(loss_percent: f32, is_lan: bool) -> f32 {
         if is_lan && loss_percent < 0.2 {
             return 0.0;
@@ -158,15 +158,15 @@ impl Governor {
         if loss_percent < 0.5 {
             0.0
         } else if loss_percent < 2.0 {
-            0.14
-        } else if loss_percent < 5.0 {
-            0.25
-        } else if loss_percent < 8.0 {
-            0.34
-        } else if loss_percent < 9.5 {
-            0.44
+            0.08
+        } else if loss_percent < 4.0 {
+            0.12
+        } else if loss_percent < 7.0 {
+            0.18
+        } else if loss_percent < 10.0 {
+            0.26
         } else {
-            0.50
+            0.35
         }
     }
 
@@ -555,7 +555,7 @@ mod tests {
         // Simulate congested Relay path (12% loss, 110ms RTT -> drops to 4000 kbps and records broken_at=8000)
         let d_relay = g.observe(12.0, Some(110.0), 12_000, 60, 60, true, false, t0);
         assert_eq!(d_relay.bitrate_kbps, Some(4_000));
-        assert!(d_relay.fec_parity_ratio >= 0.45);
+        assert!(d_relay.fec_parity_ratio >= 0.30);
 
         // Seamless Relay -> Direct P2P promotion fires!
         g.on_path_switched(false, true);

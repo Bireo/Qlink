@@ -311,26 +311,325 @@ struct IOSFloatingControlOrb: View {
     }
 }
 
-/// Fixed Mouse Buttons + Draggable Visual Scroll Slider matching Image 6 red boxes (Req 6):
-/// - Lower-right: Middle click circular button + visible draggable scroll thumb track (NO arrow buttons!)
-/// - Bottom-center: Left click circular button + Right click circular button
+/// Floating Mouse Controls (Left, Right, Middle, Scroll Track):
+/// - Supports configurable opacity (15%..100%)
+/// - Zero-conflict smart reposition: stationary single-finger long-press (>=0.55s, <6pt, no 2nd canvas finger) lifts & drags freely, persisted per orientation
+/// - Short tap (<0.45s) = click; 2nd finger active on canvas = immediate 0ms mouse_down drag-select
+/// - Scroll track vertical drag >=6pt = smooth scroll + haptic detents; stationary 0.55s = reposition
 struct IOSFloatingMouseOrbsView: View {
+    @ObservedObject var store: RemoteSessionStore
     var isLandscape: Bool = false
     let onButton: (_ button: UInt32, _ pressed: Bool) -> Void
     var onScroll: (_ dy: Int32) -> Void = { _ in }
 
-    @State private var leftDown = false
-    @State private var midDown = false
-    @State private var rightDown = false
+    var body: some View {
+        let opacity = max(0.15, min(1.0, store.mouseButtonsOpacity))
+        let _ = store.mouseControlPosVersion
+        GeometryReader { geo in
+            ZStack {
+                IOSFloatingMouseOrbButton(
+                    controlId: .middle,
+                    zone: .middle,
+                    btn: 3,
+                    size: 40,
+                    opacity: opacity,
+                    store: store,
+                    isLandscape: isLandscape,
+                    stageSize: geo.size,
+                    safeInsets: geo.safeAreaInsets,
+                    onButton: onButton
+                )
+
+                IOSFloatingMouseScrollTrack(
+                    opacity: opacity,
+                    store: store,
+                    isLandscape: isLandscape,
+                    stageSize: geo.size,
+                    safeInsets: geo.safeAreaInsets,
+                    onScroll: onScroll
+                )
+
+                IOSFloatingMouseOrbButton(
+                    controlId: .left,
+                    zone: .left,
+                    btn: 1,
+                    size: 40,
+                    opacity: opacity,
+                    store: store,
+                    isLandscape: isLandscape,
+                    stageSize: geo.size,
+                    safeInsets: geo.safeAreaInsets,
+                    onButton: onButton
+                )
+
+                IOSFloatingMouseOrbButton(
+                    controlId: .right,
+                    zone: .right,
+                    btn: 2,
+                    size: 40,
+                    opacity: opacity,
+                    store: store,
+                    isLandscape: isLandscape,
+                    stageSize: geo.size,
+                    safeInsets: geo.safeAreaInsets,
+                    onButton: onButton
+                )
+            }
+        }
+        .coordinateSpace(name: "mouseOrbsStage")
+    }
+}
+
+private struct IOSFloatingMouseOrbButton: View {
+    let controlId: IOSMouseControlId
+    let zone: UuMouseButtonIcon.Zone
+    let btn: UInt32
+    let size: CGFloat
+    let opacity: Double
+    @ObservedObject var store: RemoteSessionStore
+    let isLandscape: Bool
+    let stageSize: CGSize
+    let safeInsets: EdgeInsets
+    let onButton: (_ button: UInt32, _ pressed: Bool) -> Void
+
+    @GestureState private var gestureActive = false
+    @State private var isTouching = false
+    @State private var buttonSentDown = false
+    @State private var repositionMode = false
+    @State private var touchDownTs: CFTimeInterval = 0
+    @State private var maxMovePt: CGFloat = 0
+    @State private var startCenter: CGPoint = .zero
+    @State private var dragCenter: CGPoint = .zero
+    @State private var repositionTask: Task<Void, Never>? = nil
+
+    private var clampedRestingCenter: CGPoint {
+        let norm = store.mouseControlPosition(for: controlId, isLandscape: isLandscape)
+        return clampCenter(CGPoint(x: norm.x * stageSize.width, y: norm.y * stageSize.height))
+    }
+
+    private func clampCenter(_ raw: CGPoint) -> CGPoint {
+        let half = max(24, size * 0.5 + 4)
+        let minX = safeInsets.leading + half
+        let maxX = max(minX, stageSize.width - safeInsets.trailing - half)
+        let minY = safeInsets.top + half
+        let maxY = max(minY, stageSize.height - safeInsets.bottom - half)
+        return CGPoint(
+            x: min(maxX, max(minX, raw.x)),
+            y: min(maxY, max(minY, raw.y))
+        )
+    }
+
+    private func engageImmediateDown() {
+        repositionTask?.cancel()
+        repositionTask = nil
+        guard !buttonSentDown else { return }
+        buttonSentDown = true
+        store.triggerHapticClick()
+        onButton(btn, true)
+    }
+
+    var body: some View {
+        let activeCenter = repositionMode ? dragCenter : clampedRestingCenter
+        let visualPressed = isTouching && !repositionMode
+
+        ZStack {
+            Circle()
+                .fill(
+                    repositionMode
+                        ? RemotePalette.primaryBlue.opacity(0.32)
+                        : (visualPressed ? Color(white: 0.28).opacity(0.88) : Color(white: 0.14).opacity(0.78))
+                )
+                .overlay(
+                    Circle().strokeBorder(
+                        (repositionMode || visualPressed) ? RemotePalette.primaryBlue.opacity(0.92) : Color.white.opacity(0.14),
+                        lineWidth: repositionMode ? 1.6 : 0.9
+                    )
+                )
+            UuMouseButtonIcon(zone: zone, size: size * 0.52)
+        }
+        .frame(width: max(44, size), height: max(44, size))
+        .opacity(repositionMode ? 1.0 : opacity)
+        .scaleEffect(repositionMode ? 1.14 : (visualPressed ? 0.95 : 1.0))
+        .shadow(color: repositionMode ? RemotePalette.primaryBlue.opacity(0.42) : .clear, radius: 8, y: 2)
+        .contentShape(Circle())
+        .position(x: activeCenter.x, y: activeCenter.y)
+        .animation(.spring(response: 0.20, dampingFraction: 0.78), value: repositionMode)
+        .onChange(of: store.canvasExtraTouchActive) { active in
+            if active && isTouching && !repositionMode && !buttonSentDown {
+                engageImmediateDown()
+            }
+        }
+        .onChange(of: gestureActive) { active in
+            // System-cancelled gesture fallback: `.onEnded` never runs on iOS system interruption
+            if !active && isTouching {
+                repositionTask?.cancel()
+                repositionTask = nil
+                let wasDown = buttonSentDown
+                isTouching = false
+                repositionMode = false
+                buttonSentDown = false
+                maxMovePt = 0
+                if wasDown {
+                    onButton(btn, false)
+                }
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .named("mouseOrbsStage"))
+                .updating($gestureActive) { _, state, _ in
+                    state = true
+                }
+                .onChanged { val in
+                    if !isTouching {
+                        isTouching = true
+                        touchDownTs = CACurrentMediaTime()
+                        maxMovePt = 0
+                        startCenter = clampedRestingCenter
+                        dragCenter = startCenter
+                        repositionMode = false
+                        buttonSentDown = false
+                        repositionTask?.cancel()
+
+                        if store.canvasExtraTouchActive {
+                            engageImmediateDown()
+                        } else {
+                            repositionTask = Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 550_000_000)
+                                guard !Task.isCancelled,
+                                      isTouching,
+                                      !repositionMode,
+                                      !buttonSentDown,
+                                      !store.canvasExtraTouchActive,
+                                      maxMovePt < 6.0 else { return }
+                                repositionMode = true
+                                dragCenter = startCenter
+                                store.triggerHapticLock()
+                            }
+                        }
+                    }
+
+                    let dist = hypot(val.translation.width, val.translation.height)
+                    if dist > maxMovePt { maxMovePt = dist }
+
+                    if repositionMode {
+                        dragCenter = clampCenter(
+                            CGPoint(
+                                x: startCenter.x + val.translation.width,
+                                y: startCenter.y + val.translation.height
+                            )
+                        )
+                    } else if !buttonSentDown {
+                        if store.canvasExtraTouchActive {
+                            engageImmediateDown()
+                        } else if maxMovePt >= 6.0 {
+                            repositionTask?.cancel()
+                            repositionTask = nil
+                        }
+                    }
+                }
+                .onEnded { _ in
+                    repositionTask?.cancel()
+                    repositionTask = nil
+                    let wasRepositioning = repositionMode
+                    let wasDown = buttonSentDown
+                    let moved = maxMovePt
+                    let elapsed = CACurrentMediaTime() - touchDownTs
+                    isTouching = false
+                    repositionMode = false
+                    buttonSentDown = false
+                    maxMovePt = 0
+
+                    if wasRepositioning {
+                        let w = max(1, stageSize.width)
+                        let h = max(1, stageSize.height)
+                        store.setMouseControlPosition(
+                            CGPoint(x: dragCenter.x / w, y: dragCenter.y / h),
+                            for: controlId,
+                            isLandscape: isLandscape
+                        )
+                    } else if wasDown {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) {
+                            onButton(btn, false)
+                        }
+                    } else if elapsed < 0.45 && moved < 6.0 {
+                        store.triggerHapticClick()
+                        onButton(btn, true)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.018) {
+                            onButton(btn, false)
+                        }
+                    }
+                }
+        )
+        .onDisappear {
+            repositionTask?.cancel()
+            repositionTask = nil
+            if buttonSentDown {
+                buttonSentDown = false
+                onButton(btn, false)
+            }
+            isTouching = false
+            repositionMode = false
+        }
+    }
+}
+
+private struct IOSFloatingMouseScrollTrack: View {
+    let opacity: Double
+    @ObservedObject var store: RemoteSessionStore
+    let isLandscape: Bool
+    let stageSize: CGSize
+    let safeInsets: EdgeInsets
+    let onScroll: (_ dy: Int32) -> Void
+
+    @GestureState private var gestureActive = false
+    @State private var isTouching = false
+    @State private var scrollLocked = false
+    @State private var repositionMode = false
+    @State private var maxMovePt: CGFloat = 0
+    @State private var startCenter: CGPoint = .zero
+    @State private var dragCenter: CGPoint = .zero
+    @State private var repositionTask: Task<Void, Never>? = nil
+
     @State private var wheelThumbOffset: CGFloat = 0
     @State private var lastWheelEmitY: CGFloat = 0
+    @State private var lastWheelHapticTs: CFTimeInterval = 0
     @State private var edgeScrollTask: Task<Void, Never>? = nil
     @State private var edgeScrollDir: Int32 = 0
+
+    private let trackW: CGFloat = 28
+    private let trackH: CGFloat = 104
+    private let thumbH: CGFloat = 36
+
+    private var clampedRestingCenter: CGPoint {
+        let norm = store.mouseControlPosition(for: .scroll, isLandscape: isLandscape)
+        return clampCenter(CGPoint(x: norm.x * stageSize.width, y: norm.y * stageSize.height))
+    }
+
+    private func clampCenter(_ raw: CGPoint) -> CGPoint {
+        let halfW = trackW * 0.5 + 8
+        let halfH = trackH * 0.5 + 6
+        let minX = safeInsets.leading + halfW
+        let maxX = max(minX, stageSize.width - safeInsets.trailing - halfW)
+        let minY = safeInsets.top + halfH
+        let maxY = max(minY, stageSize.height - safeInsets.bottom - halfH)
+        return CGPoint(
+            x: min(maxX, max(minX, raw.x)),
+            y: min(maxY, max(minY, raw.y))
+        )
+    }
 
     private func stopEdgeScroll() {
         edgeScrollTask?.cancel()
         edgeScrollTask = nil
         edgeScrollDir = 0
+    }
+
+    private func emitScrollHapticIfReady() {
+        let now = CACurrentMediaTime()
+        if now - lastWheelHapticTs >= 0.055 {
+            lastWheelHapticTs = now
+            store.triggerHapticSelection()
+        }
     }
 
     private func updateEdgeScroll(dir: Int32) {
@@ -345,60 +644,28 @@ struct IOSFloatingMouseOrbsView: View {
             try? await Task.sleep(nanoseconds: 140_000_000)
             while !Task.isCancelled {
                 onScroll(dir * 90)
+                emitScrollHapticIfReady()
                 try? await Task.sleep(nanoseconds: 65_000_000)
             }
         }
     }
 
-    private func releaseAllIfHeld() {
-        stopEdgeScroll()
-        if leftDown { leftDown = false; onButton(1, false) }
-        if midDown { midDown = false; onButton(3, false) }
-        if rightDown { rightDown = false; onButton(2, false) }
-    }
-
     var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                // Lower-right group: Compact Middle button + Slim draggable scroll slider (inset safely from right edge)
-                HStack(spacing: 10) {
-                    mouseCircleButton(zone: .middle, btn: 3, size: 40, pressed: $midDown)
-                    scrollSliderTrack
-                }
-                .position(
-                    x: geo.size.width - max(66, geo.safeAreaInsets.trailing + 48),
-                    y: isLandscape ? geo.size.height * 0.56 : geo.size.height * 0.68
-                )
-
-                // Bottom-center group: Compact Left button + Right button
-                HStack(spacing: 42) {
-                    mouseCircleButton(zone: .left, btn: 1, size: 40, pressed: $leftDown)
-                    mouseCircleButton(zone: .right, btn: 2, size: 40, pressed: $rightDown)
-                }
-                .position(
-                    x: isLandscape ? geo.size.width * 0.62 : geo.size.width * 0.48,
-                    y: isLandscape ? geo.size.height - max(48, geo.safeAreaInsets.bottom + 30) : geo.size.height * 0.84
-                )
-            }
-        }
-        .onDisappear { releaseAllIfHeld() }
-    }
-
-    private var scrollSliderTrack: some View {
-        let trackH: CGFloat = 104
-        let thumbH: CGFloat = 36
         let maxTravel = (trackH - thumbH) * 0.5 - 3
+        let activeCenter = repositionMode ? dragCenter : clampedRestingCenter
 
-        return ZStack {
+        ZStack {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color(white: 0.14).opacity(0.80))
+                .fill(repositionMode ? RemotePalette.primaryBlue.opacity(0.28) : Color(white: 0.14).opacity(0.80))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.7)
+                        .strokeBorder(
+                            repositionMode ? RemotePalette.primaryBlue.opacity(0.92) : Color.white.opacity(0.14),
+                            lineWidth: repositionMode ? 1.6 : 0.7
+                        )
                 )
-                .frame(width: 28, height: trackH)
+                .frame(width: trackW, height: trackH)
 
-            // Visible movable thumb pill with subtle grip indicators
             VStack(spacing: 4) {
                 Image(systemName: "arrowtriangle.up.fill")
                     .font(.system(size: 5.5))
@@ -414,10 +681,79 @@ struct IOSFloatingMouseOrbsView: View {
             .background(Color(white: 0.86), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             .offset(y: wheelThumbOffset)
         }
+        .opacity(repositionMode ? 1.0 : opacity)
+        .scaleEffect(repositionMode ? 1.08 : 1.0)
+        .shadow(color: repositionMode ? RemotePalette.primaryBlue.opacity(0.42) : .clear, radius: 8, y: 2)
         .contentShape(Rectangle())
+        .position(x: activeCenter.x, y: activeCenter.y)
+        .animation(.spring(response: 0.20, dampingFraction: 0.78), value: repositionMode)
+        .onChange(of: gestureActive) { active in
+            if !active && isTouching {
+                repositionTask?.cancel()
+                repositionTask = nil
+                stopEdgeScroll()
+                isTouching = false
+                scrollLocked = false
+                repositionMode = false
+                maxMovePt = 0
+                lastWheelEmitY = 0
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.72)) {
+                    wheelThumbOffset = 0
+                }
+            }
+        }
         .gesture(
-            DragGesture(minimumDistance: 0)
+            DragGesture(minimumDistance: 0, coordinateSpace: .named("mouseOrbsStage"))
+                .updating($gestureActive) { _, state, _ in
+                    state = true
+                }
                 .onChanged { val in
+                    if !isTouching {
+                        isTouching = true
+                        scrollLocked = false
+                        repositionMode = false
+                        maxMovePt = 0
+                        lastWheelEmitY = 0
+                        startCenter = clampedRestingCenter
+                        dragCenter = startCenter
+                        repositionTask?.cancel()
+                        repositionTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 550_000_000)
+                            guard !Task.isCancelled,
+                                  isTouching,
+                                  !scrollLocked,
+                                  !repositionMode,
+                                  !store.canvasExtraTouchActive,
+                                  maxMovePt < 6.0 else { return }
+                            repositionMode = true
+                            dragCenter = startCenter
+                            store.triggerHapticLock()
+                        }
+                    }
+
+                    let dist = hypot(val.translation.width, val.translation.height)
+                    if dist > maxMovePt { maxMovePt = dist }
+
+                    if repositionMode {
+                        dragCenter = clampCenter(
+                            CGPoint(
+                                x: startCenter.x + val.translation.width,
+                                y: startCenter.y + val.translation.height
+                            )
+                        )
+                        return
+                    }
+
+                    if !scrollLocked && abs(val.translation.height) >= 6.0 {
+                        scrollLocked = true
+                        repositionTask?.cancel()
+                        repositionTask = nil
+                    } else if !scrollLocked && maxMovePt >= 6.0 {
+                        repositionTask?.cancel()
+                        repositionTask = nil
+                    }
+
+                    guard scrollLocked else { return }
                     let clamped = min(maxTravel, max(-maxTravel, val.translation.height))
                     wheelThumbOffset = clamped
                     let step: CGFloat = 8.0
@@ -425,6 +761,7 @@ struct IOSFloatingMouseOrbsView: View {
                     if abs(delta) >= step {
                         let ticks = Int32(delta / step)
                         onScroll(-ticks * 90)
+                        emitScrollHapticIfReady()
                         lastWheelEmitY += CGFloat(ticks) * step
                     }
                     if clamped >= maxTravel - 3 {
@@ -436,48 +773,38 @@ struct IOSFloatingMouseOrbsView: View {
                     }
                 }
                 .onEnded { _ in
+                    repositionTask?.cancel()
+                    repositionTask = nil
                     stopEdgeScroll()
+                    let wasRepositioning = repositionMode
+                    isTouching = false
+                    scrollLocked = false
+                    repositionMode = false
+                    maxMovePt = 0
                     lastWheelEmitY = 0
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.72)) {
-                        wheelThumbOffset = 0
-                    }
-                }
-        )
-    }
 
-    private func mouseCircleButton(zone: UuMouseButtonIcon.Zone, btn: UInt32, size: CGFloat, pressed: Binding<Bool>) -> some View {
-        ZStack {
-            Circle()
-                .fill(pressed.wrappedValue ? Color(white: 0.28).opacity(0.88) : Color(white: 0.14).opacity(0.76))
-                .overlay(
-                    Circle().strokeBorder(
-                        pressed.wrappedValue ? RemotePalette.primaryBlue.opacity(0.75) : Color.white.opacity(0.12),
-                        lineWidth: 0.9
-                    )
-                )
-            UuMouseButtonIcon(zone: zone, size: size * 0.52)
-        }
-        .frame(width: max(44, size), height: max(44, size))
-        .scaleEffect(pressed.wrappedValue ? 0.96 : 1.0)
-        .contentShape(Circle())
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    if !pressed.wrappedValue {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        pressed.wrappedValue = true
-                        onButton(btn, true)
-                    }
-                }
-                .onEnded { _ in
-                    if pressed.wrappedValue {
-                        pressed.wrappedValue = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) {
-                            onButton(btn, false)
+                    if wasRepositioning {
+                        let w = max(1, stageSize.width)
+                        let h = max(1, stageSize.height)
+                        store.setMouseControlPosition(
+                            CGPoint(x: dragCenter.x / w, y: dragCenter.y / h),
+                            for: .scroll,
+                            isLandscape: isLandscape
+                        )
+                    } else {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.72)) {
+                            wheelThumbOffset = 0
                         }
                     }
                 }
         )
+        .onDisappear {
+            repositionTask?.cancel()
+            repositionTask = nil
+            stopEdgeScroll()
+            isTouching = false
+            repositionMode = false
+        }
     }
 }
 
@@ -494,10 +821,15 @@ struct IOSOnboardingGuideOverlay: View {
                 VStack(spacing: 18) {
                     Text("鼠标模式手势操作").font(.system(size: 17, weight: .bold)).foregroundStyle(.white)
                     HStack(spacing: 22) {
-                        gestureBadge("hand.draw", "单指移动/双击拖拽")
-                        gestureBadge("hand.tap", "长按/双指点按右键")
-                        gestureBadge("arrow.up.and.down", "双指平滑滚轮")
+                        gestureBadge("hand.draw", "单指移动/轻点左键")
+                        gestureBadge("hand.tap", "双指轻点右键")
+                        gestureBadge("arrow.up.and.down", "双指滚轮/双击拖拽")
                     }
+                    Text("长按悬浮鼠标按键可自由拖动位置，搭配画布手指可即时框选")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(RemotePalette.textSecondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 28)
                     Button { withAnimation { step = 1 } } label: {
                         Text("下一步 (1/3)")
                             .font(.system(size: 13, weight: .semibold))
@@ -537,7 +869,7 @@ struct IOSOnboardingGuideOverlay: View {
                         .font(.system(size: 32))
                         .foregroundStyle(RemotePalette.primaryBlue)
                     Text("控制中心开启按键映射").font(.system(size: 17, weight: .bold)).foregroundStyle(.white)
-                    Text("内置办公效率轮盘与 FPS/ARPG 3D 视角方案，支持自由拖拽自定义按键、组合键与滚轮。")
+                    Text("内置办公与游戏预设方案，支持自由调整按键布局、透明度与组合键。")
                         .font(.system(size: 12.5))
                         .foregroundStyle(RemotePalette.textSecondary)
                         .multilineTextAlignment(.center)

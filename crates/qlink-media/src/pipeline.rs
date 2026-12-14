@@ -56,7 +56,7 @@ impl CaptureRateLimiter {
     pub fn new() -> Self {
         Self {
             last_emit: None,
-            vsync_slack: Duration::from_micros(1200),
+            vsync_slack: Duration::from_micros(1700),
         }
     }
 
@@ -64,7 +64,7 @@ impl CaptureRateLimiter {
         let Some(last) = self.last_emit else {
             return Duration::ZERO;
         };
-        let slack = self.vsync_slack.min(min_interval / 20);
+        let slack = self.vsync_slack.min(min_interval / 10);
         let effective = min_interval.saturating_sub(slack);
         let elapsed = now.saturating_duration_since(last);
         effective.saturating_sub(elapsed)

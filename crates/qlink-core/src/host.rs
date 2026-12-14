@@ -1356,11 +1356,11 @@ async fn accept_peer_session(
             RaceDone(WonPath),
         }
         let outcome = {
-            // Mirror Viewer's Relay-Assisted P2P & `assist_only` policy symmetrically so BOTH ends
-            // launch 0ms port prediction + 60ms Birthday-Attack multi-socket punching in lockstep
-            // and Host NEVER splits into dead `RelayBackup` when Hub disabled pure relay!
+            // Connection-time hole-punch assist (`!req.force_relay`) always runs in lockstep for fast
+            // 0ms port prediction + Birthday punching; persistent in-session BGP Assist is strictly gated
+            // on `req.relay_assist` below once P2P converges!
             let host_allow_pure_relay = !relay_grant.as_ref().is_some_and(|g| g.assist_only);
-            let host_p2p_assist = (req.relay_assist || !host_allow_pure_relay) && !req.force_relay;
+            let host_punch_assist = !req.force_relay;
             let effective_grace = if !host_allow_pure_relay && !req.force_relay {
                 p2p_grace.max(Duration::from_millis(6500))
             } else if req.relay_assist && !req.force_relay {
@@ -1377,7 +1377,7 @@ async fn accept_peer_session(
                 None,
                 relay_grant.as_ref(),
                 req.force_relay,
-                host_p2p_assist,
+                host_punch_assist,
                 host_allow_pure_relay,
                 effective_grace,
                 local_nat_hint,
@@ -1466,18 +1466,20 @@ async fn accept_peer_session(
                 // so if Viewer's direct QUIC stalls and hot-falls back to UDP Relay at 3.2s, Host
                 // is already registered and accepts the fallback handshake in 1 RTT!
                 if let Some(ref grant) = relay_grant {
-                    if let (Some(server_addr), Ok(token)) = (
-                        qlink_net::connector::resolve_relay_addr(&grant.relay_udp_addr).await,
-                        <[u8; 16]>::try_from(grant.session_token.as_slice()),
-                    ) {
-                        if mux_handle.relay_route().is_none() {
-                            mux_handle.set_relay_route(Some(qlink_net::mux::RelayRoute {
-                                server_addr,
-                                session_token: token,
-                                virtual_peer: RELAY_VIRTUAL_PEER_V4,
-                            }));
+                    if !grant.assist_only || req.relay_assist {
+                        if let (Some(server_addr), Ok(token)) = (
+                            qlink_net::connector::resolve_relay_addr(&grant.relay_udp_addr).await,
+                            <[u8; 16]>::try_from(grant.session_token.as_slice()),
+                        ) {
+                            if mux_handle.relay_route().is_none() {
+                                mux_handle.set_relay_route(Some(qlink_net::mux::RelayRoute {
+                                    server_addr,
+                                    session_token: token,
+                                    virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                                }));
+                            }
+                            let _ = mux_handle.register_with_relay(server_addr, token).await;
                         }
-                        let _ = mux_handle.register_with_relay(server_addr, token).await;
                     }
                 }
                 // Wait for Viewer QUIC handshake while keeping ws_relay / relay_route armed so asymmetric fallback converges!
@@ -1543,9 +1545,15 @@ async fn accept_peer_session(
         },
     };
     let assist_only_grant = relay_grant.as_ref().is_some_and(|g| g.assist_only);
+    let user_bgp_assist = req.relay_assist && !req.force_relay;
+    let need_session_relay =
+        won.route == RouteKind::RelayBackup || !assist_only_grant || user_bgp_assist;
     let armed_relay = if assist_only_grant {
-        if resolved_grant_relay.is_some() {
+        if user_bgp_assist && resolved_grant_relay.is_some() {
             mux_handle.set_relay_route(resolved_grant_relay.clone());
+        } else if won.route != RouteKind::RelayBackup {
+            // Pure relay OFF and user did not opt into BGP Assist: release relay route cleanly.
+            mux_handle.set_relay_route(None);
         }
         None
     } else {
@@ -1565,7 +1573,7 @@ async fn accept_peer_session(
     } else {
         PhysicalTarget::Direct(actual_remote)
     };
-    if won.route != RouteKind::LanDirect {
+    if won.route != RouteKind::LanDirect && need_session_relay {
         if let Some(ref r) = resolved_grant_relay {
             let reg_mux = mux_handle.clone();
             let srv = r.server_addr;
@@ -1577,14 +1585,14 @@ async fn accept_peer_session(
     }
     mux_handle.set_logical_peer_alias(actual_remote, initial_physical, armed_relay);
 
-    // Host stays dormant at 0 bps unless Viewer explicitly opts into BGP Assist and sends a hint.
+    // Host arms BGP Assist ONLY when the Viewer explicitly opted into persistent relay assist!
     let bgp_assist = BgpAssistChannel::from_quic_connection(
         &conn,
         &req.session_id,
         false,
         mux_handle.clone(),
         won.route == RouteKind::LanDirect,
-        true,
+        user_bgp_assist,
     );
 
     // Phase 2.1: Dedicated persistent OS Micro-Pacer thread + 120ms/320ms RetransmitRing + NACK preemption.
@@ -1601,28 +1609,33 @@ async fn accept_peer_session(
     // to cut 1440p shard count by ~18% without risking IPv6 1280B/PPPoE fragmentation).
     if won.route != RouteKind::RelayBackup
         && actual_remote != RELAY_VIRTUAL_PEER_V4
-        && conn.max_datagram_size().unwrap_or(0) >= 1280
+        && conn.max_datagram_size().unwrap_or(0) >= 1200
     {
         let mtu_slot = max_shard_payload.clone();
         let peer_ip_port = actual_remote;
         let is_lan_probe = won.route == RouteKind::LanDirect;
+        let max_dgram_payload = conn
+            .max_datagram_size()
+            .unwrap_or(1150)
+            .saturating_sub(28)
+            .max(MAX_SHARD_PAYLOAD);
         tokio::spawn(async move {
             let timeout = if is_lan_probe { Duration::from_millis(120) } else { Duration::from_millis(250) };
             let res = qlink_net::pmtu::probe_lan_pmtu(peer_ip_port, timeout).await;
             if res.df_verified {
-                // Keep safe MTU margin: <=1320B on verified LAN (avoids Wi-Fi/PPPoE edge drops)
-                // and <=1180B on WAN/5G/IPv6 P2P (avoids 1280B IPv6 / 5G GTP-U / NAT64 blackholes).
                 let safe_payload = if is_lan_probe {
-                    res.max_shard_payload.min(1320)
+                    res.max_shard_payload.min(1320).min(max_dgram_payload)
                 } else {
-                    res.max_shard_payload.min(1180)
+                    res.max_shard_payload.min(1180).min(max_dgram_payload)
                 };
-                mtu_slot.store(safe_payload, AtomicOrdering::Relaxed);
-                tracing::info!(
-                    is_lan = is_lan_probe,
-                    payload = safe_payload,
-                    "DF-PMTU verified; upgraded video shard payload"
-                );
+                if safe_payload > MAX_SHARD_PAYLOAD {
+                    mtu_slot.store(safe_payload, AtomicOrdering::Relaxed);
+                    tracing::info!(
+                        is_lan = is_lan_probe,
+                        payload = safe_payload,
+                        "DF-PMTU verified; upgraded video shard payload"
+                    );
+                }
             }
         });
     }

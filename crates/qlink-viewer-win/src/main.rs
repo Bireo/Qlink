@@ -1062,6 +1062,7 @@ async fn main() -> Result<()> {
                 hw_low_latency_decode: true,
             }),
             force_takeover: args.force_takeover && reconnect_attempts == 0,
+            cellular_network: false,
         }))
         .await;
     println!("============================================================");

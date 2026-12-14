@@ -32,8 +32,6 @@ enum class DrawerRoute(val allowsExpandedHeight: Boolean) {
     SCREEN_RESOLUTION(true),
     SCREEN_SCALE(false),
     PERIPHERALS(true),
-    PERIPH_GAMEPAD(false),
-    PERIPH_KEYBOARD(true),
     SECURITY(true),
     SECURITY_PRIVACY(true),
     TOOLS(true),
@@ -135,21 +133,6 @@ fun RemoteActionDrawerHost(
 
             DrawerRoute.PERIPHERALS -> PeripheralsSubPage(
                 controller = controller,
-                onPush = ::push,
-                onBack = ::pop,
-            )
-
-            DrawerRoute.PERIPH_GAMEPAD -> PeripheralInfoSubPage(
-                title = "手柄",
-                emptyLabel = if (controller.connectedGamepadCount > 0) "已连接 ${controller.connectedGamepadCount} 个手柄" else "没有可连接手柄",
-                detail = "关于手柄连接：最多支持 4 个 Xbox / 蓝牙手柄同时连接，由 Qlink ViGEmBus 虚拟手柄通道低延迟直通被控端。",
-                onBack = ::pop,
-            )
-
-            DrawerRoute.PERIPH_KEYBOARD -> PeripheralInfoSubPage(
-                title = "键盘",
-                emptyLabel = if (controller.connectedKeyboardName != "无") "已连接：${controller.connectedKeyboardName}" else "没有可连接键盘",
-                detail = "支持蓝牙 / USB-C 有线外接实体键盘，接入后自动直通标准物理键码与组合键。",
                 onBack = ::pop,
             )
 
@@ -167,7 +150,6 @@ fun RemoteActionDrawerHost(
 
             DrawerRoute.TOOLS -> ToolsSubPage(
                 controller = controller,
-                onEnterPip = onEnterPip,
                 onCloseDrawer = onCloseDrawer,
                 onBack = ::pop,
             )
@@ -394,6 +376,46 @@ private fun MainDrawerPage(
                             controller.persist()
                         },
                     )
+                    AnimatedVisibility(visible = controller.showMouseButtons) {
+                        Column {
+                            RemoteRowDivider()
+                            RemoteSliderCardRow(
+                                title = "按键透明度",
+                                value = controller.mouseButtonsOpacity,
+                                valueRange = 0.15f..1.0f,
+                                valueLabel = "${(controller.mouseButtonsOpacity * 100).toInt()}%",
+                                onValueChange = {
+                                    controller.mouseButtonsOpacity = it
+                                    controller.persist()
+                                },
+                            )
+                            RemoteRowDivider()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        controller.resetMouseButtonPositions()
+                                        controller.inlineToast = "已重置鼠标按键位置"
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "重置按键位置",
+                                    color = RemoteColors.TextPrimary,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = "恢复默认",
+                                    color = RemoteColors.PrimaryBlue,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
                     RemoteRowDivider()
                     RemoteSliderCardRow(
                         title = "指针移动速度",
@@ -408,7 +430,7 @@ private fun MainDrawerPage(
                 } else {
                     RemoteSwitchRow(
                         title = "平板触控模式",
-                        subtitle = "支持多点触控，建议玩原神、杀戮尖塔等游戏触屏操作时开启。",
+                        subtitle = "支持多点触屏直控",
                         checked = controller.tabletTouchMode,
                         onCheckedChange = {
                             controller.tabletTouchMode = it
@@ -417,7 +439,7 @@ private fun MainDrawerPage(
                     )
                     RemoteRowDivider()
                     RemoteSwitchRow(
-                        title = "虚拟鼠标",
+                        title = "显示虚拟光标",
                         checked = controller.virtualMouseInTouch,
                         onCheckedChange = {
                             controller.virtualMouseInTouch = it
@@ -426,13 +448,6 @@ private fun MainDrawerPage(
                     )
                 }
             }
-        } else {
-            Text(
-                "当前处于仅观看模式，已隐藏所有操控键位与输入功能；如需操作请关闭上方「仅观看」。",
-                color = RemoteColors.TextSecondary,
-                fontSize = 11.5.sp,
-                modifier = Modifier.padding(vertical = 2.dp),
-            )
         }
 
         // 4. Secondary Settings Entries
@@ -509,7 +524,7 @@ private fun KeymapOtherSettingsSubPage(controller: RemoteSessionController, onBa
         ) {
             RemoteSectionTitle("基础设置")
             RemoteCardGroup {
-                RemoteSliderCardRow("按键透明度", controller.keymapOpacity, 0.25f..1.0f, "${(controller.keymapOpacity * 100).toInt()}%") {
+                RemoteSliderCardRow("按键透明度", controller.keymapOpacity, 0.15f..1.0f, "${(controller.keymapOpacity * 100).toInt()}%") {
                     controller.keymapOpacity = it; controller.persist()
                 }
                 RemoteRowDivider()
@@ -525,7 +540,11 @@ private fun KeymapOtherSettingsSubPage(controller: RemoteSessionController, onBa
             }
             RemoteSectionTitle("操作反馈")
             RemoteCardGroup {
-                RemoteSwitchRow("点击按键时震动", controller.keyClickHaptic, { controller.keyClickHaptic = it; controller.persist() })
+                RemoteSwitchRow("点击按键时震动", controller.keyClickHaptic, {
+                    controller.keyClickHaptic = it
+                    RemoteHaptics.globalEnabled = it
+                    controller.persist()
+                })
                 RemoteRowDivider()
                 RemoteSwitchRow("模拟手柄震动反馈", controller.gamepadRumbleHaptic, { controller.gamepadRumbleHaptic = it; controller.persist() })
             }
@@ -592,30 +611,16 @@ private fun QualitySubPage(
             }
 
             Text(
-                text = "使用流量时，预估消耗：${controller.formattedEstimatedUsage}",
+                text = "预估流量：${controller.formattedEstimatedUsage}",
                 color = RemoteColors.TextSecondary,
                 fontSize = 12.sp,
                 modifier = Modifier.padding(start = 4.dp),
             )
 
-            RemoteSegmentedBar(
-                options = listOf("常规" to null, "真彩" to null),
-                selectedIndex = if (controller.trueColor444) 1 else 0,
-                onSelect = {
-                    controller.trueColor444 = (it == 1)
-                    controller.pushQualityToHost()
-                },
-            )
-
             RemoteCardGroup {
                 RemoteSwitchRow(
                     title = "使用中转改善网络",
-                    icon = Icons.Rounded.SwapHoriz,
-                    subtitle = if (controller.allowPureRelay) {
-                        "优先借助中转辅助 P2P 打洞降低延迟、提升帧率与画质；P2P 完全不可用时自动切换纯中转。仅本次远控生效，退出自动关闭。"
-                    } else {
-                        "优先借助中转辅助 P2P 打洞提速；中转服务维护中，暂不切换纯中转。仅本次远控生效，退出自动关闭。"
-                    },
+                    subtitle = if (controller.allowPureRelay) "弱网时借中转加速，仅本次连接生效" else "弱网时辅助打洞提速，仅本次连接生效",
                     checked = controller.forceRelayBoost,
                     onCheckedChange = {
                         controller.forceRelayBoost = it
@@ -687,8 +692,7 @@ private fun ScreenSubPage(
             RemoteCardGroup {
                 RemoteSwitchRow(
                     title = "快速切换屏幕",
-                    icon = Icons.Rounded.SwitchVideo,
-                    subtitle = "开启后可在【操作】顶部快捷栏快速切换下一个屏幕。",
+                    subtitle = "在顶部快捷栏显示切屏按钮",
                     checked = controller.quickSwitchScreenInTopBar,
                     onCheckedChange = {
                         controller.quickSwitchScreenInTopBar = it
@@ -699,8 +703,7 @@ private fun ScreenSubPage(
             RemoteCardGroup {
                 RemoteSwitchRow(
                     title = "自适应防遮挡",
-                    icon = Icons.Rounded.StayCurrentLandscape,
-                    subtitle = "开启后，底部露出显示屏分辨率的画面将会避开摄像头等遮挡区域。",
+                    subtitle = "画面自动避开摄像头与挖孔区域",
                     checked = controller.adaptiveNotchAvoidance,
                     onCheckedChange = {
                         controller.adaptiveNotchAvoidance = it
@@ -826,7 +829,6 @@ private fun ScreenScaleSubPage(controller: RemoteSessionController, onBack: () -
 @Composable
 private fun PeripheralsSubPage(
     controller: RemoteSessionController,
-    onPush: (DrawerRoute) -> Unit,
     onBack: () -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
@@ -836,23 +838,25 @@ private fun PeripheralsSubPage(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             RemoteCardGroup {
-                RemoteNavRow("手柄", icon = Icons.Rounded.SportsEsports, valueText = if (controller.connectedGamepadCount > 0) "${controller.connectedGamepadCount}个" else "无") {
-                    onPush(DrawerRoute.PERIPH_GAMEPAD)
-                }
+                PeripheralStatusRow(
+                    label = "手柄",
+                    status = if (controller.connectedGamepadCount > 0) "已连接 ${controller.connectedGamepadCount} 个" else "未连接",
+                )
                 RemoteRowDivider()
-                RemoteNavRow("键盘", icon = Icons.Rounded.Keyboard, valueText = controller.connectedKeyboardName) {
-                    onPush(DrawerRoute.PERIPH_KEYBOARD)
-                }
+                PeripheralStatusRow(
+                    label = "外接键盘",
+                    status = if (controller.connectedKeyboardName != "无") controller.connectedKeyboardName else "未连接",
+                )
                 RemoteRowDivider()
-                RemoteNavRow("鼠标", icon = Icons.Rounded.Mouse, valueText = controller.connectedMouseName) {
-                    controller.inlineToast = "接入蓝牙/OTG 鼠标后自动透传原生指针"
-                }
+                PeripheralStatusRow(
+                    label = "外接鼠标",
+                    status = if (controller.connectedMouseName != "无") controller.connectedMouseName else "未连接",
+                )
             }
             RemoteCardGroup {
                 RemoteSwitchRow(
                     title = "实时麦克风传声",
-                    icon = Icons.Rounded.Mic,
-                    subtitle = "将手机麦克风 48kHz 音频加密实时传输至被控电脑播放。",
+                    subtitle = "将手机声音实时传至被控电脑",
                     checked = controller.micActive,
                     onCheckedChange = {
                         controller.micActive = it
@@ -860,8 +864,7 @@ private fun PeripheralsSubPage(
                 )
                 RemoteRowDivider()
                 RemoteSwitchRow(
-                    title = "在顶部快捷栏显示麦克风",
-                    icon = Icons.Rounded.MicNone,
+                    title = "快捷栏显示麦克风",
                     checked = controller.micQuickBarVisible,
                     onCheckedChange = {
                         controller.micQuickBarVisible = it
@@ -874,23 +877,16 @@ private fun PeripheralsSubPage(
 }
 
 @Composable
-private fun PeripheralInfoSubPage(title: String, emptyLabel: String, detail: String, onBack: () -> Unit) {
-    Column(modifier = Modifier.fillMaxSize()) {
-        RemoteDrawerHeader(title, onBack)
-        Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            RemoteCardGroup {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(20.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(Icons.Rounded.Info, contentDescription = null, tint = RemoteColors.TextSecondary, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(emptyLabel, color = RemoteColors.TextSecondary, fontSize = 13.5.sp)
-                }
-            }
-            Text(detail, color = RemoteColors.TextSecondary, fontSize = 12.sp, lineHeight = 17.sp)
-        }
+private fun PeripheralStatusRow(label: String, status: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 13.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, color = RemoteColors.TextPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
+        Text(status, color = RemoteColors.TextSecondary, fontSize = 13.sp)
     }
 }
 
@@ -910,8 +906,7 @@ private fun SecuritySubPage(
             RemoteCardGroup {
                 RemoteSwitchRow(
                     title = "自动解锁被控端",
-                    icon = Icons.Rounded.LockOpen,
-                    subtitle = "输入 Windows 开机密码可快速解锁。Qlink 仅在本地保存锁屏密码，绝不上传至云端。",
+                    subtitle = "仅保存在本地，不上传服务器",
                     actionLinkText = if (controller.autoUnlockPassword.isEmpty()) "设置密码" else "修改密码 / 立即解锁",
                     onActionLinkClick = onOpenAutoUnlockDialog,
                     checked = controller.autoUnlockEnabled,
@@ -928,8 +923,7 @@ private fun SecuritySubPage(
             }
             RemoteCardGroup {
                 RemoteSwitchRow(
-                    title = "远控结束后，被控端锁屏",
-                    icon = Icons.Rounded.Lock,
+                    title = "远控结束后锁屏",
                     checked = controller.lockOnDisconnect,
                     onCheckedChange = { controller.applyLockOnDisconnect(it) },
                 )
@@ -938,8 +932,7 @@ private fun SecuritySubPage(
             RemoteCardGroup {
                 RemoteSwitchRow(
                     title = "被控端静音运行",
-                    icon = Icons.Rounded.VolumeOff,
-                    subtitle = if (controller.hostMuted) "被控端已静音。关闭后恢复被控端声音设置。" else "开启后被控电脑物理扬声器自动静音，手机端仍可正常听声。",
+                    subtitle = if (controller.hostMuted) "已静音，关闭后恢复" else "电脑扬声器静音，手机仍可听声",
                     checked = controller.hostMuted,
                     onCheckedChange = { controller.applyHostMute(it) },
                 )
@@ -947,7 +940,7 @@ private fun SecuritySubPage(
                     Column(modifier = Modifier.background(RemoteColors.CardSurfaceAlt)) {
                         RemoteRowDivider()
                         RemoteSwitchRow(
-                            title = "远程结束后，恢复被控端声音设置",
+                            title = "退出后恢复电脑声音",
                             checked = controller.restoreHostSoundOnExit,
                             onCheckedChange = { controller.applyRestoreMuteOnExit(it) },
                         )
@@ -957,15 +950,13 @@ private fun SecuritySubPage(
             RemoteCardGroup {
                 RemoteNavRow(
                     title = "被控端防窥模式",
-                    icon = Icons.Rounded.VisibilityOff,
                     valueText = controller.privacyMode.label,
                 ) { onPushPrivacy() }
             }
             RemoteCardGroup {
                 RemoteSwitchRow(
                     title = "同步剪贴板",
-                    icon = Icons.Rounded.ContentCopy,
-                    subtitle = "开启后可与被控端通过 E2EE 通道互相复制粘贴文本。",
+                    subtitle = "与被控电脑互通复制粘贴",
                     checked = controller.clipboardSyncEnabled,
                     onCheckedChange = {
                         controller.clipboardSyncEnabled = it
@@ -1091,7 +1082,6 @@ private fun SecurityPrivacySubPage(controller: RemoteSessionController, onBack: 
 @Composable
 private fun ToolsSubPage(
     controller: RemoteSessionController,
-    onEnterPip: () -> Unit,
     onCloseDrawer: () -> Unit,
     onBack: () -> Unit,
 ) {
@@ -1107,31 +1097,19 @@ private fun ToolsSubPage(
                     controller.showFileTransferModal = true
                 }
                 RemoteRowDivider()
-                RemoteSwitchRow(
-                    title = "小窗模式",
-                    icon = Icons.Rounded.PictureInPictureAlt,
-                    checked = controller.isPipMode,
-                    onCheckedChange = {
-                        onCloseDrawer()
-                        onEnterPip()
-                    },
-                )
-            }
-            RemoteSectionTitle("Qlink 原生效率套件 (QUIC 多流直通)")
-            RemoteCardGroup {
                 RemoteNavRow(
-                    title = "远程终端 (ConPTY)",
+                    title = "远程终端",
                     icon = Icons.Rounded.Terminal,
-                    subtitle = "复用当前加密隧道直连被控端持久化 PowerShell/CMD 终端",
+                    subtitle = "直连电脑命令行",
                 ) {
                     onCloseDrawer()
                     controller.showTerminalModal = true
                 }
                 RemoteRowDivider()
                 RemoteNavRow(
-                    title = "端口映射 / 内网穿透",
+                    title = "端口映射",
                     icon = Icons.Rounded.Lan,
-                    subtitle = if (controller.portForwards.isEmpty()) "将电脑内网服务安全映射到手机本地端口" else "运行中 ${controller.portForwards.size} 条加密隧道",
+                    subtitle = if (controller.portForwards.isEmpty()) "映射电脑端口到手机本地" else "运行中 ${controller.portForwards.size} 条",
                 ) {
                     onCloseDrawer()
                     controller.showPortForwardModal = true
@@ -1140,14 +1118,13 @@ private fun ToolsSubPage(
             RemoteSectionTitle("被控电脑快捷打开")
             RemoteCardGroup {
                 val apps = listOf(
-                    Triple("资源管理器", Icons.Rounded.Folder, "explorer.exe"),
-                    Triple("记事本", Icons.Rounded.Description, "notepad.exe"),
-                    Triple("计算器", Icons.Rounded.Calculate, "calc.exe"),
-                    Triple("任务管理器", Icons.Rounded.DeveloperBoard, "taskmgr.exe"),
-                    Triple("系统设置", Icons.Rounded.Settings, "ms-settings:"),
+                    "资源管理器" to "explorer.exe",
+                    "记事本" to "notepad.exe",
+                    "计算器" to "calc.exe",
+                    "系统设置" to "ms-settings:",
                 )
-                apps.forEachIndexed { idx, (label, icon, cmd) ->
-                    RemoteNavRow(label, icon = icon) {
+                apps.forEachIndexed { idx, (label, cmd) ->
+                    RemoteNavRow(label) {
                         controller.nativeClient.sendHostCommand(io.qlink.viewer.QlinkNative.HOST_ACTION_LAUNCH_APP, true, cmd)
                         controller.inlineToast = "已在电脑启动 $label"
                     }
@@ -1174,20 +1151,17 @@ private fun MoreSubPage(
             RemoteCardGroup {
                 RemoteNavRow(
                     title = "网络状态",
-                    icon = Icons.Rounded.Language,
                     valueText = "${controller.telemetry.rttMs.toInt()} ms",
                 ) { onPush(DrawerRoute.MORE_NETWORK) }
                 RemoteRowDivider()
                 RemoteNavRow(
                     title = "自动隐藏工具栏",
-                    icon = Icons.Rounded.TouchApp,
                     valueText = controller.autoHideToolbar.label,
                 ) { onPush(DrawerRoute.MORE_AUTOHIDE) }
                 RemoteRowDivider()
                 RemoteSwitchRow(
                     title = "智能鼠标",
-                    icon = Icons.Rounded.Mouse,
-                    subtitle = "自适应软件使用场景，部分老游戏出现漂移时可关闭此功能。",
+                    subtitle = "光标漂移时可关闭",
                     checked = controller.smartMouseEnabled,
                     onCheckedChange = {
                         controller.smartMouseEnabled = it
@@ -1195,7 +1169,7 @@ private fun MoreSubPage(
                     },
                 )
                 RemoteRowDivider()
-                RemoteNavRow("操控指南", icon = Icons.Rounded.MenuBook) {
+                RemoteNavRow("操控指南") {
                     onCloseDrawer()
                     controller.guideStep = 0
                     controller.showGuideOverlay = true
@@ -1230,7 +1204,7 @@ private fun NetworkStatusSubPage(controller: RemoteSessionController, onBack: ()
                     NetKv("加密通道", t.routeName)
                     NetKv("被控端 IP", t.hostIp)
                     NetKv("控制端 IP", t.clientIp)
-                    NetKv("客户端版本", "Android v1.1.2")
+                    NetKv("客户端版本", "Android v${io.qlink.viewer.BuildConfig.VERSION_NAME}")
                     NetKv("客户端系统", "Android ${android.os.Build.VERSION.RELEASE}")
                     RemoteRowDivider()
                     NetKv("编解码器", "硬编/硬解")
@@ -1241,7 +1215,6 @@ private fun NetworkStatusSubPage(controller: RemoteSessionController, onBack: ()
             RemoteCardGroup {
                 RemoteSwitchRow(
                     title = "桌面显示网络状态",
-                    icon = Icons.Rounded.MonitorHeart,
                     checked = controller.showDesktopNetworkHud,
                     onCheckedChange = {
                         controller.showDesktopNetworkHud = it

@@ -1443,6 +1443,40 @@ impl AccountStore {
         trimmed.to_string()
     }
 
+    /// Updates `last_seen_ms` and optional hardware profile for an owned device (mobile presence heartbeat).
+    pub fn heartbeat_device(
+        &self,
+        account_id: &str,
+        raw_device_id: &str,
+        hardware: Option<serde_json::Value>,
+    ) -> Result<(String, String)> {
+        let device_id = self.resolve_device_id(raw_device_id);
+        let now = now_ms();
+        let mut hardware_changed = false;
+        let os_name = {
+            let mut guard = self.state.write().unwrap();
+            let d = guard
+                .devices
+                .get_mut(&device_id)
+                .ok_or_else(|| anyhow!("设备不存在或已移除"))?;
+            if d.owner_account_id != account_id {
+                return Err(anyhow!("无权更新该设备状态"));
+            }
+            d.last_seen_ms = now;
+            if let Some(hw) = hardware {
+                if d.hardware.as_ref() != Some(&hw) {
+                    d.hardware = Some(hw);
+                    hardware_changed = true;
+                }
+            }
+            d.os_name.clone()
+        };
+        if hardware_changed {
+            self.flush_if_needed()?;
+        }
+        Ok((device_id, os_name))
+    }
+
     pub fn update_device(
         &self,
         account_id: &str,

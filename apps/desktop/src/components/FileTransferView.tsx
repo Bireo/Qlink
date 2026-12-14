@@ -440,7 +440,7 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
           {activeDevice && (
             <span className={`status-badge ${activeDevice.online ? "online" : ""}`}>
               <AnimatedPulseDot online={activeDevice.online} size={6} />
-              {activeDevice.online ? "QUIC 加密直连" : "目标离线"}
+              {activeDevice.online ? "在线" : "目标离线"}
             </span>
           )}
         </div>
@@ -499,8 +499,8 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
           <Upload size={14} color={dropHover ? "var(--accent)" : "var(--text-tertiary)"} />
           <span>
             {dropHover
-              ? `松手立即发送至「${activeDevice?.alias || activeDevice?.hostname || "远端设备"}」`
-              : "支持直接将本机文件拖入窗口上传至当前远端目录"}
+              ? `松手上传至「${activeDevice?.alias || activeDevice?.hostname || "远端设备"}」`
+              : "拖拽文件到此即可上传"}
           </span>
         </div>
       </div>
@@ -721,7 +721,7 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
             ) : remoteLoading ? (
               <div className="ft-pane-state">
                 <ArcSpinnerSvg size={18} color="var(--accent)" />
-                <span>正在通过 QUIC 读取远端目录...</span>
+                <span>正在读取远端目录...</span>
               </div>
             ) : remoteError ? (
               <div className="ft-pane-state">

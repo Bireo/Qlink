@@ -296,6 +296,7 @@ pub struct QlinkClient {
     active: Mutex<Option<ActiveSession>>,
     assist_code: Arc<Mutex<Option<String>>>,
     allow_pure_relay: Arc<std::sync::atomic::AtomicBool>,
+    cellular_network: Arc<std::sync::atomic::AtomicBool>,
     force_takeover: Arc<std::sync::atomic::AtomicBool>,
     sender_name: Arc<Mutex<String>>,
     video_caps: Arc<Mutex<MobileVideoCaps>>,
@@ -461,6 +462,7 @@ pub unsafe extern "C" fn qlink_client_create(identity_path_utf8: *const c_char) 
         active: Mutex::new(None),
         assist_code: Arc::new(Mutex::new(None)),
         allow_pure_relay: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        cellular_network: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         force_takeover: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         sender_name: Arc::new(Mutex::new(
             if cfg!(target_os = "ios") {
@@ -507,6 +509,21 @@ pub unsafe extern "C" fn qlink_client_set_allow_pure_relay(client: *mut QlinkCli
     client
         .allow_pure_relay
         .store(allow, std::sync::atomic::Ordering::Release);
+}
+
+/// Reports whether the device is currently on a 4G/5G cellular network so Host uses real cellular tuning.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_set_cellular_network(
+    client: *mut QlinkClient,
+    is_cellular: bool,
+) {
+    if client.is_null() {
+        return;
+    }
+    let client = &*client;
+    client
+        .cellular_network
+        .store(is_cellular, std::sync::atomic::Ordering::Release);
 }
 
 /// Arms a one-shot same-account takeover flag sent in the next `Hello` handshake.
@@ -769,6 +786,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
     let allow_pure_relay = client
         .allow_pure_relay
         .load(std::sync::atomic::Ordering::Acquire);
+    let task_cellular = client.cellular_network.clone();
     let task_force_takeover = client.force_takeover.clone();
     let task_sender_name = client.sender_name.clone();
     let task_pending_ch = pending_challenge.clone();
@@ -791,13 +809,13 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 break;
             }
             if reconnect_attempts == 0 {
-                emit_state(&task_cb, QLINK_STATE_CONNECTING, "", "正在连接服务器...");
+                emit_state(&task_cb, QLINK_STATE_CONNECTING, "", "连接信令服务...");
             } else {
                 emit_state(
                     &task_cb,
                     QLINK_STATE_CONNECTING,
                     "",
-                    &format!("网络波动，正在自动重连 ({reconnect_attempts}/2)..."),
+                    &format!("网络波动，自动重连 ({reconnect_attempts}/2)..."),
                 );
             }
 
@@ -821,9 +839,23 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 }
             };
             // User's explicit "中转优化辅助" toggle controls persistent `0x06` BGP Assist only;
-            // silent fast connect warm-start on hard NAT runs automatically inside ViewerSession.
+            // connection-time hole-punch assist runs automatically and releases once P2P wins.
             let effective_relay_assist = relay_assist && !force_relay;
-            let session = ViewerSession::connect_with_policy(
+            let stage_cb_live = task_cb.clone();
+            let stage_attempt = reconnect_attempts;
+            let stage_cb: qlink_core::viewer::StageCallback = Arc::new(move |stage: &'static str| {
+                if stage_attempt == 0 {
+                    emit_state(&stage_cb_live, QLINK_STATE_CONNECTING, "", stage);
+                } else {
+                    emit_state(
+                        &stage_cb_live,
+                        QLINK_STATE_CONNECTING,
+                        "",
+                        &format!("重连({stage_attempt}/2) · {stage}"),
+                    );
+                }
+            });
+            let session = ViewerSession::connect_with_policy_and_stage(
                 &identity,
                 ViewerConnectOptions {
                     hub_ws_url: hub_ws_url.clone(),
@@ -834,6 +866,8 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 },
                 effective_relay_assist,
                 allow_pure_relay,
+                false,
+                Some(stage_cb),
             )
             .await;
 
@@ -931,6 +965,8 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     .unwrap_or_default();
                 let takeover_now =
                     task_force_takeover.swap(false, std::sync::atomic::Ordering::AcqRel);
+                let cellular_now =
+                    task_cellular.load(std::sync::atomic::Ordering::Acquire);
                 let sender_name_now = task_sender_name
                     .lock()
                     .ok()
@@ -978,6 +1014,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 hw_low_latency_decode: true,
                             }),
                             force_takeover: takeover_now,
+                            cellular_network: cellular_now,
                         }))
                         .await;
                 });

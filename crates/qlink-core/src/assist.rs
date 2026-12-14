@@ -204,7 +204,7 @@ impl BgpAssistChannel {
         }
         let rtt_spike = g.min_rtt_ms > 0.5 && rtt_ms >= 35.0 && (rtt_ms - g.min_rtt_ms) >= 25.0;
         let degraded = transport_loss_pct >= 2.0 || rtt_spike;
-        let clean = transport_loss_pct < 0.5 && (g.min_rtt_ms == 0.0 || (rtt_ms - g.min_rtt_ms) <= 15.0);
+        let clean = transport_loss_pct < 1.5 && (g.min_rtt_ms == 0.0 || (rtt_ms - g.min_rtt_ms) <= 20.0);
         let forced = g.force_until.is_some_and(|dl| now < dl);
         let peer_req = g.peer_requested_until.is_some_and(|dl| now < dl);
 
@@ -222,8 +222,8 @@ impl BgpAssistChannel {
         let prev = self.active.load(Ordering::Relaxed);
         let next = if forced || peer_req || g.bad_streak >= 2 {
             true
-        } else if prev && g.clean_streak >= 50 {
-            // 50 x 200ms = 10s continuous clean P2P -> sleep back to 0 bps
+        } else if prev && g.clean_streak >= 20 {
+            // 20 x 200ms = 4s continuous clean P2P -> sleep back to 0 bps promptly
             false
         } else {
             prev
@@ -436,11 +436,22 @@ mod tests {
         assert_eq!(ch.update_telemetry(3.5, 40.0), None);
         // Second consecutive loss tick activates
         assert_eq!(ch.update_telemetry(3.0, 42.0), Some(true));
-        // 49 clean ticks keep it warm (hysteresis)
-        for _ in 0..49 {
+        // 19 clean ticks keep it warm (hysteresis)
+        for _ in 0..19 {
             assert_eq!(ch.update_telemetry(0.0, 40.0), None);
         }
-        // 50th clean tick (10s) puts it back to sleep (0 bps)
+        // 20th clean tick (4s) puts it back to sleep (0 bps)
         assert_eq!(ch.update_telemetry(0.0, 40.0), Some(false));
+    }
+
+    #[tokio::test]
+    async fn opt_out_never_activates_bgp_assist() {
+        let (_ms, mux, _ch) = bind_mux_socket(0).unwrap();
+        let ch = BgpAssistChannel::from_master_key([0x22u8; 32], true, mux, false, false);
+        assert_eq!(ch.update_telemetry(10.0, 180.0), None);
+        assert_eq!(ch.update_telemetry(10.0, 220.0), None);
+        ch.force_activate_for(Duration::from_secs(5));
+        ch.apply_peer_state_hint(true);
+        assert!(!ch.is_active(), "BGP Assist MUST stay inactive when user did not opt in");
     }
 }

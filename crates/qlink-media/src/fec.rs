@@ -27,20 +27,17 @@ const KEYFRAME_EXPIRE: Duration = Duration::from_millis(320);
 /// Small reorder grace window so Wi-Fi/5G UDP reordering between consecutive P-frames
 /// never triggers false frame drops or spurious IDR storms, while bounding tail-loss stalls.
 const REORDER_GRACE: Duration = Duration::from_millis(24);
-/// Maximum number of completed newer P-frames held behind a stalled P-frame before fast-fail.
-/// Max deferred P-frames held behind an in-flight older P-frame (14 frames covers ~230ms @ 60fps
-/// or ~100ms @ 144fps so brief WAN/Wi-Fi NACK rescues never flush into false 1-2 FPS IDR storms!).
+/// Max deferred P-frames held behind an in-flight older P-frame on low-RTT/high-FPS links
+/// (14 frames = ~116ms @ 120fps); tightened to 6 frames on high-RTT (>=75ms) 5G links to cap jitter.
 const MAX_DEFERRED_P_FRAMES: usize = 14;
+const MAX_DEFERRED_P_FRAMES_HIGH_RTT: usize = 6;
 /// Maximum number of completed newer P-frames preserved behind an in-flight recovering keyframe
 /// (covers a full 150-200ms WAN/5G NACK RTT at 60fps without evicting `KF + 1` and breaking the GOP).
 const MAX_DEFERRED_BEHIND_KEYFRAME: usize = 20;
 /// RTT threshold above which P-frame NACK is suppressed (only IDR keyframe NACK allowed).
-/// Raised to 85ms so typical 60-80ms IPv6/5G P2P links recover 1-2 lost P-frame shards via
-/// selective NACK instead of breaking the reference chain and triggering 250KB IDR storms.
-/// 4G/LTE & P2P P-frame NACK RTT ceiling (`140ms`): lets 4G links (60-135ms RTT, especially with
-/// `0x06` BGP Assist NACK delivery) rescue single-shard drops in 1 RTT instead of triggering IDR storms,
-/// while still suppressing >=150ms overseas/satellite P-frame NACKs.
-pub const PFRAME_NACK_MAX_RTT_MS: f64 = 140.0;
+/// Capped at 75ms: on high-RTT 5G/cross-carrier links (>=75ms), waiting 1.45*RTT+15ms for a P-frame
+/// NACK adds 130-190ms tail stalls; rely on 0-RTT RS-FEC recovery instead.
+pub const PFRAME_NACK_MAX_RTT_MS: f64 = 75.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct FrameMeta {
@@ -615,6 +612,11 @@ impl FecDecoder {
                 }
 
                 // Check older pending P-frames: evict only those past effective reorder_grace (or if deferred queue is full).
+                let deferred_cap = if self.rtt_ms >= PFRAME_NACK_MAX_RTT_MS {
+                    MAX_DEFERRED_P_FRAMES_HIGH_RTT
+                } else {
+                    MAX_DEFERRED_P_FRAMES
+                };
                 let evictable_p: Vec<u32> = self
                     .pending
                     .iter()
@@ -623,7 +625,7 @@ impl FecDecoder {
                         id < frame.frame_id
                             && !a.meta.is_keyframe()
                             && (now.saturating_duration_since(a.created_at) >= eff_grace
-                                || self.deferred_p_frames.len() >= MAX_DEFERRED_P_FRAMES)
+                                || self.deferred_p_frames.len() >= deferred_cap)
                     })
                     .map(|(&id, _)| id)
                     .collect();
@@ -641,7 +643,7 @@ impl FecDecoder {
                 // defer briefly within REORDER_GRACE before declaring chain broken.
                 let still_older = self.pending.keys().any(|&id| id < frame.frame_id);
                 if still_older || !self.is_contiguous_next(frame.frame_id) {
-                    self.push_deferred(frame, now, MAX_DEFERRED_P_FRAMES);
+                    self.push_deferred(frame, now, deferred_cap);
                 } else {
                     self.last_completed_frame = Some(frame.frame_id);
                     out.completed.push(frame);

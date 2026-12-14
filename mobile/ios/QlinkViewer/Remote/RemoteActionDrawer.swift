@@ -11,8 +11,6 @@ enum IOSDrawerRoute: Equatable {
     case screenResolution
     case screenScale
     case peripherals
-    case periphGamepad
-    case periphKeyboard
     case security
     case securityPrivacy
     case tools
@@ -27,8 +25,8 @@ enum IOSDrawerRoute: Equatable {
         switch self {
         case .main, .quality, .keymapProfiles, .keymapOther, .more, .moreNetwork, .securityPrivacy:
             return true
-        case .screen, .screenResolution, .screenScale, .peripherals, .periphGamepad,
-             .periphKeyboard, .security, .tools, .moreAutoHide, .systemActions:
+        case .screen, .screenResolution, .screenScale, .peripherals,
+             .security, .tools, .moreAutoHide, .systemActions:
             return false
         }
     }
@@ -104,18 +102,6 @@ struct IOSRemoteActionDrawerHost: View {
                 screenScalePage
             case .peripherals:
                 peripheralsPage
-            case .periphGamepad:
-                peripheralDetailPage(
-                    title: "手柄",
-                    empty: store.connectedGamepadCount > 0 ? "已连接 \(store.connectedGamepadCount) 个手柄" : "没有可连接手柄",
-                    desc: "关于手柄连接：最多支持 4 个 Xbox / PlayStation / MFi 蓝牙手柄同时连接，由 Qlink ViGEmBus 低延迟直通电脑。"
-                )
-            case .periphKeyboard:
-                peripheralDetailPage(
-                    title: "键盘",
-                    empty: store.connectedKeyboardName == "无" ? "没有可连接键盘" : "已连接：\(store.connectedKeyboardName)",
-                    desc: "支持蓝牙 / 有线连接键盘，兼容全平台的键盘需切换至 iOS 模式即可直通完整物理键码。"
-                )
             case .security:
                 securityPage
             case .securityPrivacy:
@@ -243,7 +229,11 @@ struct IOSRemoteActionDrawerHost: View {
                         }
                         RemoteQuickTileButton(icon: "pip", label: "小窗模式", active: store.isPipMode) {
                             onCloseDrawer()
-                            onEnterPip()
+                            if store.isPipMode {
+                                onExitPip()
+                            } else {
+                                onEnterPip()
+                            }
                         }
                         if !store.viewOnly {
                             RemoteQuickTileButton(icon: "arrow.up.left.and.arrow.down.right", label: "全屏窗口", active: store.fullscreenWindowGuideActive) {
@@ -313,6 +303,35 @@ struct IOSRemoteActionDrawerHost: View {
 
                         if store.inputMode == .mousePointer {
                             RemoteSwitchRowView(title: "显示鼠标按键", isOn: $store.showMouseButtons) { _ in store.persist() }
+                            if store.showMouseButtons {
+                                RemoteRowDividerView()
+                                RemoteSliderRowView(
+                                    title: "按键透明度",
+                                    value: $store.mouseButtonsOpacity,
+                                    range: 0.15...1.0,
+                                    valueLabel: "\(Int(round(store.mouseButtonsOpacity * 100)))%"
+                                ) { store.persist() }
+                                RemoteRowDividerView()
+                                Button {
+                                    store.resetMouseButtonPositions()
+                                    store.triggerHapticSelection()
+                                    store.showTransientToast("已重置鼠标按键位置")
+                                } label: {
+                                    HStack {
+                                        Text("重置按键位置")
+                                            .font(.system(size: 12.5, weight: .medium))
+                                            .foregroundStyle(RemotePalette.primaryBlue)
+                                        Spacer()
+                                        Image(systemName: "arrow.counterclockwise")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(RemotePalette.primaryBlue)
+                                    }
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 8.5)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
                             RemoteRowDividerView()
                             RemoteSliderRowView(
                                 title: "指针移动速度",
@@ -322,17 +341,17 @@ struct IOSRemoteActionDrawerHost: View {
                             ) { store.persist() }
                         } else {
                             RemoteSwitchRowView(
-                                title: "平板触控模式 (按住拖拽)",
-                                subtitle: "按下直接触发左键按住并跟随手指滑动，适合触屏与游戏拖拽。",
+                                title: "平板触控模式",
+                                subtitle: "按下即左键拖拽，适合触屏操作",
                                 isOn: $store.tabletTouchMode
                             ) { _ in store.persist() }
                             RemoteRowDividerView()
-                            RemoteSwitchRowView(title: "显示光标位置", isOn: $store.virtualMouseInTouch) { _ in store.persist() }
+                            RemoteSwitchRowView(title: "显示虚拟光标", isOn: $store.virtualMouseInTouch) { _ in store.persist() }
                         }
                     }
                     .remoteCard()
                 } else {
-                    Text("当前处于仅观看模式，已隐藏所有操控键位与输入功能；如需操作请关闭上方「仅观看」。")
+                    Text("当前为仅观看模式，关闭上方「仅观看」可恢复操控。")
                         .font(.system(size: 11.5))
                         .foregroundStyle(RemotePalette.textSecondary)
                         .padding(.vertical, 2)
@@ -487,7 +506,7 @@ struct IOSRemoteActionDrawerHost: View {
                 VStack(spacing: 10) {
                     RemoteSectionHeader(title: "基础设置")
                     VStack(spacing: 0) {
-                        RemoteSliderRowView(title: "按键透明度", value: $store.keymapOpacity, range: 0.25...1.0, valueLabel: "\(Int(store.keymapOpacity * 100))%") { store.persist() }
+                        RemoteSliderRowView(title: "按键透明度", value: $store.keymapOpacity, range: 0.15...1.0, valueLabel: "\(Int(round(store.keymapOpacity * 100)))%") { store.persist() }
                         RemoteRowDividerView()
                         RemoteSliderRowView(title: "按键放大", value: $store.keymapScale, range: 0.7...1.4, valueLabel: "\(Int(store.keymapScale * 100))%") { store.persist() }
                         RemoteRowDividerView()
@@ -591,7 +610,7 @@ struct IOSRemoteActionDrawerHost: View {
                         Image(systemName: "info.circle")
                             .font(.system(size: 12))
                             .foregroundStyle(RemotePalette.textSecondary)
-                        Text("色彩格式：HEVC 4:2:0 硬件解码（iOS VideoToolbox 暂不支持 4:4:4）")
+                        Text("硬解格式：HEVC 4:2:0")
                             .font(.system(size: 11.5))
                             .foregroundStyle(RemotePalette.textSecondary)
                     }
@@ -602,8 +621,8 @@ struct IOSRemoteActionDrawerHost: View {
                             title: "使用中转改善网络",
                             icon: "arrow.left.arrow.right.circle",
                             subtitle: store.allowPureRelay
-                                ? "优先借助中转辅助 P2P 打洞降低延迟、提升帧率与画质；P2P 完全不可用时自动切换纯中转。仅本次远控生效，退出自动关闭。"
-                                : "优先借助中转辅助 P2P 打洞提速；中转服务维护中，暂不切换纯中转。仅本次远控生效，退出自动关闭。",
+                                ? "借助中转优化弱网与穿透，仅本次生效"
+                                : "借助中转辅助 P2P 穿透（纯中转维护中）",
                             isOn: $store.forceRelayBoost
                         ) { enabled in
                             onToggleRelayReconnect(enabled)
@@ -680,7 +699,7 @@ struct IOSRemoteActionDrawerHost: View {
                         RemoteSwitchRowView(
                             title: "快速切换屏幕",
                             icon: "rectangle.2.swap",
-                            subtitle: "开启后可在【操作】顶部快捷栏快速切换下一个屏幕。",
+                            subtitle: "在顶部快捷栏显示切屏按钮",
                             isOn: $store.quickSwitchScreenInTopBar
                         ) { _ in store.persist() }
                     }
@@ -690,7 +709,7 @@ struct IOSRemoteActionDrawerHost: View {
                         RemoteSwitchRowView(
                             title: "自适应防遮挡",
                             icon: "iphone.landscape",
-                            subtitle: "开启后，底部露出显示屏分辨率的画面将会避开灵动岛/刘海等遮挡区域。",
+                            subtitle: "画面避开灵动岛与刘海区域",
                             isOn: $store.adaptiveNotchAvoidance
                         ) { _ in store.persist() }
                     }
@@ -835,13 +854,26 @@ struct IOSRemoteActionDrawerHost: View {
             ScrollView {
                 VStack(spacing: 10) {
                     VStack(spacing: 0) {
-                        RemoteNavRowView(title: "手柄", icon: "gamecontroller", valueText: store.connectedGamepadCount > 0 ? "\(store.connectedGamepadCount)个" : "无") { push(.periphGamepad) }
+                        peripheralStatusRow(
+                            icon: "gamecontroller",
+                            title: "蓝牙手柄",
+                            value: store.connectedGamepadCount > 0 ? "已连接 \(store.connectedGamepadCount) 个" : "未连接",
+                            hint: "连接 Xbox / PS / MFi 手柄后自动直通电脑"
+                        )
                         RemoteRowDividerView()
-                        RemoteNavRowView(title: "键盘", icon: "keyboard", valueText: store.connectedKeyboardName) { push(.periphKeyboard) }
+                        peripheralStatusRow(
+                            icon: "keyboard",
+                            title: "外接键盘",
+                            value: store.connectedKeyboardName == "无" ? "未连接" : store.connectedKeyboardName,
+                            hint: "连接蓝牙或有线键盘后自动直通键码"
+                        )
                         RemoteRowDividerView()
-                        RemoteNavRowView(title: "鼠标", icon: "computermouse", valueText: store.connectedMouseName) {
-                            store.showTransientToast("连接蓝牙鼠标后自动直通原生指针")
-                        }
+                        peripheralStatusRow(
+                            icon: "computermouse",
+                            title: "蓝牙鼠标",
+                            value: store.connectedMouseName == "无" ? "未连接" : store.connectedMouseName,
+                            hint: "连接蓝牙鼠标后自动直通指针"
+                        )
                     }
                     .remoteCard()
 
@@ -849,14 +881,14 @@ struct IOSRemoteActionDrawerHost: View {
                         RemoteSwitchRowView(
                             title: "实时麦克风传声",
                             icon: "mic.fill",
-                            subtitle: "将手机麦克风 48kHz 音频加密实时传输至被控电脑播放。",
+                            subtitle: "将手机麦克风实时传至电脑",
                             isOn: $store.micActive
                         ) { enabled in
                             bridge.setMicCaptureEnabled(enabled && bridge.isConnected && !store.viewOnly)
                         }
                         RemoteRowDividerView()
                         RemoteSwitchRowView(
-                            title: "在顶部快捷栏显示麦克风",
+                            title: "快捷栏显示麦克风",
                             icon: "mic",
                             isOn: $store.micQuickBarVisible
                         ) { _ in store.persist() }
@@ -868,26 +900,29 @@ struct IOSRemoteActionDrawerHost: View {
         }
     }
 
-    private func peripheralDetailPage(title: String, empty: String, desc: String) -> some View {
-        VStack(spacing: 0) {
-            RemoteDrawerHeaderView(title: title, onBack: pop)
-            VStack(spacing: 12) {
-                HStack(spacing: 8) {
-                    Image(systemName: "info.circle").foregroundStyle(RemotePalette.textSecondary)
-                    Text(empty).font(.system(size: 13.5)).foregroundStyle(RemotePalette.textSecondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 22)
-                .remoteCard()
-
-                Text(desc)
-                    .font(.system(size: 12))
-                    .foregroundStyle(RemotePalette.textSecondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+    private func peripheralStatusRow(icon: String, title: String, value: String, hint: String) -> some View {
+        Button {
+            store.showTransientToast(hint)
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: icon)
+                    .font(.system(size: 14.5, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 19)
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.white)
                 Spacer()
+                Text(value)
+                    .font(.system(size: 12))
+                    .foregroundStyle(value == "未连接" ? RemotePalette.textSecondary : RemotePalette.onlineGreen)
+                    .lineLimit(1)
             }
-            .padding(14)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Security & Privacy Mode
@@ -900,7 +935,7 @@ struct IOSRemoteActionDrawerHost: View {
                         RemoteSwitchRowView(
                             title: "自动解锁被控端",
                             icon: "lock.open",
-                            subtitle: "输入 Windows 开机密码可快速解锁。Qlink 仅在本地保存密码，绝不上传至云端。",
+                            subtitle: "密码仅加密保存于本机",
                             linkTitle: store.autoUnlockPassword.isEmpty ? "设置密码" : "修改密码",
                             onLinkTap: { pwdDraft = store.autoUnlockPassword; showUnlockPwdAlert = true },
                             isOn: $store.autoUnlockEnabled
@@ -931,7 +966,7 @@ struct IOSRemoteActionDrawerHost: View {
                         RemoteSwitchRowView(
                             title: "被控端静音运行",
                             icon: "speaker.slash",
-                            subtitle: store.hostMuted ? "被控端已静音。关闭后恢复被控端声音设置。" : "被控电脑物理扬声器静音，手机仍可听声。",
+                            subtitle: store.hostMuted ? "被控端已静音，关闭后恢复" : "静音电脑扬声器，手机仍可听声",
                             isOn: $store.hostMuted
                         ) { store.applyHostMute($0, bridge: bridge) }
 
@@ -956,7 +991,7 @@ struct IOSRemoteActionDrawerHost: View {
                         RemoteSwitchRowView(
                             title: "同步剪贴板",
                             icon: "doc.on.clipboard",
-                            subtitle: "开启后可与被控端互相复制粘贴文本。打开「从其他 App 粘贴」权限可减少弹窗问询。",
+                            subtitle: "开启后与电脑双向同步文本",
                             linkTitle: "去设置",
                             onLinkTap: {
                                 if let u = URL(string: UIApplication.openSettingsURLString) {
@@ -1064,7 +1099,6 @@ struct IOSRemoteActionDrawerHost: View {
             ("资源管理器", "folder", "explorer.exe"),
             ("记事本", "doc.text", "notepad.exe"),
             ("计算器", "plus.forwardslash.minus", "calc.exe"),
-            ("任务管理器", "cpu", "taskmgr.exe"),
             ("系统设置", "gearshape", "ms-settings:"),
         ]
         return VStack(spacing: 0) {
@@ -1077,28 +1111,15 @@ struct IOSRemoteActionDrawerHost: View {
                             store.showFileTransferModal = true
                         }
                         RemoteRowDividerView()
-                        RemoteSwitchRowView(title: "小窗模式", icon: "pip", isOn: $store.isPipMode) { enabled in
-                            onCloseDrawer()
-                            if enabled {
-                                onEnterPip()
-                            } else {
-                                onExitPip()
-                            }
-                        }
-                    }
-                    .remoteCard()
-
-                    RemoteSectionHeader(title: "Qlink 原生效率套件")
-                    VStack(spacing: 0) {
-                        RemoteNavRowView(title: "远程终端 (ConPTY)", icon: "terminal", subtitle: "复用加密隧道直连被控端持久化 PowerShell/CMD 终端") {
+                        RemoteNavRowView(title: "远程终端", icon: "terminal", subtitle: "连接电脑 PowerShell / CMD") {
                             onCloseDrawer()
                             store.showTerminalModal = true
                         }
                         RemoteRowDividerView()
                         RemoteNavRowView(
-                            title: "端口映射 / 内网穿透",
+                            title: "端口映射",
                             icon: "network",
-                            subtitle: bridge.portForwards.isEmpty ? "将电脑内网服务安全映射到手机本地端口" : "运行中 \(bridge.portForwards.count) 条加密隧道"
+                            subtitle: bridge.portForwards.isEmpty ? "将电脑内网服务映射至本机" : "运行中 \(bridge.portForwards.count) 条隧道"
                         ) {
                             onCloseDrawer()
                             store.showPortForwardModal = true
@@ -1106,7 +1127,7 @@ struct IOSRemoteActionDrawerHost: View {
                     }
                     .remoteCard()
 
-                    RemoteSectionHeader(title: "被控电脑快捷打开")
+                    RemoteSectionHeader(title: "快捷打开")
                     VStack(spacing: 0) {
                         ForEach(Array(quickApps.enumerated()), id: \.offset) { idx, app in
                             RemoteNavRowView(title: app.0, icon: app.1) {
@@ -1136,7 +1157,7 @@ struct IOSRemoteActionDrawerHost: View {
                     RemoteSwitchRowView(
                         title: "智能鼠标",
                         icon: "computermouse",
-                        subtitle: "自适应软件使用场景，部分老游戏出现漂移时可关闭此功能。",
+                        subtitle: "自动适配指针曲线，游戏漂移时可关闭",
                         isOn: $store.smartMouseEnabled
                     ) { _ in store.persist() }
                     RemoteRowDividerView()

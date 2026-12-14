@@ -366,17 +366,11 @@ class H264SurfaceDecoder(
             val activeNow = synchronized(queueLock) { codec === mc }
             if (!activeNow) break
 
-            // Never hold `codecFlushLock` across a long blocking dequeue (previously 4ms starved flush/input at 120fps!).
             val firstIdx = synchronized(codecFlushLock) {
                 if (!running.get() || Thread.currentThread().isInterrupted) return
-                runCatching { mc.dequeueOutputBuffer(info, 0) }.getOrDefault(-1)
+                runCatching { mc.dequeueOutputBuffer(info, 2_000L) }.getOrDefault(-1)
             }
             if (firstIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                try {
-                    Thread.sleep(1)
-                } catch (_: InterruptedException) {
-                    return
-                }
                 continue
             }
             if (firstIdx >= 0) {
@@ -418,7 +412,7 @@ class H264SurfaceDecoder(
                 val afterRenderNs = System.nanoTime()
                 if (matchedSubmitNs > 0L && decodedNowNs >= matchedSubmitNs) {
                     val decMs = ((decodedNowNs - matchedSubmitNs) / 1_000_000.0).toFloat().coerceIn(0.1f, 200f)
-                    val presentMs = (((afterRenderNs - renderStartNs) / 1_000_000.0).toFloat() + 4.0f).coerceIn(0.2f, 100f)
+                    val presentMs = ((afterRenderNs - renderStartNs) / 1_000_000.0).toFloat().coerceIn(0.1f, 100f)
                     onDecodePresent?.invoke(decMs, presentMs)
                 }
                 lastOutputRenderedMs = SystemClock.elapsedRealtime()
@@ -438,8 +432,16 @@ class H264SurfaceDecoder(
     private fun handleOutputFormatChanged(mc: MediaCodec) {
         runCatching {
             val fmt = mc.outputFormat
-            val w = fmt.getInteger(MediaFormat.KEY_WIDTH)
-            val h = fmt.getInteger(MediaFormat.KEY_HEIGHT)
+            val w = if (fmt.containsKey("crop-right") && fmt.containsKey("crop-left")) {
+                fmt.getInteger("crop-right") - fmt.getInteger("crop-left") + 1
+            } else {
+                fmt.getInteger(MediaFormat.KEY_WIDTH)
+            }
+            val h = if (fmt.containsKey("crop-bottom") && fmt.containsKey("crop-top")) {
+                fmt.getInteger("crop-bottom") - fmt.getInteger("crop-top") + 1
+            } else {
+                fmt.getInteger(MediaFormat.KEY_HEIGHT)
+            }
             if (w > 0 && h > 0) {
                 updateAspectIfChanged(w, h)
             }

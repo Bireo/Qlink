@@ -234,6 +234,8 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
         sender_name: "StressController".into(),
         supports_opus_audio: false,
         capabilities: None,
+        force_takeover: false,
+        cellular_network: false,
     }))
     .await
     .unwrap();
@@ -306,6 +308,8 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
             sender_name: format!("Viewer-{idx}"),
             supports_opus_audio: false,
             capabilities: None,
+            force_takeover: false,
+            cellular_network: false,
         }))
         .await
         .unwrap();

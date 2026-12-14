@@ -61,6 +61,9 @@ fn peer_cert_pubkey(conn: &quinn::Connection) -> Option<[u8; 32]> {
     qlink_net::identity::extract_peer_ed25519_pubkey(conn)
 }
 
+/// Progress callback invoked at key connection milestones (Signaling -> Verify -> Punch -> QUIC).
+pub type StageCallback = Arc<dyn Fn(&'static str) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct ViewerConnectOptions {
     pub hub_ws_url: String,
@@ -210,16 +213,46 @@ impl ViewerSession {
         allow_pure_relay: bool,
         tools_only: bool,
     ) -> Result<Self> {
+        Self::connect_with_policy_and_stage(
+            identity,
+            opts,
+            relay_assist,
+            allow_pure_relay,
+            tools_only,
+            None,
+        )
+        .await
+    }
+
+    /// Connects with explicit stage callbacks for crisp UI progress reporting while strictly
+    /// separating connection-time hole-punch assist (auto-released once P2P wins) from
+    /// user-opted-in persistent in-session `0x06` BGP Assist (`relay_assist`).
+    pub async fn connect_with_policy_and_stage(
+        identity: &DeviceIdentity,
+        opts: ViewerConnectOptions,
+        relay_assist: bool,
+        allow_pure_relay: bool,
+        tools_only: bool,
+        on_stage: Option<StageCallback>,
+    ) -> Result<Self> {
         if opts.force_relay && !allow_pure_relay {
             return Err(anyhow!("中转服务维护中，暂不可用"));
         }
+        // Persistent in-session 0x06 BGP Assist MUST strictly reflect explicit user opt-in!
+        // Never promote persistent BGP Assist on connect retry (`attempt > 0`) or `!allow_pure_relay`.
+        let user_persistent_assist = relay_assist && !opts.force_relay;
         let mut last_err = None;
         for attempt in 0..2 {
-            // If first attempt hits a transient timeout (e.g. cold mobile NAT/STUN/Host signaling recovery),
-            // automatically promote attempt 2 to `relay_assist = true` so the user connects on the first tap
-            // without ever having to wait for and manually tap "Reconnect".
-            let attempt_relay_assist = relay_assist || attempt > 0;
-            match Self::connect_once(identity, opts.clone(), attempt_relay_assist, allow_pure_relay, tools_only).await {
+            match Self::connect_once(
+                identity,
+                opts.clone(),
+                user_persistent_assist,
+                allow_pure_relay,
+                tools_only,
+                on_stage.clone(),
+            )
+            .await
+            {
                 Ok(session) => return Ok(session),
                 Err(e) => {
                     let msg = e.to_string();
@@ -253,7 +286,7 @@ impl ViewerSession {
                             "transient_connect_retry",
                             qlink_media::metrics::DecisionContext::default(),
                         );
-                        tracing::warn!(attempt = attempt + 1, error = %msg, "Transient connect failure; retrying once with relay-assist in 350ms");
+                        tracing::warn!(attempt = attempt + 1, error = %msg, "Transient connect failure; retrying once in 350ms");
                         last_err = Some(e);
                         tokio::time::sleep(Duration::from_millis(350)).await;
                         continue;
@@ -268,10 +301,16 @@ impl ViewerSession {
     async fn connect_once(
         identity: &DeviceIdentity,
         opts: ViewerConnectOptions,
-        relay_assist: bool,
+        user_persistent_assist: bool,
         allow_pure_relay: bool,
         tools_only: bool,
+        on_stage: Option<StageCallback>,
     ) -> Result<Self> {
+        let emit_stage = |s: &'static str| {
+            if let Some(ref cb) = on_stage {
+                cb(s);
+            }
+        };
         if canonical_device_id(&opts.target_device_id) == canonical_device_id(&identity.device_id) {
             return Err(anyhow!("不能远程控制本机设备"));
         }
@@ -279,6 +318,7 @@ impl ViewerSession {
             return Err(anyhow!("中转服务维护中，暂不可用"));
         }
         let connect_started = Instant::now();
+        emit_stage("连接信令服务...");
         let (sig_tx, mut sig_rx) = connect_signaling(&opts.hub_ws_url).await?;
         let (mux_sock, mux_handle, mut channels) = bind_mux_socket(0)?;
 
@@ -326,12 +366,13 @@ impl ViewerSession {
             mux_handle.set_ws_relay(None);
         }
 
-        // When pure server relay is disabled (`!allow_pure_relay`), there is no Relay warm-start fallback,
-        // so automatically engage full-speed P2P assist (0x05 QAD observed-address + 0ms port prediction +
-        // 60ms Birthday multi-socket punching + lightweight <=512kbps 0x06 NACK/IDR side-channel; ZERO
-        // pure video/file relay traffic!).
-        let effective_p2p_assist = (relay_assist || !allow_pure_relay) && !opts.force_relay;
+        // Strictly separate connection-time hole-punch assist (`punch_assist`, always enabled for fast
+        // 0x05 QAD / port prediction / Birthday convergence and released once P2P wins) from
+        // persistent in-session `0x06` BGP Assist (`persistent_bgp_assist`, ONLY when user opted in).
+        let persistent_bgp_assist = user_persistent_assist && !opts.force_relay;
+        let punch_assist = !opts.force_relay;
         // Send instant LAN/IPv6 candidates immediately (0ms STUN/UPnP stall); STUN/UPnP trickle below.
+        emit_stage("验证设备与密钥...");
         sig_tx
             .send(SignalEnvelope::wrap(SignalBody::ConnectRequest(
                 ConnectRequest {
@@ -344,7 +385,7 @@ impl ViewerSession {
                     probe_key: probe_key.to_vec(),
                     force_relay: opts.force_relay,
                     same_account: false,
-                    relay_assist: effective_p2p_assist,
+                    relay_assist: persistent_bgp_assist,
                     protocol_version: qlink_proto::control::QLINK_PROTOCOL_VERSION_V3,
                 },
             )))
@@ -552,7 +593,7 @@ impl ViewerSession {
             // via Aliyun 3479/UDP, then background PunchSync + Birthday hot-promotes to Direct P2P
             // within 1.0-2.5s and exits Aliyun completely (0 bytes unless user enabled BGP Assist!).
             opts.p2p_grace.min(Duration::from_millis(320))
-        } else if relay_assist && !opts.force_relay && has_full_udp_relay {
+        } else if persistent_bgp_assist && !opts.force_relay && has_full_udp_relay {
             // Easy NAT with user assist toggle: give direct LAN/IPv6/Cone P2P a brisk 1.2s window
             opts.p2p_grace.min(Duration::from_millis(1200))
         } else if !allow_pure_relay && !opts.force_relay {
@@ -564,6 +605,11 @@ impl ViewerSession {
         };
         let signaling_ms = connect_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
         let race_started = Instant::now();
+        emit_stage(if opts.force_relay {
+            "建立加密中转..."
+        } else {
+            "P2P 直连打洞中..."
+        });
         let mut won = race_free_first_with_trickle(
             &mux_handle,
             &mut channels.probe_rx,
@@ -571,11 +617,11 @@ impl ViewerSession {
             &resp.candidates,
             Some(remote_trickle_rx),
             Some(seen_remote_direct.clone()),
-            // ALWAYS pass `resp.relay_grant` (even when `assist_only = true` / `!allow_pure_relay`)
-            // so 17-byte `0x05` QAD observed-address discovery & `0x06` BGP Assist stay armed!
+            // Pass `resp.relay_grant` during race ONLY for connection-time 17B `0x05` QAD & punch assist;
+            // once P2P wins, relay registration is released immediately unless `persistent_bgp_assist` is ON.
             resp.relay_grant.as_ref(),
             opts.force_relay,
-            effective_p2p_assist,
+            punch_assist,
             allow_pure_relay,
             effective_grace,
             local_nat_hint.clone(),
@@ -653,6 +699,7 @@ impl ViewerSession {
             Duration::from_secs(8)
         };
 
+        emit_stage("建立加密通道...");
         let client_cfg = if tools_only {
             // M3: Isolated Cubic bulk congestion domain (`qlink-bulk/2`, fallback `qlink-file/1`)
             identity.quic_bulk_client_config_with_mtu(Some(host_pubkey), 1200)?
@@ -926,16 +973,25 @@ impl ViewerSession {
         };
         let allow_full_relay_rescue =
             allow_pure_relay && resp.relay_grant.as_ref().is_none_or(|g| !g.assist_only);
+        let need_session_relay =
+            won.route == RouteKind::RelayBackup || allow_full_relay_rescue || persistent_bgp_assist;
         let armed_relay = if allow_full_relay_rescue {
             resolved_grant_relay.clone()
-        } else {
-            // Keep `relay` populated for `0x06` BGP Assist without enabling `0x03` full-video rescue.
+        } else if persistent_bgp_assist {
+            // User explicitly opted into "中转辅助优化": keep `relay` populated for `0x06` BGP Assist only.
             if resolved_grant_relay.is_some() {
                 mux_handle.set_relay_route(resolved_grant_relay.clone());
             }
             None
+        } else {
+            // Default direct P2P with pure relay OFF and assist OFF: release connection-time relay assist
+            // immediately so ZERO relay packets or keepalives remain active after P2P wins!
+            if won.route != RouteKind::RelayBackup {
+                mux_handle.set_relay_route(None);
+            }
+            None
         };
-        if won.route != RouteKind::LanDirect {
+        if won.route != RouteKind::LanDirect && need_session_relay {
             if let Some(ref r) = resolved_grant_relay {
                 let reg_mux = mux_handle.clone();
                 let srv = r.server_addr;
@@ -961,16 +1017,15 @@ impl ViewerSession {
         };
         mux_handle.set_logical_peer_alias(actual_remote, initial_physical, armed_relay);
 
-        // P4: Decoupled E2EE BGP Assist channel (`0x06`, tiny <=512kbps NACK/IDR/input side-channel,
-        // NEVER carries video/file streams): armed when user enables relay assist OR when pure relay
-        // is disabled on WAN/5G so P2P stays rock-solid without pure server video relay!
+        // P4: Decoupled E2EE BGP Assist channel (`0x06`, tiny <=512kbps side-channel):
+        // STRICTLY armed ONLY when the user explicitly opted into "中转辅助优化" (`persistent_bgp_assist`).
         let bgp_assist = BgpAssistChannel::from_quic_connection(
             &conn,
             &session_id,
             true,
             mux_handle.clone(),
             won.route == RouteKind::LanDirect,
-            effective_p2p_assist,
+            persistent_bgp_assist,
         );
 
         // Open Control Stream 0 (explicit QUIC priority = 0; Bi-Stream 2 Input = +10; File Transfer = -10)
@@ -1806,6 +1861,7 @@ impl ViewerSession {
         // M3 + P4: Active Disco 3s keepalive + faster-path switch + OS netmon proactive roaming bridge.
         let disco_netmon_handle = {
             let dn_mux = mux_handle.clone();
+            let dn_conn = conn.clone();
             let dn_ctrl_tx = out_tx.clone();
             let dn_nat_atomic = local_nat_hint.clone();
             let dn_is_loopback = is_loopback_hub;
@@ -1843,47 +1899,47 @@ impl ViewerSession {
                                             }
                                             if let Ok(mut guard) = dn_probe_rx_slot.try_lock() {
                                                 if let Some(rx) = guard.as_mut() {
-                                                    let deadline = Instant::now() + Duration::from_millis(80);
-                                                    while Instant::now() < deadline {
-                                                        match rx.try_recv() {
-                                                            Ok(pkt) => {
-                                                                if let qlink_net::disco::DiscoAction::SwitchToBetter {
-                                                                    new_addr: to,
-                                                                    new_rtt_ms: rtt_ms,
-                                                                    ..
-                                                                } = disco.handle_packet(&dn_mux, &probe_key, pkt.from, &pkt.data).await
-                                                                {
-                                                                    let ep = dn_mux.switch_alias_with_dual_send(
-                                                                        PhysicalTarget::Direct(to),
-                                                                        Duration::from_millis(200),
-                                                                    );
-                                                                    let route_kind = match to {
-                                                                        SocketAddr::V4(v4)
-                                                                            if v4.ip().is_private() || v4.ip().is_loopback() => 0,
-                                                                        _ => 2,
-                                                                    };
-                                                                    let _ = dn_ctrl_tx
-                                                                        .send(ControlMessage {
-                                                                            seq: 0,
-                                                                            ts_ms: now_ms(),
-                                                                            payload: Some(ControlPayload::SwitchPath(SwitchPath {
-                                                                                epoch: ep,
-                                                                                route_kind,
-                                                                                peer_addr: to.to_string(),
-                                                                                overlap_ms: 200,
-                                                                            })),
-                                                                        })
-                                                                        .await;
-                                                                    dn_path_epoch.fetch_add(1, Ordering::AcqRel);
-                                                                    tracing::info!(
-                                                                        to = %to,
-                                                                        rtt_ms,
-                                                                        "P4 DiscoTracker auto-switched to strictly faster direct path"
-                                                                    );
-                                                                    break;
-                                                                }
-                                                            }
-                                                            Err(_) => break,
+                                                    let cur_rtt_ms = dn_conn.rtt().as_secs_f64() * 1000.0;
+                                                    let probe_wait_ms = (cur_rtt_ms * 1.5).clamp(160.0, 350.0) as u64;
+                                                    let deadline = tokio::time::Instant::now()
+                                                        + Duration::from_millis(probe_wait_ms);
+                                                    while let Ok(Some(pkt)) =
+                                                        tokio::time::timeout_at(deadline, rx.recv()).await
+                                                    {
+                                                        if let qlink_net::disco::DiscoAction::SwitchToBetter {
+                                                            new_addr: to,
+                                                            new_rtt_ms: rtt_ms,
+                                                            ..
+                                                        } = disco.handle_packet(&dn_mux, &probe_key, pkt.from, &pkt.data).await
+                                                        {
+                                                            let ep = dn_mux.switch_alias_with_dual_send(
+                                                                PhysicalTarget::Direct(to),
+                                                                Duration::from_millis(200),
+                                                            );
+                                                            let route_kind = match to {
+                                                                SocketAddr::V4(v4)
+                                                                    if v4.ip().is_private() || v4.ip().is_loopback() => 0,
+                                                                _ => 2,
+                                                            };
+                                                            let _ = dn_ctrl_tx
+                                                                .send(ControlMessage {
+                                                                    seq: 0,
+                                                                    ts_ms: now_ms(),
+                                                                    payload: Some(ControlPayload::SwitchPath(SwitchPath {
+                                                                        epoch: ep,
+                                                                        route_kind,
+                                                                        peer_addr: to.to_string(),
+                                                                        overlap_ms: 200,
+                                                                    })),
+                                                                })
+                                                                .await;
+                                                            dn_path_epoch.fetch_add(1, Ordering::AcqRel);
+                                                            tracing::info!(
+                                                                to = %to,
+                                                                rtt_ms,
+                                                                "P4 DiscoTracker auto-switched to strictly faster direct path"
+                                                            );
+                                                            break;
                                                         }
                                                     }
                                                 }

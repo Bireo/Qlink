@@ -8,22 +8,28 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntSize
@@ -127,13 +133,45 @@ fun BlackConnectingOverlay(
             }
             Spacer(Modifier.height(14.dp))
             Text(
-                text = statusText.ifBlank { "优化连接路径..." },
+                text = statusText.ifBlank { "连接信令服务..." },
                 color = Color(0xDCFFFFFF),
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Medium,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.padding(horizontal = 28.dp),
             )
+            if (!showReconnect) {
+                val activeStep = when {
+                    statusText.contains("同步") || statusText.contains("画面") || statusText.contains("已连接") -> 4
+                    statusText.contains("加密") || statusText.contains("通道") || statusText.contains("握手") -> 3
+                    statusText.contains("P2P") || statusText.contains("打洞") || statusText.contains("中转") -> 2
+                    statusText.contains("验证") || statusText.contains("密钥") || statusText.contains("设备") -> 1
+                    else -> 0
+                }
+                Spacer(Modifier.height(14.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    repeat(5) { idx ->
+                        val isCurrent = idx == activeStep
+                        val isDone = idx < activeStep
+                        Box(
+                            modifier = Modifier
+                                .height(4.dp)
+                                .width(if (isCurrent) 14.dp else 4.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when {
+                                        isCurrent -> RemoteColors.PrimaryBlue
+                                        isDone -> Color(0xB3FFFFFF)
+                                        else -> Color(0x33FFFFFF)
+                                    }
+                                )
+                        )
+                    }
+                }
+            }
         }
 
         Column(
@@ -367,11 +405,29 @@ private fun CustomBarNavItem(
     modifier: Modifier = Modifier,
     iconContent: @Composable (Color) -> Unit,
 ) {
+    val context = LocalContext.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.94f else 1f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
+        label = "bar_item_scale",
+    )
     val tint = if (active) RemoteColors.PrimaryBlue else Color(0xDCFFFFFF)
     Column(
         modifier = modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .clip(RoundedCornerShape(6.dp))
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+            ) {
+                RemoteHaptics.tick(context)
+                onClick()
+            }
             .padding(vertical = 2.dp, horizontal = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
@@ -391,12 +447,15 @@ private fun CustomBarNavItem(
 }
 
 /**
- * Req 6: Fixed Mouse Buttons + Draggable Visual Scroll Slider matching Image 6 red boxes:
- * - Lower-right: Middle mouse circular button + vertical draggable scroll slider track (NO arrows!)
- * - Bottom-center: Left mouse circular button + Right mouse circular button
+ * Floating Mouse Controls (Left / Right / Middle + Draggable Scroll Track):
+ * - Opacity driven cleanly by `controller.mouseButtonsOpacity` (0.15..1.0)
+ * - Zero-conflict smart single-finger stationary 550ms long-press reposition per control,
+ *   persisted per orientation in SharedPreferences!
+ * - Instant 0ms hold-to-drag-select when another finger touches the video canvas!
  */
 @Composable
 fun FloatingMouseOrbsBar(
+    controller: RemoteSessionController,
     isLandscape: Boolean = false,
     onButton: (button: Int, pressed: Boolean) -> Unit,
     onScroll: (dy: Int) -> Unit = {},
@@ -404,6 +463,8 @@ fun FloatingMouseOrbsBar(
 ) {
     var boxSize by remember { mutableStateOf(IntSize(1, 1)) }
     val density = LocalDensity.current
+    val opacity = controller.mouseButtonsOpacity.coerceIn(0.15f, 1.0f)
+    val posVersion = controller.mouseButtonPosVersion
 
     Box(
         modifier = modifier
@@ -412,78 +473,259 @@ fun FloatingMouseOrbsBar(
     ) {
         val bw = boxSize.width.coerceAtLeast(1).toFloat()
         val bh = boxSize.height.coerceAtLeast(1).toFloat()
+        val orbSizePx = with(density) { 44.dp.toPx() }
+        val scrollW = with(density) { 28.dp.toPx() }
+        val scrollH = with(density) { 104.dp.toPx() }
+        val edgePad = with(density) { 8.dp.toPx() }
 
-        // Lower-right group: Middle button + Slim draggable scroll slider (24dp from right edge to avoid OS back gesture)
-        val rightGroupW = with(density) { 84.dp.toPx() }
-        val rightGroupH = with(density) { 104.dp.toPx() }
-        val rightX = (bw - rightGroupW - with(density) { 24.dp.toPx() }).coerceAtLeast(0f)
-        val rightY = ((if (isLandscape) bh * 0.56f else bh * 0.68f) - rightGroupH * 0.5f).coerceIn(0f, (bh - rightGroupH).coerceAtLeast(0f))
+        // Default anchors matching the original layout geometry
+        val rightGroupW = with(density) { 82.dp.toPx() }
+        val rightGroupH = scrollH
+        val rightX = (bw - rightGroupW - with(density) { 24.dp.toPx() }).coerceAtLeast(edgePad)
+        val rightY = ((if (isLandscape) bh * 0.56f else bh * 0.68f) - rightGroupH * 0.5f)
+            .coerceIn(edgePad, (bh - rightGroupH - edgePad).coerceAtLeast(edgePad))
 
-        Row(
-            modifier = Modifier.offset { IntOffset(rightX.roundToInt(), rightY.roundToInt()) },
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            FixedMouseCircleOrb(zone = MouseHighlightZone.MIDDLE, btn = 3, onButton = onButton)
-            VisualScrollSliderTrack(onScroll = onScroll)
+        val botGroupW = with(density) { 130.dp.toPx() }
+        val botGroupH = orbSizePx
+        val botX = ((if (isLandscape) bw * 0.62f else bw * 0.48f) - botGroupW * 0.5f)
+            .coerceIn(edgePad, (bw - botGroupW - edgePad).coerceAtLeast(edgePad))
+        val botY = ((if (isLandscape) bh - with(density) { 48.dp.toPx() } else bh * 0.84f) - botGroupH * 0.5f)
+            .coerceIn(edgePad, (bh - botGroupH - edgePad).coerceAtLeast(edgePad))
+
+        val defMidCx = rightX + orbSizePx * 0.5f
+        val defMidCy = rightY + rightGroupH * 0.5f
+        val defScrollCx = rightX + orbSizePx + with(density) { 10.dp.toPx() } + scrollW * 0.5f
+        val defScrollCy = rightY + rightGroupH * 0.5f
+        val defLeftCx = botX + orbSizePx * 0.5f
+        val defLeftCy = botY + orbSizePx * 0.5f
+        val defRightCx = botX + orbSizePx + with(density) { 42.dp.toPx() } + orbSizePx * 0.5f
+        val defRightCy = botY + orbSizePx * 0.5f
+
+        fun resolveCenter(controlId: String, defCx: Float, defCy: Float, halfW: Float, halfH: Float): Offset {
+            val saved = controller.getMouseButtonNormPos(controlId, isLandscape)
+            val rawX = if (saved != null) saved.first * bw else defCx
+            val rawY = if (saved != null) saved.second * bh else defCy
+            return Offset(
+                rawX.coerceIn(halfW + edgePad, (bw - halfW - edgePad).coerceAtLeast(halfW + edgePad)),
+                rawY.coerceIn(halfH + edgePad, (bh - halfH - edgePad).coerceAtLeast(halfH + edgePad)),
+            )
         }
 
-        // Bottom-center group: Exact 44 + 42 + 44 = 130dp width, 44dp height
-        val botGroupW = with(density) { 130.dp.toPx() }
-        val botGroupH = with(density) { 44.dp.toPx() }
-        val botX = ((if (isLandscape) bw * 0.62f else bw * 0.48f) - botGroupW * 0.5f).coerceIn(0f, (bw - botGroupW).coerceAtLeast(0f))
-        val botY = ((if (isLandscape) bh - with(density) { 48.dp.toPx() } else bh * 0.84f) - botGroupH * 0.5f).coerceIn(0f, (bh - botGroupH).coerceAtLeast(0f))
-
-        Row(
-            modifier = Modifier.offset { IntOffset(botX.roundToInt(), botY.roundToInt()) },
-            horizontalArrangement = Arrangement.spacedBy(42.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            FixedMouseCircleOrb(zone = MouseHighlightZone.LEFT, btn = 1, onButton = onButton)
-            FixedMouseCircleOrb(zone = MouseHighlightZone.RIGHT, btn = 2, onButton = onButton)
+        if (boxSize.width > 1 && boxSize.height > 1) {
+            key(isLandscape, posVersion) {
+                FixedMouseCircleOrb(
+                    controlId = "middle",
+                    zone = MouseHighlightZone.MIDDLE,
+                    btn = 3,
+                    controller = controller,
+                    isLandscape = isLandscape,
+                    containerW = bw,
+                    containerH = bh,
+                    initialCenter = resolveCenter("middle", defMidCx, defMidCy, orbSizePx * 0.5f, orbSizePx * 0.5f),
+                    opacity = opacity,
+                    onButton = onButton,
+                )
+                VisualScrollSliderTrack(
+                    controlId = "scroll",
+                    controller = controller,
+                    isLandscape = isLandscape,
+                    containerW = bw,
+                    containerH = bh,
+                    initialCenter = resolveCenter("scroll", defScrollCx, defScrollCy, scrollW * 0.5f, scrollH * 0.5f),
+                    opacity = opacity,
+                    onScroll = onScroll,
+                )
+                FixedMouseCircleOrb(
+                    controlId = "left",
+                    zone = MouseHighlightZone.LEFT,
+                    btn = 1,
+                    controller = controller,
+                    isLandscape = isLandscape,
+                    containerW = bw,
+                    containerH = bh,
+                    initialCenter = resolveCenter("left", defLeftCx, defLeftCy, orbSizePx * 0.5f, orbSizePx * 0.5f),
+                    opacity = opacity,
+                    onButton = onButton,
+                )
+                FixedMouseCircleOrb(
+                    controlId = "right",
+                    zone = MouseHighlightZone.RIGHT,
+                    btn = 2,
+                    controller = controller,
+                    isLandscape = isLandscape,
+                    containerW = bw,
+                    containerH = bh,
+                    initialCenter = resolveCenter("right", defRightCx, defRightCy, orbSizePx * 0.5f, orbSizePx * 0.5f),
+                    opacity = opacity,
+                    onButton = onButton,
+                )
+            }
         }
     }
 }
 
 @Composable
 private fun FixedMouseCircleOrb(
+    controlId: String,
     zone: MouseHighlightZone,
     btn: Int,
+    controller: RemoteSessionController,
+    isLandscape: Boolean,
+    containerW: Float,
+    containerH: Float,
+    initialCenter: Offset,
+    opacity: Float,
     onButton: (button: Int, pressed: Boolean) -> Unit,
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
     val curOnButton by rememberUpdatedState(onButton)
+    val orbSizePx = with(density) { 44.dp.toPx() }
+    val halfPx = orbSizePx * 0.5f
+    val edgePadPx = with(density) { 8.dp.toPx() }
+    val stationarySlopPx = with(density) { 6.dp.toPx() }
+
+    var centerX by remember(initialCenter) { mutableFloatStateOf(initialCenter.x) }
+    var centerY by remember(initialCenter) { mutableFloatStateOf(initialCenter.y) }
     var pressed by remember { mutableStateOf(false) }
+    var repositioning by remember { mutableStateOf(false) }
+
+    val scale by animateFloatAsState(
+        targetValue = when {
+            repositioning -> 1.08f
+            pressed -> 0.94f
+            else -> 1f
+        },
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
+        label = "mouse_orb_scale_$controlId",
+    )
+
+    val leftPx = (centerX - halfPx).coerceIn(edgePadPx, (containerW - orbSizePx - edgePadPx).coerceAtLeast(edgePadPx))
+    val topPx = (centerY - halfPx).coerceIn(edgePadPx, (containerH - orbSizePx - edgePadPx).coerceAtLeast(edgePadPx))
+
     Surface(
         shape = CircleShape,
-        color = if (pressed) Color(0xDC3A3D45) else Color(0xC4202227),
-        border = BorderStroke(0.9.dp, if (pressed) RemoteColors.PrimaryBlue.copy(alpha = 0.78f) else Color(0x20FFFFFF)),
+        color = when {
+            repositioning -> Color(0xEC2E3B59)
+            pressed -> Color(0xDC3A3D45)
+            else -> Color(0xC4202227)
+        },
+        border = BorderStroke(
+            if (repositioning) 1.8.dp else 0.9.dp,
+            when {
+                repositioning -> RemoteColors.PrimaryBlue
+                pressed -> RemoteColors.PrimaryBlue.copy(alpha = 0.78f)
+                else -> Color(0x28FFFFFF)
+            },
+        ),
         modifier = Modifier
+            .offset { IntOffset(leftPx.roundToInt(), topPx.roundToInt()) }
             .size(44.dp)
-            .pointerInput(btn) {
-                detectTapGestures(
-                    onPress = {
-                        val downAt = android.os.SystemClock.uptimeMillis()
-                        pressed = true
-                        runCatching {
-                            val vib = context.getSystemService(Context.VIBRATOR_SERVICE) as? android.os.Vibrator
-                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                                vib?.vibrate(android.os.VibrationEffect.createOneShot(10L, 65))
+            .graphicsLayer {
+                alpha = if (repositioning) 1f else opacity
+                scaleX = scale
+                scaleY = scale
+            }
+            .pointerInput(controlId, btn, isLandscape, containerW, containerH) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    pressed = true
+                    var mode = 0 // 0=PENDING, 1=HOLD_DRAG_SELECT, 2=REPOSITION
+                    var maxDispPx = 0f
+                    var normalUp = false
+                    val downPos = down.position
+                    val downTime = System.currentTimeMillis()
+
+                    var repositionJob: Job? = null
+                    var canvasWatchJob: Job? = null
+
+                    fun lockHoldDragSelect() {
+                        if (mode != 0) return
+                        mode = 1
+                        repositionJob?.cancel()
+                        repositionJob = null
+                        RemoteHaptics.click(context)
+                        curOnButton(btn, true)
+                    }
+
+                    if (controller.canvasExtraTouchActive.value) {
+                        lockHoldDragSelect()
+                    } else {
+                        canvasWatchJob = scope.launch {
+                            snapshotFlow { controller.canvasExtraTouchActive.value }.collect { extraActive ->
+                                if (extraActive && mode == 0) {
+                                    lockHoldDragSelect()
+                                }
                             }
                         }
-                        curOnButton(btn, true)
-                        try {
-                            tryAwaitRelease()
-                            val elapsed = android.os.SystemClock.uptimeMillis() - downAt
-                            if (elapsed < 12L) {
-                                delay(12L - elapsed)
+                        repositionJob = scope.launch {
+                            delay(550L)
+                            if (mode == 0 && !controller.canvasExtraTouchActive.value && maxDispPx < stationarySlopPx) {
+                                mode = 2
+                                repositioning = true
+                                canvasWatchJob?.cancel()
+                                RemoteHaptics.medium(context)
                             }
-                        } finally {
-                            curOnButton(btn, false)
-                            pressed = false
                         }
                     }
-                )
+
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pt = event.changes.firstOrNull { it.id == down.id }
+                            if (pt == null || !pt.pressed) {
+                                normalUp = pt != null && pt.changedToUp()
+                                break
+                            }
+                            pt.consume()
+                            if (mode == 2) {
+                                val delta = pt.positionChange()
+                                centerX = (centerX + delta.x).coerceIn(
+                                    halfPx + edgePadPx,
+                                    (containerW - halfPx - edgePadPx).coerceAtLeast(halfPx + edgePadPx),
+                                )
+                                centerY = (centerY + delta.y).coerceIn(
+                                    halfPx + edgePadPx,
+                                    (containerH - halfPx - edgePadPx).coerceAtLeast(halfPx + edgePadPx),
+                                )
+                            } else {
+                                val d = (pt.position - downPos).getDistance()
+                                if (d > maxDispPx) maxDispPx = d
+                                if (mode == 0 && maxDispPx >= stationarySlopPx) {
+                                    repositionJob?.cancel()
+                                    repositionJob = null
+                                }
+                            }
+                        }
+                    } finally {
+                        repositionJob?.cancel()
+                        canvasWatchJob?.cancel()
+                        val holdDur = System.currentTimeMillis() - downTime
+                        when (mode) {
+                            1 -> curOnButton(btn, false)
+                            2 -> {
+                                val nx = (centerX / containerW.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                val ny = (centerY / containerH.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                controller.setMouseButtonNormPos(controlId, isLandscape, nx, ny)
+                            }
+                            else -> {
+                                // Only fire clean short tap (<450ms, stationary, normal release; never on cancel/slide-off)
+                                if (normalUp && holdDur < 450L && maxDispPx < stationarySlopPx) {
+                                    RemoteHaptics.click(context)
+                                    curOnButton(btn, true)
+                                    scope.launch(kotlinx.coroutines.NonCancellable) {
+                                        delay(12L)
+                                        curOnButton(btn, false)
+                                    }
+                                }
+                            }
+                        }
+                        repositioning = false
+                        pressed = false
+                    }
+                }
             },
     ) {
         Box(contentAlignment = Alignment.Center) {
@@ -494,74 +736,157 @@ private fun FixedMouseCircleOrb(
 
 @Composable
 private fun VisualScrollSliderTrack(
+    controlId: String,
+    controller: RemoteSessionController,
+    isLandscape: Boolean,
+    containerW: Float,
+    containerH: Float,
+    initialCenter: Offset,
+    opacity: Float,
     onScroll: (dy: Int) -> Unit,
 ) {
+    val context = LocalContext.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val curOnScroll by rememberUpdatedState(onScroll)
+    val trackW = 28.dp
     val trackH = 104.dp
     val thumbH = 36.dp
+    val trackWPx = with(density) { trackW.toPx() }
+    val trackHPx = with(density) { trackH.toPx() }
+    val halfWPx = trackWPx * 0.5f
+    val halfHPx = trackHPx * 0.5f
+    val edgePadPx = with(density) { 8.dp.toPx() }
     val maxTravelPx = with(density) { ((trackH - thumbH) * 0.5f - 3.dp).toPx() }
     val edgeMarginPx = with(density) { 3.dp.toPx() }
+    val stationarySlopPx = with(density) { 6.dp.toPx() }
+
+    var centerX by remember(initialCenter) { mutableFloatStateOf(initialCenter.x) }
+    var centerY by remember(initialCenter) { mutableFloatStateOf(initialCenter.y) }
+    var repositioning by remember { mutableStateOf(false) }
     var thumbOffsetY by remember { mutableFloatStateOf(0f) }
-    val animatedThumbY by androidx.compose.animation.core.animateFloatAsState(
+
+    val animatedThumbY by animateFloatAsState(
         targetValue = thumbOffsetY,
-        animationSpec = androidx.compose.animation.core.spring(dampingRatio = 0.72f, stiffness = androidx.compose.animation.core.Spring.StiffnessMedium),
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
         label = "scroll_thumb_y",
     )
+    val scale by animateFloatAsState(
+        targetValue = if (repositioning) 1.08f else 1f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
+        label = "scroll_scale",
+    )
+
+    val leftPx = (centerX - halfWPx).coerceIn(edgePadPx, (containerW - trackWPx - edgePadPx).coerceAtLeast(edgePadPx))
+    val topPx = (centerY - halfHPx).coerceIn(edgePadPx, (containerH - trackHPx - edgePadPx).coerceAtLeast(edgePadPx))
 
     Box(
         modifier = Modifier
-            .width(28.dp)
+            .offset { IntOffset(leftPx.roundToInt(), topPx.roundToInt()) }
+            .width(trackW)
             .height(trackH)
+            .graphicsLayer {
+                alpha = if (repositioning) 1f else opacity
+                scaleX = scale
+                scaleY = scale
+            }
             .clip(RoundedCornerShape(8.dp))
-            .background(Color(0xCC202227))
-            .pointerInput(Unit) {
-                var accumY = 0f
+            .background(if (repositioning) Color(0xEC2E3B59) else Color(0xCC202227))
+            .border(
+                width = if (repositioning) 1.8.dp else 0.8.dp,
+                color = if (repositioning) RemoteColors.PrimaryBlue else Color(0x24FFFFFF),
+                shape = RoundedCornerShape(8.dp),
+            )
+            .pointerInput(controlId, isLandscape, containerW, containerH) {
                 val stepPx = with(density) { 8.dp.toPx() }
-                var edgeJob: Job? = null
-                var edgeDir = 0
-                fun updateEdge(dir: Int) {
-                    if (dir == edgeDir) return
-                    edgeJob?.cancel()
-                    edgeJob = null
-                    edgeDir = dir
-                    if (dir != 0) {
-                        edgeJob = scope.launch {
-                            delay(140L)
-                            while (true) {
-                                curOnScroll(dir * 90)
-                                delay(65L)
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    val downPos = down.position
+                    var mode = 0 // 0=PENDING, 1=SCROLL, 2=REPOSITION
+                    var maxDispPx = 0f
+                    var accumY = 0f
+                    var edgeJob: Job? = null
+                    var edgeDir = 0
+
+                    fun updateEdge(dir: Int) {
+                        if (dir == edgeDir) return
+                        edgeJob?.cancel()
+                        edgeJob = null
+                        edgeDir = dir
+                        if (dir != 0) {
+                            edgeJob = scope.launch {
+                                delay(140L)
+                                while (true) {
+                                    curOnScroll(dir * 90)
+                                    RemoteHaptics.tick(context)
+                                    delay(65L)
+                                }
                             }
                         }
                     }
-                }
-                detectDragGestures(
-                    onDragStart = { accumY = 0f },
-                    onDragEnd = {
-                        updateEdge(0)
-                        thumbOffsetY = 0f
-                        accumY = 0f
-                    },
-                    onDragCancel = {
-                        updateEdge(0)
-                        thumbOffsetY = 0f
-                        accumY = 0f
-                    },
-                ) { change, dragAmount ->
-                    change.consume()
-                    val nextY = (thumbOffsetY + dragAmount.y).coerceIn(-maxTravelPx, maxTravelPx)
-                    thumbOffsetY = nextY
-                    accumY += dragAmount.y
-                    if (abs(accumY) >= stepPx) {
-                        val ticks = (accumY / stepPx).toInt()
-                        curOnScroll(-ticks * 90)
-                        accumY -= ticks * stepPx
+
+                    val repositionJob = scope.launch {
+                        delay(550L)
+                        if (mode == 0 && maxDispPx < stationarySlopPx) {
+                            mode = 2
+                            repositioning = true
+                            RemoteHaptics.medium(context)
+                        }
                     }
-                    when {
-                        nextY >= maxTravelPx - edgeMarginPx -> updateEdge(-1)
-                        nextY <= -maxTravelPx + edgeMarginPx -> updateEdge(1)
-                        else -> updateEdge(0)
+
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pt = event.changes.firstOrNull { it.id == down.id }
+                            if (pt == null || !pt.pressed) break
+                            pt.consume()
+                            val delta = pt.positionChange()
+                            if (mode == 2) {
+                                centerX = (centerX + delta.x).coerceIn(
+                                    halfWPx + edgePadPx,
+                                    (containerW - halfWPx - edgePadPx).coerceAtLeast(halfWPx + edgePadPx),
+                                )
+                                centerY = (centerY + delta.y).coerceIn(
+                                    halfHPx + edgePadPx,
+                                    (containerH - halfHPx - edgePadPx).coerceAtLeast(halfHPx + edgePadPx),
+                                )
+                            } else {
+                                val dist = (pt.position - downPos).getDistance()
+                                if (dist > maxDispPx) maxDispPx = dist
+                                if (mode == 0 && abs(pt.position.y - downPos.y) >= stationarySlopPx) {
+                                    mode = 1
+                                    repositionJob.cancel()
+                                }
+                                if (mode == 1) {
+                                    val nextY = (thumbOffsetY + delta.y).coerceIn(-maxTravelPx, maxTravelPx)
+                                    thumbOffsetY = nextY
+                                    accumY += delta.y
+                                    if (abs(accumY) >= stepPx) {
+                                        val ticks = (accumY / stepPx).toInt()
+                                        curOnScroll(-ticks * 90)
+                                        RemoteHaptics.tick(context)
+                                        accumY -= ticks * stepPx
+                                    }
+                                    when {
+                                        nextY >= maxTravelPx - edgeMarginPx -> updateEdge(-1)
+                                        nextY <= -maxTravelPx + edgeMarginPx -> updateEdge(1)
+                                        else -> updateEdge(0)
+                                    }
+                                }
+                            }
+                        }
+                    } finally {
+                        repositionJob.cancel()
+                        updateEdge(0)
+                        if (mode == 2) {
+                            val nx = (centerX / containerW.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                            val ny = (centerY / containerH.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                            controller.setMouseButtonNormPos(controlId, isLandscape, nx, ny)
+                        }
+                        repositioning = false
+                        thumbOffsetY = 0f
+                        accumY = 0f
                     }
                 }
             },
@@ -682,6 +1007,7 @@ fun FloatingControlOrb(
                                     if (!didDrag) {
                                         didDrag = true
                                         dragging = true
+                                        RemoteHaptics.medium(context)
                                     }
                                     posXNorm = ((posXNorm * w + dx) / w).coerceIn(0.05f, 0.95f)
                                     posYNorm = ((posYNorm * h + dy) / h).coerceIn(0.08f, 0.92f)
@@ -702,6 +1028,7 @@ fun FloatingControlOrb(
                             posXNorm = snapX
                             prefs.edit().putFloat(keyX, snapX).putFloat(keyY, posYNorm).apply()
                         } else if (movedDist <= tapSlopPx) {
+                            RemoteHaptics.tick(context)
                             curOnExpand()
                         }
                     }
@@ -747,14 +1074,20 @@ fun OnboardingGuideOverlay(
                 Column(
                     modifier = Modifier.align(Alignment.Center).padding(horizontal = 24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(24.dp),
+                    verticalArrangement = Arrangement.spacedBy(20.dp),
                 ) {
-                    Text("鼠标模式手势操作", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                    Row(horizontalArrangement = Arrangement.spacedBy(28.dp)) {
-                        GuideGestureBadge(Icons.Rounded.TouchApp, "按下滑动")
-                        GuideGestureBadge(Icons.Rounded.Pinch, "双指放大")
-                        GuideGestureBadge(Icons.Rounded.SwipeVertical, "双指滚动")
+                    Text("鼠标指针手势", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                        GuideGestureBadge(Icons.Rounded.TouchApp, "单指轻点左键")
+                        GuideGestureBadge(Icons.Rounded.PanTool, "双指轻点右键")
+                        GuideGestureBadge(Icons.Rounded.SwipeVertical, "双指滚动缩放")
                     }
+                    Text(
+                        "单指滑动移动光标 · 双击按住拖拽 · 三指轻点中键",
+                        color = RemoteColors.TextSecondary,
+                        fontSize = 12.5.sp,
+                        textAlign = TextAlign.Center,
+                    )
                     Button(
                         onClick = { onStepChange(1) },
                         shape = CircleShape,
@@ -766,17 +1099,21 @@ fun OnboardingGuideOverlay(
             }
 
             1 -> {
-                Column(modifier = Modifier.fillMaxSize()) {
-                    Row(modifier = Modifier.fillMaxWidth().height(92.dp)) {
-                        HotZoneBanner(Color(0xCCEA580C), "快捷操作-3", "切换操作", Modifier.weight(1f))
-                        HotZoneBanner(Color(0xCC16A34A), "快捷操作-2", "呼出键盘", Modifier.weight(1f))
-                        HotZoneBanner(Color(0xCC2563EB), "右键操作方式", "快捷点击，左键同时替换为右键", Modifier.weight(1f))
-                    }
-                    Spacer(Modifier.weight(1f))
-                    Row(
-                        modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 36.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
+                Column(
+                    modifier = Modifier.align(Alignment.Center).padding(horizontal = 32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    Icon(Icons.Rounded.Mouse, contentDescription = null, tint = RemoteColors.PrimaryBlue, modifier = Modifier.size(42.dp))
+                    Text("悬浮鼠标按键", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        "按住左键的同时单指滑动画面可快速框选拖拽。\n单指静止长按任意按键或滚轮条，可自由拖动调整位置。",
+                        color = RemoteColors.TextSecondary,
+                        fontSize = 13.sp,
+                        textAlign = TextAlign.Center,
+                        lineHeight = 19.sp,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         Surface(onClick = { onStepChange(0) }, shape = CircleShape, color = Color(0xFF3A3D47), modifier = Modifier.size(40.dp)) {
                             Box(contentAlignment = Alignment.Center) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, null, tint = Color.White) }
                         }
@@ -798,9 +1135,9 @@ fun OnboardingGuideOverlay(
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     Icon(Icons.Rounded.SportsEsports, contentDescription = null, tint = RemoteColors.PrimaryBlue, modifier = Modifier.size(42.dp))
-                    Text("控制中心开启按键映射", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Text("自定义按键映射", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                     Text(
-                        "内置办公效率轮盘与 FPS/ARPG 3D 视角方案，并支持完全自由拖拽自定义按键、组合键与滚轮，实现精准操控体验。",
+                        "在「操作」中开启按键映射，可切换预设方案或自由摆放自定义键位。",
                         color = RemoteColors.TextSecondary,
                         fontSize = 13.sp,
                         textAlign = TextAlign.Center,
@@ -833,19 +1170,6 @@ private fun GuideGestureBadge(icon: ImageVector, label: String) {
             }
         }
         Text(label, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-    }
-}
-
-@Composable
-private fun HotZoneBanner(bg: Color, title: String, desc: String, modifier: Modifier) {
-    Column(
-        modifier = modifier.fillMaxHeight().background(bg).padding(10.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Text(title, color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(3.dp))
-        Text(desc, color = Color(0xEEFFFFFF), fontSize = 10.5.sp, textAlign = TextAlign.Center, lineHeight = 13.sp)
     }
 }
 
@@ -1127,7 +1451,7 @@ fun LightFileTransferModal(
                         HorizontalDivider(color = RemoteColors.LightDivider)
                         Spacer(Modifier.weight(1f))
                         Text(
-                            text = "PC 端文件默认接收路径：当前用户 Downloads\\Qlink\n所有传输经 QUIC E2EE + BLAKE3 断点续传校验。",
+                            text = "PC 端默认保存在 Downloads\\Qlink，支持断点续传。",
                             color = RemoteColors.LightTextSecondary,
                             fontSize = 11.5.sp,
                             textAlign = TextAlign.Center,
@@ -1348,7 +1672,7 @@ fun RemoteTerminalModal(
                     .padding(12.dp),
             ) {
                 Text(
-                    text = controller.ptyOutput.ifEmpty { "正在连接 Windows ConPTY 持久化终端..." },
+                    text = controller.ptyOutput.ifEmpty { "正在连接远程终端..." },
                     color = Color(0xFFE6EDF3),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp,

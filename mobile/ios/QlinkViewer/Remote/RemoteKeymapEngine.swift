@@ -526,7 +526,7 @@ struct IOSKeymapRuntimeOverlay: View {
                             radialIdx: visual.radialHighlights[w.id] ?? -1,
                             scrollThumbOffset: visual.scrollThumbOffsets[w.id] ?? 0
                         )
-                        .opacity(max(0.22, store.keymapOpacity))
+                        .opacity(max(0.15, store.keymapOpacity))
                         .position(x: pos.x * geo.size.width, y: pos.y * geo.size.height)
                     }
                     .allowsHitTesting(false)

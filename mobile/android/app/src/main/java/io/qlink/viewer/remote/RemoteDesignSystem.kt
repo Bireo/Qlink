@@ -1,8 +1,14 @@
 package io.qlink.viewer.remote
 
+import android.content.Context
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -12,6 +18,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,9 +41,11 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
@@ -52,6 +61,94 @@ import androidx.compose.ui.window.DialogProperties
  * Strictly mirrors iOS visual geometry, spacing, micro-indicators, and icon hierarchy
  * without iOS Liquid Glass translucency — crisp opaque dark console & clean light sheets.
  */
+object RemoteHaptics {
+    @Volatile
+    var globalEnabled: Boolean = true
+
+    @Suppress("DEPRECATION")
+    private fun vibrator(context: Context): Vibrator? {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+            } else {
+                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+        }.getOrNull()
+    }
+
+    @Suppress("DEPRECATION")
+    fun tick(context: Context, enabled: Boolean = globalEnabled) {
+        if (!enabled) return
+        val v = vibrator(context) ?: return
+        runCatching {
+            if (!v.hasVibrator()) return
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                    v.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK))
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ->
+                    v.vibrate(VibrationEffect.createOneShot(8L, 48))
+                else -> v.vibrate(8L)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun click(context: Context, enabled: Boolean = globalEnabled) {
+        if (!enabled) return
+        val v = vibrator(context) ?: return
+        runCatching {
+            if (!v.hasVibrator()) return
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                    v.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK))
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ->
+                    v.vibrate(VibrationEffect.createOneShot(12L, 90))
+                else -> v.vibrate(12L)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun medium(context: Context, enabled: Boolean = globalEnabled) {
+        if (!enabled) return
+        val v = vibrator(context) ?: return
+        runCatching {
+            if (!v.hasVibrator()) return
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                    v.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK))
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ->
+                    v.vibrate(VibrationEffect.createOneShot(20L, 165))
+                else -> v.vibrate(20L)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun connectSuccess(context: Context, enabled: Boolean = globalEnabled) {
+        if (!enabled) return
+        val v = vibrator(context) ?: return
+        runCatching {
+            if (!v.hasVibrator()) return
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && v.hasAmplitudeControl() ->
+                    v.vibrate(
+                        VibrationEffect.createWaveform(
+                            longArrayOf(0L, 18L, 45L, 24L),
+                            intArrayOf(0, 140, 0, 190),
+                            -1,
+                        )
+                    )
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                    v.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK))
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ->
+                    v.vibrate(VibrationEffect.createWaveform(longArrayOf(0L, 18L, 45L, 24L), -1))
+                else -> v.vibrate(longArrayOf(0L, 18L, 45L, 24L), -1)
+            }
+        }
+    }
+}
+
 object RemoteColors {
     val CanvasBlack = Color(0xFF000000)
     val DrawerBg = Color(0xFF16181D)
@@ -138,6 +235,7 @@ fun AppleCupertinoSwitch(
     activeColor: Color = Color(0xFF34C759),
     inactiveTrackColor: Color = Color(0xFF343844),
 ) {
+    val context = LocalContext.current
     val trackColor by animateColorAsState(
         targetValue = if (checked) activeColor else inactiveTrackColor,
         label = "ios_switch_track",
@@ -155,7 +253,10 @@ fun AppleCupertinoSwitch(
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
-            ) { onCheckedChange(!checked) },
+            ) {
+                RemoteHaptics.tick(context)
+                onCheckedChange(!checked)
+            },
         contentAlignment = Alignment.CenterStart,
     ) {
         Box(
@@ -451,8 +552,14 @@ fun AppleCapsuleButton(
     border: BorderStroke? = null,
     leadingIcon: (@Composable () -> Unit)? = null,
 ) {
+    val context = LocalContext.current
     Surface(
-        onClick = { if (enabled) onClick() },
+        onClick = {
+            if (enabled) {
+                RemoteHaptics.tick(context)
+                onClick()
+            }
+        },
         shape = CircleShape,
         color = if (enabled) containerColor else containerColor.copy(alpha = 0.42f),
         border = border,
@@ -578,10 +685,14 @@ fun RemoteSwitchRow(
     actionLinkText: String? = null,
     onActionLinkClick: (() -> Unit)? = null,
 ) {
+    val context = LocalContext.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
+            .clickable {
+                RemoteHaptics.tick(context)
+                onCheckedChange(!checked)
+            }
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -642,6 +753,7 @@ fun RemoteSegmentedBar(
     modifier: Modifier = Modifier,
     height: Dp = 34.dp,
 ) {
+    val context = LocalContext.current
     Surface(
         modifier = modifier
             .fillMaxWidth()
@@ -671,7 +783,10 @@ fun RemoteSegmentedBar(
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
-                        ) { onSelect(idx) },
+                        ) {
+                            if (idx != selectedIndex) RemoteHaptics.tick(context)
+                            onSelect(idx)
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     Column(
@@ -729,39 +844,48 @@ fun RemoteQuickTile(
     active: Boolean = false,
     onClick: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.96f else 1f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
+        label = "tile_scale",
+    )
     val bg by animateColorAsState(
         targetValue = if (active) RemoteColors.PrimaryBlue else RemoteColors.CardSurfaceAlt,
         label = "tile_bg",
     )
     Surface(
-        onClick = onClick,
+        onClick = {
+            RemoteHaptics.tick(context)
+            onClick()
+        },
+        interactionSource = interactionSource,
         shape = RoundedCornerShape(14.dp),
         color = bg,
         border = BorderStroke(0.7.dp, if (active) Color(0x40FFFFFF) else RemoteColors.Divider),
-        modifier = Modifier.size(width = 64.dp, height = 58.dp),
+        modifier = Modifier
+            .size(width = 64.dp, height = 58.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            },
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 4.dp, vertical = 5.dp),
+                .padding(horizontal = 4.dp, vertical = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
-            Box(
-                modifier = Modifier
-                    .size(28.dp)
-                    .clip(CircleShape)
-                    .background(if (active) Color(0x38FFFFFF) else Color(0x18FFFFFF)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    icon,
-                    contentDescription = label,
-                    tint = Color.White,
-                    modifier = Modifier.size(14.5.dp),
-                )
-            }
-            Spacer(Modifier.height(4.dp))
+            Icon(
+                icon,
+                contentDescription = label,
+                tint = Color.White,
+                modifier = Modifier.size(19.dp),
+            )
+            Spacer(Modifier.height(5.dp))
             Text(
                 text = label,
                 color = if (active) Color.White else Color(0xE6FFFFFF),

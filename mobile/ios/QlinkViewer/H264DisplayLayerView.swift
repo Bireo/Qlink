@@ -452,9 +452,13 @@ final class H264DisplayLayerController {
             }
             if let desc = newDesc {
                 formatDesc = desc
-                let dims = CMVideoFormatDescriptionGetDimensions(desc)
-                if dims.width > 0 && dims.height > 0 {
-                    let aspect = CGFloat(dims.width) / CGFloat(dims.height)
+                let pres = CMVideoFormatDescriptionGetPresentationDimensions(
+                    desc,
+                    usePixelAspectRatio: true,
+                    useCleanAperture: true
+                )
+                if pres.width > 0 && pres.height > 0 {
+                    let aspect = CGFloat(pres.width) / CGFloat(pres.height)
                     stateLock.lock()
                     let changed = abs(_videoAspect - aspect) > 0.005
                     _videoAspect = aspect
@@ -692,10 +696,11 @@ struct H264DisplayLayerView: UIViewRepresentable {
     var keyboardPanY: CGFloat = 0
     let pinchZoomEnabled: Bool
     let resetZoomTick: Int
-    let onTouch: (_ x: Float, _ y: Float, _ relDx: Float, _ relDy: Float, _ phase: UITouch.Phase) -> Void
+    let onTouch: (_ x: Float, _ y: Float, _ relDx: Float, _ relDy: Float, _ viewPt: CGPoint, _ phase: UITouch.Phase) -> Void
     let onTwoFingerScroll: (_ dx: Int32, _ dy: Int32) -> Void
     let onTwoFingerRightClick: () -> Void
     var onThreeFingerMiddleClick: (() -> Void)? = nil
+    var onCanvasTouchActiveChanged: ((Bool) -> Void)? = nil
 
     func makeUIView(context: Context) -> TouchDisplayView {
         let v = TouchDisplayView(controller: controller)
@@ -704,12 +709,13 @@ struct H264DisplayLayerView: UIViewRepresentable {
         v.onTwoFingerScroll = onTwoFingerScroll
         v.onTwoFingerRightClick = onTwoFingerRightClick
         v.onThreeFingerMiddleClick = onThreeFingerMiddleClick
+        v.onCanvasTouchActiveChanged = onCanvasTouchActiveChanged
         v.onViewportChanged = { scale, pan in
             DispatchQueue.main.async {
                 if abs(zoomScale - scale) > 0.005 {
                     zoomScale = scale
                 }
-                if hypot(panOffset.x - pan.x, panOffset.y - pan.y) > 0.5 {
+                if hypot(panOffset.x - pan.x, panOffset.y - pan.y) > 0.25 {
                     panOffset = pan
                 }
             }
@@ -724,6 +730,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
         uiView.onTwoFingerScroll = onTwoFingerScroll
         uiView.onTwoFingerRightClick = onTwoFingerRightClick
         uiView.onThreeFingerMiddleClick = onThreeFingerMiddleClick
+        uiView.onCanvasTouchActiveChanged = onCanvasTouchActiveChanged
         if uiView.lastResetTick != resetZoomTick {
             uiView.lastResetTick = resetZoomTick
             uiView.resetZoom(animated: true)
@@ -736,10 +743,11 @@ struct H264DisplayLayerView: UIViewRepresentable {
     final class TouchDisplayView: UIView, UIGestureRecognizerDelegate {
         let controller: H264DisplayLayerController
         var pinchZoomEnabled: Bool = true
-        var onTouch: ((Float, Float, Float, Float, UITouch.Phase) -> Void)?
+        var onTouch: ((Float, Float, Float, Float, CGPoint, UITouch.Phase) -> Void)?
         var onTwoFingerScroll: ((Int32, Int32) -> Void)?
         var onTwoFingerRightClick: (() -> Void)?
         var onThreeFingerMiddleClick: (() -> Void)?
+        var onCanvasTouchActiveChanged: ((Bool) -> Void)?
         var onViewportChanged: ((CGFloat, CGPoint) -> Void)?
         var lastResetTick: Int = 0
 
@@ -762,6 +770,10 @@ struct H264DisplayLayerView: UIViewRepresentable {
         private var isMultiTouchGestureActive = false
         private var multiTouchWaitingZero = false
         private var twoFingerMoved = false
+        private var threeFingerMoved = false
+        private var gestureContaminated = false
+        private var trackedTouchStarts: [ObjectIdentifier: CGPoint] = [:]
+        private var lastReportedCanvasTouchActive = false
         private var twoFingerMode: TwoFingerMode = .undecided
 
         init(controller: H264DisplayLayerController) {
@@ -797,7 +809,13 @@ struct H264DisplayLayerView: UIViewRepresentable {
             threeFingerTap.delegate = self
             threeFingerTap.cancelsTouchesInView = true
             addGestureRecognizer(threeFingerTap)
+
+            // Strict anti-misfire: 2-finger & 3-finger taps must fail if pinch or 2-finger pan succeeds
             twoFingerTap.require(toFail: threeFingerTap)
+            twoFingerTap.require(toFail: pinch)
+            twoFingerTap.require(toFail: twoFingerPan)
+            threeFingerTap.require(toFail: pinch)
+            threeFingerTap.require(toFail: twoFingerPan)
         }
         required init?(coder: NSCoder) { fatalError() }
 
@@ -805,9 +823,12 @@ struct H264DisplayLayerView: UIViewRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            // Only combine our own pinch / two-finger pan / two-finger tap gestures;
-            // never let external overlay or system edge gestures hijack canvas touches.
-            return gestureRecognizer.view === self && otherGestureRecognizer.view === self
+            // Only combine pinch + two-finger pan; never recognize taps simultaneously with pan/pinch!
+            guard gestureRecognizer.view === self && otherGestureRecognizer.view === self else { return false }
+            if gestureRecognizer is UITapGestureRecognizer || otherGestureRecognizer is UITapGestureRecognizer {
+                return false
+            }
+            return true
         }
 
         override func didMoveToWindow() {
@@ -845,8 +866,8 @@ struct H264DisplayLayerView: UIViewRepresentable {
         }
 
         func applyExternalPanIfNeeded(_ targetPan: CGPoint) {
-            guard scale > 1.01 else { return }
-            guard hypot(panOffset.x - targetPan.x, panOffset.y - targetPan.y) > 0.8 else { return }
+            guard scale > 1.01, !isMultiTouchGestureActive else { return }
+            guard hypot(panOffset.x - targetPan.x, panOffset.y - targetPan.y) > 0.25 else { return }
             panOffset = targetPan
             clampPan()
             applyTransform(animated: false)
@@ -861,18 +882,18 @@ struct H264DisplayLayerView: UIViewRepresentable {
         private func cancelActiveSingleTouch() {
             activeSingleTouch = nil
             lastSingleViewPt = nil
-            onTouch?(0, 0, 0, 0, .cancelled)
+            onTouch?(0, 0, 0, 0, .zero, .cancelled)
         }
 
         @objc private func handleTwoFingerTap(_ gr: UITapGestureRecognizer) {
-            if gr.state == .ended && !twoFingerMoved {
+            if gr.state == .ended && !twoFingerMoved && !threeFingerMoved && !gestureContaminated {
                 cancelActiveSingleTouch()
                 onTwoFingerRightClick?()
             }
         }
 
         @objc private func handleThreeFingerTap(_ gr: UITapGestureRecognizer) {
-            if gr.state == .ended && !twoFingerMoved {
+            if gr.state == .ended && !twoFingerMoved && !threeFingerMoved && !gestureContaminated {
                 cancelActiveSingleTouch()
                 onThreeFingerMiddleClick?()
             }
@@ -900,17 +921,17 @@ struct H264DisplayLayerView: UIViewRepresentable {
                 }
                 self.scrollAccumX += self.scrollVelX
                 self.scrollAccumY += self.scrollVelY
-                let step: CGFloat = 4.0
+                let step: CGFloat = 9.5
                 var wx: Int32 = 0
                 var wy: Int32 = 0
                 if abs(self.scrollAccumY) >= step {
                     let ticks = Int32(self.scrollAccumY / step)
-                    wy = ticks * 20
+                    wy = ticks * 40
                     self.scrollAccumY -= CGFloat(ticks) * step
                 }
                 if abs(self.scrollAccumX) >= step {
                     let ticks = Int32(self.scrollAccumX / step)
-                    wx = -ticks * 20
+                    wx = -ticks * 40
                     self.scrollAccumX -= CGFloat(ticks) * step
                 }
                 if wx != 0 || wy != 0 {
@@ -944,7 +965,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
             case .changed:
                 if twoFingerMode == .scrollOrPan { return }
                 if twoFingerMode == .undecided {
-                    guard abs(gr.scale - 1.0) >= 0.065 else { return }
+                    guard abs(gr.scale - 1.0) >= 0.10 else { return }
                     twoFingerMode = .pinch
                     pinchStartScale = scale
                     pinchStartPan = panOffset
@@ -996,8 +1017,8 @@ struct H264DisplayLayerView: UIViewRepresentable {
             case .changed:
                 if twoFingerMode == .pinch { return }
                 let tr = gr.translation(in: self)
-                // Crisp 5pt deadzone: protects 2-finger tap right-click while engaging trackpad scroll instantly
-                if !twoFingerMoved && hypot(tr.x, tr.y) >= 5.0 {
+                // 12pt deadzone protects 2-finger tap right-click while engaging trackpad scroll cleanly
+                if !twoFingerMoved && hypot(tr.x, tr.y) >= 12.0 {
                     twoFingerMoved = true
                     if twoFingerMode == .undecided {
                         twoFingerMode = .scrollOrPan
@@ -1026,17 +1047,17 @@ struct H264DisplayLayerView: UIViewRepresentable {
                     }
                     scrollAccumX += stepX
                     scrollAccumY += stepY
-                    let threshold: CGFloat = 4.0
+                    let threshold: CGFloat = 9.5
                     var wx: Int32 = 0
                     var wy: Int32 = 0
                     if abs(scrollAccumY) >= threshold {
                         let ticks = Int32(scrollAccumY / threshold)
-                        wy = ticks * 20
+                        wy = ticks * 40
                         scrollAccumY -= CGFloat(ticks) * threshold
                     }
                     if abs(scrollAccumX) >= threshold {
                         let ticks = Int32(scrollAccumX / threshold)
-                        wx = -ticks * 20
+                        wx = -ticks * 40
                         scrollAccumX -= CGFloat(ticks) * threshold
                     }
                     if wx != 0 || wy != 0 {
@@ -1054,8 +1075,9 @@ struct H264DisplayLayerView: UIViewRepresentable {
         }
 
         private func clampPan() {
-            let maxX = max(0, bounds.width * (scale - 1.0) * 0.5)
-            let maxY = max(0, bounds.height * (scale - 1.0) * 0.5)
+            let (_, _, vidW, vidH) = fittedVideoSize()
+            let maxX = max(0, (vidW * scale - bounds.width) * 0.5)
+            let maxY = max(0, (vidH * scale - bounds.height) * 0.5)
             panOffset.x = min(max(-maxX, panOffset.x), maxX)
             panOffset.y = min(max(-maxY, panOffset.y), maxY)
         }
@@ -1115,8 +1137,8 @@ struct H264DisplayLayerView: UIViewRepresentable {
             let unzoomedX = (viewPoint.x - bw * 0.5 - panOffset.x) / z + bw * 0.5
             let unzoomedY = (viewPoint.y - bh * 0.5 - (panOffset.y + keyboardPanY)) / z + bh * 0.5
             let (vx0, vy0, vidW, vidH) = fittedVideoSize()
-            let hardSnap = 4.0 / z
-            let easeBand = 14.0 / z
+            let hardSnap = 2.0 / z
+            let easeBand = 4.0 / z
             let relX = unzoomedX - vx0
             let relY = unzoomedY - vy0
             let nx = Self.ergonomicEdgeAxis(relX, span: vidW, hardSnap: hardSnap, easeBand: easeBand)
@@ -1124,29 +1146,68 @@ struct H264DisplayLayerView: UIViewRepresentable {
             return (nx, ny)
         }
 
+        private func reportCanvasTouchActive(_ active: Bool) {
+            if active != lastReportedCanvasTouchActive {
+                lastReportedCanvasTouchActive = active
+                onCanvasTouchActiveChanged?(active)
+            }
+        }
+
         private func dispatch(_ touches: Set<UITouch>, event: UIEvent?, phase: UITouch.Phase) {
             if phase == .began {
                 stopScrollInertia()
+                if trackedTouchStarts.isEmpty {
+                    gestureContaminated = false
+                    twoFingerMoved = false
+                    threeFingerMoved = false
+                }
+                for t in touches {
+                    trackedTouchStarts[ObjectIdentifier(t)] = t.location(in: self)
+                }
             }
+
+            let selfActiveCount = event?.touches(for: self)?.filter {
+                $0.phase == .began || $0.phase == .moved || $0.phase == .stationary
+            }.count ?? (phase == .ended || phase == .cancelled ? 0 : touches.count)
+
+            if phase == .moved {
+                for t in touches {
+                    let key = ObjectIdentifier(t)
+                    if let start = trackedTouchStarts[key] {
+                        let cur = t.location(in: self)
+                        let disp = hypot(cur.x - start.x, cur.y - start.y)
+                        if selfActiveCount <= 1 && disp >= 8.0 {
+                            gestureContaminated = true
+                        }
+                        if selfActiveCount >= 2 && disp >= 10.0 {
+                            threeFingerMoved = true
+                            twoFingerMoved = true
+                        }
+                    }
+                }
+            }
+
             if phase == .ended || phase == .cancelled {
+                for t in touches {
+                    trackedTouchStarts.removeValue(forKey: ObjectIdentifier(t))
+                }
                 let remaining = event?.touches(for: self)?.filter {
                     !touches.contains($0) && ($0.phase == .began || $0.phase == .moved || $0.phase == .stationary)
                 }.count ?? 0
+                reportCanvasTouchActive(remaining > 0)
                 if multiTouchWaitingZero && remaining == 0 {
                     multiTouchWaitingZero = false
                     isMultiTouchGestureActive = false
                 }
+            } else {
+                reportCanvasTouchActive(selfActiveCount > 0)
             }
+
             if phase == .cancelled {
                 cancelActiveSingleTouch()
                 return
             }
             if isMultiTouchGestureActive { return }
-            // Count ONLY active touches belonging to THIS canvas view (never touches on floating
-            // mouse buttons or virtual keymap widgets, and never already-ended touches in UIEvent).
-            let selfActiveCount = event?.touches(for: self)?.filter {
-                $0.phase == .began || $0.phase == .moved || $0.phase == .stationary
-            }.count ?? touches.count
             if selfActiveCount >= 2 {
                 cancelActiveSingleTouch()
                 return
@@ -1183,7 +1244,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
                 activeSingleTouch = nil
                 lastSingleViewPt = nil
             }
-            onTouch?(nx, ny, relDx, relDy, phase)
+            onTouch?(nx, ny, relDx, relDy, p, phase)
         }
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { dispatch(touches, event: event, phase: .began) }

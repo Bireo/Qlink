@@ -2047,11 +2047,19 @@ export class QlinkHubDO extends DurableObject<Env> {
           } catch {}
         }
         const activeCtrl = live ? activeControlMap.get(d.device_id) : undefined;
+        const resolvedOs = live?.meta.osName || d.os_name;
+        const osLow = resolvedOs.toLowerCase();
+        const isMobile =
+          osLow.includes("android") ||
+          osLow.includes("ios") ||
+          osLow.includes("iphone") ||
+          osLow.includes("ipad");
+        const mobileOnline = isMobile && d.last_seen_ms > 0 && nowMs - d.last_seen_ms <= 65_000;
         devices.push({
           device_id: d.device_id,
           short_id: shortId,
           hostname: live?.meta.hostname || d.hostname,
-          os_name: live?.meta.osName || d.os_name,
+          os_name: resolvedOs,
           alias: d.alias,
           mac_address: d.mac_address,
           allow_control: d.allow_control !== 0,
@@ -2059,7 +2067,7 @@ export class QlinkHubDO extends DurableObject<Env> {
           wallpaper_b64: d.wallpaper_b64 || "",
           hardware,
           installed_apps: installedApps,
-          online: Boolean(live),
+          online: Boolean(live) || mobileOnline,
           in_control: Boolean(activeCtrl),
           controlled_by_id: activeCtrl?.controller_device_id || "",
           controlled_by_name: activeCtrl?.controller_name || "",
@@ -2073,6 +2081,36 @@ export class QlinkHubDO extends DurableObject<Env> {
         stun: this.env.PUBLIC_STUN_ADDR || "stun.miwifi.com:3478",
         devices,
       });
+    }
+
+    if (path === "/api/devices/heartbeat" && request.method === "POST") {
+      const user = await this.requireAccount(request);
+      if (!user) return jsonResp({ error: "未登录或登录已过期" }, 401);
+      const body = (await request.json()) as {
+        device_id?: string;
+        online?: boolean;
+        hardware?: Record<string, unknown>;
+      };
+      const rawId = (body.device_id || "").trim();
+      if (!rawId) return jsonResp({ error: "缺少 device_id" }, 400);
+      const row = this.sql
+        .exec(`SELECT device_id, owner_account_id, hardware_json FROM devices WHERE device_id = ? OR short_id = ?`, rawId, rawId)
+        .toArray()[0] as { device_id: string; owner_account_id: string; hardware_json?: string } | undefined;
+      if (!row) return jsonResp({ error: "设备不存在或已移除" }, 404);
+      if (row.owner_account_id !== user.id) return jsonResp({ error: "无权更新该设备状态" }, 403);
+      const nextSeen = body.online === false ? 0 : Date.now();
+      let hardwareJson = row.hardware_json || "";
+      if (body.hardware && typeof body.hardware === "object") {
+        const serialized = JSON.stringify(body.hardware);
+        if (serialized.length <= 4096) hardwareJson = serialized;
+      }
+      this.sql.exec(
+        `UPDATE devices SET last_seen_ms = ?, hardware_json = ? WHERE device_id = ?`,
+        nextSeen,
+        hardwareJson,
+        row.device_id
+      );
+      return jsonResp({ ok: true });
     }
 
     if (path === "/api/devices/bind" && request.method === "POST") {

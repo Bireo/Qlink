@@ -2,7 +2,6 @@ import React, { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   Check,
-  ChevronRight,
   Copy,
   Eye,
   EyeOff,
@@ -11,21 +10,18 @@ import {
   Info,
   Laptop,
   Lock,
-  Monitor,
   Network,
   Pencil,
   Play,
   Plus,
   Power,
-  SlidersHorizontal,
-  Smartphone,
+  RotateCcw,
   Sparkles,
   Star,
   Terminal,
   Trash2,
-  VolumeX,
-  Wifi,
   X,
+  Zap,
 } from "./AnimatedIcons";
 import {
   AccountDevice,
@@ -46,6 +42,16 @@ import {
 } from "../utils/security";
 import { AnimatedStarSvg, QlinkBrandSvg } from "./AnimatedIcons";
 
+function isMobileOs(osName: string): boolean {
+  const lower = (osName || "").toLowerCase();
+  return (
+    lower.includes("ios") ||
+    lower.includes("android") ||
+    lower.includes("ipad") ||
+    lower.includes("iphone")
+  );
+}
+
 /* ==================== OS Branded Badge Icons (matching Screenshot 1) ==================== */
 export const OsTileIcon: React.FC<{ osName: string; online?: boolean; size?: number }> = ({
   osName,
@@ -65,9 +71,15 @@ export const OsTileIcon: React.FC<{ osName: string; online?: boolean; size?: num
       style={{ width: size, height: size }}
     >
       {isIos ? (
-        <Smartphone size={iconSize} strokeWidth={2} />
+        /* Crisp Apple glyph */
+        <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M16.365 1.43c0 1.14-.493 2.27-1.177 3.08-.744.9-1.99 1.57-2.987 1.57-.12 0-.23-.02-.3-.03-.01-.06-.04-.22-.04-.39 0-1.15.572-2.27 1.206-2.98.804-.94 2.142-1.64 3.248-1.68.03.13.05.28.05.43zm4.565 15.71c-.03.07-.463 1.58-1.518 3.12-.945 1.34-1.94 2.71-3.43 2.71-1.517 0-1.9-.88-3.63-.88-1.698 0-2.302.91-3.67.91-1.377 0-2.332-1.26-3.428-2.8-1.287-1.82-2.323-4.63-2.323-7.28 0-4.28 2.797-6.55 5.552-6.55 1.448 0 2.675.95 3.6.95.865 0 2.222-1.01 3.902-1.01.613 0 2.886.06 4.374 2.19-.13.09-2.383 1.37-2.383 4.19 0 3.26 2.854 4.42 2.955 4.45z" />
+        </svg>
       ) : isAndroid ? (
-        <Smartphone size={iconSize} strokeWidth={2} />
+        /* Crisp Android head glyph */
+        <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M17.6 9.48l1.84-3.18a.48.48 0 0 0-.18-.65.48.48 0 0 0-.65.18l-1.87 3.23A10.9 10.9 0 0 0 12 8c-1.72 0-3.34.39-4.74 1.06L5.39 5.83a.48.48 0 0 0-.65-.18.48.48 0 0 0-.18.65L6.4 9.48A9.85 9.85 0 0 0 2 17.5h20a9.85 9.85 0 0 0-4.4-8.02zM7.5 14.5a1.1 1.1 0 1 1 0-2.2 1.1 1.1 0 0 1 0 2.2zm9 0a1.1 1.1 0 1 1 0-2.2 1.1 1.1 0 0 1 0 2.2z" />
+        </svg>
       ) : isMac ? (
         <Laptop size={iconSize} strokeWidth={2} />
       ) : (
@@ -189,9 +201,27 @@ export const DeviceInfoModal: React.FC<{
   localProfile: SystemProfile | null;
   onClose: () => void;
   onOpenDetail?: () => void;
+  onEdit?: () => void;
+  onRemove?: () => Promise<void> | void;
   onToast: (msg: string) => void;
-}> = ({ device, isSelf, localProfile, onClose, onOpenDetail, onToast }) => {
+}> = ({ device, isSelf, localProfile, onClose, onOpenDetail, onEdit, onRemove, onToast }) => {
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const isMobile = isMobileOs(device.os_name);
   const hw = device.hardware || (isSelf && localProfile ? localProfile : undefined);
+  const emptyLabel = isMobile ? "暂未上报" : "等待上报";
+
+  const handleConfirmRemove = async () => {
+    if (!onRemove || removing) return;
+    setRemoving(true);
+    try {
+      await onRemove();
+      onClose();
+    } finally {
+      setRemoving(false);
+    }
+  };
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-box" onClick={(e) => e.stopPropagation()}>
@@ -230,30 +260,30 @@ export const DeviceInfoModal: React.FC<{
               </div>
             </div>
             <div className="info-kv">
-              <span>操作系统</span>
+              <span>{isMobile ? "系统" : "操作系统"}</span>
               <span>{hw?.os_version || device.os_name}</span>
             </div>
             <div className="info-kv">
-              <span>处理器</span>
-              <span>{hw?.cpu || "等待上报"}</span>
+              <span>{isMobile ? "芯片" : "处理器"}</span>
+              <span>{hw?.cpu || emptyLabel}</span>
             </div>
             <div className="info-kv">
-              <span>显卡</span>
-              <span>{hw?.gpu || "等待上报"}</span>
+              <span>{isMobile ? "机型" : "显卡"}</span>
+              <span>{hw?.gpu || emptyLabel}</span>
             </div>
             <div className="info-kv">
               <span>内存</span>
               <span>{hw?.ram_gb ? `${hw.ram_gb} GB` : "—"}</span>
             </div>
             <div className="info-kv">
-              <span>显示器</span>
+              <span>{isMobile ? "屏幕" : "显示器"}</span>
               <span>{hw?.screen || "—"}</span>
             </div>
             <div className="info-kv">
               <span>局域网 IP</span>
               <span className="mono">{hw?.lan_ip || "—"}</span>
             </div>
-            {device.mac_address && (
+            {!isMobile && device.mac_address && (
               <div className="info-kv">
                 <span>MAC 地址</span>
                 <span className="mono">{device.mac_address}</span>
@@ -262,21 +292,63 @@ export const DeviceInfoModal: React.FC<{
           </div>
         </div>
 
-        <div className="modal-foot">
-          {onOpenDetail && (
-            <button
-              className="btn btn-primary btn-sm"
-              onClick={() => {
-                onClose();
-                onOpenDetail();
-              }}
-            >
-              打开设备主页
+        <div className="modal-foot" style={{ justifyContent: "space-between" }}>
+          <div className="inline-row" style={{ gap: 6 }}>
+            {!isSelf && onRemove && (
+              confirmRemove ? (
+                <>
+                  <button
+                    className="btn btn-danger btn-sm"
+                    disabled={removing}
+                    onClick={() => void handleConfirmRemove()}
+                  >
+                    {removing ? "移除中..." : "确认移除"}
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    disabled={removing}
+                    onClick={() => setConfirmRemove(false)}
+                  >
+                    取消
+                  </button>
+                </>
+              ) : (
+                <button
+                  className="btn btn-danger btn-sm"
+                  onClick={() => setConfirmRemove(true)}
+                >
+                  <Trash2 size={12} /> 移除设备
+                </button>
+              )
+            )}
+          </div>
+          <div className="inline-row" style={{ gap: 8 }}>
+            {onEdit && (
+              <button
+                className="btn btn-sm"
+                onClick={() => {
+                  onClose();
+                  onEdit();
+                }}
+              >
+                <Pencil size={12} /> 编辑
+              </button>
+            )}
+            {onOpenDetail && (
+              <button
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  onClose();
+                  onOpenDetail();
+                }}
+              >
+                打开设备主页
+              </button>
+            )}
+            <button className="btn btn-sm" onClick={onClose}>
+              关闭
             </button>
-          )}
-          <button className="btn btn-sm" onClick={onClose}>
-            关闭
-          </button>
+          </div>
         </div>
       </div>
     </div>
@@ -438,13 +510,13 @@ const QUICK_KINDS: {
   needParam?: string;
   icon: React.ReactNode;
 }[] = [
-  { kind: "privacy", label: "隐私办公模式", desc: "开启防窥黑屏并静音远端扬声器", icon: <EyeOff size={15} /> },
-  { kind: "view_only", label: "观摩观看模式", desc: "只看不控，避免误触远端键鼠", icon: <Eye size={15} /> },
-  { kind: "gamepad", label: "游戏手柄直连", desc: "启用 125Hz 手柄映射与语音麦克风", icon: <Gamepad2 size={15} /> },
-  { kind: "shell", label: "远程终端会话", desc: "直达指定名称的持久化 ConPTY 终端", needParam: "会话名（如 dev）", icon: <Terminal size={15} /> },
-  { kind: "files", label: "远端目录直达", desc: "一键打开远端常用文件夹浏览", needParam: "远端目录（如 D:\\Projects）", icon: <FolderOpen size={15} /> },
-  { kind: "forward", label: "端口穿透直连", desc: "启动远控并自动建立 QUIC 端口映射", needParam: "规则（如 18080:127.0.0.1:8080）", icon: <Network size={15} /> },
-  { kind: "desktop", label: "标准极速桌面", desc: "使用当前画质直接进入桌面", icon: <Play size={15} /> },
+  { kind: "privacy", label: "隐私黑屏", desc: "远端黑屏静音防旁观", icon: <EyeOff size={15} /> },
+  { kind: "view_only", label: "仅观看", desc: "只看不控，避免误触键鼠", icon: <Eye size={15} /> },
+  { kind: "gamepad", label: "手柄模式", desc: "透传手柄与语音麦克风", icon: <Gamepad2 size={15} /> },
+  { kind: "shell", label: "远程终端", desc: "直达指定名称的终端会话", needParam: "会话名（如 dev）", icon: <Terminal size={15} /> },
+  { kind: "files", label: "远端目录", desc: "一键打开远端常用文件夹", needParam: "远端目录（如 D:\\Projects）", icon: <FolderOpen size={15} /> },
+  { kind: "forward", label: "端口映射", desc: "连接时自动建立端口转发", needParam: "规则（如 18080:127.0.0.1:8080）", icon: <Network size={15} /> },
+  { kind: "desktop", label: "标准桌面", desc: "使用当前画质直接进入桌面", icon: <Play size={15} /> },
 ];
 
 const FALLBACK_DESKTOP_APPS: InstalledDesktopApp[] = [
@@ -478,7 +550,7 @@ export const QuickLaunchModal: React.FC<{
   const [search, setSearch] = useState("");
   const [selectedTargets, setSelectedTargets] = useState<Set<string>>(() => new Set());
   const [kind, setKind] = useState<QuickLaunchItem["kind"]>("privacy");
-  const [name, setName] = useState("隐私办公");
+  const [name, setName] = useState("隐私黑屏");
   const [param, setParam] = useState("");
 
   const appCatalog = installedApps && installedApps.length > 0 ? installedApps : FALLBACK_DESKTOP_APPS;
@@ -898,38 +970,26 @@ export const ProfileEditModal: React.FC<{
 /* ==================== Unified Apple Glass "More Functions" Toolbox Modal ==================== */
 export const DeviceMoreToolsModal: React.FC<{
   device: AccountDevice;
-  forwardCount: number;
   onClose: () => void;
   onEnterPrivacy: () => void;
-  onEnterMuted: () => void;
+  onEnterViewOnly: () => void;
   onEnterGamepad: () => void;
   onLockHost: () => void;
   onRemotePower?: (action: "shutdown" | "reboot") => void;
   isSelf?: boolean;
   onSendWol: () => void;
-  onOpenFiles: () => void;
-  onOpenForwards: () => void;
   onOpenEdit: () => void;
-  onOpenInspect: () => void;
-  onOpenMediaSettings: () => void;
-  onOpenNetworkDiag: () => void;
 }> = ({
   device,
-  forwardCount,
   onClose,
   onEnterPrivacy,
-  onEnterMuted,
+  onEnterViewOnly,
   onEnterGamepad,
   onLockHost,
   onRemotePower,
   isSelf = false,
   onSendWol,
-  onOpenFiles,
-  onOpenForwards,
   onOpenEdit,
-  onOpenInspect,
-  onOpenMediaSettings,
-  onOpenNetworkDiag,
 }) => {
   const name = device.alias || device.hostname;
   return (
@@ -945,7 +1005,7 @@ export const DeviceMoreToolsModal: React.FC<{
                 更多功能
               </div>
               <div className="set-sub" style={{ marginTop: 1 }}>
-                {name} · {device.online ? "在线就绪" : "当前离线"}
+                {name} · {device.online ? "在线" : "离线"}
               </div>
             </div>
           </div>
@@ -956,7 +1016,7 @@ export const DeviceMoreToolsModal: React.FC<{
 
         <div className="modal-body more-tools-body">
           {/* Section 1: Launch Modes */}
-          <div className="more-section-label">快捷连接模式</div>
+          <div className="more-section-label">连接模式</div>
           <div className="more-tools-grid">
             <button
               className="more-tool-tile"
@@ -970,7 +1030,7 @@ export const DeviceMoreToolsModal: React.FC<{
                 <EyeOff size={17} />
               </span>
               <div className="more-tile-text">
-                <div className="more-tile-title">隐私黑屏进入</div>
+                <div className="more-tile-title">隐私黑屏</div>
                 <div className="more-tile-desc">远端黑屏静音防旁观</div>
               </div>
             </button>
@@ -980,15 +1040,15 @@ export const DeviceMoreToolsModal: React.FC<{
               disabled={!device.online}
               onClick={() => {
                 onClose();
-                onEnterMuted();
+                onEnterViewOnly();
               }}
             >
               <span className="more-tile-icon teal">
-                <VolumeX size={17} />
+                <Eye size={17} />
               </span>
               <div className="more-tile-text">
-                <div className="more-tile-title">静音模式进入</div>
-                <div className="more-tile-desc">远端静音，仅本机发声</div>
+                <div className="more-tile-title">仅观看</div>
+                <div className="more-tile-desc">只看不控，避免误触</div>
               </div>
             </button>
 
@@ -1004,32 +1064,15 @@ export const DeviceMoreToolsModal: React.FC<{
                 <Gamepad2 size={17} />
               </span>
               <div className="more-tile-text">
-                <div className="more-tile-title">手柄游戏直连</div>
-                <div className="more-tile-desc">透传虚拟手柄与麦克风</div>
-              </div>
-            </button>
-
-            <button
-              className="more-tool-tile"
-              disabled={!device.online}
-              onClick={() => {
-                onClose();
-                onOpenFiles();
-              }}
-            >
-              <span className="more-tile-icon blue">
-                <FolderOpen size={17} />
-              </span>
-              <div className="more-tile-text">
-                <div className="more-tile-title">直达文件传输</div>
-                <div className="more-tile-desc">打开双栏文件管理面板</div>
+                <div className="more-tile-title">手柄模式</div>
+                <div className="more-tile-desc">透传手柄与语音麦克风</div>
               </div>
             </button>
           </div>
 
           {/* Section 2: Power & Security */}
           <div className="more-section-label" style={{ marginTop: 14 }}>
-            电源与安全控制
+            电源与安全
           </div>
           <div className="more-tools-grid">
             <button
@@ -1044,8 +1087,8 @@ export const DeviceMoreToolsModal: React.FC<{
                 <Lock size={17} />
               </span>
               <div className="more-tile-text">
-                <div className="more-tile-title">远端立即锁屏</div>
-                <div className="more-tile-desc">锁定远端 Windows 会话</div>
+                <div className="more-tile-title">远程锁屏</div>
+                <div className="more-tile-desc">立即锁定远端屏幕</div>
               </div>
             </button>
 
@@ -1061,12 +1104,12 @@ export const DeviceMoreToolsModal: React.FC<{
               }}
             >
               <span className="more-tile-icon green">
-                <Power size={17} />
+                <Zap size={17} />
               </span>
               <div className="more-tile-text">
-                <div className="more-tile-title">远程开机 (WoL)</div>
+                <div className="more-tile-title">远程唤醒</div>
                 <div className="more-tile-desc">
-                  {device.mac_address ? `唤醒 ${device.mac_address}` : "先配置 MAC 地址以启用"}
+                  {device.mac_address ? `唤醒 ${device.mac_address}` : "先配置 MAC 地址"}
                 </div>
               </div>
             </button>
@@ -1082,11 +1125,11 @@ export const DeviceMoreToolsModal: React.FC<{
                   }}
                 >
                   <span className="more-tile-icon amber">
-                    <Power size={17} />
+                    <RotateCcw size={17} />
                   </span>
                   <div className="more-tile-text">
-                    <div className="more-tile-title">远程重启电脑</div>
-                    <div className="more-tile-desc">无需进入远控桌面</div>
+                    <div className="more-tile-title">重启</div>
+                    <div className="more-tile-desc">远程重启该设备</div>
                   </div>
                 </button>
                 <button
@@ -1101,99 +1144,12 @@ export const DeviceMoreToolsModal: React.FC<{
                     <Power size={17} />
                   </span>
                   <div className="more-tile-text">
-                    <div className="more-tile-title" style={{ color: "#ef4444" }}>远程关机</div>
-                    <div className="more-tile-desc">无需进入远控桌面</div>
+                    <div className="more-tile-title" style={{ color: "#ef4444" }}>关机</div>
+                    <div className="more-tile-desc">远程关闭该设备</div>
                   </div>
                 </button>
               </>
             )}
-          </div>
-
-          {/* Section 3: Device & Network Management */}
-          <div className="more-section-label" style={{ marginTop: 14 }}>
-            设备管理与诊断
-          </div>
-          <div className="more-list-group">
-            <button
-              className="more-list-row"
-              onClick={() => {
-                onClose();
-                onOpenForwards();
-              }}
-            >
-              <span className="more-row-left">
-                <Network size={15} color="var(--accent)" />
-                <span>QUIC 端口映射管理</span>
-              </span>
-              <span className="more-row-right">
-                {forwardCount > 0 && <span className="nav-count-pill">{forwardCount} 条规则</span>}
-                <ChevronRight size={14} />
-              </span>
-            </button>
-
-            <button
-              className="more-list-row"
-              onClick={() => {
-                onClose();
-                onOpenEdit();
-              }}
-            >
-              <span className="more-row-left">
-                <Pencil size={15} color="var(--accent)" />
-                <span>编辑设备备注与 MAC 地址</span>
-              </span>
-              <span className="more-row-right">
-                <ChevronRight size={14} />
-              </span>
-            </button>
-
-            <button
-              className="more-list-row"
-              onClick={() => {
-                onClose();
-                onOpenInspect();
-              }}
-            >
-              <span className="more-row-left">
-                <Info size={15} color="var(--accent)" />
-                <span>查看完整硬件配置信息</span>
-              </span>
-              <span className="more-row-right">
-                <ChevronRight size={14} />
-              </span>
-            </button>
-
-            <button
-              className="more-list-row"
-              onClick={() => {
-                onClose();
-                onOpenMediaSettings();
-              }}
-            >
-              <span className="more-row-left">
-                <SlidersHorizontal size={15} color="var(--accent)" />
-                <span>画质、帧率与串流参数</span>
-              </span>
-              <span className="more-row-right">
-                <ChevronRight size={14} />
-              </span>
-            </button>
-
-            <button
-              className="more-list-row"
-              onClick={() => {
-                onClose();
-                onOpenNetworkDiag();
-              }}
-            >
-              <span className="more-row-left">
-                <Wifi size={15} color="var(--accent)" />
-                <span>P2P 网络连通性诊断</span>
-              </span>
-              <span className="more-row-right">
-                <ChevronRight size={14} />
-              </span>
-            </button>
           </div>
         </div>
       </div>
@@ -1303,19 +1259,24 @@ export const DeviceEditModal: React.FC<{
   onClose: () => void;
   onToast: (msg: string) => void;
 }> = ({ device, isSelf, onSave, onRemove, onClose, onToast }) => {
+  const isMobile = isMobileOs(device.os_name);
   const [alias, setAlias] = useState(device.alias || device.hostname);
   const [mac, setMac] = useState(device.mac_address || "");
   const [saving, setSaving] = useState(false);
 
   const handleSave = async () => {
-    const macCheck = validateMacAddress(mac);
-    if (!macCheck.ok) {
-      onToast(macCheck.error);
-      return;
+    let nextMac = "";
+    if (!isMobile) {
+      const macCheck = validateMacAddress(mac);
+      if (!macCheck.ok) {
+        onToast(macCheck.error);
+        return;
+      }
+      nextMac = macCheck.value;
     }
     setSaving(true);
     try {
-      await onSave(alias.trim(), macCheck.value);
+      await onSave(alias.trim(), nextMac);
       onClose();
     } finally {
       setSaving(false);
@@ -1352,15 +1313,17 @@ export const DeviceEditModal: React.FC<{
                 maxLength={40}
               />
             </div>
-            <div>
-              <div className="field-label">网卡 MAC 地址（用于远程开机 WoL）</div>
-              <input
-                className="input mono"
-                value={mac}
-                onChange={(e) => setMac(e.target.value)}
-                placeholder="AA:BB:CC:DD:EE:FF"
-              />
-            </div>
+            {!isMobile && (
+              <div>
+                <div className="field-label">网卡 MAC 地址（用于远程唤醒）</div>
+                <input
+                  className="input mono"
+                  value={mac}
+                  onChange={(e) => setMac(e.target.value)}
+                  placeholder="AA:BB:CC:DD:EE:FF"
+                />
+              </div>
+            )}
           </div>
         </div>
 

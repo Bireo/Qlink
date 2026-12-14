@@ -239,6 +239,10 @@ final class QlinkBridge: ObservableObject {
             // M3: Watch Wi-Fi <-> 5G / route transitions via native NWPathMonitor (<50ms roaming trigger)
             let cbBox = self.mediaCallbacks
             pathMonitor.pathUpdateHandler = { path in
+                let isCellular = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi) && !path.usesInterfaceType(.wiredEthernet)
+                if let rawH = cbBox.rawHandle {
+                    qlink_client_set_cellular_network(rawH, isCellular)
+                }
                 let ifNames = path.availableInterfaces.map { $0.name }.joined(separator: ",")
                 let key = "\(path.status)|\(path.usesInterfaceType(.wifi))|\(path.usesInterfaceType(.cellular))|\(ifNames)"
                 if cbBox.updateNetPathKey(key) {
@@ -399,24 +403,30 @@ final class QlinkBridge: ObservableObject {
 
     private static func localizeStatusDetail(_ raw: String) -> String {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if t.isEmpty { return "优化连接路径..." }
+        if t.isEmpty { return "连接信令服务..." }
+        // Pass through Rust Chinese connection stages verbatim without overwriting
+        if t.unicodeScalars.contains(where: { $0.value >= 0x4E00 && $0.value <= 0x9FFF }) {
+            return t
+        }
         let low = t.lowercased()
-        if low.contains("connecting") { return "正在连接服务器..." }
+        if low.contains("connecting") { return "连接信令服务..." }
         if low.contains("timeout") || low.contains("timed out") { return "连接超时，正在重试..." }
         if low.contains("offline") || low.contains("not found") { return "目标设备当前不在线" }
         if low.contains("closed") || low.contains("disconnect") || low.contains("reset") { return "连接已断开" }
         if low.contains("auth") || low.contains("code") { return "等待协助验证码验证..." }
-        if low.contains("relay") { return "正在建立加密中转通道..." }
-        // If already Chinese, show concisely
-        if t.unicodeScalars.contains(where: { $0.value >= 0x4E00 && $0.value <= 0x9FFF }) {
-            return t
-        }
+        if low.contains("relay") { return "建立加密通道..." }
         return "正在优化连接路径..."
     }
 
     func setAllowPureRelay(_ allow: Bool) {
         if let h = handle {
             qlink_client_set_allow_pure_relay(h, allow)
+        }
+    }
+
+    func setCellularNetwork(_ isCellular: Bool) {
+        if let h = handle {
+            qlink_client_set_cellular_network(h, isCellular)
         }
     }
 
@@ -462,13 +472,16 @@ final class QlinkBridge: ObservableObject {
             phase: "CONNECTING",
             data: ["target": targetId, "force_relay": forceRelay, "relay_assist": relayAssist]
         )
+        let curPath = pathMonitor.currentPath
+        let isCellular = curPath.usesInterfaceType(.cellular) && !curPath.usesInterfaceType(.wifi) && !curPath.usesInterfaceType(.wiredEthernet)
+        setCellularNetwork(isCellular)
         qlink_client_set_allow_pure_relay(h, allowPureRelay)
         isConnected = false
         hasFirstVideoFrame = false
         lastVideoFrameAt = .distantPast
         lastTelemetryExAt = .distantPast
         telemetry = RemoteTelemetry(routeName: "智能选路")
-        statusText = "正在连接服务器..."
+        statusText = "连接信令服务..."
         audioEngine.resetForNewSession()
         videoController.resetForNewSession()
         let ud = Unmanaged.passUnretained(self).toOpaque()
@@ -497,7 +510,7 @@ final class QlinkBridge: ObservableObject {
                         if !route.isEmpty { t.routeName = route }
                         t.isRelayOnly = route.contains("纯中转") || route.localizedCaseInsensitiveContains("relay")
                         bridge.telemetry = t
-                        bridge.statusText = "正在加载桌面画面..."
+                        bridge.statusText = "同步桌面画面..."
                         bridge.requestIdr()
                     case QLINK_STATE_ERROR:
                         bridge.isConnected = false

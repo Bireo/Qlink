@@ -229,24 +229,14 @@ fn compute_tier_encode_dimensions(
 }
 
 /// Applies route-aware bitrate ceiling to manual quality tiers:
-/// - LAN: unlocks full requested tier up to 60 Mbps (`MAX_BITRATE_KBPS`).
-/// - Direct P2P (5G/WAN): maps `4K -> 40M`, `Original -> 32M`, `UHD -> 24M` (custom cap `40M`)
-///   so high-motion scenes hit crisp bitrates while staying safe from cellular bufferbloat.
+/// - LAN & Direct P2P: unlocks full requested tier up to 60 Mbps (`MAX_BITRATE_KBPS`).
 /// - Relay: caps to `AUTO_CEILING_KBPS` (16 Mbps).
 fn route_manual_bitrate_cap(route: qlink_net::connector::RouteKind, requested_kbps: u32) -> u32 {
     let req = requested_kbps.clamp(1_000, qlink_proto::quality::MAX_BITRATE_KBPS);
-    if route.is_lan() {
-        req
-    } else if route.is_relay() {
+    if route.is_relay() {
         req.min(qlink_media::governor::AUTO_CEILING_KBPS)
-    } else if req >= 50_000 {
-        40_000
-    } else if req >= 34_000 {
-        32_000
-    } else if req >= 20_000 {
-        24_000
     } else {
-        req.min(40_000)
+        req
     }
 }
 
@@ -1554,6 +1544,7 @@ async fn serve_peer(
     let mut fast_mouse_rx = peer.take_fast_mouse_rx();
     let mut fast_input_rx = peer.take_fast_input_rx();
     let peer_supports_opus = Arc::new(AtomicBool::new(false));
+    let peer_is_cellular = Arc::new(AtomicBool::new(false));
     let peer_hevc_444_cap = Arc::new(AtomicBool::new(false));
     // Default to 4:2:0 (faster, smaller IDRs, universal DXVA NV12 SRV zero-copy) until Viewer
     // explicitly opts into "真彩 4:4:4" (`quality:chroma=444`).
@@ -2490,6 +2481,12 @@ async fn serve_peer(
                             peer_hevc_444_decode.store(want_444, Ordering::Release);
                             peer_hw_cursor_passthrough
                                 .store(v2 && h.supports_hw_cursor_passthrough, Ordering::Release);
+                        }
+                        let is_cellular_now = h.cellular_network;
+                        peer_is_cellular.store(is_cellular_now, Ordering::Release);
+                        if is_cellular_now && !peer.current_route().is_lan() {
+                            peer.set_dynamic_fec_floor(0.06);
+                            tracing::info!("Viewer reported active 4G/5G cellular link: enabled real cellular FEC/jitter profile");
                         }
                         // shortcut: mousiki v0.2.1 pure-Rust Opus has 8.3 dB metallic speech distortion;
                         // force 36.3 dB stateful Stereo ADPCM over +8 STREAM_AUDIO_V2 until official C libopus is bundled.
@@ -3792,11 +3789,16 @@ async fn serve_peer(
                         // >=45ms links (returning +11% real bitrate to video clarity!) and surge
                         // immediately to 14%-26% the instant real loss or unrecovered frames appear.
                         let wan_base_fec = if !live_route.is_lan() {
-                            if base_dl_loss >= 2.0 {
-                                0.20
+                            if base_dl_loss >= 4.0 {
+                                0.18
+                            } else if base_dl_loss >= 2.0 {
+                                0.12
                             } else if base_dl_loss >= 1.0 {
-                                0.14
-                            } else if effective_rtt_ms >= 45.0 || peer.path.hotspot_link {
+                                0.08
+                            } else if peer_is_cellular.load(Ordering::Relaxed)
+                                || peer.path.hotspot_link
+                                || effective_rtt_ms >= 55.0
+                            {
                                 0.04
                             } else {
                                 0.0
@@ -3806,7 +3808,7 @@ async fn serve_peer(
                         };
                         if fec_unrec_1s >= 2 || base_dl_loss >= 6.0 {
                             fec_boost_until = Some(now_telem + Duration::from_millis(2500));
-                            peer.set_dynamic_fec_floor(if live_route.is_lan() { 0.10 } else { 0.26 });
+                            peer.set_dynamic_fec_floor(if live_route.is_lan() { 0.08 } else { 0.22 });
                         } else if fec_boost_until.is_none_or(|u| now_telem >= u) {
                             fec_boost_until = None;
                             peer.set_dynamic_fec_floor(wan_base_fec);
@@ -4096,9 +4098,9 @@ async fn serve_peer(
                                 && ((is_auto_q && (clamped <= cur_br || link_clean_for_ramp)) || allow_manual_adapt)
                             {
                                 // Record congestion ceiling when backing off on non-LAN so manual ramp-up
-                                // holds steady at ~88% of link capacity instead of sawtooth oscillating!
+                                // settles smoothly without locking below target for 15s!
                                 if !is_auto_q && !live_route.is_lan() && clamped < cur_br {
-                                    let safe_ceil = ((cur_br as u64 * 88) / 100)
+                                    let safe_ceil = ((cur_br as u64 * 92) / 100)
                                         .max(clamped as u64) as u32;
                                     manual_congestion_ceil = Some((safe_ceil, now_telem));
                                     last_manual_ramp = now_telem;
@@ -4139,12 +4141,12 @@ async fn serve_peer(
                                 Duration::from_millis(800)
                             };
                             if let Some((ceil_kbps, since)) = manual_congestion_ceil {
-                                if since.elapsed() >= Duration::from_secs(15)
-                                    && rtt_queue_ms < 25.0
-                                    && fec_unrec_1s == 0
+                                if since.elapsed() >= Duration::from_secs(4)
+                                    && rtt_queue_ms < 45.0
+                                    && fec_unrec_1s <= 1
                                 {
-                                    // Gently lift congestion ceiling by +10% once link proved rock-solid
-                                    let probed = ((ceil_kbps as u64 * 110) / 100).min(br_cap as u64) as u32;
+                                    // Lift congestion ceiling every 3-4s by +15% once link is clean
+                                    let probed = ((ceil_kbps as u64 * 115) / 100).min(br_cap as u64) as u32;
                                     manual_congestion_ceil = if probed >= br_cap {
                                         None
                                     } else {
@@ -5996,7 +5998,7 @@ fn run_win_capture_encode_loop(
             let intent = qlink_proto::control::QualityIntentMode::Auto;
             let _ = quality_intent_mode.load(Ordering::Relaxed);
             tight_vbv.store(
-                !route_is_lan && (br_now < 20_000 || !link_clean_flag.load(Ordering::Relaxed)),
+                !route_is_lan && (br_now < 8_000 || !link_clean_flag.load(Ordering::Relaxed)),
                 Ordering::Relaxed,
             );
             if auto_quality.load(Ordering::Relaxed) && sc >= 100 {

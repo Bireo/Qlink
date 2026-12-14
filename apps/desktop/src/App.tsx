@@ -13,7 +13,7 @@ import {
   FolderOpen,
   FolderSync,
   Gamepad2,
-  Grid2x2,
+  Globe,
   Info,
   LayoutGrid,
   Link2,
@@ -244,7 +244,7 @@ export default function App() {
       return [];
     }
   });
-  const [assistListMode, setAssistListMode] = useState<null | "recent" | "favorites">(null);
+  const [assistShowRecent, setAssistShowRecent] = useState(false);
   const [localInstalledApps, setLocalInstalledApps] = useState<InstalledDesktopApp[]>([]);
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [allowPureRelay, setAllowPureRelay] = useState(true);
@@ -266,7 +266,8 @@ export default function App() {
   const [forwardSpecs, setForwardSpecs] = useState<string[]>([]);
   const [showMoreToolsModal, setShowMoreToolsModal] = useState(false);
   const [showForwardsModal, setShowForwardsModal] = useState(false);
-  const [showEditDeviceModal, setShowEditDeviceModal] = useState(false);
+  const [editDevice, setEditDevice] = useState<AccountDevice | null>(null);
+  const [confirmDeleteDeviceId, setConfirmDeleteDeviceId] = useState<string | null>(null);
 
   // Dedicated sidebar File Transfer state
   const [fileTransferDeviceId, setFileTransferDeviceId] = useState<string>("");
@@ -1315,12 +1316,16 @@ export default function App() {
         if (!normalizedQuery) return true;
         return (
           (d.alias || "").toLowerCase().includes(normalizedQuery) ||
-          d.hostname.toLowerCase().includes(normalizedQuery)
+          d.hostname.toLowerCase().includes(normalizedQuery) ||
+          d.short_id.includes(normalizedQuery)
         );
       }),
     [devices, normalizedQuery]
   );
-  const favoriteAccountDevices = useMemo(() => devices.filter((d) => d.is_favorite), [devices]);
+  const favoriteAccountDevices = useMemo(
+    () => devices.filter((d) => d.is_favorite && !isMobileOs(d.os_name)),
+    [devices]
+  );
 
   const activeDevice = useMemo(() => {
     if (route.kind !== "device") return null;
@@ -1331,7 +1336,7 @@ export default function App() {
     if (activeDevice) {
       setShowMoreToolsModal(false);
       setShowForwardsModal(false);
-      setShowEditDeviceModal(false);
+      setEditDevice(null);
     }
   }, [activeDevice?.device_id]);
 
@@ -1499,9 +1504,9 @@ export default function App() {
         force_takeover: opts?.forceTakeover ?? false,
       });
       const modeLabel = opts?.viewOnly
-        ? "观看模式"
+        ? "仅观看"
         : opts?.privacy
-          ? "隐私模式"
+          ? "隐私黑屏"
           : "远程桌面";
       const matchedDev = devices.find(
         (d) => d.device_id === idCheck.value || d.short_id === idCheck.value
@@ -1621,6 +1626,23 @@ export default function App() {
       void appWindow?.close();
     }
   };
+
+  const handleRemoveDevice = useCallback(
+    async (target: AccountDevice) => {
+      try {
+        await hubUnbindDevice(prefs.hubHttp, token, target.device_id);
+        if (route.kind === "device" && route.deviceId === target.device_id) {
+          setRoute({ kind: "all" });
+        }
+        setConfirmDeleteDeviceId((cur) => (cur === target.device_id ? null : cur));
+        await refreshDevices(false);
+        showToast("已移除设备");
+      } catch (e: unknown) {
+        showToast(e instanceof Error ? e.message : "移除设备失败");
+      }
+    },
+    [prefs.hubHttp, token, route, refreshDevices, showToast]
+  );
 
   const routeKey =
     route.kind === "device"
@@ -2138,7 +2160,7 @@ export default function App() {
               <div className="uu-group">
                 <button className="uu-group-header" onClick={() => setAssistOpen((v) => !v)}>
                   <span className="uu-group-title">
-                    <Grid2x2 size={13.5} />
+                    <Globe size={13.5} />
                     远程协助
                   </span>
                   <AnimatedChevronSvg open={assistOpen} size={11.5} />
@@ -2215,7 +2237,7 @@ export default function App() {
                         <button
                           className="pill-icon-btn"
                           title="编辑设备信息"
-                          onClick={() => setShowEditDeviceModal(true)}
+                          onClick={() => setEditDevice(activeDevice)}
                         >
                           <MoreHorizontal size={15} />
                         </button>
@@ -2401,7 +2423,7 @@ export default function App() {
                           }
                         >
                           <Eye size={14.5} />
-                          <span>观看模式</span>
+                          <span>仅观看</span>
                         </button>
                         <button
                           className="hero-action-btn"
@@ -2727,27 +2749,77 @@ export default function App() {
                       </button>
 
                       {mobileGroupOpen &&
-                        mobileDevices.map((d) => (
-                          <div
-                            key={d.device_id}
-                            className="all-dev-row"
-                            style={{ cursor: "default" }}
-                          >
-                            <OsTileIcon osName={d.os_name} online={true} size={36} />
-                            <div className="all-dev-main">
-                              <span className="all-dev-name">{d.alias || d.hostname}</span>
+                        mobileDevices.map((d) => {
+                          const summary = [d.hardware?.os_version || d.os_name, d.hardware?.gpu]
+                            .filter(Boolean)
+                            .join(" · ");
+                          const confirmingDel = confirmDeleteDeviceId === d.device_id;
+                          return (
+                            <div
+                              key={d.device_id}
+                              className="all-dev-row"
+                              style={{ cursor: "default" }}
+                            >
+                              <OsTileIcon osName={d.os_name} online={d.online} size={36} />
+                              <div className="all-dev-main">
+                                <div className="inline-row" style={{ gap: 8 }}>
+                                  <span className="all-dev-name">{d.alias || d.hostname}</span>
+                                  <span className={`status-badge ${d.online ? "online" : ""}`}>
+                                    <AnimatedPulseDot online={d.online} size={5} />
+                                    {d.online ? "在线" : "离线"}
+                                  </span>
+                                </div>
+                                {summary && (
+                                  <div className="set-sub" style={{ marginTop: 2 }}>
+                                    {summary}
+                                  </div>
+                                )}
+                              </div>
+                              <div className="all-dev-actions">
+                                {confirmingDel ? (
+                                  <>
+                                    <button
+                                      className="btn btn-danger btn-sm"
+                                      onClick={() => void handleRemoveDevice(d)}
+                                    >
+                                      确认移除
+                                    </button>
+                                    <button
+                                      className="btn btn-sm"
+                                      onClick={() => setConfirmDeleteDeviceId(null)}
+                                    >
+                                      取消
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <button
+                                      className="tb-icon-btn"
+                                      title="查看设备信息"
+                                      onClick={() => setInspectDevice(d)}
+                                    >
+                                      <Info size={16} />
+                                    </button>
+                                    <button
+                                      className="tb-icon-btn"
+                                      title="编辑设备备注"
+                                      onClick={() => setEditDevice(d)}
+                                    >
+                                      <Pencil size={15} />
+                                    </button>
+                                    <button
+                                      className="tb-icon-btn"
+                                      title="移除设备"
+                                      onClick={() => setConfirmDeleteDeviceId(d.device_id)}
+                                    >
+                                      <Trash2 size={15} />
+                                    </button>
+                                  </>
+                                )}
+                              </div>
                             </div>
-                            <div className="all-dev-actions">
-                              <button
-                                className="tb-icon-btn"
-                                title="查看设备信息"
-                                onClick={() => setInspectDevice(d)}
-                              >
-                                <Info size={16} />
-                              </button>
-                            </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                     </>
                   )}
                 </div>
@@ -2888,8 +2960,8 @@ export default function App() {
 
                         <div className="assist-code-hint">
                           {prefs.assistAuthMode === "custom_fixed"
-                            ? "当前使用自定义固定安全码"
-                            : "临时码保存在本机，重启/更新不变；点击刷新可更换"}
+                            ? "当前为固定安全码"
+                            : "重启不变，点击刷新可更换"}
                         </div>
                       </div>
                     </div>
@@ -2939,7 +3011,7 @@ export default function App() {
                     <div className="assist-card-head" style={{ flexDirection: "column", alignItems: "flex-start", gap: 4 }}>
                       <span className="assist-card-title">远控伙伴设备</span>
                       <span className="set-sub">
-                        通过其他设备的【设备ID】及【设备验证码】启动远程控制
+                        输入对方设备 ID 与验证码发起连接
                       </span>
                     </div>
 
@@ -2979,7 +3051,7 @@ export default function App() {
                           className="btn"
                           style={{ flexShrink: 0 }}
                           disabled={!partnerId.trim()}
-                          title="以只看不可控的观看模式连接"
+                          title="以仅观看模式连接"
                           onClick={() =>
                             void handleEnterDesktop(partnerId, {
                               assistCode: partnerCode.trim() || undefined,
@@ -2987,17 +3059,16 @@ export default function App() {
                             })
                           }
                         >
-                          <Eye size={14} /> 观看
+                          <Eye size={14} /> 仅观看
                         </button>
                       </div>
 
-                      {/* Req 4: 最近连接 | 收藏设备 */}
+                      {/* 最近连接 */}
                       <div
                         style={{
                           display: "flex",
                           alignItems: "center",
                           justifyContent: "center",
-                          gap: 14,
                           marginTop: 14,
                           paddingTop: 10,
                           borderTop: "1px solid var(--border)",
@@ -3008,33 +3079,16 @@ export default function App() {
                           className="inline-link-btn"
                           style={{
                             marginLeft: 0,
-                            fontWeight: assistListMode === "recent" ? 700 : 500,
+                            fontWeight: assistShowRecent ? 700 : 500,
                             fontSize: 13.5,
                           }}
-                          onClick={() =>
-                            setAssistListMode((m) => (m === "recent" ? null : "recent"))
-                          }
+                          onClick={() => setAssistShowRecent((v) => !v)}
                         >
                           最近连接 ({recentConnections.length})
                         </button>
-                        <span style={{ color: "var(--border)", userSelect: "none" }}>|</span>
-                        <button
-                          type="button"
-                          className="inline-link-btn"
-                          style={{
-                            marginLeft: 0,
-                            fontWeight: assistListMode === "favorites" ? 700 : 500,
-                            fontSize: 13.5,
-                          }}
-                          onClick={() =>
-                            setAssistListMode((m) => (m === "favorites" ? null : "favorites"))
-                          }
-                        >
-                          收藏设备 ({devices.filter((d) => d.is_favorite).length + partnerFavorites.length})
-                        </button>
                       </div>
 
-                      {assistListMode === "recent" && (
+                      {assistShowRecent && (
                         <div className="panel-anim" style={{ marginTop: 12 }}>
                           {recentConnections.length === 0 ? (
                             <div className="set-sub" style={{ textAlign: "center", padding: "14px 0" }}>
@@ -3081,68 +3135,6 @@ export default function App() {
                                       <Trash2 size={13} />
                                     </button>
                                   </div>
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      {assistListMode === "favorites" && (
-                        <div className="panel-anim" style={{ marginTop: 12 }}>
-                          {devices.filter((d) => d.is_favorite).length === 0 && partnerFavorites.length === 0 ? (
-                            <div className="set-sub" style={{ textAlign: "center", padding: "14px 0" }}>
-                              暂无收藏设备，可在设备详情右上角点击星标收藏
-                            </div>
-                          ) : (
-                            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                              {devices
-                                .filter((d) => d.is_favorite)
-                                .map((d) => (
-                                  <div
-                                    key={d.device_id}
-                                    className="fav-pick-row"
-                                    style={{ padding: "8px 12px", borderRadius: 10, border: "1px solid var(--border)" }}
-                                  >
-                                    <div style={{ minWidth: 0 }}>
-                                      <div className="set-title" style={{ fontSize: 13.5 }}>
-                                        {d.alias || d.hostname}
-                                      </div>
-                                      <div className="set-sub mono" style={{ fontSize: 12 }}>
-                                        {formatShortId(d.short_id)} · {d.online ? "在线" : "离线"}
-                                      </div>
-                                    </div>
-                                    <button
-                                      className="btn btn-primary btn-sm"
-                                      disabled={!d.online}
-                                      onClick={() => void handleEnterDesktop(d.device_id)}
-                                    >
-                                      连接
-                                    </button>
-                                  </div>
-                                ))}
-                              {partnerFavorites.map((pf) => (
-                                <div
-                                  key={pf.id}
-                                  className="fav-pick-row"
-                                  style={{ padding: "8px 12px", borderRadius: 10, border: "1px solid var(--border)" }}
-                                >
-                                  <div style={{ minWidth: 0 }}>
-                                    <div className="set-title" style={{ fontSize: 13.5 }}>{pf.alias}</div>
-                                    <div className="set-sub mono" style={{ fontSize: 12 }}>
-                                      {formatShortId(pf.id)}
-                                    </div>
-                                  </div>
-                                  <button
-                                    className="btn btn-primary btn-sm"
-                                    onClick={() => {
-                                      setPartnerId(formatShortId(pf.id));
-                                      setAssistListMode(null);
-                                      showToast("已填入收藏设备 ID");
-                                    }}
-                                  >
-                                    填入
-                                  </button>
                                 </div>
                               ))}
                             </div>
@@ -3343,12 +3335,13 @@ export default function App() {
       {!isClientLocked && showMoreToolsModal && activeDevice && (
         <DeviceMoreToolsModal
           device={activeDevice}
-          forwardCount={forwardSpecs.length}
           onClose={() => setShowMoreToolsModal(false)}
           onEnterPrivacy={() =>
             void handleEnterDesktop(activeDevice.device_id, { privacy: true, mute: true })
           }
-          onEnterMuted={() => void handleEnterDesktop(activeDevice.device_id, { mute: true })}
+          onEnterViewOnly={() =>
+            void handleEnterDesktop(activeDevice.device_id, { viewOnly: true })
+          }
           onEnterGamepad={() =>
             void handleEnterDesktop(activeDevice.device_id, { gamepad: true, mic: true })
           }
@@ -3368,18 +3361,10 @@ export default function App() {
           onSendWol={() =>
             void native
               .sendWol(activeDevice.mac_address)
-              .then(() => showToast("已发送远程开机 (WoL) 唤醒包"))
+              .then(() => showToast("已发送远程唤醒包"))
               .catch((e) => showToast(String(e)))
           }
-          onOpenFiles={() => {
-            setFileTransferDeviceId(activeDevice.device_id);
-            setRoute({ kind: "files", deviceId: activeDevice.device_id });
-          }}
-          onOpenForwards={() => setShowForwardsModal(true)}
-          onOpenEdit={() => setShowEditDeviceModal(true)}
-          onOpenInspect={() => setInspectDevice(activeDevice)}
-          onOpenMediaSettings={() => setRoute({ kind: "settings", tab: "media" })}
-          onOpenNetworkDiag={() => setRoute({ kind: "settings", tab: "network" })}
+          onOpenEdit={() => setEditDevice(activeDevice)}
         />
       )}
 
@@ -3398,29 +3383,26 @@ export default function App() {
         />
       )}
 
-      {!isClientLocked && showEditDeviceModal && activeDevice && (
+      {!isClientLocked && editDevice && (
         <DeviceEditModal
-          device={activeDevice}
-          isSelf={activeDevice.device_id === localInfo?.device_id}
+          device={editDevice}
+          isSelf={editDevice.device_id === localInfo?.device_id}
           onSave={async (alias, macAddress) => {
-            await hubUpdateDevice(prefs.hubHttp, token, activeDevice.device_id, {
+            await hubUpdateDevice(prefs.hubHttp, token, editDevice.device_id, {
               alias,
-              mac_address: macAddress,
+              ...(isMobileOs(editDevice.os_name) ? {} : { mac_address: macAddress }),
             });
             await refreshDevices(false);
             showToast("设备信息已保存");
           }}
           onRemove={
-            activeDevice.device_id !== localInfo?.device_id
+            editDevice.device_id !== localInfo?.device_id
               ? async () => {
-                  await hubUnbindDevice(prefs.hubHttp, token, activeDevice.device_id);
-                  setRoute({ kind: "all" });
-                  await refreshDevices(false);
-                  showToast("已移除设备");
+                  await handleRemoveDevice(editDevice);
                 }
               : undefined
           }
-          onClose={() => setShowEditDeviceModal(false)}
+          onClose={() => setEditDevice(null)}
           onToast={showToast}
         />
       )}
@@ -3436,13 +3418,21 @@ export default function App() {
               ? () => setRoute({ kind: "device", deviceId: inspectDevice.device_id })
               : undefined
           }
+          onEdit={() => setEditDevice(inspectDevice)}
+          onRemove={
+            inspectDevice.device_id !== localInfo?.device_id
+              ? async () => {
+                  await handleRemoveDevice(inspectDevice);
+                }
+              : undefined
+          }
           onToast={showToast}
         />
       )}
 
       {!isClientLocked && showAddFavModal && (
         <AddFavoriteModal
-          devices={devices}
+          devices={devices.filter((d) => !isMobileOs(d.os_name))}
           onToggleAccountFavorite={async (d) => {
             await hubUpdateDevice(prefs.hubHttp, token, d.device_id, {
               is_favorite: !d.is_favorite,

@@ -538,6 +538,8 @@ impl ConnectTelemetryStore {
 
 pub struct HubState {
     hosts: RwLock<HashMap<String, PeerSlot>>,
+    /// Ephemeral foreground/session heartbeat map for mobile clients (`device_id -> last_seen_ms`, 65s TTL).
+    mobile_presence: RwLock<HashMap<String, u64>>,
     pending_sessions: RwLock<HashMap<String, PendingSession>>,
     ws_relay_tunnels: RwLock<HashMap<String, WsRelayTunnel>>,
     relay_sessions: ShardedRelayMap,
@@ -733,6 +735,7 @@ pub async fn start_hub_with_security(
         .unwrap_or(true);
     let state = Arc::new(HubState {
         hosts: RwLock::new(HashMap::new()),
+        mobile_presence: RwLock::new(HashMap::new()),
         pending_sessions: RwLock::new(HashMap::new()),
         ws_relay_tunnels: RwLock::new(HashMap::new()),
         relay_sessions: ShardedRelayMap::new(),
@@ -871,6 +874,7 @@ pub async fn start_hub_with_security(
             .route("/api/account/export", get(export_account_handler))
             .route("/api/devices/mine", get(my_devices_handler))
             .route("/api/devices/bind", post(bind_device_handler))
+            .route("/api/devices/heartbeat", post(device_heartbeat_handler))
             .route("/api/devices/{device_id}/control-session", post(control_session_handler))
             .route("/api/devices/{device_id}/nudge", post(nudge_device_handler))
             .route("/api/devices/{device_id}/power", post(power_device_handler))
@@ -2125,11 +2129,75 @@ async fn bind_device_handler(
         req.hardware,
         req.installed_apps,
     ) {
-        Ok(dev) => (StatusCode::OK, Json(serde_json::json!({ "device": dev }))),
+        Ok(dev) => {
+            if is_mobile_os_name(&dev.os_name) {
+                state
+                    .mobile_presence
+                    .write()
+                    .await
+                    .insert(dev.device_id.clone(), now_unix_ms());
+            }
+            (StatusCode::OK, Json(serde_json::json!({ "device": dev })))
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
         ),
+    }
+}
+
+const MOBILE_PRESENCE_TTL_MS: u64 = 65_000;
+
+fn is_mobile_os_name(os_name: &str) -> bool {
+    let low = os_name.trim().to_ascii_lowercase();
+    low.contains("android") || low.contains("ios") || low.contains("iphone") || low.contains("ipad")
+}
+
+#[derive(Deserialize)]
+struct DeviceHeartbeatReq {
+    device_id: String,
+    #[serde(default)]
+    online: Option<bool>,
+    #[serde(default)]
+    hardware: Option<serde_json::Value>,
+}
+
+async fn device_heartbeat_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<DeviceHeartbeatReq>,
+) -> impl IntoResponse {
+    let user = match require_account(&state, &headers) {
+        Ok(u) => u,
+        Err(err) => return err,
+    };
+    let clean_hw = req.hardware.filter(|v| {
+        v.is_object() && serde_json::to_string(v).map_or(false, |s| s.len() <= 4096)
+    });
+    match state
+        .accounts
+        .heartbeat_device(&user.id, &req.device_id, clean_hw)
+    {
+        Ok((canonical_id, _os)) => {
+            let mut mp = state.mobile_presence.write().await;
+            if req.online == Some(false) {
+                mp.remove(&canonical_id);
+            } else {
+                mp.insert(canonical_id, now_unix_ms());
+            }
+            (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.contains("不存在") {
+                StatusCode::NOT_FOUND
+            } else if msg.contains("无权") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(serde_json::json!({ "error": msg })))
+        }
     }
 }
 
@@ -2294,17 +2362,26 @@ async fn my_devices_handler(
         let mut leases = state.control_leases.write().await;
         leases.retain(|_, v| now_ms.saturating_sub(v.updated_at_ms) <= CONTROL_LEASE_TTL_MS);
     }
+    {
+        let mut mp = state.mobile_presence.write().await;
+        mp.retain(|_, ts| now_ms.saturating_sub(*ts) <= MOBILE_PRESENCE_TTL_MS);
+    }
     let leases = state.control_leases.read().await;
+    let mobile_presence = state.mobile_presence.read().await;
     let devices: Vec<MyDeviceView> = bound
         .into_iter()
         .map(|d| {
             let live = online_hosts.get(&d.device_id);
             let ctrl = live.and_then(|_| leases.get(&d.device_id));
+            let resolved_os = live.map(|l| l.os_name.clone()).unwrap_or(d.os_name);
+            let mobile_hb_ts = mobile_presence.get(&d.device_id).copied();
+            let mobile_online = is_mobile_os_name(&resolved_os)
+                && mobile_hb_ts.is_some_and(|ts| now_ms.saturating_sub(ts) <= MOBILE_PRESENCE_TTL_MS);
             MyDeviceView {
                 device_id: d.device_id,
                 short_id: d.short_id,
                 hostname: live.map(|l| l.hostname.clone()).unwrap_or(d.hostname),
-                os_name: live.map(|l| l.os_name.clone()).unwrap_or(d.os_name),
+                os_name: resolved_os,
                 alias: d.alias,
                 mac_address: d.mac_address,
                 allow_control: d.allow_control,
@@ -2312,13 +2389,13 @@ async fn my_devices_handler(
                 wallpaper_b64: d.wallpaper_b64,
                 hardware: d.hardware,
                 installed_apps: d.installed_apps,
-                online: live.is_some(),
+                online: live.is_some() || mobile_online,
                 in_control: ctrl.is_some(),
                 controlled_by_id: ctrl.map(|c| c.controller_device_id.clone()).unwrap_or_default(),
                 controlled_by_name: ctrl.map(|c| c.controller_name.clone()).unwrap_or_default(),
                 control_since_ms: ctrl.map(|c| c.started_at_ms).unwrap_or(0),
                 bound_at_ms: d.bound_at_ms,
-                last_seen_ms: d.last_seen_ms,
+                last_seen_ms: mobile_hb_ts.unwrap_or(d.last_seen_ms).max(d.last_seen_ms),
             }
         })
         .collect();
@@ -2684,7 +2761,7 @@ async fn power_device_handler(
     )
 }
 
-pub const LATEST_CLIENT_VERSION: &str = "2.1.7";
+pub const LATEST_CLIENT_VERSION: &str = "2.1.8";
 const DEFAULT_PUBLIC_ORIGIN: &str = "https://8.156.41.13";
 
 fn load_update_manifest() -> Option<serde_json::Value> {
@@ -2760,7 +2837,7 @@ fn build_effective_update_manifest(origin: &str) -> serde_json::Value {
     }
     serde_json::json!({
         "version": LATEST_CLIENT_VERSION,
-        "notes": "v2.1.7 全面升级画质清晰度、P2P/局域网连接性能、双显卡零卡顿与移动端交互体验。",
+        "notes": "v2.1.8 修复关闭纯中转后中转辅助未及时释放、解除隐藏码率与延迟限制并优化 5G/P2P 稳定性，全面精调虚拟鼠标精准度/防误触/阻尼边缘平移与悬浮鼠标键透明度/长按改位置，新增全端手机在线状态/硬件配置与桌面端删除入口，并深度精简全软件界面文案。",
         "mandatory": false,
         "windows": {
             "url": format!("{origin}/downloads/Qlink_{LATEST_CLIENT_VERSION}_x64-setup.exe"),

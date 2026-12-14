@@ -231,6 +231,8 @@ async fn red_team_ultimate_max_perf_7peer_endurance_handle_memory_and_viewer_bin
         sender_name: "RedTeamController".into(),
         supports_opus_audio: false,
         capabilities: None,
+        force_takeover: false,
+        cellular_network: false,
     }))
     .await
     .unwrap();
@@ -387,6 +389,8 @@ async fn red_team_ultimate_max_perf_7peer_endurance_handle_memory_and_viewer_bin
             sender_name: format!("StormViewer-{idx}"),
             supports_opus_audio: false,
             capabilities: None,
+            force_takeover: false,
+            cellular_network: false,
         }))
         .await
         .ok(); // Host may already have closed an over-cap (v2: max 1 Controller + 3 Viewers) session

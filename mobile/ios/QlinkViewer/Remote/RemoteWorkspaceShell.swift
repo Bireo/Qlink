@@ -39,9 +39,195 @@ private struct IOSVirtualCursorOverlay: View {
 
         arrow
             .position(
-                x: min(bw - 4, max(4, screenX + hs.width)),
-                y: min(bh - 4, max(4, screenY + hs.height))
+                x: screenX + hs.width,
+                y: screenY + hs.height
             )
+    }
+}
+
+/// Weak trampoline preventing retain cycles between `CADisplayLink` and `IOSEdgePanDriver`.
+private final class IOSEdgePanLinkProxy: NSObject {
+    weak var owner: IOSEdgePanDriver?
+    init(owner: IOSEdgePanDriver) { self.owner = owner }
+    @objc func tick(_ link: CADisplayLink) {
+        let ts = link.timestamp
+        Task { @MainActor [weak owner] in
+            owner?.step(timestamp: ts)
+        }
+    }
+}
+
+/// Frame-rate-independent damped linear edge-panning driver for zoomed-in remote desktop viewports.
+@MainActor
+private final class IOSEdgePanDriver: ObservableObject {
+    private var displayLink: CADisplayLink? = nil
+    private var lastTs: CFTimeInterval = 0
+    private var targetPan: CGPoint = .zero
+    private var currentPan: CGPoint = .zero
+    private var cursorNorm: CGPoint = CGPoint(x: 0.5, y: 0.5)
+    private var stageSize: CGSize = .zero
+    private var videoAspect: CGFloat = 16.0 / 9.0
+    private var zoomScale: CGFloat = 1.0
+    private var keyboardPanY: CGFloat = 0
+    private var isPointerDown: Bool = false
+    private var onPanUpdate: ((CGPoint) -> Void)? = nil
+    private(set) var isDriving: Bool = false
+
+    func syncExternalPan(_ pan: CGPoint, zoom: CGFloat) {
+        zoomScale = zoom
+        if zoom <= 1.01 {
+            stop(reset: true)
+            return
+        }
+        if !isDriving {
+            stop(reset: false)
+            currentPan = pan
+            targetPan = pan
+        }
+    }
+
+    func updatePointer(
+        norm: CGPoint,
+        pointerDown: Bool,
+        stageSize: CGSize,
+        videoAspect: CGFloat,
+        zoomScale: CGFloat,
+        keyboardPanY: CGFloat,
+        currentPanOffset: CGPoint,
+        onPanUpdate: @escaping (CGPoint) -> Void
+    ) {
+        guard zoomScale > 1.01 else {
+            stop(reset: true)
+            return
+        }
+        self.cursorNorm = norm
+        self.isPointerDown = pointerDown
+        self.stageSize = stageSize
+        self.videoAspect = videoAspect
+        self.zoomScale = zoomScale
+        self.keyboardPanY = keyboardPanY
+        self.onPanUpdate = onPanUpdate
+        if displayLink == nil {
+            currentPan = currentPanOffset
+            targetPan = currentPanOffset
+        }
+        if pointerDown && isCursorInEdgeBand(pan: currentPan) {
+            ensureRunning()
+        }
+    }
+
+    func endPointer() {
+        isPointerDown = false
+        targetPan = currentPan
+        stop(reset: false)
+    }
+
+    func stop(reset: Bool) {
+        displayLink?.invalidate()
+        displayLink = nil
+        lastTs = 0
+        isPointerDown = false
+        isDriving = false
+        if reset {
+            targetPan = .zero
+            currentPan = .zero
+        }
+    }
+
+    private func ensureRunning() {
+        guard displayLink == nil else { return }
+        lastTs = 0
+        let proxy = IOSEdgePanLinkProxy(owner: self)
+        let link = CADisplayLink(target: proxy, selector: #selector(IOSEdgePanLinkProxy.tick(_:)))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    private func computeMetrics(pan: CGPoint) -> (
+        bw: CGFloat, bh: CGFloat, maxPanX: CGFloat, maxPanY: CGFloat,
+        marginX: CGFloat, marginY: CGFloat, screenX: CGFloat, screenY: CGFloat
+    ) {
+        let bw = max(1, stageSize.width)
+        let bh = max(1, stageSize.height)
+        let aspect = max(0.3, min(4.0, videoAspect))
+        let vidW = (bw / bh > aspect) ? bh * aspect : bw
+        let vidH = (bw / bh > aspect) ? bh : bw / aspect
+        let vx0 = (bw - vidW) * 0.5
+        let vy0 = (bh - vidH) * 0.5
+        let baseX = vx0 + cursorNorm.x * vidW
+        let baseY = vy0 + cursorNorm.y * vidH
+        let screenX = (baseX - bw * 0.5) * zoomScale + bw * 0.5 + pan.x
+        let screenY = (baseY - bh * 0.5) * zoomScale + bh * 0.5 + pan.y + keyboardPanY
+        let marginX = min(36.0, max(18.0, bw * 0.05))
+        let marginY = min(36.0, max(18.0, bh * 0.05))
+        let maxPanX = max(0, (vidW * zoomScale - bw) * 0.5)
+        let maxPanY = max(0, (vidH * zoomScale - bh) * 0.5)
+        return (bw, bh, maxPanX, maxPanY, marginX, marginY, screenX, screenY)
+    }
+
+    private func isCursorInEdgeBand(pan: CGPoint) -> Bool {
+        let m = computeMetrics(pan: pan)
+        return m.screenX < m.marginX || m.screenX > m.bw - m.marginX
+            || m.screenY < m.marginY || m.screenY > m.bh - m.marginY
+    }
+
+    fileprivate func step(timestamp: CFTimeInterval) {
+        guard zoomScale > 1.01 else {
+            stop(reset: true)
+            return
+        }
+        let dt = lastTs > 0 ? min(0.05, max(0.001, timestamp - lastTs)) : (1.0 / 60.0)
+        lastTs = timestamp
+
+        let m = computeMetrics(pan: currentPan)
+        var inBand = false
+
+        if isPointerDown {
+            let minSpeed: CGFloat = 180.0
+            let maxSpeed: CGFloat = 760.0
+            if m.screenX < m.marginX {
+                inBand = true
+                let pen = min(1.0, max(0.0, (m.marginX - m.screenX) / m.marginX))
+                targetPan.x += (minSpeed + (maxSpeed - minSpeed) * pen) * CGFloat(dt)
+            } else if m.screenX > m.bw - m.marginX {
+                inBand = true
+                let pen = min(1.0, max(0.0, (m.screenX - (m.bw - m.marginX)) / m.marginX))
+                targetPan.x -= (minSpeed + (maxSpeed - minSpeed) * pen) * CGFloat(dt)
+            }
+            if m.screenY < m.marginY {
+                inBand = true
+                let pen = min(1.0, max(0.0, (m.marginY - m.screenY) / m.marginY))
+                targetPan.y += (minSpeed + (maxSpeed - minSpeed) * pen) * CGFloat(dt)
+            } else if m.screenY > m.bh - m.marginY {
+                inBand = true
+                let pen = min(1.0, max(0.0, (m.screenY - (m.bh - m.marginY)) / m.marginY))
+                targetPan.y -= (minSpeed + (maxSpeed - minSpeed) * pen) * CGFloat(dt)
+            }
+        }
+
+        if !inBand || !isPointerDown {
+            targetPan = currentPan
+            stop(reset: false)
+            return
+        }
+
+        targetPan.x = min(m.maxPanX, max(-m.maxPanX, targetPan.x))
+        targetPan.y = min(m.maxPanY, max(-m.maxPanY, targetPan.y))
+
+        let alpha = CGFloat(1.0 - exp(-14.0 * dt))
+        currentPan.x += (targetPan.x - currentPan.x) * alpha
+        currentPan.y += (targetPan.y - currentPan.y) * alpha
+
+        if hypot(targetPan.x - currentPan.x, targetPan.y - currentPan.y) < 0.25 {
+            currentPan = targetPan
+            isDriving = true
+            onPanUpdate?(currentPan)
+            isDriving = false
+            return
+        }
+        isDriving = true
+        onPanUpdate?(currentPan)
+        isDriving = false
     }
 }
 
@@ -203,6 +389,7 @@ struct IOSRemoteWorkspaceShell: View {
     @StateObject private var keymapStore = IOSKeymapStore()
     @StateObject private var cursorModel = IOSCursorPositionModel()
     @StateObject private var pipManager = IOSLivePiPManager()
+    @StateObject private var edgePanDriver = IOSEdgePanDriver()
 
     let onToggleAudioOutput: (_ enabled: Bool) -> Void
     let onToggleRelayReconnect: (_ forceRelay: Bool) -> Void
@@ -227,13 +414,16 @@ struct IOSRemoteWorkspaceShell: View {
     @State private var bgEnteredAt: Date? = nil
     @State private var connectHapticPlayed = false
 
-    @State private var touchStartTime: Date = .distantPast
+    @State private var touchStartTs: CFTimeInterval = 0
     @State private var lastTouchMoveTime: CFTimeInterval = 0
+    @State private var touchDownViewPt: CGPoint = .zero
+    @State private var touchMaxDispPt: CGFloat = 0
     @State private var touchMovedDist: CGFloat = 0
     @State private var touchMovedPt: CGFloat = 0
     @State private var smoothedPointerVel: CGFloat = 0
     @State private var tapAnchorNorm: CGPoint = CGPoint(x: 0.5, y: 0.5)
-    @State private var lastTapEndedAt: Date = .distantPast
+    @State private var lastTapEndTs: CFTimeInterval = 0
+    @State private var lastTapViewPt: CGPoint = .zero
     @State private var isPotentialDoubleTapDrag = false
     @State private var dragButtonHeld = false
     @State private var longPressFired = false
@@ -381,45 +571,24 @@ struct IOSRemoteWorkspaceShell: View {
         }
     }
 
-    /// Req 8a: When zoomed in (`zoomScale > 1.01`), automatically pan viewport when virtual cursor approaches screen edges.
-    private func autoPanViewportForCursor(_ norm: CGPoint) {
-        guard zoomScale > 1.01 else { return }
-        let bw = max(1, stageSize.width)
-        let bh = max(1, stageSize.height)
-        let aspect = max(0.3, min(4.0, liveAspect))
-        let vidW = (bw / bh > aspect) ? bh * aspect : bw
-        let vidH = (bw / bh > aspect) ? bh : bw / aspect
-        let vx0 = (bw - vidW) * 0.5
-        let vy0 = (bh - vidH) * 0.5
-
-        let baseX = vx0 + norm.x * vidW
-        let baseY = vy0 + norm.y * vidH
-        let screenX = (baseX - bw * 0.5) * zoomScale + bw * 0.5 + panOffset.x
-        let screenY = (baseY - bh * 0.5) * zoomScale + bh * 0.5 + panOffset.y
-
-        let marginX = max(28, bw * 0.14)
-        let marginY = max(28, bh * 0.14)
-        var nextPan = panOffset
-        let edgeEase: CGFloat = 0.42
-
-        if screenX < marginX {
-            nextPan.x += (marginX - screenX) * edgeEase
-        } else if screenX > bw - marginX {
-            nextPan.x -= (screenX - (bw - marginX)) * edgeEase
+    /// Smooth frame-rate-independent damped linear edge-panning when zoomed in (`zoomScale > 1.01`).
+    private func autoPanViewportForCursor(_ norm: CGPoint, pointerDown: Bool = true) {
+        guard zoomScale > 1.01 else {
+            edgePanDriver.stop(reset: true)
+            return
         }
-        if screenY < marginY {
-            nextPan.y += (marginY - screenY) * edgeEase
-        } else if screenY > bh - marginY {
-            nextPan.y -= (screenY - (bh - marginY)) * edgeEase
-        }
-
-        let maxPanX = max(0, (bw * zoomScale - bw) * 0.5)
-        let maxPanY = max(0, (bh * zoomScale - bh) * 0.5)
-        nextPan.x = min(maxPanX, max(-maxPanX, nextPan.x))
-        nextPan.y = min(maxPanY, max(-maxPanY, nextPan.y))
-
-        if hypot(nextPan.x - panOffset.x, nextPan.y - panOffset.y) > 0.5 {
-            panOffset = nextPan
+        edgePanDriver.updatePointer(
+            norm: norm,
+            pointerDown: pointerDown,
+            stageSize: stageSize,
+            videoAspect: liveAspect,
+            zoomScale: zoomScale,
+            keyboardPanY: keyboardPanY,
+            currentPanOffset: panOffset
+        ) { nextPan in
+            if hypot(nextPan.x - panOffset.x, nextPan.y - panOffset.y) > 0.2 {
+                panOffset = nextPan
+            }
         }
     }
 
@@ -560,20 +729,27 @@ struct IOSRemoteWorkspaceShell: View {
         }
     }
 
-    private func handleCanvasTouch(x: Float, y: Float, relDx: Float, relDy: Float, phase: UITouch.Phase) {
+    private func handleCanvasTouch(x: Float, y: Float, relDx: Float, relDy: Float, viewPt: CGPoint, phase: UITouch.Phase) {
         guard !store.viewOnly else { return }
         let pt = CGPoint(x: CGFloat(x), y: CGFloat(y))
 
         switch phase {
         case .began:
-            let now = Date()
-            touchStartTime = now
-            lastTouchMoveTime = CACurrentMediaTime()
+            let nowTs = CACurrentMediaTime()
+            touchStartTs = nowTs
+            lastTouchMoveTime = nowTs
+            touchDownViewPt = viewPt
+            touchMaxDispPt = 0
             touchMovedDist = 0
             touchMovedPt = 0
             smoothedPointerVel = 0
             longPressFired = false
             longPressTask?.cancel()
+            longPressTask = nil
+
+            let dtSinceLastTap = nowTs - lastTapEndTs
+            let distFromLastTap = hypot(viewPt.x - lastTapViewPt.x, viewPt.y - lastTapViewPt.y)
+            let validDoubleTapHold = lastTapEndTs > 0 && dtSinceLastTap <= 0.26 && distFromLastTap <= 24.0
 
             if store.inputMode == .touch {
                 tapAnchorNorm = pt
@@ -587,27 +763,23 @@ struct IOSRemoteWorkspaceShell: View {
                     dragButtonHeld = true
                     bridge.sendMouseButton(1, pressed: true)
                 } else {
-                    // Support double-tap-and-drag in direct touch mode (drag windows / select text)
-                    isPotentialDoubleTapDrag = now.timeIntervalSince(lastTapEndedAt) < 0.26
+                    isPotentialDoubleTapDrag = validDoubleTapHold
+                    // Direct touch mode retains 280ms long-press drag selection
+                    longPressTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 280_000_000)
+                        guard !Task.isCancelled, !longPressFired, !dragButtonHeld, touchMaxDispPt < 7.0 else { return }
+                        longPressFired = true
+                        dragButtonHeld = true
+                        store.triggerHapticClick()
+                        bridge.sendMouseAbs(x: Float(cursorModel.norm.x), y: Float(cursorModel.norm.y))
+                        bridge.sendMouseButton(1, pressed: true)
+                    }
                 }
             } else {
-                // Anchor cursor at touch-down so finger lift-off micro-slip never misses small buttons;
-                // support ergonomic tap-and-a-half drag (double-tap-and-hold) like Precision Touchpad.
+                // Virtual mouse pointer mode: NO single-finger long-press auto-drag-select!
+                // Use spatially-validated double-tap-hold (<= 24pt & <= 260ms) or the Left-button orb.
                 tapAnchorNorm = cursorModel.norm
-                isPotentialDoubleTapDrag = now.timeIntervalSince(lastTapEndedAt) < 0.24
-            }
-
-            // 280ms ergonomic long-press activates Left-Button Drag Selection mode with 8pt jitter tolerance.
-            if !(store.inputMode == .touch && store.tabletTouchMode) {
-                longPressTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 280_000_000)
-                    guard !Task.isCancelled, !longPressFired, !dragButtonHeld, touchMovedPt < 8.0 else { return }
-                    longPressFired = true
-                    dragButtonHeld = true
-                    store.triggerHapticClick()
-                    bridge.sendMouseAbs(x: Float(cursorModel.norm.x), y: Float(cursorModel.norm.y))
-                    bridge.sendMouseButton(1, pressed: true)
-                }
+                isPotentialDoubleTapDrag = validDoubleTapHold
             }
 
         case .moved:
@@ -622,6 +794,10 @@ struct IOSRemoteWorkspaceShell: View {
             let dxPt = CGFloat(relDx) * vidW * max(1.0, zoomScale)
             let dyPt = CGFloat(relDy) * vidH * max(1.0, zoomScale)
             let stepPt = hypot(dxPt, dyPt)
+            let dispFromDown = hypot(viewPt.x - touchDownViewPt.x, viewPt.y - touchDownViewPt.y)
+            if dispFromDown > touchMaxDispPt {
+                touchMaxDispPt = dispFromDown
+            }
             // Stationary sub-pixel tremor deadzone prevents pointer drift while aiming or lifting off
             if touchMovedPt < 3.5 && stepPt < 0.35 {
                 return
@@ -629,15 +805,15 @@ struct IOSRemoteWorkspaceShell: View {
             let stepMag = CGFloat(hypot(relDx, relDy))
             touchMovedDist += stepMag
             touchMovedPt += stepPt
-            if touchMovedPt >= 8.0 {
+            if touchMaxDispPt >= 7.0 || touchMovedPt >= 8.0 {
                 longPressTask?.cancel()
             }
 
             if store.inputMode == .mousePointer {
-                if isPotentialDoubleTapDrag && !dragButtonHeld && touchMovedPt >= 8.0 {
+                if isPotentialDoubleTapDrag && !dragButtonHeld && touchMaxDispPt >= 7.0 {
                     dragButtonHeld = true
                     store.triggerHapticClick()
-                    bridge.sendMouseAbs(x: Float(cursorModel.norm.x), y: Float(cursorModel.norm.y))
+                    bridge.sendMouseAbs(x: Float(tapAnchorNorm.x), y: Float(tapAnchorNorm.y))
                     bridge.sendMouseButton(1, pressed: true)
                 }
                 // EMA-smoothed 3-zone natural trackpad S-curve:
@@ -666,29 +842,36 @@ struct IOSRemoteWorkspaceShell: View {
                     y: min(1, max(0, cursorModel.norm.y + (dyPt / (refSpan / sqrt(aspect))) * gain))
                 )
                 cursorModel.norm = next
-                autoPanViewportForCursor(next)
+                autoPanViewportForCursor(next, pointerDown: true)
                 bridge.sendMouseAbs(x: Float(next.x), y: Float(next.y))
             } else {
-                if isPotentialDoubleTapDrag && !dragButtonHeld && touchMovedPt >= 8.0 {
+                if isPotentialDoubleTapDrag && !dragButtonHeld && touchMaxDispPt >= 7.0 {
                     dragButtonHeld = true
                     store.triggerHapticClick()
-                    bridge.sendMouseAbs(x: x, y: y)
+                    bridge.sendMouseAbs(x: Float(tapAnchorNorm.x), y: Float(tapAnchorNorm.y))
                     bridge.sendMouseButton(1, pressed: true)
                 }
                 cursorModel.norm = pt
-                autoPanViewportForCursor(pt)
+                autoPanViewportForCursor(pt, pointerDown: true)
                 bridge.sendMouseAbs(x: x, y: y)
             }
 
         case .ended:
             longPressTask?.cancel()
             longPressTask = nil
+            edgePanDriver.endPointer()
+            let nowTs = CACurrentMediaTime()
+            let totalDur = nowTs - touchStartTs
+            let dispFromDown = hypot(viewPt.x - touchDownViewPt.x, viewPt.y - touchDownViewPt.y)
+            let finalMaxDisp = max(touchMaxDispPt, dispFromDown)
+
             if dragButtonHeld {
                 dragButtonHeld = false
                 isPotentialDoubleTapDrag = false
                 bridge.sendMouseButton(1, pressed: false)
-            } else if !longPressFired && touchMovedPt < 10.5 {
-                // Click at touch-down anchor to neutralize finger lift-off micro-drift on small targets
+            } else if !longPressFired && finalMaxDisp < 7.0 && totalDur <= 0.21 {
+                // Crisp quick tap (<7pt displacement & <=210ms): click at touch-down anchor.
+                // Larger or longer micro-nudges never snap cursor back or trigger accidental clicks!
                 let clickNorm = tapAnchorNorm
                 cursorModel.norm = clickNorm
                 bridge.sendMouseAbs(x: Float(clickNorm.x), y: Float(clickNorm.y))
@@ -700,7 +883,8 @@ struct IOSRemoteWorkspaceShell: View {
                 if store.showKeyboard || imeKeyboardHeight > 16 {
                     updateKeyboardViewportPan()
                 }
-                lastTapEndedAt = Date()
+                lastTapEndTs = nowTs
+                lastTapViewPt = touchDownViewPt
                 if store.fullscreenWindowGuideActive {
                     bridge.sendChord(modVk: 0x12, keyVk: 0x0D)
                     store.fullscreenWindowGuideActive = false
@@ -709,6 +893,7 @@ struct IOSRemoteWorkspaceShell: View {
             isPotentialDoubleTapDrag = false
 
         default:
+            edgePanDriver.endPointer()
             releaseHeldDragIfNeeded()
             isPotentialDoubleTapDrag = false
         }
@@ -756,6 +941,7 @@ struct IOSRemoteWorkspaceShell: View {
                     bridge.isConnected &&
                     bridge.hasFirstVideoFrame {
                     IOSFloatingMouseOrbsView(
+                        store: store,
                         isLandscape: store.isLandscape,
                         onButton: { btn, pressed in
                             if btn == 3 { middleButtonHeld = pressed }
@@ -1435,9 +1621,15 @@ struct IOSRemoteWorkspaceShell: View {
         .onChange(of: bridge.hasFirstVideoFrame) { ready in
             if ready && !connectHapticPlayed {
                 connectHapticPlayed = true
-                let gen = UIImpactFeedbackGenerator(style: .light)
-                gen.prepare()
-                gen.impactOccurred(intensity: 0.6)
+                store.triggerHapticSuccess()
+            }
+        }
+        .onChange(of: zoomScale) { z in
+            edgePanDriver.syncExternalPan(panOffset, zoom: z)
+        }
+        .onChange(of: panOffset) { p in
+            if !edgePanDriver.isDriving {
+                edgePanDriver.syncExternalPan(p, zoom: zoomScale)
             }
         }
         .onChange(of: scenePhase) { phase in
@@ -1600,6 +1792,8 @@ struct IOSRemoteWorkspaceShell: View {
                 bgTaskId = .invalid
             }
             releaseHeldDragIfNeeded()
+            edgePanDriver.stop(reset: true)
+            store.canvasExtraTouchActive = false
             pipManager.teardown()
             bridge.setMicCaptureEnabled(false)
             if store.isLandscape { toggleOrientation() }
@@ -1648,6 +1842,11 @@ struct IOSRemoteWorkspaceShell: View {
                                 try? await Task.sleep(nanoseconds: 20_000_000)
                                 bridge.sendMouseButton(3, pressed: false)
                             }
+                        }
+                    },
+                    onCanvasTouchActiveChanged: { active in
+                        if store.canvasExtraTouchActive != active {
+                            store.canvasExtraTouchActive = active
                         }
                     }
                 )
@@ -1813,10 +2012,21 @@ struct IOSRemoteWorkspaceShell: View {
                 // Never flash connecting/disconnected overlay during exit dissolve!
                 if !store.isExiting && (!bridge.isConnected || !bridge.hasFirstVideoFrame) {
                     let isDisconnectedOrFailed = !bridge.isConnected && (bridge.statusText.contains("断开") || bridge.statusText.contains("失败") || bridge.statusText.contains("超时") || bridge.statusText.contains("不在线"))
+                    let stageText: String = bridge.authChallengeRequired
+                        ? "等待输入协助验证码"
+                        : (bridge.isConnected
+                            ? "同步桌面画面..."
+                            : (bridge.statusText.isEmpty ? "连接信令服务..." : bridge.statusText))
+                    let stageIndex: Int = {
+                        if bridge.isConnected { return 4 }
+                        if stageText.contains("加密通道") { return 3 }
+                        if stageText.contains("P2P") || stageText.contains("打洞") || stageText.contains("中转") { return 2 }
+                        if stageText.contains("验证") || stageText.contains("密钥") || stageText.contains("协助") { return 1 }
+                        return 0
+                    }()
                     IOSBlackConnectingOverlay(
-                        statusText: bridge.authChallengeRequired
-                            ? "等待输入协助验证码"
-                            : (bridge.isConnected ? "正在加载桌面画面..." : (bridge.statusText.isEmpty ? "正在连接服务器..." : bridge.statusText)),
+                        statusText: stageText,
+                        stageIndex: isDisconnectedOrFailed ? -1 : stageIndex,
                         showReconnect: isDisconnectedOrFailed,
                         onReconnect: { onToggleRelayReconnect(store.forceRelayBoost) },
                         onExit: onExit

@@ -152,6 +152,9 @@ class RemoteSessionController(
         if (prefs.getString("input_mode", "mouse") == "touch") ControlInputMode.TOUCH else ControlInputMode.MOUSE_POINTER
     )
     var showMouseButtons by mutableStateOf(prefs.getBoolean("show_mouse_buttons", true))
+    var mouseButtonsOpacity by mutableFloatStateOf(prefs.getFloat("mouse_buttons_opacity", 0.78f).coerceIn(0.15f, 1.0f))
+    var mouseButtonPosVersion by mutableIntStateOf(0)
+    val canvasExtraTouchActive = mutableStateOf(false)
     var tabletTouchMode by mutableStateOf(prefs.getBoolean("tablet_touch_mode", false))
     var virtualMouseInTouch by mutableStateOf(prefs.getBoolean("virtual_mouse_in_touch", false))
 
@@ -214,7 +217,7 @@ class RemoteSessionController(
     var controlNudgeBanner by mutableStateOf<String?>(null)
 
     // Keymap appearance & haptics
-    var keymapOpacity by mutableFloatStateOf(prefs.getFloat("km_opacity", 0.78f))
+    var keymapOpacity by mutableFloatStateOf(prefs.getFloat("km_opacity", 0.78f).coerceIn(0.15f, 1.0f))
     var keymapScale by mutableFloatStateOf(prefs.getFloat("km_scale", 1.0f))
     var cameraSensitivity by mutableFloatStateOf(prefs.getFloat("km_cam_sens", 1.0f))
     var pinchZoomEnabled by mutableStateOf(prefs.getBoolean("km_pinch_zoom", true))
@@ -289,6 +292,36 @@ class RemoteSessionController(
         clipboardSyncEnabled = prefs.getBoolean("clipboard_sync", true)
         showDesktopNetworkHud = prefs.getBoolean("show_hud", true)
         showMouseButtons = prefs.getBoolean("show_mouse_buttons", true)
+        mouseButtonsOpacity = prefs.getFloat("mouse_buttons_opacity", 0.78f).coerceIn(0.15f, 1.0f)
+        keymapOpacity = prefs.getFloat("km_opacity", 0.78f).coerceIn(0.15f, 1.0f)
+    }
+
+    fun getMouseButtonNormPos(controlId: String, landscape: Boolean): Pair<Float, Float>? {
+        val orient = if (landscape) "l" else "p"
+        val kx = "mouse_pos_${orient}_${controlId}_x"
+        val ky = "mouse_pos_${orient}_${controlId}_y"
+        if (!prefs.contains(kx) || !prefs.contains(ky)) return null
+        return prefs.getFloat(kx, 0.5f).coerceIn(0f, 1f) to prefs.getFloat(ky, 0.5f).coerceIn(0f, 1f)
+    }
+
+    fun setMouseButtonNormPos(controlId: String, landscape: Boolean, normX: Float, normY: Float) {
+        val orient = if (landscape) "l" else "p"
+        prefs.edit()
+            .putFloat("mouse_pos_${orient}_${controlId}_x", normX.coerceIn(0f, 1f))
+            .putFloat("mouse_pos_${orient}_${controlId}_y", normY.coerceIn(0f, 1f))
+            .apply()
+    }
+
+    fun resetMouseButtonPositions() {
+        val ed = prefs.edit()
+        for (orient in listOf("p", "l")) {
+            for (ctrl in listOf("left", "right", "middle", "scroll")) {
+                ed.remove("mouse_pos_${orient}_${ctrl}_x")
+                ed.remove("mouse_pos_${orient}_${ctrl}_y")
+            }
+        }
+        ed.apply()
+        mouseButtonPosVersion += 1
     }
 
     fun persist() {
@@ -296,6 +329,7 @@ class RemoteSessionController(
             .putBoolean("keymap_enabled", keymapEnabled)
             .putString("input_mode", if (inputMode == ControlInputMode.TOUCH) "touch" else "mouse")
             .putBoolean("show_mouse_buttons", showMouseButtons)
+            .putFloat("mouse_buttons_opacity", mouseButtonsOpacity.coerceIn(0.15f, 1.0f))
             .putBoolean("tablet_touch_mode", tabletTouchMode)
             .putBoolean("virtual_mouse_in_touch", virtualMouseInTouch)
             .putInt("target_fps", targetFps)
@@ -320,7 +354,7 @@ class RemoteSessionController(
             .putBoolean("smart_mouse", smartMouseEnabled)
             .putFloat("pointer_speed", pointerSpeed)
             .putInt("screen_scale_pct", selectedScalePct)
-            .putFloat("km_opacity", keymapOpacity)
+            .putFloat("km_opacity", keymapOpacity.coerceIn(0.15f, 1.0f))
             .putFloat("km_scale", keymapScale)
             .putFloat("km_cam_sens", cameraSensitivity)
             .putBoolean("km_pinch_zoom", pinchZoomEnabled)

@@ -98,6 +98,9 @@ void qlink_client_set_assist_code(QlinkClient *client, const char *code_utf8);
 /* Configures whether pure server relay fallback and force-relay are permitted (default: true). */
 void qlink_client_set_allow_pure_relay(QlinkClient *client, bool allow);
 
+/* Reports whether the device is currently on a 4G/5G cellular link (for accurate Host 5G tuning). */
+void qlink_client_set_cellular_network(QlinkClient *client, bool is_cellular);
+
 /* Arms a one-shot same-account takeover flag sent in the next Hello handshake. */
 void qlink_client_set_force_takeover(QlinkClient *client, bool enable);
 

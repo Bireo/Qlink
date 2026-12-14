@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import {
   Activity,
+  ArrowLeftRight,
   BadgeCheck,
   Check,
   ChevronDown,
@@ -17,6 +18,7 @@ import {
   Keyboard,
   Lock,
   Mail,
+  Mic,
   Monitor,
   MonitorCog,
   Moon,
@@ -24,9 +26,10 @@ import {
   Power,
   RefreshCw,
   RotateCcw,
+  Server,
   Shield,
   ShieldCheck,
-  Smartphone,
+  SlidersHorizontal,
   Sun,
   Trash2,
   UserCheck,
@@ -174,6 +177,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   // Security & Account states
   const [showLockConfig, setShowLockConfig] = useState(false);
   const [showPrivacyWallpaperConfig, setShowPrivacyWallpaperConfig] = useState(false);
+  const [customBitrateOpen, setCustomBitrateOpen] = useState(
+    () =>
+      !prefs.autoQuality &&
+      !QUALITY_PRESETS.some((p) => !p.autoQuality && p.bitrateKbps === prefs.bitrateKbps)
+  );
   const [lockCurPin, setLockCurPin] = useState("");
   const [lockNewPin, setLockNewPin] = useState("");
   const [lockConfirmPin, setLockConfirmPin] = useState("");
@@ -778,7 +786,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </div>
                 <div className="set-item-right">
-                  <span className="switch-state">{autostart ? "开" : "关"}</span>
                   <button
                     className={`switch ${autostart ? "on" : ""}`}
                     onClick={() => void handleToggleAutostart()}
@@ -792,7 +799,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <div className="set-meta">
                     <div className="set-title">允许通过远程开机启动</div>
                     <div className="set-sub">
-                      协助配置本设备进行远程开机（Wake-on-LAN）
+                      配置远程唤醒
                       <button
                         type="button"
                         className="inline-link-btn"
@@ -804,7 +811,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </div>
                 <div className="set-item-right">
-                  <span className="switch-state">{prefs.wolEnabled ? "开" : "关"}</span>
                   <button
                     className={`switch ${prefs.wolEnabled ? "on" : ""}`}
                     onClick={() => void handleToggleWolEnabled()}
@@ -874,11 +880,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </span>
                   <div className="set-meta">
                     <div className="set-title">防止电脑休眠</div>
-                    <div className="set-sub">休眠将导致电脑无法远程控制（强烈推荐开启）</div>
                   </div>
                 </div>
                 <div className="set-item-right">
-                  <span className="switch-state">{prefs.preventSleep ? "开" : "关"}</span>
                   <button
                     className={`switch ${prefs.preventSleep ? "on" : ""}`}
                     onClick={() => void handleTogglePreventSleep()}
@@ -897,10 +901,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </span>
                   <div className="set-meta">
                     <div className="set-title">自动更新</div>
-                    <div className="set-sub">
-                      {updateStatus ||
-                        "开启后会在电脑闲时自动更新，避免打扰（电脑休眠时无法更新）"}
-                    </div>
+                    <div className="set-sub">{updateStatus || "闲时自动更新"}</div>
                   </div>
                 </div>
                 <div className="set-item-right" style={{ gap: 8 }}>
@@ -921,7 +922,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   >
                     {checkingUpdate ? "检查中..." : "检查更新"}
                   </button>
-                  <span className="switch-state">{prefs.autoUpdate ? "开" : "关"}</span>
                   <button
                     className={`switch ${prefs.autoUpdate ? "on" : ""}`}
                     onClick={() => {
@@ -945,11 +945,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </span>
                   <div className="set-meta">
                     <div className="set-title">远程协助剪贴板识别</div>
-                    <div className="set-sub">开启后，可检测剪贴板中邀请协助的信息，快速发起远控</div>
+                    <div className="set-sub">自动识别协助邀请</div>
                   </div>
                 </div>
                 <div className="set-item-right">
-                  <span className="switch-state">{prefs.clipboardAssistDetect ? "开" : "关"}</span>
                   <button
                     className={`switch ${prefs.clipboardAssistDetect ? "on" : ""}`}
                     onClick={() =>
@@ -1042,7 +1041,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </span>
                   <div className="set-meta">
                     <div className="set-title">界面外观</div>
-                    <div className="set-sub">支持浅色、深色或跟随系统自动切换</div>
                   </div>
                 </div>
                 <div
@@ -1232,11 +1230,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </span>
                   <div className="set-meta">
                     <div className="set-title">允许同账号控制本设备</div>
-                    <div className="set-sub">开启后，登录同一 Qlink 账号的设备可免验证码直连本机</div>
+                    <div className="set-sub">同账号设备免码直连</div>
                   </div>
                 </div>
                 <div className="set-item-right">
-                  <span className="switch-state">{localInfo?.host_running ? "开" : "关"}</span>
                   <button
                     className={`switch ${localInfo?.host_running ? "on" : ""}`}
                     onClick={() => void onToggleAllowHost()}
@@ -1255,11 +1252,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </span>
                   <div className="set-meta">
                     <div className="set-title">允许他人远程协助</div>
-                    <div className="set-sub">关闭后将拒绝外部伙伴通过协助验证码发起连接</div>
+                    <div className="set-sub">关闭后拒绝协助连接</div>
                   </div>
                 </div>
                 <div className="set-item-right">
-                  <span className="switch-state">{prefs.allowRemoteAssist ? "开" : "关"}</span>
                   <button
                     className={`switch ${prefs.allowRemoteAssist ? "on" : ""}`}
                     onClick={() => {
@@ -1281,10 +1277,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <Shield size={18} />
                   </span>
                   <div className="set-meta">
-                    <div className="set-title">远程协助连接本设备的方式</div>
-                    <div className="set-sub">
-                      同账号设备免验证码直连；他人通过本机【设备 ID】+【验证码】发起远程协助
-                    </div>
+                    <div className="set-title">远程协助连接方式</div>
+                    <div className="set-sub">凭设备 ID 与验证码连接</div>
                   </div>
                 </div>
               </div>
@@ -1404,12 +1398,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <FolderOpen size={18} />
                   </span>
                   <div className="set-meta">
-                    <div className="set-title">被远程协助时允许文件互传</div>
-                    <div className="set-sub">关闭后仅禁止他人协助时的文件传输，同账号设备不受影响</div>
+                    <div className="set-title">协助时允许文件互传</div>
+                    <div className="set-sub">仅限他人协助生效</div>
                   </div>
                 </div>
                 <div className="set-item-right">
-                  <span className="switch-state">{prefs.allowAssistFileTransfer ? "开" : "关"}</span>
                   <button
                     className={`switch ${prefs.allowAssistFileTransfer ? "on" : ""}`}
                     onClick={() =>
@@ -1418,7 +1411,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         true
                       )
                     }
-                    aria-label="被远程协助时允许文件互传"
+                    aria-label="协助时允许文件互传"
                   />
                 </div>
               </div>
@@ -1429,10 +1422,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <EyeOff size={18} />
                   </span>
                   <div className="set-meta">
-                    <div className="set-title">被控时默认开启防窥隐私屏</div>
-                    <div className="set-sub">
-                      远控接入时自动展示防窥屏保壁纸（当前：{getPrivacyWallpaperLabel(prefs.privacyWallpaper)}），防止旁人窥视本机画面
-                    </div>
+                    <div className="set-title">被控时默认开启隐私屏</div>
+                    <div className="set-sub">防旁人窥视画面</div>
                   </div>
                 </div>
                 <div className="set-item-right">
@@ -1450,7 +1441,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       }}
                     />
                   </button>
-                  <span className="switch-state">{prefs.privacyScreen ? "开" : "关"}</span>
                   <button
                     className={`switch ${prefs.privacyScreen ? "on" : ""}`}
                     onClick={() =>
@@ -1464,7 +1454,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {showPrivacyWallpaperConfig && (
                 <div className="set-subpanel panel-anim">
                   <div className="set-sub" style={{ marginBottom: 10 }}>
-                    选择被控端防窥隐私屏显示的壁纸风格，自动适配不同显示器比例与多屏分辨率（支持快捷键 Ctrl+Alt+P 紧急解除）。
+                    按 Ctrl+Alt+P 可随时解除隐私屏
                   </div>
                   <div className="privacy-wp-grid">
                     {PRIVACY_WALLPAPER_PRESETS.map((wp) => {
@@ -1507,7 +1497,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </span>
                   <div className="set-meta">
                     <div className="set-title">
-                      虚拟超级屏（Qlink Super Display）
+                      虚拟显示器
                       <span
                         style={{
                           marginLeft: 8,
@@ -1526,17 +1516,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       >
                         {vddStatus?.status === "active"
                           ? vddStatus.solo_mode_active
-                            ? `独占熄屏中 (${vddStatus.backend})`
-                            : `运行中 (${vddStatus.backend})`
+                            ? "独占熄屏"
+                            : "运行中"
                           : vddStatus?.status === "ready"
-                          ? `就绪 (${vddStatus.backend})`
-                          : "未检测到驱动"}
+                          ? "就绪"
+                          : "未安装驱动"}
                       </span>
                     </div>
                     <div className="set-sub">
                       {vddStatus?.render_gpu_name
-                        ? `零拷贝 VRAM 对齐显卡：${vddStatus.render_gpu_name} · 无显示器自动创建虚拟屏、支持手机点对点高刷与独占熄屏防窥（Ctrl+Alt+P 随时恢复实体屏）`
-                        : "支持无头主机自动兜底、手机/平板 1:1 原生分辨率与独占熄屏硬防窥（请先安装 QlinkSuperDisplay / Parsec VDD / MTT VDD 驱动）"}
+                        ? `无屏自动建屏 · ${vddStatus.render_gpu_name}`
+                        : "无屏或合盖自动建屏"}
                     </div>
                   </div>
                 </div>
@@ -1562,14 +1552,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       恢复实体屏
                     </button>
                   )}
-                  <span className="switch-state">{prefs.autoHeadlessVdd ? "开" : "关"}</span>
                   <button
                     className={`switch ${prefs.autoHeadlessVdd ? "on" : ""}`}
                     onClick={() =>
                       void onUpdatePrefs({ autoHeadlessVdd: !prefs.autoHeadlessVdd }, true)
                     }
-                    aria-label="无显示器自动创建虚拟超级屏"
-                    title="开启后：无物理显示器或合盖主机自动启用虚拟超级屏"
+                    aria-label="无显示器自动创建虚拟显示器"
+                    title="无物理显示器或合盖主机自动启用虚拟屏"
                   />
                 </div>
               </div>
@@ -1584,11 +1573,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </span>
                   <div className="set-meta">
                     <div className="set-title">客户端锁定</div>
-                    <div className="set-sub">防止客户端设置被修改，保障数据与使用安全</div>
+                    <div className="set-sub">锁定时需密码解锁</div>
                   </div>
                 </div>
                 <div className="set-item-right">
-                  <span className="switch-state">{prefs.clientLockEnabled ? "开" : "关"}</span>
                   <button
                     className={`switch ${prefs.clientLockEnabled ? "on" : ""}`}
                     onClick={() => void handleToggleClientLock()}
@@ -1614,8 +1602,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div className="set-subpanel panel-anim">
                   <div className="set-sub" style={{ marginBottom: 8 }}>
                     {prefs.clientLockPinHash
-                      ? "输入当前密码后可修改或关闭客户端锁定（本地采用加盐 SHA-256 哈希存储）。"
-                      : "首次启用请设置 4~16 位客户端解锁密码（本地采用加盐 SHA-256 哈希存储）。"}
+                      ? "输入当前密码以修改或关闭锁定"
+                      : "首次启用请设置 4~16 位解锁密码"}
                   </div>
                   <div className="field-group" style={{ gap: 8 }}>
                     {prefs.clientLockPinHash && (
@@ -1828,7 +1816,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         {user.totp_enabled ? "已开启" : "未开启"}
                       </span>
                     </div>
-                    <div className="set-sub">使用验证器 App 生成 6 位动态口令保护账号登录</div>
+                    <div className="set-sub">登录时需动态口令</div>
                   </div>
                 </div>
                 {user.totp_enabled ? (
@@ -1951,7 +1939,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </span>
                   <div className="set-meta">
                     <div className="set-title">活跃登录会话</div>
-                    <div className="set-sub">查看并可单独吊销异常设备的登录会话令牌</div>
+                    <div className="set-sub">管理已登录设备</div>
                   </div>
                 </div>
                 <button
@@ -2027,7 +2015,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </span>
                   <div className="set-meta">
                     <div className="set-title">下线全部设备</div>
-                    <div className="set-sub">立即吊销当前账号在所有设备上的登录凭证</div>
+                    <div className="set-sub">退出所有设备登录</div>
                   </div>
                 </div>
                 <button
@@ -2060,7 +2048,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </span>
                   <div className="set-meta">
                     <div className="set-title">仅控制端响应的快捷键</div>
-                    <div className="set-sub">远控时按下以下快捷键，仅在控制端本地响应，不会发送到被控端。</div>
+                    <div className="set-sub">仅在本机生效</div>
                   </div>
                 </div>
                 <button
@@ -2118,7 +2106,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </span>
                   <div className="set-meta">
                     <div className="set-title">功能快捷键</div>
-                    <div className="set-sub">按下以下快捷键时，仅在本地触发对应功能，不会发送到被控端。</div>
+                    <div className="set-sub">仅触发本机功能</div>
                   </div>
                 </div>
                 <button
@@ -2262,7 +2250,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </span>
                   <div className="set-meta">
                     <div className="set-title">代理设置</div>
-                    <div className="set-sub">配置信令与账号请求的代理服务器</div>
                   </div>
                 </div>
                 <select
@@ -2345,8 +2332,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <div className="set-title">信令服务器状态</div>
                     <div className="set-sub">
                       {health
-                        ? `在线 · ${health.latencyMs} ms · 在线主机 ${health.online_hosts ?? 0} · 短信${health.sms_otp_enabled ? "可用" : "未配置"} · 邮箱${health.email_otp_enabled ? "可用" : "未配置"}`
-                        : "点击右侧测速检测连通性"}
+                        ? `在线 · ${health.latencyMs} ms · 在线主机 ${health.online_hosts ?? 0}`
+                        : "点击测速检测连通性"}
                     </div>
                   </div>
                 </div>
@@ -2370,7 +2357,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <div className="set-sub">
                       {netDiag
                         ? `${netDiag.nat_type} · ${netDiag.p2p_verdict}`
-                        : "检测本机 NAT 类型、UPnP 映射、IPv6 与 STUN 延迟"}
+                        : "检测 NAT 与直连状态"}
                     </div>
                   </div>
                 </div>
@@ -2425,19 +2412,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 return (
                   <div className="set-item">
                     <div className="set-item-left">
+                      <span className="set-icon">
+                        <Globe size={18} />
+                      </span>
                       <div className="set-meta">
                         <div className="set-title">强制中转连接</div>
                         <div className="set-sub">
-                          {effectiveAllowRelay
-                            ? "跳过局域网与 P2P 打洞，全程走服务器加密中转"
-                            : "中转服务维护中，暂不可用（不影响直连与 P2P 辅助打洞）"}
+                          {effectiveAllowRelay ? "全程走服务器中转" : "中转服务维护中"}
                         </div>
                       </div>
                     </div>
                     <div className="set-item-right">
-                      <span className="switch-state">
-                        {!effectiveAllowRelay ? "维护中" : prefs.forceRelay ? "开" : "关"}
-                      </span>
+                      {!effectiveAllowRelay && <span className="switch-state">维护中</span>}
                       <button
                         className={`switch ${effectiveAllowRelay && prefs.forceRelay ? "on" : ""}`}
                         onClick={() => {
@@ -2455,13 +2441,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
               <div className="set-item">
                 <div className="set-item-left">
+                  <span className="set-icon">
+                    <Server size={17} />
+                  </span>
                   <div className="set-meta">
-                    <div className="set-title">内置局域网服务（Local Hub）</div>
-                    <div className="set-sub">无外网环境下在本机启动私有信令与中继节点</div>
+                    <div className="set-title">内置局域网服务</div>
+                    <div className="set-sub">无外网时局域网直连</div>
                   </div>
                 </div>
                 <div className="set-item-right">
-                  <span className="switch-state">{localInfo?.local_hub_running ? "开" : "关"}</span>
                   <button
                     className={`switch ${localInfo?.local_hub_running ? "on" : ""}`}
                     onClick={() => void handleToggleLocalHub()}
@@ -2473,17 +2461,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <>
                   <div className="set-item">
                     <div className="set-item-left">
+                      <span className="set-icon">
+                        <Shield size={17} />
+                      </span>
                       <div className="set-meta">
                         <div className="set-title">全局纯服务器中转（管理员）</div>
-                        <div className="set-sub">
-                          关闭后全软件停止纯中转与中转回退（客户端显示中转服务维护中），仅保留 P2P 打洞辅助
-                        </div>
+                        <div className="set-sub">关闭后停用全网中转</div>
                       </div>
                     </div>
                     <div className="set-item-right">
-                      <span className="switch-state">
-                        {(health?.allow_pure_relay ?? allowPureRelay) ? "开启" : "已关闭"}
-                      </span>
                       <button
                         disabled={relayPolicyBusy}
                         className={`switch ${(health?.allow_pure_relay ?? allowPureRelay) ? "on" : ""}`}
@@ -2556,19 +2542,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               ) : (
                 <div className="set-item">
                   <div className="set-item-left">
+                    <span className="set-icon">
+                      <Server size={17} />
+                    </span>
                     <div className="set-meta">
                       <div className="set-title">服务器节点</div>
-                      <div className="set-sub">官方加密加速节点（敏感配置仅管理员可查看与修改）</div>
+                      <div className="set-sub">官方加密加速节点</div>
                     </div>
                   </div>
-                  <button
-                    className="btn btn-sm"
-                    disabled={pinging}
-                    onClick={() => void runHealthCheck()}
-                  >
-                    {pinging && <ArcSpinnerSvg size={12} />}
-                    {pinging ? "测速中" : "测速"}
-                  </button>
+                  <span className="pill-status ok">官方节点</span>
                 </div>
               )}
             </div>
@@ -2577,6 +2559,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="set-card">
               <div className="set-item">
                 <div className="set-item-left">
+                  <span className="set-icon">
+                    <KeyRound size={17} />
+                  </span>
                   <div className="set-meta">
                     <div className="set-title">本机永久设备标识</div>
                     <div className="set-sub mono">{localInfo?.device_id || "---"}</div>
@@ -2599,9 +2584,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
               <div className="set-item">
                 <div className="set-item-left">
+                  <span className="set-icon">
+                    <RotateCcw size={17} />
+                  </span>
                   <div className="set-meta">
                     <div className="set-title">重置所有偏好设置</div>
-                    <div className="set-sub">恢复外观、画质、快捷键与网络为出厂默认</div>
+                    <div className="set-sub">恢复为默认设置</div>
                   </div>
                 </div>
                 <button className="btn btn-sm btn-danger" onClick={onResetDefaults}>
@@ -2623,33 +2611,81 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </span>
                   <div className="set-meta">
                     <div className="set-title">画质预设</div>
-                    <div className="set-sub">独立控制清晰度与码率，不与帧率上限绑定</div>
+                    <div className="set-sub">按需选择清晰度</div>
                   </div>
                 </div>
                 <div className="inline-row" style={{ gap: 6 }}>
                   {QUALITY_PRESETS.map((p) => (
                     <button
                       key={p.id}
-                      className={`chip-btn quality-chip ${activePreset === p.id ? "active" : ""}`}
-                      onClick={() =>
+                      className={`chip-btn quality-chip ${!customBitrateOpen && activePreset === p.id ? "active" : ""}`}
+                      onClick={() => {
+                        setCustomBitrateOpen(false);
                         void onUpdatePrefs(
                           { autoQuality: p.autoQuality, bitrateKbps: p.bitrateKbps },
                           true
-                        )
-                      }
+                        );
+                      }}
                     >
                       <span>{p.label}</span>
                       <span className="chip-sub">{p.sub}</span>
                     </button>
                   ))}
+                  <button
+                    className={`chip-btn quality-chip ${customBitrateOpen || (!prefs.autoQuality && !activePreset) ? "active" : ""}`}
+                    onClick={() => {
+                      setCustomBitrateOpen(true);
+                      if (prefs.autoQuality) {
+                        void onUpdatePrefs({ autoQuality: false }, true);
+                      }
+                    }}
+                  >
+                    <span>自定义</span>
+                    <span className="chip-sub">码率</span>
+                  </button>
                 </div>
               </div>
 
+              {(customBitrateOpen || (!prefs.autoQuality && !activePreset)) && (
+                <div className="set-item">
+                  <div className="set-item-left">
+                    <span className="set-icon">
+                      <SlidersHorizontal size={17} />
+                    </span>
+                    <div className="set-meta">
+                      <div className="set-title">自定义码率上限</div>
+                      <div className="set-sub">当前 {(prefs.bitrateKbps / 1000).toFixed(0)} Mbps</div>
+                    </div>
+                  </div>
+                  <select
+                    className="uu-select"
+                    value={prefs.bitrateKbps}
+                    onChange={(e) =>
+                      void onUpdatePrefs(
+                        { autoQuality: false, bitrateKbps: Number(e.target.value) },
+                        true
+                      )
+                    }
+                  >
+                    <option value={6000}>6 Mbps</option>
+                    <option value={14000}>14 Mbps</option>
+                    <option value={24000}>24 Mbps</option>
+                    <option value={40000}>40 Mbps</option>
+                    <option value={60000}>60 Mbps</option>
+                    <option value={80000}>80 Mbps</option>
+                    <option value={100000}>100 Mbps</option>
+                  </select>
+                </div>
+              )}
+
               <div className="set-item">
                 <div className="set-item-left">
+                  <span className="set-icon">
+                    <Activity size={18} />
+                  </span>
                   <div className="set-meta">
                     <div className="set-title">帧率上限</div>
-                    <div className="set-sub">与画质档位完全独立；电脑端支持「无限制」释放显示器原生满帧</div>
+                    <div className="set-sub">支持无限制原生高刷</div>
                   </div>
                 </div>
                 <div className="inline-row" style={{ gap: 6 }}>
@@ -2667,44 +2703,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
               <div className="set-item">
                 <div className="set-item-left">
-                  <div className="set-meta">
-                    <div className="set-title">码率上限</div>
-                    <div className="set-sub">
-                      {prefs.autoQuality
-                        ? "当前为自动画质（按网络实时动态调节）"
-                        : `自定义固定上限 ${(prefs.bitrateKbps / 1000).toFixed(0)} Mbps`}
-                    </div>
-                  </div>
-                </div>
-                <select
-                  className="uu-select"
-                  value={prefs.bitrateKbps}
-                  onChange={(e) =>
-                    void onUpdatePrefs(
-                      { autoQuality: false, bitrateKbps: Number(e.target.value) },
-                      true
-                    )
-                  }
-                >
-                  <option value={6000}>6 Mbps (流畅)</option>
-                  <option value={14000}>14 Mbps (高清)</option>
-                  <option value={24000}>24 Mbps (超清)</option>
-                  <option value={40000}>40 Mbps (原画)</option>
-                  <option value={60000}>60 Mbps (4K 极致)</option>
-                  <option value={80000}>80 Mbps (极客无损)</option>
-                  <option value={100000}>100 Mbps (局域网满血)</option>
-                </select>
-              </div>
-
-              <div className="set-item">
-                <div className="set-item-left">
+                  <span className="set-icon">
+                    <MonitorCog size={18} />
+                  </span>
                   <div className="set-meta">
                     <div className="set-title">软件兼容编码</div>
-                    <div className="set-sub">仅当显卡硬件编码异常或花屏时开启</div>
+                    <div className="set-sub">硬编异常时开启</div>
                   </div>
                 </div>
                 <div className="set-item-right">
-                  <span className="switch-state">{prefs.softwareEncoder ? "开" : "关"}</span>
                   <button
                     className={`switch ${prefs.softwareEncoder ? "on" : ""}`}
                     onClick={() =>
@@ -2723,11 +2730,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </span>
                   <div className="set-meta">
                     <div className="set-title">双向剪贴板同步</div>
-                    <div className="set-sub">在主控与被控设备间实时同步文本剪贴板</div>
                   </div>
                 </div>
                 <div className="set-item-right">
-                  <span className="switch-state">{prefs.clipboard ? "开" : "关"}</span>
                   <button
                     className={`switch ${prefs.clipboard ? "on" : ""}`}
                     onClick={() => void onUpdatePrefs({ clipboard: !prefs.clipboard }, true)}
@@ -2740,11 +2745,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <div className="set-item">
                     <div className="set-item-left">
                       <span className="set-icon">
-                        <ClipboardCheck size={18} />
+                        <ArrowLeftRight size={17} />
                       </span>
                       <div className="set-meta">
                         <div className="set-title">剪贴板同步方向</div>
-                        <div className="set-sub">按需隔离双向、仅发送或仅接收文本同步</div>
                       </div>
                     </div>
                     <div className="set-item-right">
@@ -2775,11 +2779,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </span>
                       <div className="set-meta">
                         <div className="set-title">拦截敏感凭据剪贴板</div>
-                        <div className="set-sub">自动拦截私钥、JWT、API Key 等高风险文本跨设备同步</div>
+                        <div className="set-sub">阻止密钥跨设备同步</div>
                       </div>
                     </div>
                     <div className="set-item-right">
-                      <span className="switch-state">{prefs.clipboardBlockSensitive ? "开" : "关"}</span>
                       <button
                         className={`switch ${prefs.clipboardBlockSensitive ? "on" : ""}`}
                         onClick={() =>
@@ -2801,11 +2804,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </span>
                   <div className="set-meta">
                     <div className="set-title">被控时静音本机</div>
-                    <div className="set-sub">远控接入后自动静音被控端物理扬声器，断开自动恢复</div>
                   </div>
                 </div>
                 <div className="set-item-right">
-                  <span className="switch-state">{prefs.muteHost ? "开" : "关"}</span>
                   <button
                     className={`switch ${prefs.muteHost ? "on" : ""}`}
                     onClick={() => void onUpdatePrefs({ muteHost: !prefs.muteHost }, true)}
@@ -2820,11 +2821,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </span>
                   <div className="set-meta">
                     <div className="set-title">游戏手柄映射</div>
-                    <div className="set-sub">125Hz XInput 手柄映射与力反馈震动透传</div>
+                    <div className="set-sub">支持手柄与震动透传</div>
                   </div>
                 </div>
                 <div className="set-item-right">
-                  <span className="switch-state">{prefs.gamepad ? "开" : "关"}</span>
                   <button
                     className={`switch ${prefs.gamepad ? "on" : ""}`}
                     onClick={() => void onUpdatePrefs({ gamepad: !prefs.gamepad }, true)}
@@ -2834,13 +2834,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
               <div className="set-item">
                 <div className="set-item-left">
+                  <span className="set-icon">
+                    <Mic size={17} />
+                  </span>
                   <div className="set-meta">
                     <div className="set-title">远程麦克风</div>
-                    <div className="set-sub">将控制端本地麦克风语音低延迟传输至被控端</div>
                   </div>
                 </div>
                 <div className="set-item-right">
-                  <span className="switch-state">{prefs.mic ? "开" : "关"}</span>
                   <button
                     className={`switch ${prefs.mic ? "on" : ""}`}
                     onClick={() => void onUpdatePrefs({ mic: !prefs.mic })}

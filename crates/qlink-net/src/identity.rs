@@ -280,8 +280,8 @@ fn low_latency_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportCo
     transport.max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into()?));
     transport.keep_alive_interval(Some(std::time::Duration::from_millis(2500)));
     // Use 5ms initial RTT on verified LAN DF-PMTU (>1200B) for immediate single-digit ms LAN
-    // convergence; keep 35ms on WAN/P2P to prevent premature PTO storms while accelerating handshake.
-    let init_rtt_ms = if initial_mtu > 1200 { 5 } else { 35 };
+    // convergence; use 65ms on WAN/5G P2P to prevent premature PTO storms on 80-150ms cellular links.
+    let init_rtt_ms = if initial_mtu > 1200 { 5 } else { 65 };
     transport.initial_rtt(std::time::Duration::from_millis(init_rtt_ms));
     let mtu = initial_mtu.clamp(1200, 1472);
     transport.initial_mtu(mtu);
