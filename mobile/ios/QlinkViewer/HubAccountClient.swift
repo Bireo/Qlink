@@ -442,7 +442,6 @@ enum HubAccountClient {
         }
     }
 
-    @discardableResult
     enum HeartbeatOutcome {
         case ok
         case deviceMissing
@@ -450,6 +449,7 @@ enum HubAccountClient {
         case transientError
     }
 
+    @discardableResult
     static func heartbeatDevice(
         hubHttp: String,
         token: String,
