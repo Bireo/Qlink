@@ -21,7 +21,19 @@ struct IOSFileTransferView: View {
     @State private var loading = false
     @State private var loadSeq: Int = 0
     @State private var busyText: String? = nil
+    @State private var pausedTransfer: PausedIOSTransfer? = nil
     @State private var errorMsg: String? = nil
+
+    private struct PausedIOSTransfer: Equatable {
+        let direction: String // "download" | "upload"
+        let targetId: String
+        let name: String
+        let remotePath: String
+        let localPath: String
+        let finalLocalURL: URL?
+        let doneBytes: UInt64
+        let totalBytes: UInt64
+    }
     @State private var subTab = 0 // 0=远程电脑 1=本地已下载
     @State private var showFileImporter = false
     @State private var shareURL: URL? = nil
@@ -132,7 +144,97 @@ struct IOSFileTransferView: View {
             .padding(.horizontal, 16)
             .padding(.bottom, 10)
 
-            if let busy = busyText {
+            if let prog = bridge.activeFileTransfer, (prog.state == "running" || busyText != nil) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        ProgressView().scaleEffect(0.8)
+                        Text("\(prog.direction == "upload" ? "上传中" : "下载中") · \(prog.name.isEmpty ? (busyText ?? "") : prog.name)")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(textPrimary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button {
+                            bridge.pauseFileTransfer()
+                        } label: {
+                            Label("暂停", systemImage: "pause.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Color.orange, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    ProgressView(value: prog.fraction)
+                        .tint(brandBlue)
+                    HStack {
+                        let pct = Int((prog.fraction * 100.0).rounded())
+                        Text("\(pct)% · \(formatBytes(prog.doneBytes)) / \(prog.totalBytes > 0 ? formatBytes(prog.totalBytes) : "...")")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(textSecondary)
+                        Spacer()
+                        if prog.speedBps > 0 {
+                            Text("\(formatBytes(prog.speedBps))/s")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(brandBlue)
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .shadow(color: Color.black.opacity(0.04), radius: 6, y: 2)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+            } else if let paused = pausedTransfer {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "pause.circle.fill")
+                            .foregroundStyle(Color.orange)
+                        Text("已暂停 · \(paused.name)")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(textPrimary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button {
+                            Task { await resumePausedTransfer(paused) }
+                        } label: {
+                            Label("继续", systemImage: "play.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(brandBlue, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        Button {
+                            if paused.direction == "download" {
+                                try? FileManager.default.removeItem(atPath: paused.localPath)
+                            } else {
+                                try? FileManager.default.removeItem(atPath: paused.localPath)
+                            }
+                            pausedTransfer = nil
+                            bridge.activeFileTransfer = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(textSecondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    let frac = paused.totalBytes > 0 ? min(1.0, Double(paused.doneBytes) / Double(paused.totalBytes)) : 0
+                    ProgressView(value: frac)
+                        .tint(Color.orange)
+                    Text("已保留进度 \(Int((frac * 100).rounded()))%（\(formatBytes(paused.doneBytes)) / \(paused.totalBytes > 0 ? formatBytes(paused.totalBytes) : "...")），点击继续断点续传")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(textSecondary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .shadow(color: Color.black.opacity(0.04), radius: 6, y: 2)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+            } else if let busy = busyText {
                 HStack(spacing: 8) {
                     ProgressView().scaleEffect(0.85)
                     Text(busy)
@@ -657,24 +759,110 @@ struct IOSFileTransferView: View {
         guard !activeDeviceId.isEmpty else { return }
         let remotePath = joinWinPath(base: resolvedPath, name: entry.name)
         let safeName = (entry.name as NSString).lastPathComponent
-        let localTarget = downloadsDir.appendingPathComponent(safeName.isEmpty ? "download.bin" : safeName)
-        busyText = "正在下载 \(entry.name)..."
+        let cleanName = safeName.isEmpty ? "download.bin" : safeName
+        let finalTarget = downloadsDir.appendingPathComponent(cleanName)
+        let partTarget = downloadsDir.appendingPathComponent(".\(cleanName).qlinkpart")
+        await runDownload(
+            targetId: activeDeviceId,
+            name: entry.name,
+            remotePath: remotePath,
+            partPath: partTarget.path,
+            finalURL: finalTarget,
+            expectedSize: entry.size
+        )
+    }
+
+    private func runDownload(
+        targetId: String,
+        name: String,
+        remotePath: String,
+        partPath: String,
+        finalURL: URL,
+        expectedSize: UInt64
+    ) async {
+        pausedTransfer = nil
+        busyText = "正在下载 \(name)..."
+        bridge.activeFileTransfer = FileTransferProgress(
+            direction: "download",
+            name: name,
+            remotePath: remotePath,
+            localPath: partPath,
+            doneBytes: (try? FileManager.default.attributesOfItem(atPath: partPath)[.size] as? UInt64) ?? 0,
+            totalBytes: expectedSize,
+            speedBps: 0,
+            resumedFrom: 0,
+            state: "running"
+        )
         do {
             let wsUrl = HubAccountClient.httpToWs(hubHttp)
-            _ = try await bridge.downloadRemoteFile(
+            let rc = try await bridge.downloadRemoteFile(
                 hubUrl: wsUrl,
-                targetId: activeDeviceId,
+                targetId: targetId,
                 remotePath: remotePath,
-                localPath: localTarget.path,
+                localPath: partPath,
                 forceRelay: false
             )
-            refreshLocalFiles()
-            onToast("已下载 \(entry.name)")
-            shareURL = localTarget
+            if rc == -2 {
+                let doneNow = bridge.activeFileTransfer?.doneBytes
+                    ?? ((try? FileManager.default.attributesOfItem(atPath: partPath)[.size] as? UInt64) ?? 0)
+                let totNow = max(expectedSize, bridge.activeFileTransfer?.totalBytes ?? 0)
+                pausedTransfer = PausedIOSTransfer(
+                    direction: "download",
+                    targetId: targetId,
+                    name: name,
+                    remotePath: remotePath,
+                    localPath: partPath,
+                    finalLocalURL: finalURL,
+                    doneBytes: doneNow,
+                    totalBytes: totNow
+                )
+                onToast("已暂停下载，已保留进度（可随时继续）")
+            } else {
+                try? FileManager.default.removeItem(at: finalURL)
+                try FileManager.default.moveItem(at: URL(fileURLWithPath: partPath), to: finalURL)
+                bridge.activeFileTransfer = nil
+                refreshLocalFiles()
+                onToast("已下载 \(name)")
+                shareURL = finalURL
+            }
         } catch {
-            onToast("下载失败: \(error.localizedDescription)")
+            let doneNow = (try? FileManager.default.attributesOfItem(atPath: partPath)[.size] as? UInt64) ?? 0
+            if doneNow > 0 {
+                pausedTransfer = PausedIOSTransfer(
+                    direction: "download",
+                    targetId: targetId,
+                    name: name,
+                    remotePath: remotePath,
+                    localPath: partPath,
+                    finalLocalURL: finalURL,
+                    doneBytes: doneNow,
+                    totalBytes: max(expectedSize, bridge.activeFileTransfer?.totalBytes ?? 0)
+                )
+            }
+            onToast("下载中断（已保留断点）: \(error.localizedDescription)")
         }
         busyText = nil
+    }
+
+    private func resumePausedTransfer(_ task: PausedIOSTransfer) async {
+        if task.direction == "download", let finalURL = task.finalLocalURL {
+            await runDownload(
+                targetId: task.targetId,
+                name: task.name,
+                remotePath: task.remotePath,
+                partPath: task.localPath,
+                finalURL: finalURL,
+                expectedSize: task.totalBytes
+            )
+        } else {
+            await runUpload(
+                targetId: task.targetId,
+                name: task.name,
+                localPath: task.localPath,
+                remoteTarget: task.remotePath,
+                expectedSize: task.totalBytes
+            )
+        }
     }
 
     private func uploadFile(_ pickedUrl: URL) async {
@@ -683,8 +871,8 @@ struct IOSFileTransferView: View {
         defer { if granted { pickedUrl.stopAccessingSecurityScopedResource() } }
 
         let name = pickedUrl.lastPathComponent
-        let tmpCopy = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "_" + name)
-        defer { try? FileManager.default.removeItem(at: tmpCopy) }
+        let tmpCopy = FileManager.default.temporaryDirectory.appendingPathComponent("qlink_up_\(name)")
+        try? FileManager.default.removeItem(at: tmpCopy)
 
         do {
             try FileManager.default.copyItem(at: pickedUrl, to: tmpCopy)
@@ -693,22 +881,77 @@ struct IOSFileTransferView: View {
             return
         }
 
+        let fileSize = (try? FileManager.default.attributesOfItem(atPath: tmpCopy.path)[.size] as? UInt64) ?? 0
         let targetDir = (resolvedPath.isEmpty || resolvedPath == "DRIVES") ? "DESKTOP" : resolvedPath
         let remoteTarget = joinWinPath(base: targetDir, name: name)
+        await runUpload(
+            targetId: activeDeviceId,
+            name: name,
+            localPath: tmpCopy.path,
+            remoteTarget: remoteTarget,
+            expectedSize: fileSize
+        )
+    }
+
+    private func runUpload(
+        targetId: String,
+        name: String,
+        localPath: String,
+        remoteTarget: String,
+        expectedSize: UInt64
+    ) async {
+        pausedTransfer = nil
         busyText = "正在上传 \(name)..."
+        bridge.activeFileTransfer = FileTransferProgress(
+            direction: "upload",
+            name: name,
+            remotePath: remoteTarget,
+            localPath: localPath,
+            doneBytes: 0,
+            totalBytes: expectedSize,
+            speedBps: 0,
+            resumedFrom: 0,
+            state: "running"
+        )
         do {
             let wsUrl = HubAccountClient.httpToWs(hubHttp)
-            _ = try await bridge.uploadLocalFile(
+            let rc = try await bridge.uploadLocalFile(
                 hubUrl: wsUrl,
-                targetId: activeDeviceId,
-                localPath: tmpCopy.path,
+                targetId: targetId,
+                localPath: localPath,
                 remotePath: remoteTarget,
                 forceRelay: false
             )
-            onToast("已上传 \(name)")
-            await loadRemoteDir(currentPath)
+            if rc == -2 {
+                pausedTransfer = PausedIOSTransfer(
+                    direction: "upload",
+                    targetId: targetId,
+                    name: name,
+                    remotePath: remoteTarget,
+                    localPath: localPath,
+                    finalLocalURL: nil,
+                    doneBytes: bridge.activeFileTransfer?.doneBytes ?? 0,
+                    totalBytes: max(expectedSize, bridge.activeFileTransfer?.totalBytes ?? 0)
+                )
+                onToast("已暂停上传，点击继续可断点续传")
+            } else {
+                try? FileManager.default.removeItem(atPath: localPath)
+                bridge.activeFileTransfer = nil
+                onToast("已上传 \(name)")
+                await loadRemoteDir(currentPath)
+            }
         } catch {
-            onToast("上传失败: \(error.localizedDescription)")
+            pausedTransfer = PausedIOSTransfer(
+                direction: "upload",
+                targetId: targetId,
+                name: name,
+                remotePath: remoteTarget,
+                localPath: localPath,
+                finalLocalURL: nil,
+                doneBytes: bridge.activeFileTransfer?.doneBytes ?? 0,
+                totalBytes: max(expectedSize, bridge.activeFileTransfer?.totalBytes ?? 0)
+            )
+            onToast("上传中断（可继续续传）: \(error.localizedDescription)")
         }
         busyText = nil
     }
@@ -760,7 +1003,7 @@ struct IOSFileTransferView: View {
     }
 
     private func formatBytes(_ bytes: UInt64) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+        RemoteSessionStore.formatTrafficBytes(bytes)
     }
 }
 

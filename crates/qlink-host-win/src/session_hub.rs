@@ -373,6 +373,7 @@ impl HostSessionHub {
     /// - Same `viewer_device_id` reconnecting cleanly replaces its own stale session.
     /// - ANY different `viewer_device_id` while another session is active is immediately rejected!
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn try_join_exclusive(
         &self,
         session_id: String,
@@ -386,30 +387,87 @@ impl HostSessionHub {
         close_handle: Option<qlink_core::host::HostPeerCloseHandle>,
         tools_only: bool,
     ) -> Result<(ControlRoleUpdate, watch::Receiver<ControlRoleUpdate>), HostSessionSummary> {
+        self.try_join_exclusive_or_preempt(
+            session_id,
+            viewer_device_id,
+            sender_name,
+            same_account,
+            requested_role,
+            perms,
+            on_demote,
+            stop_flag,
+            close_handle,
+            tools_only,
+            false,
+        )
+    }
+
+    /// Strict 1-to-1 exclusive join with optional same-account atomic takeover:
+    /// - If `allow_preempt && same_account`, cleanly disconnects the active controller FIRST
+    ///   (with a 6s `kicked_until` cooldown so its auto-reconnect won't fight back), then admits
+    ///   the new controller as the SOLE session (zero concurrent encoders / zero perf overhead).
+    /// - Otherwise rejects ANY different `viewer_device_id` while a control session is active.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_join_exclusive_or_preempt(
+        &self,
+        session_id: String,
+        viewer_device_id: String,
+        sender_name: String,
+        same_account: bool,
+        requested_role: SessionRole,
+        perms: Arc<SessionToolPermissions>,
+        on_demote: Arc<dyn Fn() + Send + Sync>,
+        stop_flag: Arc<std::sync::atomic::AtomicBool>,
+        close_handle: Option<qlink_core::host::HostPeerCloseHandle>,
+        tools_only: bool,
+        allow_preempt: bool,
+    ) -> Result<(ControlRoleUpdate, watch::Receiver<ControlRoleUpdate>), HostSessionSummary> {
         let mut stale_to_close: Vec<(
             Arc<std::sync::atomic::AtomicBool>,
             Option<qlink_core::host::HostPeerCloseHandle>,
             Arc<dyn Fn() + Send + Sync>,
+            &'static [u8],
         )> = Vec::new();
         let outcome = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
-            // Reject ANY different device while a remote session is already active (strict 1-to-1!).
-            // Tools (file-transfer) sessions are read-only viewers and are exempt in both directions:
-            // they never block a controller, and an active controller never blocks them.
+            // Strict 1-to-1 enforcement: reject different devices unless explicit same-account takeover.
+            // Tools (file-transfer) sessions are exempt in both directions.
             if !tools_only {
-                if let Some(other) = g
+                let other_sids: Vec<String> = g
                     .sessions
-                    .values()
-                    .find(|rec| !rec.tools_only && rec.viewer_device_id != viewer_device_id)
-                {
-                    return Err(HostSessionSummary {
-                        session_id: other.session_id.clone(),
-                        viewer_device_id: other.viewer_device_id.clone(),
-                        sender_name: other.sender_name.clone(),
-                        same_account: other.same_account,
-                        connected_at_ms: other.connected_at_ms,
-                    });
+                    .iter()
+                    .filter(|(_, rec)| !rec.tools_only && rec.viewer_device_id != viewer_device_id)
+                    .map(|(sid, _)| sid.clone())
+                    .collect();
+                if !other_sids.is_empty() {
+                    if !(allow_preempt && same_account) {
+                        let other = &g.sessions[&other_sids[0]];
+                        return Err(HostSessionSummary {
+                            session_id: other.session_id.clone(),
+                            viewer_device_id: other.viewer_device_id.clone(),
+                            sender_name: other.sender_name.clone(),
+                            same_account: other.same_account,
+                            connected_at_ms: other.connected_at_ms,
+                        });
+                    }
+                    let kick_until = Instant::now() + Duration::from_secs(6);
+                    for old_sid in other_sids {
+                        if let Some(old) = g.sessions.remove(&old_sid) {
+                            if g.controller_session_id.as_deref() == Some(old_sid.as_str()) {
+                                g.controller_session_id = None;
+                            }
+                            g.kicked_until
+                                .insert(old.viewer_device_id.clone(), kick_until);
+                            old.perms.set_controller(false);
+                            stale_to_close.push((
+                                old.stop_flag,
+                                old.close_handle,
+                                old.on_demote,
+                                b"kicked: preempted by same-account takeover",
+                            ));
+                        }
+                    }
                 }
             }
 
@@ -436,7 +494,12 @@ impl HostSessionHub {
                         g.controller_session_id = None;
                     }
                     old.perms.set_controller(false);
-                    stale_to_close.push((old.stop_flag, old.close_handle, old.on_demote));
+                    stale_to_close.push((
+                        old.stop_flag,
+                        old.close_handle,
+                        old.on_demote,
+                        b"replaced by newer session",
+                    ));
                 }
             }
 
@@ -488,11 +551,11 @@ impl HostSessionHub {
             (mine, role_rx)
         };
 
-        for (old_stop, old_close, old_demote) in stale_to_close {
+        for (old_stop, old_close, old_demote, reason) in stale_to_close {
             old_demote();
             old_stop.store(true, Ordering::Release);
             if let Some(h) = old_close {
-                h.close(b"replaced by newer session");
+                h.close(reason);
             }
         }
         Ok(outcome)

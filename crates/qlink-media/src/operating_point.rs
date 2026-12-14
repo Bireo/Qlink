@@ -176,49 +176,38 @@ impl OperatingPointSelector {
         self.last_switch = None;
     }
 
-    fn bpp_bounds(codec: VideoCodec, intent: QualityIntentMode, content: ContentClass) -> (f32, f32) {
-        // Tighten upscale threshold to ~1.25x bpp_low (instead of ~1.9x) so Auto/Smart recovers
+    fn bpp_bounds(codec: VideoCodec, _intent: QualityIntentMode, content: ContentClass) -> (f32, f32) {
+        // Tighten upscale threshold to ~1.25x bpp_low (instead of ~1.9x) so Auto recovers
         // back to 100% native sharpness quickly once bandwidth rebounds!
         let (base_low, base_high) = match codec {
             VideoCodec::H265 => (0.022, 0.028),
             VideoCodec::Av1 => (0.016, 0.021),
             _ => (0.036, 0.045), // H.264
         };
-        let scale = match (intent, content) {
-            (QualityIntentMode::OfficeText, _) => 1.15,
-            (QualityIntentMode::Gaming, _) => 0.85,
-            (QualityIntentMode::PowerSave, _) => 1.0,
-            (QualityIntentMode::Auto, ContentClass::OfficeText) => 1.05,
-            (QualityIntentMode::Auto, ContentClass::Motion) => 0.90,
-            (QualityIntentMode::Auto, ContentClass::Static) => 1.0,
+        let scale = match content {
+            ContentClass::OfficeText => 1.05,
+            ContentClass::Motion => 0.90,
+            ContentClass::Static => 1.0,
         };
         (base_low * scale, base_high * scale)
     }
 
-    pub fn qp_bounds_for(codec: VideoCodec, bitrate_kbps: u32, intent: QualityIntentMode) -> (u32, u32) {
-        let low_br = bitrate_kbps < 4_500;
+    pub fn qp_bounds_for(codec: VideoCodec, bitrate_kbps: u32, _intent: QualityIntentMode) -> (u32, u32) {
         let is_hevc_or_av1 = matches!(codec, VideoCodec::H265 | VideoCodec::Av1);
-        match intent {
-            QualityIntentMode::OfficeText => (6, if low_br { 26 } else { 22 }),
-            QualityIntentMode::Gaming => (12, if low_br { 34 } else { 30 }),
-            QualityIntentMode::PowerSave => (16, 34),
-            QualityIntentMode::Auto => {
-                // Six-tier aligned crisp QP floors & tightened maxQP ceilings (<= 34, never 42!)
-                // so desktop text stays legible even under weak-network Auto/Smart mode.
-                if bitrate_kbps >= 50_000 {
-                    (4, 22)
-                } else if bitrate_kbps >= 34_000 {
-                    (5, 24)
-                } else if bitrate_kbps >= 20_000 {
-                    (7, 28)
-                } else if bitrate_kbps >= 11_000 {
-                    (10, 32)
-                } else if bitrate_kbps >= 5_000 {
-                    (13, 34)
-                } else {
-                    (15, if is_hevc_or_av1 { 32 } else { 34 })
-                }
-            }
+        // Six-tier crisp QP ladder: strictly differentiates Smooth -> HD -> UHD -> Original -> 4K
+        // at 1:1 native host resolution so higher tiers deliver unmistakable near-lossless text & motion clarity.
+        if bitrate_kbps >= 50_000 {
+            (1, 12)
+        } else if bitrate_kbps >= 34_000 {
+            (4, 16)
+        } else if bitrate_kbps >= 20_000 {
+            (8, 22)
+        } else if bitrate_kbps >= 11_000 {
+            (12, 28)
+        } else if bitrate_kbps >= 5_000 {
+            (16, 34)
+        } else {
+            (18, if is_hevc_or_av1 { 32 } else { 34 })
         }
     }
 
@@ -257,56 +246,25 @@ impl OperatingPointSelector {
         link_clean: bool,
         now: Instant,
     ) -> OperatingPoint {
-        // OfficeText at >=6 Mbps preserves native 4K pixels; Auto/Gaming at >=4 Mbps lifts phone
-        // screen caps (when peer_max > 0) to native 2K (2560x1440) without imposing a 2K cap when
-        // peer_max == 0 (unbounded desktop)!
-        let (eff_pmw, eff_pmh) = if peer_max_w > 0 && peer_max_h > 0 {
-            if intent == QualityIntentMode::OfficeText && bitrate_kbps >= 6_000 {
-                (peer_max_w.max(3840), peer_max_h.max(2160))
-            } else if intent != QualityIntentMode::PowerSave && bitrate_kbps >= 4_000 {
-                (peer_max_w.max(2560), peer_max_h.max(1440))
-            } else {
-                (peer_max_w, peer_max_h)
-            }
+        // At >=4 Mbps, lift phone screen caps (when peer_max > 0) to native 2K (2560x1440)
+        // without imposing a 2K cap when peer_max == 0 (unbounded desktop).
+        let (eff_pmw, eff_pmh) = if peer_max_w > 0 && peer_max_h > 0 && bitrate_kbps >= 4_000 {
+            (peer_max_w.max(2560), peer_max_h.max(1440))
         } else {
             (peer_max_w, peer_max_h)
         };
-        let (mut base_w, mut base_h) =
+        let (base_w, base_h) =
             effective_max_dimensions(src_w, src_h, cfg_max_w, cfg_max_h, eff_pmw, eff_pmh);
-        let mut eff_fps = if fps_ceiling >= qlink_proto::quality::UNLIMITED_FPS {
+        let eff_fps = if fps_ceiling >= qlink_proto::quality::UNLIMITED_FPS {
             240
         } else {
             fps_ceiling.clamp(15, 240)
         };
-        match intent {
-            QualityIntentMode::PowerSave => {
-                (base_w, base_h) = effective_max_dimensions(base_w, base_h, 1920, 1080, 0, 0);
-                eff_fps = eff_fps.min(30);
-            }
-            QualityIntentMode::OfficeText => {
-                // Honor explicit user FPS selection (e.g. 90/144fps) and preserve 100% pixel clarity.
-            }
-            _ => {}
-        }
 
         let (bpp_low, bpp_high) = Self::bpp_bounds(codec, intent, content);
         let (mut min_qp, max_qp) = Self::qp_bounds(codec, bitrate_kbps, intent);
-        if intent == QualityIntentMode::Auto && content == ContentClass::Static {
+        if content == ContentClass::Static {
             min_qp = min_qp.min(8);
-        }
-
-        // OfficeText strictly locks 100% native pixels so small IDE/document fonts never blur.
-        if intent == QualityIntentMode::OfficeText {
-            self.tier_index = 0;
-            self.initialized = true;
-            return OperatingPoint {
-                width: base_w,
-                height: base_h,
-                fps: eff_fps,
-                min_qp,
-                max_qp,
-                tier_index: 0,
-            };
         }
 
         // Allow 4K displays (base_w >= 3200) or severe weak cellular (< 2.5 Mbps) to reach 50%
@@ -467,29 +425,29 @@ mod tests {
     }
 
     #[test]
-    fn intents_and_high_presets_differentiate_qp_fps_and_native_pixels() {
+    fn high_presets_differentiate_qp_and_legacy_intents_normalize_to_auto() {
         let (q_smooth, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 6_000, QualityIntentMode::Auto);
         let (q_hd, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 14_000, QualityIntentMode::Auto);
         let (q_uhd, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 24_000, QualityIntentMode::Auto);
         let (q_orig, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 40_000, QualityIntentMode::Auto);
         let (q_4k, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 60_000, QualityIntentMode::Auto);
         assert!(q_smooth > q_hd && q_hd > q_uhd && q_uhd > q_orig && q_orig > q_4k);
+        // Legacy intent modes normalize cleanly to Auto with zero hidden FPS/QP clamps.
+        assert_eq!(
+            OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 24_000, QualityIntentMode::Gaming),
+            OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 24_000, QualityIntentMode::Auto)
+        );
+        assert_eq!(
+            OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 24_000, QualityIntentMode::PowerSave),
+            OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 24_000, QualityIntentMode::Auto)
+        );
 
         let mut sel = OperatingPointSelector::new();
         let t0 = Instant::now();
         let ps = sel.select(
-            2560, 1440, 3840, 2160, 2556, 1179, 12_000, 60,
+            2560, 1440, 3840, 2160, 2556, 1179, 20_000, 120,
             VideoCodec::H265, QualityIntentMode::PowerSave, ContentClass::Motion, true, t0,
         );
-        assert_eq!(ps.fps, 30);
-
-        let mut sel_office = OperatingPointSelector::new();
-        let off = sel_office.select(
-            2560, 1440, 3840, 2160, 2556, 1179, 20_000, 120,
-            VideoCodec::H265, QualityIntentMode::OfficeText, ContentClass::OfficeText, true, t0,
-        );
-        assert_eq!((off.width, off.height), (2560, 1440));
-        assert_eq!(off.fps, 120);
-        assert_eq!(off.min_qp, 6);
+        assert_eq!(ps.fps, 120, "legacy PowerSave must no longer force a 30fps cap");
     }
 }

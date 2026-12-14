@@ -199,7 +199,7 @@ pub const OPUS_MAX_PACKET_BYTES: usize = 768;
 /// Number of consecutive Opus packets protected by one 0-RTT XOR-parity FEC datagram (+25% overhead).
 pub const AUDIO_FEC_GROUP_SIZE: usize = 4;
 
-/// Pure-Rust 48kHz stereo Opus encoder (192 kbps CELT fullband, low-latency, zero C/C++ deps).
+/// Pure-Rust 48kHz stereo Opus encoder (160 kbps CELT fullband, low-latency, zero C/C++ deps).
 pub struct OpusStereoEncoder {
     encoder: mousiki::Encoder,
     out_buf: [u8; OPUS_MAX_PACKET_BYTES],
@@ -217,6 +217,7 @@ impl OpusStereoEncoder {
         )
         .map_err(|e| format!("Opus encoder init failed: {e:?}"))?;
         let _ = encoder.set_bitrate(mousiki::Bitrate::Bits(OPUS_TARGET_BITRATE_BPS));
+        let _ = encoder.set_signal(mousiki::Signal::Music);
         let _ = encoder.set_max_bandwidth(mousiki::Bandwidth::Fullband);
         let _ = encoder.set_complexity(6);
         let _ = encoder.set_inband_fec(false);

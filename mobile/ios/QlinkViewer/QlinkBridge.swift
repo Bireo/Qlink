@@ -27,7 +27,7 @@ struct RemoteDisplayInfo: Codable, Identifiable, Equatable {
     let refresh_hz: UInt32
     let scale_pct: UInt32
     let is_primary: Bool
-    let is_virtual: Bool
+    var is_virtual: Bool? = nil
     var native_width: UInt32? = nil
     var native_height: UInt32? = nil
     var supported_modes: [String]? = nil
@@ -43,7 +43,9 @@ struct RemoteTelemetry: Equatable {
     var frameDelayMs: Float = 0
     var lossPct: Float = 0
     var fecRecovered: UInt32 = 0
+    var activeWidth: UInt32 = 0
     var activeHeight: UInt32 = 0
+    var activeFps: UInt32 = 0
     var bytesRxTotal: UInt64 = 0
     var connectedSecs: UInt64 = 0
     var hostIp: String = "-"
@@ -58,6 +60,24 @@ struct PortForwardEntry: Identifiable, Equatable {
     let remotePort: UInt16
     let summary: String
     var id: UInt16 { localPort }
+}
+
+struct FileTransferProgress: Equatable {
+    var direction: String // "download" | "upload"
+    var name: String
+    var remotePath: String
+    var localPath: String
+    var doneBytes: UInt64
+    var totalBytes: UInt64
+    var speedBps: UInt64
+    var resumedFrom: UInt64
+    var state: String // "running" | "paused" | "done" | "error"
+    var error: String? = nil
+
+    var fraction: Double {
+        guard totalBytes > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(doneBytes) / Double(totalBytes)))
+    }
 }
 
 /// Thread-safe holder for high-frequency media callbacks invoked directly from Rust Tokio threads.
@@ -119,9 +139,6 @@ final class QlinkBridge: ObservableObject {
     @Published var telemetry = RemoteTelemetry()
     @Published var localDeviceId = ""
     @Published var displays: [RemoteDisplayInfo] = []
-    @Published var vddStatus: String = "not_installed"
-    @Published var vddBackend: String = "none"
-    @Published var vddSoloActive: Bool = false
     @Published var activeDisplayIndex: UInt32 = 0
     @Published var hostPrivacyMode: UInt32 = 0
     @Published var hostMuted = false
@@ -134,6 +151,7 @@ final class QlinkBridge: ObservableObject {
     @Published var authRejectedMessage: String? = nil
     @Published var cursorShapeId: Int = 0
     @Published var remoteCursorVisible: Bool = true
+    @Published var activeFileTransfer: FileTransferProgress? = nil
 
     /// Persistent single-instance video & audio pipelines bound to the bridge's lifetime
     /// (immune to SwiftUI struct View re-instantiation!).
@@ -181,6 +199,9 @@ final class QlinkBridge: ObservableObject {
         }
         if let h = self.handle {
             self.mediaCallbacks.rawHandle = h
+            self.audioEngine.isMicActiveProvider = { [weak self] in
+                self?.micCaptureEngine != nil
+            }
             self.videoController.onDecodePresent = { [weak self] decMs, presentMs in
                 if let rawH = self?.mediaCallbacks.rawHandle {
                     qlink_client_record_decode_present(rawH, decMs, presentMs)
@@ -255,7 +276,9 @@ final class QlinkBridge: ObservableObject {
             if let v = obj["kbps"] as? NSNumber { t.kbps = v.floatValue }
             if let v = obj["loss_pct"] as? NSNumber { t.lossPct = v.floatValue }
             if let v = obj["fec_recovered"] as? NSNumber { t.fecRecovered = v.uint32Value }
+            if let v = obj["active_width"] as? NSNumber, v.uint32Value >= 320 { t.activeWidth = v.uint32Value }
             if let v = obj["active_height"] as? NSNumber, v.uint32Value >= 240 { t.activeHeight = v.uint32Value }
+            if let v = obj["active_fps"] as? NSNumber, v.uint32Value >= 15 { t.activeFps = v.uint32Value }
             if let v = obj["bytes_rx_total"] as? NSNumber { t.bytesRxTotal = v.uint64Value }
             if let v = obj["connected_secs"] as? NSNumber { t.connectedSecs = v.uint64Value }
             if let s = obj["route"] as? String, !s.isEmpty { t.routeName = s }
@@ -283,14 +306,14 @@ final class QlinkBridge: ObservableObject {
             if let d = obj["active_display"] as? NSNumber { activeDisplayIndex = d.uint32Value }
             if let cap = obj["capture_mode"] as? String, !cap.isEmpty { telemetry.captureMode = cap }
             if let cod = obj["codec_name"] as? String, !cod.isEmpty { telemetry.codecName = cod }
+            if let aw = obj["active_width"] as? NSNumber, aw.uint32Value >= 320 { telemetry.activeWidth = aw.uint32Value }
+            if let ah = obj["active_height"] as? NSNumber, ah.uint32Value >= 240 { telemetry.activeHeight = ah.uint32Value }
+            if let af = obj["active_fps"] as? NSNumber, af.uint32Value >= 15 { telemetry.activeFps = af.uint32Value }
             if let dispArr = obj["displays"],
                let dispData = try? JSONSerialization.data(withJSONObject: dispArr),
                let parsed = try? JSONDecoder().decode([RemoteDisplayInfo].self, from: dispData) {
                 displays = parsed
             }
-            if let vs = obj["vdd_status"] as? String, !vs.isEmpty { vddStatus = vs }
-            if let vb = obj["vdd_backend"] as? String, !vb.isEmpty { vddBackend = vb }
-            if let solo = obj["vdd_solo_active"] as? Bool { vddSoloActive = solo }
 
         case "auth_challenge":
             authChallengeRequired = true
@@ -298,8 +321,17 @@ final class QlinkBridge: ObservableObject {
         case "auth_rejected":
             let msg = (obj["message"] as? String) ?? "验证码校验失败"
             authRejectedMessage = msg
-            if !msg.lowercased().contains("locked") {
+            let nonAssistReject = msg.lowercased().contains("locked")
+                || msg.contains("控制中")
+                || msg.contains("接管")
+                || msg.contains("断开")
+                || msg.contains("本机")
+                || msg.contains("disabled remote assistance")
+            if !nonAssistReject {
                 authChallengeRequired = true
+            } else {
+                authChallengeRequired = false
+                statusText = msg
             }
 
         case "clipboard":
@@ -340,6 +372,21 @@ final class QlinkBridge: ObservableObject {
                 ptyOutput.append("\n[错误] \(err)\n")
             }
 
+        case "file_progress":
+            let prog = FileTransferProgress(
+                direction: (obj["direction"] as? String) ?? "download",
+                name: (obj["name"] as? String) ?? "",
+                remotePath: (obj["remote_path"] as? String) ?? "",
+                localPath: (obj["local_path"] as? String) ?? "",
+                doneBytes: (obj["done_bytes"] as? NSNumber)?.uint64Value ?? 0,
+                totalBytes: (obj["total_bytes"] as? NSNumber)?.uint64Value ?? 0,
+                speedBps: (obj["speed_bps"] as? NSNumber)?.uint64Value ?? 0,
+                resumedFrom: (obj["resumed_from"] as? NSNumber)?.uint64Value ?? 0,
+                state: (obj["state"] as? String) ?? "running",
+                error: obj["error"] as? String
+            )
+            activeFileTransfer = prog
+
         case "pty_exit":
             ptyConnected = false
             let code = (obj["code"] as? NSNumber)?.intValue ?? 0
@@ -371,6 +418,38 @@ final class QlinkBridge: ObservableObject {
         if let h = handle {
             qlink_client_set_allow_pure_relay(h, allow)
         }
+    }
+
+    func setForceTakeover(_ enable: Bool) {
+        if let h = handle {
+            qlink_client_set_force_takeover(h, enable)
+        }
+    }
+
+    func setSenderName(_ name: String) {
+        guard let h = handle else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        trimmed.withCString { qlink_client_set_sender_name(h, $0) }
+    }
+
+    func signBindPop(accountId: String) -> (publicKeyHex: String, timestamp: UInt64, signatureHex: String)? {
+        guard let h = handle else { return nil }
+        let trimmed = accountId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var buf = [CChar](repeating: 0, count: 1024)
+        let rc = trimmed.withCString { cAcc in
+            qlink_client_sign_bind_pop(h, cAcc, &buf, buf.count)
+        }
+        guard rc > 0,
+              let data = String(cString: buf).data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let pk = obj["public_key_hex"] as? String,
+              let ts = (obj["bind_timestamp"] as? NSNumber)?.uint64Value,
+              let sig = obj["bind_signature_hex"] as? String else {
+            return nil
+        }
+        return (pk, ts, sig)
     }
 
     func connect(hubUrl: String, targetId: String, forceRelay: Bool, relayAssist: Bool = false, allowPureRelay: Bool = true) {
@@ -427,7 +506,13 @@ final class QlinkBridge: ObservableObject {
                     case QLINK_STATE_DISCONNECTED:
                         bridge.isConnected = false
                         bridge.hasFirstVideoFrame = false
-                        bridge.statusText = "连接已断开"
+                        let localized = QlinkBridge.localizeStatusDetail(detail)
+                        if detail.contains("接管") || detail.contains("主动断开") {
+                            bridge.authRejectedMessage = localized
+                            bridge.statusText = localized
+                        } else {
+                            bridge.statusText = "连接已断开"
+                        }
                     default:
                         bridge.statusText = QlinkBridge.localizeStatusDetail(detail)
                     }
@@ -487,9 +572,9 @@ final class QlinkBridge: ObservableObject {
             }
             hubUrl.withCString { cHub in
                 targetId.withCString { cTarget in
-                    "stun.miwifi.com:3478".withCString { cStun in
-                        _ = qlink_client_connect_ex(h, cHub, cTarget, cStun, forceRelay, relayAssist, cbs)
-                    }
+                    // Pass nil for stun_addr_opt so Rust auto-derives Hub's self-hosted dual-port STUN
+                    // (host:3478 + :3480) for Symmetric NAT stride prediction + public STUN fallback.
+                    _ = qlink_client_connect_ex(h, cHub, cTarget, nil, forceRelay, relayAssist, cbs)
                 }
             }
         }
@@ -520,6 +605,7 @@ final class QlinkBridge: ObservableObject {
                 eng.inputNode.removeTap(onBus: 0)
                 eng.stop()
                 micCaptureEngine = nil
+                audioEngine.restorePlaybackCategoryIfNeeded()
             }
             return
         }
@@ -821,7 +907,9 @@ final class QlinkBridge: ObservableObject {
                         }
                     }
                 }
-                if bytes < 0 {
+                if bytes == -2 {
+                    cont.resume(returning: -2)
+                } else if bytes < 0 {
                     let msg = String(cString: err)
                     cont.resume(throwing: NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "下载失败" : msg]))
                 } else {
@@ -851,13 +939,21 @@ final class QlinkBridge: ObservableObject {
                         }
                     }
                 }
-                if bytes < 0 {
+                if bytes == -2 {
+                    cont.resume(returning: -2)
+                } else if bytes < 0 {
                     let msg = String(cString: err)
                     cont.resume(throwing: NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "上传失败" : msg]))
                 } else {
                     cont.resume(returning: bytes)
                 }
             }
+        }
+    }
+
+    func pauseFileTransfer() {
+        if let h = handle {
+            qlink_client_file_pause(h)
         }
     }
 

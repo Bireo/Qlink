@@ -100,6 +100,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
@@ -361,6 +362,7 @@ private fun QlinkAndroidRoot(
     var pendingUpdateManifest by remember { mutableStateOf<UpdateManifest?>(null) }
     var checkingUpdate by remember { mutableStateOf(false) }
     var dismissedUpdateVersion by remember { mutableStateOf("") }
+    var pendingTakeoverDevice by remember { mutableStateOf<AccountDevice?>(null) }
     val currentAppVersion = remember { AppUpdater.currentAppVersion(ctx) }
     var isConnected by remember { mutableStateOf(false) }
     var hasFirstVideoFrame by remember { mutableStateOf(false) }
@@ -418,7 +420,7 @@ private fun QlinkAndroidRoot(
 
     LaunchedEffect(toastMsg) {
         if (toastMsg != null) {
-            delay(2800)
+            delay(2000)
             toastMsg = null
         }
     }
@@ -453,16 +455,33 @@ private fun QlinkAndroidRoot(
         prefs.edit().remove("auth_token").remove("user_id").remove("user_name").remove("display_name").apply()
     }
 
+    suspend fun ensureDeviceBound(): Boolean {
+        val accountId = currentUser?.id?.takeIf { it.isNotBlank() } ?: prefs.getString("user_id", "") ?: ""
+        if (authToken.isBlank() || !localDeviceId.startsWith("QL-") || accountId.isBlank()) return false
+        val bindKey = "$authToken|$localDeviceId|$accountId"
+        if (boundSessionKey == bindKey) return true
+        val pop = nativeClient.signBindPop(accountId)
+        val ok = runCatching {
+            HubAccountClient.bindDevice(
+                hubHttp = hubHttp,
+                token = authToken,
+                deviceId = localDeviceId,
+                hostname = deviceModelName,
+                publicKeyHex = pop?.publicKeyHex,
+                bindTimestamp = pop?.bindTimestamp,
+                bindSignatureHex = pop?.bindSignatureHex,
+            )
+        }.isSuccess
+        if (ok) boundSessionKey = bindKey
+        return ok
+    }
+
     fun refreshDevices(silent: Boolean = false) {
         if (authToken.isBlank()) return
         scope.launch {
             if (!silent) refreshing = true
             runCatching {
-                val bindKey = "$authToken|$localDeviceId"
-                if (localDeviceId.startsWith("QL-") && boundSessionKey != bindKey) {
-                    runCatching { HubAccountClient.bindDevice(hubHttp, authToken, localDeviceId, deviceModelName) }
-                        .onSuccess { boundSessionKey = bindKey }
-                }
+                ensureDeviceBound()
                 HubAccountClient.listMyDevices(hubHttp, authToken)
             }.onSuccess { rawList ->
                 val nowMs = System.currentTimeMillis()
@@ -685,6 +704,63 @@ private fun QlinkAndroidRoot(
         mutableStateListOf("files", "viewOnly", "terminal", "wol", "reboot", "shutdown")
     }
 
+    fun exitRemoteSession() {
+        val prevTarget = activeRemoteTargetId
+        if (!prevTarget.isNullOrBlank() && authToken.isNotBlank() && localDeviceId.isNotBlank()) {
+            scope.launch {
+                HubAccountClient.controlSession(
+                    hubHttp = hubHttp,
+                    token = authToken,
+                    targetDeviceId = prevTarget,
+                    action = "release",
+                    controllerDeviceId = localDeviceId,
+                    controllerName = localDisplayName,
+                )
+                refreshDevices(silent = true)
+            }
+        }
+        (activity as? MainActivity)?.remoteInputPassthroughActive = false
+        // Phase 1: Suppress connecting overlay & overlays, restore portrait upfront, and dissolve
+        // remote layer cleanly over solid Home screen (zero cross-fade ghosting / double-rotation flash!).
+        val pendingExitToast = remoteController.inlineToast
+        remoteController.inlineToast = null
+        remoteController.isExiting = true
+        remoteController.showKeyboard = false
+        remoteController.showDrawer = false
+        remoteController.authChallengeRequired = false
+        remoteController.authRejectedMessage = null
+        remoteController.controlNudgeBanner = null
+        if (!pendingExitToast.isNullOrBlank()) {
+            showToast(pendingExitToast)
+        }
+        sessionRelayBoost = false
+        remoteController.forceRelayBoost = false
+        if (remoteController.isLandscape) {
+            remoteController.isLandscape = false
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+        activeRemoteTargetId = null
+
+        // Phase 2: Tear down decoder, audio & native QUIC session right after the 140ms dissolve finishes
+        // so the frozen last video frame never flashes black/disconnected mid-transition.
+        val oldDec = surfaceDecoderRef.getAndSet(null)
+        surfaceDecoder = null
+        scope.launch {
+            kotlinx.coroutines.delay(165L)
+            if (activeRemoteTargetId == null) {
+                isConnected = false
+                hasFirstVideoFrame = false
+                remoteController.isExiting = false
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { oldDec?.stop() }
+                runCatching { audioPlayer.release() }
+                runCatching { nativeClient.disconnect() }
+            }
+        }
+    }
+
     fun startRemoteSession(
         targetId: String,
         title: String,
@@ -695,9 +771,21 @@ private fun QlinkAndroidRoot(
         assistCode: String? = null,
         preserveAssistCode: Boolean = false,
         launchAppTarget: String? = null,
+        forceTakeover: Boolean = false,
     ) {
         scope.launch {
             if (!preserveAssistCode && authToken.isNotBlank() && localDeviceId.isNotBlank()) {
+                ensureDeviceBound()
+                if (forceTakeover) {
+                    HubAccountClient.controlSession(
+                        hubHttp = hubHttp,
+                        token = authToken,
+                        targetDeviceId = targetId,
+                        action = "force_disconnect",
+                        controllerDeviceId = localDeviceId,
+                        controllerName = localDisplayName,
+                    )
+                }
                 val lease = HubAccountClient.controlSession(
                     hubHttp = hubHttp,
                     token = authToken,
@@ -706,9 +794,9 @@ private fun QlinkAndroidRoot(
                     controllerDeviceId = localDeviceId,
                     controllerName = localDisplayName,
                 )
-                if (lease != null && lease.busy) {
+                if (!forceTakeover && lease != null && lease.busy) {
                     val holder = lease.controlledByName.ifBlank { "另一台设备" }
-                    showToast("设备正在被「$holder」控制中，可点击提醒对方")
+                    showToast("设备正在被「$holder」控制中，可点击提醒对方或强制接管")
                     refreshDevices(silent = true)
                     return@launch
                 }
@@ -730,10 +818,13 @@ private fun QlinkAndroidRoot(
             pendingLaunchAppTarget = launchAppTarget?.trim()?.takeIf { it.isNotEmpty() }
             audioMuted = muteOverride ?: defaultMuted
             audioMutedRef.set(audioMuted)
+            audioPlayer.resetForNewSession()
             // Always update assist code on fresh session; preserve active code during in-session relay reconnect
             if (!preserveAssistCode) {
                 nativeClient.setAssistCode(assistCode)
             }
+            nativeClient.setSenderName(localDisplayName)
+            nativeClient.setForceTakeover(forceTakeover)
             remoteController.reloadPrefsFromStorage()
             remoteController.allowPureRelay = allowPureRelay
             remoteController.viewOnly = viewOnly
@@ -745,6 +836,7 @@ private fun QlinkAndroidRoot(
             remoteController.authChallengeRequired = false
             remoteController.authRejectedMessage = null
             remoteController.controlNudgeBanner = null
+            remoteController.inlineToast = null
             remoteController.toolbarCollapsed = (remoteController.autoHideToolbar == AutoHideToolbarMode.ALWAYS)
             (activity as? MainActivity)?.remoteInputPassthroughActive = !viewOnly
             isConnected = false
@@ -758,7 +850,7 @@ private fun QlinkAndroidRoot(
             nativeClient.connect(
                 hubUrl = wsUrl,
                 targetId = targetId,
-                stunAddr = "stun.miwifi.com:3478",
+                stunAddr = null,
                 forceRelay = effectiveForceRelay,
                 relayAssist = effectiveRelayAssist,
                 allowPureRelay = allowPureRelay,
@@ -822,8 +914,12 @@ private fun QlinkAndroidRoot(
                             QlinkNative.STATE_DISCONNECTED -> {
                                 isConnected = false
                                 hasFirstVideoFrame = false
-                                sessionStatus = "连接已断开"
-                                if (authToken.isNotBlank() && localDeviceId.isNotBlank()) {
+                                val wasKicked = detail.contains("接管") || detail.contains("主动断开")
+                                sessionStatus = if (wasKicked) detail else "连接已断开"
+                                if (wasKicked) {
+                                    showToast(detail)
+                                    exitRemoteSession()
+                                } else if (authToken.isNotBlank() && localDeviceId.isNotBlank()) {
                                     scope.launch {
                                         HubAccountClient.controlSession(
                                             hubHttp = hubHttp,
@@ -911,62 +1007,15 @@ private fun QlinkAndroidRoot(
                                 }
                             },
                         )
+                        val rej = remoteController.authRejectedMessage
+                        if (!rej.isNullOrBlank() && (rej.contains("控制中") || rej.contains("接管") || rej.contains("主动断开") || rej.contains("本机"))) {
+                            showToast(rej)
+                            exitRemoteSession()
+                        }
                     }
                 }
             }
         )
-        }
-    }
-
-    fun exitRemoteSession() {
-        val prevTarget = activeRemoteTargetId
-        if (!prevTarget.isNullOrBlank() && authToken.isNotBlank() && localDeviceId.isNotBlank()) {
-            scope.launch {
-                HubAccountClient.controlSession(
-                    hubHttp = hubHttp,
-                    token = authToken,
-                    targetDeviceId = prevTarget,
-                    action = "release",
-                    controllerDeviceId = localDeviceId,
-                    controllerName = localDisplayName,
-                )
-                refreshDevices(silent = true)
-            }
-        }
-        (activity as? MainActivity)?.remoteInputPassthroughActive = false
-        // Phase 1: Suppress connecting overlay & overlays, restore portrait upfront, and dissolve
-        // remote layer cleanly over solid Home screen (zero cross-fade ghosting / double-rotation flash!).
-        remoteController.isExiting = true
-        remoteController.showKeyboard = false
-        remoteController.showDrawer = false
-        remoteController.authChallengeRequired = false
-        remoteController.authRejectedMessage = null
-        remoteController.controlNudgeBanner = null
-        sessionRelayBoost = false
-        remoteController.forceRelayBoost = false
-        if (remoteController.isLandscape) {
-            remoteController.isLandscape = false
-            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        }
-        activeRemoteTargetId = null
-
-        // Phase 2: Tear down decoder, audio & native QUIC session right after the 140ms dissolve finishes
-        // so the frozen last video frame never flashes black/disconnected mid-transition.
-        val oldDec = surfaceDecoderRef.getAndSet(null)
-        surfaceDecoder = null
-        scope.launch {
-            kotlinx.coroutines.delay(165L)
-            if (activeRemoteTargetId == null) {
-                isConnected = false
-                hasFirstVideoFrame = false
-                remoteController.isExiting = false
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            }
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                runCatching { oldDec?.stop() }
-                runCatching { audioPlayer.release() }
-                runCatching { nativeClient.disconnect() }
-            }
         }
     }
 
@@ -1169,6 +1218,7 @@ private fun QlinkAndroidRoot(
                             localDeviceId = localDeviceId,
                             isNudging = nudgingDeviceId == dev.deviceId,
                             onNudge = { nudgeDevice(dev) },
+                            onTakeover = { pendingTakeoverDevice = dev },
                             onBack = { selectedDevice = null },
                             onEnterDesktop = { viewOnly, muteOverride, relayOverride, launchAppTarget ->
                                 startRemoteSession(
@@ -1225,6 +1275,33 @@ private fun QlinkAndroidRoot(
                                     else -> showToast(msg)
                                 }
                             }
+                        )
+                    }
+                    pendingTakeoverDevice?.let { tDev ->
+                        AlertDialog(
+                            onDismissRequest = { pendingTakeoverDevice = null },
+                            title = { Text("确认强制接管") },
+                            text = { Text("「${tDev.controllerLabel}」正在控制「${tDev.label}」，确定强制接管并断开对方连接吗？") },
+                            confirmButton = {
+                                TextButton(
+                                    onClick = {
+                                        pendingTakeoverDevice = null
+                                        startRemoteSession(
+                                            targetId = tDev.deviceId,
+                                            title = tDev.label,
+                                            viewOnly = false,
+                                            forceTakeover = true,
+                                        )
+                                    }
+                                ) {
+                                    Text("确认接管", color = Color(0xFFE53935), fontWeight = FontWeight.SemiBold)
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { pendingTakeoverDevice = null }) {
+                                    Text("取消")
+                                }
+                            },
                         )
                     }
                     detailFileTransferTarget?.let { ftDev ->
@@ -1320,13 +1397,15 @@ private fun QlinkAndroidRoot(
                 }
 
                 else -> {
+                    val dockBackdropLayer = rememberGraphicsLayer()
+                    var dockBackdropOrigin by remember { mutableStateOf(Offset.Zero) }
                     Box(modifier = Modifier.fillMaxSize()) {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
+                                .liquidGlassBackdropSource(dockBackdropLayer) { dockBackdropOrigin = it }
+                                .background(BgCanvas)
                                 .statusBarsPadding()
-                                .navigationBarsPadding()
-                                .padding(bottom = 96.dp)
                         ) {
                             AnimatedContent(
                                 targetState = activeTab,
@@ -1357,6 +1436,8 @@ private fun QlinkAndroidRoot(
                                         hubHttp = hubHttp,
                                         devices = devices,
                                         localDeviceId = localDeviceId,
+                                        activeTransfer = remoteController.activeFileTransfer,
+                                        onClearActiveTransfer = { remoteController.activeFileTransfer = null },
                                         onToast = ::showToast
                                     )
                                     else -> ProfileTab(
@@ -1434,17 +1515,29 @@ private fun QlinkAndroidRoot(
                             }
                         }
 
-                        FloatingPillTabBar(
+                        LiquidGlassDockBar(
                             activeTab = activeTab,
                             onSelectTab = { idx ->
                                 DevTelemetry.logUi("tab_select", "tab_$idx")
                                 if (idx != 3) profileSubPage = null
                                 activeTab = idx
                             },
+                            backdropLayer = dockBackdropLayer,
+                            backdropOrigin = dockBackdropOrigin,
+                            brandBlue = BrandBlue,
+                            textPrimary = TextPrimary,
+                            iconContent = { idx, tint ->
+                                when (idx) {
+                                    0 -> QlinkTabDevicesIcon(tint = tint, size = 21.dp)
+                                    1 -> QlinkTabAssistIcon(tint = tint, size = 19.dp)
+                                    2 -> QlinkTabFolderIcon(tint = tint, size = 21.dp)
+                                    else -> QlinkTabProfileIcon(tint = tint, size = 21.dp)
+                                }
+                            },
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .navigationBarsPadding()
-                                .padding(horizontal = 20.dp, vertical = 14.dp)
+                                .padding(horizontal = 20.dp, vertical = 12.dp)
                         )
                     }
                 }
@@ -1479,26 +1572,26 @@ private fun QlinkAndroidRoot(
             onToast = ::showToast,
         )
 
-        // Animated Top Floating Toast Pill
+        // Compact Bottom Floating Toast Pill (2s auto-dismiss, sits cleanly above the Liquid Glass Dock)
         AnimatedVisibility(
             visible = toastMsg != null,
-            enter = slideInVertically(spring(stiffness = Spring.StiffnessMediumLow)) { -it } + fadeIn(tween(180)),
-            exit = slideOutVertically(tween(180)) { -it } + fadeOut(tween(160)),
+            enter = slideInVertically(spring(stiffness = Spring.StiffnessMediumLow)) { it / 2 } + fadeIn(tween(160)),
+            exit = slideOutVertically(tween(160)) { it / 2 } + fadeOut(tween(140)),
             modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 12.dp, start = 24.dp, end = 24.dp)
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 96.dp, start = 24.dp, end = 24.dp)
         ) {
             Surface(
                 shape = RoundedCornerShape(999.dp),
-                color = Color(0xEE181A20),
-                shadowElevation = 10.dp
+                color = Color(0xDC181A20),
+                shadowElevation = 6.dp
             ) {
                 Text(
                     text = toastMsg.orEmpty(),
                     color = Color.White,
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
                 )
             }
         }
@@ -1580,17 +1673,20 @@ private fun AndroidLoginScreen(
         }
     }
 
+    val imeBottomPx = androidx.compose.foundation.layout.WindowInsets.ime
+        .getBottom(androidx.compose.ui.platform.LocalDensity.current)
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFFF5F6FA))
             .statusBarsPadding()
             .navigationBarsPadding()
-            .imePadding()
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally
@@ -1919,8 +2015,8 @@ private fun AndroidLoginScreen(
             Spacer(Modifier.height(92.dp))
         }
 
-        // Bottom Anchored Agreement Bar (Exact Image 6)
-        if (!resetMode) {
+        // Bottom Anchored Agreement Bar (stays anchored at bottom, never floats up over login button with IME!)
+        if (!resetMode && imeBottomPx == 0) {
             var activeLegalDoc by remember { mutableStateOf<String?>(null) }
             Row(
                 modifier = Modifier
@@ -1928,7 +2024,7 @@ private fun AndroidLoginScreen(
                     .padding(bottom = 22.dp)
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Row(
                     modifier = Modifier.clickable(
@@ -1939,19 +2035,23 @@ private fun AndroidLoginScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     QlinkSmoothCheckbox(checked = agreed, size = 18.dp)
-                    Text("同意", fontSize = 13.sp, color = TextSecondary)
+                    Text("同意", fontSize = 13.sp, color = TextSecondary, maxLines = 1, softWrap = false)
                 }
                 Text(
                     "《用户协议》",
                     fontSize = 13.sp,
                     color = BrandBlue,
+                    maxLines = 1,
+                    softWrap = false,
                     modifier = Modifier.clickable { activeLegalDoc = "terms" },
                 )
-                Text("与", fontSize = 13.sp, color = TextSecondary)
+                Text("与", fontSize = 13.sp, color = TextSecondary, maxLines = 1, softWrap = false)
                 Text(
                     "《隐私政策》",
                     fontSize = 13.sp,
                     color = BrandBlue,
+                    maxLines = 1,
+                    softWrap = false,
                     modifier = Modifier.clickable { activeLegalDoc = "privacy" },
                 )
             }
@@ -2654,6 +2754,7 @@ private fun DeviceDetailScreen(
     localDeviceId: String = "",
     isNudging: Boolean = false,
     onNudge: (() -> Unit)? = null,
+    onTakeover: (() -> Unit)? = null,
     onBack: () -> Unit,
     onEnterDesktop: (viewOnly: Boolean, muteOverride: Boolean?, relayOverride: Boolean?, launchAppTarget: String?) -> Unit,
     onToggleFavorite: () -> Unit,
@@ -2830,27 +2931,56 @@ private fun DeviceDetailScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            if (onNudge != null) {
-                                Surface(
-                                    onClick = { if (!isNudging) onNudge() },
-                                    shape = CircleShape,
-                                    color = Color(0xFFFF9F0A).copy(alpha = if (isNudging) 0.62f else 0.94f),
-                                    shadowElevation = 6.dp,
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (onNudge != null) {
+                                    Surface(
+                                        onClick = { if (!isNudging) onNudge() },
+                                        shape = CircleShape,
+                                        color = Color(0xFFFF9F0A).copy(alpha = if (isNudging) 0.62f else 0.94f),
+                                        shadowElevation = 6.dp,
                                     ) {
-                                        Icon(Icons.Rounded.NotificationsActive, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
-                                        Text(
-                                            if (isNudging) "已发送提醒" else "提醒对方",
-                                            color = Color.White,
-                                            fontSize = 13.5.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                        )
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        ) {
+                                            Icon(Icons.Rounded.NotificationsActive, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                                            Text(
+                                                if (isNudging) "已发送提醒" else "提醒对方",
+                                                color = Color.White,
+                                                fontSize = 13.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        }
+                                    }
+                                }
+                                if (onTakeover != null) {
+                                    Surface(
+                                        onClick = onTakeover,
+                                        shape = CircleShape,
+                                        color = Color(0xFFE53935).copy(alpha = 0.94f),
+                                        shadowElevation = 6.dp,
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        ) {
+                                            Icon(Icons.Rounded.Bolt, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                                            Text(
+                                                "强制接管",
+                                                color = Color.White,
+                                                fontSize = 13.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        }
                                     }
                                 }
                             }

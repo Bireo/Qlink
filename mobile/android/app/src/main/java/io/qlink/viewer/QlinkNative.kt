@@ -124,12 +124,39 @@ class QlinkNative(identityPath: String?) {
 
     fun deviceId(): String = if (isReady()) runCatching { nativeDeviceId(handle) }.getOrDefault("") else ""
 
+    data class BindPopProof(
+        val publicKeyHex: String,
+        val bindTimestamp: Long,
+        val bindSignatureHex: String,
+    )
+
+    fun signBindPop(accountId: String): BindPopProof? {
+        if (!isReady() || accountId.isBlank()) return null
+        val raw = runCatching { nativeSignBindPop(handle, accountId.trim()) }.getOrNull() ?: return null
+        return runCatching {
+            val obj = org.json.JSONObject(raw)
+            val pk = obj.optString("public_key_hex", "")
+            val ts = obj.optLong("bind_timestamp", 0L)
+            val sig = obj.optString("bind_signature_hex", "")
+            if (pk.isNotEmpty() && ts > 0L && sig.isNotEmpty()) BindPopProof(pk, ts, sig) else null
+        }.getOrNull()
+    }
+
     fun setAssistCode(code: String?) {
         if (isReady()) runCatching { nativeSetAssistCode(handle, code?.trim()?.takeIf { it.isNotEmpty() }) }
     }
 
     fun setAllowPureRelay(allow: Boolean) {
         if (isReady()) runCatching { nativeSetAllowPureRelay(handle, allow) }
+    }
+
+    fun setForceTakeover(enable: Boolean) {
+        if (isReady()) runCatching { nativeSetForceTakeover(handle, enable) }
+    }
+
+    fun setSenderName(name: String) {
+        val trimmed = name.trim()
+        if (isReady() && trimmed.isNotEmpty()) runCatching { nativeSetSenderName(handle, trimmed) }
     }
 
     fun submitAssistCode(code: String): Int {
@@ -228,10 +255,10 @@ class QlinkNative(identityPath: String?) {
         if (!isReady()) return Result.failure(IllegalStateException("底层通信引擎未就绪"))
         val res = runCatching { nativeFileDownload(handle, hubUrl, targetId, remotePath, localPath, forceRelay) }
             .getOrElse { return Result.failure(it) }
-        return if (res.startsWith("OK:")) {
-            Result.success(res.removePrefix("OK:").toLongOrNull() ?: 0L)
-        } else {
-            Result.failure(IllegalStateException(res.removePrefix("ERR:")))
+        return when {
+            res.startsWith("OK:") -> Result.success(res.removePrefix("OK:").toLongOrNull() ?: 0L)
+            res == "PAUSED" -> Result.success(-2L)
+            else -> Result.failure(IllegalStateException(res.removePrefix("ERR:")))
         }
     }
 
@@ -245,11 +272,15 @@ class QlinkNative(identityPath: String?) {
         if (!isReady()) return Result.failure(IllegalStateException("底层通信引擎未就绪"))
         val res = runCatching { nativeFileUpload(handle, hubUrl, targetId, localPath, remotePath, forceRelay) }
             .getOrElse { return Result.failure(it) }
-        return if (res.startsWith("OK:")) {
-            Result.success(res.removePrefix("OK:").toLongOrNull() ?: 0L)
-        } else {
-            Result.failure(IllegalStateException(res.removePrefix("ERR:")))
+        return when {
+            res.startsWith("OK:") -> Result.success(res.removePrefix("OK:").toLongOrNull() ?: 0L)
+            res == "PAUSED" -> Result.success(-2L)
+            else -> Result.failure(IllegalStateException(res.removePrefix("ERR:")))
         }
+    }
+
+    fun pauseFileTransfer() {
+        if (isReady()) runCatching { nativeFilePause(handle) }
     }
 
     fun ptyOpen(
@@ -344,6 +375,8 @@ class QlinkNative(identityPath: String?) {
     private external fun nativeDeviceId(handle: Long): String
     private external fun nativeSetAssistCode(handle: Long, code: String?)
     private external fun nativeSetAllowPureRelay(handle: Long, allow: Boolean)
+    private external fun nativeSetForceTakeover(handle: Long, enable: Boolean)
+    private external fun nativeSetSenderName(handle: Long, name: String)
     private external fun nativeSubmitAssistCode(handle: Long, code: String): Int
     private external fun nativeConnect(handle: Long, hubUrl: String, targetId: String, stunAddr: String?, forceRelay: Boolean, relayAssist: Boolean, listener: QlinkListener): Long
     private external fun nativeSendMouseAbs(handle: Long, x: Float, y: Float)
@@ -367,6 +400,7 @@ class QlinkNative(identityPath: String?) {
     private external fun nativeFileList(handle: Long, hubUrl: String, targetId: String, remotePath: String, forceRelay: Boolean): String
     private external fun nativeFileDownload(handle: Long, hubUrl: String, targetId: String, remotePath: String, localPath: String, forceRelay: Boolean): String
     private external fun nativeFileUpload(handle: Long, hubUrl: String, targetId: String, localPath: String, remotePath: String, forceRelay: Boolean): String
+    private external fun nativeFilePause(handle: Long)
     private external fun nativePtyOpen(handle: Long, hubUrl: String, targetId: String, sessionId: String, cols: Int, rows: Int, forceRelay: Boolean): Int
     private external fun nativePtyWrite(handle: Long, data: String): Int
     private external fun nativePtyResize(handle: Long, cols: Int, rows: Int): Int
@@ -379,4 +413,5 @@ class QlinkNative(identityPath: String?) {
     private external fun nativeStopAutoTest(handle: Long)
     private external fun nativeAutoTestStatus(handle: Long): String
     private external fun nativeRecordDecodePresent(handle: Long, decMs: Float, presentMs: Float)
+    private external fun nativeSignBindPop(handle: Long, accountId: String): String?
 }

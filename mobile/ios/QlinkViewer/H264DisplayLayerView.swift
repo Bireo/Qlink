@@ -29,6 +29,7 @@ final class H264DisplayLayerController {
     private var hevcFallbackSent: Bool = false
     private var hevcLayerFailCount: Int = 0
     private var hevcLayerFailWindowStart = Date.distantPast
+    private var notReadyBackpressureStreak: Int = 0
     private var lastIdrRecovery = Date.distantPast
     private var _videoAspect: CGFloat = 16.0 / 9.0
     private var foregroundObserver: NSObjectProtocol?
@@ -100,11 +101,17 @@ final class H264DisplayLayerController {
         }
     }
 
+    /// Immediately aligns the ProMotion display-link tier when the user switches target FPS in UI.
+    func updateProMotionTier(preferredFps: Float) {
+        setProMotionActive(true, preferredFps: preferredFps)
+    }
+
     /// Dynamically matches iOS ProMotion LTPO display cadence to the live video frame rate
-    /// (30Hz for PowerSave/Static, 60Hz for standard 60fps, 120Hz only when >65fps) and pauses
-    /// after 1s of static desktop so the OLED panel drops to 10Hz and stays cool!
+    /// without hard-capping `maximum` to 30Hz (prevents 750ms stutter when a static desktop
+    /// suddenly resumes 60/120fps motion); pauses after 1s of static desktop so LTPO drops to 10Hz.
     private func setProMotionActive(_ active: Bool, preferredFps: Float = 60) {
-        let clampedTier: Float = preferredFps > 68 ? 120 : (preferredFps <= 34 ? 30 : 60)
+        let hwMax = Float(max(60, min(120, UIScreen.main.maximumFramesPerSecond)))
+        let clampedTier: Float = preferredFps > 68 ? hwMax : (preferredFps <= 34 ? 30 : 60)
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             if active {
@@ -114,10 +121,10 @@ final class H264DisplayLayerController {
                     self.proMotionLink = link
                 }
                 if #available(iOS 15.0, *), self.proMotionActiveFps != clampedTier {
-                    let minFps: Float = clampedTier >= 120 ? 60 : (clampedTier <= 30 ? 24 : 30)
+                    let minFps: Float = clampedTier >= 120 ? 80 : (clampedTier <= 30 ? 24 : 30)
                     self.proMotionLink?.preferredFrameRateRange = CAFrameRateRange(
                         minimum: minFps,
-                        maximum: clampedTier,
+                        maximum: hwMax,
                         preferred: clampedTier
                     )
                     self.proMotionActiveFps = clampedTier
@@ -137,12 +144,12 @@ final class H264DisplayLayerController {
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
             let now = CFAbsoluteTimeGetCurrent()
-            if now - self.lastFrameWallTime >= 1.0 {
+            if now - self.lastFrameWallTime >= 1.5 {
                 self.proMotionLink?.isPaused = true
             }
         }
         idlePauseWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.15, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.65, execute: item)
     }
 
     /// Resets decoder state cleanly between sessions so stale SPS/PPS/formatDesc/PTS
@@ -250,6 +257,7 @@ final class H264DisplayLayerController {
             let recover = recoveryRequested
             recoveryRequested = false
             let unit = pendingUnits.isEmpty ? nil : pendingUnits.removeFirst()
+            let remaining = pendingUnits.count
             if unit == nil { pumpScheduled = false }
             stateLock.unlock()
             // Apply resets in the same consumer before admitting any new-session unit.
@@ -265,6 +273,7 @@ final class H264DisplayLayerController {
                 hevcFallbackSent = false
                 hevcLayerFailCount = 0
                 hevcLayerFailWindowStart = .distantPast
+                notReadyBackpressureStreak = 0
                 lastIdrRecovery = .distantPast
                 displayLayer.flushAndRemoveImage()
             } else if interrupted {
@@ -277,6 +286,20 @@ final class H264DisplayLayerController {
             }
             guard let (data, keyframe, timestamp, gen, codec) = unit else { return }
             processAnnexB(data, keyframeHint: keyframe, rtpTs90k: timestamp, expectedGen: gen, codec: codec)
+            // Smooth 5G microburst pacing: when 2-4 P-frames arrive in the exact same <4ms radio
+            // burst, space them by ~6.5ms across consecutive VSyncs so AVSampleBufferDisplayLayer
+            // displays every frame instead of overwriting 3 frames in 0.2ms (0ms added when smooth!).
+            if remaining > 0 && remaining <= 4 && !keyframe {
+                let targetGap = min(0.0075, max(0.0055, emaFrameInterval * 0.45))
+                let elapsed = CFAbsoluteTimeGetCurrent() - lastPresentAt
+                if elapsed < targetGap {
+                    let waitSec = targetGap - elapsed
+                    queue.asyncAfter(deadline: .now() + waitSec) { [weak self] in
+                        self?.drainPendingUnits()
+                    }
+                    return
+                }
+            }
         }
     }
 
@@ -448,9 +471,17 @@ final class H264DisplayLayerController {
             }
         }
 
-        let isIdr = hasIdrSlice || (keyframeHint && hasIdrSlice)
+        let isIdr = hasIdrSlice
         guard let desc = formatDesc, !avcc.isEmpty else {
             // Parameter sets not received yet (or SPS/PPS-only packet): request IDR promptly
+            requestIdrThrottled(force: false)
+            return
+        }
+
+        // If SPS/PPS/VPS changed (e.g. quality/resolution switch), gate on a clean IDR
+        // so stale reference P-frames never poison the new CMVideoFormatDescription.
+        if paramChanged && !isIdr {
+            waitingForKeyframe = true
             requestIdrThrottled(force: false)
             return
         }
@@ -464,6 +495,7 @@ final class H264DisplayLayerController {
         var needDecoderReset = paramChanged
         if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
             displayLayer.flush()
+            notReadyBackpressureStreak = 0
             needDecoderReset = true
             if !isIdr {
                 waitingForKeyframe = true
@@ -475,12 +507,21 @@ final class H264DisplayLayerController {
         if !displayLayer.isReadyForMoreMediaData {
             if isIdr {
                 displayLayer.flush()
+                notReadyBackpressureStreak = 0
                 needDecoderReset = true
             } else {
-                waitingForKeyframe = true
-                requestIdrThrottled(force: false)
-                return
+                notReadyBackpressureStreak += 1
+                // Tolerate brief 1-2 frame VSync backpressure at 60-120fps high bitrates without
+                // nuking the entire GOP into an IDR storm; recover only on sustained backpressure.
+                if notReadyBackpressureStreak >= 3 {
+                    notReadyBackpressureStreak = 0
+                    waitingForKeyframe = true
+                    requestIdrThrottled(force: false)
+                    return
+                }
             }
+        } else {
+            notReadyBackpressureStreak = 0
         }
 
         var blockBuf: CMBlockBuffer?
@@ -549,8 +590,12 @@ final class H264DisplayLayerController {
         let afterEnqueue = CFAbsoluteTimeGetCurrent()
         let decMs = Float(max(0.05, (afterEnqueue - decodeStart) * 1000.0))
         if lastPresentAt > 0 {
-            let dt = max(0.005, min(0.5, afterEnqueue - lastPresentAt))
-            emaFrameInterval = emaFrameInterval * 0.85 + dt * 0.15
+            let rawDt = afterEnqueue - lastPresentAt
+            // Ignore sub-4ms radio burst back-to-back timestamps so HUD/ProMotion doesn't see fake 200fps
+            if rawDt >= 0.004 {
+                let dt = max(0.007, min(0.5, rawDt))
+                emaFrameInterval = emaFrameInterval * 0.85 + dt * 0.15
+            }
         }
         let liveFps = Float(1.0 / max(0.006, emaFrameInterval))
         // `DisplayImmediately = true` presents on the next VSync; measure enqueue + display handoff latency.
@@ -574,7 +619,7 @@ final class H264DisplayLayerController {
             lastDisplayRateUpdate = afterEnqueue
             setProMotionActive(true, preferredFps: liveFps)
             onFirstFrameDisplayed?()
-        } else if afterEnqueue - lastDisplayRateUpdate >= 0.75 {
+        } else if (afterEnqueue - lastDisplayRateUpdate >= 0.75) || (liveFps > proMotionActiveFps + 15) {
             lastDisplayRateUpdate = afterEnqueue
             setProMotionActive(true, preferredFps: liveFps)
         }
@@ -650,6 +695,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
     let onTouch: (_ x: Float, _ y: Float, _ relDx: Float, _ relDy: Float, _ phase: UITouch.Phase) -> Void
     let onTwoFingerScroll: (_ dx: Int32, _ dy: Int32) -> Void
     let onTwoFingerRightClick: () -> Void
+    var onThreeFingerMiddleClick: (() -> Void)? = nil
 
     func makeUIView(context: Context) -> TouchDisplayView {
         let v = TouchDisplayView(controller: controller)
@@ -657,6 +703,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
         v.onTouch = onTouch
         v.onTwoFingerScroll = onTwoFingerScroll
         v.onTwoFingerRightClick = onTwoFingerRightClick
+        v.onThreeFingerMiddleClick = onThreeFingerMiddleClick
         v.onViewportChanged = { scale, pan in
             DispatchQueue.main.async {
                 if abs(zoomScale - scale) > 0.005 {
@@ -676,6 +723,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
         uiView.onTouch = onTouch
         uiView.onTwoFingerScroll = onTwoFingerScroll
         uiView.onTwoFingerRightClick = onTwoFingerRightClick
+        uiView.onThreeFingerMiddleClick = onThreeFingerMiddleClick
         if uiView.lastResetTick != resetZoomTick {
             uiView.lastResetTick = resetZoomTick
             uiView.resetZoom(animated: true)
@@ -691,6 +739,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
         var onTouch: ((Float, Float, Float, Float, UITouch.Phase) -> Void)?
         var onTwoFingerScroll: ((Int32, Int32) -> Void)?
         var onTwoFingerRightClick: (() -> Void)?
+        var onThreeFingerMiddleClick: (() -> Void)?
         var onViewportChanged: ((CGFloat, CGPoint) -> Void)?
         var lastResetTick: Int = 0
 
@@ -741,6 +790,14 @@ struct H264DisplayLayerView: UIViewRepresentable {
             twoFingerTap.delegate = self
             twoFingerTap.cancelsTouchesInView = true
             addGestureRecognizer(twoFingerTap)
+
+            let threeFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleThreeFingerTap(_:)))
+            threeFingerTap.numberOfTouchesRequired = 3
+            threeFingerTap.numberOfTapsRequired = 1
+            threeFingerTap.delegate = self
+            threeFingerTap.cancelsTouchesInView = true
+            addGestureRecognizer(threeFingerTap)
+            twoFingerTap.require(toFail: threeFingerTap)
         }
         required init?(coder: NSCoder) { fatalError() }
 
@@ -814,6 +871,13 @@ struct H264DisplayLayerView: UIViewRepresentable {
             }
         }
 
+        @objc private func handleThreeFingerTap(_ gr: UITapGestureRecognizer) {
+            if gr.state == .ended && !twoFingerMoved {
+                cancelActiveSingleTouch()
+                onThreeFingerMiddleClick?()
+            }
+        }
+
         private func stopScrollInertia() {
             scrollInertiaTimer?.invalidate()
             scrollInertiaTimer = nil
@@ -880,7 +944,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
             case .changed:
                 if twoFingerMode == .scrollOrPan { return }
                 if twoFingerMode == .undecided {
-                    guard abs(gr.scale - 1.0) >= 0.045 else { return }
+                    guard abs(gr.scale - 1.0) >= 0.065 else { return }
                     twoFingerMode = .pinch
                     pinchStartScale = scale
                     pinchStartPan = panOffset
@@ -951,9 +1015,15 @@ struct H264DisplayLayerView: UIViewRepresentable {
                     applyTransform(animated: false)
                     onViewportChanged?(scale, panOffset)
                 } else {
-                    let stepX = tr.x - lastTwoFingerPt.x
-                    let stepY = tr.y - lastTwoFingerPt.y
+                    var stepX = tr.x - lastTwoFingerPt.x
+                    var stepY = tr.y - lastTwoFingerPt.y
                     lastTwoFingerPt = tr
+                    // Ergonomic 2.2:1 dominant-axis lock suppresses unintended lateral wobble during vertical scroll
+                    if abs(stepY) > abs(stepX) * 2.2 {
+                        stepX = 0
+                    } else if abs(stepX) > abs(stepY) * 2.2 {
+                        stepY = 0
+                    }
                     scrollAccumX += stepX
                     scrollAccumY += stepY
                     let threshold: CGFloat = 4.0
@@ -1017,8 +1087,27 @@ struct H264DisplayLayerView: UIViewRepresentable {
             return ((bw - vidW) * 0.5, (bh - vidH) * 0.5, max(1, vidW), max(1, vidH))
         }
 
-        /// Maps touch point through inverse zoom/pan (+ keyboard auto-pan) into true normalized [0..1] desktop coords,
-        /// with 16pt magnetic edge snapping so Windows Start / Close corners & scrollbars are effortless to reach.
+        /// Maps touch point through inverse zoom/pan (+ keyboard auto-pan) into true normalized [0..1] desktop coords.
+        /// Uses a 4pt corner-snap + 4..14pt smooth quadratic ease so desktop corners stay effortless to reach
+        /// without hijacking taps on edge tabs, close buttons, or scrollbars.
+        private static func ergonomicEdgeAxis(_ rel: CGFloat, span: CGFloat, hardSnap: CGFloat, easeBand: CGFloat) -> Float {
+            guard span > 1 else { return 0.5 }
+            if rel <= hardSnap { return 0.0 }
+            if rel >= span - hardSnap { return 1.0 }
+            if rel < easeBand {
+                let t = (rel - hardSnap) / max(1.0, easeBand - hardSnap)
+                let eased = t * t * (easeBand / span)
+                return Float(max(0.0, min(1.0, eased)))
+            }
+            if rel > span - easeBand {
+                let d = span - rel
+                let t = (d - hardSnap) / max(1.0, easeBand - hardSnap)
+                let eased = 1.0 - t * t * (easeBand / span)
+                return Float(max(0.0, min(1.0, eased)))
+            }
+            return Float(max(0.0, min(1.0, rel / span)))
+        }
+
         private func normalizedDesktopPoint(from viewPoint: CGPoint) -> (Float, Float) {
             let bw = max(1, bounds.width)
             let bh = max(1, bounds.height)
@@ -1026,11 +1115,12 @@ struct H264DisplayLayerView: UIViewRepresentable {
             let unzoomedX = (viewPoint.x - bw * 0.5 - panOffset.x) / z + bw * 0.5
             let unzoomedY = (viewPoint.y - bh * 0.5 - (panOffset.y + keyboardPanY)) / z + bh * 0.5
             let (vx0, vy0, vidW, vidH) = fittedVideoSize()
-            let edgeSnap = 16.0 / z
+            let hardSnap = 4.0 / z
+            let easeBand = 14.0 / z
             let relX = unzoomedX - vx0
             let relY = unzoomedY - vy0
-            let nx: Float = relX <= edgeSnap ? 0.0 : (relX >= vidW - edgeSnap ? 1.0 : Float(max(0, min(1, relX / vidW))))
-            let ny: Float = relY <= edgeSnap ? 0.0 : (relY >= vidH - edgeSnap ? 1.0 : Float(max(0, min(1, relY / vidH))))
+            let nx = Self.ergonomicEdgeAxis(relX, span: vidW, hardSnap: hardSnap, easeBand: easeBand)
+            let ny = Self.ergonomicEdgeAxis(relY, span: vidH, hardSnap: hardSnap, easeBand: easeBand)
             return (nx, ny)
         }
 

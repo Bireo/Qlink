@@ -225,7 +225,7 @@ impl ViewerSession {
                     let msg = e.to_string();
                     let low = msg.to_ascii_lowercase();
                     let non_retryable = msg.contains("权限")
-                        || msg.contains("维护")
+                        || msg.contains("暂不可用")
                         || msg.contains("拒绝")
                         || msg.contains("不在线")
                         || msg.contains("本机")
@@ -236,6 +236,7 @@ impl ViewerSession {
                     let retryable = attempt == 0
                         && !non_retryable
                         && (msg.contains("超时")
+                            || msg.contains("直连建立失败")
                             || low.contains("timed out")
                             || low.contains("timeout")
                             || msg.contains("信令连接已断开")
@@ -325,6 +326,11 @@ impl ViewerSession {
             mux_handle.set_ws_relay(None);
         }
 
+        // When pure server relay is disabled (`!allow_pure_relay`), there is no Relay warm-start fallback,
+        // so automatically engage full-speed P2P assist (0x05 QAD observed-address + 0ms port prediction +
+        // 60ms Birthday multi-socket punching + lightweight <=512kbps 0x06 NACK/IDR side-channel; ZERO
+        // pure video/file relay traffic!).
+        let effective_p2p_assist = (relay_assist || !allow_pure_relay) && !opts.force_relay;
         // Send instant LAN/IPv6 candidates immediately (0ms STUN/UPnP stall); STUN/UPnP trickle below.
         sig_tx
             .send(SignalEnvelope::wrap(SignalBody::ConnectRequest(
@@ -338,7 +344,7 @@ impl ViewerSession {
                     probe_key: probe_key.to_vec(),
                     force_relay: opts.force_relay,
                     same_account: false,
-                    relay_assist: relay_assist && !opts.force_relay,
+                    relay_assist: effective_p2p_assist,
                     protocol_version: qlink_proto::control::QLINK_PROTOCOL_VERSION_V3,
                 },
             )))
@@ -549,6 +555,10 @@ impl ViewerSession {
         } else if relay_assist && !opts.force_relay && has_full_udp_relay {
             // Easy NAT with user assist toggle: give direct LAN/IPv6/Cone P2P a brisk 1.2s window
             opts.p2p_grace.min(Duration::from_millis(1200))
+        } else if !allow_pure_relay && !opts.force_relay {
+            // Pure relay is OFF: give full-speed QAD + 0ms prediction + 60ms Birthday-Attack
+            // generous headroom (6.5s) to converge cleanly on 5G/CGNAT/Symmetric NAT!
+            opts.p2p_grace.max(Duration::from_millis(6500))
         } else {
             opts.p2p_grace
         };
@@ -561,13 +571,11 @@ impl ViewerSession {
             &resp.candidates,
             Some(remote_trickle_rx),
             Some(seen_remote_direct.clone()),
-            if allow_pure_relay {
-                resp.relay_grant.as_ref()
-            } else {
-                None
-            },
+            // ALWAYS pass `resp.relay_grant` (even when `assist_only = true` / `!allow_pure_relay`)
+            // so 17-byte `0x05` QAD observed-address discovery & `0x06` BGP Assist stay armed!
+            resp.relay_grant.as_ref(),
             opts.force_relay,
-            relay_assist && !opts.force_relay,
+            effective_p2p_assist,
             allow_pure_relay,
             effective_grace,
             local_nat_hint.clone(),
@@ -868,7 +876,7 @@ impl ViewerSession {
                     error = %direct_err,
                     "Direct QUIC handshake failed while pure relay is in maintenance"
                 );
-                return Err(anyhow!("中转服务维护中，直连建立失败，请检查网络后重试"));
+                return Err(anyhow!("直连建立失败，请检查双方网络后重试"));
             }
             Err(e) => {
                 ws_pump.abort();
@@ -953,15 +961,16 @@ impl ViewerSession {
         };
         mux_handle.set_logical_peer_alias(actual_remote, initial_physical, armed_relay);
 
-        // P4: Decoupled E2EE BGP Assist channel (`0x06`): strictly gated by explicit user
-        // `relay_assist` switch! When OFF, after Direct P2P is established 0 bytes go to Aliyun.
+        // P4: Decoupled E2EE BGP Assist channel (`0x06`, tiny <=512kbps NACK/IDR/input side-channel,
+        // NEVER carries video/file streams): armed when user enables relay assist OR when pure relay
+        // is disabled on WAN/5G so P2P stays rock-solid without pure server video relay!
         let bgp_assist = BgpAssistChannel::from_quic_connection(
             &conn,
             &session_id,
             true,
             mux_handle.clone(),
             won.route == RouteKind::LanDirect,
-            relay_assist && !opts.force_relay,
+            effective_p2p_assist,
         );
 
         // Open Control Stream 0 (explicit QUIC priority = 0; Bi-Stream 2 Input = +10; File Transfer = -10)
@@ -1135,6 +1144,7 @@ impl ViewerSession {
             let mut got_first_keyframe = false;
             let mut rx_pkts: u32 = 0;
             let mut fec_rec: u32 = 0;
+            let mut confirmed_fec_lost: u32 = 0;
             // Strictly separated 3-domain telemetry counters (never mix local drops into network loss):
             let mut net_dropped_frames: u32 = 0;
             let mut local_dropped_frames: u32 = 0;
@@ -1197,6 +1207,7 @@ impl ViewerSession {
                             let _ = dg_conn.send_datagram(encoded);
                         }
                         fec_rec = fec_rec.saturating_add(out.fec_recovered_shards);
+                        confirmed_fec_lost = confirmed_fec_lost.saturating_add(out.confirmed_lost_shards);
                         net_dropped_frames = net_dropped_frames.saturating_add(out.dropped_frames);
                         if out.need_idr && last_idr_req.elapsed() >= idr_cooldown(&dg_conn) {
                             last_idr_req = Instant::now();
@@ -1321,6 +1332,7 @@ impl ViewerSession {
                             }
                             _ => {}
                         }
+                        confirmed_fec_lost = confirmed_fec_lost.saturating_add(out.confirmed_lost_shards);
                         net_dropped_frames = net_dropped_frames.saturating_add(out.dropped_frames);
                         for frame in out.completed {
                             last_frame_rx_at = Instant::now();
@@ -1384,10 +1396,11 @@ impl ViewerSession {
                             let _ = qpath.sent_packets.saturating_sub(prev_sent_pkts);
                             prev_lost_pkts = qpath.lost_packets;
                             prev_sent_pkts = qpath.sent_packets;
-                            // Measure TRUE Host->Viewer downlink shard & frame loss over a 1.0s sliding
-                            // window (5 x 200ms) so a single unrecovered frame at 60fps reports ~1.7%
-                            // instead of a fake 16.7% spike, and `present_fps` never quantizes to 65/70!
-                            let est_lost_shards = fec_rec.saturating_add(net_dropped_frames.saturating_mul(2));
+                            // Measure TRUE Host->Viewer downlink confirmed shard & frame loss over a 1.0s
+                            // sliding window (5 x 200ms). Uses `confirmed_fec_lost` (shards still missing
+                            // after the reorder verification window) so benign Wi-Fi/5G UDP reordering
+                            // never inflates fake 2-4% loss or locks SQC in backoff!
+                            let est_lost_shards = confirmed_fec_lost.saturating_add(net_dropped_frames.saturating_mul(2));
                             if win_1s.len() >= 5 {
                                 win_1s.pop_front();
                             }
@@ -1486,6 +1499,7 @@ impl ViewerSession {
                             });
                             rx_pkts = 0;
                             fec_rec = 0;
+                            confirmed_fec_lost = 0;
                             net_dropped_frames = 0;
                             local_dropped_frames = 0;
                             frames_in_window = 0;

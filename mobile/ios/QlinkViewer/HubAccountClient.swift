@@ -406,18 +406,36 @@ enum HubAccountClient {
         )
     }
 
-    static func bindDevice(hubHttp: String, token: String, deviceId: String, hostname: String) async {
+    @discardableResult
+    static func bindDevice(
+        hubHttp: String,
+        token: String,
+        deviceId: String,
+        hostname: String,
+        pop: (publicKeyHex: String, timestamp: UInt64, signatureHex: String)?
+    ) async -> Bool {
         struct Empty: Decodable {}
-        let _: Empty? = try? await request(
-            hubHttp: hubHttp, method: "POST", path: "/api/devices/bind",
-            body: [
-                "device_id": deviceId,
-                "hostname": hostname,
-                "os_name": "ios",
-                "allow_control": false
-            ],
-            token: token
-        )
+        var body: [String: Any] = [
+            "device_id": deviceId,
+            "hostname": hostname,
+            "os_name": "ios",
+            "allow_control": false
+        ]
+        if let pop {
+            body["public_key_hex"] = pop.publicKeyHex
+            body["bind_timestamp"] = pop.timestamp
+            body["bind_signature_hex"] = pop.signatureHex
+        }
+        do {
+            let _: Empty = try await request(
+                hubHttp: hubHttp, method: "POST", path: "/api/devices/bind",
+                body: body,
+                token: token
+            )
+            return true
+        } catch {
+            return false
+        }
     }
 
     private static func encodePathSegment(_ raw: String) -> String {
@@ -504,7 +522,7 @@ enum HubAccountClient {
         controllerName: String
     ) async -> ControlSessionResult? {
         let base = normalizeHttp(hubHttp)
-        let encoded = targetDeviceId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? targetDeviceId
+        let encoded = encodePathSegment(targetDeviceId)
         guard let url = URL(string: "\(base)/api/devices/\(encoded)/control-session") else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -543,7 +561,7 @@ enum HubAccountClient {
         fromDeviceId: String,
         fromName: String
     ) async throws -> NudgeDeviceResult {
-        let encoded = targetDeviceId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? targetDeviceId
+        let encoded = encodePathSegment(targetDeviceId)
         return try await request(
             hubHttp: hubHttp,
             method: "POST",
@@ -569,7 +587,7 @@ enum HubAccountClient {
         action: String,
         fromDeviceId: String = ""
     ) async throws -> String {
-        let encoded = targetDeviceId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? targetDeviceId
+        let encoded = encodePathSegment(targetDeviceId)
         let res: PowerDeviceResp = try await request(
             hubHttp: hubHttp,
             method: "POST",

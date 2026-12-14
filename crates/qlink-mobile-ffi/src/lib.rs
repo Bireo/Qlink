@@ -296,11 +296,14 @@ pub struct QlinkClient {
     active: Mutex<Option<ActiveSession>>,
     assist_code: Arc<Mutex<Option<String>>>,
     allow_pure_relay: Arc<std::sync::atomic::AtomicBool>,
+    force_takeover: Arc<std::sync::atomic::AtomicBool>,
+    sender_name: Arc<Mutex<String>>,
     video_caps: Arc<Mutex<MobileVideoCaps>>,
     thermal_level: Arc<std::sync::atomic::AtomicU32>,
     /// 0 = SubbandAec3 software DSP, 1 = Native platform hardware DSP passthrough (iOS VoiceProcessingIO / Android AcousticEchoCanceler).
     audio_dsp_mode: Arc<std::sync::atomic::AtomicU32>,
     file_cache: Arc<tokio::sync::Mutex<Option<CachedFileSession>>>,
+    file_transfer_cancel: Arc<std::sync::atomic::AtomicBool>,
     event_cb: Arc<std::sync::RwLock<Option<EventCallbackSlot>>>,
     active_pty: Mutex<Option<ActivePtySession>>,
     port_forwards: Mutex<HashMap<u16, qlink_tools::port_forward::PortForwardHandle>>,
@@ -458,10 +461,19 @@ pub unsafe extern "C" fn qlink_client_create(identity_path_utf8: *const c_char) 
         active: Mutex::new(None),
         assist_code: Arc::new(Mutex::new(None)),
         allow_pure_relay: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        force_takeover: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        sender_name: Arc::new(Mutex::new(
+            if cfg!(target_os = "ios") {
+                "iPhone".to_string()
+            } else {
+                "Android".to_string()
+            },
+        )),
         video_caps: Arc::new(Mutex::new(MobileVideoCaps::default())),
         thermal_level: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         audio_dsp_mode: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         file_cache: Arc::new(tokio::sync::Mutex::new(None)),
+        file_transfer_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         event_cb: Arc::new(std::sync::RwLock::new(None)),
         active_pty: Mutex::new(None),
         port_forwards: Mutex::new(HashMap::new()),
@@ -495,6 +507,38 @@ pub unsafe extern "C" fn qlink_client_set_allow_pure_relay(client: *mut QlinkCli
     client
         .allow_pure_relay
         .store(allow, std::sync::atomic::Ordering::Release);
+}
+
+/// Arms a one-shot same-account takeover flag sent in the next `Hello` handshake.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_set_force_takeover(client: *mut QlinkClient, enable: bool) {
+    if client.is_null() {
+        return;
+    }
+    let client = &*client;
+    client
+        .force_takeover
+        .store(enable, std::sync::atomic::Ordering::Release);
+}
+
+/// Sets the human-readable device name sent in `Hello.sender_name` (shown when Host is busy).
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_set_sender_name(
+    client: *mut QlinkClient,
+    name_utf8: *const c_char,
+) {
+    if client.is_null() {
+        return;
+    }
+    let client = &*client;
+    if let Some(name) = read_c_str(name_utf8) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            if let Ok(mut g) = client.sender_name.lock() {
+                *g = trimmed.chars().take(64).collect();
+            }
+        }
+    }
 }
 
 /// Pre-supplies or clears (empty/NULL) the remote assistance code for upcoming or active connections.
@@ -591,6 +635,55 @@ pub unsafe extern "C" fn qlink_client_device_id(
     bytes.len() as i32
 }
 
+/// Signs SEC-03 Ed25519 Proof-of-Possession payload for `POST /api/devices/bind`.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_sign_bind_pop(
+    client: *const QlinkClient,
+    account_id_utf8: *const c_char,
+    out_json_buf: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    if client.is_null() || account_id_utf8.is_null() || out_json_buf.is_null() || out_cap == 0 {
+        return -1;
+    }
+    let Some(account_id) = read_c_str(account_id_utf8).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return -2;
+    };
+    let client = &*client;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let msg = qlink_net::identity::canonical_bind_device_message(
+        &account_id,
+        &client.identity.device_id,
+        ts,
+    );
+    let pk = client.identity.public_key_bytes();
+    let sig = client.identity.sign(msg.as_bytes());
+    let to_hex = |slice: &[u8]| -> String {
+        let mut s = String::with_capacity(slice.len() * 2);
+        for &b in slice {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    };
+    let payload = serde_json::json!({
+        "public_key_hex": to_hex(&pk),
+        "bind_timestamp": ts,
+        "bind_signature_hex": to_hex(&sig),
+    })
+    .to_string();
+    let bytes = payload.as_bytes();
+    if bytes.len() + 1 > out_cap {
+        return -3;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_json_buf as *mut u8, bytes.len());
+    *out_json_buf.add(bytes.len()) = 0;
+    bytes.len() as i32
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn qlink_client_connect(
     client: *mut QlinkClient,
@@ -676,6 +769,8 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
     let allow_pure_relay = client
         .allow_pure_relay
         .load(std::sync::atomic::Ordering::Acquire);
+    let task_force_takeover = client.force_takeover.clone();
+    let task_sender_name = client.sender_name.clone();
     let task_pending_ch = pending_challenge.clone();
     let task_cmd_tx = cmd_tx.clone();
     let task_motion = motion.clone();
@@ -769,11 +864,11 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             if let Ok(mut g) = task_latency.lock() {
                 *g = Some(session.latency_tracker());
             }
-            let route = session.path.route;
+            let mut active_route = session.path.route;
             if let Ok(mut coord) = task_link_coord.lock() {
-                let b_route = if route.is_lan() {
+                let b_route = if active_route.is_lan() {
                     qlink_media::link_coordinator::RouteBudgetKind::LanDirect
-                } else if route.is_relay() {
+                } else if active_route.is_relay() {
                     qlink_media::link_coordinator::RouteBudgetKind::RelayBackup
                 } else {
                     qlink_media::link_coordinator::RouteBudgetKind::DirectP2p
@@ -782,12 +877,6 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             }
             let connected_route_label = session.current_route_label();
             last_route_label = session.current_route_live().label();
-            let host_ip_str = session.conn.remote_address().ip().to_string();
-            let client_ip_str = session
-                .conn
-                .local_ip()
-                .map(|ip| ip.to_string())
-                .unwrap_or_else(|| "auto".into());
             emit_state(&task_cb, QLINK_STATE_CONNECTED, &connected_route_label, &target_device_id);
 
             let mut video_rx = session.take_video_rx();
@@ -840,6 +929,20 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     .lock()
                     .map(|g| *g)
                     .unwrap_or_default();
+                let takeover_now =
+                    task_force_takeover.swap(false, std::sync::atomic::Ordering::AcqRel);
+                let sender_name_now = task_sender_name
+                    .lock()
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.clone())
+                    .unwrap_or_else(|| {
+                        if cfg!(target_os = "ios") {
+                            "iPhone".into()
+                        } else {
+                            "Android".into()
+                        }
+                    });
                 rt_handle.spawn(async move {
                     let _ = hello_session
                         .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
@@ -860,8 +963,10 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             supports_fast_input_v2: true,
                             hevc_444_decode: false,
                             requested_role: qlink_proto::control::SessionRole::Controller as i32,
-                            sender_name: "mobile-viewer".into(),
-                            supports_opus_audio: true,
+                            sender_name: sender_name_now,
+                            // shortcut: mousiki v0.2.1 pure-Rust Opus has 8.3 dB metallic speech distortion;
+                            // use 36.3 dB stateful Stereo ADPCM over +8 STREAM_AUDIO_V2 until official C libopus is bundled.
+                            supports_opus_audio: false,
                             capabilities: Some(qlink_proto::control::NegotiatedCapabilities {
                                 protocol_ver: qlink_proto::capability::UNIFIED_CAP_PROTOCOL_VER,
                                 supports_final_frame_ack: false,
@@ -872,6 +977,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 grant_epoch: 0,
                                 hw_low_latency_decode: true,
                             }),
+                            force_takeover: takeover_now,
                         }))
                         .await;
                 });
@@ -1350,6 +1456,27 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                     + lat.dec_p50_ms.max(4.0)
                                     + if fps > 1.0 { (1000.0 / fps).min(40.0) * 0.35 } else { 6.0 }
                             };
+                            let live_route = session.current_route_live();
+                            let live_host_ip = session.conn.remote_address().ip().to_string();
+                            let live_client_ip = session
+                                .conn
+                                .local_ip()
+                                .map(|ip| ip.to_string())
+                                .unwrap_or_else(|| "auto".into());
+                            if live_route != active_route {
+                                active_route = live_route;
+                                last_route_label = live_route.label();
+                                if let Ok(mut coord) = task_link_coord.lock() {
+                                    let b_route = if live_route.is_lan() {
+                                        qlink_media::link_coordinator::RouteBudgetKind::LanDirect
+                                    } else if live_route.is_relay() {
+                                        qlink_media::link_coordinator::RouteBudgetKind::RelayBackup
+                                    } else {
+                                        qlink_media::link_coordinator::RouteBudgetKind::DirectP2p
+                                    };
+                                    coord.set_route(b_route);
+                                }
+                            }
                             with_live_cb(&task_cb, |cb| {
                                 if let Some(f) = cb.on_telemetry {
                                     unsafe {
@@ -1359,16 +1486,16 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                             fps,
                                             kbps,
                                             fec_rec,
-                                            route_code(route),
+                                            route_code(live_route),
                                         );
                                     }
                                 }
                             });
                             if let Ok(mut coord) = task_link_coord.lock() {
                                 let kbps_u32 = kbps.max(0.0).round() as u32;
-                                let est_bw = if route.is_lan() {
+                                let est_bw = if live_route.is_lan() {
                                     kbps_u32.saturating_mul(3).max(120_000)
-                                } else if route.is_relay() {
+                                } else if live_route.is_relay() {
                                     kbps_u32.saturating_add(3_000).max(8_000)
                                 } else if rtt_ms < 45.0 {
                                     kbps_u32.saturating_mul(3).max(60_000)
@@ -1404,13 +1531,13 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 "present_p99_ms": lat.present_p99_ms,
                                 "bytes_rx_total": total_rx_bytes,
                                 "connected_secs": connected_at.elapsed().as_secs(),
-                                "route_code": route_code(session.current_route_live()),
+                                "route_code": route_code(live_route),
                                 "route": session.current_route_label(),
                                 "path_epoch": session.path_epoch(),
-                                "is_relay_only": session.current_route_live().is_relay(),
+                                "is_relay_only": live_route.is_relay(),
                                 "relay_assisted_p2p": session.is_bgp_assist_active(),
-                                "host_ip": host_ip_str,
-                                "client_ip": client_ip_str,
+                                "host_ip": live_host_ip,
+                                "client_ip": live_client_ip,
                                 "codec": last_codec_name,
                                 "capture_mode": last_capture_mode,
                                 "active_width": last_active_w,
@@ -1488,11 +1615,16 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             session.close();
 
             if host_kicked {
+                let kick_msg = if close_reason_str.contains("preempted") {
+                    "控制权已被其他设备接管"
+                } else {
+                    "被控端已主动断开远控"
+                };
                 emit_state(
                     &task_cb,
                     QLINK_STATE_DISCONNECTED,
                     last_route_label,
-                    "被控端已主动断开远控",
+                    kick_msg,
                 );
                 return;
             }
@@ -3386,9 +3518,9 @@ async fn resolve_file_conn(
             stun_addr: derive_stun_addr_from_hub(hub_ws_url),
             target_device_id: target_device_id.to_string(),
             force_relay,
-            p2p_grace: Duration::from_millis(4500),
+            p2p_grace: Duration::from_millis(7500),
         },
-        false,
+        true,
         allow_pure_relay,
         true,
     )
@@ -3585,7 +3717,20 @@ pub unsafe extern "C" fn qlink_client_file_list(
 }
 
 /// Downloads a remote file to `local_path` with resumable BLAKE3 verification.
-/// Returns transferred bytes (>= 0) on success, or -1 with UTF-8 error text in `err_buf`.
+/// Requests cooperative pause on any in-flight `qlink_client_file_download` / `qlink_client_file_upload`.
+/// Partial data is flushed to disk so calling download/upload again resumes via BLAKE3 prefix verification.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_file_pause(client: *mut QlinkClient) {
+    if client.is_null() {
+        return;
+    }
+    let client = &*client;
+    client
+        .file_transfer_cancel
+        .store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Returns transferred bytes (>= 0) on success, -2 when paused (partial preserved), or -1 with UTF-8 error text in `err_buf`.
 #[no_mangle]
 pub unsafe extern "C" fn qlink_client_file_download(
     client: *mut QlinkClient,
@@ -3618,21 +3763,66 @@ pub unsafe extern "C" fn qlink_client_file_download(
         return -1;
     };
 
+    client
+        .file_transfer_cancel
+        .store(false, std::sync::atomic::Ordering::Release);
+    let cancel_flag = client.file_transfer_cancel.clone();
+    let event_cb = client.event_cb.clone();
+    let display_name = rpath
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&rpath)
+        .to_string();
     let t0 = Instant::now();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut last_done_bytes = 0u64;
+    let mut last_total_bytes = 0u64;
+    let mut initial_offset: Option<u64> = None;
+
     let res = client.rt.block_on(async {
         let conn = resolve_file_conn(client, &hub, &target, force_relay).await?;
-        let report = match qlink_tools::file_transfer::download_file_resumable(
+        let report = match qlink_tools::file_transfer::download_file_resumable_cancellable(
             &conn,
             &rpath,
             Path::new(&lpath),
             0,
-            |_, _| {},
+            Some(&cancel_flag),
+            |done, total| {
+                let first = initial_offset.is_none();
+                let base_off = *initial_offset.get_or_insert(done);
+                last_done_bytes = done;
+                last_total_bytes = total;
+                let now = Instant::now();
+                if first || done >= total || now.saturating_duration_since(last_emit) >= Duration::from_millis(80) {
+                    last_emit = now;
+                    let elapsed = now.saturating_duration_since(t0).as_secs_f64().max(0.05);
+                    let speed_bps = (done.saturating_sub(base_off) as f64 / elapsed) as u64;
+                    emit_event_json(
+                        &event_cb,
+                        &serde_json::json!({
+                            "type": "file_progress",
+                            "direction": "download",
+                            "name": display_name,
+                            "remote_path": rpath,
+                            "local_path": lpath,
+                            "done_bytes": done,
+                            "total_bytes": total,
+                            "speed_bps": speed_bps,
+                            "resumed_from": base_off,
+                            "state": "running",
+                        }),
+                    );
+                }
+            },
         )
         .await
         {
             Ok(r) => r,
             Err(e) => {
-                if conn.close_reason().is_some() || is_transport_error(&e) {
+                if !e.to_string().contains(qlink_tools::file_transfer::TRANSFER_PAUSED_ERR)
+                    && (conn.close_reason().is_some() || is_transport_error(&e))
+                {
                     invalidate_file_cache_if_matches(client, &conn).await;
                 }
                 return Err(e);
@@ -3643,6 +3833,21 @@ pub unsafe extern "C" fn qlink_client_file_download(
 
     match res {
         Ok(total) => {
+            emit_event_json(
+                &event_cb,
+                &serde_json::json!({
+                    "type": "file_progress",
+                    "direction": "download",
+                    "name": display_name,
+                    "remote_path": rpath,
+                    "local_path": lpath,
+                    "done_bytes": total,
+                    "total_bytes": total,
+                    "speed_bps": 0,
+                    "resumed_from": initial_offset.unwrap_or(0),
+                    "state": "done",
+                }),
+            );
             qlink_media::diagnostics::dev_telemetry().emit(
                 "INFO", "CONNECTED", "feature.file", "file_download", "ok",
                 t0.elapsed().as_millis() as u64, "", "",
@@ -3652,6 +3857,41 @@ pub unsafe extern "C" fn qlink_client_file_download(
         }
         Err(e) => {
             let msg = e.to_string();
+            if msg.contains(qlink_tools::file_transfer::TRANSFER_PAUSED_ERR) {
+                emit_event_json(
+                    &event_cb,
+                    &serde_json::json!({
+                        "type": "file_progress",
+                        "direction": "download",
+                        "name": display_name,
+                        "remote_path": rpath,
+                        "local_path": lpath,
+                        "done_bytes": last_done_bytes,
+                        "total_bytes": last_total_bytes,
+                        "speed_bps": 0,
+                        "resumed_from": initial_offset.unwrap_or(0),
+                        "state": "paused",
+                    }),
+                );
+                write_c_buf(err_buf, err_cap, "PAUSED");
+                return -2;
+            }
+            emit_event_json(
+                &event_cb,
+                &serde_json::json!({
+                    "type": "file_progress",
+                    "direction": "download",
+                    "name": display_name,
+                    "remote_path": rpath,
+                    "local_path": lpath,
+                    "done_bytes": last_done_bytes,
+                    "total_bytes": last_total_bytes,
+                    "speed_bps": 0,
+                    "resumed_from": initial_offset.unwrap_or(0),
+                    "state": "error",
+                    "error": msg,
+                }),
+            );
             qlink_media::diagnostics::dev_telemetry().emit(
                 "ERROR", "CONNECTED", "feature.file", "file_download", "err",
                 t0.elapsed().as_millis() as u64, "", "",
@@ -3664,7 +3904,7 @@ pub unsafe extern "C" fn qlink_client_file_download(
 }
 
 /// Uploads `local_path` to `remote_path` on the remote host with resumable BLAKE3 verification.
-/// Returns transferred bytes (>= 0) on success, or -1 with UTF-8 error text in `err_buf`.
+/// Returns transferred bytes (>= 0) on success, -2 when paused, or -1 with UTF-8 error text in `err_buf`.
 #[no_mangle]
 pub unsafe extern "C" fn qlink_client_file_upload(
     client: *mut QlinkClient,
@@ -3697,6 +3937,18 @@ pub unsafe extern "C" fn qlink_client_file_upload(
         return -1;
     };
 
+    client
+        .file_transfer_cancel
+        .store(false, std::sync::atomic::Ordering::Release);
+    let cancel_flag = client.file_transfer_cancel.clone();
+    let event_cb = client.event_cb.clone();
+    let display_name = rpath
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&rpath)
+        .to_string();
+
     let active_coord = client
         .active
         .lock()
@@ -3709,6 +3961,11 @@ pub unsafe extern "C" fn qlink_client_file_upload(
             Some(active.link_coord.clone())
         });
     let t0 = Instant::now();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut last_done_bytes = 0u64;
+    let mut last_total_bytes = 0u64;
+    let mut initial_offset: Option<u64> = None;
+
     let res = client.rt.block_on(async {
         let conn = resolve_file_conn(client, &hub, &target, force_relay).await?;
         let is_bulk_alpn = qlink_net::identity::is_bulk_v2_connection(&conn);
@@ -3730,18 +3987,47 @@ pub unsafe extern "C" fn qlink_client_file_upload(
                     .unwrap_or(Duration::ZERO)
             }) as qlink_tools::BulkPaceFn
         });
-        let report = match qlink_tools::file_transfer::upload_file_resumable_paced(
+        let report = match qlink_tools::file_transfer::upload_file_resumable_paced_cancellable(
             &conn,
             Path::new(&lpath),
             &rpath,
             upload_pacer.as_ref(),
-            |_, _| {},
+            Some(&cancel_flag),
+            |done, total| {
+                let first = initial_offset.is_none();
+                let base_off = *initial_offset.get_or_insert(done);
+                last_done_bytes = done;
+                last_total_bytes = total;
+                let now = Instant::now();
+                if first || done >= total || now.saturating_duration_since(last_emit) >= Duration::from_millis(80) {
+                    last_emit = now;
+                    let elapsed = now.saturating_duration_since(t0).as_secs_f64().max(0.05);
+                    let speed_bps = (done.saturating_sub(base_off) as f64 / elapsed) as u64;
+                    emit_event_json(
+                        &event_cb,
+                        &serde_json::json!({
+                            "type": "file_progress",
+                            "direction": "upload",
+                            "name": display_name,
+                            "remote_path": rpath,
+                            "local_path": lpath,
+                            "done_bytes": done,
+                            "total_bytes": total,
+                            "speed_bps": speed_bps,
+                            "resumed_from": base_off,
+                            "state": "running",
+                        }),
+                    );
+                }
+            },
         )
         .await
         {
             Ok(r) => r,
             Err(e) => {
-                if conn.close_reason().is_some() || is_transport_error(&e) {
+                if !e.to_string().contains(qlink_tools::file_transfer::TRANSFER_PAUSED_ERR)
+                    && (conn.close_reason().is_some() || is_transport_error(&e))
+                {
                     invalidate_file_cache_if_matches(client, &conn).await;
                 }
                 return Err(e);
@@ -3752,6 +4038,21 @@ pub unsafe extern "C" fn qlink_client_file_upload(
 
     match res {
         Ok(total) => {
+            emit_event_json(
+                &event_cb,
+                &serde_json::json!({
+                    "type": "file_progress",
+                    "direction": "upload",
+                    "name": display_name,
+                    "remote_path": rpath,
+                    "local_path": lpath,
+                    "done_bytes": total,
+                    "total_bytes": total,
+                    "speed_bps": 0,
+                    "resumed_from": initial_offset.unwrap_or(0),
+                    "state": "done",
+                }),
+            );
             qlink_media::diagnostics::dev_telemetry().emit(
                 "INFO", "CONNECTED", "feature.file", "file_upload", "ok",
                 t0.elapsed().as_millis() as u64, "", "",
@@ -3761,6 +4062,41 @@ pub unsafe extern "C" fn qlink_client_file_upload(
         }
         Err(e) => {
             let msg = e.to_string();
+            if msg.contains(qlink_tools::file_transfer::TRANSFER_PAUSED_ERR) {
+                emit_event_json(
+                    &event_cb,
+                    &serde_json::json!({
+                        "type": "file_progress",
+                        "direction": "upload",
+                        "name": display_name,
+                        "remote_path": rpath,
+                        "local_path": lpath,
+                        "done_bytes": last_done_bytes,
+                        "total_bytes": last_total_bytes,
+                        "speed_bps": 0,
+                        "resumed_from": initial_offset.unwrap_or(0),
+                        "state": "paused",
+                    }),
+                );
+                write_c_buf(err_buf, err_cap, "PAUSED");
+                return -2;
+            }
+            emit_event_json(
+                &event_cb,
+                &serde_json::json!({
+                    "type": "file_progress",
+                    "direction": "upload",
+                    "name": display_name,
+                    "remote_path": rpath,
+                    "local_path": lpath,
+                    "done_bytes": last_done_bytes,
+                    "total_bytes": last_total_bytes,
+                    "speed_bps": 0,
+                    "resumed_from": initial_offset.unwrap_or(0),
+                    "state": "error",
+                    "error": msg,
+                }),
+            );
             qlink_media::diagnostics::dev_telemetry().emit(
                 "ERROR", "CONNECTED", "feature.file", "file_upload", "err",
                 t0.elapsed().as_millis() as u64, "", "",
@@ -4267,5 +4603,44 @@ mod tests {
         assert_eq!(rep["fec_unrec_sum"], serde_json::json!(1));
         assert_eq!(rep["kbps_max"], serde_json::json!(9200.0));
         assert_eq!(rep["codecs"], serde_json::json!(["HEVC"]));
+    }
+
+    #[test]
+    fn sign_bind_pop_verifies_with_hub_sec03_validator() {
+        let client = unsafe { qlink_client_create(std::ptr::null()) };
+        assert!(!client.is_null());
+        let mut id_buf = [0 as c_char; 64];
+        let id_len = unsafe { qlink_client_device_id(client, id_buf.as_mut_ptr(), id_buf.len()) };
+        assert!(id_len > 0);
+        let dev_id = unsafe { CStr::from_ptr(id_buf.as_ptr()) }.to_str().unwrap().to_string();
+
+        let acc = std::ffi::CString::new("acc-test-123").unwrap();
+        let mut pop_buf = [0 as c_char; 1024];
+        let pop_len = unsafe {
+            qlink_client_sign_bind_pop(client, acc.as_ptr(), pop_buf.as_mut_ptr(), pop_buf.len())
+        };
+        assert!(pop_len > 0);
+        let pop_json = unsafe { CStr::from_ptr(pop_buf.as_ptr()) }.to_str().unwrap();
+        let v: serde_json::Value = serde_json::from_str(pop_json).unwrap();
+        let pk_hex = v["public_key_hex"].as_str().unwrap();
+        let sig_hex = v["bind_signature_hex"].as_str().unwrap();
+        let ts = v["bind_timestamp"].as_u64().unwrap();
+        let decode_hex = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let pk = decode_hex(pk_hex);
+        let sig = decode_hex(sig_hex);
+        assert!(qlink_net::identity::verify_bind_device_pop(
+            "acc-test-123",
+            &dev_id,
+            &pk,
+            ts,
+            &sig,
+            ts
+        ));
+        unsafe { qlink_client_destroy(client) };
     }
 }

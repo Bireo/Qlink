@@ -440,18 +440,26 @@ object HubAccountClient {
         request(hubHttp, "POST", "/api/auth/qr/cancel", JSONObject().put("qr_id", cleanId), token)
     }
 
-    suspend fun bindDevice(hubHttp: String, token: String, deviceId: String, hostname: String) {
-        request(
-            hubHttp,
-            "POST",
-            "/api/devices/bind",
-            JSONObject()
-                .put("device_id", deviceId)
-                .put("hostname", hostname)
-                .put("os_name", "android")
-                .put("allow_control", false),
-            token,
-        )
+    suspend fun bindDevice(
+        hubHttp: String,
+        token: String,
+        deviceId: String,
+        hostname: String,
+        publicKeyHex: String? = null,
+        bindTimestamp: Long? = null,
+        bindSignatureHex: String? = null,
+    ) {
+        val body = JSONObject()
+            .put("device_id", deviceId)
+            .put("hostname", hostname)
+            .put("os_name", "android")
+            .put("allow_control", false)
+        if (!publicKeyHex.isNullOrBlank() && bindTimestamp != null && !bindSignatureHex.isNullOrBlank()) {
+            body.put("public_key_hex", publicKeyHex)
+            body.put("bind_timestamp", bindTimestamp)
+            body.put("bind_signature_hex", bindSignatureHex)
+        }
+        request(hubHttp, "POST", "/api/devices/bind", body, token)
     }
 
     private fun encodePathSegment(raw: String): String =

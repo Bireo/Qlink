@@ -224,6 +224,11 @@ pub trait VideoEncoder: Send {
     fn is_hardware(&self) -> bool;
     fn is_zero_copy(&self) -> bool;
     fn disable_zero_copy(&mut self);
+    /// Returns the encoder's own D3D11 device when hardware-backed (enables zero-copy DXGI
+    /// cross-adapter shared-texture handoff on hybrid iGPU + dGPU laptops).
+    fn encoder_d3d11_device(&self) -> Option<ID3D11Device> {
+        None
+    }
     /// Returns `true` when `set_bitrate_kbps` executes in `<1ms` hardware reconfigure without
     /// rebuilding the encoder (e.g. Phase 3B Native NVENC `nvEncReconfigureEncoder`).
     fn supports_instant_bitrate_reconfigure(&self) -> bool {
@@ -528,56 +533,72 @@ pub fn open_best_video_encoder_phase3b(
     enable_intra_refresh: bool,
     full_range_bt709: bool,
 ) -> Result<(Box<dyn VideoEncoder>, u32)> {
-    // 1. Isolated Native NVENC attempt (NVIDIA D3D11 adapter only — R13 Optimus guard!)
+    // 1. Isolated Native NVENC attempt:
+    //    - Same-GPU zero-copy when capture D3D11 device is already NVIDIA.
+    //    - Dedicated RTX dGPU NVENC (cross-adapter NV12 upload) on hybrid-GPU laptops (AMD/Intel
+    //      iGPU panel + NVIDIA RTX dGPU) so 2K/3K/4K @ 24-60 Mbps gets low-QP Spatial AQ + <1ms
+    //      live bitrate reconfig with ZERO load on the panel-owning iGPU!
     if prefer_hardware && matches!(preferred, VideoCodecKind::Hevc | VideoCodecKind::H264) {
-        if let Some(dev) = shared_d3d11 {
-            if crate::nvenc::is_nvidia_d3d11_device(dev) {
-                let chroma = if enable_hevc_444 && preferred == VideoCodecKind::Hevc {
-                    crate::nvenc::NvencChromaMode::Yuv444
-                } else {
-                    crate::nvenc::NvencChromaMode::Yuv420
-                };
-                let opts = crate::nvenc::NvencEncoderOptions {
-                    codec: preferred,
-                    width,
-                    height,
-                    max_width: width.max(3840),
-                    max_height: height.max(2160),
-                    fps,
-                    bitrate_kbps,
-                    chroma,
-                    full_range_bt709,
-                    enable_intra_refresh,
-                    enable_spatial_aq: true,
-                };
-                match crate::nvenc::NvencEncoder::new_on_d3d11(dev, opts) {
-                    Ok(enc) => {
-                        let applied = enc.fps();
-                        return Ok((Box::new(enc), applied));
-                    }
-                    Err(e) => {
-                        // If 4:4:4 failed on older GPU, try NVENC 4:2:0 ULL before falling back to MF!
-                        if chroma == crate::nvenc::NvencChromaMode::Yuv444 {
-                            tracing::warn!(
-                                error = %e,
-                                "Native NVENC HEVC 4:4:4 unavailable; retrying NVENC ULL 4:2:0"
-                            );
-                            let mut opts420 = opts;
-                            opts420.chroma = crate::nvenc::NvencChromaMode::Yuv420;
-                            if let Ok(enc) = crate::nvenc::NvencEncoder::new_on_d3d11(dev, opts420) {
-                                let applied = enc.fps();
-                                return Ok((Box::new(enc), applied));
-                            }
-                        } else {
-                            tracing::info!(
-                                codec = preferred.label(),
-                                error = %e,
-                                "Native NVENC unavailable on this device; 0ms fallback to Phase 3A MF"
-                            );
+        let same_gpu_nvidia = shared_d3d11.filter(|d| crate::nvenc::is_nvidia_d3d11_device(d));
+        let chroma = if same_gpu_nvidia.is_some()
+            && enable_hevc_444
+            && preferred == VideoCodecKind::Hevc
+        {
+            crate::nvenc::NvencChromaMode::Yuv444
+        } else {
+            crate::nvenc::NvencChromaMode::Yuv420
+        };
+        let opts = crate::nvenc::NvencEncoderOptions {
+            codec: preferred,
+            width,
+            height,
+            max_width: width.max(3840),
+            max_height: height.max(2160),
+            fps,
+            bitrate_kbps,
+            chroma,
+            full_range_bt709,
+            enable_intra_refresh,
+            enable_spatial_aq: true,
+        };
+        if let Some(dev) = same_gpu_nvidia {
+            match crate::nvenc::NvencEncoder::new_on_d3d11(dev, opts) {
+                Ok(enc) => {
+                    let applied = enc.fps();
+                    return Ok((Box::new(enc), applied));
+                }
+                Err(e) => {
+                    if chroma == crate::nvenc::NvencChromaMode::Yuv444 {
+                        tracing::warn!(
+                            error = %e,
+                            "Native NVENC HEVC 4:4:4 unavailable; retrying NVENC ULL 4:2:0"
+                        );
+                        let mut opts420 = opts;
+                        opts420.chroma = crate::nvenc::NvencChromaMode::Yuv420;
+                        if let Ok(enc) = crate::nvenc::NvencEncoder::new_on_d3d11(dev, opts420) {
+                            let applied = enc.fps();
+                            return Ok((Box::new(enc), applied));
                         }
+                    } else {
+                        tracing::info!(
+                            codec = preferred.label(),
+                            error = %e,
+                            "Native NVENC unavailable on this device; 0ms fallback to Phase 3A MF"
+                        );
                     }
                 }
             }
+        } else if let Ok(enc) = crate::nvenc::NvencEncoder::new_on_dedicated_nvidia(opts) {
+            let applied = enc.fps();
+            tracing::info!(
+                encoder = %enc.name(),
+                codec = preferred.label(),
+                width,
+                height,
+                bitrate_kbps,
+                "Hybrid-GPU laptop: activated dedicated NVIDIA RTX NVENC (dGPU) for high-clarity low-QP encoding"
+            );
+            return Ok((Box::new(enc), applied));
         }
     }
 

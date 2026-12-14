@@ -26,7 +26,7 @@ const FRAME_EXPIRE: Duration = Duration::from_millis(120);
 const KEYFRAME_EXPIRE: Duration = Duration::from_millis(320);
 /// Small reorder grace window so Wi-Fi/5G UDP reordering between consecutive P-frames
 /// never triggers false frame drops or spurious IDR storms, while bounding tail-loss stalls.
-const REORDER_GRACE: Duration = Duration::from_millis(12);
+const REORDER_GRACE: Duration = Duration::from_millis(24);
 /// Maximum number of completed newer P-frames held behind a stalled P-frame before fast-fail.
 /// Max deferred P-frames held behind an in-flight older P-frame (14 frames covers ~230ms @ 60fps
 /// or ~100ms @ 144fps so brief WAN/Wi-Fi NACK rescues never flush into false 1-2 FPS IDR storms!).
@@ -227,6 +227,9 @@ pub struct FecOutput {
     pub completed: Vec<ReconstructedFrame>,
     pub dropped_frames: u32,
     pub fec_recovered_shards: u32,
+    /// Data shards that were reconstructed by parity AND still never arrived after the
+    /// UDP reorder verification window (distinguishes genuine packet loss from benign reordering!).
+    pub confirmed_lost_shards: u32,
     pub need_idr: bool,
     /// Phase 2.1: Time-budget gated selective shard NACK datagrams (`0x24`, 14 bytes each).
     pub nack_requests: Vec<NackShardsDatagram>,
@@ -261,10 +264,13 @@ pub struct FecDecoder {
     /// dependent P-frame is dropped until a complete IDR keyframe resets the reference chain.
     /// Eliminates H.264 macroblock garbling / green corruption ("画面乱码") on all 3 platforms!
     broken_chain: bool,
-    /// RTT-adaptive reorder grace window (12ms on LAN, up to 50ms on WAN/5G P2P).
+    /// RTT-adaptive reorder grace window (24ms on LAN, up to 65ms on WAN/5G P2P).
     reorder_grace: Duration,
     /// Live smoothed RTT in milliseconds (0.0 when unknown).
     rtt_ms: f64,
+    /// Recently parity-reconstructed frames waiting briefly to verify whether missing data
+    /// shards were genuinely lost or merely arrived 0.1-15ms out-of-order behind a parity shard.
+    verify_missing: BTreeMap<u32, (Instant, Vec<usize>)>,
 }
 
 impl Default for FecDecoder {
@@ -282,6 +288,7 @@ impl FecDecoder {
             broken_chain: false,
             reorder_grace: REORDER_GRACE,
             rtt_ms: 0.0,
+            verify_missing: BTreeMap::new(),
         }
     }
 
@@ -479,6 +486,17 @@ impl FecDecoder {
         if k == 0 || k + m > MAX_TOTAL_SHARDS || idx >= k + m || payload.is_empty() {
             return out;
         }
+        // Record late-arriving data shards for recently parity-completed frames so benign
+        // Wi-Fi/5G UDP reordering (parity arriving 0.1-15ms before data) is NEVER miscounted
+        // as transport packet loss!
+        if idx < k {
+            if let Some((_, missing)) = self.verify_missing.get_mut(&hdr.frame_id) {
+                missing.retain(|&m_idx| m_idx != idx);
+                if missing.is_empty() {
+                    self.verify_missing.remove(&hdr.frame_id);
+                }
+            }
+        }
         // Ignore frames we already delivered or superseded (u32 wrap-safe half-range comparison).
         if let Some(last) = self.last_completed_frame {
             let delta = hdr.frame_id.wrapping_sub(last);
@@ -546,22 +564,37 @@ impl FecDecoder {
         }
         if total_received >= k {
             let assembly = self.pending.remove(&hdr.frame_id).unwrap();
+            let missing_data: Vec<usize> = if assembly.data.len() < k {
+                (0..k).filter(|i| !assembly.data.contains_key(i)).collect()
+            } else {
+                Vec::new()
+            };
             if let Some((frame, recovered_shards)) = Self::finish(assembly, now) {
                 out.fec_recovered_shards += recovered_shards;
+                if !missing_data.is_empty() {
+                    while self.verify_missing.len() >= 64 {
+                        if let Some((&oldest_id, _)) = self.verify_missing.iter().next() {
+                            if let Some((_, rem)) = self.verify_missing.remove(&oldest_id) {
+                                out.confirmed_lost_shards += rem.len() as u32;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    self.verify_missing.insert(frame.frame_id, (now, missing_data));
+                }
 
                 if frame.keyframe {
-                    // A completed keyframe resets the decode chain cleanly: immediately evict all older pending/deferred frames.
+                    // A completed keyframe resets the decode chain cleanly: discard superseded older pending/deferred frames
+                    // without double-counting them as newly lost transport drops (prevents fake 15-40% loss spikes on IDR!).
                     let obsolete: Vec<u32> = self
                         .pending
                         .keys()
                         .copied()
                         .filter(|&id| id < frame.frame_id)
                         .collect();
-                    if !obsolete.is_empty() {
-                        out.dropped_frames += obsolete.len() as u32;
-                        for id in obsolete {
-                            self.pending.remove(&id);
-                        }
+                    for id in obsolete {
+                        self.pending.remove(&id);
                     }
                     self.deferred_p_frames.retain(|&id, _| id > frame.frame_id);
                     self.broken_chain = false;
@@ -625,6 +658,25 @@ impl FecDecoder {
     /// stuck behind a totally-lost missing frame_id gap), and emits tail-loss R9 gated NACKs.
     pub fn expire(&mut self, now: Instant) -> FecOutput {
         let mut out = FecOutput::default();
+        // Flush parity-recovered frames whose missing data shards still never arrived after the
+        // reorder verification window -> these are genuine confirmed packet drops!
+        let verify_win = Duration::from_millis((self.rtt_ms * 0.5).clamp(18.0, 60.0) as u64);
+        let ready_verify: Vec<u32> = self
+            .verify_missing
+            .iter()
+            .filter_map(|(&id, (done_at, _))| {
+                if now.saturating_duration_since(*done_at) >= verify_win {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for id in ready_verify {
+            if let Some((_, rem)) = self.verify_missing.remove(&id) {
+                out.confirmed_lost_shards += rem.len() as u32;
+            }
+        }
         let newest_deferred = self.deferred_p_frames.keys().next_back().copied();
         let grace = self.reorder_grace;
         let kf_expire = self.keyframe_expire_limit();
@@ -1070,10 +1122,10 @@ mod tests {
         // P#2 loses its remaining shards (only shard 0 arrives)
         dec.push_datagram(s_p2[0].clone(), t0 + Duration::from_millis(2));
 
-        // P#3 arrives completely AFTER REORDER_GRACE -> P#2 is evicted, chain breaks, P#3 MUST NOT be emitted!
+        // P#3 arrives completely AFTER REORDER_GRACE (24ms) -> P#2 is evicted, chain breaks, P#3 MUST NOT be emitted!
         let mut need_idr = false;
         for s in s_p3 {
-            let out = dec.push_datagram(s, t0 + Duration::from_millis(20));
+            let out = dec.push_datagram(s, t0 + Duration::from_millis(30));
             assert!(out.completed.is_empty(), "Corrupted dependent P#3 must be suppressed!");
             need_idr |= out.need_idr;
         }
@@ -1081,7 +1133,7 @@ mod tests {
 
         // P#4 also arrives -> must still be suppressed while broken_chain is active!
         for s in s_p4 {
-            let out = dec.push_datagram(s, t0 + Duration::from_millis(25));
+            let out = dec.push_datagram(s, t0 + Duration::from_millis(35));
             assert!(out.completed.is_empty(), "Corrupted dependent P#4 must be suppressed!");
             assert!(out.need_idr);
         }
@@ -1089,7 +1141,7 @@ mod tests {
         // Next IDR KF#5 arrives -> immediately clears broken_chain and emits cleanly!
         let mut recovered = Vec::new();
         for s in s_kf5 {
-            recovered.extend(dec.push_datagram(s, t0 + Duration::from_millis(35)).completed);
+            recovered.extend(dec.push_datagram(s, t0 + Duration::from_millis(45)).completed);
         }
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].frame_id, 5);
@@ -1113,8 +1165,8 @@ mod tests {
             let out = dec.push_datagram(s, t0 + Duration::from_millis(5));
             assert!(out.completed.is_empty());
         }
-        // Expire past REORDER_GRACE -> detects gap, drops deferred P#3, requests IDR!
-        let exp = dec.expire(t0 + Duration::from_millis(25));
+        // Expire past REORDER_GRACE (24ms) -> detects gap, drops deferred P#3, requests IDR!
+        let exp = dec.expire(t0 + Duration::from_millis(32));
         assert!(exp.completed.is_empty());
         assert!(exp.need_idr);
         assert!(exp.dropped_frames >= 1);
@@ -1301,5 +1353,45 @@ mod tests {
         assert_eq!(rescue.completed.len(), 2);
         assert_eq!(rescue.completed[0].data.as_ref(), p2.as_slice());
         assert_eq!(rescue.completed[1].data.as_ref(), p3.as_slice());
+    }
+
+    #[test]
+    fn reordered_parity_completes_zero_rtt_without_false_loss() {
+        let mut dec = FecDecoder::new();
+        dec.set_rtt_ms(2.0);
+        let t0 = Instant::now();
+        let payload = vec![0x5Au8; 6_000];
+        let shards = encode_frame(
+            &payload,
+            FrameMeta { codec: 1, display_index: 0, frame_id: 1, rtp_ts_90k: 90, keyframe: true, new_frame: true },
+            0.20,
+        ).unwrap();
+        // Shards 0..k-1 are data, k.. are parity. Deliver 0..k-2 + first parity shard BEFORE last data shard!
+        let k = 6usize;
+        for i in 0..(k - 1) {
+            let _ = dec.push_datagram(shards[i].clone(), t0);
+        }
+        let done = dec.push_datagram(shards[k].clone(), t0 + Duration::from_millis(1));
+        assert_eq!(done.completed.len(), 1, "must still reconstruct in 0-RTT via parity");
+        assert_eq!(done.fec_recovered_shards, 1);
+        assert_eq!(done.confirmed_lost_shards, 0);
+        // Late data shard k-1 arrives 2ms later (benign Wi-Fi reordering, NOT packet loss!)
+        let _ = dec.push_datagram(shards[k - 1].clone(), t0 + Duration::from_millis(3));
+        let exp = dec.expire(t0 + Duration::from_millis(40));
+        assert_eq!(exp.confirmed_lost_shards, 0, "reordered shard must NOT be reported as packet loss");
+
+        // Frame #2: shard k-1 is genuinely lost (never arrives) -> MUST report confirmed_lost_shards == 1
+        let shards2 = encode_frame(
+            &payload,
+            FrameMeta { codec: 1, display_index: 0, frame_id: 2, rtp_ts_90k: 180, keyframe: false, new_frame: true },
+            0.20,
+        ).unwrap();
+        for i in 0..(k - 1) {
+            let _ = dec.push_datagram(shards2[i].clone(), t0 + Duration::from_millis(50));
+        }
+        let done2 = dec.push_datagram(shards2[k].clone(), t0 + Duration::from_millis(51));
+        assert_eq!(done2.completed.len(), 1);
+        let exp2 = dec.expire(t0 + Duration::from_millis(90));
+        assert_eq!(exp2.confirmed_lost_shards, 1, "genuinely lost shard must be confirmed after verify window");
     }
 }

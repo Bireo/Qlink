@@ -952,8 +952,13 @@ fun LightFileTransferModal(
             }
             inProgress.remove("上传中：$safeName")
             res.onSuccess { bytes ->
-                sent.add(0, "$safeName (${(bytes / 1024).coerceAtLeast(1)} KB)")
-                statusBanner = "上传成功：$safeName"
+                if (bytes == -2L) {
+                    statusBanner = "已暂停上传：$safeName（再次上传自动断点续传）"
+                } else {
+                    sent.add(0, "$safeName (${RemoteSessionController.formatTrafficBytes(bytes)})")
+                    statusBanner = "上传成功：$safeName"
+                    controller.activeFileTransfer = null
+                }
             }.onFailure {
                 statusBanner = "上传失败：${it.message}"
             }
@@ -992,6 +997,75 @@ fun LightFileTransferModal(
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.align(Alignment.Center),
                 )
+            }
+
+            // Live real-time progress bar (refreshes ~12Hz directly from Rust FFI file_progress events!)
+            controller.activeFileTransfer?.takeIf { it.state == "running" }?.let { prog ->
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color.White,
+                    shadowElevation = 2.dp,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "${if (prog.direction == "upload") "上传中" else "下载中"} · ${prog.name}",
+                                color = RemoteColors.LightTextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Surface(
+                                onClick = { controller.nativeClient.pauseFileTransfer() },
+                                shape = CircleShape,
+                                color = Color(0xFFFF9500),
+                            ) {
+                                Text(
+                                    "暂停",
+                                    color = Color.White,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                        LinearProgressIndicator(
+                            progress = { prog.fraction },
+                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
+                            color = RemoteColors.PrimaryBlue,
+                            trackColor = Color(0x18007AFF),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            val pct = (prog.fraction * 100f).toInt().coerceIn(0, 100)
+                            Text(
+                                text = "$pct% · ${RemoteSessionController.formatTrafficBytes(prog.doneBytes)} / ${if (prog.totalBytes > 0L) RemoteSessionController.formatTrafficBytes(prog.totalBytes) else "..."}",
+                                color = RemoteColors.LightTextSecondary,
+                                fontSize = 11.5.sp,
+                            )
+                            if (prog.speedBps > 0L) {
+                                Text(
+                                    text = "${RemoteSessionController.formatTrafficBytes(prog.speedBps)}/s",
+                                    color = RemoteColors.PrimaryBlue,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             if (!showRemoteBrowser) {
@@ -1096,17 +1170,28 @@ fun LightFileTransferModal(
                                         } else {
                                             scope.launch {
                                                 inProgress.add("下载中：$name")
-                                                val local = File(context.getExternalFilesDir(null) ?: context.cacheDir, name)
+                                                val partials = File(context.cacheDir, "qlink_partials").apply { mkdirs() }
+                                                val safeName = name.substringAfterLast('/').substringAfterLast('\\').ifBlank { "download.bin" }
+                                                val partFile = File(partials, "$safeName.qlinkpart")
+                                                val fallbackDir = File(context.getExternalFilesDir(null) ?: context.filesDir, "QlinkDownloads").apply { mkdirs() }
                                                 val res = withContext(Dispatchers.IO) {
-                                                    controller.nativeClient.fileDownload(hubWsUrl, targetId, nextPath, local.absolutePath, forceRelay)
+                                                    controller.nativeClient.fileDownload(hubWsUrl, targetId, nextPath, partFile.absolutePath, forceRelay)
                                                 }
                                                 inProgress.remove("下载中：$name")
                                                 res.onSuccess { b ->
-                                                    received.add(0, "$name (${b / 1024} KB)")
-                                                    statusBanner = "已下载至 ${local.name}"
-                                                    showRemoteBrowser = false
+                                                    if (b == -2L) {
+                                                        statusBanner = "已暂停下载：$name（再次点击自动断点续传）"
+                                                    } else {
+                                                        withContext(Dispatchers.IO) {
+                                                            io.qlink.viewer.publishFileToPublicDownloads(context, partFile, safeName, fallbackDir)
+                                                        }
+                                                        controller.activeFileTransfer = null
+                                                        received.add(0, "$name (${RemoteSessionController.formatTrafficBytes(b)})")
+                                                        statusBanner = "已保存到 Download/Qlink/$safeName"
+                                                        showRemoteBrowser = false
+                                                    }
                                                 }.onFailure {
-                                                    statusBanner = "下载失败：${it.message}"
+                                                    statusBanner = "下载失败（已保留断点）：${it.message}"
                                                 }
                                             }
                                         }

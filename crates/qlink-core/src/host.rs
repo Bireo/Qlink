@@ -385,23 +385,21 @@ impl HostVideoSender {
         // home-router / 5G uplink buffers into a 1000ms+ startup latency spike!
         let is_relay = route == RouteKind::RelayBackup;
         let startup_pacing = route != RouteKind::LanDirect && elapsed_ms < 800;
-        // Fast zero-sleep path (M4 + Burst-4 Bypass):
-        // - LAN direct up to 36 shards (~45 KiB); larger 2K/4K LAN IDRs use 1.5-4.0ms light pacer
-        //   dispersion to eliminate Wi-Fi / consumer-switch microburst tail drops!
-        // - Verified low-RTT (<25ms) wired/nearby P2P small P-frames (<= 16 shards).
-        // - Any non-relay P2P tiny P-frame (<= 4 shards, ~4-5 KiB) bypasses MicroPacer sleep when
-        //   the queue is empty, shaving 4-10ms of thread-wakeup & pacing jitter off normal frames!
+        // Fast zero-sleep path (M4):
+        // - LAN direct only up to `LAN_DIRECT_BURST_SHARDS` (16 shards, ~21 KiB); larger 2K/3K/4K
+        //   frames & IDRs always pass through MicroPacer (1.2-3.5ms) so Wi-Fi AP & mobile UDP
+        //   buffers never overflow into tail-shard drops!
+        // - Non-relay P2P tiny P-frames (<= 6 shards, ~7 KiB) bypass sleep when RTT < 40ms.
         let low_rtt_direct = self.pacer.is_queue_empty()
             && ((route == RouteKind::LanDirect
                 && count <= qlink_media::pacer::LAN_DIRECT_BURST_SHARDS)
                 || (!is_relay
                     && !startup_pacing
                     && !meta.keyframe
-                    && ((count <= 6 && rtt_ms > 0.0 && rtt_ms < 50.0)
-                        || (!self.hotspot_link
-                            && count <= 24
-                            && rtt_ms > 0.0
-                            && rtt_ms < 35.0))));
+                    && !self.hotspot_link
+                    && count <= 4
+                    && rtt_ms > 0.0
+                    && rtt_ms < 40.0));
         let raw_wire_kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
         let wire_kbps = if startup_pacing {
             let progress = (elapsed_ms as f32 / 800.0).clamp(0.0, 1.0);
@@ -430,11 +428,17 @@ impl HostVideoSender {
             }
         } else {
             // Cross-network P2P / large LAN IDR (>36 shards) / Hotspot / Relay: MicroPacer dispersion.
+            // Include active FEC parity + light burst headroom so FEC shards never artificially
+            // starve MicroPacer below the target video bitrate on LAN 4K60 or 5G P2P!
+            let fec_mult = 1.0 + f64::from(ratio.clamp(0.0, 0.50));
+            let route_headroom = if route == RouteKind::LanDirect { 1.15 } else { 1.05 };
+            let paced_wire_kbps = ((f64::from(wire_kbps) * fec_mult * route_headroom).round() as u32)
+                .clamp(wire_kbps, 150_000);
             if self.pacer.enqueue_frame_routed_checked(
                 meta.frame_id,
                 meta.keyframe,
                 shards,
-                wire_kbps,
+                paced_wire_kbps,
                 rtt_ms,
                 route == RouteKind::LanDirect,
                 is_relay,
@@ -1352,9 +1356,14 @@ async fn accept_peer_session(
             RaceDone(WonPath),
         }
         let outcome = {
-            // Mirror Viewer's Relay-Assisted P2P mode symmetrically so BOTH ends launch
-            // 0ms port prediction + 60ms Birthday-Attack multi-socket punching in lockstep!
-            let effective_grace = if req.relay_assist && !req.force_relay {
+            // Mirror Viewer's Relay-Assisted P2P & `assist_only` policy symmetrically so BOTH ends
+            // launch 0ms port prediction + 60ms Birthday-Attack multi-socket punching in lockstep
+            // and Host NEVER splits into dead `RelayBackup` when Hub disabled pure relay!
+            let host_allow_pure_relay = !relay_grant.as_ref().is_some_and(|g| g.assist_only);
+            let host_p2p_assist = (req.relay_assist || !host_allow_pure_relay) && !req.force_relay;
+            let effective_grace = if !host_allow_pure_relay && !req.force_relay {
+                p2p_grace.max(Duration::from_millis(6500))
+            } else if req.relay_assist && !req.force_relay {
                 p2p_grace.max(Duration::from_millis(4500))
             } else {
                 p2p_grace
@@ -1368,8 +1377,8 @@ async fn accept_peer_session(
                 None,
                 relay_grant.as_ref(),
                 req.force_relay,
-                req.relay_assist && !req.force_relay,
-                true,
+                host_p2p_assist,
+                host_allow_pure_relay,
                 effective_grace,
                 local_nat_hint,
             );
@@ -1601,10 +1610,12 @@ async fn accept_peer_session(
             let timeout = if is_lan_probe { Duration::from_millis(120) } else { Duration::from_millis(250) };
             let res = qlink_net::pmtu::probe_lan_pmtu(peer_ip_port, timeout).await;
             if res.df_verified {
+                // Keep safe MTU margin: <=1320B on verified LAN (avoids Wi-Fi/PPPoE edge drops)
+                // and <=1180B on WAN/5G/IPv6 P2P (avoids 1280B IPv6 / 5G GTP-U / NAT64 blackholes).
                 let safe_payload = if is_lan_probe {
-                    res.max_shard_payload
+                    res.max_shard_payload.min(1320)
                 } else {
-                    res.max_shard_payload.min(1340)
+                    res.max_shard_payload.min(1180)
                 };
                 mtu_slot.store(safe_payload, AtomicOrdering::Relaxed);
                 tracing::info!(
@@ -2039,6 +2050,13 @@ async fn accept_peer_session(
         "Host accepted E2EE QUIC peer"
     );
 
+    let init_fec_ratio = if won.route.is_lan() {
+        0.0
+    } else if cellular_link {
+        0.10
+    } else {
+        0.06
+    };
     let peer = HostPeer {
         session_id: req.session_id,
         viewer_device_id: req.viewer_device_id,
@@ -2059,7 +2077,7 @@ async fn accept_peer_session(
         discrete_seq,
         audio_stream_tx: Arc::new(Mutex::new(None)),
         governor,
-        fec_ratio: Arc::new(Mutex::new(if cellular_link { 0.10 } else { 0.08 })),
+        fec_ratio: Arc::new(Mutex::new(init_fec_ratio)),
         idr_requested,
         pacing_bitrate_kbps: Arc::new(AtomicU32::new(if cellular_link { 4_000 } else { 16_000 })),
         pacing_fps: Arc::new(AtomicU32::new(if cellular_link { 30 } else { 60 })),
@@ -2264,13 +2282,13 @@ async fn accept_direct_lan_connection(
             tracing::warn!(error = %e, max_dgram = ?pacer_conn.max_datagram_size(), "Direct LAN MicroPacer send_datagram failed");
         }
     })));
-    // Negotiated initial MTU from QUIC connection (`1472` -> `~1394..1410B` even shard payload with 12B QUIC PN margin!)
+    // Keep safe initial LAN shard payload <=1320B (leaves >=120B headroom for Wi-Fi/QUIC/PPPoE).
     let initial_payload = conn
         .max_datagram_size()
         .map(|m| {
             let avail = m.saturating_sub(40) & !1;
-            if avail >= 1360 {
-                avail.min(qlink_net::pmtu::PMTU_VERIFIED_SHARD_PAYLOAD)
+            if avail >= 1200 {
+                avail.min(1320)
             } else {
                 MAX_SHARD_PAYLOAD
             }
@@ -2447,7 +2465,7 @@ async fn accept_direct_lan_connection(
         discrete_seq,
         audio_stream_tx: Arc::new(Mutex::new(None)),
         governor: Arc::new(Mutex::new(governor)),
-        fec_ratio: Arc::new(Mutex::new(0.08)),
+        fec_ratio: Arc::new(Mutex::new(0.0)),
         idr_requested,
         pacing_bitrate_kbps: Arc::new(AtomicU32::new(32_000)),
         pacing_fps: Arc::new(AtomicU32::new(60)),

@@ -546,22 +546,6 @@ private fun QualitySubPage(
             modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            RemoteSectionTitle("场景意图")
-            RemoteSegmentedBar(
-                options = listOf("智能" to null, "办公锐利" to null, "电竞极速" to null, "省电" to null),
-                selectedIndex = controller.qualityIntentMode.coerceIn(0, 3),
-                onSelect = {
-                    controller.qualityIntentMode = it
-                    when (it) {
-                        1 -> {} // 办公锐利: keep user's chosen FPS (including 90/144fps) with crisp 100% pixels
-                        2 -> if (controller.targetFps < 90) controller.targetFps = 90
-                        3 -> controller.targetFps = 30
-                        else -> if (controller.targetFps < 60) controller.targetFps = 60
-                    }
-                    controller.pushQualityToHost()
-                },
-            )
-
             RemoteSectionTitle("帧率与画面")
             RemoteSegmentedBar(
                 options = fpsOptions.map { "${it}帧" to null },
@@ -608,7 +592,7 @@ private fun QualitySubPage(
             }
 
             Text(
-                text = "使用流量时，预估消耗：${controller.estimatedMbPerMin} MB/分钟",
+                text = "使用流量时，预估消耗：${controller.formattedEstimatedUsage}",
                 color = RemoteColors.TextSecondary,
                 fontSize = 12.sp,
                 modifier = Modifier.padding(start = 4.dp),
@@ -683,97 +667,21 @@ private fun ScreenSubPage(
                             if (sel) Box(Modifier.size(5.dp).clip(CircleShape).background(Color.White))
                         }
                         Spacer(Modifier.width(10.dp))
-                        Text(disp.friendlyName, color = Color.White, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
-                        if (disp.isVirtual) {
-                            Spacer(Modifier.width(6.dp))
-                            Text("虚拟超级屏", color = RemoteColors.PrimaryBlue, fontSize = 11.sp)
-                        }
+                        Text(disp.friendlyName, color = Color.White, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                        Text(
+                            "${disp.width}×${disp.height} · ${if (disp.refreshHz > 0) disp.refreshHz else 60}Hz",
+                            color = Color(0x99FFFFFF),
+                            fontSize = 11.5.sp,
+                        )
                     }
                     RemoteRowDivider()
                 }
                 // Encoding scale FIRST (recommended): adapts stream size without touching Host physical resolution/Hz
-                RemoteNavRow("编码缩放", valueText = if (controller.selectedScalePct == 100) "推荐 100% · 保高刷" else "${controller.selectedScalePct}% · 不改物理屏") {
+                RemoteNavRow("编码缩放", valueText = if (controller.selectedScalePct == 100) "100% 原生" else "${controller.selectedScalePct}%") {
                     onPush(DrawerRoute.SCREEN_SCALE)
                 }
                 RemoteRowDivider()
                 RemoteNavRow("物理分辨率", valueText = curResText) { onPush(DrawerRoute.SCREEN_RESOLUTION) }
-            }
-
-            val ctx = androidx.compose.ui.platform.LocalContext.current
-            val dm = ctx.resources.displayMetrics
-            val devLong = maxOf(dm.widthPixels, dm.heightPixels)
-            val devShort = minOf(dm.widthPixels, dm.heightPixels)
-            val hostPhysHz = controller.hostPhysicalRefreshHz()
-            val vddHzText = if (controller.vddRefreshHz <= 0) "继承主机 ${hostPhysHz}Hz" else "${controller.vddRefreshHz}Hz"
-            val vddLabel = when {
-                controller.vddStatus == "active" && controller.vddSoloActive -> "虚拟超级屏 · 独占熄屏中"
-                controller.vddStatus == "active" -> "虚拟超级屏 · 运行中"
-                controller.vddStatus == "ready" -> "虚拟超级屏 · 驱动就绪"
-                else -> "虚拟超级屏 · 需安装驱动"
-            }
-            RemoteSectionTitle(vddLabel)
-            RemoteCardGroup {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)) {
-                    Text("超级屏刷新率（默认继承被控电脑高刷）", color = Color(0xCCFFFFFF), fontSize = 12.sp)
-                    Spacer(Modifier.height(6.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
-                        listOf(0 to "跟随电脑", 60 to "60", 120 to "120", 144 to "144", 165 to "165", 240 to "240").forEach { (hz, lbl) ->
-                            val sel = controller.vddRefreshHz == hz
-                            Box(
-                                modifier = Modifier
-                                    .weight(if (hz == 0) 1.55f else 1f)
-                                    .height(30.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (sel) RemoteColors.PrimaryBlue else Color(0xFF282B33))
-                                    .clickable {
-                                        controller.vddRefreshHz = hz
-                                        controller.persist()
-                                    },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(lbl, color = Color.White, fontSize = 11.5.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal)
-                            }
-                        }
-                    }
-                }
-                RemoteRowDivider()
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { controller.createVirtualDisplay(devLong, devShort, controller.vddRefreshHz, solo = false) }
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("开启扩展虚拟超级屏", color = Color.White, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
-                        Text("按本机分辨率 (${devLong}×${devShort} · $vddHzText) 1:1 扩展无黑边", color = Color(0x99FFFFFF), fontSize = 11.5.sp)
-                    }
-                }
-                RemoteRowDivider()
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { controller.createVirtualDisplay(devLong, devShort, controller.vddRefreshHz, solo = true) }
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("独占虚拟屏（硬件熄屏防窥）", color = if (controller.vddSoloActive) RemoteColors.PrimaryBlue else Color.White, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
-                        Text("断开远端实体显示器输出，断连/崩溃自动恢复", color = Color(0x99FFFFFF), fontSize = 11.5.sp)
-                    }
-                }
-                if (controller.vddStatus == "active" || controller.displays.any { it.isVirtual }) {
-                    RemoteRowDivider()
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { controller.destroyVirtualDisplays() }
-                            .padding(horizontal = 14.dp, vertical = 11.dp),
-                        horizontalArrangement = Arrangement.Center,
-                    ) {
-                        Text("关闭虚拟超级屏 / 恢复实体屏", color = Color(0xFFFF6B6B), fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
-                    }
-                }
             }
 
             RemoteCardGroup {
@@ -806,16 +714,11 @@ private fun ScreenSubPage(
 
 @Composable
 private fun ScreenResolutionSubPage(controller: RemoteSessionController, onBack: () -> Unit) {
-    val cfg = LocalConfiguration.current
-    val phoneW = (cfg.screenWidthDp * cfg.densityDpi / 160).coerceAtLeast(1080)
-    val phoneH = (cfg.screenHeightDp * cfg.densityDpi / 160).coerceAtLeast(1920)
-    val landW = maxOf(phoneW, phoneH)
-    val landH = minOf(phoneW, phoneH)
-
     val activeDisp = controller.displays.firstOrNull { it.index == controller.activeDisplayIndex } ?: controller.displays.firstOrNull()
     val hostNativeW = activeDisp?.nativeWidth?.takeIf { it > 0 } ?: activeDisp?.width ?: 1920
     val hostNativeH = activeDisp?.nativeHeight?.takeIf { it > 0 } ?: activeDisp?.height ?: 1080
     val curSpec = activeDisp?.let { "${it.width}x${it.height}" } ?: controller.selectedResolution
+    val nativeSpec = "${hostNativeW}x${hostNativeH}"
     val hostModes = if (activeDisp != null && activeDisp.supportedModes.isNotEmpty()) {
         activeDisp.supportedModes.mapNotNull { m ->
             val p = m.split("x")
@@ -827,34 +730,52 @@ private fun ScreenResolutionSubPage(controller: RemoteSessionController, onBack:
         }
     } else {
         listOf(
-            Triple("2560x1600", "2560 × 1600", 2560 to 1600),
-            Triple("2560x1440", "2560 × 1440", 2560 to 1440),
-            Triple("1920x1200", "1920 × 1200", 1920 to 1200),
             Triple("1920x1080", "1920 × 1080", 1920 to 1080),
             Triple("1680x1050", "1680 × 1050", 1680 to 1050),
             Triple("1600x900", "1600 × 900", 1600 to 900),
             Triple("1280x720", "1280 × 720", 1280 to 720),
         )
     }
-    val options = listOf(
-        Triple("FOLLOW_HOST", "恢复被控端原生 ($hostNativeW × $hostNativeH)", hostNativeW to hostNativeH),
-        Triple("FOLLOW_DEVICE", "适配手机屏幕比例 ($landW × $landH)", landW to landH),
-    ) + hostModes
 
     Column(modifier = Modifier.fillMaxSize()) {
-        RemoteDrawerHeader("分辨率", onBack)
-        Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp)) {
+        RemoteDrawerHeader("物理分辨率", onBack)
+        Column(
+            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             RemoteCardGroup {
-                options.forEachIndexed { idx, (key, label, wh) ->
-                    val sel = (key == "FOLLOW_HOST" && curSpec == "${hostNativeW}x${hostNativeH}" && controller.selectedResolution == "FOLLOW_HOST") ||
-                        (key != "FOLLOW_HOST" && (curSpec == key || controller.selectedResolution == key))
+                val isNative = curSpec == nativeSpec
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(if (isNative) RemoteColors.PrimaryBlue else Color.Transparent)
+                        .clickable {
+                            controller.applyResolution("FOLLOW_HOST", hostNativeW, hostNativeH)
+                            controller.inlineToast = "正在恢复原生分辨率 ${hostNativeW}×${hostNativeH}"
+                            onBack()
+                        }
+                        .padding(horizontal = 14.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("恢复被控端原生", color = Color.White, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                    Text("${hostNativeW}×${hostNativeH}", color = if (isNative) Color.White else Color(0x99FFFFFF), fontSize = 12.5.sp)
+                    if (isNative) {
+                        Spacer(Modifier.width(6.dp))
+                        Icon(Icons.Rounded.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+            RemoteSectionTitle("主机当前屏支持的模式")
+            RemoteCardGroup {
+                hostModes.forEachIndexed { idx, (key, label, wh) ->
+                    val sel = curSpec == key
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(if (sel) RemoteColors.PrimaryBlue else Color.Transparent)
                             .clickable {
                                 controller.applyResolution(key, wh.first, wh.second)
-                                controller.inlineToast = if (key == "FOLLOW_HOST") "已恢复原生分辨率 ${wh.first}×${wh.second}" else "已切换分辨率至 ${wh.first}×${wh.second}"
+                                controller.inlineToast = "正在切换分辨率至 ${wh.first}×${wh.second}"
                                 onBack()
                             }
                             .padding(horizontal = 14.dp, vertical = 13.dp),
@@ -863,7 +784,7 @@ private fun ScreenResolutionSubPage(controller: RemoteSessionController, onBack:
                         Text(label, color = Color.White, fontSize = 14.sp, modifier = Modifier.weight(1f))
                         if (sel) Icon(Icons.Rounded.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                     }
-                    if (idx < options.lastIndex) RemoteRowDivider()
+                    if (idx < hostModes.lastIndex) RemoteRowDivider()
                 }
             }
         }

@@ -5,6 +5,7 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.os.SystemClock
+import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
@@ -69,7 +70,8 @@ class H264SurfaceDecoder(
 
     private val queueLock = Object()
     private val codecFlushLock = Object()
-    private val pendingQueue = KeyframeQueue<QueuedFrame>(6)
+    // 12-frame queue absorbs 90/120fps wireless bursts without falsely dropping P-frames into IDR storms.
+    private val pendingQueue = KeyframeQueue<QueuedFrame>(12)
     private val running = AtomicBoolean(false)
     private val surfaceReleased = AtomicBoolean(false)
     private var workerThread: Thread? = null
@@ -202,8 +204,12 @@ class H264SurfaceDecoder(
                 val w = width.coerceIn(320, 4096)
                 val h = height.coerceIn(240, 4096)
                 val format = MediaFormat.createVideoFormat(mime, w, h)
-                val maxInput = maxOf(w * h, minInputBytes * 2, 2 * 1024 * 1024)
+                val maxInput = maxOf(w * h, minInputBytes * 2, 4 * 1024 * 1024)
                 format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxInput)
+                // Declare adaptive 4K max bounds so Qualcomm/MediaTek decoders handle dynamic 1080p->2K->3K->4K
+                // resolution switches without stalling or black-screening!
+                format.setInteger(MediaFormat.KEY_MAX_WIDTH, maxOf(w, 3840))
+                format.setInteger(MediaFormat.KEY_MAX_HEIGHT, maxOf(h, 2160))
                 if (isHevc) {
                     // Android MediaCodec HEVC spec requires combined VPS+SPS+PPS in single "csd-0"
                     if (vpsRaw != null && spsRaw != null && ppsRaw != null) {
@@ -245,8 +251,10 @@ class H264SurfaceDecoder(
                 candidate = mc
                 mc.configure(format, surface, null, 0)
                 mc.start()
+                Log.i("QlinkDecoder", "Started decoder mime=$mime profile=$profile ${w}x${h}")
                 return mc to profile
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.w("QlinkDecoder", "Decoder profile=$profile mime=$mime failed: ${e.message}")
                 candidate?.let { runCatching { it.release() } }
             }
         }
@@ -358,9 +366,18 @@ class H264SurfaceDecoder(
             val activeNow = synchronized(queueLock) { codec === mc }
             if (!activeNow) break
 
+            // Never hold `codecFlushLock` across a long blocking dequeue (previously 4ms starved flush/input at 120fps!).
             val firstIdx = synchronized(codecFlushLock) {
                 if (!running.get() || Thread.currentThread().isInterrupted) return
-                runCatching { mc.dequeueOutputBuffer(info, 4_000) }.getOrDefault(-1)
+                runCatching { mc.dequeueOutputBuffer(info, 0) }.getOrDefault(-1)
+            }
+            if (firstIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                try {
+                    Thread.sleep(1)
+                } catch (_: InterruptedException) {
+                    return
+                }
+                continue
             }
             if (firstIdx >= 0) {
                 // Drain any additional ready outputs and render ONLY the newest decoded frame immediately!
@@ -409,6 +426,7 @@ class H264SurfaceDecoder(
                 midSessionStallCount = 0
                 if (!notifiedFirstFrame) {
                     notifiedFirstFrame = true
+                    Log.i("QlinkDecoder", "First video frame rendered (${configuredWidth}x${configuredHeight}, codec=$activeCodecType, profile=$codecProfile)")
                     onFirstFrameRendered?.invoke()
                 }
             } else if (firstIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {

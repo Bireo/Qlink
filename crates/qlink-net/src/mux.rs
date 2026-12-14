@@ -351,8 +351,7 @@ impl MuxHandle {
         }
         let new_addr = new_socket.local_addr()?;
         let sock_ref = socket2::SockRef::from(&*new_socket);
-        let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
-        let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
+        set_udp_sockref_buffers_best_effort(&sock_ref, 4 * 1024 * 1024);
         *self.relay_slot.write().unwrap() = SocketSlot {
             sock: new_socket,
             local_addr: new_addr,
@@ -366,8 +365,7 @@ impl MuxHandle {
     pub fn promote_direct_socket(&self, new_socket: Arc<UdpSocket>) -> io::Result<SocketAddr> {
         let new_addr = new_socket.local_addr()?;
         let sock_ref = socket2::SockRef::from(&*new_socket);
-        let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
-        let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
+        set_udp_sockref_buffers_best_effort(&sock_ref, 4 * 1024 * 1024);
         *self.direct_slot.write().unwrap() = Some(SocketSlot {
             sock: new_socket,
             local_addr: new_addr,
@@ -725,13 +723,55 @@ fn apply_low_latency_dscp(sock: &socket2::Socket, is_v6: bool) {
     let _ = is_v6;
 }
 
+/// Darwin/iOS rejects `SO_RCVBUF`/`SO_SNDBUF` above `kern.ipc.maxsockbuf` with ENOBUFS instead
+/// of clamping (leaving sockets stuck at ~42-196 KiB and dropping 30+ Mbps LAN bursts). Step down
+/// cleanly until the OS accepts the largest buffer it allows.
+fn set_udp_buffers_best_effort(sock: &socket2::Socket, target_bytes: usize) {
+    let steps = [
+        target_bytes,
+        4 * 1024 * 1024,
+        2 * 1024 * 1024,
+        1024 * 1024,
+        512 * 1024,
+    ];
+    for sz in steps {
+        if sz <= target_bytes && sock.set_recv_buffer_size(sz).is_ok() {
+            break;
+        }
+    }
+    for sz in steps {
+        if sz <= target_bytes && sock.set_send_buffer_size(sz).is_ok() {
+            break;
+        }
+    }
+}
+
+fn set_udp_sockref_buffers_best_effort(sock: &socket2::SockRef<'_>, target_bytes: usize) {
+    let steps = [
+        target_bytes,
+        4 * 1024 * 1024,
+        2 * 1024 * 1024,
+        1024 * 1024,
+        512 * 1024,
+    ];
+    for sz in steps {
+        if sz <= target_bytes && sock.set_recv_buffer_size(sz).is_ok() {
+            break;
+        }
+    }
+    for sz in steps {
+        if sz <= target_bytes && sock.set_send_buffer_size(sz).is_ok() {
+            break;
+        }
+    }
+}
+
 fn bind_dual_stack_std(port: u16, buf_bytes: usize) -> io::Result<std::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     // Try dual-stack IPv6 first so one single UDP port speaks BOTH IPv4 and Public IPv6!
     if let Ok(sock) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
         if sock.set_only_v6(false).is_ok() {
-            let _ = sock.set_recv_buffer_size(buf_bytes);
-            let _ = sock.set_send_buffer_size(buf_bytes);
+            set_udp_buffers_best_effort(&sock, buf_bytes);
             apply_low_latency_dscp(&sock, true);
             let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
             if sock.bind(&addr.into()).is_ok() {
@@ -741,8 +781,7 @@ fn bind_dual_stack_std(port: u16, buf_bytes: usize) -> io::Result<std::net::UdpS
     }
     // Fallback to IPv4-only if OS disabled IPv6 stack.
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    let _ = sock.set_recv_buffer_size(buf_bytes);
-    let _ = sock.set_send_buffer_size(buf_bytes);
+    set_udp_buffers_best_effort(&sock, buf_bytes);
     apply_low_latency_dscp(&sock, false);
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
     sock.bind(&addr.into())?;

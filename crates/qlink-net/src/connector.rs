@@ -1452,13 +1452,18 @@ pub async fn race_free_first_with_trickle(
                 .ok()
                 .is_some_and(|sa| matches!(sa.ip(), IpAddr::V4(v4) if nic::is_phone_hotspot_v4(v4)))
     });
-    let hotspot_link = local_hotspot || remote_hotspot;
     let local_no_v6 = !nic::local_has_public_v6();
+    // Compute hotspot status per actual winning path so a USB-tethered iPhone (`172.20.10.x`)
+    // plugged into a broadband PC NEVER falsely chokes global IPv6 Direct or Wi-Fi LAN to 3.5 Mbps!
+    let path_hotspot = |route: RouteKind, peer_addr: SocketAddr| -> bool {
+        classify_path_hotspot(route, peer_addr, local_hotspot, remote_hotspot, local_no_v6)
+    };
 
     if !force_relay {
         // Pre-warm Hub UDP relay registration (QAD `0x05` + `0x06` BGP Assist readiness) even if
-        // `assist_only = true`, because 17-byte registration is free and wakes observed-address QAD.
-        if relay_assist {
+        // `assist_only = true` or `!allow_pure_relay`, because 17-byte registration is free and
+        // wakes observed-address QAD for Symmetric NAT / 5G CGNAT fast punching.
+        if relay_assist || !allow_pure_relay {
             if let Some(grant) = relay_grant {
                 if let (Some(server_addr), Ok(token)) = (
                     resolve_relay_addr(&grant.relay_udp_addr).await,
@@ -1911,7 +1916,7 @@ pub async fn race_free_first_with_trickle(
                                 route,
                                 peer_addr: pkt.from,
                                 rtt_ms,
-                                hotspot_link,
+                                hotspot_link: path_hotspot(route, pkt.from),
                             };
                             // Immediate win for LAN or fast <=35ms direct P2P (0ms extra handshake delay).
                             // If first PONG is a slower cross-carrier detour (e.g. 80ms IPv6), hold 90ms
@@ -2001,7 +2006,7 @@ pub async fn race_free_first_with_trickle(
                                         route: RouteKind::Ipv4P2p,
                                         peer_addr: aux_pkt.from,
                                         rtt_ms,
-                                        hotspot_link,
+                                        hotspot_link: path_hotspot(RouteKind::Ipv4P2p, aux_pkt.from),
                                     });
                                 }
                             }
@@ -2024,8 +2029,8 @@ pub async fn race_free_first_with_trickle(
         }
     }
 
-    if !allow_pure_relay {
-        return Err(anyhow!("中转服务维护中，直连建立失败，请检查网络或开启中转辅助"));
+    if !allow_pure_relay || relay_grant.is_some_and(|g| g.assist_only) {
+        return Err(anyhow!("直连建立失败，请检查双方网络后重试"));
     }
 
     // Tier 3A (CF-First cost optimization): when Aliyun Hub signed an independent CF WS Relay URL
@@ -2041,7 +2046,7 @@ pub async fn race_free_first_with_trickle(
             route: RouteKind::RelayBackup,
             peer_addr: RELAY_VIRTUAL_PEER_V4,
             rtt_ms: 0.0,
-            hotspot_link,
+            hotspot_link: path_hotspot(RouteKind::RelayBackup, RELAY_VIRTUAL_PEER_V4),
         });
     }
 
@@ -2075,7 +2080,7 @@ pub async fn race_free_first_with_trickle(
                     route: RouteKind::RelayBackup,
                     peer_addr: RELAY_VIRTUAL_PEER_V4,
                     rtt_ms: 0.0,
-                    hotspot_link,
+                    hotspot_link: path_hotspot(RouteKind::RelayBackup, RELAY_VIRTUAL_PEER_V4),
                 });
             }
             (None, _) => {
@@ -2105,11 +2110,29 @@ pub async fn race_free_first_with_trickle(
             route: RouteKind::RelayBackup,
             peer_addr: RELAY_VIRTUAL_PEER_V4,
             rtt_ms: 0.0,
-            hotspot_link,
+            hotspot_link: path_hotspot(RouteKind::RelayBackup, RELAY_VIRTUAL_PEER_V4),
         });
     }
 
     Err(anyhow!("直连与中转通道均不可用，请检查网络后重试"))
+}
+
+fn classify_path_hotspot(
+    route: RouteKind,
+    peer_addr: SocketAddr,
+    local_hotspot: bool,
+    remote_hotspot: bool,
+    local_no_v6: bool,
+) -> bool {
+    match route {
+        RouteKind::Ipv6Direct => false,
+        RouteKind::LanDirect => {
+            matches!(peer_addr.ip(), IpAddr::V4(v4) if nic::is_phone_hotspot_v4(v4))
+        }
+        RouteKind::Ipv4P2p | RouteKind::RelayBackup => {
+            remote_hotspot || (local_hotspot && local_no_v6)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2617,7 +2640,7 @@ mod tests {
         .await
         .expect_err("relay_assist must not fall back to pure relay when allow_pure_relay == false");
         let s_assist = err_assist.to_string();
-        assert!(s_assist.contains("维护中"));
+        assert!(s_assist.contains("直连建立失败"), "unexpected err: {s_assist}");
         assert!(!s_assist.contains("管理员"));
     }
 
@@ -2733,5 +2756,21 @@ mod tests {
             classify_nat_type(&local_ips, &obs),
             NatType::Symmetric { stride: Some(2) }
         );
+    }
+
+    #[test]
+    fn classify_path_hotspot_never_chokes_ipv6_direct_or_wifi_lan() {
+        let pub_v6: SocketAddr = "[2408:846a:9810::1]:52311".parse().unwrap();
+        let wifi_lan: SocketAddr = "192.168.1.50:52311".parse().unwrap();
+        let iphone_usb: SocketAddr = "172.20.10.2:52311".parse().unwrap();
+        let pub_v4: SocketAddr = "120.230.10.5:41000".parse().unwrap();
+        // USB-tethered iPhone present on PC (`local_hotspot = true`) must NOT choke IPv6 Direct or Wi-Fi LAN
+        assert!(!classify_path_hotspot(RouteKind::Ipv6Direct, pub_v6, true, true, false));
+        assert!(!classify_path_hotspot(RouteKind::LanDirect, wifi_lan, true, false, false));
+        assert!(classify_path_hotspot(RouteKind::LanDirect, iphone_usb, true, false, false));
+        // Broadband dual-stack PC (`local_no_v6 = false`) talking over IPv4 P2P isn't a phone hotspot
+        assert!(!classify_path_hotspot(RouteKind::Ipv4P2p, pub_v4, true, false, false));
+        // Remote peer on phone hotspot subnet over IPv4 P2P IS a hotspot link
+        assert!(classify_path_hotspot(RouteKind::Ipv4P2p, pub_v4, false, true, false));
     }
 }

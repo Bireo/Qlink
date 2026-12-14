@@ -60,6 +60,7 @@ struct IOSRemoteActionDrawerHost: View {
     @State private var pwdDraft = ""
     @State private var showCreateProfileAlert = false
     @State private var newProfileNameDraft = ""
+    @State private var customBitrateDebounceTask: Task<Void, Never>? = nil
 
     private var current: IOSDrawerRoute { stack.last ?? .main }
 
@@ -516,23 +517,18 @@ struct IOSRemoteActionDrawerHost: View {
             RemoteDrawerHeaderView(title: "画质", onBack: pop)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    RemoteSectionHeader(title: "场景意图")
-                    RemoteSegmentedBarView(
-                        options: [.init(0, "智能"), .init(1, "办公锐利"), .init(2, "电竞极速"), .init(3, "省电")],
-                        selectedIndex: max(0, min(3, store.qualityIntentMode))
-                    ) { idx in
-                        store.qualityIntentMode = idx
-                        switch idx {
-                        case 1: // 办公锐利: native 100% pixels + crisp QP, preserve user FPS (60/90/144)
-                            break
-                        case 2: // 电竞极速: boost to >=90fps + tight VBV
-                            if store.targetFps < 90 { store.targetFps = 90 }
-                        case 3: // 省电: cap Host & screen to 30fps
-                            store.targetFps = 30
-                        default: // 智能: restore 60fps if coming from PowerSave 30fps
-                            if store.targetFps < 60 { store.targetFps = 60 }
+                    if let curDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex }) ?? bridge.displays.first {
+                        let hzLabel = curDisp.refresh_hz > 0 ? "\(String(curDisp.refresh_hz))Hz" : "60Hz"
+                        HStack(spacing: 6) {
+                            Image(systemName: "display")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(RemotePalette.textSecondary)
+                            Text("当前主机屏：\(String(curDisp.width))×\(String(curDisp.height)) · \(hzLabel)")
+                                .font(.system(size: 11))
+                                .foregroundStyle(RemotePalette.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        store.pushQuality(to: bridge)
+                        .padding(.horizontal, 4)
                     }
 
                     RemoteSectionHeader(title: "帧率与画面")
@@ -542,9 +538,6 @@ struct IOSRemoteActionDrawerHost: View {
                     ) { idx in
                         let chosenFps = fpsList[idx]
                         store.targetFps = chosenFps
-                        if store.qualityIntentMode == 3 && chosenFps > 30 {
-                            store.qualityIntentMode = 0
-                        }
                         store.pushQuality(to: bridge)
                     }
 
@@ -571,14 +564,25 @@ struct IOSRemoteActionDrawerHost: View {
                                 title: "峰值码率",
                                 value: $store.customBitrateKbps,
                                 range: 2000...60000,
-                                valueLabel: "\(Int(store.customBitrateKbps))Kbps"
-                            ) { store.pushQuality(to: bridge) }
+                                valueLabel: "\(String(Int(store.customBitrateKbps))) Kbps"
+                            ) {
+                                customBitrateDebounceTask?.cancel()
+                                store.pushQuality(to: bridge)
+                            }
+                            .onChange(of: store.customBitrateKbps) { _ in
+                                customBitrateDebounceTask?.cancel()
+                                customBitrateDebounceTask = Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 250_000_000)
+                                    guard !Task.isCancelled else { return }
+                                    store.pushQuality(to: bridge)
+                                }
+                            }
                         }
                     }
                     .padding(6)
                     .remoteCard()
 
-                    Text("使用流量时，预估消耗：\(store.estimatedMbPerMin) MB/分钟")
+                    Text("使用流量时，预估消耗：\(store.formattedEstimatedUsage)")
                         .font(.system(size: 12))
                         .foregroundStyle(RemotePalette.textSecondary)
                         .padding(.leading, 4)
@@ -615,138 +619,60 @@ struct IOSRemoteActionDrawerHost: View {
     // MARK: - Screen + Resolution + Scale
     private var screenPage: some View {
         let displays = bridge.displays.isEmpty
-            ? [RemoteDisplayInfo(index: 0, device_name: "DISPLAY1", friendly_name: "主显示器 1", width: 1920, height: 1080, refresh_hz: 60, scale_pct: 100, is_primary: true, is_virtual: false)]
+            ? [RemoteDisplayInfo(index: 0, device_name: "DISPLAY1", friendly_name: "主显示器 1", width: 1920, height: 1080, refresh_hz: 60, scale_pct: 100, is_primary: true)]
             : bridge.displays
         let activeDisp = displays.first(where: { $0.index == bridge.activeDisplayIndex }) ?? displays[0]
+        let activeSpecStr = "\(String(activeDisp.width))×\(String(activeDisp.height))"
+        let activeHzStr = activeDisp.refresh_hz > 0 ? "\(String(activeDisp.refresh_hz))Hz" : "60Hz"
 
         return VStack(spacing: 0) {
             RemoteDrawerHeaderView(title: "屏幕", onBack: pop)
             ScrollView {
-                VStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 12) {
                     RemoteSectionHeader(title: "多显示屏管理")
                     VStack(spacing: 0) {
                         ForEach(displays) { disp in
                             let sel = disp.index == bridge.activeDisplayIndex
+                            let dSpec = "\(String(disp.width))×\(String(disp.height))"
+                            let dHz = disp.refresh_hz > 0 ? "\(String(disp.refresh_hz))Hz" : "60Hz"
                             Button {
                                 store.switchDisplay(disp.index, bridge: bridge)
                             } label: {
-                                HStack(spacing: 10) {
+                                HStack(spacing: 8) {
                                     ZStack {
                                         Circle()
                                             .fill(sel ? RemotePalette.primaryBlue : Color.white.opacity(0.16))
-                                            .frame(width: 15, height: 15)
+                                            .frame(width: 14, height: 14)
                                         if sel { Circle().fill(Color.white).frame(width: 5, height: 5) }
                                     }
                                     Text(disp.friendly_name)
-                                        .font(.system(size: 14.5, weight: .medium))
+                                        .font(.system(size: 13.5, weight: .medium))
                                         .foregroundStyle(.white)
-                                    if disp.is_virtual {
-                                        Text("虚拟超级屏")
-                                            .font(.system(size: 11, weight: .semibold))
-                                            .foregroundStyle(RemotePalette.primaryBlue)
-                                    }
-                                    Spacer()
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    Text("\(dSpec) · \(dHz)")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(RemotePalette.textSecondary)
+                                        .lineLimit(1)
                                 }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 13)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 11)
                                 .background(sel ? Color.white.opacity(0.08) : Color.clear)
                             }
                             .buttonStyle(.plain)
                             RemoteRowDividerView()
                         }
-                        // Encoding scale FIRST (recommended): adapts stream size without touching Host physical resolution/Hz
-                        RemoteNavRowView(title: "编码缩放", valueText: store.selectedScalePct == 100 ? "推荐 100% · 保高刷" : "\(store.selectedScalePct)% · 不改物理屏") { push(.screenScale) }
+                        RemoteNavRowView(
+                            title: "编码缩放",
+                            subtitle: "不改主机物理屏与刷新率",
+                            valueText: store.selectedScalePct == 100 ? "100% 原生" : "\(String(store.selectedScalePct))%"
+                        ) { push(.screenScale) }
                         RemoteRowDividerView()
-                        RemoteNavRowView(title: "物理分辨率", valueText: "\(activeDisp.width) × \(activeDisp.height)") { push(.screenResolution) }
-                    }
-                    .remoteCard()
-
-                    RemoteSectionHeader(title: "虚拟超级屏 · \(bridge.vddStatus == "active" ? (bridge.vddSoloActive ? "独占熄屏中" : "运行中") : (bridge.vddStatus == "ready" ? "驱动就绪" : "需安装驱动"))")
-                    VStack(spacing: 0) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            let hostHz = store.hostPhysicalRefreshHz(bridge: bridge)
-                            Text("超级屏刷新率（默认继承主机 \(hostHz)Hz）")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.white.opacity(0.78))
-                            HStack(spacing: 5) {
-                                ForEach([(0, "跟随电脑"), (60, "60"), (120, "120"), (144, "144"), (165, "165"), (240, "240")], id: \.0) { hz, lbl in
-                                    let sel = store.vddRefreshHz == hz
-                                    Button {
-                                        store.vddRefreshHz = hz
-                                        store.persist()
-                                    } label: {
-                                        Text(lbl)
-                                            .font(.system(size: 11.5, weight: sel ? .semibold : .regular))
-                                            .foregroundStyle(.white)
-                                            .frame(maxWidth: .infinity)
-                                            .frame(height: 28)
-                                            .background(sel ? RemotePalette.primaryBlue : Color.white.opacity(0.10))
-                                            .clipShape(RoundedRectangle(cornerRadius: 7))
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        RemoteRowDividerView()
-                        Button {
-                            store.createVirtualDisplay(solo: false, bridge: bridge)
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "plus.rectangle.on.rectangle")
-                                    .foregroundStyle(RemotePalette.primaryBlue)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("开启扩展虚拟超级屏")
-                                        .font(.system(size: 14.5, weight: .medium))
-                                        .foregroundStyle(.white)
-                                    Text("按本机分辨率与\(store.vddRefreshHz <= 0 ? "主机高刷" : "\(store.vddRefreshHz)Hz") 1:1 创建无黑边扩展屏")
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(.white.opacity(0.62))
-                                }
-                                Spacer()
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 12)
-                        }
-                        .buttonStyle(.plain)
-                        RemoteRowDividerView()
-                        Button {
-                            store.createVirtualDisplay(solo: true, bridge: bridge)
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "eye.slash.fill")
-                                    .foregroundStyle(bridge.vddSoloActive ? RemotePalette.primaryBlue : .white.opacity(0.78))
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("独占虚拟屏（硬件熄屏防窥）")
-                                        .font(.system(size: 14.5, weight: .medium))
-                                        .foregroundStyle(.white)
-                                    Text("断开远端实体显示器输出，断连/崩溃自动恢复")
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(.white.opacity(0.62))
-                                }
-                                Spacer()
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 12)
-                        }
-                        .buttonStyle(.plain)
-                        if bridge.vddStatus == "active" || displays.contains(where: { $0.is_virtual }) {
-                            RemoteRowDividerView()
-                            Button {
-                                store.destroyVirtualDisplays(bridge: bridge)
-                            } label: {
-                                HStack {
-                                    Spacer()
-                                    Text("关闭虚拟超级屏 / 恢复实体屏")
-                                        .font(.system(size: 13.5, weight: .medium))
-                                        .foregroundStyle(Color.red.opacity(0.92))
-                                    Spacer()
-                                }
-                                .padding(.vertical, 11)
-                            }
-                            .buttonStyle(.plain)
-                        }
+                        RemoteNavRowView(
+                            title: "物理分辨率",
+                            subtitle: "切换主机显示器分辨率",
+                            valueText: "\(activeSpecStr) · \(activeHzStr)"
+                        ) { push(.screenResolution) }
                     }
                     .remoteCard()
 
@@ -776,61 +702,94 @@ struct IOSRemoteActionDrawerHost: View {
     }
 
     private var screenResolutionPage: some View {
-        let native = UIScreen.main.nativeBounds
-        let lw = max(Int(native.width), Int(native.height))
-        let lh = min(Int(native.width), Int(native.height))
         let activeDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex }) ?? bridge.displays.first
         let hostNativeW = Int(activeDisp?.native_width ?? activeDisp?.width ?? 1920)
         let hostNativeH = Int(activeDisp?.native_height ?? activeDisp?.height ?? 1080)
-        let curSpec = activeDisp.map { "\($0.width)x\($0.height)" } ?? store.selectedResolution
+        let curW = Int(activeDisp?.width ?? 1920)
+        let curH = Int(activeDisp?.height ?? 1080)
+        let curSpec = "\(String(curW))x\(String(curH))"
+        let nativeSpec = "\(String(hostNativeW))x\(String(hostNativeH))"
         let hostModes: [(String, String, Int, Int)] = {
             if let modes = activeDisp?.supported_modes, !modes.isEmpty {
                 return modes.compactMap { m in
                     let parts = m.split(separator: "x")
                     guard parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]) else { return nil }
-                    return (m, "\(w) × \(h)", w, h)
+                    return (m, "\(String(w)) × \(String(h))", w, h)
                 }
             }
             return [
-                ("2560x1600", "2560 × 1600", 2560, 1600),
-                ("2560x1440", "2560 × 1440", 2560, 1440),
-                ("1920x1200", "1920 × 1200", 1920, 1200),
                 ("1920x1080", "1920 × 1080", 1920, 1080),
                 ("1680x1050", "1680 × 1050", 1680, 1050),
                 ("1600x900", "1600 × 900", 1600, 900),
                 ("1280x720", "1280 × 720", 1280, 720),
             ]
         }()
-        let items: [(String, String, Int, Int)] = [
-            ("FOLLOW_HOST", "恢复被控端原生 (\(hostNativeW) × \(hostNativeH))", hostNativeW, hostNativeH),
-            ("FOLLOW_DEVICE", "适配手机屏幕比例 (\(lw) × \(lh))", lw, lh),
-        ] + hostModes
+
         return VStack(spacing: 0) {
-            RemoteDrawerHeaderView(title: "分辨率", onBack: pop)
+            RemoteDrawerHeaderView(title: "物理分辨率", onBack: pop)
             ScrollView {
-                VStack(spacing: 0) {
-                    ForEach(Array(items.enumerated()), id: \.offset) { idx, it in
-                        let sel = (it.0 == "FOLLOW_HOST" && curSpec == "\(hostNativeW)x\(hostNativeH)" && store.selectedResolution == "FOLLOW_HOST")
-                            || (it.0 != "FOLLOW_HOST" && (curSpec == it.0 || store.selectedResolution == it.0))
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(spacing: 0) {
+                        let isNativeActive = (curSpec == nativeSpec)
                         Button {
-                            store.applyResolution(spec: it.0, width: it.2, height: it.3, bridge: bridge)
-                            store.showTransientToast(it.0 == "FOLLOW_HOST" ? "已恢复原生分辨率 \(it.2)×\(it.3)" : "已切换分辨率至 \(it.2)×\(it.3)")
+                            store.applyResolution(spec: "FOLLOW_HOST", width: hostNativeW, height: hostNativeH, bridge: bridge)
+                            store.showTransientToast("正在恢复原生分辨率 \(String(hostNativeW))×\(String(hostNativeH))")
                             pop()
                         } label: {
-                            HStack {
-                                Text(it.1).font(.system(size: 14)).foregroundStyle(.white)
-                                Spacer()
-                                if sel { Image(systemName: "checkmark").foregroundStyle(.white) }
+                            HStack(spacing: 8) {
+                                Text("恢复被控端原生")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Text("\(String(hostNativeW))×\(String(hostNativeH))")
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundStyle(isNativeActive ? Color.white.opacity(0.92) : RemotePalette.textSecondary)
+                                    .lineLimit(1)
+                                if isNativeActive {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                }
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 13)
-                            .background(sel ? RemotePalette.primaryBlue : Color.clear)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 12)
+                            .background(isNativeActive ? RemotePalette.primaryBlue : Color.clear)
                         }
                         .buttonStyle(.plain)
-                        if idx < items.count - 1 { RemoteRowDividerView() }
                     }
+                    .remoteCard()
+
+                    RemoteSectionHeader(title: "主机当前屏支持的模式")
+                    VStack(spacing: 0) {
+                        ForEach(Array(hostModes.enumerated()), id: \.offset) { idx, it in
+                            Button {
+                                store.applyResolution(spec: it.0, width: it.2, height: it.3, bridge: bridge)
+                                store.showTransientToast("正在切换分辨率至 \(String(it.2))×\(String(it.3))")
+                                pop()
+                            } label: {
+                                HStack {
+                                    Text(it.1)
+                                        .font(.system(size: 13.5, design: .monospaced))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    if curSpec == it.0 {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 11.5)
+                                .background(curSpec == it.0 ? RemotePalette.primaryBlue : Color.clear)
+                            }
+                            .buttonStyle(.plain)
+                            if idx < hostModes.count - 1 { RemoteRowDividerView() }
+                        }
+                    }
+                    .remoteCard()
                 }
-                .remoteCard()
                 .padding(14)
             }
         }

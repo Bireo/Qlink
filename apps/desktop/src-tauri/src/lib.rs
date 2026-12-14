@@ -311,6 +311,10 @@ struct ViewerLaunchOptions {
     fps: Option<u32>,
     bitrate_kbps: Option<u32>,
     auto_quality: Option<bool>,
+    #[serde(default)]
+    force_takeover: Option<bool>,
+    #[serde(default)]
+    #[allow(dead_code)]
     quality_intent: Option<String>,
 }
 
@@ -2663,15 +2667,8 @@ fn launch_viewer(
     if opts.auto_quality == Some(false) {
         cmd.arg("--no-auto-quality");
     }
-    if let Some(ref intent) = opts.quality_intent {
-        let norm = match intent.trim() {
-            "office_text" => "office_text",
-            "gaming" => "gaming",
-            "power_save" => "power_save",
-            _ => "auto",
-        };
-        cmd.arg("--quality-intent").arg(norm);
-        cmd.env("QLINK_QUALITY_INTENT", norm);
+    if opts.force_takeover == Some(true) {
+        cmd.arg("--force-takeover");
     }
     if let Some(forwards) = opts.forwards {
         for spec in forwards {

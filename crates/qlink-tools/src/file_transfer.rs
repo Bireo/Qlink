@@ -899,6 +899,10 @@ pub async fn stat_remote_file(
     read_json_frame(&mut recv).await
 }
 
+/// Sentinel error substring returned when a transfer is cleanly paused by the caller
+/// (local partial file is flushed to disk so the next call resumes seamlessly via BLAKE3 prefix check).
+pub const TRANSFER_PAUSED_ERR: &str = "QLINK_TRANSFER_PAUSED";
+
 #[derive(Debug, Clone)]
 pub struct TransferReport {
     pub resumed_from_offset: u64,
@@ -917,6 +921,24 @@ pub async fn download_file_resumable<F>(
     remote_path: &str,
     local_path: &Path,
     max_bytes: u64,
+    on_progress: F,
+) -> Result<TransferReport>
+where
+    F: FnMut(u64, u64),
+{
+    download_file_resumable_cancellable(conn, remote_path, local_path, max_bytes, None, on_progress)
+        .await
+}
+
+/// Resumable download with optional cooperative pause/cancel flag.
+/// When `cancel` flips to `true`, flushes all written bytes cleanly to `local_path` and returns
+/// `Err(TRANSFER_PAUSED_ERR)` so the caller can resume seamlessly from the exact byte offset later.
+pub async fn download_file_resumable_cancellable<F>(
+    conn: &quinn::Connection,
+    remote_path: &str,
+    local_path: &Path,
+    max_bytes: u64,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     mut on_progress: F,
 ) -> Result<TransferReport>
 where
@@ -965,6 +987,7 @@ where
         FileResponse::Error { message } => return Err(anyhow!("remote download error: {message}")),
         other => return Err(anyhow!("unexpected download header: {other:?}")),
     };
+    on_progress(offset, total_size);
 
     if let Some(parent) = local_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -987,9 +1010,15 @@ where
     let mut received = 0u64;
     let mut buf = vec![0u8; CHUNK_SIZE];
     while remaining > 0 {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            let _ = file.flush().await;
+            let _ = recv.stop(0u32.into());
+            return Err(anyhow!(TRANSFER_PAUSED_ERR));
+        }
         let want = (remaining as usize).min(buf.len());
         let n = recv.read(&mut buf[..want]).await?.unwrap_or(0);
         if n == 0 {
+            let _ = file.flush().await;
             return Err(anyhow!(
                 "download truncated prematurely ({received}/{data_bytes} bytes)"
             ));
@@ -1042,6 +1071,21 @@ pub async fn upload_file_resumable_paced<F>(
     local_path: &Path,
     remote_path: &str,
     bulk_pacer: Option<&crate::BulkPaceFn>,
+    on_progress: F,
+) -> Result<TransferReport>
+where
+    F: FnMut(u64, u64),
+{
+    upload_file_resumable_paced_cancellable(conn, local_path, remote_path, bulk_pacer, None, on_progress).await
+}
+
+/// Resumable upload with optional pacer + cooperative pause/cancel flag.
+pub async fn upload_file_resumable_paced_cancellable<F>(
+    conn: &quinn::Connection,
+    local_path: &Path,
+    remote_path: &str,
+    bulk_pacer: Option<&crate::BulkPaceFn>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     mut on_progress: F,
 ) -> Result<TransferReport>
 where
@@ -1094,6 +1138,7 @@ where
         FileResponse::Error { message } => return Err(anyhow!("remote upload rejected: {message}")),
         other => return Err(anyhow!("unexpected upload ready response: {other:?}")),
     }
+    on_progress(resume_offset, total_size);
 
     let mut hasher = blake3::Hasher::new();
     let mut remaining = data_bytes;
@@ -1101,6 +1146,10 @@ where
     let slice_size = if bulk_pacer.is_some() { 32 * 1024 } else { CHUNK_SIZE };
     let mut buf = vec![0u8; slice_size];
     while remaining > 0 {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            let _ = send.reset(0u32.into());
+            return Err(anyhow!(TRANSFER_PAUSED_ERR));
+        }
         let want = (remaining as usize).min(buf.len());
         let n = file.read(&mut buf[..want]).await?;
         if n == 0 {

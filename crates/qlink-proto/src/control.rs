@@ -67,6 +67,9 @@ pub struct Hello {
     /// S1 unified capability negotiation (codec flags, bulk capabilities, final_frame_ack, requested preset).
     #[prost(message, optional, tag = "16")]
     pub capabilities: Option<NegotiatedCapabilities>,
+    /// Explicit same-account takeover request: atomically kicks the current controller (zero concurrent encoders).
+    #[prost(bool, tag = "17")]
+    pub force_takeover: bool,
 }
 
 /// Reserved. Every field of a capture reconfiguration currently travels as an

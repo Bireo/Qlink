@@ -365,9 +365,9 @@ impl Governor {
 
         if clean {
             self.clean_streak = self.clean_streak.saturating_add(1);
-            // Once the link stays genuinely clean for 4+ ticks, clear stale `broken_at` ceiling
-            // so a transient 5G dip can never trap Auto mode in low-bitrate mosaic!
-            if self.clean_streak >= 4 && self.broken_at.is_some() {
+            // Hold `broken_at * 0.90` steady across 25 clean 5Hz ticks (~5s) instead of 4 ticks (0.8s)
+            // so 5G/P2P stabilizes smoothly below its true uplink ceiling without sawtooth oscillation!
+            if self.clean_streak >= 25 && self.broken_at.is_some() {
                 self.broken_at = None;
             }
             let effective_aim = self

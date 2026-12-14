@@ -7,35 +7,67 @@ import android.os.Build
 import android.os.Process
 import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Low-latency 48kHz Stereo 16-bit PCM AudioTrack player backed by a dedicated bounded writer
- * thread so JNI / Tokio callbacks and UI thread teardown NEVER block or deadlock.
+ * thread with 60ms jitter pre-buffering and zero-click underrun ramping.
+ *
+ * Pre-buffering 3x20ms chunks before starting playback (and after any underrun/silence gap)
+ * plus disabling aggressive FastMixer buffer shrinking prevents raspy/crackly audio on
+ * HyperOS/Xiaomi/Android 14-17 over jittery Wi-Fi and 5G P2P links.
  */
 class LowLatencyAudioPlayer {
     private data class PcmChunk(val sampleRate: Int, val channels: Int, val pcm: ShortArray)
 
+    companion object {
+        private const val PRIME_CHUNKS = 3          // 60ms initial prebuffer ONLY at session start/reset
+        private const val MAX_QUEUED_CHUNKS = 11    // 220ms backlog cap
+        private const val TRIM_TARGET_CHUNKS = 4    // 80ms target after catch-up trim
+        private const val TARGET_TRACK_BYTES = 26880 // ~140ms @ 48kHz stereo 16-bit (HyperOS safe)
+    }
+
     private var track: AudioTrack? = null
     private val queueLock = Object()
-    private val queue = ArrayDeque<PcmChunk>(10)
+    private val queue = ArrayDeque<PcmChunk>(12)
     private val running = AtomicBoolean(false)
+    private val generation = AtomicLong(0L)
     private var worker: Thread? = null
     @Volatile
     private var needsFadeIn = true
+    @Volatile
+    private var primed = false
     private var lastWriteNs: Long = 0L
     private var lastUnderrunCount: Int = 0
+
+    fun resetForNewSession() {
+        generation.incrementAndGet()
+        synchronized(queueLock) {
+            queue.clear()
+            primed = false
+            needsFadeIn = true
+            queueLock.notifyAll()
+        }
+    }
 
     fun writePcm(sampleRate: Int, channels: Int, pcm: ShortArray) {
         if (pcm.isEmpty()) return
         ensureStarted()
         synchronized(queueLock) {
-            // Keep at most ~160ms (8x 20ms chunks) queued so jitter bursts never truncate active waveforms
-            if (queue.size >= 8) {
-                queue.pollFirst()
+            if (queue.size >= MAX_QUEUED_CHUNKS) {
+                while (queue.size >= TRIM_TARGET_CHUNKS) {
+                    queue.pollFirst()
+                }
                 needsFadeIn = true
             }
             queue.addLast(PcmChunk(sampleRate, channels, pcm))
-            queueLock.notifyAll()
+            if (!primed && queue.size >= PRIME_CHUNKS) {
+                primed = true
+                needsFadeIn = true
+            }
+            if (primed) {
+                queueLock.notifyAll()
+            }
         }
     }
 
@@ -50,19 +82,23 @@ class LowLatencyAudioPlayer {
 
     private fun playLoop() {
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
+        var activeGen = generation.get()
         while (running.get()) {
+            val curGen = generation.get()
+            if (curGen != activeGen) {
+                activeGen = curGen
+                releaseTrack()
+                lastWriteNs = 0L
+            }
             val chunk: PcmChunk? = synchronized(queueLock) {
-                while (running.get() && queue.isEmpty()) {
-                    // Do NOT set needsFadeIn merely because the Kotlin queue drained between normal
-                    // 20ms packets: AudioTrack holds ~80ms in its hardware ring buffer, so setting
-                    // needsFadeIn here previously chopped 1ms out of EVERY 20ms packet (50Hz buzz).
+                while (running.get() && (!primed || queue.isEmpty()) && generation.get() == activeGen) {
                     try {
-                        queueLock.wait(50)
+                        queueLock.wait(40)
                     } catch (_: InterruptedException) {
                         return@synchronized null
                     }
                 }
-                if (!running.get()) null else queue.pollFirst()
+                if (!running.get() || generation.get() != activeGen) null else queue.pollFirst()
             }
             if (chunk == null) continue
             runCatching {
@@ -72,7 +108,7 @@ class LowLatencyAudioPlayer {
                     lastUnderrunCount = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) it.underrunCount else 0
                 }
                 val nowNs = System.nanoTime()
-                val genuineGap = lastWriteNs > 0L && (nowNs - lastWriteNs) >= 85_000_000L
+                val genuineGap = lastWriteNs > 0L && (nowNs - lastWriteNs) >= 150_000_000L
                 val hwUnderrun = if (!created && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                     val cur = t.underrunCount
                     val happened = cur > lastUnderrunCount
@@ -85,7 +121,7 @@ class LowLatencyAudioPlayer {
                 needsFadeIn = false
                 if (applyFade) {
                     val ch = maxOf(1, chunk.channels)
-                    val rampFrames = minOf(48, chunk.pcm.size / ch)
+                    val rampFrames = minOf(144, chunk.pcm.size / ch) // 3ms smooth de-click ramp
                     for (i in 0 until rampFrames) {
                         val g = i.toFloat() / rampFrames.toFloat()
                         for (c in 0 until ch) {
@@ -94,17 +130,26 @@ class LowLatencyAudioPlayer {
                         }
                     }
                 }
-                // Use WRITE_BLOCKING on this dedicated playback thread so AudioTrack NEVER
-                // truncates half of a 20ms PCM chunk into digital tearing!
+                // Write blocking on dedicated audio thread; start playback only AFTER the first chunk
+                // is written into the pre-buffered AudioTrack so hardware never starts dry.
                 val written = t.write(chunk.pcm, 0, chunk.pcm.size, AudioTrack.WRITE_BLOCKING)
+                if (t.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    t.play()
+                }
                 lastWriteNs = System.nanoTime()
                 if (written == AudioTrack.ERROR_DEAD_OBJECT) {
                     releaseTrack()
-                    needsFadeIn = true
+                    synchronized(queueLock) {
+                        primed = false
+                        needsFadeIn = true
+                    }
                 }
             }.onFailure {
                 releaseTrack()
-                needsFadeIn = true
+                synchronized(queueLock) {
+                    primed = false
+                    needsFadeIn = true
+                }
             }
         }
         releaseTrack()
@@ -113,13 +158,12 @@ class LowLatencyAudioPlayer {
     private fun createTrack(sampleRate: Int, channels: Int): AudioTrack {
         val chMask = if (channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
         val minBuf = AudioTrack.getMinBufferSize(sampleRate, chMask, AudioFormat.ENCODING_PCM_16BIT)
-        // ~80ms buffer (15360B @ 48kHz stereo 16-bit) absorbs mobile Wi-Fi/5G jitter cleanly
-        val targetBuf = maxOf(minBuf * 2, 15360)
-        val audio = AudioTrack.Builder()
+        val targetBuf = maxOf(minBuf * 2, TARGET_TRACK_BYTES)
+        return AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build()
             )
             .setAudioFormat(
@@ -130,11 +174,8 @@ class LowLatencyAudioPlayer {
                     .build()
             )
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .setBufferSizeInBytes(targetBuf)
             .build()
-        audio.play()
-        return audio
     }
 
     private fun releaseTrack() {
@@ -147,8 +188,10 @@ class LowLatencyAudioPlayer {
 
     fun release() {
         running.set(false)
+        generation.incrementAndGet()
         synchronized(queueLock) {
             queue.clear()
+            primed = false
             queueLock.notifyAll()
         }
         val t = worker

@@ -335,7 +335,8 @@ impl NV_ENC_RC_PARAMS {
 
     #[inline]
     pub fn set_qp_bounds(&mut self, min_qp: u32, max_qp: u32) {
-        self.flags |= (1 << 0) | (1 << 1); // enableMinQP | enableMaxQP
+        let init_qp = min_qp.saturating_add(2).min(max_qp);
+        self.flags |= (1 << 0) | (1 << 1) | (1 << 2); // enableMinQP | enableMaxQP | enableInitialRCQP
         self.minQP = NV_ENC_QP {
             qpInterP: min_qp,
             qpInterB: min_qp,
@@ -345,6 +346,11 @@ impl NV_ENC_RC_PARAMS {
             qpInterP: max_qp,
             qpInterB: max_qp,
             qpIntra: max_qp,
+        };
+        self.initialRCQP = NV_ENC_QP {
+            qpInterP: init_qp,
+            qpInterB: init_qp,
+            qpIntra: init_qp,
         };
     }
 }

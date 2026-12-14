@@ -52,6 +52,7 @@ struct RemoteDesktopView: View {
     @State private var controlLeaseTask: Task<Void, Never>? = nil
     @State private var devicePollTask: Task<Void, Never>? = nil
     @State private var nudgingDeviceId: String? = nil
+    @State private var pendingTakeoverDevice: AccountDevice? = nil
     @State private var pendingPowerDevice: AccountDevice? = nil
     @State private var pendingPowerAction: String = "shutdown"
     @State private var pendingLaunchAppTarget: String? = nil
@@ -88,6 +89,13 @@ struct RemoteDesktopView: View {
                     },
                     onExit: { exitRemoteSession() }
                 )
+                .onChange(of: bridge.authRejectedMessage) { msg in
+                    guard let msg, !msg.isEmpty else { return }
+                    if msg.contains("控制中") || msg.contains("接管") || msg.contains("主动断开") || msg.contains("本机") {
+                        showToast(msg)
+                        exitRemoteSession()
+                    }
+                }
                 .transition(.opacity)
                 .zIndex(20)
             } else if authToken.isEmpty {
@@ -141,6 +149,7 @@ struct RemoteDesktopView: View {
                             localDeviceId: bridge.localDeviceId,
                             isNudging: nudgingDeviceId == dev.device_id,
                             onNudge: { nudgeDevice(dev) },
+                            onTakeover: { pendingTakeoverDevice = dev },
                             onBack: {
                                 withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                                     selectedDevice = nil
@@ -218,6 +227,27 @@ struct RemoteDesktopView: View {
                         ) {
                             selectedDevice = nil
                             detailPopProgress = 0
+                        }
+                        .alert(
+                            "确认强制接管",
+                            isPresented: Binding(
+                                get: { pendingTakeoverDevice != nil },
+                                set: { if !$0 { pendingTakeoverDevice = nil } }
+                            ),
+                            presenting: pendingTakeoverDevice
+                        ) { tDev in
+                            Button("取消", role: .cancel) { pendingTakeoverDevice = nil }
+                            Button("确认接管", role: .destructive) {
+                                pendingTakeoverDevice = nil
+                                startRemoteSession(
+                                    targetId: tDev.device_id,
+                                    title: tDev.displayLabel,
+                                    viewOnly: false,
+                                    forceTakeover: true
+                                )
+                            }
+                        } message: { tDev in
+                            Text("「\(tDev.controllerDisplayName)」正在控制「\(tDev.displayLabel)」，确定强制接管并断开对方连接吗？")
                         }
                         .alert(
                             pendingPowerAction == "reboot" ? "确认远程重启" : "确认远程关机",
@@ -404,31 +434,31 @@ struct RemoteDesktopView: View {
             )
             #endif
 
-            // Floating Toast Pill (normal flat solid pill during active remote control — no Liquid Glass)
+            // Compact Bottom Floating Toast Pill (2s auto-dismiss, never covers Dynamic Island / HUD)
             if let toastMsg {
                 VStack {
+                    Spacer()
                     if activeTargetId != nil {
                         Text(toastMsg)
-                            .font(.caption.weight(.medium))
+                            .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
-                            .background(Color(red: 0.11, green: 0.12, blue: 0.15).opacity(0.94), in: Capsule())
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color(red: 0.11, green: 0.12, blue: 0.15).opacity(0.90), in: Capsule())
                             .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.5))
-                            .padding(.top, 8)
+                            .padding(.bottom, 24)
                     } else {
                         Text(toastMsg)
-                            .font(.footnote.weight(.medium))
+                            .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 10)
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 8)
                             .darkLiquidGlass(in: Capsule(), interactive: false)
-                            .padding(.top, 10)
+                            .padding(.bottom, 88)
                     }
-                    Spacer()
                 }
                 .allowsHitTesting(false)
-                .transition(.move(edge: .top).combined(with: .opacity))
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .applyRoundedFont()
@@ -507,7 +537,7 @@ struct RemoteDesktopView: View {
         DevTelemetry.logUi("toast", detail: String(msg.prefix(120)))
         withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { toastMsg = msg }
         Task {
-            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
             await MainActor.run {
                 if toastMsg == msg {
                     withAnimation(.easeIn(duration: 0.2)) { toastMsg = nil }
@@ -516,23 +546,43 @@ struct RemoteDesktopView: View {
         }
     }
 
+    @discardableResult
+    private func ensureDeviceBound() async -> Bool {
+        guard !authToken.isEmpty, bridge.localDeviceId.hasPrefix("QL-") else { return false }
+        let bindKey = "\(authToken)|\(bridge.localDeviceId)"
+        if boundSessionKey == bindKey { return true }
+        var accountId = currentUser?.id
+        if accountId == nil || accountId?.isEmpty == true {
+            if let fresh = try? await HubAccountClient.me(hubHttp: hubHttp, token: authToken) {
+                currentUser = fresh
+                savedDisplayName = fresh.display_name
+                savedUsername = fresh.username
+                accountId = fresh.id
+            }
+        }
+        guard let accountId, !accountId.isEmpty,
+              let pop = bridge.signBindPop(accountId: accountId) else {
+            return false
+        }
+        let ok = await HubAccountClient.bindDevice(
+            hubHttp: hubHttp,
+            token: authToken,
+            deviceId: bridge.localDeviceId,
+            hostname: UIDevice.current.name,
+            pop: pop
+        )
+        if ok {
+            boundSessionKey = bindKey
+        }
+        return ok
+    }
+
     private func refreshDevices(silent: Bool) async {
         guard !authToken.isEmpty else { return }
         if refreshing { return }
         refreshing = true
         defer { refreshing = false }
-        let bindKey = "\(authToken)|\(bridge.localDeviceId)"
-        if bridge.localDeviceId.hasPrefix("QL-"), boundSessionKey != bindKey {
-            // Claim `boundSessionKey` immediately before awaiting so concurrent login/task refreshes
-            // never fire duplicate `POST /api/devices/bind` requests within 150ms!
-            boundSessionKey = bindKey
-            await HubAccountClient.bindDevice(
-                hubHttp: hubHttp,
-                token: authToken,
-                deviceId: bridge.localDeviceId,
-                hostname: UIDevice.current.name
-            )
-        }
+        _ = await ensureDeviceBound()
         do {
             let now = Date()
             recentlyRemovedDeviceIds = recentlyRemovedDeviceIds.filter { $0.value > now }
@@ -658,7 +708,8 @@ struct RemoteDesktopView: View {
         relayAssistOverride: Bool? = nil,
         assistCode: String? = nil,
         preserveAssistCode: Bool = false,
-        launchAppTarget: String? = nil
+        launchAppTarget: String? = nil,
+        forceTakeover: Bool = false
     ) {
         let hub = hubHttp
         let tok = authToken
@@ -667,6 +718,17 @@ struct RemoteDesktopView: View {
 
         Task {
             if !preserveAssistCode && !tok.isEmpty && !ctrlId.isEmpty {
+                _ = await ensureDeviceBound()
+                if forceTakeover {
+                    _ = await HubAccountClient.controlSession(
+                        hubHttp: hub,
+                        token: tok,
+                        targetDeviceId: targetId,
+                        action: "force_disconnect",
+                        controllerDeviceId: ctrlId,
+                        controllerName: ctrlName
+                    )
+                }
                 let lease = await HubAccountClient.controlSession(
                     hubHttp: hub,
                     token: tok,
@@ -675,9 +737,9 @@ struct RemoteDesktopView: View {
                     controllerDeviceId: ctrlId,
                     controllerName: ctrlName
                 )
-                if lease?.busy == true {
+                if !forceTakeover && lease?.busy == true {
                     let holder = lease?.controlled_by_name ?? "另一台设备"
-                    showToast("设备正在被「\(holder)」控制中，可点击提醒对方")
+                    showToast("设备正在被「\(holder)」控制中，可点击提醒对方或强制接管")
                     await refreshDevices(silent: true)
                     return
                 }
@@ -714,18 +776,20 @@ struct RemoteDesktopView: View {
             remoteStore.showKeyboard = false
             remoteStore.isPipMode = false
             remoteStore.controlNudgeBanner = nil
+            remoteStore.inlineToast = nil
             remoteStore.toolbarCollapsed = (remoteStore.autoHideToolbar == .always)
             wireMediaPipelines()
             UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
             let wsUrl = HubAccountClient.httpToWs(hub)
             IOSRecentConnectionStore.record(deviceId: targetId, alias: title, assistCode: assistCode)
+            bridge.setSenderName(ctrlName)
+            bridge.setForceTakeover(forceTakeover)
             bridge.connect(hubUrl: wsUrl, targetId: targetId, forceRelay: effectiveForceRelay, relayAssist: effectiveRelayAssist, allowPureRelay: allowPureRelay)
 
             // Maintain exclusive control lease & listen for incoming nudge capsules ("C 想控制此设备")
-            // Only heartbeat while genuinely connected (never hold a stale lease after disconnect/error!).
+            // Keep heartbeating while session view is open (never permanently abort on transient reconnect!).
             controlLeaseTask?.cancel()
             controlLeaseTask = Task {
-                var everConnected = false
                 // Fast-path launch-app delivery as soon as session connects (polls every 150ms for up to 12s)
                 if let appToLaunch = await MainActor.run(body: { pendingLaunchAppTarget }) {
                     for _ in 0..<80 {
@@ -746,22 +810,10 @@ struct RemoteDesktopView: View {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                     guard !Task.isCancelled, !tok.isEmpty, !ctrlId.isEmpty else { break }
+                    let stillInSession = await MainActor.run { activeTargetId == targetId }
+                    if !stillInSession { break }
                     let connectedNow = await MainActor.run { bridge.isConnected }
-                    if connectedNow {
-                        everConnected = true
-                    } else if everConnected {
-                        _ = await HubAccountClient.controlSession(
-                            hubHttp: hub,
-                            token: tok,
-                            targetDeviceId: targetId,
-                            action: "release",
-                            controllerDeviceId: ctrlId,
-                            controllerName: ctrlName
-                        )
-                        break
-                    } else {
-                        continue
-                    }
+                    if !connectedNow { continue }
                     if let res = await HubAccountClient.controlSession(
                         hubHttp: hub,
                         token: tok,
@@ -803,10 +855,15 @@ struct RemoteDesktopView: View {
         }
         // Phase 1: Suppress connecting overlay & overlays, restore portrait upfront, and dissolve
         // remote layer cleanly over solid Home screen (zero cross-fade ghosting / double-rotation flash!).
+        let pendingExitToast = remoteStore.inlineToast
+        remoteStore.inlineToast = nil
         remoteStore.isExiting = true
         remoteStore.showKeyboard = false
         remoteStore.showDrawer = false
         remoteStore.controlNudgeBanner = nil
+        if let pendingExitToast, !pendingExitToast.isEmpty {
+            showToast(pendingExitToast)
+        }
         sessionRelayBoost = false
         remoteStore.forceRelayBoost = false
         UIApplication.shared.isIdleTimerDisabled = false
@@ -1047,6 +1104,7 @@ struct RemoteDesktopView: View {
             }
             .padding(.horizontal, 18)
             .padding(.bottom, 12)
+            .ignoresSafeArea(.keyboard, edges: .bottom)
         }
     }
 
@@ -1101,12 +1159,11 @@ private struct IOSLoginView: View {
     }
 
     var body: some View {
-        ZStack {
+        ZStack(alignment: .bottom) {
             Color(red: 0.96, green: 0.965, blue: 0.98).ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                ScrollView(showsIndicators: false) {
-                    VStack(spacing: 0) {
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 0) {
                         // Top Brand Header (Image 6)
                         VStack(spacing: 12) {
                             QlinkLogoView(size: 76)
@@ -1284,39 +1341,43 @@ private struct IOSLoginView: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 24)
-                }
+                .padding(.horizontal, 24)
+                .padding(.bottom, resetMode ? 28 : 72)
+            }
+            .scrollDismissesKeyboard(.interactively)
 
-                // Bottom Anchored Agreement Bar (Image 6)
-                if !resetMode {
-                    HStack(spacing: 6) {
-                        Button {
-                            agreed.toggle()
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: agreed ? "checkmark.square.fill" : "square")
-                                    .font(.system(size: 16))
-                                    .foregroundStyle(agreed ? qBrandBlue : qTextSecondary.opacity(0.7))
-                                Text("同意")
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(qTextSecondary)
-                            }
+            // Bottom Anchored Agreement Bar (stays pinned at screen bottom behind keyboard)
+            if !resetMode {
+                HStack(spacing: 6) {
+                    Button {
+                        agreed.toggle()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: agreed ? "checkmark.square.fill" : "square")
+                                .font(.system(size: 16))
+                                .foregroundStyle(agreed ? qBrandBlue : qTextSecondary.opacity(0.7))
+                            Text("同意")
+                                .font(.system(size: 13))
+                                .foregroundStyle(qTextSecondary)
                         }
-                        .buttonStyle(.plain)
-                        Button("《用户协议》") { activeLegalDoc = .terms }
-                            .font(.system(size: 13))
-                            .foregroundStyle(qBrandBlue)
-                            .buttonStyle(.plain)
-                        Text("与")
-                            .font(.system(size: 13))
-                            .foregroundStyle(qTextSecondary)
-                        Button("《隐私政策》") { activeLegalDoc = .privacy }
-                            .font(.system(size: 13))
-                            .foregroundStyle(qBrandBlue)
-                            .buttonStyle(.plain)
                     }
-                    .padding(.vertical, 16)
+                    .buttonStyle(.plain)
+                    Button("《用户协议》") { activeLegalDoc = .terms }
+                        .font(.system(size: 13))
+                        .foregroundStyle(qBrandBlue)
+                        .buttonStyle(.plain)
+                    Text("与")
+                        .font(.system(size: 13))
+                        .foregroundStyle(qTextSecondary)
+                    Button("《隐私政策》") { activeLegalDoc = .privacy }
+                        .font(.system(size: 13))
+                        .foregroundStyle(qBrandBlue)
+                        .buttonStyle(.plain)
                 }
+                .padding(.vertical, 16)
+                .frame(maxWidth: .infinity)
+                .background(Color(red: 0.96, green: 0.965, blue: 0.98))
+                .ignoresSafeArea(.keyboard, edges: .bottom)
             }
         }
         .sheet(item: $activeLegalDoc) { kind in
@@ -1784,6 +1845,7 @@ private struct IOSDeviceDetailView: View {
     var localDeviceId: String = ""
     var isNudging: Bool = false
     var onNudge: (() -> Void)? = nil
+    var onTakeover: (() -> Void)? = nil
     let onBack: () -> Void
     let onEnterDesktop: (_ viewOnly: Bool, _ muteOverride: Bool?, _ relayOverride: Bool?, _ launchAppTarget: String?) -> Void
     let onToggleFavorite: () -> Void
@@ -1914,22 +1976,40 @@ private struct IOSDeviceDetailView: View {
                                 .padding(.vertical, 8)
                                 .darkLiquidGlass(in: Capsule(), interactive: false)
 
-                                if let onNudge {
-                                    Button(action: onNudge) {
-                                        HStack(spacing: 5) {
-                                            Image(systemName: "bell.badge.fill")
-                                                .font(.caption.weight(.bold))
-                                            Text(isNudging ? "已发送提醒" : "提醒对方")
-                                                .font(.footnote.weight(.semibold))
+                                HStack(spacing: 10) {
+                                    if let onNudge {
+                                        Button(action: onNudge) {
+                                            HStack(spacing: 5) {
+                                                Image(systemName: "bell.badge.fill")
+                                                    .font(.caption.weight(.bold))
+                                                Text(isNudging ? "已发送提醒" : "提醒对方")
+                                                    .font(.footnote.weight(.semibold))
+                                            }
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 16)
+                                            .padding(.vertical, 8)
+                                            .background(Color.orange.opacity(isNudging ? 0.62 : 0.94), in: Capsule())
+                                            .shadow(color: Color.orange.opacity(0.35), radius: 10, y: 3)
                                         }
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 18)
-                                        .padding(.vertical, 8)
-                                        .background(Color.orange.opacity(isNudging ? 0.62 : 0.94), in: Capsule())
-                                        .shadow(color: Color.orange.opacity(0.35), radius: 10, y: 3)
+                                        .buttonStyle(AppleSpringButtonStyle())
+                                        .disabled(isNudging)
                                     }
-                                    .buttonStyle(AppleSpringButtonStyle())
-                                    .disabled(isNudging)
+                                    if let onTakeover {
+                                        Button(action: onTakeover) {
+                                            HStack(spacing: 5) {
+                                                Image(systemName: "bolt.shield.fill")
+                                                    .font(.caption.weight(.bold))
+                                                Text("强制接管")
+                                                    .font(.footnote.weight(.semibold))
+                                            }
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 16)
+                                            .padding(.vertical, 8)
+                                            .background(Color.red.opacity(0.92), in: Capsule())
+                                            .shadow(color: Color.red.opacity(0.35), radius: 10, y: 3)
+                                        }
+                                        .buttonStyle(AppleSpringButtonStyle())
+                                    }
                                 }
                             } else {
                                 Button {
@@ -2746,6 +2826,7 @@ private struct IOSRemoteAssistTab: View {
             }
             .padding(.horizontal, 18)
         }
+        .scrollDismissesKeyboard(.interactively)
         .sheet(isPresented: $showRecentSheet) {
             NavigationView {
                 Group {

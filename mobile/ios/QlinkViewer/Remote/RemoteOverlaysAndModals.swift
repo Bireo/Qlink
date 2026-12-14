@@ -13,8 +13,10 @@ struct IOSRemoteNetworkHudView: View {
         let activeDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex })
         let encH = t.activeHeight > 0 ? t.activeHeight : (activeDisp?.height ?? 1080)
         let tierTag = store.customBitrateMode ? "自定义" : store.qualityPreset.label
-        let resText = "\(encH)P · \(tierTag)"
+        let resText = "\(String(encH))P · \(tierTag)"
         let relayWarn = t.isRelayOnly
+        let targetFpsVal = Int(t.activeFps > 0 ? t.activeFps : UInt32(max(30, store.targetFps)))
+        let isStaticIdle = t.fps > 0.5 && t.fps < 15.0 && t.kbps < 650.0 && t.lossPct < 1.5 && targetFpsVal >= 30
 
         Button {
             withAnimation(.easeOut(duration: 0.16)) { compact.toggle() }
@@ -29,7 +31,7 @@ struct IOSRemoteNetworkHudView: View {
                             .font(.system(size: 9.5, weight: .bold))
                             .foregroundStyle(Color(red: 1.0, green: 0.84, blue: 0.04))
                     }
-                    Text("\(Int(t.rttMs))ms · \(Int(t.fps))fps")
+                    Text(isStaticIdle ? "\(Int(t.rttMs))ms · 静止(\(String(targetFpsVal)))" : "\(Int(t.rttMs))ms · \(Int(t.fps))fps")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundStyle(relayWarn ? Color(red: 1.0, green: 0.90, blue: 0.55) : Color.white.opacity(0.9))
                 }
@@ -44,10 +46,13 @@ struct IOSRemoteNetworkHudView: View {
                 let kbpsStr = t.kbps >= 1000
                     ? String(format: "%.1f Mbps", t.kbps / 1000.0)
                     : String(format: "%.1f Kbps", t.kbps)
+                let fpsLine = isStaticIdle
+                    ? "\(Int(t.fps)) fps (静止·上限\(String(targetFpsVal)))"
+                    : "\(Int(t.fps)) fps"
                 let lines = [
                     store.formattedDuration(t.connectedSecs),
                     t.routeName,
-                    "\(Int(t.fps)) fps",
+                    fpsLine,
                     kbpsStr,
                     "\(Int(t.rttMs)) ms",
                     "\(Int(t.frameDelayMs)) ms frm.",
@@ -674,6 +679,49 @@ struct IOSLightFileTransferSheet: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
 
+            if let prog = bridge.activeFileTransfer, prog.state == "running" {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        ProgressView().scaleEffect(0.75)
+                        Text("\(prog.direction == "upload" ? "上传中" : "下载中") · \(prog.name)")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(RemotePalette.lightTextPrimary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button {
+                            bridge.pauseFileTransfer()
+                        } label: {
+                            Text("暂停")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Color.orange, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    ProgressView(value: prog.fraction)
+                        .tint(RemotePalette.primaryBlue)
+                    HStack {
+                        let pct = Int((prog.fraction * 100.0).rounded())
+                        Text("\(pct)% · \(RemoteSessionStore.formatTrafficBytes(prog.doneBytes)) / \(prog.totalBytes > 0 ? RemoteSessionStore.formatTrafficBytes(prog.totalBytes) : "...")")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(RemotePalette.lightTextSecondary)
+                        Spacer()
+                        if prog.speedBps > 0 {
+                            Text("\(RemoteSessionStore.formatTrafficBytes(prog.speedBps))/s")
+                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(RemotePalette.primaryBlue)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.horizontal, 14)
+                .padding(.bottom, 6)
+            }
+
             if !showBrowser {
                 HStack(spacing: 20) {
                     bigCircleAction(icon: "photo.on.rectangle.angled", color: .orange, label: "发送照片/视频") { showDocPicker = true }
@@ -784,19 +832,28 @@ struct IOSLightFileTransferSheet: View {
                             } else {
                                 inProgress.append("下载中：\(entry.name)")
                                 let safeName = (entry.name as NSString).lastPathComponent
-                                let dst = downloadsDir.appendingPathComponent(safeName.isEmpty ? "download.bin" : safeName)
+                                let cleanName = safeName.isEmpty ? "download.bin" : safeName
+                                let dst = downloadsDir.appendingPathComponent(cleanName)
+                                let partDst = downloadsDir.appendingPathComponent(".\(cleanName).qlinkpart")
                                 Task {
                                     do {
-                                        let bytes = try await bridge.downloadRemoteFile(hubUrl: hubWsUrl, targetId: targetId, remotePath: next, localPath: dst.path, forceRelay: forceRelay)
+                                        let bytes = try await bridge.downloadRemoteFile(hubUrl: hubWsUrl, targetId: targetId, remotePath: next, localPath: partDst.path, forceRelay: forceRelay)
                                         inProgress.removeAll { $0 == "下载中：\(entry.name)" }
-                                        received.insert(("\(entry.name) (\(max(1, bytes / 1024)) KB)", dst), at: 0)
-                                        statusBanner = "已保存至本地下载：\(entry.name)"
-                                        expandedGroup = 2
-                                        showBrowser = false
-                                        shareFileUrl = dst
+                                        if bytes == -2 {
+                                            statusBanner = "已暂停下载：\(entry.name)（再次点击自动断点续传）"
+                                        } else {
+                                            try? FileManager.default.removeItem(at: dst)
+                                            try FileManager.default.moveItem(at: partDst, to: dst)
+                                            bridge.activeFileTransfer = nil
+                                            received.insert(("\(entry.name) (\(RemoteSessionStore.formatTrafficBytes(UInt64(max(0, bytes)))))", dst), at: 0)
+                                            statusBanner = "已保存至本地下载：\(entry.name)"
+                                            expandedGroup = 2
+                                            showBrowser = false
+                                            shareFileUrl = dst
+                                        }
                                     } catch {
                                         inProgress.removeAll { $0 == "下载中：\(entry.name)" }
-                                        statusBanner = "下载失败：\(error.localizedDescription)"
+                                        statusBanner = "下载失败（已保留断点）：\(error.localizedDescription)"
                                     }
                                 }
                             }
@@ -810,7 +867,7 @@ struct IOSLightFileTransferSheet: View {
                                         .foregroundStyle(RemotePalette.lightTextPrimary)
                                         .lineLimit(1)
                                     if !entry.is_dir {
-                                        Text(ByteCountFormatter.string(fromByteCount: Int64(entry.size), countStyle: .file))
+                                        Text(RemoteSessionStore.formatTrafficBytes(entry.size))
                                             .font(.system(size: 11))
                                             .foregroundStyle(RemotePalette.lightTextSecondary)
                                     }

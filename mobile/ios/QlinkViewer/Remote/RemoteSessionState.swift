@@ -176,7 +176,6 @@ final class RemoteSessionStore: ObservableObject {
     @Published var qualityPreset: IOSQualityPreset
     @Published var customBitrateKbps: Double
     @Published var trueColor444: Bool
-    @Published var qualityIntentMode: Int
     @Published var forceRelayBoost = false
     @Published var allowPureRelay = true
     @Published var annotateMode = false
@@ -184,8 +183,6 @@ final class RemoteSessionStore: ObservableObject {
     // Screen
     @Published var selectedResolution = "FOLLOW_HOST"
     @Published var selectedScalePct = 100
-    /// 0 = inherit Host physical primary monitor's high refresh rate (default); otherwise explicit 60..240 Hz.
-    @Published var vddRefreshHz: Int
     @Published var quickSwitchScreenInTopBar: Bool
     @Published var adaptiveNotchAvoidance: Bool
 
@@ -238,8 +235,7 @@ final class RemoteSessionStore: ObservableObject {
         let savedBr = defaults.double(forKey: "qlink.custom.br.kbps")
         customBitrateKbps = savedBr >= 1000 ? savedBr : 8000
         trueColor444 = defaults.bool(forKey: "qlink.truecolor")
-        qualityIntentMode = max(0, min(3, defaults.integer(forKey: "qlink.quality.intent")))
-
+        defaults.removeObject(forKey: "qlink.quality.intent")
         quickSwitchScreenInTopBar = defaults.bool(forKey: "qlink.screen.quick")
         adaptiveNotchAvoidance = defaults.object(forKey: "qlink.screen.notch") as? Bool ?? true
         micQuickBarVisible = defaults.bool(forKey: "qlink.mic.bar")
@@ -260,7 +256,6 @@ final class RemoteSessionStore: ObservableObject {
         pointerSpeed = ps >= 0.3 ? ps : 1.0
         let savedScale = defaults.integer(forKey: "qlink.screen.scale")
         selectedScalePct = savedScale > 0 ? savedScale : 100
-        vddRefreshHz = defaults.integer(forKey: "qlink.vdd.hz")
 
         let op = defaults.double(forKey: "qlink.km.opacity")
         keymapOpacity = op > 0.1 ? op : 0.78
@@ -292,7 +287,6 @@ final class RemoteSessionStore: ObservableObject {
         customBitrateMode = defaults.bool(forKey: "qlink.custom.br.mode")
         qualityPreset = IOSQualityPreset(rawValue: defaults.integer(forKey: "qlink.quality.preset")) ?? .auto
         trueColor444 = defaults.bool(forKey: "qlink.truecolor")
-        qualityIntentMode = max(0, min(3, defaults.integer(forKey: "qlink.quality.intent")))
         clipboardSyncEnabled = defaults.object(forKey: "qlink.sec.clip") as? Bool ?? true
         showDesktopNetworkHud = defaults.object(forKey: "qlink.hud.show") as? Bool ?? true
         showMouseButtons = defaults.object(forKey: "qlink.mouse.btns") as? Bool ?? true
@@ -306,12 +300,43 @@ final class RemoteSessionStore: ObservableObject {
         max(8, Int((Double(effectiveBitrateKbps) * 60.0) / 8000.0 * 0.95))
     }
 
+    var formattedEstimatedUsage: String {
+        let mbPerMin = Double(estimatedMbPerMin)
+        let mbPerHour = mbPerMin * 60.0
+        let hourText = mbPerHour >= 1024.0
+            ? String(format: "%.2f GB/小时", mbPerHour / 1024.0)
+            : String(format: "%.0f MB/小时", mbPerHour)
+        let minText = mbPerMin >= 1024.0
+            ? String(format: "%.2f GB/分钟", mbPerMin / 1024.0)
+            : String(format: "%.0f MB/分钟", mbPerMin)
+        return "\(minText)（约 \(hourText)）"
+    }
+
     var privacyAttentionNeeded: Bool {
         privacyMode == .off && !lockOnDisconnect
     }
 
     func formattedSessionDataMb(_ bytes: UInt64) -> String {
-        String(format: "%.2f MB", Double(bytes) / (1024.0 * 1024.0))
+        Self.formatTrafficBytes(bytes)
+    }
+
+    static func formatTrafficBytes(_ bytes: UInt64) -> String {
+        let b = Double(bytes)
+        let kb = 1024.0
+        let mb = kb * 1024.0
+        let gb = mb * 1024.0
+        let tb = gb * 1024.0
+        if b < kb {
+            return "\(bytes) B"
+        } else if b < mb {
+            return String(format: "%.1f KB", b / kb)
+        } else if b < gb {
+            return String(format: "%.2f MB", b / mb)
+        } else if b < tb {
+            return String(format: "%.2f GB", b / gb)
+        } else {
+            return String(format: "%.2f TB", b / tb)
+        }
     }
 
     func formattedDuration(_ secs: UInt64) -> String {
@@ -329,7 +354,6 @@ final class RemoteSessionStore: ObservableObject {
         defaults.set(qualityPreset.rawValue, forKey: "qlink.quality.preset")
         defaults.set(customBitrateKbps, forKey: "qlink.custom.br.kbps")
         defaults.set(trueColor444, forKey: "qlink.truecolor")
-        defaults.set(qualityIntentMode, forKey: "qlink.quality.intent")
         defaults.set(quickSwitchScreenInTopBar, forKey: "qlink.screen.quick")
         defaults.set(adaptiveNotchAvoidance, forKey: "qlink.screen.notch")
         defaults.set(micQuickBarVisible, forKey: "qlink.mic.bar")
@@ -346,7 +370,6 @@ final class RemoteSessionStore: ObservableObject {
         defaults.set(smartMouseEnabled, forKey: "qlink.smartmouse")
         defaults.set(pointerSpeed, forKey: "qlink.mouse.speed")
         defaults.set(selectedScalePct, forKey: "qlink.screen.scale")
-        defaults.set(vddRefreshHz, forKey: "qlink.vdd.hz")
         defaults.set(keymapOpacity, forKey: "qlink.km.opacity")
         defaults.set(keymapScale, forKey: "qlink.km.scale")
         defaults.set(cameraSensitivity, forKey: "qlink.km.camsens")
@@ -360,18 +383,25 @@ final class RemoteSessionStore: ObservableObject {
     }
 
     func pushQuality(to bridge: QlinkBridge) {
-        persist()
         let isAuto = !customBitrateMode && qualityPreset.isAuto
         let br = max(2000, min(60_000, effectiveBitrateKbps))
+        // Selecting HD / UHD / Original / 4K restores full 100% encode scale so a prior 50%/75%
+        // encode scale never silently traps high-clarity presets at sub-native resolution.
+        if !customBitrateMode && qualityPreset.rawValue >= IOSQualityPreset.hd.rawValue && selectedScalePct < 100 {
+            selectedScalePct = 100
+        }
+        persist()
         // Smooth preset drops host render scale to 75% (Host enforces >=720p readability floor);
         // HD/UHD/Original/4K keep 100% scale and unlock native 2K/4K per hardware decode capability.
         let presetScale = (!customBitrateMode && qualityPreset == .smooth) ? min(selectedScalePct, 75) : selectedScalePct
         let hostScale = min(100, max(50, presetScale))
         // iOS VideoToolbox HW decoder is 4:2:0 only; never advertise a misleading 4:4:4 request.
         let want444 = false
-        // Send ONLY ONE atomic `QualityIntent` message (eliminates redundant `HostCommand(QUALITY)` double-reconfig / double-IDR stutter).
+        // Immediately align iOS ProMotion display-link target tier with the newly chosen FPS.
+        bridge.videoController.updateProMotionTier(preferredFps: Float(max(30, targetFps)))
+        // Send ONLY ONE atomic `QualityIntent` message (mode=0 Auto; carries bitrate/FPS/scale cleanly).
         bridge.setQualityIntent(
-            mode: Int32(max(0, min(3, qualityIntentMode))),
+            mode: 0,
             manualBitrateKbps: isAuto ? 0 : UInt32(br),
             maxFps: UInt32(max(15, targetFps)),
             manualScalePct: UInt32(hostScale),
@@ -423,46 +453,6 @@ final class RemoteSessionStore: ObservableObject {
         bridge.sendHostCommand(action: QLINK_HOST_ACTION_SWITCH_DISPLAY, enabled: true, arg: "\(idx)")
     }
 
-    func hostPhysicalRefreshHz(bridge: QlinkBridge) -> Int {
-        let phys = bridge.displays.first(where: { !$0.is_virtual && $0.is_primary && $0.refresh_hz >= 30 })
-            ?? bridge.displays.filter({ !$0.is_virtual && $0.refresh_hz >= 30 }).max(by: { $0.refresh_hz < $1.refresh_hz })
-        return max(60, min(240, Int(phys?.refresh_hz ?? 60)))
-    }
-
-    /// Creates a Qlink Virtual Super Display matched to this iOS device's native landscape pixels.
-    /// Defaults to `refresh_hz = 0` so Host inherits its physical primary monitor's high refresh rate
-    /// (e.g. 144/165/240Hz) instead of locking the remote PC to 60Hz; user can also pick an explicit Hz.
-    func createVirtualDisplay(solo: Bool, bridge: QlinkBridge) {
-        let native = UIScreen.main.nativeBounds
-        var longSide = Int(max(native.width, native.height))
-        let shortSide = Int(min(native.width, native.height))
-        if adaptiveNotchAvoidance,
-           let win = UIApplication.shared.connectedScenes
-               .compactMap({ $0 as? UIWindowScene })
-               .flatMap({ $0.windows })
-               .first(where: { $0.isKeyWindow }) {
-            let safeInset = max(win.safeAreaInsets.left, win.safeAreaInsets.right, win.safeAreaInsets.top)
-            let pxDeduct = Int(safeInset * UIScreen.main.scale)
-            if longSide - pxDeduct >= 1280 {
-                longSide -= pxDeduct
-            }
-        }
-        let w = max(1280, min(3840, longSide)) & ~1
-        let h = max(720, min(2160, shortSide)) & ~1
-        let reqHz = vddRefreshHz <= 0 ? 0 : max(60, min(240, vddRefreshHz))
-        let displayHz = reqHz == 0 ? hostPhysicalRefreshHz(bridge: bridge) : reqHz
-        let modeStr = solo ? "solo" : "extend"
-        let payload = "{\"width\":\(w),\"height\":\(h),\"refresh_hz\":\(reqHz),\"scale_pct\":150,\"mode\":\"\(modeStr)\",\"hdr\":false,\"auto_destroy_on_exit\":true}"
-        bridge.sendHostCommand(action: QLINK_HOST_ACTION_CREATE_VIRTUAL_DISPLAY, enabled: true, arg: payload)
-        let hzLabel = reqHz == 0 ? "继承主机 \(displayHz)Hz" : "\(reqHz)Hz"
-        showTransientToast(solo ? "正在开启独占超级屏 (\(w)×\(h) · \(hzLabel))" : "正在创建扩展超级屏 (\(w)×\(h) · \(hzLabel))")
-    }
-
-    func destroyVirtualDisplays(bridge: QlinkBridge) {
-        bridge.sendHostCommand(action: QLINK_HOST_ACTION_DESTROY_VIRTUAL_DISPLAY, enabled: false, arg: "all")
-        showTransientToast("已关闭虚拟超级屏并恢复实体屏")
-    }
-
     func applyResolution(spec: String, width: Int, height: Int, bridge: QlinkBridge) {
         selectedResolution = spec
         if spec == "FOLLOW_HOST" {
@@ -482,7 +472,7 @@ final class RemoteSessionStore: ObservableObject {
 
     func showTransientToast(_ msg: String) {
         inlineToast = msg
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.6) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             if self?.inlineToast == msg {
                 self?.inlineToast = nil
             }

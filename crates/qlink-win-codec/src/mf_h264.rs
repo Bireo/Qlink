@@ -56,6 +56,8 @@ const CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE: GUID =
     GUID::from_u128(0x1c0608e9_370c_4710_8a58_cb6181c42423);
 const CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED: GUID =
     GUID::from_u128(0x98332df8_03cd_476b_89fa_3f9e442dec9f);
+const CODECAPI_AV_ENC_COMMON_QUALITY: GUID =
+    GUID::from_u128(0xfcbf57a3_7ea5_4b0c_9644_69b40c39c391);
 const CODECAPI_AV_ENC_H264_CABAC_ENABLE: GUID =
     GUID::from_u128(0xee6cad62_d305_4248_a50e_e1b255f7caf8);
 
@@ -671,9 +673,28 @@ impl MfH264Encoder {
         try_set_codec_bool(&mft, &CODECAPI_AV_LOW_LATENCY_MODE, true);
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, 0);
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_MPV_GOP_SIZE, gop_size);
-        let qvs = if bitrate_bps >= 20_000_000 { 45 } else { 38 };
-        try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, 0); // CBR
-        try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, qvs); // Crisp text, zero lookahead
+        let qvs = if bitrate_bps >= 34_000_000 {
+            70
+        } else if bitrate_bps >= 20_000_000 {
+            58
+        } else {
+            42
+        };
+        let quality_level = if bitrate_bps >= 50_000_000 {
+            95
+        } else if bitrate_bps >= 34_000_000 {
+            92
+        } else if bitrate_bps >= 20_000_000 {
+            86
+        } else {
+            78
+        };
+        // High-bitrate tiers (>=20M) use PeakConstrainedVBR (2) + high AVEncCommonQuality so AMD/Intel
+        // MFTs spend full bitrate budget on crisp text/detail instead of stalling at conservative QP ~10 Mbps!
+        let rc_mode = if bitrate_bps >= 20_000_000 { 2 } else { 0 };
+        try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, rc_mode);
+        try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, qvs);
+        try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY, quality_level);
         if codec == VideoCodecKind::H264 {
             try_set_codec_bool(&mft, &CODECAPI_AV_ENC_H264_CABAC_ENABLE, true);
         }
@@ -746,7 +767,9 @@ impl MfH264Encoder {
         try_set_codec_bool(&mft, &CODECAPI_AV_LOW_LATENCY_MODE, true);
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, 0);
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_MPV_GOP_SIZE, gop_size);
+        try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, rc_mode);
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, qvs);
+        try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY, quality_level);
         if codec == VideoCodecKind::H264 {
             try_set_codec_bool(&mft, &CODECAPI_AV_ENC_H264_CABAC_ENABLE, true);
         }
@@ -2319,6 +2342,19 @@ impl VideoEncoder for MfH264Encoder {
     }
 
     fn set_bitrate_kbps(&self, bitrate_kbps: u32) -> bool {
+        MfH264Encoder::set_bitrate_kbps(self, bitrate_kbps)
+    }
+
+    fn set_rate_and_qp(
+        &self,
+        bitrate_kbps: u32,
+        min_qp: u32,
+        _max_qp: u32,
+        _fps: u32,
+        _tight_vbv: bool,
+    ) -> bool {
+        let quality = (100u32.saturating_sub(min_qp.saturating_mul(2))).clamp(70, 96);
+        let _ = try_set_codec_u32(&self.mft, &CODECAPI_AV_ENC_COMMON_QUALITY, quality);
         MfH264Encoder::set_bitrate_kbps(self, bitrate_kbps)
     }
 

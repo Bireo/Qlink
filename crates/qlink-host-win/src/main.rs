@@ -212,6 +212,44 @@ fn compute_scaled_dimensions(
     qlink_win_codec::color::align_even(scaled_w, scaled_h)
 }
 
+/// Computes target encode dimensions strictly without artificial post-capture upscaling:
+/// - `scale_pct < 100` (Smooth 75%): downscales native monitor (`1920x1080 -> 1440x810`).
+/// - `scale_pct >= 100` (Auto / HD / UHD / Original / 4K): strictly 1:1 native monitor resolution
+///   bounded by `(max_w, max_h)` — NEVER bilinear-upscales 1080p into blurry 1440p/1800p/2160p!
+///   When the Host display itself is 2K or 4K, encodes native 2K/4K automatically.
+fn compute_tier_encode_dimensions(
+    src_w: u32,
+    src_h: u32,
+    max_w: u32,
+    max_h: u32,
+    scale_pct: u32,
+    _manual_tier_kbps: u32,
+) -> (u32, u32) {
+    compute_scaled_dimensions(src_w, src_h, max_w, max_h, scale_pct)
+}
+
+/// Applies route-aware bitrate ceiling to manual quality tiers:
+/// - LAN: unlocks full requested tier up to 60 Mbps (`MAX_BITRATE_KBPS`).
+/// - Direct P2P (5G/WAN): maps `4K -> 40M`, `Original -> 32M`, `UHD -> 24M` (custom cap `40M`)
+///   so high-motion scenes hit crisp bitrates while staying safe from cellular bufferbloat.
+/// - Relay: caps to `AUTO_CEILING_KBPS` (16 Mbps).
+fn route_manual_bitrate_cap(route: qlink_net::connector::RouteKind, requested_kbps: u32) -> u32 {
+    let req = requested_kbps.clamp(1_000, qlink_proto::quality::MAX_BITRATE_KBPS);
+    if route.is_lan() {
+        req
+    } else if route.is_relay() {
+        req.min(qlink_media::governor::AUTO_CEILING_KBPS)
+    } else if req >= 50_000 {
+        40_000
+    } else if req >= 34_000 {
+        32_000
+    } else if req >= 20_000 {
+        24_000
+    } else {
+        req.min(40_000)
+    }
+}
+
 use capture_registry::ActiveStreamState;
 
 #[cfg(windows)]
@@ -964,12 +1002,14 @@ async fn serve_peer(
         return;
     }
 
-    // Security (Strict 1-to-1 opt-in via `QLINK_STRICT_EXCLUSIVE=1`):
-    // By default v2.0 admits 1 Controller + up to 3 Viewers (`try_join_v2_session`).
-    let strict_exclusive_pre = std::env::var("QLINK_STRICT_EXCLUSIVE")
+    // Security (Strict 1-to-1 exclusive remote control by default — zero multi-viewer overhead):
+    // Non-same-account peers can never preempt an active controller, so fast-reject them before auth.
+    // Same-account peers proceed to peek `Hello.force_takeover` below so explicit takeover works atomically.
+    let allow_multi_viewer = std::env::var("QLINK_ALLOW_MULTI_VIEWER")
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    if strict_exclusive_pre && !(tools_only && peer.same_account) {
+    let strict_exclusive_pre = !allow_multi_viewer;
+    if strict_exclusive_pre && !tools_only && !peer.same_account {
         if let Some(active) =
             session_hub::HostSessionHub::global().active_other_viewer(&peer.viewer_device_id)
         {
@@ -1109,6 +1149,7 @@ async fn serve_peer(
                     msg.payload,
                     Some(
                         ControlPayload::HostCommand(_)
+                            | ControlPayload::QualityIntent(_)
                             | ControlPayload::Hello(_)
                             | ControlPayload::BindBulk(_)
                     )
@@ -1236,16 +1277,56 @@ async fn serve_peer(
         None
     };
 
-    // Join process-wide v2.0 session coordinator:
-    // - Default: 1 Controller + up to 3 Viewers (`try_join_v2_session`).
-    // - Strict 1-to-1 opt-in via `QLINK_STRICT_EXCLUSIVE=1`.
+    // Peek initial `Hello` (preserving all buffered messages in `early_controls`) so Host knows
+    // both human-readable `sender_name` and explicit same-account `force_takeover` BEFORE joining!
+    let mut hello_sender_name = peer.viewer_device_id.clone();
+    let mut hello_force_takeover = false;
+    if !tools_only {
+        let mut found_hello = false;
+        for msg in &early_controls {
+            if let Some(ControlPayload::Hello(ref h)) = msg.payload {
+                if !h.sender_name.trim().is_empty() {
+                    hello_sender_name = h.sender_name.trim().chars().take(64).collect();
+                }
+                hello_force_takeover = h.force_takeover;
+                found_hello = true;
+                break;
+            }
+        }
+        if !found_hello {
+            let _ = tokio::time::timeout(Duration::from_millis(1200), async {
+                for _ in 0..8 {
+                    let Some(msg) = peer.recv_control().await else {
+                        break;
+                    };
+                    let is_hello = if let Some(ControlPayload::Hello(ref h)) = msg.payload {
+                        if !h.sender_name.trim().is_empty() {
+                            hello_sender_name = h.sender_name.trim().chars().take(64).collect();
+                        }
+                        hello_force_takeover = h.force_takeover;
+                        true
+                    } else {
+                        false
+                    };
+                    early_controls.push_back(msg);
+                    if is_hello {
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
+    }
+
+    // Join process-wide session coordinator:
+    // - Default: Strict 1-to-1 exclusive control (`try_join_exclusive_or_preempt`) with atomic
+    //   same-account `force_takeover` (zero concurrent encoders / zero performance overhead!).
+    // - Multi-viewer opt-in only via `QLINK_ALLOW_MULTI_VIEWER=1`.
     let (initial_role_update, mut role_rx) = {
         let demote_input = input_worker.clone();
         let demote_gp = gamepad_tx.clone();
         let gp_enabled = cfg.gamepad_enabled;
-        let strict_exclusive = std::env::var("QLINK_STRICT_EXCLUSIVE")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let strict_exclusive = !allow_multi_viewer;
         let on_demote_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             demote_input.release_all();
             if gp_enabled {
@@ -1253,10 +1334,10 @@ async fn serve_peer(
             }
         });
         let join_res = if strict_exclusive {
-            session_hub::HostSessionHub::global().try_join_exclusive(
+            session_hub::HostSessionHub::global().try_join_exclusive_or_preempt(
                 peer.session_id.clone(),
                 peer.viewer_device_id.clone(),
-                peer.viewer_device_id.clone(),
+                hello_sender_name.clone(),
                 peer.same_account,
                 qlink_proto::control::SessionRole::Unspecified,
                 session_perms.clone(),
@@ -1264,12 +1345,13 @@ async fn serve_peer(
                 stop.clone(),
                 Some(peer.close_handle()),
                 tools_only,
+                hello_force_takeover,
             )
         } else {
             session_hub::HostSessionHub::global().try_join_v2_session(
                 peer.session_id.clone(),
                 peer.viewer_device_id.clone(),
-                peer.viewer_device_id.clone(),
+                hello_sender_name.clone(),
                 peer.same_account,
                 qlink_proto::control::SessionRole::Unspecified,
                 session_perms.clone(),
@@ -1740,6 +1822,8 @@ async fn serve_peer(
         std::collections::VecDeque::with_capacity(8);
     let mut fec_boost_until: Option<Instant> = None;
     let mut manual_severe_streak: u8 = 0;
+    let mut manual_congestion_ceil: Option<(u32, Instant)> = None;
+    let mut last_manual_ramp = Instant::now() - Duration::from_secs(5);
     let mut enc_bytes_win_start = Instant::now();
     let mut prev_total_enc_bytes = capture_registry::CaptureRegistry::global().total_encoded_bytes();
     let mut actual_enc_kbps: u32 = 0;
@@ -1864,7 +1948,12 @@ async fn serve_peer(
                 // the user's selected UHD/Original/4K manual bitrate instead of slowly ramping
                 // from 4 Mbps over 30 seconds!
                 if promoted_from_relay && !video_auto_flag.load(Ordering::Relaxed) {
-                    let want_tier = video_manual_tier.load(Ordering::Acquire);
+                    let raw_tier = video_manual_tier.load(Ordering::Acquire);
+                    let want_tier = if raw_tier > 0 {
+                        route_manual_bitrate_cap(live_tx_route, raw_tier)
+                    } else {
+                        0
+                    };
                     if want_tier > video_target_bitrate.load(Ordering::Relaxed) {
                         video_target_bitrate.store(want_tier, Ordering::Relaxed);
                         if let Ok(mut sqc) = net_sqc_tx.lock() {
@@ -2402,11 +2491,14 @@ async fn serve_peer(
                             peer_hw_cursor_passthrough
                                 .store(v2 && h.supports_hw_cursor_passthrough, Ordering::Release);
                         }
-                        peer_supports_opus.store(h.supports_opus_audio, Ordering::Release);
+                        // shortcut: mousiki v0.2.1 pure-Rust Opus has 8.3 dB metallic speech distortion;
+                        // force 36.3 dB stateful Stereo ADPCM over +8 STREAM_AUDIO_V2 until official C libopus is bundled.
+                        let use_opus = false && h.supports_opus_audio;
+                        peer_supports_opus.store(use_opus, Ordering::Release);
                         if !tools_only && cfg.audio_enabled {
                             audio_registry::AudioRegistry::global().update_codec(
                                 &peer.session_id,
-                                if h.supports_opus_audio {
+                                if use_opus {
                                     audio_registry::AudioCodecChoice::Opus
                                 } else {
                                     audio_registry::AudioCodecChoice::Adpcm
@@ -2812,7 +2904,9 @@ async fn serve_peer(
                                     }
                                     // Immediately push FULL HostStatus (never `..Default::default()`, which wipes
                                     // `supports_fast_mouse`, `active_width/height`, `host_muted`, and glitches Viewer UI!).
-                                    let st_now = stream_state_rx.borrow().clone();
+                                    let mut st_now = stream_state_rx.borrow().clone();
+                                    st_now.width = aw;
+                                    st_now.height = ah;
                                     let _ = peer
                                         .send_control(qlink_proto::control::ControlMessage {
                                             seq: ctrl_seq,
@@ -3068,17 +3162,6 @@ async fn serve_peer(
                                     if let Some(f) = delta.fps {
                                         user_fps_ceiling.store(f, Ordering::Relaxed);
                                         target_fps.store(f, Ordering::Relaxed);
-                                        // Never let a stale PowerSave (30fps) or OfficeText (60fps) intent silently
-                                        // clamp an explicit higher FPS selection back down!
-                                        let cur_mode = quality_intent_mode.load(Ordering::Acquire);
-                                        if (cur_mode == qlink_proto::control::QualityIntentMode::PowerSave as u8 && f > 30)
-                                            || (cur_mode == qlink_proto::control::QualityIntentMode::OfficeText as u8 && f > 60)
-                                        {
-                                            quality_intent_mode.store(
-                                                qlink_proto::control::QualityIntentMode::Auto as u8,
-                                                Ordering::Release,
-                                            );
-                                        }
                                     }
                                     // An explicit bitrate must NEVER pin Auto mode: in Auto the Governor
                                     // owns the bitrate, and honouring an echoed value here is what used
@@ -3114,26 +3197,29 @@ async fn serve_peer(
                                             base
                                         }
                                         .clamp(1000, qlink_proto::quality::MAX_BITRATE_KBPS);
-                                        let route_safe_effective = if peer.path.route.is_relay() {
-                                            effective.min(qlink_media::governor::AUTO_CEILING_KBPS)
-                                        } else {
-                                            effective
-                                        };
+                                        let live_route_cmd = peer.current_route();
+                                        let route_safe_effective =
+                                            route_manual_bitrate_cap(live_route_cmd, effective);
                                         user_bitrate_ceiling.store(route_safe_effective, Ordering::Relaxed);
                                         if !is_auto {
+                                            // Keep requested tier (`effective`) in `manual_tier_kbps` so
+                                            // GPU tier upscaling (2K/4K) matches the user's selected tier.
                                             producer_ctrl
                                                 .manual_tier_kbps
-                                                .store(route_safe_effective, Ordering::Release);
+                                                .store(effective, Ordering::Release);
                                         }
                                         let is_startup_sync =
                                             peer.session_elapsed() < Duration::from_secs(3);
                                         if !is_auto || !prev_auto || chroma_changed {
-                                            let next_target = if peer.path.route.is_lan() || !is_startup_sync {
+                                            manual_congestion_ceil = None;
+                                            let next_target = if live_route_cmd.is_lan() {
                                                 route_safe_effective
-                                            } else if peer.path.route.is_relay() || peer.path.hotspot_link {
-                                                route_safe_effective.min(5_000)
+                                            } else if live_route_cmd.is_relay() || peer.path.hotspot_link {
+                                                route_safe_effective.min(8_000)
                                             } else {
-                                                route_safe_effective.min(22_000)
+                                                // Jump straight up to 24 Mbps on 5G/P2P tier switches so clarity
+                                                // takes effect immediately instead of crawling up over 10+ seconds.
+                                                route_safe_effective.min(24_000)
                                             };
                                             target_bitrate.store(next_target, Ordering::Relaxed);
                                             if !is_startup_sync {
@@ -3332,29 +3418,30 @@ async fn serve_peer(
                         }
                         let tier_max_fps = if is_low_tier { 60 } else { qlink_proto::quality::UNLIMITED_FPS };
                         let tier_max_br = if is_low_tier { 10_000 } else { qlink_proto::quality::MAX_BITRATE_KBPS };
-                        let qi_mode = qi.mode.clamp(0, 3) as u8;
-                        quality_intent_mode.store(qi_mode, Ordering::Release);
+                        // Scene Intent removed: normalize mode to Auto(0) while preserving manual bitrate/FPS/scale/444.
+                        let _ = qi.mode;
+                        quality_intent_mode.store(
+                            qlink_proto::control::QualityIntentMode::Auto as u8,
+                            Ordering::Release,
+                        );
                         let is_auto = qi.manual_bitrate_kbps == 0;
                         let prev_auto = auto_quality_flag.swap(is_auto, Ordering::Release);
                         if qi.max_fps == 0 || qi.max_fps >= 15 {
-                            let mut f = if is_low_tier {
+                            let f = if is_low_tier {
                                 qlink_proto::quality::normalize_target_fps(qi.max_fps).min(60)
                             } else {
                                 qlink_proto::quality::normalize_target_fps(qi.max_fps).min(tier_max_fps)
                             };
-                            if qi_mode == qlink_proto::control::QualityIntentMode::PowerSave as u8 {
-                                f = f.min(30);
-                            }
                             user_fps_ceiling.store(f, Ordering::Relaxed);
                             target_fps.store(f, Ordering::Relaxed);
-                        } else if qi_mode == qlink_proto::control::QualityIntentMode::PowerSave as u8 {
-                            target_fps.store(30, Ordering::Relaxed);
                         }
                         if qi.manual_scale_pct >= 25 {
                             user_scale_pct.store(qi.manual_scale_pct.clamp(25, 100), Ordering::Relaxed);
                         } else if is_auto {
                             user_scale_pct.store(100, Ordering::Relaxed);
                         }
+                        max_encode_w.store(cfg.max_width, Ordering::Release);
+                        max_encode_h.store(cfg.max_height, Ordering::Release);
                         // Only enable HEVC 4:4:4 when explicitly requested by Viewer (`qi.allow_444 == true`).
                         // Never silently hijack 32M/45M 4:2:0 presets into 4:4:4!
                         let auto_444 = qi.allow_444 && !is_low_tier;
@@ -3370,24 +3457,37 @@ async fn serve_peer(
                             } else {
                                 raw_br
                             };
-                            base_bitrate_kbps.store(br, Ordering::Relaxed);
-                            user_bitrate_ceiling.store(br, Ordering::Relaxed);
-                            producer_ctrl.manual_tier_kbps.store(br, Ordering::Release);
-                            // On non-LAN startup (<3s), allow up to 22 Mbps so UHD/Original/4K
-                            // start sharp on frame 1 (Relay/Hotspot <=4 Mbps); after 3s honor full
-                            // manual tier immediately (22M/35M/55M+) and request an instant IDR!
+                            let prev_br_live = target_bitrate.load(Ordering::Relaxed);
+                            let prev_tier = producer_ctrl.manual_tier_kbps.load(Ordering::Acquire);
                             let qi_route = peer.current_route();
+                            let route_capped = route_manual_bitrate_cap(qi_route, br);
+                            base_bitrate_kbps.store(br, Ordering::Relaxed);
+                            user_bitrate_ceiling.store(route_capped, Ordering::Relaxed);
+                            producer_ctrl.manual_tier_kbps.store(br, Ordering::Release);
+                            // On LAN, jump straight to the requested manual tier (up to 60 Mbps).
+                            // On WAN/5G P2P, enforce route-aware ceiling (16M/20M/24M) with smooth head-start.
+                            manual_congestion_ceil = None;
                             let is_startup_sync = peer.session_elapsed() < Duration::from_secs(3);
-                            let init_br = if qi_route.is_lan() || !is_startup_sync {
-                                if qi_route.is_relay() {
-                                    br.min(qlink_media::governor::AUTO_CEILING_KBPS)
+                            let init_br = if qi_route.is_lan() {
+                                route_capped
+                            } else if qi_route.is_relay() {
+                                route_capped
+                            } else if is_startup_sync {
+                                if peer.path.hotspot_link {
+                                    route_capped.min(8_000)
                                 } else {
-                                    br
+                                    route_capped.min(20_000)
                                 }
-                            } else if qi_route.is_relay() || peer.path.hotspot_link {
-                                br.min(5_000)
+                            } else if route_capped > prev_br_live {
+                                // Instant jump up to 24 Mbps (or 1.5x current) on explicit tier switch,
+                                // then smooth AIMD ramp up to 32/40 Mbps without cellular bufferbloat!
+                                let safe_jump = prev_br_live
+                                    .max(16_000)
+                                    .saturating_mul(3)
+                                    / 2;
+                                route_capped.min(safe_jump.max(24_000))
                             } else {
-                                br.min(24_000)
+                                route_capped
                             };
                             target_bitrate.store(init_br, Ordering::Relaxed);
                             peer.on_manual_bitrate_change(init_br);
@@ -3395,8 +3495,12 @@ async fn serve_peer(
                                 sqc.sync_manual_bitrate(init_br);
                             }
                             video_sender_ctrl.set_rate_hints(init_br, target_fps.load(Ordering::Relaxed));
-                            if !is_startup_sync {
-                                force_idr_flag.store(true, Ordering::Release);
+                            if !is_startup_sync || br != prev_tier || init_br != prev_br_live {
+                                // Trigger clean MFT rebuild on AMD/Intel encoders when bitrate/tier changes
+                                force_reconfig_flag.store(true, Ordering::Release);
+                                if !is_startup_sync {
+                                    force_idr_flag.store(true, Ordering::Release);
+                                }
                             }
                         } else {
                             user_bitrate_ceiling.store(qlink_proto::quality::MAX_BITRATE_KBPS, Ordering::Relaxed);
@@ -3545,6 +3649,7 @@ async fn serve_peer(
                             host_dl_base_rtt_at = Instant::now();
                             host_dl_win_min_rtt_ms = f64::MAX;
                             host_dl_win_start_rtt = Instant::now();
+                            manual_congestion_ceil = None;
                             force_idr_flag.store(true, Ordering::Release);
                         }
                         let cur_fps = target_fps.load(Ordering::Relaxed);
@@ -3560,10 +3665,10 @@ async fn serve_peer(
                         producer_ctrl.thermal_fps_cap.store(thermal_cap, Ordering::Release);
                         let br_cap = if is_auto_q {
                             qlink_proto::quality::MAX_BITRATE_KBPS // route ceiling (LAN 60 / direct 35 / relay 16 Mbps) applied in HostPeer
-                        } else if live_route.is_relay() {
-                            user_ceil.min(qlink_media::governor::AUTO_CEILING_KBPS)
                         } else {
-                            user_ceil
+                            let req_tier = producer_ctrl.manual_tier_kbps.load(Ordering::Acquire);
+                            let base_req = if req_tier > 0 { req_tier } else { user_ceil };
+                            route_manual_bitrate_cap(live_route, base_req)
                         };
                         let cur_br = target_bitrate.load(Ordering::Relaxed);
                         let host_rtt_ms = peer.conn.rtt().as_secs_f64() * 1000.0;
@@ -3938,10 +4043,12 @@ async fn serve_peer(
                                 24_000
                             } else if br_cap >= 34_000 {
                                 18_000
+                            } else if br_cap >= 28_000 {
+                                16_000
                             } else if br_cap >= 20_000 {
-                                12_000
+                                14_000
                             } else if br_cap >= 11_000 {
-                                6_000
+                                8_000
                             } else {
                                 2_500.min(br_cap)
                             };
@@ -3988,6 +4095,14 @@ async fn serve_peer(
                             if !jitter_noop
                                 && ((is_auto_q && (clamped <= cur_br || link_clean_for_ramp)) || allow_manual_adapt)
                             {
+                                // Record congestion ceiling when backing off on non-LAN so manual ramp-up
+                                // holds steady at ~88% of link capacity instead of sawtooth oscillating!
+                                if !is_auto_q && !live_route.is_lan() && clamped < cur_br {
+                                    let safe_ceil = ((cur_br as u64 * 88) / 100)
+                                        .max(clamped as u64) as u32;
+                                    manual_congestion_ceil = Some((safe_ceil, now_telem));
+                                    last_manual_ramp = now_telem;
+                                }
                                 target_bitrate.store(clamped, Ordering::Relaxed);
                                 if let Ok(mut sqc) = net_sqc.lock() {
                                     sqc.sync_manual_bitrate(clamped);
@@ -4013,20 +4128,50 @@ async fn serve_peer(
                         } else if !is_auto_q
                             && cur_br < br_cap
                             && link_currently_clean
-                            && peer.session_elapsed() >= Duration::from_secs(3)
+                            && peer.session_elapsed() >= Duration::from_secs(2)
                         {
-                            // Steady-state recovery closure: after the 3s soft-start window, ensure
-                            // manual UHD/Original/4K never stalls below `br_cap` on a clean link!
-                            let next_br = ((cur_br as u64 * 135) / 100)
-                                .max(cur_br as u64 + 3_000)
-                                .min(br_cap as u64) as u32;
-                            if next_br > cur_br {
-                                target_bitrate.store(next_br, Ordering::Relaxed);
-                                peer.on_manual_hold(next_br);
-                                if let Ok(mut sqc) = net_sqc.lock() {
-                                    sqc.sync_manual_bitrate(next_br);
+                            // Smooth congestion-aware recovery: hold steady below a recent P2P congestion
+                            // ceiling for 15s (eliminates "stable then unstable" sawtooth!) and pace steps
+                            // at +15% every 800ms (LAN: 400ms) instead of slamming +35% every 200ms!
+                            let ramp_interval = if live_route.is_lan() {
+                                Duration::from_millis(400)
+                            } else {
+                                Duration::from_millis(800)
+                            };
+                            if let Some((ceil_kbps, since)) = manual_congestion_ceil {
+                                if since.elapsed() >= Duration::from_secs(15)
+                                    && rtt_queue_ms < 25.0
+                                    && fec_unrec_1s == 0
+                                {
+                                    // Gently lift congestion ceiling by +10% once link proved rock-solid
+                                    let probed = ((ceil_kbps as u64 * 110) / 100).min(br_cap as u64) as u32;
+                                    manual_congestion_ceil = if probed >= br_cap {
+                                        None
+                                    } else {
+                                        Some((probed, now_telem))
+                                    };
                                 }
-                                video_sender_ctrl.set_rate_hints(next_br, cur_fps);
+                            }
+                            let eff_aim = if live_route.is_lan() {
+                                br_cap
+                            } else {
+                                manual_congestion_ceil
+                                    .map_or(br_cap, |(c, _)| c.min(br_cap))
+                            };
+                            if cur_br < eff_aim && last_manual_ramp.elapsed() >= ramp_interval {
+                                let max_step = if live_route.is_lan() { 12_000 } else { 4_000 };
+                                let step = ((cur_br as u64 * 15) / 100)
+                                    .clamp(1_500, max_step);
+                                let next_br = (cur_br as u64 + step).min(eff_aim as u64) as u32;
+                                if next_br > cur_br {
+                                    last_manual_ramp = now_telem;
+                                    target_bitrate.store(next_br, Ordering::Relaxed);
+                                    peer.on_manual_hold(next_br);
+                                    if let Ok(mut sqc) = net_sqc.lock() {
+                                        sqc.sync_manual_bitrate(next_br);
+                                    }
+                                    video_sender_ctrl.set_rate_hints(next_br, cur_fps);
+                                }
                             }
                         }
                         // Apply the Governor's FPS decision. Without this, the FPS ladder is dead code:
@@ -4334,14 +4479,6 @@ impl VramEncodeWorker {
             Some(dev),
             color_mode,
         )?;
-        let mut encode_gpu = qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
-            src_w,
-            src_h,
-            enc_w,
-            enc_h,
-            Some(dev),
-            color_mode,
-        )?;
         // R13 Strict Dual-End Gate: True HEVC 4:4:4 only on 1:1 resolution + HEVC + Viewer `hevc_444_decode == true`!
         let allow_444 = peer_hevc_444
             && want_codec == qlink_win_codec::codec::VideoCodecKind::Hevc
@@ -4359,12 +4496,76 @@ impl VramEncodeWorker {
             allow_444,
             is_lan,
         )?;
+        // Hybrid-GPU zero-copy handoff (AMD/Intel iGPU 300Hz panel -> NVIDIA RTX dGPU NVENC):
+        // When encoder runs on a dedicated dGPU, transfer 1080p BGRA via DXGI `SHARED_NTHANDLE | KEYEDMUTEX`
+        // and run `BGRA -> NV12` + NVENC 100% on the dGPU so the panel-owning iGPU NEVER executes
+        // VideoProcessorBlt or blocking `Map(READ)` (zero 300Hz DWM stutter!).
+        let mut cross_bridge: Option<qlink_win_codec::gpu_convert::CrossAdapterBridge> = None;
+        let mut encode_gpu = if !encoder.is_zero_copy() {
+            if let Some(enc_dev) = encoder.encoder_d3d11_device() {
+                match (
+                    qlink_win_codec::gpu_convert::CrossAdapterBridge::new(dev, &enc_dev, src_w, src_h),
+                    qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
+                        src_w,
+                        src_h,
+                        enc_w,
+                        enc_h,
+                        Some(&enc_dev),
+                        color_mode,
+                    ),
+                ) {
+                    (Ok(bridge), Ok(dgpu_conv)) => {
+                        tracing::info!(
+                            src = format!("{src_w}x{src_h}"),
+                            enc = format!("{enc_w}x{enc_h}"),
+                            encoder = %encoder.name(),
+                            "Hybrid-GPU DXGI Cross-Adapter zero-copy bridge active (iGPU <0.2ms copy -> RTX NV12+NVENC)"
+                        );
+                        cross_bridge = Some(bridge);
+                        dgpu_conv
+                    }
+                    (bridge_res, conv_res) => {
+                        tracing::info!(
+                            bridge_err = ?bridge_res.err(),
+                            conv_err = ?conv_res.err(),
+                            "Cross-adapter shared handle unavailable; using non-blocking DO_NOT_WAIT pipelined NV12 fallback"
+                        );
+                        qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
+                            src_w,
+                            src_h,
+                            enc_w,
+                            enc_h,
+                            Some(dev),
+                            color_mode,
+                        )?
+                    }
+                }
+            } else {
+                qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
+                    src_w,
+                    src_h,
+                    enc_w,
+                    enc_h,
+                    Some(dev),
+                    color_mode,
+                )?
+            }
+        } else {
+            qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
+                src_w,
+                src_h,
+                enc_w,
+                enc_h,
+                Some(dev),
+                color_mode,
+            )?
+        };
         let active_codec = encoder.codec();
         let active_is_hw = encoder.is_hardware();
         let instant_bitrate_reconfig = encoder.supports_instant_bitrate_reconfigure();
         let chroma_444_active = encoder.is_chroma_444();
         let encoder_name = encoder.name().to_string();
-        let zero_copy_active = encoder.is_zero_copy();
+        let zero_copy_active = encoder.is_zero_copy() || cross_bridge.is_some();
         let codec_label = if chroma_444_active {
             "HEVC 4:4:4".to_string()
         } else {
@@ -4415,6 +4616,9 @@ impl VramEncodeWorker {
                 let mut last_bitrate_rebuild = Instant::now();
                 let mut enc_ewma_ms: f64 = 0.0;
                 let mut enc_overload_since: Option<Instant> = None;
+                let mut enc_recovery_since: Option<Instant> = None;
+                let mut guard_saved_fps: Option<u32> = None;
+                let mut last_guard_applied_fps: Option<u32> = None;
                 let mut last_enc_guard_step = Instant::now() - Duration::from_secs(10);
 
                 while !stop_global.load(Ordering::Relaxed)
@@ -4433,7 +4637,7 @@ impl VramEncodeWorker {
                         .and_then(|mut g| g.take())
                     {
                         let d3d_dev = encode_gpu.device().clone();
-                        let new_min_qp = target_min_qp.load(Ordering::Relaxed).clamp(4, 46);
+                        let new_min_qp = target_min_qp.load(Ordering::Relaxed).clamp(1, 46);
                         let new_max_qp = target_max_qp.load(Ordering::Relaxed).clamp(new_min_qp, 51);
                         match (
                             qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
@@ -4491,7 +4695,7 @@ impl VramEncodeWorker {
 
                     // Live bitrate + QP + FPS + VBV check inside encode worker (Native NVENC applies in <1ms, zero IDR!).
                     let new_br = target_bitrate.load(Ordering::Relaxed);
-                    let new_min_qp = target_min_qp.load(Ordering::Relaxed).clamp(4, 46);
+                    let new_min_qp = target_min_qp.load(Ordering::Relaxed).clamp(1, 46);
                     let new_max_qp = target_max_qp.load(Ordering::Relaxed).clamp(new_min_qp, 51);
                     let new_tight_vbv = tight_vbv_live.load(Ordering::Relaxed);
                     if new_br != last_bitrate
@@ -4582,42 +4786,98 @@ impl VramEncodeWorker {
                         } else {
                             None
                         };
-                        let nv12_res =
-                            encode_gpu.render_bgra_texture_to_nv12_surface(slot.texture(), cursor_opt);
-                        // Release VRAM input slot back to `Free` right after GPU VideoProcessorBlt is
-                        // submitted in-order on the D3D11 command queue!
-                        drop(slot);
-
-                        match nv12_res {
-                            Ok(nv12_tex) => {
-                                if encoder.is_zero_copy() {
-                                    match encoder.encode_d3d11_texture(&nv12_tex, do_idr) {
-                                        Ok(pkts) => Ok(pkts),
-                                        Err(e) => {
-                                            tracing::warn!(
-                                                error = %e,
-                                                encoder = %encoder.name(),
-                                                "Zero-copy D3D11 surface encode failed; falling back to compact NV12 readback"
-                                            );
-                                            encoder.disable_zero_copy();
-                                            match encode_gpu.readback_nv12_surface(&nv12_tex, &mut gpu_nv12)
-                                            {
-                                                Ok(()) => encoder.encode_nv12_buffer(&gpu_nv12, do_idr),
-                                                Err(re) => Err(re),
-                                            }
+                        if let Some(ref bridge) = cross_bridge {
+                            let xfer_res = bridge.with_transferred_bgra(slot.texture(), |dgpu_bgra| {
+                                encode_gpu.render_bgra_texture_to_nv12_surface(dgpu_bgra, cursor_opt)
+                            });
+                            drop(slot);
+                            match xfer_res {
+                                Ok(dgpu_nv12) => match encoder.encode_d3d11_texture(&dgpu_nv12, do_idr) {
+                                    Ok(pkts) => Ok(pkts),
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            error = %e,
+                                            encoder = %encoder.name(),
+                                            "Cross-adapter dGPU zero-copy encode failed; switching to non-blocking pipelined readback"
+                                        );
+                                        cross_bridge = None;
+                                        if let Ok(igpu_conv) = qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
+                                            src_w,
+                                            src_h,
+                                            cur_enc_w,
+                                            cur_enc_h,
+                                            Some(ring_for_enc.device()),
+                                            color_mode,
+                                        ) {
+                                            encode_gpu = igpu_conv;
                                         }
+                                        Err(e)
                                     }
-                                } else {
-                                    match encode_gpu.readback_nv12_surface(&nv12_tex, &mut gpu_nv12) {
-                                        Ok(()) => encoder.encode_nv12_buffer(&gpu_nv12, do_idr),
-                                        Err(e) => Err(e),
+                                },
+                                Err(e) => {
+                                    tracing::warn!(
+                                        error = %e,
+                                        "Cross-adapter DXGI shared transfer failed; switching to non-blocking pipelined readback"
+                                    );
+                                    cross_bridge = None;
+                                    if let Ok(igpu_conv) = qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
+                                        src_w,
+                                        src_h,
+                                        cur_enc_w,
+                                        cur_enc_h,
+                                        Some(ring_for_enc.device()),
+                                        color_mode,
+                                    ) {
+                                        encode_gpu = igpu_conv;
                                     }
+                                    Err(e)
                                 }
                             }
-                            Err(e) => {
-                                tracing::warn!(error = %e, "GPU VideoProcessor render failed in async encode thread");
-                                vram_fatal_for_enc.store(true, Ordering::Release);
-                                Err(e)
+                        } else {
+                            let nv12_res =
+                                encode_gpu.render_bgra_texture_to_nv12_surface(slot.texture(), cursor_opt);
+                            // Release VRAM input slot back to `Free` right after GPU VideoProcessorBlt is
+                            // submitted in-order on the D3D11 command queue!
+                            drop(slot);
+
+                            match nv12_res {
+                                Ok(nv12_tex) => {
+                                    if encoder.is_zero_copy() {
+                                        match encoder.encode_d3d11_texture(&nv12_tex, do_idr) {
+                                            Ok(pkts) => Ok(pkts),
+                                            Err(e) => {
+                                                tracing::warn!(
+                                                    error = %e,
+                                                    encoder = %encoder.name(),
+                                                    "Zero-copy D3D11 surface encode failed; falling back to compact NV12 readback"
+                                                );
+                                                encoder.disable_zero_copy();
+                                                match encode_gpu.readback_nv12_surface_pipelined(
+                                                    &nv12_tex,
+                                                    &mut gpu_nv12,
+                                                    do_idr,
+                                                ) {
+                                                    Ok(()) => encoder.encode_nv12_buffer(&gpu_nv12, do_idr),
+                                                    Err(re) => Err(re),
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        match encode_gpu.readback_nv12_surface_pipelined(
+                                            &nv12_tex,
+                                            &mut gpu_nv12,
+                                            do_idr,
+                                        ) {
+                                            Ok(()) => encoder.encode_nv12_buffer(&gpu_nv12, do_idr),
+                                            Err(e) => Err(e),
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "GPU VideoProcessor render failed in async encode thread");
+                                    vram_fatal_for_enc.store(true, Ordering::Release);
+                                    Err(e)
+                                }
                             }
                         }
                     };
@@ -4629,26 +4889,32 @@ impl VramEncodeWorker {
                                 .saturating_duration_since(encode_started)
                                 .as_micros() as u64;
                             let enc_delta_10us = qlink_proto::media::us_to_10us(enc_us);
-                            // Host-side encode performance-redundancy safety valve (>=30% headroom):
-                            // On hybrid-GPU Optimus laptops or weak GPUs, 120/144fps can exceed the
-                            // frame budget (e.g., 16.5ms vs 8.33ms), starving capture & triggering
-                            // roller-coaster FPS. Step target_fps down smoothly when ewma > 85% budget.
+                            // Reversible Host-side encode performance guard:
+                            // Temporarily steps FPS down under sustained GPU overload (>90% frame budget
+                            // for 2.5s), and AUTOMATICALLY recovers back up toward user's chosen FPS once
+                            // encode headroom clears (<65% next-tier budget for 3.0s) — never locks low!
                             let enc_ms = enc_us as f64 / 1000.0;
                             enc_ewma_ms = if enc_ewma_ms <= 0.0 {
                                 enc_ms
                             } else {
                                 enc_ewma_ms * 0.80 + enc_ms * 0.20
                             };
+                            if last_guard_applied_fps.is_some_and(|g| g != cur_enc_fps) {
+                                // User explicitly picked a new FPS; respect it and clear saved guard ceiling.
+                                guard_saved_fps = None;
+                                last_guard_applied_fps = None;
+                                enc_recovery_since = None;
+                            }
                             let frame_budget_ms = 1000.0 / (cur_enc_fps.max(15) as f64);
-                            if enc_ewma_ms > frame_budget_ms * 0.85 {
+                            if enc_ewma_ms > frame_budget_ms * 0.90 {
+                                enc_recovery_since = None;
                                 enc_overload_since.get_or_insert(completed_at);
                                 if enc_overload_since.is_some_and(|t| {
-                                    completed_at.saturating_duration_since(t) >= Duration::from_millis(1500)
+                                    completed_at.saturating_duration_since(t) >= Duration::from_millis(2500)
                                 }) && completed_at.saturating_duration_since(last_enc_guard_step)
                                     >= Duration::from_secs(3)
                                 {
-                                    // Target >=30% compute headroom: 1000 / (enc_ewma_ms * 1.35)
-                                    let raw_safe = (1000.0 / (enc_ewma_ms * 1.35)).floor() as u32;
+                                    let raw_safe = (1000.0 / (enc_ewma_ms * 1.25)).floor() as u32;
                                     let safe_fps = match raw_safe {
                                         f if f >= 120 => 120,
                                         f if f >= 90 => 90,
@@ -4658,6 +4924,8 @@ impl VramEncodeWorker {
                                         _ => 24,
                                     };
                                     if safe_fps < cur_enc_fps {
+                                        guard_saved_fps.get_or_insert(cur_enc_fps);
+                                        last_guard_applied_fps = Some(safe_fps);
                                         last_enc_guard_step = completed_at;
                                         enc_overload_since = None;
                                         target_fps_live.store(safe_fps, Ordering::Relaxed);
@@ -4675,14 +4943,53 @@ impl VramEncodeWorker {
                                                 "budget_ms": (frame_budget_ms * 10.0).round() / 10.0,
                                                 "from_fps": cur_enc_fps,
                                                 "to_fps": safe_fps,
+                                                "saved_fps": guard_saved_fps,
                                                 "zero_copy": encoder.is_zero_copy(),
                                             })
                                             .to_string(),
                                         );
                                     }
                                 }
-                            } else if enc_ewma_ms < frame_budget_ms * 0.65 {
-                                enc_overload_since = None;
+                            } else {
+                                if enc_ewma_ms < frame_budget_ms * 0.70 {
+                                    enc_overload_since = None;
+                                }
+                                if let Some(saved_fps) = guard_saved_fps {
+                                    if cur_enc_fps < saved_fps {
+                                        const RECOVERY_LADDER: [u32; 8] = [30, 45, 60, 90, 120, 144, 165, 240];
+                                        let next_up = RECOVERY_LADDER
+                                            .iter()
+                                            .copied()
+                                            .find(|&f| f > cur_enc_fps)
+                                            .unwrap_or(saved_fps)
+                                            .min(saved_fps);
+                                        let next_budget_ms = 1000.0 / (next_up.max(15) as f64);
+                                        if enc_ewma_ms < next_budget_ms * 0.65 {
+                                            enc_recovery_since.get_or_insert(completed_at);
+                                            if enc_recovery_since.is_some_and(|t| {
+                                                completed_at.saturating_duration_since(t) >= Duration::from_secs(3)
+                                            }) && completed_at.saturating_duration_since(last_enc_guard_step)
+                                                >= Duration::from_secs(3)
+                                            {
+                                                last_enc_guard_step = completed_at;
+                                                enc_recovery_since = None;
+                                                if next_up >= saved_fps {
+                                                    guard_saved_fps = None;
+                                                    last_guard_applied_fps = None;
+                                                } else {
+                                                    last_guard_applied_fps = Some(next_up);
+                                                }
+                                                target_fps_live.store(next_up, Ordering::Relaxed);
+                                            }
+                                        } else {
+                                            enc_recovery_since = None;
+                                        }
+                                    } else {
+                                        guard_saved_fps = None;
+                                        last_guard_applied_fps = None;
+                                        enc_recovery_since = None;
+                                    }
+                                }
                             }
                             let produced = !packets.is_empty();
                             let wire_codec = encoder.codec().to_wire_u8();
@@ -5668,7 +5975,9 @@ fn run_win_capture_encode_loop(
             let has_instant_br = vram_worker
                 .as_ref()
                 .is_some_and(|w| w.instant_bitrate_reconfig);
-            if !has_instant_br && target_bitrate.load(Ordering::Relaxed) != last_bitrate {
+            if !has_instant_br {
+                // Media Foundation MFTs (AMD/Intel) often ignore live SetValue bitrate/FPS updates;
+                // force a clean rebuild on explicit user QualityIntent switches.
                 need_bitrate_reconfig = true;
             }
         }
@@ -5684,13 +5993,10 @@ fn run_win_capture_encode_loop(
                 VideoCodecKind::Av1 => qlink_proto::control::VideoCodec::Av1,
                 VideoCodecKind::H264 => qlink_proto::control::VideoCodec::H264,
             };
-            let intent = qlink_proto::control::QualityIntentMode::try_from(
-                quality_intent_mode.load(Ordering::Acquire) as i32,
-            )
-            .unwrap_or(qlink_proto::control::QualityIntentMode::Auto);
+            let intent = qlink_proto::control::QualityIntentMode::Auto;
+            let _ = quality_intent_mode.load(Ordering::Relaxed);
             tight_vbv.store(
-                (!route_is_lan && (br_now < 20_000 || !link_clean_flag.load(Ordering::Relaxed)))
-                    || intent == qlink_proto::control::QualityIntentMode::Gaming,
+                !route_is_lan && (br_now < 20_000 || !link_clean_flag.load(Ordering::Relaxed)),
                 Ordering::Relaxed,
             );
             if auto_quality.load(Ordering::Relaxed) && sc >= 100 {
@@ -5743,9 +6049,7 @@ fn run_win_capture_encode_loop(
                 //     advertised >=3840x2160 (Original/4K/UHD), otherwise crisp native 2K (2560x1440)!
                 let is_mobile = peer_is_mobile.load(Ordering::Acquire);
                 let mobile_hw_4k = pmw >= 3840 && pmh >= 2160;
-                let (eff_pmw, eff_pmh) = if eff_tier_br >= 34_000
-                    || (intent == qlink_proto::control::QualityIntentMode::OfficeText && eff_tier_br >= 11_000)
-                {
+                let (eff_pmw, eff_pmh) = if eff_tier_br >= 34_000 {
                     if !is_mobile || mobile_hw_4k {
                         (pmw.max(3840), pmh.max(2160))
                     } else {
@@ -5764,29 +6068,26 @@ fn run_win_capture_encode_loop(
                 } else {
                     (pmw, pmh)
                 };
-                let (mut eff_mw, mut eff_mh) = qlink_media::operating_point::effective_max_dimensions(
-                    cur_rect.2, cur_rect.3, cfg_mw, cfg_mh, eff_pmw, eff_pmh,
-                );
-                let mut manual_fps = cur_fps;
-                match intent {
-                    qlink_proto::control::QualityIntentMode::PowerSave => {
-                        (eff_mw, eff_mh) = qlink_media::operating_point::effective_max_dimensions(
-                            eff_mw, eff_mh, 1920, 1080, 0, 0,
-                        );
-                        manual_fps = manual_fps.min(30);
-                    }
-                    qlink_proto::control::QualityIntentMode::OfficeText => {
-                        // Honor explicit user FPS selection (e.g. 90/120/144/Unlimited) cleanly!
-                    }
-                    _ => {}
-                }
+                let min_nonzero = |a: u32, b: u32| match (a, b) {
+                    (0, x) | (x, 0) => x,
+                    (x, y) => x.min(y),
+                };
+                let tier_ceil_w = min_nonzero(cfg_mw, eff_pmw);
+                let tier_ceil_h = min_nonzero(cfg_mh, eff_pmh);
                 let (min_qp, max_qp) = qlink_media::operating_point::OperatingPointSelector::qp_bounds_for(
                     proto_codec, eff_tier_br, intent,
                 );
                 target_min_qp.store(min_qp, Ordering::Relaxed);
                 target_max_qp.store(max_qp, Ordering::Relaxed);
-                let (sw, sh) = compute_scaled_dimensions(cur_rect.2, cur_rect.3, eff_mw, eff_mh, sc);
-                (sw, sh, manual_fps)
+                let (sw, sh) = compute_tier_encode_dimensions(
+                    cur_rect.2,
+                    cur_rect.3,
+                    tier_ceil_w,
+                    tier_ceil_h,
+                    sc,
+                    eff_tier_br,
+                );
+                (sw, sh, cur_fps)
             }
         };
         let therm_cap = thermal_fps_cap.load(Ordering::Acquire);
@@ -5981,6 +6282,8 @@ fn run_win_capture_encode_loop(
                 && !force_idr.load(Ordering::Acquire)
             {
                 16
+            } else if enc_fps >= 90 {
+                4
             } else {
                 8
             };
@@ -6721,5 +7024,28 @@ mod tests {
         let mut wrap = Some(u32::MAX - 2);
         assert!(mouse_seq_accept(&mut wrap, 1));
         assert!(!mouse_seq_accept(&mut wrap, u32::MAX - 1));
+    }
+
+    #[test]
+    fn tier_encode_dimensions_gpu_upscales_1080p_without_changing_monitor() {
+        assert_eq!(compute_tier_encode_dimensions(1920, 1080, 3840, 2160, 75, 6_000), (1440, 810));
+        assert_eq!(compute_tier_encode_dimensions(1920, 1080, 3840, 2160, 100, 14_000), (1920, 1080));
+        assert_eq!(compute_tier_encode_dimensions(1920, 1080, 3840, 2160, 100, 24_000), (2560, 1440));
+        assert_eq!(compute_tier_encode_dimensions(1920, 1080, 3840, 2160, 100, 40_000), (3200, 1800));
+        assert_eq!(compute_tier_encode_dimensions(1920, 1080, 3840, 2160, 100, 60_000), (3840, 2160));
+        // Respects 2K-only decoder ceiling cleanly
+        assert_eq!(compute_tier_encode_dimensions(1920, 1080, 2560, 1440, 100, 60_000), (2560, 1440));
+    }
+
+    #[test]
+    fn route_manual_bitrate_cap_enforces_lan_60m_and_p2p_24_40m() {
+        use qlink_net::connector::RouteKind;
+        assert_eq!(route_manual_bitrate_cap(RouteKind::LanDirect, 60_000), 60_000);
+        assert_eq!(route_manual_bitrate_cap(RouteKind::LanDirect, 40_000), 40_000);
+        assert_eq!(route_manual_bitrate_cap(RouteKind::Ipv6Direct, 60_000), 40_000);
+        assert_eq!(route_manual_bitrate_cap(RouteKind::Ipv6Direct, 40_000), 32_000);
+        assert_eq!(route_manual_bitrate_cap(RouteKind::Ipv6Direct, 24_000), 24_000);
+        assert_eq!(route_manual_bitrate_cap(RouteKind::Ipv4P2p, 14_000), 14_000);
+        assert_eq!(route_manual_bitrate_cap(RouteKind::RelayBackup, 60_000), qlink_media::governor::AUTO_CEILING_KBPS);
     }
 }

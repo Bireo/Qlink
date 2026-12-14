@@ -2684,7 +2684,7 @@ async fn power_device_handler(
     )
 }
 
-pub const LATEST_CLIENT_VERSION: &str = "2.1.6";
+pub const LATEST_CLIENT_VERSION: &str = "2.1.7";
 const DEFAULT_PUBLIC_ORIGIN: &str = "https://8.156.41.13";
 
 fn load_update_manifest() -> Option<serde_json::Value> {
@@ -2760,20 +2760,20 @@ fn build_effective_update_manifest(origin: &str) -> serde_json::Value {
     }
     serde_json::json!({
         "version": LATEST_CLIENT_VERSION,
-        "notes": "电脑端顶部虚拟屏栏改版，修复 4K 原画与音频体验，优化局域网、P2P 及 4G 弱网延迟。",
+        "notes": "v2.1.7 全面升级画质清晰度、P2P/局域网连接性能、双显卡零卡顿与移动端交互体验。",
         "mandatory": false,
         "windows": {
-            "url": format!("https://github.com/Bireo/Qlink/releases/download/v{LATEST_CLIENT_VERSION}/Qlink_{LATEST_CLIENT_VERSION}_x64-setup.exe"),
+            "url": format!("{origin}/downloads/Qlink_{LATEST_CLIENT_VERSION}_x64-setup.exe"),
             "sha256": "",
             "size": 0
         },
         "android": {
-            "url": format!("https://github.com/Bireo/Qlink/releases/download/v{LATEST_CLIENT_VERSION}/Qlink-Android-{LATEST_CLIENT_VERSION}.apk"),
+            "url": format!("{origin}/downloads/Qlink-Android-{LATEST_CLIENT_VERSION}.apk"),
             "sha256": "",
             "size": 0
         },
         "ios": {
-            "url": format!("https://github.com/Bireo/Qlink/releases/download/v{LATEST_CLIENT_VERSION}/Qlink-iOS-{LATEST_CLIENT_VERSION}.ipa"),
+            "url": format!("{origin}/downloads/Qlink-iOS-{LATEST_CLIENT_VERSION}.ipa"),
             "sha256": "",
             "size": 0,
             "altstore_source_url": altstore_url
@@ -3871,11 +3871,11 @@ mod update_tests {
         assert!(m["android"]["url"]
             .as_str()
             .unwrap()
-            .starts_with("https://github.com/Bireo/Qlink/releases/download/v"));
+            .starts_with("https://hub.example.com/downloads/Qlink-Android-"));
         assert!(m["ios"]["url"]
             .as_str()
             .unwrap()
-            .starts_with("https://github.com/Bireo/Qlink/releases/download/v"));
+            .starts_with("https://hub.example.com/downloads/Qlink-iOS-"));
         assert_eq!(
             m["ios"]["altstore_source_url"].as_str(),
             Some("https://hub.example.com/api/update/altstore-source.json")

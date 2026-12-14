@@ -21,8 +21,9 @@ pub const MAX_CONCURRENT_VIEWERS: usize = 4;
 pub const CAPTURE_GRACE_PERIOD: Duration = Duration::from_secs(10);
 #[cfg(test)]
 pub const RENDITION_GRACE_PERIOD: Duration = Duration::from_secs(5);
-// Tight 4-frame subscriber channel eliminates 12-frame stale backlog spirals (>180ms age drop -> IDR storm)
-const SUBSCRIBER_QUEUE_CAP: usize = 4;
+// 8-frame subscriber channel absorbs 120/144fps OS scheduling bursts without triggering IDR storms
+// (stale frames >120ms are still dropped downstream in video_tx_task).
+const SUBSCRIBER_QUEUE_CAP: usize = 8;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ActiveStreamState {

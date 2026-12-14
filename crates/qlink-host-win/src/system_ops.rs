@@ -391,7 +391,7 @@ pub fn primary_physical_refresh_hz() -> u32 {
                 .filter(|d| !d.is_virtual && d.refresh_hz >= 30)
                 .max_by_key(|d| d.refresh_hz)
         })
-        .map(|d| d.refresh_hz.clamp(60, 240))
+        .map(|d| d.refresh_hz.clamp(60, 600))
         .unwrap_or(60)
 }
 
@@ -445,9 +445,12 @@ pub fn apply_display_resolution_with_hz(
         } else {
             max_hz
         };
-        return apply_exact_mode(&dev_wide, mw, mh, Some(try_primary))
-            .or_else(|_| apply_exact_mode(&dev_wide, mw, mh, Some(max_hz)))
-            .or_else(|_| apply_exact_mode(&dev_wide, mw, mh, None));
+        let high_res = apply_exact_mode(&dev_wide, mw, mh, Some(try_primary))
+            .or_else(|_| apply_exact_mode(&dev_wide, mw, mh, Some(max_hz)));
+        if orig_hz >= 120 && max_hz >= 120 {
+            return high_res;
+        }
+        return high_res.or_else(|_| apply_exact_mode(&dev_wide, mw, mh, None));
     }
 
     // 2. Non-standard / phone aspect-ratio request (e.g. 2556x1179): ALWAYS try with preserved

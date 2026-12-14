@@ -231,9 +231,23 @@ struct QlinkLogoView: View {
         darkStyle ?? (systemColorScheme == .dark)
     }
 
+    private var resolvedLogoImage: Image {
+        if let catalogImg = UIImage(named: "QlinkLogo") {
+            return Image(uiImage: catalogImg)
+        }
+        let primaryName = useDark ? "QlinkLogo" : "QlinkLogoLight"
+        let fallbackName = useDark ? "QlinkLogoLight" : "QlinkLogo"
+        if let path = Bundle.main.path(forResource: primaryName, ofType: "png")
+            ?? Bundle.main.path(forResource: fallbackName, ofType: "png"),
+           let fileImg = UIImage(contentsOfFile: path) {
+            return Image(uiImage: fileImg)
+        }
+        return Image("QlinkLogo")
+    }
+
     var body: some View {
         let radius = size * 0.23
-        Image("QlinkLogo")
+        resolvedLogoImage
             .resizable()
             .interpolation(.high)
             .aspectRatio(contentMode: .fill)

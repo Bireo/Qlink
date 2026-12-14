@@ -231,6 +231,8 @@ struct IOSRemoteWorkspaceShell: View {
     @State private var lastTouchMoveTime: CFTimeInterval = 0
     @State private var touchMovedDist: CGFloat = 0
     @State private var touchMovedPt: CGFloat = 0
+    @State private var smoothedPointerVel: CGFloat = 0
+    @State private var tapAnchorNorm: CGPoint = CGPoint(x: 0.5, y: 0.5)
     @State private var lastTapEndedAt: Date = .distantPast
     @State private var isPotentialDoubleTapDrag = false
     @State private var dragButtonHeld = false
@@ -395,19 +397,20 @@ struct IOSRemoteWorkspaceShell: View {
         let screenX = (baseX - bw * 0.5) * zoomScale + bw * 0.5 + panOffset.x
         let screenY = (baseY - bh * 0.5) * zoomScale + bh * 0.5 + panOffset.y
 
-        let marginX = max(24, bw * 0.11)
-        let marginY = max(24, bh * 0.11)
+        let marginX = max(28, bw * 0.14)
+        let marginY = max(28, bh * 0.14)
         var nextPan = panOffset
+        let edgeEase: CGFloat = 0.42
 
         if screenX < marginX {
-            nextPan.x += (marginX - screenX)
+            nextPan.x += (marginX - screenX) * edgeEase
         } else if screenX > bw - marginX {
-            nextPan.x -= (screenX - (bw - marginX))
+            nextPan.x -= (screenX - (bw - marginX)) * edgeEase
         }
         if screenY < marginY {
-            nextPan.y += (marginY - screenY)
+            nextPan.y += (marginY - screenY) * edgeEase
         } else if screenY > bh - marginY {
-            nextPan.y -= (screenY - (bh - marginY))
+            nextPan.y -= (screenY - (bh - marginY)) * edgeEase
         }
 
         let maxPanX = max(0, (bw * zoomScale - bw) * 0.5)
@@ -568,10 +571,12 @@ struct IOSRemoteWorkspaceShell: View {
             lastTouchMoveTime = CACurrentMediaTime()
             touchMovedDist = 0
             touchMovedPt = 0
+            smoothedPointerVel = 0
             longPressFired = false
             longPressTask?.cancel()
 
             if store.inputMode == .touch {
+                tapAnchorNorm = pt
                 cursorModel.norm = pt
                 bridge.sendMouseAbs(x: x, y: y)
                 if store.showKeyboard || imeKeyboardHeight > 16 {
@@ -586,14 +591,16 @@ struct IOSRemoteWorkspaceShell: View {
                     isPotentialDoubleTapDrag = now.timeIntervalSince(lastTapEndedAt) < 0.26
                 }
             } else {
-                // Disable swipe-after-tap accidental drag in virtual mouse mode; long-press drag stays available.
-                isPotentialDoubleTapDrag = false
+                // Anchor cursor at touch-down so finger lift-off micro-slip never misses small buttons;
+                // support ergonomic tap-and-a-half drag (double-tap-and-hold) like Precision Touchpad.
+                tapAnchorNorm = cursorModel.norm
+                isPotentialDoubleTapDrag = now.timeIntervalSince(lastTapEndedAt) < 0.24
             }
 
-            // 240ms crisp long-press activates Left-Button Drag Selection mode with 8pt jitter tolerance.
+            // 280ms ergonomic long-press activates Left-Button Drag Selection mode with 8pt jitter tolerance.
             if !(store.inputMode == .touch && store.tabletTouchMode) {
                 longPressTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 240_000_000)
+                    try? await Task.sleep(nanoseconds: 280_000_000)
                     guard !Task.isCancelled, !longPressFired, !dragButtonHeld, touchMovedPt < 8.0 else { return }
                     longPressFired = true
                     dragButtonHeld = true
@@ -615,6 +622,10 @@ struct IOSRemoteWorkspaceShell: View {
             let dxPt = CGFloat(relDx) * vidW * max(1.0, zoomScale)
             let dyPt = CGFloat(relDy) * vidH * max(1.0, zoomScale)
             let stepPt = hypot(dxPt, dyPt)
+            // Stationary sub-pixel tremor deadzone prevents pointer drift while aiming or lifting off
+            if touchMovedPt < 3.5 && stepPt < 0.35 {
+                return
+            }
             let stepMag = CGFloat(hypot(relDx, relDy))
             touchMovedDist += stepMag
             touchMovedPt += stepPt
@@ -623,24 +634,36 @@ struct IOSRemoteWorkspaceShell: View {
             }
 
             if store.inputMode == .mousePointer {
-                // Frame-rate-independent S-curve acceleration: 0.78x micro-precision (<60 pt/s) -> 2.1x fast sweep
-                let velPtsPerSec = stepPt / CGFloat(dt)
+                if isPotentialDoubleTapDrag && !dragButtonHeld && touchMovedPt >= 8.0 {
+                    dragButtonHeld = true
+                    store.triggerHapticClick()
+                    bridge.sendMouseAbs(x: Float(cursorModel.norm.x), y: Float(cursorModel.norm.y))
+                    bridge.sendMouseButton(1, pressed: true)
+                }
+                // EMA-smoothed 3-zone natural trackpad S-curve:
+                // Precision (<45 pt/s): 0.70x..1.0x | Natural (45..240): 1.0x..1.38x | Fast flick (>240): up to 2.55x
+                let rawVel = stepPt / CGFloat(dt)
+                smoothedPointerVel = smoothedPointerVel == 0 ? rawVel : (smoothedPointerVel * 0.52 + rawVel * 0.48)
+                let vel = smoothedPointerVel
                 let baseGain = CGFloat(store.pointerSpeed)
                 let accel: CGFloat
                 if store.smartMouseEnabled {
-                    if velPtsPerSec < 60.0 {
-                        accel = 0.78 + (velPtsPerSec / 60.0) * 0.22
+                    if vel < 45.0 {
+                        accel = 0.70 + (vel / 45.0) * 0.30
+                    } else if vel < 240.0 {
+                        accel = 1.0 + ((vel - 45.0) / 195.0) * 0.38
                     } else {
-                        accel = 1.0 + min(1.10, (velPtsPerSec - 60.0) / 620.0)
+                        accel = 1.38 + min(1.17, (vel - 240.0) / 520.0)
                     }
                 } else {
                     accel = 1.0
                 }
                 let gain = baseGain * accel
-                let isoDenom = max(160.0, min(vidW, vidH) * max(1.0, zoomScale))
+                // Geometric-mean reference span balances landscape horizontal reach with portrait vertical precision
+                let refSpan = max(160.0, sqrt(vidW * vidH) * max(1.0, zoomScale))
                 let next = CGPoint(
-                    x: min(1, max(0, cursorModel.norm.x + (dxPt / (isoDenom * aspect)) * gain)),
-                    y: min(1, max(0, cursorModel.norm.y + (dyPt / isoDenom) * gain))
+                    x: min(1, max(0, cursorModel.norm.x + (dxPt / (refSpan * sqrt(aspect))) * gain * 1.12)),
+                    y: min(1, max(0, cursorModel.norm.y + (dyPt / (refSpan / sqrt(aspect))) * gain))
                 )
                 cursorModel.norm = next
                 autoPanViewportForCursor(next)
@@ -664,9 +687,11 @@ struct IOSRemoteWorkspaceShell: View {
                 dragButtonHeld = false
                 isPotentialDoubleTapDrag = false
                 bridge.sendMouseButton(1, pressed: false)
-            } else if !longPressFired && touchMovedPt < 12.0 {
-                // Consistent 12pt physical tap slop across portrait & landscape + crisp 14ms click pulse.
-                bridge.sendMouseAbs(x: Float(cursorModel.norm.x), y: Float(cursorModel.norm.y))
+            } else if !longPressFired && touchMovedPt < 10.5 {
+                // Click at touch-down anchor to neutralize finger lift-off micro-drift on small targets
+                let clickNorm = tapAnchorNorm
+                cursorModel.norm = clickNorm
+                bridge.sendMouseAbs(x: Float(clickNorm.x), y: Float(clickNorm.y))
                 bridge.sendMouseButton(1, pressed: true)
                 Task { @MainActor in
                     try? await Task.sleep(nanoseconds: 14_000_000)
@@ -699,6 +724,8 @@ struct IOSRemoteWorkspaceShell: View {
         let showControlBars = !store.viewOnly && !store.toolbarCollapsed && !store.showKeyboard && !store.showKeymapEditor
         let bottomReserve: CGFloat = (!store.isLandscape && showControlBars) ? 44 : 0
         let rightReserve: CGFloat = (store.isLandscape && showControlBars) ? 48 : 0
+        let screenLong = max(UIScreen.main.bounds.width, UIScreen.main.bounds.height)
+        let landscapeDrawerWidth: CGFloat = min(336, max(308, screenLong * 0.39))
         let winSafe = Self.currentWindowSafeInsets()
         // Real Dynamic Island / Notch anti-occlusion: when enabled, inset the remote video stage
         // cleanly away from hardware cutouts (left/right in landscape, top in portrait).
@@ -951,7 +978,7 @@ struct IOSRemoteWorkspaceShell: View {
                                     bumpUiActivity()
                                 }
                             )
-                            .frame(width: 284)
+                            .frame(width: landscapeDrawerWidth)
                             .padding(.vertical, 6)
                             .padding(.trailing, (!store.toolbarCollapsed && !store.viewOnly) ? 56 : 6)
                             .transition(.move(edge: .trailing).combined(with: .opacity))
@@ -1236,17 +1263,23 @@ struct IOSRemoteWorkspaceShell: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
 
-            // Transient Toast
+            // Transient Toast (compact bottom-center floating pill, 2s auto-dismiss, never blocks top HUD/notch)
             if let toast = store.inlineToast {
                 VStack {
-                    Text(toast)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .remoteFlatSurface(in: Capsule(), fill: RemotePalette.drawerBg.opacity(0.92))
-                        .padding(.top, 12)
                     Spacer()
+                    Text(toast)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .remoteFlatSurface(in: Capsule(), fill: RemotePalette.drawerBg.opacity(0.88))
+                        .padding(.bottom, 24)
+                        .padding(
+                            .trailing,
+                            (store.isLandscape && store.showDrawer)
+                                ? (landscapeDrawerWidth + ((!store.toolbarCollapsed && !store.viewOnly) ? 62 : 12))
+                                : 0
+                        )
                 }
                 .allowsHitTesting(false)
             }
@@ -1394,6 +1427,11 @@ struct IOSRemoteWorkspaceShell: View {
                 connectHapticPlayed = false
             }
         }
+        .onChange(of: bridge.authChallengeRequired) { needed in
+            if !needed && bridge.isConnected {
+                syncHostSettingsIfConnected()
+            }
+        }
         .onChange(of: bridge.hasFirstVideoFrame) { ready in
             if ready && !connectHapticPlayed {
                 connectHapticPlayed = true
@@ -1439,7 +1477,7 @@ struct IOSRemoteWorkspaceShell: View {
                                 bgTimeoutTask?.cancel()
                                 store.micActive = false
                                 bridge.setMicCaptureEnabled(false)
-                                store.inlineToast = "后台保活时间已到，已自动安全断开远控"
+                                store.showTransientToast("后台超时，已断开")
                                 onExit()
                             }
                             if bgTaskId != .invalid {
@@ -1457,7 +1495,7 @@ struct IOSRemoteWorkspaceShell: View {
                             bgEnteredAt = nil
                             store.micActive = false
                             bridge.setMicCaptureEnabled(false)
-                            store.inlineToast = "后台停留已超过 35 秒，已自动断开远控"
+                            store.showTransientToast("后台超时，已断开")
                             onExit()
                         }
                         if bgTaskId != .invalid {
@@ -1482,7 +1520,7 @@ struct IOSRemoteWorkspaceShell: View {
                     if bridge.isConnected && elapsedBgSec >= bgAutoDisconnectSec {
                         store.micActive = false
                         bridge.setMicCaptureEnabled(false)
-                        store.inlineToast = "后台停留已超过 35 秒，已自动断开远控"
+                        store.showTransientToast("后台超时，已断开")
                         onExit()
                     } else {
                         videoController.flush()
@@ -1495,7 +1533,8 @@ struct IOSRemoteWorkspaceShell: View {
                             resumeWatchdogTask = Task { @MainActor in
                                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                                 guard !Task.isCancelled else { return }
-                                if !bridge.isConnected || bridge.lastVideoFrameAt <= prevFrameAt {
+                                // Compare pure Double timestamps (avoids xtool Linux Swift 6.4 Foundation Date.<= thunk crash on iOS 26/27)
+                                if !bridge.isConnected || bridge.lastVideoFrameAt.timeIntervalSinceReferenceDate <= prevFrameAt.timeIntervalSinceReferenceDate {
                                     onToggleRelayReconnect(store.forceRelayBoost)
                                 }
                             }
@@ -1597,6 +1636,17 @@ struct IOSRemoteWorkspaceShell: View {
                             Task { @MainActor in
                                 try? await Task.sleep(nanoseconds: 20_000_000)
                                 bridge.sendMouseButton(2, pressed: false)
+                            }
+                        }
+                    },
+                    onThreeFingerMiddleClick: {
+                        if !store.viewOnly {
+                            store.triggerHapticClick()
+                            bridge.sendMouseAbs(x: Float(cursorModel.norm.x), y: Float(cursorModel.norm.y))
+                            bridge.sendMouseButton(3, pressed: true)
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 20_000_000)
+                                bridge.sendMouseButton(3, pressed: false)
                             }
                         }
                     }

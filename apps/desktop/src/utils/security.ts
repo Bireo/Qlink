@@ -462,9 +462,6 @@ export function loadSafePrefs(storageGet: (key: string) => string | null): Prefs
         ? parsed.closeAction
         : DEFAULT_PREFS.closeAction,
       autoQuality: typeof parsed.autoQuality === "boolean" ? parsed.autoQuality : DEFAULT_PREFS.autoQuality,
-      qualityIntent: ["auto", "office_text", "gaming", "power_save"].includes(parsed.qualityIntent)
-        ? parsed.qualityIntent
-        : DEFAULT_PREFS.qualityIntent,
       clipboardDirection: ["bidirectional", "send_only", "receive_only", "disabled"].includes(
         parsed.clipboardDirection
       )

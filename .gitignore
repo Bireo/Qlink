@@ -26,3 +26,12 @@ apps/desktop/.env.*
 .agents/
 .gemini/
 results/
+mobile/ios/.build/
+mobile/ios/.bsp/
+mobile/ios/xtool/
+mobile/ios/libs/
+mobile/android/.gradle/
+mobile/android/app/.cxx/
+mobile/android/app/build/
+mobile/android/app/src/main/cpp/libs/
+

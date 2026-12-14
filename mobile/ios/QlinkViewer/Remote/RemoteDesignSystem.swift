@@ -222,18 +222,21 @@ struct RemoteSegmentedBarView: View {
                         onSelect(opt.id)
                     }
                 } label: {
-                    VStack(spacing: 0.5) {
+                    VStack(spacing: 1) {
                         Text(opt.title)
                             .font(.system(size: 12, weight: isSel ? .semibold : .medium))
-                            .foregroundStyle(isSel ? .white : Color.white.opacity(0.75))
+                            .foregroundStyle(isSel ? .white : Color.white.opacity(0.78))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                         if let sub = opt.subtitle {
                             Text(sub)
                                 .font(.system(size: 9))
-                                .foregroundStyle(isSel ? Color.white.opacity(0.86) : RemotePalette.textMuted)
+                                .foregroundStyle(isSel ? Color.white.opacity(0.88) : RemotePalette.textMuted)
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                         }
                     }
+                    .padding(.horizontal, 2)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(
                         RoundedRectangle(cornerRadius: 6.5, style: .continuous)

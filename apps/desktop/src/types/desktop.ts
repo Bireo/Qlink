@@ -89,7 +89,6 @@ export interface ActivityNotice {
   tone: "info" | "success" | "warn";
 }
 
-export type QualityIntentId = "auto" | "office_text" | "gaming" | "power_save";
 export type ClipboardDirectionId = "bidirectional" | "send_only" | "receive_only" | "disabled";
 
 export interface Prefs {
@@ -97,7 +96,6 @@ export interface Prefs {
   theme: ThemeMode;
   closeAction: CloseAction;
   autoQuality: boolean;
-  qualityIntent: QualityIntentId;
   fps: number;
   bitrateKbps: number;
   privacyScreen: boolean;
@@ -181,7 +179,6 @@ export const DEFAULT_PREFS: Prefs = {
   theme: "system",
   closeAction: "minimize",
   autoQuality: true,
-  qualityIntent: "auto",
   fps: 60,
   bitrateKbps: 8000,
   privacyScreen: false,

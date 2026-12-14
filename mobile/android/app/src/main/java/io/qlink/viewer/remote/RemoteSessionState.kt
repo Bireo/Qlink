@@ -48,6 +48,22 @@ enum class AutoHideToolbarMode(val label: String) {
     ALWAYS("始终隐藏"),
 }
 
+data class FileTransferProgress(
+    val direction: String, // "download" | "upload"
+    val name: String,
+    val remotePath: String,
+    val localPath: String,
+    val doneBytes: Long,
+    val totalBytes: Long,
+    val speedBps: Long,
+    val resumedFrom: Long,
+    val state: String, // "running" | "paused" | "done" | "error"
+    val error: String? = null,
+) {
+    val fraction: Float
+        get() = if (totalBytes > 0L) (doneBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
 data class RemoteDisplayItem(
     val index: Int,
     val deviceName: String,
@@ -147,20 +163,14 @@ class RemoteSessionController(
     )
     var customBitrateKbps by mutableIntStateOf(prefs.getInt("custom_bitrate_kbps", 8000))
     var trueColor444 by mutableStateOf(prefs.getBoolean("true_color_444", false))
-    var qualityIntentMode by mutableIntStateOf(prefs.getInt("quality_intent", 0).coerceIn(0, 3))
     var forceRelayBoost by mutableStateOf(false)
     var allowPureRelay by mutableStateOf(true)
 
     // Screen settings
     val displays = mutableStateListOf<RemoteDisplayItem>()
     var activeDisplayIndex by mutableIntStateOf(0)
-    var vddStatus by mutableStateOf("not_installed")
-    var vddBackend by mutableStateOf("none")
-    var vddSoloActive by mutableStateOf(false)
     var selectedResolution by mutableStateOf("FOLLOW_HOST")
     var selectedScalePct by mutableIntStateOf(prefs.getInt("screen_scale_pct", 100))
-    /** 0 = inherit Host physical primary monitor's high refresh rate (default); otherwise explicit 60..240 Hz. */
-    var vddRefreshHz by mutableIntStateOf(prefs.getInt("vdd_refresh_hz", 0))
     var quickSwitchScreenInTopBar by mutableStateOf(prefs.getBoolean("quick_switch_screen", false))
     var adaptiveNotchAvoidance by mutableStateOf(prefs.getBoolean("adaptive_notch", true))
 
@@ -218,6 +228,7 @@ class RemoteSessionController(
     var ptyOutput by mutableStateOf("")
     var ptyConnected by mutableStateOf(false)
     var ptyError by mutableStateOf<String?>(null)
+    var activeFileTransfer by mutableStateOf<FileTransferProgress?>(null)
     val portForwards = mutableStateListOf<ActivePortForward>()
     var lastSyncedClipboard by mutableStateOf("")
 
@@ -228,11 +239,38 @@ class RemoteSessionController(
     val estimatedMbPerMin: Int
         get() = ((effectiveBitrateKbps.toDouble() * 60.0) / 8000.0 * 0.95).toInt().coerceAtLeast(8)
 
+    val formattedEstimatedUsage: String
+        get() {
+            val mbPerMin = estimatedMbPerMin.toDouble()
+            val mbPerHour = mbPerMin * 60.0
+            val minText = if (mbPerMin >= 1024.0) String.format("%.2f GB/分钟", mbPerMin / 1024.0) else String.format("%.0f MB/分钟", mbPerMin)
+            val hourText = if (mbPerHour >= 1024.0) String.format("%.2f GB/小时", mbPerHour / 1024.0) else String.format("%.0f MB/小时", mbPerHour)
+            return "$minText（约 $hourText）"
+        }
+
     val privacyAttentionNeeded: Boolean
         get() = privacyMode == PrivacyMode.OFF && !lockOnDisconnect
 
     val formattedSessionDataMb: String
-        get() = String.format("%.2f MB", telemetry.bytesRxTotal / (1024.0 * 1024.0))
+        get() = formatTrafficBytes(telemetry.bytesRxTotal)
+
+    companion object {
+        fun formatTrafficBytes(bytes: Long): String {
+            val safe = bytes.coerceAtLeast(0L)
+            val b = safe.toDouble()
+            val kb = 1024.0
+            val mb = kb * 1024.0
+            val gb = mb * 1024.0
+            val tb = gb * 1024.0
+            return when {
+                b < kb -> "$safe B"
+                b < mb -> String.format("%.1f KB", b / kb)
+                b < gb -> String.format("%.2f MB", b / mb)
+                b < tb -> String.format("%.2f GB", b / gb)
+                else -> String.format("%.2f TB", b / tb)
+            }
+        }
+    }
 
     val formattedDuration: String
         get() {
@@ -248,7 +286,6 @@ class RemoteSessionController(
         customBitrateMode = prefs.getBoolean("custom_bitrate_mode", false)
         qualityPreset = QualityPreset.entries.getOrElse(prefs.getInt("quality_preset", 0)) { QualityPreset.AUTO }
         trueColor444 = prefs.getBoolean("true_color_444", false)
-        qualityIntentMode = prefs.getInt("quality_intent", 0).coerceIn(0, 3)
         clipboardSyncEnabled = prefs.getBoolean("clipboard_sync", true)
         showDesktopNetworkHud = prefs.getBoolean("show_hud", true)
         showMouseButtons = prefs.getBoolean("show_mouse_buttons", true)
@@ -266,7 +303,7 @@ class RemoteSessionController(
             .putInt("quality_preset", qualityPreset.ordinal)
             .putInt("custom_bitrate_kbps", customBitrateKbps)
             .putBoolean("true_color_444", trueColor444)
-            .putInt("quality_intent", qualityIntentMode)
+            .remove("quality_intent")
             .putBoolean("quick_switch_screen", quickSwitchScreenInTopBar)
             .putBoolean("adaptive_notch", adaptiveNotchAvoidance)
             .putBoolean("mic_quick_bar", micQuickBarVisible)
@@ -283,7 +320,6 @@ class RemoteSessionController(
             .putBoolean("smart_mouse", smartMouseEnabled)
             .putFloat("pointer_speed", pointerSpeed)
             .putInt("screen_scale_pct", selectedScalePct)
-            .putInt("vdd_refresh_hz", vddRefreshHz)
             .putFloat("km_opacity", keymapOpacity)
             .putFloat("km_scale", keymapScale)
             .putFloat("km_cam_sens", cameraSensitivity)
@@ -294,9 +330,12 @@ class RemoteSessionController(
     }
 
     fun pushQualityToHost() {
-        persist()
         val isAuto = !customBitrateMode && qualityPreset.isAuto
         val br = effectiveBitrateKbps.coerceIn(2000, 60_000)
+        if (!customBitrateMode && qualityPreset.ordinal >= QualityPreset.HD.ordinal && selectedScalePct < 100) {
+            selectedScalePct = 100
+        }
+        persist()
         // Smooth preset drops host render scale to 75% (Host enforces >=720p readability floor);
         // HD/UHD/Original/4K use 100% scale and unlock native 2K/4K per hardware decode capability.
         val presetScale = if (!customBitrateMode && qualityPreset == QualityPreset.SMOOTH) {
@@ -307,9 +346,9 @@ class RemoteSessionController(
         val hostScale = presetScale.coerceIn(50, 100)
         // Mobile MediaCodec hardware decoders are 4:2:0 (qlink-mobile-ffi reports hevc_444_decode=false).
         val want444 = false
-        // Send ONLY ONE atomic `QualityIntent` (eliminates duplicate `HostCommand(QUALITY)` double-IDR stutter).
+        // Send ONLY ONE atomic `QualityIntent` (mode=0 Auto; carries bitrate/FPS/scale cleanly).
         nativeClient.setQualityIntent(
-            mode = qualityIntentMode.coerceIn(0, 3),
+            mode = 0,
             manualBitrateKbps = if (isAuto) 0 else br,
             maxFps = targetFps,
             manualScalePct = hostScale,
@@ -362,30 +401,6 @@ class RemoteSessionController(
     fun switchDisplay(index: Int) {
         activeDisplayIndex = index
         nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_SWITCH_DISPLAY, true, index.toString())
-    }
-
-    fun hostPhysicalRefreshHz(): Int {
-        val phys = displays.firstOrNull { !it.isVirtual && it.isPrimary && it.refreshHz >= 30 }
-            ?: displays.filter { !it.isVirtual && it.refreshHz >= 30 }.maxByOrNull { it.refreshHz }
-        return (phys?.refreshHz ?: 60).coerceIn(60, 240)
-    }
-
-    fun createVirtualDisplay(widthPx: Int, heightPx: Int, refreshHz: Int = vddRefreshHz, solo: Boolean) {
-        val w = widthPx.coerceIn(1280, 3840) and 1.inv()
-        val h = heightPx.coerceIn(720, 2160) and 1.inv()
-        // 0 = inherit Host physical monitor's high refresh rate (prevents locking 144/165/240Hz PCs to 60Hz!)
-        val reqHz = if (refreshHz <= 0) 0 else refreshHz.coerceIn(60, 240)
-        val displayHz = if (reqHz == 0) hostPhysicalRefreshHz() else reqHz
-        val mode = if (solo) "solo" else "extend"
-        val payload = """{"width":$w,"height":$h,"refresh_hz":$reqHz,"scale_pct":150,"mode":"$mode","hdr":false,"auto_destroy_on_exit":true}"""
-        nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_CREATE_VIRTUAL_DISPLAY, true, payload)
-        val hzLabel = if (reqHz == 0) "继承主机 ${displayHz}Hz" else "${reqHz}Hz"
-        inlineToast = if (solo) "正在开启独占超级屏 (${w}×${h} · $hzLabel)" else "正在创建扩展超级屏 (${w}×${h} · $hzLabel)"
-    }
-
-    fun destroyVirtualDisplays() {
-        nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_DESTROY_VIRTUAL_DISPLAY, false, "all")
-        inlineToast = "已关闭虚拟超级屏并恢复实体屏"
     }
 
     fun cycleNextDisplay() {
@@ -488,8 +503,16 @@ class RemoteSessionController(
             "auth_rejected" -> {
                 val msg = obj.optString("message", "验证码校验失败")
                 authRejectedMessage = msg
-                if (!msg.lowercase().contains("locked")) {
+                val nonAssistReject = msg.lowercase().contains("locked") ||
+                    msg.contains("控制中") ||
+                    msg.contains("接管") ||
+                    msg.contains("断开") ||
+                    msg.contains("本机") ||
+                    msg.contains("disabled remote assistance")
+                if (!nonAssistReject) {
                     authChallengeRequired = true
+                } else {
+                    authChallengeRequired = false
                 }
             }
             "host_status" -> {
@@ -502,11 +525,6 @@ class RemoteSessionController(
                 hostMuted = obj.optBoolean("host_muted", hostMuted)
                 gamepadDriverReady = obj.optBoolean("gamepad_driver_ready", gamepadDriverReady)
                 activeDisplayIndex = obj.optInt("active_display", activeDisplayIndex)
-                obj.optString("vdd_status", "").takeIf { it.isNotEmpty() }?.let { vddStatus = it }
-                obj.optString("vdd_backend", "").takeIf { it.isNotEmpty() }?.let { vddBackend = it }
-                if (obj.has("vdd_solo_active")) {
-                    vddSoloActive = obj.optBoolean("vdd_solo_active", vddSoloActive)
-                }
                 val arr: JSONArray? = obj.optJSONArray("displays")
                 if (arr != null && arr.length() > 0) {
                     val parsed = mutableListOf<RemoteDisplayItem>()
@@ -581,6 +599,20 @@ class RemoteSessionController(
             "pty_exit" -> {
                 ptyConnected = false
                 ptyOutput += "\n[终端已退出，返回码 ${obj.optInt("code", 0)}]\n"
+            }
+            "file_progress" -> {
+                activeFileTransfer = FileTransferProgress(
+                    direction = obj.optString("direction", "download"),
+                    name = obj.optString("name", ""),
+                    remotePath = obj.optString("remote_path", ""),
+                    localPath = obj.optString("local_path", ""),
+                    doneBytes = obj.optLong("done_bytes", 0L),
+                    totalBytes = obj.optLong("total_bytes", 0L),
+                    speedBps = obj.optLong("speed_bps", 0L),
+                    resumedFrom = obj.optLong("resumed_from", 0L),
+                    state = obj.optString("state", "running"),
+                    error = obj.optString("error", "").takeIf { it.isNotBlank() },
+                )
             }
         }
     }

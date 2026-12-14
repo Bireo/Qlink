@@ -372,8 +372,11 @@ pub struct GpuConverter {
     outputs: Vec<ID3D11Texture2D>,
     output_views: Vec<ID3D11VideoProcessorOutputView>,
     slot: Cell<usize>,
-    /// Lazily allocated NV12 staging texture (only created if CPU readback is requested).
+    /// Lazily allocated NV12 staging texture (synchronous exact readback).
     staging: RefCell<Option<ID3D11Texture2D>>,
+    /// Lazily allocated 2-slot ping-pong NV12 staging ring for pipelined async cross-adapter readback
+    /// (eliminates per-frame synchronous GPU flush stalls at 2K/3K/4K 90-144fps on hybrid-GPU laptops).
+    staging_ring: RefCell<Option<([ID3D11Texture2D; 2], usize, bool)>>,
     /// Tiny reusable BGRA staging texture (usually 64x64 = 16KB) for pixel-exact 4KB cursor alpha blending.
     cursor_staging: RefCell<Option<(u32, u32, ID3D11Texture2D)>>,
     cursor_scratch: RefCell<Vec<u8>>,
@@ -405,6 +408,7 @@ impl GpuConverter {
             "invalid conversion dimensions"
         );
         unsafe {
+            let owned_device = device.is_none();
             let device = match device {
                 Some(d) => d.clone(),
                 None => {
@@ -426,31 +430,46 @@ impl GpuConverter {
             if let Ok(mt) = device.cast::<ID3D11Multithread>() {
                 let _ = mt.SetMultithreadProtected(true);
             }
-            // Elevate WDDM GPU scheduling priority (max = 7, matching OBS/Sunshine/Parsec) so
-            // 99%-GPU 3D games & hardware video players NEVER starve DXGI capture + NV12 + NVENC!
-            if let Ok(dxgi_dev) = device.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>() {
-                let _ = dxgi_dev.SetGPUThreadPriority(7);
+            // Only elevate GPU priority modestly on a private D3D11 device; NEVER slam priority 7
+            // onto a shared display-owning iGPU device (e.g. AMD 300Hz laptop panel) or DWM/games
+            // suffer refresh-rate drops and frame pacing contention!
+            if owned_device {
+                if let Ok(dxgi_dev) = device.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>() {
+                    let _ = dxgi_dev.SetGPUThreadPriority(1);
+                }
             }
             let context = device.GetImmediateContext()?;
             let vd: ID3D11VideoDevice = device.cast()?;
             let video: ID3D11VideoContext = context.cast()?;
-            let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            let is_upscaling = dw > sw || dh > sh;
+            let primary_usage = if is_upscaling {
+                D3D11_VIDEO_USAGE_OPTIMAL_QUALITY
+            } else {
+                D3D11_VIDEO_USAGE_OPTIMAL_SPEED
+            };
+            // Declare 240/1 high-refresh video processor cadence (never hardcoded 60/1, which can
+            // trigger Windows 11 Dynamic Refresh Rate / AMD panel 60Hz video-playback throttling),
+            // falling back to 60/1 + OPTIMAL_SPEED if a legacy driver rejects it.
+            let make_desc = |fps_num: u32, usage| D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                 InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                 InputFrameRate: DXGI_RATIONAL {
-                    Numerator: 60,
+                    Numerator: fps_num,
                     Denominator: 1,
                 },
                 InputWidth: sw,
                 InputHeight: sh,
                 OutputFrameRate: DXGI_RATIONAL {
-                    Numerator: 60,
+                    Numerator: fps_num,
                     Denominator: 1,
                 },
                 OutputWidth: dw,
                 OutputHeight: dh,
-                Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+                Usage: usage,
             };
-            let enumerator = vd.CreateVideoProcessorEnumerator(&desc)?;
+            let enumerator = vd
+                .CreateVideoProcessorEnumerator(&make_desc(240, primary_usage))
+                .or_else(|_| vd.CreateVideoProcessorEnumerator(&make_desc(240, D3D11_VIDEO_USAGE_OPTIMAL_SPEED)))
+                .or_else(|_| vd.CreateVideoProcessorEnumerator(&make_desc(60, D3D11_VIDEO_USAGE_OPTIMAL_SPEED)))?;
             ensure!(
                 enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM)? & 1 != 0,
                 "BGRA video input unsupported"
@@ -567,6 +586,8 @@ impl GpuConverter {
                 D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             );
             video.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            // Keep VideoProcessor output optically pure (no artificial edge-enhancement halos or ringing).
+            let _ = is_upscaling;
             // RGB full range (0..255) -> configured YCbCr color space (BT.601 Studio / BT.709 Studio / BT.709 Full).
             let (dxgi_out_cs, dxgi_alt_cs, expect_studio_white) = match color_space {
                 ColorSpaceMode::Bt601Studio => (
@@ -594,9 +615,10 @@ impl GpuConverter {
                 v1.VideoProcessorSetOutputColorSpace1(&processor, dxgi_out_cs);
                 // Driver-quirk self-calibration: several AMD Radeon Adrenalin drivers invert
                 // FULL vs STUDIO on YCBCR output, outputting Y=255 for pure white instead of
-                // studio white Y=235 (or vice versa). Probe a 32x32 white patch once at init (<0.2ms).
-                let pw = sw.min(32);
-                let ph = sh.min(32);
+                // studio white Y=235 (or vice versa). Probe a 64x64 white patch and sample an
+                // interior pixel (4, 4) so hardware upscaling never mixes black border pixels!
+                let pw = sw.min(64);
+                let ph = sh.min(64);
                 let probe_box = D3D11_BOX {
                     left: 0,
                     top: 0,
@@ -629,9 +651,11 @@ impl GpuConverter {
                     .is_ok();
                 std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
                 if blt_ok {
+                    let st_w = dw.min(8);
+                    let st_h = dh.min(8);
                     let probe_td = D3D11_TEXTURE2D_DESC {
-                        Width: 4,
-                        Height: 4,
+                        Width: st_w,
+                        Height: st_h,
                         MipLevels: 1,
                         ArraySize: 1,
                         Format: DXGI_FORMAT_NV12,
@@ -654,8 +678,8 @@ impl GpuConverter {
                                 left: 0,
                                 top: 0,
                                 front: 0,
-                                right: dw.min(4),
-                                bottom: dh.min(4),
+                                right: st_w,
+                                bottom: st_h,
                                 back: 1,
                             };
                             context.CopySubresourceRegion(
@@ -673,12 +697,15 @@ impl GpuConverter {
                                 .Map(&pst, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                                 .is_ok()
                             {
-                                let y0 = *(mapped.pData as *const u8);
+                                let sx = (st_w / 2) as usize;
+                                let sy = (st_h / 2) as usize;
+                                let y0 = *(mapped.pData as *const u8)
+                                    .add(sy * mapped.RowPitch as usize + sx);
                                 context.Unmap(&pst, 0);
                                 let inverted = if expect_studio_white {
                                     y0 >= 248
                                 } else {
-                                    y0 <= 242
+                                    y0 <= 242 && y0 >= 180
                                 };
                                 if inverted {
                                     tracing::debug!(
@@ -732,6 +759,7 @@ impl GpuConverter {
                 output_views,
                 slot: Cell::new(0),
                 staging: RefCell::new(None),
+                staging_ring: RefCell::new(None),
                 cursor_staging: RefCell::new(None),
                 cursor_scratch: RefCell::new(Vec::new()),
                 hdr_tonemap: RefCell::new(None),
@@ -978,6 +1006,113 @@ impl GpuConverter {
         Ok(())
     }
 
+    /// Pipelined 2-slot ping-pong NV12 readback for continuous cross-adapter streaming (hybrid-GPU).
+    /// Submits `CopyResource` into slot `write_idx` while reading back the already-completed
+    /// previous frame from slot `1 - write_idx`, eliminating synchronous GPU pipeline stalls.
+    /// Pass `sync_fresh = true` on IDR keyframes so the keyframe always encodes the exact current frame.
+    pub fn readback_nv12_surface_pipelined(
+        &self,
+        nv12_tex: &ID3D11Texture2D,
+        nv12_out: &mut Vec<u8>,
+        sync_fresh: bool,
+    ) -> Result<()> {
+        let (_, _, dw, dh) = self.dimensions;
+        unsafe {
+            let mut ring_slot = self.staging_ring.borrow_mut();
+            if ring_slot.is_none() {
+                let td = D3D11_TEXTURE2D_DESC {
+                    Width: dw,
+                    Height: dh,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut s0 = None;
+                let mut s1 = None;
+                self.device.CreateTexture2D(&td, None, Some(&mut s0))?;
+                self.device.CreateTexture2D(&td, None, Some(&mut s1))?;
+                *ring_slot = Some((
+                    [
+                        s0.ok_or_else(|| anyhow!("missing NV12 staging slot 0"))?,
+                        s1.ok_or_else(|| anyhow!("missing NV12 staging slot 1"))?,
+                    ],
+                    0,
+                    false,
+                ));
+            }
+            let (bufs, write_idx, primed) = ring_slot.as_mut().unwrap();
+            let cur_w = *write_idx;
+            self.context.CopyResource(&bufs[cur_w], nv12_tex);
+            let read_idx = if sync_fresh || !*primed {
+                *primed = true;
+                *write_idx = 1 - cur_w;
+                cur_w
+            } else {
+                let prev = 1 - cur_w;
+                *write_idx = prev;
+                prev
+            };
+            let staging = &bufs[read_idx];
+            // Non-blocking DO_NOT_WAIT poll loop: releases the D3D11 multithread lock between
+            // 250us waits so the capture thread and panel-driving iGPU DWM (300Hz) are NEVER
+            // stalled behind a synchronous GPU readback flush!
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            let mut mapped_ok = false;
+            for _ in 0..24 {
+                match self.context.Map(
+                    staging,
+                    0,
+                    D3D11_MAP_READ,
+                    D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                    Some(&mut mapped),
+                ) {
+                    Ok(()) => {
+                        mapped_ok = true;
+                        break;
+                    }
+                    Err(e) if e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING => {
+                        std::thread::sleep(std::time::Duration::from_micros(250));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            if !mapped_ok {
+                self.context
+                    .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            }
+            let pitch = mapped.RowPitch as usize;
+            let rows = (dh + dh / 2) as usize;
+            let dw_u = dw as usize;
+            let total = dw_u * rows;
+            nv12_out.clear();
+            nv12_out.reserve(total);
+            let dst_base = nv12_out.as_mut_ptr();
+            let src_base = mapped.pData as *const u8;
+            if pitch == dw_u {
+                std::ptr::copy_nonoverlapping(src_base, dst_base, total);
+            } else {
+                for row in 0..rows {
+                    std::ptr::copy_nonoverlapping(
+                        src_base.add(row * pitch),
+                        dst_base.add(row * dw_u),
+                        dw_u,
+                    );
+                }
+            }
+            nv12_out.set_len(total);
+            self.context.Unmap(staging, 0);
+        }
+        Ok(())
+    }
+
     /// Backwards-compatible CPU BGRA -> GPU VideoProcessor -> CPU NV12 conversion path.
     pub fn convert(&self, bgra: &[u8], stride: usize, nv12: &mut Vec<u8>) -> Result<()> {
         let (sw, sh, _, _) = self.dimensions;
@@ -1166,6 +1301,112 @@ impl GpuConverter {
             row_bytes as u32,
             0,
         );
+    }
+}
+
+/// Zero-copy DXGI cross-adapter shared BGRA texture bridge (`SHARED_NTHANDLE | SHARED_KEYEDMUTEX`).
+///
+/// On hybrid-GPU laptops (AMD/Intel iGPU driving a 144/240/300Hz panel + NVIDIA RTX dGPU):
+/// - The panel-owning iGPU ONLY executes a `<0.2ms` VRAM `CopyResource` (ZERO `VideoProcessorBlt`,
+///   ZERO `Map(D3D11_MAP_READ)` readback stall, ZERO 300Hz DWM stutter!).
+/// - WDDM DMA transfers the shared BGRA texture directly into RTX dGPU VRAM where `GpuConverter`
+///   runs `BGRA -> NV12` and feeds `NvencEncoder::encode_d3d11_texture` 100% zero-copy!
+pub struct CrossAdapterBridge {
+    src_ctx: ID3D11DeviceContext,
+    src_tex: ID3D11Texture2D,
+    src_mutex: windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex,
+    dst_tex: ID3D11Texture2D,
+    dst_mutex: windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex,
+    width: u32,
+    height: u32,
+}
+
+unsafe impl Send for CrossAdapterBridge {}
+
+impl CrossAdapterBridge {
+    pub fn new(
+        src_dev: &ID3D11Device,
+        dst_dev: &ID3D11Device,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Graphics::Dxgi::{
+            IDXGIKeyedMutex, IDXGIResource1, DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE,
+        };
+        ensure!(width > 0 && height > 0, "CrossAdapterBridge requires non-zero dimensions");
+        unsafe {
+            let td = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0
+                    | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0) as u32,
+            };
+            let mut src_tex_opt = None;
+            src_dev.CreateTexture2D(&td, None, Some(&mut src_tex_opt))?;
+            let src_tex = src_tex_opt.ok_or_else(|| anyhow!("failed to create cross-adapter src texture"))?;
+            let src_mutex: IDXGIKeyedMutex = src_tex.cast()?;
+            let dxgi_res: IDXGIResource1 = src_tex.cast()?;
+            let nt_handle = dxgi_res.CreateSharedHandle(
+                None,
+                DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
+                None,
+            )?;
+
+            let dst_dev1: ID3D11Device1 = dst_dev.cast()?;
+            let open_res = dst_dev1.OpenSharedResource1::<_, ID3D11Texture2D>(nt_handle);
+            let _ = CloseHandle(nt_handle);
+            let dst_tex = open_res.map_err(|e| anyhow!("OpenSharedResource1 failed: {e}"))?;
+            let dst_mutex: IDXGIKeyedMutex = dst_tex.cast()?;
+            let src_ctx = src_dev.GetImmediateContext()?;
+
+            Ok(Self {
+                src_ctx,
+                src_tex,
+                src_mutex,
+                dst_tex,
+                dst_mutex,
+                width,
+                height,
+            })
+        }
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Copies `src_bgra` (iGPU VRAM) into the shared texture (`<0.2ms`), flushes, and hands the
+    /// dGPU texture to `f` under `IDXGIKeyedMutex` synchronization (always releasing the mutex).
+    pub fn with_transferred_bgra<R>(
+        &self,
+        src_bgra: &ID3D11Texture2D,
+        f: impl FnOnce(&ID3D11Texture2D) -> Result<R>,
+    ) -> Result<R> {
+        unsafe {
+            self.src_mutex
+                .AcquireSync(0, 16)
+                .map_err(|e| anyhow!("CrossAdapterBridge src AcquireSync(0) failed: {e}"))?;
+            self.src_ctx.CopyResource(&self.src_tex, src_bgra);
+            self.src_ctx.Flush();
+            self.src_mutex
+                .ReleaseSync(1)
+                .map_err(|e| anyhow!("CrossAdapterBridge src ReleaseSync(1) failed: {e}"))?;
+
+            self.dst_mutex
+                .AcquireSync(1, 32)
+                .map_err(|e| anyhow!("CrossAdapterBridge dst AcquireSync(1) failed: {e}"))?;
+            let res = f(&self.dst_tex);
+            let _ = self.dst_mutex.ReleaseSync(0);
+            res
+        }
     }
 }
 

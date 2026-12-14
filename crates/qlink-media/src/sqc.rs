@@ -315,34 +315,28 @@ impl NetSqc {
             self.fec_ratio = 0.0;
         }
 
+        let ramp_cooldown = match self.route {
+            SqcRouteKind::LanDirect => Duration::from_millis(600),
+            SqcRouteKind::DirectP2p => Duration::from_millis(800),
+            SqcRouteKind::RelayBackup => Duration::from_millis(1000),
+        };
         let ramp_cooled = self
             .last_ramp_at
-            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1));
-        let util = if s.actual_bitrate_kbps == 0 {
-            1.0
-        } else {
-            s.actual_bitrate_kbps as f32 / self.total_budget_kbps.max(1) as f32
-        };
+            .is_none_or(|t| now.saturating_duration_since(t) >= ramp_cooldown);
 
-        // Exempt static-screen utilization gate whenever budget is below route readability
-        // baseline so a brief dip can NEVER trap static office screens in permanent low bitrate!
-        let readability_baseline = match self.route {
-            SqcRouteKind::LanDirect => 16_000,
-            SqcRouteKind::DirectP2p => 10_000,
-            SqcRouteKind::RelayBackup => 8_000,
-        };
-        let below_readability = self.total_budget_kbps < readability_baseline;
+        // Allow clean links to climb smoothly to the user's selected ceiling regardless of VBR
+        // static-desktop utilization (previously `util >= 0.55` trapped 0%-loss desktop streams at 10-16 Mbps!).
         if self.clean_windows >= 2
             && ramp_cooled
             && self.total_budget_kbps < ceiling
-            && (below_readability || util >= self.tuning.ramp_up_utilization_floor)
         {
             let prev = self.total_budget_kbps;
-            let step = if below_readability {
-                ((self.total_budget_kbps as f32) * 0.22).max(1_000.0) as u32
-            } else {
-                ((self.total_budget_kbps as f32) * 0.12).max(500.0) as u32
+            let (pct, min_step) = match self.route {
+                SqcRouteKind::LanDirect => (0.35f32, 1_500.0f32),
+                SqcRouteKind::DirectP2p => (0.25f32, 1_000.0f32),
+                SqcRouteKind::RelayBackup => (0.18f32, 600.0f32),
             };
+            let step = ((self.total_budget_kbps as f32) * pct).max(min_step) as u32;
             self.total_budget_kbps = (self.total_budget_kbps + step).min(ceiling);
             self.last_ramp_at = Some(now);
             emit_decision_trace(

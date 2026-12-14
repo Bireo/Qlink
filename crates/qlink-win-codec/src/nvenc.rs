@@ -139,6 +139,49 @@ impl NvencLibrary {
     }
 }
 
+/// Creates a dedicated D3D11 device on the first NVIDIA GPU (`VendorId == 0x10DE`),
+/// enabling native NVENC on hybrid-GPU laptops whose display panel is wired to AMD/Intel iGPU.
+pub fn create_nvidia_d3d11_device() -> Option<ID3D11Device> {
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        for idx in 0..8u32 {
+            let Ok(adapter) = factory.EnumAdapters1(idx) else {
+                break;
+            };
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if desc.VendorId == NVIDIA_VENDOR_ID {
+                let levels = [D3D_FEATURE_LEVEL_11_0];
+                let flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+                let mut dev = None;
+                if D3D11CreateDevice(
+                    &adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    None,
+                    flags,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev),
+                    None,
+                    None,
+                )
+                .is_ok()
+                {
+                    if let Some(d) = dev {
+                        if let Ok(mt) = d.cast::<ID3D11Multithread>() {
+                            let _ = mt.SetMultithreadProtected(true);
+                        }
+                        return Some(d);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Checks whether a `ID3D11Device` runs on an NVIDIA adapter (`VendorId == 0x10DE`).
 /// Red-Team R13 Optimus guard: prevents cross-adapter copies on AMD/Intel iGPU capture devices!
 pub fn is_nvidia_d3d11_device(device: &ID3D11Device) -> bool {
@@ -204,6 +247,7 @@ pub struct NvencEncoder {
     cached_vps: Option<Vec<u8>>,
     cached_sps: Option<Vec<u8>>,
     cached_pps: Option<Vec<u8>>,
+    cross_adapter: bool,
 }
 
 unsafe impl Send for NvencEncoder {}
@@ -214,36 +258,41 @@ fn compute_nvenc_rc_params(bitrate_kbps: u32, fps: u32, tight_vbv: bool) -> (u32
     let clamped_kbps = bitrate_kbps.clamp(1_000, 150_000);
     let clamped_fps = fps.clamp(5, 240);
     let avg_bps = clamped_kbps.saturating_mul(1000);
-    // Tight 1.12x VBR burst ceiling keeps 1440p/4K scrolling bitrate fluctuations within +-12%.
-    let max_bps = (avg_bps / 25).saturating_mul(28).min(150_000_000).max(avg_bps);
-    let high_tier_floor = if clamped_kbps >= 45_000 {
-        2_800_000
-    } else if clamped_kbps >= 32_000 {
-        2_200_000
-    } else if clamped_kbps >= 20_000 {
-        1_600_000
+    // Allow 1.35x VBR burst headroom on >=20M tiers so high-clarity UHD/Original/4K frames spend
+    // full budget on sharp desktop detail & motion without hitting a premature VBV ceiling.
+    let max_bps = if clamped_kbps >= 20_000 {
+        (avg_bps / 20).saturating_mul(27).min(150_000_000).max(avg_bps)
     } else {
-        256_000
+        (avg_bps / 25).saturating_mul(30).min(150_000_000).max(avg_bps)
+    };
+    let high_tier_floor = if clamped_kbps >= 45_000 {
+        4_500_000
+    } else if clamped_kbps >= 32_000 {
+        3_400_000
+    } else if clamped_kbps >= 20_000 {
+        2_400_000
+    } else {
+        320_000
     };
     let vbv_buf = if tight_vbv {
-        ((avg_bps / clamped_fps.max(30)).saturating_mul(3)).clamp(high_tier_floor, 4_000_000)
+        ((avg_bps / clamped_fps.max(30)).saturating_mul(3)).clamp(high_tier_floor, 5_500_000)
     } else {
-        ((avg_bps / clamped_fps.max(30)).saturating_mul(4)).clamp(high_tier_floor, 5_500_000)
+        ((avg_bps / clamped_fps.max(30)).saturating_mul(5)).clamp(high_tier_floor, 8_000_000)
     };
     (avg_bps, max_bps, vbv_buf)
 }
 
 fn initial_nvenc_qp_bounds(bitrate_kbps: u32) -> (u32, u32) {
     if bitrate_kbps >= 50_000 {
-        (4, 22)
+        (1, 12)
     } else if bitrate_kbps >= 34_000 {
-        (5, 24)
+        (4, 16)
     } else if bitrate_kbps >= 20_000 {
-        (7, 28)
+        (8, 22)
     } else if bitrate_kbps >= 11_000 {
-        (10, 32)
+        (12, 28)
     } else {
-        (13, 34)
+        (16, 34)
     }
 }
 
@@ -415,7 +464,7 @@ impl NvencEncoder {
             NV_ENC_TWO_PASS_QUARTER_RESOLUTION
         };
         enc_config.rcParams.set_zero_reorder_delay(true);
-        enc_config.rcParams.set_spatial_aq(opts.enable_spatial_aq, 8);
+        enc_config.rcParams.set_spatial_aq(opts.enable_spatial_aq, 10);
         enc_config.rcParams.set_qp_bounds(init_min_qp, init_max_qp);
 
         let ir_period = (fps * 2).clamp(30, 240);
@@ -555,8 +604,8 @@ impl NvencEncoder {
                 init_params,
                 enc_config,
                 current_bitrate_kbps: opts.bitrate_kbps,
-                current_min_qp: 10,
-                current_max_qp: 34,
+                current_min_qp: init_min_qp,
+                current_max_qp: init_max_qp,
                 current_fps: fps,
                 current_tight_vbv: false,
             }),
@@ -572,7 +621,21 @@ impl NvencEncoder {
             cached_vps: None,
             cached_sps: None,
             cached_pps: None,
+            cross_adapter: false,
         })
+    }
+
+    /// Opens native NVENC on a dedicated NVIDIA dGPU (e.g. RTX 3060 in an AMD/Intel iGPU laptop)
+    /// in cross-adapter NV12 upload mode (`is_zero_copy() == false`) so high-bitrate 2K/3K/4K
+    /// encoding runs on RTX NVENC with zero contention on the iGPU driving the 300Hz panel.
+    pub fn new_on_dedicated_nvidia(mut opts: NvencEncoderOptions) -> Result<Self> {
+        opts.chroma = NvencChromaMode::Yuv420;
+        let nv_dev = create_nvidia_d3d11_device()
+            .ok_or_else(|| anyhow!("no NVIDIA D3D11 adapter available"))?;
+        let mut enc = Self::new_on_d3d11(&nv_dev, opts)?;
+        enc.cross_adapter = true;
+        enc.name = format!("{} (dGPU)", enc.name);
+        Ok(enc)
     }
 
     fn last_error_string_raw(fns: &NV_ENCODE_API_FUNCTION_LIST, encoder: *mut c_void) -> String {
@@ -833,11 +896,15 @@ impl VideoEncoder for NvencEncoder {
     }
 
     fn is_zero_copy(&self) -> bool {
-        true
+        !self.cross_adapter
     }
 
     fn disable_zero_copy(&mut self) {
-        // Native NVENC always operates directly on D3D11 VRAM textures.
+        self.cross_adapter = true;
+    }
+
+    fn encoder_d3d11_device(&self) -> Option<ID3D11Device> {
+        Some(self.device.clone())
     }
 
     fn supports_instant_bitrate_reconfigure(&self) -> bool {
@@ -877,7 +944,7 @@ impl VideoEncoder for NvencEncoder {
             return false;
         };
         let clamped_kbps = bitrate_kbps.clamp(1_000, 150_000);
-        let clamped_min_qp = min_qp.clamp(4, 46);
+        let clamped_min_qp = min_qp.clamp(1, 46);
         let clamped_max_qp = max_qp.clamp(clamped_min_qp, 51);
         let clamped_fps = fps.clamp(5, 240);
         if clamped_kbps == st_guard.current_bitrate_kbps
@@ -888,6 +955,8 @@ impl VideoEncoder for NvencEncoder {
         {
             return true;
         }
+        let upgraded_clarity = clamped_min_qp + 2 <= st_guard.current_min_qp
+            || (clamped_kbps >= st_guard.current_bitrate_kbps.saturating_mul(13) / 10);
         let (avg_bps, max_bps, vbv_buf) =
             compute_nvenc_rc_params(clamped_kbps, clamped_fps, tight_vbv);
         st_guard.enc_config.rcParams.averageBitRate = avg_bps;
@@ -902,9 +971,9 @@ impl VideoEncoder for NvencEncoder {
         let mut reconf = NV_ENC_RECONFIGURE_PARAMS {
             version: NV_ENC_RECONFIGURE_PARAMS_VER,
             reInitEncodeParams: st_guard.init_params,
-            // bit 0 = resetEncoder = 0, bit 1 = forceIDR = 0:
-            // Seamless mid-GOP hardware rate-control/QP/FPS update WITHOUT invalidating DPB references!
-            flags: 0,
+            // Force one clean IDR when upgrading clarity tier so static text re-quantizes
+            // immediately at the new lower QP; keep seamless 0-IDR on steady-state adjustments.
+            flags: if upgraded_clarity { 1 << 1 } else { 0 },
         };
         let rc = unsafe { reconf_fn(self.encoder, &mut reconf) };
         if rc == NV_ENC_SUCCESS {

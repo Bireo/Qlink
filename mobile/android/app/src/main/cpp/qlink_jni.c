@@ -150,6 +150,21 @@ JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSetAllowPureRelay(
     qlink_client_set_allow_pure_relay((QlinkClient *)(uintptr_t)handle, allow == JNI_TRUE);
 }
 
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSetForceTakeover(JNIEnv *env, jobject thiz, jlong handle, jboolean enable) {
+    (void)env;
+    (void)thiz;
+    if (!handle) return;
+    qlink_client_set_force_takeover((QlinkClient *)(uintptr_t)handle, enable == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSetSenderName(JNIEnv *env, jobject thiz, jlong handle, jstring jName) {
+    (void)thiz;
+    if (!handle) return;
+    const char *name = jName ? (*env)->GetStringUTFChars(env, jName, NULL) : NULL;
+    qlink_client_set_sender_name((QlinkClient *)(uintptr_t)handle, name);
+    if (name) (*env)->ReleaseStringUTFChars(env, jName, name);
+}
+
 JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeSubmitAssistCode(JNIEnv *env, jobject thiz, jlong handle, jstring jCode) {
     (void)thiz;
     if (!handle || !jCode) return -1;
@@ -501,6 +516,8 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileDownload(
     char out[1100];
     if (bytes >= 0) {
         snprintf(out, sizeof(out), "OK:%lld", (long long)bytes);
+    } else if (bytes == -2) {
+        snprintf(out, sizeof(out), "PAUSED");
     } else {
         snprintf(out, sizeof(out), "ERR:%s", err[0] ? err : "download failed");
     }
@@ -527,10 +544,18 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileUpload(
     char out[1100];
     if (bytes >= 0) {
         snprintf(out, sizeof(out), "OK:%lld", (long long)bytes);
+    } else if (bytes == -2) {
+        snprintf(out, sizeof(out), "PAUSED");
     } else {
         snprintf(out, sizeof(out), "ERR:%s", err[0] ? err : "upload failed");
     }
     return (*env)->NewStringUTF(env, out);
+}
+
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeFilePause(JNIEnv *env, jobject t, jlong h) {
+    (void)env;
+    (void)t;
+    if (h) qlink_client_file_pause((QlinkClient *)(uintptr_t)h);
 }
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeDisconnect(JNIEnv *env, jobject t, jlong h, jlong ctxPtr) {
     (void)t;
@@ -671,4 +696,19 @@ JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeRecordDecodePresen
 ) {
     (void)env; (void)t;
     if (h) qlink_client_record_decode_present((QlinkClient *)(uintptr_t)h, decMs, presentMs);
+}
+
+JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeSignBindPop(
+    JNIEnv *env, jobject t, jlong h, jstring jAccountId
+) {
+    (void)t;
+    if (!h || !jAccountId) return NULL;
+    const char *acct = (*env)->GetStringUTFChars(env, jAccountId, NULL);
+    if (!acct) return NULL;
+    char buf[512];
+    memset(buf, 0, sizeof(buf));
+    int32_t n = qlink_client_sign_bind_pop((const QlinkClient *)(uintptr_t)h, acct, buf, sizeof(buf));
+    (*env)->ReleaseStringUTFChars(env, jAccountId, acct);
+    if (n <= 0) return NULL;
+    return (*env)->NewStringUTF(env, buf);
 }

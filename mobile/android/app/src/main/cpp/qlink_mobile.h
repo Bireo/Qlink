@@ -84,11 +84,25 @@ void qlink_client_set_event_callback(
 /* Writes the permanent Device ID (e.g. "QL-XXXX-XXXX-XXXX-XXXX") into `out_buf`. Returns byte length or -1. */
 int32_t qlink_client_device_id(const QlinkClient *client, char *out_buf, size_t out_cap);
 
+/* Signs SEC-03 Ed25519 Proof-of-Possession JSON (`public_key_hex`, `bind_timestamp`, `bind_signature_hex`) for `/api/devices/bind`. */
+int32_t qlink_client_sign_bind_pop(
+    const QlinkClient *client,
+    const char *account_id_utf8,
+    char *out_json_buf,
+    size_t out_cap
+);
+
 /* Pre-supplies or clears (NULL/empty) the remote assistance code for upcoming or active connections. */
 void qlink_client_set_assist_code(QlinkClient *client, const char *code_utf8);
 
 /* Configures whether pure server relay fallback and force-relay are permitted (default: true). */
 void qlink_client_set_allow_pure_relay(QlinkClient *client, bool allow);
+
+/* Arms a one-shot same-account takeover flag sent in the next Hello handshake. */
+void qlink_client_set_force_takeover(QlinkClient *client, bool enable);
+
+/* Sets the human-readable device name sent in Hello.sender_name. */
+void qlink_client_set_sender_name(QlinkClient *client, const char *name_utf8);
 
 /* Submits an assistance code interactively in response to an `auth_challenge` JSON event. Returns 0 if sent immediately. */
 int32_t qlink_client_submit_assist_code(QlinkClient *client, const char *code_utf8);
@@ -202,6 +216,9 @@ int64_t qlink_client_file_upload(
     size_t err_cap
 );
 
+/* Cooperatively pauses any active file download/upload while flushing partial progress to disk. */
+void qlink_client_file_pause(QlinkClient *client);
+
 /* Persistent ConPTY Remote Terminal over QUIC Bi-Stream (0x02). Output arrives via event JSON callback. */
 int32_t qlink_client_pty_open(
     QlinkClient *client,
@@ -255,9 +272,6 @@ void qlink_client_set_quality_intent(
 
 /* Reports OS thermal severity (`0=Nominal, 1=Fair, 2=Serious, 3=Critical`) for adaptive power/FPS control. */
 void qlink_client_report_thermal_state(QlinkClient *client, uint32_t thermal_level);
-
-/* Notifies Rust netmon of an immediate OS network interface change (Wi-Fi <-> Cellular). */
-void qlink_client_notify_network_changed(void);
 
 /* Selects mobile Audio DSP backend (`0=SubbandAec3, 1=NativeHardwarePassthrough`). */
 void qlink_client_set_audio_dsp_mode(QlinkClient *client, uint32_t mode);
@@ -317,6 +331,9 @@ void qlink_client_record_decode_present(
     float dec_ms,
     float present_ms
 );
+
+/* Notifies Rust `netmon` of an OS network interface/route change (Wi-Fi <-> 5G roaming). */
+void qlink_client_notify_network_changed(void);
 
 /* Disconnects the active session (keeps `QlinkClient` reusable). */
 void qlink_client_disconnect(QlinkClient *client);

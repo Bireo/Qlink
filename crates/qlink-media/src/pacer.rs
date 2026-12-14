@@ -176,6 +176,7 @@ pub struct PacerStats {
 }
 
 struct PacedShard {
+    frame_id: u32,
     payload: Bytes,
     release_at: Instant,
     is_keyframe: bool,
@@ -185,6 +186,9 @@ struct PacerShared {
     shutdown: bool,
     high_prio_nack: VecDeque<Bytes>,
     paced_queue: VecDeque<PacedShard>,
+    /// Tracks the `frame_id` whose shards have already started transmitting on the wire,
+    /// so overflow/IDR eviction NEVER truncates a half-sent P-frame (eliminates self-feeding loss storms!).
+    in_flight_frame_id: Option<u32>,
     last_release_at: Option<Instant>,
     retransmit_ring: RetransmitRing,
     stats: PacerStats,
@@ -201,9 +205,10 @@ pub struct MicroPacer {
 }
 
 /// Maximum shards allowed on the zero-sleep LAN direct burst path (`M4`).
-/// Raised to 96 shards (~130 KiB) so 2K/4K 35-55 Mbps LAN P-frames & medium IDRs bypass the
-/// MicroPacer thread completely with 0.0ms dispersion delay for true single-digit ms LAN latency.
-pub const LAN_DIRECT_BURST_SHARDS: usize = 96;
+/// Bounded to 8 shards (~10 KiB) so small P-frames fly with 0.0ms sleep while larger
+/// motion frames & IDRs smoothly disperse across 1.2-3.5ms instead of overflowing Wi-Fi APs
+/// and mobile kernel UDP buffers into tail-shard packet loss!
+pub const LAN_DIRECT_BURST_SHARDS: usize = 8;
 
 /// Outcome of enqueuing one frame into `MicroPacer` (enables upstream dependency/IDR feedback).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,6 +226,7 @@ impl MicroPacer {
                 shutdown: false,
                 high_prio_nack: VecDeque::with_capacity(64),
                 paced_queue: VecDeque::with_capacity(MAX_PACED_QUEUE_SHARDS),
+                in_flight_frame_id: None,
                 last_release_at: None,
                 retransmit_ring: RetransmitRing::default(),
                 stats: PacerStats::default(),
@@ -285,10 +291,10 @@ impl MicroPacer {
         Duration::from_secs_f64(clamped_ms / 1000.0)
     }
 
-    /// Light 1.5-4.0ms LAN dispersion window for large frames (`> LAN_DIRECT_BURST_SHARDS`).
+    /// Light 1.2-3.5ms LAN dispersion window for frames larger than `LAN_DIRECT_BURST_SHARDS`.
     pub fn compute_lan_light_spread_window(shard_count: usize) -> Duration {
         let extra = shard_count.saturating_sub(LAN_DIRECT_BURST_SHARDS) as f64;
-        let ms = (1.5 + extra * 0.025).clamp(1.5, 4.0);
+        let ms = (1.2 + extra * 0.032).clamp(1.2, 3.5);
         Duration::from_secs_f64(ms / 1000.0)
     }
 
@@ -344,11 +350,11 @@ impl MicroPacer {
             return EnqueueOutcome::DirectSent;
         }
         let now = Instant::now();
-        // M4: Fix BOTH LAN burst short-circuits — LAN frames > 36 shards use light 1.5-4.0ms pacing!
+        // M4: Only small frames bypass pacing sleep; larger LAN/WAN frames smoothly disperse.
         let low_rtt_bypass = (is_lan && shards.len() <= LAN_DIRECT_BURST_SHARDS)
             || (!is_lan
                 && !is_relay
-                && shards.len() <= 16
+                && shards.len() <= 6
                 && rtt_ms.is_finite()
                 && rtt_ms > 0.0
                 && rtt_ms < 15.0);
@@ -380,17 +386,20 @@ impl MicroPacer {
                 } else {
                     Duration::ZERO
                 };
-                // Keep consecutive-frame anchor tight (+3ms) so P2P frames never pile up into 100ms+ queuing.
+                // Chain consecutive paced frames smoothly (up to +6ms anchor) so adjacent 90/120fps
+                // frames never collide in the same microburst while staying bounded against queuing.
                 let base = match st.last_release_at {
-                    Some(prev) if prev > now => prev.min(now + Duration::from_millis(3)),
+                    Some(prev) if prev > now => prev.min(now + Duration::from_millis(6)),
                     _ => now,
                 };
 
-                // Under WAN pacing congestion (> 64 queued shards), a fresh keyframe supersedes
-                // stale queued P-frame shards so recovery IDRs never queue behind obsolete deltas!
+                // Under pacing congestion (> 64 queued shards), a fresh keyframe supersedes ONLY
+                // unsent stale P-frames — NEVER evicting shards of an already in-flight frame!
+                let active_fid = st.in_flight_frame_id;
                 if is_keyframe && !low_rtt_bypass && st.paced_queue.len() > 64 {
                     let before = st.paced_queue.len();
-                    st.paced_queue.retain(|s| s.is_keyframe);
+                    st.paced_queue
+                        .retain(|s| s.is_keyframe || active_fid == Some(s.frame_id));
                     let evicted = before.saturating_sub(st.paced_queue.len());
                     st.stats.dropped_queue_overflow += evicted as u64;
                     if evicted > 0 {
@@ -409,27 +418,28 @@ impl MicroPacer {
                     }
                 }
 
-                // Bound queue depth: drop oldest non-keyframe shards on extreme overload.
+                // Bound queue depth via whole-frame atomic eviction (never bisect an in-flight frame!).
                 let needed = st.paced_queue.len() + shards.len();
                 if needed > MAX_PACED_QUEUE_SHARDS {
-                    let excess = needed - MAX_PACED_QUEUE_SHARDS;
-                    let mut dropped = 0usize;
-                    while dropped < excess {
-                        if let Some(front) = st.paced_queue.front() {
-                            if front.is_keyframe && !is_keyframe {
-                                break;
-                            }
-                        }
-                        if st.paced_queue.pop_front().is_some() {
-                            dropped += 1;
-                            st.stats.dropped_queue_overflow += 1;
-                        } else {
+                    // Evict whole unsent non-keyframe frames from oldest to newest until room fits.
+                    while st.paced_queue.len() + shards.len() > MAX_PACED_QUEUE_SHARDS {
+                        let victim_fid = st
+                            .paced_queue
+                            .iter()
+                            .find(|s| {
+                                (!s.is_keyframe || is_keyframe) && active_fid != Some(s.frame_id)
+                            })
+                            .map(|s| s.frame_id);
+                        let Some(vfid) = victim_fid else {
                             break;
-                        }
+                        };
+                        let before = st.paced_queue.len();
+                        st.paced_queue.retain(|s| s.frame_id != vfid);
+                        st.stats.dropped_queue_overflow +=
+                            before.saturating_sub(st.paced_queue.len()) as u64;
                     }
-                    // If protected keyframes at the head prevented evicting enough room, drop the
-                    // incoming P-frame rather than letting the queue blow past MAX_PACED_QUEUE_SHARDS
-                    // and inflate tail latency behind an in-flight IDR.
+                    // If protected keyframes / in-flight frame prevented evicting enough room, drop the
+                    // incoming P-frame atomically rather than blowing past MAX_PACED_QUEUE_SHARDS.
                     if !is_keyframe && st.paced_queue.len() + shards.len() > MAX_PACED_QUEUE_SHARDS {
                         st.stats.dropped_queue_overflow += shards.len() as u64;
                         crate::metrics::emit_decision_trace(
@@ -455,6 +465,7 @@ impl MicroPacer {
                     let release_at = base + step.saturating_mul(i as u32);
                     last_ts = release_at;
                     st.paced_queue.push_back(PacedShard {
+                        frame_id,
                         payload,
                         release_at,
                         is_keyframe,
@@ -584,6 +595,15 @@ fn pacer_thread_main(shared: Arc<(Mutex<PacerShared>, Condvar)>, sink: DatagramS
                     let now = Instant::now();
                     if now >= front.release_at {
                         let item = st.paced_queue.pop_front().unwrap();
+                        st.in_flight_frame_id = if st
+                            .paced_queue
+                            .front()
+                            .is_some_and(|next| next.frame_id == item.frame_id)
+                        {
+                            Some(item.frame_id)
+                        } else {
+                            None
+                        };
                         st.stats.shards_sent += 1;
                         break PacerAction::SendNow(item.payload);
                     }
@@ -828,10 +848,10 @@ mod tests {
             c2.fetch_add(1, Ordering::Relaxed);
         }));
         let t0 = Instant::now();
-        let shards: Vec<Bytes> = (0..10u8).map(|i| Bytes::from(vec![i; 1100])).collect();
+        let shards: Vec<Bytes> = (0..8u8).map(|i| Bytes::from(vec![i; 1100])).collect();
         pacer.enqueue_frame(42, false, shards, 40_000, 1.2, true);
         let elapsed = t0.elapsed();
-        assert_eq!(count.load(Ordering::Relaxed), 10);
+        assert_eq!(count.load(Ordering::Relaxed), 8);
         assert!(
             elapsed < Duration::from_millis(5),
             "LAN bypass must execute with zero pacing sleep, took {elapsed:?}"
@@ -880,5 +900,40 @@ mod tests {
             1,
             "250ms RTT P-frame shard must remain cached past 220ms for 0x24 NACK recovery"
         );
+    }
+
+    #[test]
+    fn keyframe_eviction_never_truncates_in_flight_pframe() {
+        let sent_tags = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let tx = sent_tags.clone();
+        let pacer = MicroPacer::new(Arc::new(move |pkt: Bytes| {
+            tx.lock().unwrap().push(pkt[0]);
+        }));
+        // Enqueue P-frame 1 (40 shards, tag 1) + unsent P-frame 2 (40 shards, tag 2) at slow rate
+        let p1: Vec<Bytes> = (0..40).map(|_| Bytes::from(vec![1u8; 1000])).collect();
+        let p2: Vec<Bytes> = (0..40).map(|_| Bytes::from(vec![2u8; 1000])).collect();
+        pacer.enqueue_frame(1, false, p1, 4_000, 40.0, false);
+        pacer.enqueue_frame(2, false, p2, 4_000, 40.0, false);
+        // Wait just enough for frame 1 to emit at least 1 shard (becoming in-flight)
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_millis(40) {
+            if sent_tags.lock().unwrap().iter().any(|&t| t == 1) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Enqueue a fresh keyframe (tag 9) while >64 shards are queued: must keep ALL remaining shards of in-flight frame 1!
+        let kf: Vec<Bytes> = (0..12).map(|_| Bytes::from(vec![9u8; 1000])).collect();
+        pacer.enqueue_frame(3, true, kf, 4_000, 40.0, false);
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < deadline {
+            if sent_tags.lock().unwrap().iter().filter(|&&t| t == 9).count() >= 12 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let log = sent_tags.lock().unwrap();
+        let f1_count = log.iter().filter(|&&t| t == 1).count();
+        assert_eq!(f1_count, 40, "in-flight P-frame 1 must never be truncated mid-frame (sent {f1_count}/40)");
     }
 }

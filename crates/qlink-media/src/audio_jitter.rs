@@ -418,10 +418,10 @@ impl OrderedAudioReceiver {
             // concealed immediately on ANY 1-packet UDP reorder and discarded 0-RTT XOR-FEC parity!
             let wall_waited = now.saturating_duration_since(gap_start);
             let seq_waited = Duration::from_millis(u64::from(gap_span) * u64::from(FRAME_MS));
-            // Give reordered datagrams >= 25ms grace; give Opus 4-packet XOR-FEC parity up to 48ms
-            // while the gap is still inside one FEC group so playback never starves the WASAPI ring.
+            // Give reordered datagrams >= 25ms grace; give Opus 4-packet XOR-FEC parity up to 75ms
+            // (3x20ms group span + 15ms cellular/Wi-Fi jitter) so parity arrives BEFORE premature PLC!
             let min_grace_ms = if self.opus_stream && (gap_span as usize) < AUDIO_FEC_GROUP_SIZE {
-                48
+                75
             } else {
                 25
             };

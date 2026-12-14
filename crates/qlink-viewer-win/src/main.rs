@@ -140,6 +140,9 @@ struct Args {
     /// Disallow pure server relay fallback & forced relay (server maintenance policy; keeps P2P assist punching)
     #[arg(long, default_value_t = false)]
     disallow_pure_relay: bool,
+    /// Explicitly preempt an active controller on the same account (one-shot on initial connect)
+    #[arg(long, default_value_t = false)]
+    force_takeover: bool,
     /// Persistent file-transfer IPC worker: stay connected and serve newline-delimited JSON
     /// requests (`ls` / `download` / `upload`) on stdin until EOF. Used by the Desktop app so
     /// repeated file operations reuse ONE authenticated QUIC session instead of paying a fresh
@@ -1040,7 +1043,9 @@ async fn main() -> Result<()> {
                 qlink_proto::control::SessionRole::Controller as i32
             },
             sender_name: sender_display_name,
-            supports_opus_audio: true,
+            // shortcut: mousiki v0.2.1 pure-Rust Opus has 8.3 dB metallic speech distortion;
+            // use 36.3 dB stateful Stereo ADPCM over +8 STREAM_AUDIO_V2 until official C libopus is bundled.
+            supports_opus_audio: false,
             capabilities: Some(qlink_proto::control::NegotiatedCapabilities {
                 protocol_ver: qlink_proto::capability::UNIFIED_CAP_PROTOCOL_VER,
                 supports_final_frame_ack: false,
@@ -1056,6 +1061,7 @@ async fn main() -> Result<()> {
                 grant_epoch: 0,
                 hw_low_latency_decode: true,
             }),
+            force_takeover: args.force_takeover && reconnect_attempts == 0,
         }))
         .await;
     println!("============================================================");
@@ -1547,20 +1553,12 @@ async fn main() -> Result<()> {
             _ => (1, init_bitrate),
         };
         let sc = scale_pct.clamp(50, 100);
-        // Honor explicit user intent (CLI --quality-intent or env); default to Auto so UHD (22M)
-        // and Original (35M/45M) unlock sharper min_qp=10/8 instead of being forced into Gaming QP14!
-        let intent_mode = cli_intent.unwrap_or_else(|| {
-            match std::env::var("QLINK_QUALITY_INTENT").ok().as_deref() {
-                Some("office_text") => qlink_proto::control::QualityIntentMode::OfficeText,
-                Some("gaming") => qlink_proto::control::QualityIntentMode::Gaming,
-                Some("power_save") => qlink_proto::control::QualityIntentMode::PowerSave,
-                _ => qlink_proto::control::QualityIntentMode::Auto,
-            }
-        });
+        // Scene Intent removed: always send normalized `Auto` carrying bitrate/FPS/scale/chroma.
+        let _ = cli_intent;
         let _ = sess
             .send_control(ControlPayload::QualityIntent(
                 qlink_proto::control::QualityIntent {
-                    mode: intent_mode as i32,
+                    mode: qlink_proto::control::QualityIntentMode::Auto as i32,
                     manual_bitrate_kbps: if auto_i == 1 { 0 } else { br },
                     max_fps: target_fps,
                     manual_scale_pct: sc,
@@ -2826,7 +2824,12 @@ async fn main() -> Result<()> {
     if let Some(ref w) = gui {
         w.unlock_mouse_if_locked();
         if host_kicked {
-            w.show_nudge_pill("被控端已主动断开远控");
+            let kick_msg = if close_reason_str.contains("preempted") {
+                "控制权已被其他设备接管"
+            } else {
+                "被控端已主动断开远控"
+            };
+            w.show_nudge_pill(kick_msg);
         }
     }
 

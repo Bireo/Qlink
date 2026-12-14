@@ -1407,6 +1407,7 @@ export default function App() {
       gamepad?: boolean;
       mic?: boolean;
       extraForwards?: string[];
+      forceTakeover?: boolean;
     }
   ) => {
     const idCheck = normalizeAndValidateDeviceId(targetId);
@@ -1436,6 +1437,16 @@ export default function App() {
     try {
       // Acquire exclusive control lease before spawning viewer (blocks Device C if A is controlling B!)
       if (token && localInfo?.device_id) {
+        if (opts?.forceTakeover) {
+          await hubControlSession(
+            prefs.hubHttp,
+            token,
+            idCheck.value,
+            "force_disconnect",
+            localInfo.device_id,
+            localDisplayName
+          ).catch(() => null);
+        }
         const lease = await hubControlSession(
           prefs.hubHttp,
           token,
@@ -1444,11 +1455,11 @@ export default function App() {
           localInfo.device_id,
           localDisplayName
         );
-        if (lease && lease.busy) {
+        if (!opts?.forceTakeover && lease && lease.busy) {
           showToast(
             lease.error ||
               (lease.controlled_by_name
-                ? `设备正在被「${lease.controlled_by_name}」控制中，可点击「提醒对方」`
+                ? `设备正在被「${lease.controlled_by_name}」控制中，可点击「提醒对方」或「强制接管」`
                 : "当前设备繁忙（仅支持一对一远控）")
           );
           void refreshDevices(false);
@@ -1485,7 +1496,7 @@ export default function App() {
         fps: prefs.fps,
         bitrate_kbps: prefs.bitrateKbps,
         auto_quality: prefs.autoQuality,
-        quality_intent: prefs.qualityIntent,
+        force_takeover: opts?.forceTakeover ?? false,
       });
       const modeLabel = opts?.viewOnly
         ? "观看模式"
@@ -2304,6 +2315,20 @@ export default function App() {
                                 >
                                   <Bell size={13} />
                                   <span>{isNudging ? "已发送提醒" : "提醒对方"}</span>
+                                </button>
+                                <button
+                                  className="enter-desktop-cta"
+                                  style={{ background: "#dc2626" }}
+                                  disabled={isLaunching}
+                                  onClick={() => {
+                                    const holder = activeDevice.controlled_by_name || "另一台设备";
+                                    const label = activeDevice.alias || activeDevice.hostname || activeDevice.device_id;
+                                    if (window.confirm(`「${holder}」正在控制「${label}」，确定强制接管并断开对方连接吗？`)) {
+                                      void handleEnterDesktop(activeDevice.device_id, { forceTakeover: true });
+                                    }
+                                  }}
+                                >
+                                  <span>强制接管</span>
                                 </button>
                               </div>
                             ) : activeDevice.online ? (
