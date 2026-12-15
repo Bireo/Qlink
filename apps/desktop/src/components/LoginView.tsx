@@ -156,7 +156,20 @@ export const LoginView: React.FC<LoginViewProps> = ({
     setSentHint(null);
     setCode("");
     setPassword("");
+    setTotpCode("");
+    setNeedTotp(false);
     setShowPw(false);
+  };
+
+  const isTotpChallengeError = (msg: string) =>
+    msg.includes("TOTP_REQUIRED") ||
+    msg.includes("动态验证码") ||
+    msg.includes("两步验证") ||
+    msg.includes("2FA");
+
+  const isValidTotpOrRecovery = (raw: string) => {
+    const v = raw.trim();
+    return /^\d{6}$/.test(v) || /^[A-Za-z0-9]{4}-?[A-Za-z0-9]{4}$/.test(v);
   };
 
   const handleSendCode = async () => {
@@ -207,12 +220,26 @@ export const LoginView: React.FC<LoginViewProps> = ({
         setError("请输入 6 位数字验证码");
         return;
       }
+      if (needTotp && !isValidTotpOrRecovery(totpCode)) {
+        setError("请输入 6 位动态码或 8 位恢复码");
+        return;
+      }
       setBusy(true);
       try {
-        const res = await hubLoginCode(base, trimmed, code.trim(), "email");
+        const res = await hubLoginCode(
+          base,
+          trimmed,
+          code.trim(),
+          "email",
+          totpCode.trim() || undefined
+        );
         onSuccess(res.token, res.user);
       } catch (err: unknown) {
-        setError(err instanceof Error ? err.message : "登录失败，请检查验证码");
+        const msg = err instanceof Error ? err.message : "登录失败，请检查验证码";
+        if (isTotpChallengeError(msg)) {
+          setNeedTotp(true);
+        }
+        setError(msg.replace(/^TOTP_REQUIRED:\s*/, ""));
       } finally {
         setBusy(false);
       }
@@ -258,8 +285,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
         setError("请输入密码");
         return;
       }
-      if (needTotp && !/^\d{6}$/.test(totpCode.trim())) {
-        setError("请输入 6 位动态验证码");
+      if (needTotp && !isValidTotpOrRecovery(totpCode)) {
+        setError("请输入 6 位动态码或 8 位恢复码");
         return;
       }
       setBusy(true);
@@ -268,7 +295,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
         onSuccess(res.token, res.user);
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : "账号或密码错误";
-        if (msg.includes("TOTP_REQUIRED") || msg.includes("动态验证码") || msg.includes("2FA")) {
+        if (isTotpChallengeError(msg)) {
           setNeedTotp(true);
         }
         setError(msg.replace(/^TOTP_REQUIRED:\s*/, ""));
@@ -292,13 +319,27 @@ export const LoginView: React.FC<LoginViewProps> = ({
       setError("请设置至少 8 位新密码");
       return;
     }
+    if (needTotp && !isValidTotpOrRecovery(totpCode)) {
+      setError("请输入 6 位动态码或 8 位恢复码");
+      return;
+    }
     setBusy(true);
     try {
-      const res = await hubResetPassword(base, trimmed, code.trim(), password);
+      const res = await hubResetPassword(
+        base,
+        trimmed,
+        code.trim(),
+        password,
+        totpCode.trim() || undefined
+      );
       onToast("密码已重置并自动登录");
       onSuccess(res.token, res.user);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "重置密码失败");
+      const msg = err instanceof Error ? err.message : "重置密码失败";
+      if (isTotpChallengeError(msg)) {
+        setNeedTotp(true);
+      }
+      setError(msg.replace(/^TOTP_REQUIRED:\s*/, ""));
     } finally {
       setBusy(false);
     }
@@ -507,17 +548,22 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   </div>
                 )}
 
-                {mode === "password" && needTotp && (
+                {(mode === "password" || mode === "otp" || mode === "reset") && needTotp && (
                   <div className="login-grouped-row">
                     <input
                       type="text"
-                      inputMode="numeric"
+                      inputMode="text"
                       autoComplete="one-time-code"
-                      maxLength={6}
-                      placeholder="6 位两步验证动态口令 (TOTP)"
+                      maxLength={9}
+                      placeholder="6 位动态码或 8 位恢复码"
                       value={totpCode}
                       onChange={(e) => {
-                        setTotpCode(e.target.value.replace(/\D/g, "").slice(0, 6));
+                        setTotpCode(
+                          e.target.value
+                            .replace(/[^0-9A-Za-z-]/g, "")
+                            .toUpperCase()
+                            .slice(0, 9)
+                        );
                         if (error) setError(null);
                       }}
                     />

@@ -28,6 +28,9 @@ data class AccountUser(
     val isAdmin: Boolean = false,
     val bio: String = "",
     val avatar: String = "",
+    val totpEnabled: Boolean = false,
+    val hasPassword: Boolean = true,
+    val recoveryCodesRemaining: Int = 0,
 ) {
     val isAdminAccount: Boolean
         get() = isAdmin ||
@@ -116,6 +119,16 @@ data class QrScanInfo(
     val qrId: String,
     val deviceName: String,
     val osName: String,
+)
+
+data class TotpSetupResult(
+    val secret: String,
+    val otpauthUri: String,
+)
+
+data class TotpRecoveryResult(
+    val recoveryCodes: List<String>,
+    val recoveryCodesRemaining: Int,
 )
 
 class HubHttpException(val statusCode: Int, message: String) : RuntimeException(message)
@@ -277,11 +290,13 @@ object HubAccountClient {
         identifier: String,
         code: String,
         channel: String? = null,
+        totpCode: String? = null,
     ): Pair<String, AccountUser> {
         val payload = JSONObject()
             .put("account", identifier.trim())
             .put("code", code.trim())
         if (!channel.isNullOrBlank()) payload.put("channel", channel)
+        if (!totpCode.isNullOrBlank()) payload.put("totp_code", totpCode.trim())
         val res = request(hubHttp, "POST", "/api/auth/login-code", payload)
         return res.getString("token") to parseUser(res.getJSONObject("user"))
     }
@@ -291,25 +306,35 @@ object HubAccountClient {
         identifier: String,
         code: String,
         newPassword: String,
+        totpCode: String? = null,
     ): Pair<String, AccountUser> {
+        val payload = JSONObject()
+            .put("account", identifier.trim())
+            .put("code", code.trim())
+            .put("new_password", newPassword)
+        if (!totpCode.isNullOrBlank()) payload.put("totp_code", totpCode.trim())
         val res = request(
             hubHttp,
             "POST",
             "/api/auth/reset-password",
-            JSONObject()
-                .put("account", identifier.trim())
-                .put("code", code.trim())
-                .put("new_password", newPassword),
+            payload,
         )
         return res.getString("token") to parseUser(res.getJSONObject("user"))
     }
 
-    suspend fun login(hubHttp: String, username: String, password: String): Pair<String, AccountUser> {
+    suspend fun login(
+        hubHttp: String,
+        username: String,
+        password: String,
+        totpCode: String? = null,
+    ): Pair<String, AccountUser> {
+        val payload = JSONObject().put("username", username.trim()).put("password", password)
+        if (!totpCode.isNullOrBlank()) payload.put("totp_code", totpCode.trim())
         val res = request(
             hubHttp,
             "POST",
             "/api/auth/login",
-            JSONObject().put("username", username.trim()).put("password", password),
+            payload,
         )
         return res.getString("token") to parseUser(res.getJSONObject("user"))
     }
@@ -343,12 +368,70 @@ object HubAccountClient {
         if (avatar != null) body.put("avatar", avatar.trim())
         val res = request(
             hubHttp,
-            "PATCH",
+            "POST",
             "/api/account/profile",
             body,
             token,
         )
         return parseUser(res.getJSONObject("user"))
+    }
+
+    suspend fun totpSetup(hubHttp: String, token: String): TotpSetupResult {
+        val res = request(hubHttp, "POST", "/api/account/2fa/setup", JSONObject(), token)
+        return TotpSetupResult(
+            secret = res.optString("secret", ""),
+            otpauthUri = res.optString("otpauth_uri", ""),
+        )
+    }
+
+    suspend fun totpConfirm(hubHttp: String, token: String, code: String): TotpRecoveryResult {
+        val res = request(
+            hubHttp,
+            "POST",
+            "/api/account/2fa/confirm",
+            JSONObject().put("code", code.trim()),
+            token,
+        )
+        val codes = parseStringList(res.optJSONArray("recovery_codes"))
+        return TotpRecoveryResult(
+            recoveryCodes = codes,
+            recoveryCodesRemaining = res.optInt("recovery_codes_remaining", codes.size),
+        )
+    }
+
+    suspend fun totpDisable(hubHttp: String, token: String, code: String) {
+        request(
+            hubHttp,
+            "POST",
+            "/api/account/2fa/disable",
+            JSONObject().put("code", code.trim()),
+            token,
+        )
+    }
+
+    suspend fun totpRegenerateRecoveryCodes(hubHttp: String, token: String, code: String): TotpRecoveryResult {
+        val res = request(
+            hubHttp,
+            "POST",
+            "/api/account/2fa/recovery-codes",
+            JSONObject().put("code", code.trim()),
+            token,
+        )
+        val codes = parseStringList(res.optJSONArray("recovery_codes"))
+        return TotpRecoveryResult(
+            recoveryCodes = codes,
+            recoveryCodesRemaining = res.optInt("recovery_codes_remaining", codes.size),
+        )
+    }
+
+    private fun parseStringList(arr: org.json.JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i, "").trim()
+            if (s.isNotEmpty()) out.add(s)
+        }
+        return out
     }
 
     suspend fun changePassword(
@@ -511,7 +594,7 @@ object HubAccountClient {
         if (alias != null) body.put("alias", alias)
         if (isFavorite != null) body.put("is_favorite", isFavorite)
         val encoded = encodePathSegment(deviceId)
-        request(hubHttp, "PATCH", "/api/devices/$encoded", body, token)
+        request(hubHttp, "POST", "/api/devices/$encoded", body, token)
     }
 
     suspend fun unbindDevice(hubHttp: String, token: String, deviceId: String) {
@@ -690,5 +773,8 @@ object HubAccountClient {
         isAdmin = u.optBoolean("is_admin", false),
         bio = u.optString("bio", ""),
         avatar = u.optString("avatar", ""),
+        totpEnabled = u.optBoolean("totp_enabled", false),
+        hasPassword = u.optBoolean("has_password", true),
+        recoveryCodesRemaining = u.optInt("recovery_codes_remaining", 0),
     )
 }

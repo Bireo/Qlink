@@ -7,9 +7,9 @@
     <key>CFBundleDisplayName</key>
     <string>Qlink 远程</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.1.8</string>
+    <string>2.1.9</string>
     <key>CFBundleVersion</key>
-    <string>21800</string>
+    <string>21900</string>
     <key>DTPlatformName</key>
     <string>iphoneos</string>
     <key>DTPlatformVersion</key>

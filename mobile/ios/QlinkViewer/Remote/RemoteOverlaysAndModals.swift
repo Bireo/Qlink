@@ -102,7 +102,6 @@ struct IOSPortraitBottomActionBar: View {
     let onShowDesktop: () -> Void
     let onToggleKeyboard: () -> Void
     let onToggleDrawer: () -> Void
-    let onCollapse: () -> Void
 
     var body: some View {
         HStack(spacing: 0) {
@@ -116,6 +115,7 @@ struct IOSPortraitBottomActionBar: View {
         .padding(.bottom, 2)
         .frame(maxWidth: .infinity)
         .background(Color.black.ignoresSafeArea(edges: .bottom))
+        .ignoresSafeArea(.keyboard)
     }
 
     private func railItem(icon: String, label: String, active: Bool, action: @escaping () -> Void) -> some View {
@@ -148,7 +148,6 @@ struct IOSLandscapeRightActionRail: View {
     let onToggleKeyboard: () -> Void
     let onShowDesktop: () -> Void
     let onExpandWindows: () -> Void
-    let onCollapse: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -161,6 +160,7 @@ struct IOSLandscapeRightActionRail: View {
         .frame(width: 44)
         .frame(maxHeight: .infinity)
         .background(Color.black.opacity(0.9), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .ignoresSafeArea(.keyboard)
     }
 
     private func railItem(icon: String, label: String, active: Bool, action: @escaping () -> Void) -> some View {
@@ -189,7 +189,6 @@ struct IOSFloatingControlOrb: View {
     var isLandscape: Bool = false
     var avoidKeyboardBottom: Bool = false
     let onExpandToolbar: () -> Void
-    let onQuickExit: () -> Void
 
     @State private var posNorm: CGPoint = CGPoint(x: 0.92, y: 0.14)
     @State private var dragStartPos: CGPoint? = nil
@@ -308,6 +307,7 @@ struct IOSFloatingControlOrb: View {
         }
         .onDisappear { idleTask?.cancel() }
         .onChange(of: isLandscape) { _ in loadSavedPosition() }
+        .ignoresSafeArea(.keyboard)
     }
 }
 
@@ -377,6 +377,7 @@ struct IOSFloatingMouseOrbsView: View {
             }
         }
         .coordinateSpace(name: "mouseOrbsStage")
+        .ignoresSafeArea(.keyboard)
     }
 }
 
@@ -494,13 +495,13 @@ private struct IOSFloatingMouseOrbButton: View {
                             engageImmediateDown()
                         } else {
                             repositionTask = Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 550_000_000)
+                                try? await Task.sleep(nanoseconds: 420_000_000)
                                 guard !Task.isCancelled,
                                       isTouching,
                                       !repositionMode,
                                       !buttonSentDown,
                                       !store.canvasExtraTouchActive,
-                                      maxMovePt < 6.0 else { return }
+                                      maxMovePt < 14.0 else { return }
                                 repositionMode = true
                                 dragCenter = startCenter
                                 store.triggerHapticLock()
@@ -521,7 +522,7 @@ private struct IOSFloatingMouseOrbButton: View {
                     } else if !buttonSentDown {
                         if store.canvasExtraTouchActive {
                             engageImmediateDown()
-                        } else if maxMovePt >= 6.0 {
+                        } else if maxMovePt >= 14.0 {
                             repositionTask?.cancel()
                             repositionTask = nil
                         }
@@ -551,7 +552,7 @@ private struct IOSFloatingMouseOrbButton: View {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) {
                             onButton(btn, false)
                         }
-                    } else if elapsed < 0.45 && moved < 6.0 {
+                    } else if elapsed < 0.40 && moved < 14.0 {
                         store.triggerHapticClick()
                         onButton(btn, true)
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.018) {
@@ -592,6 +593,7 @@ private struct IOSFloatingMouseScrollTrack: View {
 
     @State private var wheelThumbOffset: CGFloat = 0
     @State private var lastWheelEmitY: CGFloat = 0
+    @State private var lastWheelHapticY: CGFloat = 0
     @State private var lastWheelHapticTs: CFTimeInterval = 0
     @State private var edgeScrollTask: Task<Void, Never>? = nil
     @State private var edgeScrollDir: Int32 = 0
@@ -624,11 +626,17 @@ private struct IOSFloatingMouseScrollTrack: View {
         edgeScrollDir = 0
     }
 
-    private func emitScrollHapticIfReady() {
+    private func emitGentleScrollTick() {
+        guard store.keyClickHaptic else { return }
+        UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.42)
+    }
+
+    private func emitScrollHapticIfReady(currentY: CGFloat) {
         let now = CACurrentMediaTime()
-        if now - lastWheelHapticTs >= 0.055 {
+        if abs(currentY - lastWheelHapticY) >= 24.0 && (now - lastWheelHapticTs) >= 0.12 {
+            lastWheelHapticY = currentY
             lastWheelHapticTs = now
-            store.triggerHapticSelection()
+            emitGentleScrollTick()
         }
     }
 
@@ -640,11 +648,12 @@ private struct IOSFloatingMouseScrollTrack: View {
         guard dir != edgeScrollDir else { return }
         stopEdgeScroll()
         edgeScrollDir = dir
+        // Fire ONLY ONE soft boundary tick on entry (no continuous buzzing while holding at edge)
+        emitGentleScrollTick()
         edgeScrollTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 140_000_000)
             while !Task.isCancelled {
                 onScroll(dir * 90)
-                emitScrollHapticIfReady()
                 try? await Task.sleep(nanoseconds: 65_000_000)
             }
         }
@@ -697,6 +706,7 @@ private struct IOSFloatingMouseScrollTrack: View {
                 repositionMode = false
                 maxMovePt = 0
                 lastWheelEmitY = 0
+                lastWheelHapticY = 0
                 withAnimation(.spring(response: 0.24, dampingFraction: 0.72)) {
                     wheelThumbOffset = 0
                 }
@@ -714,17 +724,18 @@ private struct IOSFloatingMouseScrollTrack: View {
                         repositionMode = false
                         maxMovePt = 0
                         lastWheelEmitY = 0
+                        lastWheelHapticY = 0
                         startCenter = clampedRestingCenter
                         dragCenter = startCenter
                         repositionTask?.cancel()
                         repositionTask = Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 550_000_000)
+                            try? await Task.sleep(nanoseconds: 420_000_000)
                             guard !Task.isCancelled,
                                   isTouching,
                                   !scrollLocked,
                                   !repositionMode,
                                   !store.canvasExtraTouchActive,
-                                  maxMovePt < 6.0 else { return }
+                                  maxMovePt < 14.0 else { return }
                             repositionMode = true
                             dragCenter = startCenter
                             store.triggerHapticLock()
@@ -744,11 +755,11 @@ private struct IOSFloatingMouseScrollTrack: View {
                         return
                     }
 
-                    if !scrollLocked && abs(val.translation.height) >= 6.0 {
+                    if !scrollLocked && abs(val.translation.height) >= 14.0 {
                         scrollLocked = true
                         repositionTask?.cancel()
                         repositionTask = nil
-                    } else if !scrollLocked && maxMovePt >= 6.0 {
+                    } else if !scrollLocked && maxMovePt >= 14.0 {
                         repositionTask?.cancel()
                         repositionTask = nil
                     }
@@ -761,7 +772,7 @@ private struct IOSFloatingMouseScrollTrack: View {
                     if abs(delta) >= step {
                         let ticks = Int32(delta / step)
                         onScroll(-ticks * 90)
-                        emitScrollHapticIfReady()
+                        emitScrollHapticIfReady(currentY: val.translation.height)
                         lastWheelEmitY += CGFloat(ticks) * step
                     }
                     if clamped >= maxTravel - 3 {
@@ -782,6 +793,7 @@ private struct IOSFloatingMouseScrollTrack: View {
                     repositionMode = false
                     maxMovePt = 0
                     lastWheelEmitY = 0
+                    lastWheelHapticY = 0
 
                     if wasRepositioning {
                         let w = max(1, stageSize.width)

@@ -35,7 +35,6 @@ export const VALID_PRIVACY_WALLPAPER_IDS: readonly PrivacyWallpaperId[] = [
   "solid_black",
 ];
 export type AssistAuthMode = "temp_only" | "custom_fixed" | "same_account_or_temp";
-export type AssistConnectMethod = "code" | "same_account_and_code";
 export type ProxyMode = "none" | "http" | "socks5";
 export type MacModifierTarget = "command" | "control" | "option";
 
@@ -112,17 +111,14 @@ export interface Prefs {
   allowHost: boolean;
   // Enhanced desktop preferences matching reference & Qlink features
   allowRemoteAssist: boolean;
-  assistConnectMethod: AssistConnectMethod;
   assistAuthMode: AssistAuthMode;
   customAssistCode: string;
   allowAssistFileTransfer: boolean;
   preventSleep: boolean;
   autoUpdate: boolean;
   wolEnabled: boolean;
-  dragFileFloatWindow: boolean;
   clipboardAssistDetect: boolean;
   downloadDir: string;
-  dismissAddDeviceBanner: boolean;
   clientLockEnabled: boolean;
   clientLockPinHash: string; // salted SHA-256 "salt:hex", NEVER plaintext
   localOnlyShortcuts: string[][];
@@ -139,14 +135,12 @@ export const DEFAULT_FUNCTION_SHORTCUT_DEFS: ShortcutItem[] = [
   { id: "toggle_fullscreen", label: "远控窗口全屏/窗口化", keys: ["Ctrl", "Alt", "F"] },
   { id: "toggle_fab", label: "显示/隐藏悬浮球", keys: ["Ctrl", "Alt", "G"] },
   { id: "toggle_mute", label: "控制端静音/取消静音", keys: [] },
-  { id: "boss_key", label: "老板键（隐藏/显示所有客户端窗口）", keys: [] },
   { id: "send_cad", label: "发送 Ctrl+Alt+Delete 组合键", keys: [] },
   { id: "open_files", label: "打开文件传输功能", keys: [] },
   { id: "toggle_privacy_screen", label: "开启/关闭隐私屏保", keys: [] },
   { id: "quick_exit", label: "立即退出远控", keys: [] },
   { id: "switch_window", label: "切换远控窗口", keys: [] },
   { id: "toggle_net_hud", label: "显示/隐藏网络状态", keys: [] },
-  { id: "toggle_mini_mode", label: "进入/退出小窗模式", keys: ["Ctrl", "Alt", "U"] },
   { id: "toggle_view_mode", label: "切换观看/操控模式", keys: ["Alt", "Shift", "V"] },
   { id: "toggle_toolbar", label: "显示/隐藏工具栏", keys: ["Ctrl", "\\"] },
   { id: "toggle_annotate", label: "开关批注", keys: ["Alt", "Shift", "D"] },
@@ -194,17 +188,14 @@ export const DEFAULT_PREFS: Prefs = {
   forceRelay: false,
   allowHost: true,
   allowRemoteAssist: true,
-  assistConnectMethod: "code",
   assistAuthMode: "temp_only",
   customAssistCode: "",
   allowAssistFileTransfer: true,
   preventSleep: true,
   autoUpdate: true,
   wolEnabled: false,
-  dragFileFloatWindow: true,
   clipboardAssistDetect: true,
   downloadDir: "",
-  dismissAddDeviceBanner: false,
   clientLockEnabled: false,
   clientLockPinHash: "",
   localOnlyShortcuts: [],

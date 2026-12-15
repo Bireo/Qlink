@@ -67,6 +67,7 @@ class H264SurfaceDecoder(
     private var cachedPps: ByteArray? = null
     private var configuredWidth: Int = 0
     private var configuredHeight: Int = 0
+    private var hasOutputFormatAspect: Boolean = false
 
     private val queueLock = Object()
     private val codecFlushLock = Object()
@@ -114,6 +115,7 @@ class H264SurfaceDecoder(
             cachedPps = null
             configuredWidth = width.coerceAtLeast(320)
             configuredHeight = height.coerceAtLeast(240)
+            hasOutputFormatAspect = false
             lastIdrReqMs = 0L
             lastPtsUs = 0L
             pendingQueue.clear()
@@ -433,17 +435,35 @@ class H264SurfaceDecoder(
     private fun handleOutputFormatChanged(mc: MediaCodec) {
         runCatching {
             val fmt = mc.outputFormat
-            val w = if (fmt.containsKey("crop-right") && fmt.containsKey("crop-left")) {
+            val hasCropX = fmt.containsKey("crop-right") && fmt.containsKey("crop-left")
+            val hasCropY = fmt.containsKey("crop-bottom") && fmt.containsKey("crop-top")
+            val rawW = if (hasCropX) {
                 fmt.getInteger("crop-right") - fmt.getInteger("crop-left") + 1
             } else {
                 fmt.getInteger(MediaFormat.KEY_WIDTH)
             }
-            val h = if (fmt.containsKey("crop-bottom") && fmt.containsKey("crop-top")) {
+            val rawH = if (hasCropY) {
                 fmt.getInteger("crop-bottom") - fmt.getInteger("crop-top") + 1
             } else {
                 fmt.getInteger(MediaFormat.KEY_HEIGHT)
             }
+            val w = rawW
+            val h = if (!hasCropY && rawH > 16 && rawH % 16 == 0) {
+                val unpaddedH = rawH - 8
+                val rawAspect = rawW.toFloat() / rawH.toFloat()
+                val unpaddedAspect = rawW.toFloat() / unpaddedH.toFloat()
+                val sixteenNine = 16f / 9f
+                val matchesUnpadded16x9 = kotlin.math.abs(unpaddedAspect - sixteenNine) < 0.004f &&
+                    kotlin.math.abs(rawAspect - sixteenNine) > 0.008f
+                val matchesConfigured = configuredWidth == rawW && configuredHeight == unpaddedH
+                if (matchesUnpadded16x9 || matchesConfigured) unpaddedH else rawH
+            } else {
+                rawH
+            }
             if (w > 0 && h > 0) {
+                configuredWidth = w
+                configuredHeight = h
+                hasOutputFormatAspect = true
                 updateAspectIfChanged(w, h)
             }
         }
@@ -607,7 +627,10 @@ class H264SurfaceDecoder(
         val (w, h) = parsedDims ?: (configuredWidth.coerceAtLeast(1920) to configuredHeight.coerceAtLeast(1080))
         configuredWidth = w
         configuredHeight = h
-        updateAspectIfChanged(w, h)
+        // Never overwrite a real MediaCodec output aspect with stale fallback configuredWidth/Height on mid-session SPS reconfig.
+        if (parsedDims != null || !hasOutputFormatAspect) {
+            updateAspectIfChanged(w, h)
+        }
 
         val created = createAndStartCodec(
             codecType = codecType,
@@ -851,6 +874,7 @@ class H264SurfaceDecoder(
             framesSubmittedSinceOutput = 0
             midSessionStallCount = 0
             hevcFallbackRequested = false
+            hasOutputFormatAspect = false
             lastIdrReqMs = 0L
             codec
         }

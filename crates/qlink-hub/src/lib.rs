@@ -848,6 +848,7 @@ pub async fn start_hub_with_security(
             .route("/api/auth/login-code", post(login_code_handler))
             .route("/api/auth/reset-password", post(reset_password_handler))
             .route("/api/account/password", post(change_password_handler))
+            .route("/api/account/send-bind-code", post(send_bind_code_handler))
             .route("/api/account/verify-bind", post(verify_bind_handler))
             .layer(middleware::from_fn_with_state(
                 st.clone(),
@@ -869,12 +870,16 @@ pub async fn start_hub_with_security(
             .route("/api/account/2fa/setup", post(totp_setup_handler))
             .route("/api/account/2fa/confirm", post(totp_confirm_handler))
             .route("/api/account/2fa/disable", post(totp_disable_handler))
+            .route("/api/account/2fa/recovery-codes", post(totp_regenerate_recovery_handler))
             .route("/api/auth/qr/create", post(qr_create_handler))
             .route("/api/auth/qr/status", get(qr_status_handler))
             .route("/api/auth/qr/scan", post(qr_scan_handler))
             .route("/api/auth/qr/confirm", post(qr_confirm_handler))
             .route("/api/auth/qr/cancel", post(qr_cancel_handler))
-            .route("/api/account/profile", patch(update_profile_handler))
+            .route(
+                "/api/account/profile",
+                patch(update_profile_handler).post(update_profile_handler),
+            )
             .route("/api/account", delete(delete_account_handler))
             .route("/api/account/export", get(export_account_handler))
             .route("/api/devices/mine", get(my_devices_handler))
@@ -884,8 +889,12 @@ pub async fn start_hub_with_security(
             .route("/api/devices/{device_id}/nudge", post(nudge_device_handler))
             .route("/api/devices/{device_id}/power", post(power_device_handler))
             .route("/api/devices/{device_id}/unbind", post(unbind_device_handler))
-            .route("/api/devices/{device_id}", patch(update_device_handler))
-            .route("/api/devices/{device_id}", delete(unbind_device_handler))
+            .route(
+                "/api/devices/{device_id}",
+                patch(update_device_handler)
+                    .post(update_device_handler)
+                    .delete(unbind_device_handler),
+            )
             .route("/api/admin/security/status", get(admin_security_status_handler))
             .route("/api/admin/security/unban", post(admin_security_unban_handler))
             .route(
@@ -1464,6 +1473,86 @@ struct VerifyBindReq {
     channel: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct SendBindCodeReq {
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    channel: Option<String>,
+}
+
+async fn send_bind_code_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<SendBindCodeReq>,
+) -> impl IntoResponse {
+    if let Err(err) = require_account(&state, &headers) {
+        return err;
+    }
+    let raw_target = req
+        .target
+        .as_deref()
+        .or(req.account.as_deref())
+        .unwrap_or("")
+        .trim();
+    if raw_target.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "请输入需要绑定的邮箱地址" })),
+        );
+    }
+    let preferred = OtpChannel::parse(req.channel.as_deref());
+    let target = match classify_otp_target(raw_target, preferred) {
+        Ok(t) => t,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            );
+        }
+    };
+    if target.channel == OtpChannel::Sms {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "手机号绑定暂已下线，请绑定邮箱" })),
+        );
+    }
+    let (code, expires_in_sec) = match state.otp_store.issue(&target.normalized, OtpPurpose::Bind) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            );
+        }
+    };
+    match state
+        .otp_gateways
+        .dispatch(&target, &code, OtpPurpose::Bind)
+        .await
+    {
+        Ok(provider) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "channel": target.channel.as_str(),
+                "provider": provider,
+                "masked_target": target.masked,
+                "expires_in_sec": expires_in_sec,
+            })),
+        ),
+        Err(e) => {
+            state.otp_store.revoke(&target.normalized, OtpPurpose::Bind);
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        }
+    }
+}
+
 async fn verify_bind_handler(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
@@ -1822,7 +1911,36 @@ async fn totp_confirm_handler(
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "未登录或登录已过期" })));
     };
     match state.accounts.confirm_totp(&user.id, &req.code) {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "totp_enabled": true }))),
+        Ok(recovery_codes) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "totp_enabled": true,
+                "recovery_codes": recovery_codes,
+                "recovery_codes_remaining": recovery_codes.len(),
+            })),
+        ),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn totp_regenerate_recovery_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<TotpCodeReq>,
+) -> impl IntoResponse {
+    let Some(user) = extract_bearer(&headers).and_then(|t| state.accounts.verify_token(t)) else {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "未登录或登录已过期" })));
+    };
+    match state.accounts.regenerate_recovery_codes(&user.id, &req.code) {
+        Ok(recovery_codes) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "recovery_codes": recovery_codes,
+                "recovery_codes_remaining": recovery_codes.len(),
+            })),
+        ),
         Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))),
     }
 }

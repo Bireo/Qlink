@@ -1,3 +1,4 @@
+import CoreImage
 import Darwin
 import QlinkCore
 import SwiftUI
@@ -158,6 +159,8 @@ struct RemoteDesktopView: View {
     @AppStorage("qlink_v2_auth_token") private var authToken = ""
     @AppStorage("qlink_v2_user_name") private var savedUsername = ""
     @AppStorage("qlink_v2_display_name") private var savedDisplayName = ""
+    @AppStorage("qlink_v2_bio") private var savedBio = ""
+    @AppStorage("qlink_v2_avatar") private var savedAvatar = ""
     @AppStorage("qlink_v2_force_relay") private var forceRelay = false
     @AppStorage("qlink_v2_default_muted") private var defaultMuted = false
     @AppStorage("qlink_v2_keep_awake") private var keepScreenAwake = true
@@ -242,6 +245,8 @@ struct RemoteDesktopView: View {
                             currentUser = user
                             savedUsername = user.username
                             savedDisplayName = user.display_name
+                            savedBio = user.bio ?? ""
+                            savedAvatar = user.avatar ?? ""
                         }
                         Task { await refreshDevices(silent: false) }
                     },
@@ -618,6 +623,8 @@ struct RemoteDesktopView: View {
                 currentUser = fresh
                 savedDisplayName = fresh.display_name
                 savedUsername = fresh.username
+                savedBio = fresh.bio ?? ""
+                savedAvatar = fresh.avatar ?? ""
             } catch let nsErr as NSError where nsErr.code == 401 {
                 logout()
                 showToast("服务器已更新，请重新登录")
@@ -763,6 +770,8 @@ struct RemoteDesktopView: View {
                 currentUser = fresh
                 savedDisplayName = fresh.display_name
                 savedUsername = fresh.username
+                savedBio = fresh.bio ?? ""
+                savedAvatar = fresh.avatar ?? ""
                 accountId = fresh.id
             }
         }
@@ -989,7 +998,7 @@ struct RemoteDesktopView: View {
             if !preserveAssistCode {
                 bridge.setAssistCode(assistCode ?? "")
             }
-            remoteStore.syncPrefsFromDefaults()
+            remoteStore.loadQualityMemory(for: targetId)
             remoteStore.allowPureRelay = allowPureRelay
             remoteStore.viewOnly = viewOnly
             remoteStore.soundEnabled = !muted
@@ -1194,6 +1203,8 @@ struct RemoteDesktopView: View {
                         token: authToken,
                         displayName: savedDisplayName.isEmpty ? savedUsername : savedDisplayName,
                         username: savedUsername,
+                        savedBio: savedBio,
+                        savedAvatar: savedAvatar,
                         localDeviceId: bridge.localDeviceId,
                         hubHttp: $hubHttp,
                         forceRelay: $forceRelay,
@@ -1212,6 +1223,8 @@ struct RemoteDesktopView: View {
                             currentUser = updated
                             savedDisplayName = updated.display_name
                             savedUsername = updated.username
+                            savedBio = updated.bio ?? ""
+                            savedAvatar = updated.avatar ?? ""
                             if let newTok { authToken = newTok }
                         },
                         onSavedHub: {
@@ -1288,6 +1301,8 @@ struct RemoteDesktopView: View {
                         token: authToken,
                         displayName: savedDisplayName.isEmpty ? savedUsername : savedDisplayName,
                         username: savedUsername,
+                        savedBio: savedBio,
+                        savedAvatar: savedAvatar,
                         localDeviceId: bridge.localDeviceId,
                         hubHttp: $hubHttp,
                         forceRelay: $forceRelay,
@@ -1306,6 +1321,8 @@ struct RemoteDesktopView: View {
                             currentUser = updated
                             savedDisplayName = updated.display_name
                             savedUsername = updated.username
+                            savedBio = updated.bio ?? ""
+                            savedAvatar = updated.avatar ?? ""
                             if let newTok { authToken = newTok }
                         },
                         onSavedHub: {
@@ -1352,6 +1369,8 @@ struct RemoteDesktopView: View {
             currentUser = nil
             savedUsername = ""
             savedDisplayName = ""
+            savedBio = ""
+            savedAvatar = ""
             devices = []
             hasLoadedOnce = false
             boundSessionKey = ""
@@ -1372,6 +1391,8 @@ private struct IOSLoginView: View {
     @State private var identifier = ""
     @State private var otpCode = ""
     @State private var password = ""
+    @State private var totpRequired = false
+    @State private var totpCode = ""
     @State private var showPassword = false
     @State private var agreed = true
     @State private var busy = false
@@ -1492,9 +1513,35 @@ private struct IOSLoginView: View {
                                 .padding(.horizontal, 18)
                                 .frame(height: 54)
                             }
+
+                            if totpRequired {
+                                Divider().padding(.leading, 18)
+                                HStack(spacing: 10) {
+                                    Image(systemName: "lock.shield.fill")
+                                        .font(.system(size: 15))
+                                        .foregroundStyle(qBrandBlue)
+                                    TextField("6 位动态验证码 / 恢复码 (XXXX-XXXX)", text: $totpCode)
+                                        .font(.system(size: 15.5, design: .monospaced))
+                                        .textInputAutocapitalization(.characters)
+                                        .autocorrectionDisabled()
+                                        .keyboardType(.asciiCapable)
+                                }
+                                .padding(.horizontal, 18)
+                                .frame(height: 54)
+                            }
                         }
                         .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                         .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+
+                        if totpRequired {
+                            Text("此账号已开启两步验证，请输入验证器 6 位动态码或 8 位一次性恢复码。")
+                                .font(.caption)
+                                .foregroundStyle(qBrandBlue)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 6)
+                                .padding(.top, 8)
+                                .transition(.opacity)
+                        }
 
                         if let sentHint {
                             Text(sentHint)
@@ -1533,6 +1580,8 @@ private struct IOSLoginView: View {
                                 withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                                     resetMode = false
                                     sentHint = nil
+                                    totpRequired = false
+                                    totpCode = ""
                                 }
                             }
                             .font(.system(size: 15, weight: .medium))
@@ -1544,6 +1593,8 @@ private struct IOSLoginView: View {
                                     modeOtp.toggle()
                                     isRegister = false
                                     sentHint = nil
+                                    totpRequired = false
+                                    totpCode = ""
                                 }
                             }
                             .font(.system(size: 15, weight: .medium))
@@ -1556,6 +1607,8 @@ private struct IOSLoginView: View {
                                         withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                                             resetMode = true
                                             sentHint = nil
+                                            totpRequired = false
+                                            totpCode = ""
                                         }
                                     }
                                     .font(.footnote)
@@ -1566,6 +1619,8 @@ private struct IOSLoginView: View {
                                     Button(isRegister ? "已有账号" : "创建账号") {
                                         withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                                             isRegister.toggle()
+                                            totpRequired = false
+                                            totpCode = ""
                                         }
                                     }
                                     .font(.footnote.weight(.medium))
@@ -1654,27 +1709,54 @@ private struct IOSLoginView: View {
         } else {
             guard !id.isEmpty else { onToast("请输入邮箱或账号"); return }
         }
+        let cleanTotp = totpCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        if totpRequired && cleanTotp.isEmpty {
+            onToast("请输入 6 位动态验证码或 8 位恢复码")
+            return
+        }
+        let totpParam: String? = totpRequired ? cleanTotp : nil
         busy = true
         defer { busy = false }
         do {
             if resetMode {
                 guard otpCode.count == 6 else { onToast("请输入 6 位验证码"); return }
                 guard password.count >= 6 else { onToast("新密码至少 6 位"); return }
-                let (tok, usr) = try await HubAccountClient.resetPassword(hubHttp: hubHttp, identifier: id, code: otpCode, newPassword: password)
+                let (tok, usr) = try await HubAccountClient.resetPassword(
+                    hubHttp: hubHttp,
+                    identifier: id,
+                    code: otpCode,
+                    newPassword: password,
+                    totpCode: totpParam
+                )
                 onLoggedIn(tok, usr)
             } else if modeOtp {
                 guard otpCode.count == 6 else { onToast("请输入 6 位验证码"); return }
-                let (tok, usr) = try await HubAccountClient.loginCode(hubHttp: hubHttp, identifier: id, code: otpCode, channel: "email")
+                let (tok, usr) = try await HubAccountClient.loginCode(
+                    hubHttp: hubHttp,
+                    identifier: id,
+                    code: otpCode,
+                    channel: "email",
+                    totpCode: totpParam
+                )
                 onLoggedIn(tok, usr)
             } else {
                 guard password.count >= 6 else { onToast("密码至少 6 位"); return }
                 let (tok, usr) = isRegister
                     ? try await HubAccountClient.register(hubHttp: hubHttp, username: id, password: password, displayName: "")
-                    : try await HubAccountClient.login(hubHttp: hubHttp, username: id, password: password)
+                    : try await HubAccountClient.login(hubHttp: hubHttp, username: id, password: password, totpCode: totpParam)
                 onLoggedIn(tok, usr)
             }
         } catch {
-            onToast(error.localizedDescription)
+            let msg = error.localizedDescription
+            if msg.contains("TOTP_REQUIRED") || msg.contains("动态验证码") || msg.contains("2FA") {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    totpRequired = true
+                }
+                let cleanMsg = msg.replacingOccurrences(of: "TOTP_REQUIRED:", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                onToast(cleanMsg.isEmpty ? "请输入 6 位动态验证码或恢复码" : cleanMsg)
+            } else {
+                onToast(msg)
+            }
         }
     }
 }
@@ -3246,6 +3328,8 @@ private struct IOSProfileTab: View {
     let token: String
     let displayName: String
     let username: String
+    let savedBio: String
+    let savedAvatar: String
     let localDeviceId: String
     @Binding var hubHttp: String
     @Binding var forceRelay: Bool
@@ -3264,13 +3348,12 @@ private struct IOSProfileTab: View {
     let onLogout: () -> Void
 
     private enum ProfileSubPage: String, Identifiable {
-        case account, prefs, qualityPreset, network, gestures, storage, about
+        case account, prefs, network, gestures, storage, about
         var id: String { rawValue }
         var title: String {
             switch self {
             case .account: return "账号与安全"
             case .prefs: return "远控偏好"
-            case .qualityPreset: return "画质与性能预设"
             case .network: return "网络与本机"
             case .gestures: return "操控与手势指南"
             case .storage: return "缓存与存储管理"
@@ -3284,7 +3367,6 @@ private struct IOSProfileTab: View {
     @State private var isEdgeSwipingSubPage = false
     @State private var serverDraft = ""
     @State private var displayDraft = ""
-    @State private var editNameOpen = false
     @State private var bindChannel: String? = nil
     @State private var bindTarget = ""
     @State private var bindCode = ""
@@ -3299,23 +3381,55 @@ private struct IOSProfileTab: View {
     @State private var editingPersonalInfo = false
     @State private var bioDraft = ""
     @State private var avatarDraft = ""
+    @State private var profileSheetError: String? = nil
     @State private var cacheSizeText = "计算中..."
     @State private var showLogoutConfirm = false
+    @State private var showLogoutAllConfirm = false
     @State private var aboutLegalDoc: IOSLegalDocKind? = nil
-    @AppStorage("qlink.fps") private var prefTargetFps = 60
-    @AppStorage("qlink.quality.preset") private var prefQualityPreset = 0
-    @AppStorage("qlink.truecolor") private var prefTrueColor = false
+
+    // 2FA (TOTP + Recovery Codes) state
+    @State private var totpPanelOpen = false
+    @State private var totpSetupResult: TotpSetupResult? = nil
+    @State private var totpCodeInput = ""
+    @State private var totpActionMode: String = "" // "disable" | "regen"
+    @State private var recoveryCodesToShow: [String] = []
+    @State private var showRecoveryCodesSheet = false
+
     @AppStorage("qlink.sec.clip") private var prefClipboardSync = true
     private let avatarPresets = ["", "🚀", "💻", "🎮", "⚡", "🌟", "🦊", "🐱", "🎨"]
 
-    private var prefQualityLabel: String {
-        switch prefQualityPreset {
-        case 1: return "流畅"
-        case 2: return "高清"
-        case 3: return "超清"
-        case 4: return "原画"
-        case 5: return "4K"
-        default: return "自动"
+    private var effectiveBio: String { user?.bio ?? savedBio }
+    private var effectiveAvatar: String { user?.avatar ?? savedAvatar }
+
+    private var securityEmailOk: Bool { user?.email_verified == true }
+    private var securityPasswordOk: Bool { user?.has_password == true }
+    private var securityTotpOk: Bool { user?.totp_enabled == true }
+    private var securityScore: Int {
+        (securityEmailOk ? 1 : 0) + (securityPasswordOk ? 1 : 0) + (securityTotpOk ? 1 : 0)
+    }
+    private var securityLevelInfo: (label: String, color: Color, summary: String) {
+        switch securityScore {
+        case 3: return ("高", Color(red: 0.08, green: 0.56, blue: 0.28), "账号已启用全部核心安全防护")
+        case 2: return ("中", Color(red: 0.88, green: 0.50, blue: 0.08), "建议开启两步验证以获得更高保护")
+        default: return ("低", Color(red: 0.82, green: 0.22, blue: 0.20), "建议绑定邮箱、设置密码并开启两步验证")
+        }
+    }
+
+    private func generateQrCodeImage(from text: String) -> UIImage? {
+        guard let data = text.data(using: .utf8),
+              let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        filter.setValue(data, forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        let context = CIContext()
+        guard let cgImg = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cgImg)
+    }
+
+    private func refreshCurrentUserFromHub() async {
+        if let fresh = try? await HubAccountClient.me(hubHttp: hubHttp, token: token) {
+            onUserUpdated(fresh, nil)
         }
     }
 
@@ -3410,6 +3524,87 @@ private struct IOSProfileTab: View {
         } message: {
             Text("退出后需要重新登录账号才能访问设备列表与远程协助。")
         }
+        .alert("确认下线全部登录设备？", isPresented: $showLogoutAllConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("确认下线", role: .destructive) {
+                Task {
+                    do {
+                        try await HubAccountClient.logoutAll(hubHttp: hubHttp, token: token)
+                        onLogout()
+                        onToast("已下线全部设备")
+                    } catch {
+                        onToast(error.localizedDescription)
+                    }
+                }
+            }
+        } message: {
+            Text("此操作将立即注销当前账号在所有电脑与手机上的登录态，本机也将退出登录。")
+        }
+        .sheet(isPresented: $showRecoveryCodesSheet) {
+            NavigationView {
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "key.fill")
+                                .font(.system(size: 18))
+                                .foregroundStyle(Color(red: 0.88, green: 0.50, blue: 0.08))
+                            Text("请立即妥善保存以下 8 个一次性恢复码，每个恢复码仅可使用一次。丢失验证器时可用于紧急登录。")
+                                .font(.footnote)
+                                .foregroundStyle(qTextSecondary)
+                        }
+                        .padding(14)
+                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                            ForEach(recoveryCodesToShow, id: \.self) { code in
+                                Text(code)
+                                    .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(qTextPrimary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 12)
+                                    .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.8)
+                                    )
+                            }
+                        }
+
+                        Button {
+                            UIPasteboard.general.string = recoveryCodesToShow.joined(separator: "\n")
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            onToast("已复制全部恢复码")
+                        } label: {
+                            Label("一键复制全部恢复码", systemImage: "doc.on.doc")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(qBrandBlue)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 46)
+                                .background(qBrandBlueSoft, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .buttonStyle(AppleSpringButtonStyle())
+
+                        Button {
+                            showRecoveryCodesSheet = false
+                        } label: {
+                            Text("我已妥善保存")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 46)
+                                .background(qBrandBlue, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .buttonStyle(AppleSpringButtonStyle())
+                    }
+                    .padding(18)
+                }
+                .background(qBgCanvas.ignoresSafeArea())
+                .navigationTitle("两步验证恢复码")
+                .navigationBarTitleDisplayMode(.inline)
+            }
+            .presentationDetents([.medium, .large])
+            .applyRoundedFont()
+        }
         .sheet(isPresented: $showPersonalInfoSheet) {
             NavigationView {
                 List {
@@ -3445,6 +3640,21 @@ private struct IOSProfileTab: View {
                         .padding(.vertical, 8)
                     }
                     .listRowBackground(Color.clear)
+
+                    if let err = profileSheetError, !err.isEmpty {
+                        Section {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(Color.red)
+                                Text(err)
+                                    .font(.footnote.weight(.medium))
+                                    .foregroundStyle(Color.red)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .listRowBackground(Color.red.opacity(0.08))
+                    }
 
                     if editingPersonalInfo {
                         Section("选择头像图标") {
@@ -3488,7 +3698,11 @@ private struct IOSProfileTab: View {
                         Section {
                             Button {
                                 let name = displayDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                                guard !name.isEmpty else { onToast("昵称不能为空"); return }
+                                guard !name.isEmpty else {
+                                    profileSheetError = "昵称不能为空"
+                                    return
+                                }
+                                profileSheetError = nil
                                 busy = true
                                 Task {
                                     do {
@@ -3500,10 +3714,11 @@ private struct IOSProfileTab: View {
                                             avatar: avatarDraft
                                         )
                                         onUserUpdated(u, nil)
-                                        withAnimation { editingPersonalInfo = false }
+                                        editingPersonalInfo = false
+                                        showPersonalInfoSheet = false
                                         onToast("个人信息已更新")
                                     } catch {
-                                        onToast(error.localizedDescription)
+                                        profileSheetError = error.localizedDescription
                                     }
                                     busy = false
                                 }
@@ -3511,7 +3726,7 @@ private struct IOSProfileTab: View {
                                 HStack {
                                     Spacer()
                                     if busy {
-                                        ProgressView().padding(.trailing, 4)
+                                        ProgressView().tint(.white).padding(.trailing, 4)
                                     }
                                     Text("保存修改").fontWeight(.semibold)
                                     Spacer()
@@ -3541,21 +3756,9 @@ private struct IOSProfileTab: View {
                             HStack {
                                 Text("个性签名").foregroundStyle(qTextSecondary)
                                 Spacer()
-                                Text(user?.bio?.isEmpty == false ? user!.bio! : "未设置")
+                                Text(!effectiveBio.isEmpty ? effectiveBio : "未设置")
                                     .foregroundStyle(qTextSecondary)
                                     .multilineTextAlignment(.trailing)
-                            }
-                        }
-
-                        Section("更多") {
-                            Button {
-                                showPersonalInfoSheet = false
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                                    onScanQr()
-                                }
-                            } label: {
-                                Label("扫码授权电脑登录", systemImage: "qrcode.viewfinder")
-                                    .foregroundStyle(qBrandBlue)
                             }
                         }
                     }
@@ -3566,10 +3769,11 @@ private struct IOSProfileTab: View {
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
                         Button(editingPersonalInfo ? "取消" : "关闭") {
+                            profileSheetError = nil
                             if editingPersonalInfo {
                                 displayDraft = displayName
-                                bioDraft = user?.bio ?? ""
-                                avatarDraft = user?.avatar ?? ""
+                                bioDraft = effectiveBio
+                                avatarDraft = effectiveAvatar
                                 withAnimation { editingPersonalInfo = false }
                             } else {
                                 showPersonalInfoSheet = false
@@ -3579,6 +3783,7 @@ private struct IOSProfileTab: View {
                     if !editingPersonalInfo {
                         ToolbarItem(placement: .confirmationAction) {
                             Button("编辑") {
+                                profileSheetError = nil
                                 withAnimation { editingPersonalInfo = true }
                             }
                             .fontWeight(.semibold)
@@ -3605,8 +3810,9 @@ private struct IOSProfileTab: View {
                     Spacer()
                     Button {
                         displayDraft = displayName
-                        bioDraft = user?.bio ?? ""
-                        avatarDraft = user?.avatar ?? ""
+                        bioDraft = effectiveBio
+                        avatarDraft = effectiveAvatar
+                        profileSheetError = nil
                         editingPersonalInfo = true
                         showPersonalInfoSheet = true
                     } label: {
@@ -3622,12 +3828,13 @@ private struct IOSProfileTab: View {
                 }
                 .padding(.top, 6)
 
-                // Centered Hero Avatar + Name + Email + Role Badge
+                // Centered Hero Avatar + Name + Bio/Username + Role Badge
                 VStack(spacing: 10) {
                     Button {
                         displayDraft = displayName
-                        bioDraft = user?.bio ?? ""
-                        avatarDraft = user?.avatar ?? ""
+                        bioDraft = effectiveBio
+                        avatarDraft = effectiveAvatar
+                        profileSheetError = nil
                         editingPersonalInfo = false
                         showPersonalInfoSheet = true
                     } label: {
@@ -3636,8 +3843,8 @@ private struct IOSProfileTab: View {
                                 .fill(Color.white)
                                 .frame(width: 92, height: 92)
                                 .shadow(color: Color.black.opacity(0.08), radius: 16, y: 6)
-                            if let av = user?.avatar, !av.isEmpty {
-                                Text(av).font(.system(size: 42))
+                            if !effectiveAvatar.isEmpty {
+                                Text(effectiveAvatar).font(.system(size: 42))
                             } else {
                                 QlinkLogoView(size: 62)
                             }
@@ -3651,7 +3858,7 @@ private struct IOSProfileTab: View {
                         .padding(.top, 2)
 
                     HStack(spacing: 8) {
-                        Text(user?.bio?.isEmpty == false ? user!.bio! : username)
+                        Text(!effectiveBio.isEmpty ? effectiveBio : username)
                             .font(.system(size: 14))
                             .foregroundStyle(qTextSecondary)
                             .lineLimit(1)
@@ -3665,51 +3872,23 @@ private struct IOSProfileTab: View {
                 }
                 .padding(.bottom, 6)
 
-                // Card 1: 账号与安全 (opens dedicated secondary page)
+                // Group 1: 账号与安全
                 navEntryCard(
                     icon: "person.badge.shield.checkmark",
                     title: "账号与安全",
-                    subtitle: user?.email_verified == true ? nil : "昵称、邮箱验证与密码",
-                    trailingValue: user?.email_verified == true ? "已绑定验证" : nil
+                    subtitle: "资料、邮箱、密码与两步验证",
+                    trailingValue: "安全等级：\(securityLevelInfo.label)"
                 ) {
                     activeSubPage = .account
                 }
 
-                // Card 2: Core Remote Preferences & Quality & Network (Grouped Apple Card)
+                // Group 2: 远控与操控
                 VStack(spacing: 0) {
                     navEntryRow(
                         icon: "slider.horizontal.3",
                         title: "远控偏好",
-                        subtitle: "网络显示、虚拟鼠标与声音"
+                        subtitle: "网络显示、虚拟鼠标、剪贴板与声音"
                     ) { activeSubPage = .prefs }
-
-                    Divider().padding(.leading, 64)
-
-                    navEntryRow(
-                        icon: "sparkles.tv",
-                        title: "画质与性能预设",
-                        subtitle: "\(prefQualityLabel)画质 · \(prefTargetFps) FPS\(prefTrueColor ? " · 真彩" : "")"
-                    ) { activeSubPage = .qualityPreset }
-
-                    Divider().padding(.leading, 64)
-
-                    navEntryRow(
-                        icon: "globe",
-                        title: "网络与本机",
-                        subtitle: health != nil ? "节点在线 · \(health!.latencyMs) ms" : "直连与 P2P 优先"
-                    ) { activeSubPage = .network }
-                }
-                .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
-
-                // Card 3: Mobile Utilities (QR Auth / Touch Guide / Cache / About)
-                VStack(spacing: 0) {
-                    navEntryRow(
-                        icon: "qrcode.viewfinder",
-                        title: "扫码授权登录",
-                        subtitle: "快速扫描电脑端二维码完成安全登录"
-                    ) { onScanQr() }
 
                     Divider().padding(.leading, 64)
 
@@ -3718,6 +3897,27 @@ private struct IOSProfileTab: View {
                         title: "操控与手势指南",
                         subtitle: "单指点击、双指右键、双指缩放与滚动"
                     ) { activeSubPage = .gestures }
+                }
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+
+                // Group 3: 网络与本机
+                navEntryCard(
+                    icon: "globe",
+                    title: "网络与本机",
+                    subtitle: health != nil ? "节点在线 · \(health!.latencyMs) ms" : "服务器节点、中转与设备标识"
+                ) {
+                    activeSubPage = .network
+                }
+
+                // Group 4: 通用与关于
+                VStack(spacing: 0) {
+                    navEntryRow(
+                        icon: "qrcode.viewfinder",
+                        title: "扫码授权登录",
+                        subtitle: "快速扫描电脑端二维码完成安全登录"
+                    ) { onScanQr() }
 
                     Divider().padding(.leading, 64)
 
@@ -3734,7 +3934,7 @@ private struct IOSProfileTab: View {
                         icon: "info.circle",
                         title: "关于 Qlink",
                         subtitle: "端到端加密 · QUIC + RS-FEC 低延迟引擎",
-                        trailingValue: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.0.0")"
+                        trailingValue: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.9")"
                     ) { activeSubPage = .about }
                 }
                 .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -3765,40 +3965,39 @@ private struct IOSProfileTab: View {
     @ViewBuilder
     private func profileSubPageView(_ page: ProfileSubPage) -> some View {
         VStack(spacing: 0) {
-            // Unified Qlink Secondary Navigation Top Bar
-            HStack {
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                        subPageDragOffset = 0
-                        isEdgeSwipingSubPage = false
-                        activeSubPage = nil
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 14, weight: .semibold))
-                        Text("返回")
-                            .font(.system(size: 15, weight: .medium))
-                    }
-                    .foregroundStyle(qTextPrimary)
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 8)
-                    .background(Color.white, in: Capsule())
-                    .shadow(color: Color.black.opacity(0.05), radius: 8, y: 2)
-                }
-                .buttonStyle(AppleSpringButtonStyle())
-
-                Spacer()
-
+            // Unified Qlink Secondary Navigation Top Bar (true centered ZStack title)
+            ZStack {
                 Text(page.title)
                     .font(.system(size: 17, weight: .bold, design: .rounded))
                     .foregroundStyle(qTextPrimary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 84)
 
-                Spacer()
+                HStack {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                            subPageDragOffset = 0
+                            isEdgeSwipingSubPage = false
+                            activeSubPage = nil
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 14, weight: .semibold))
+                            Text("返回")
+                                .font(.system(size: 15, weight: .medium))
+                        }
+                        .foregroundStyle(qTextPrimary)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 8)
+                        .background(Color.white, in: Capsule())
+                        .shadow(color: Color.black.opacity(0.05), radius: 8, y: 2)
+                    }
+                    .buttonStyle(AppleSpringButtonStyle())
 
-                // Balance spacing for centered title
-                Color.clear.frame(width: 66, height: 34)
+                    Spacer()
+                }
             }
             .padding(.horizontal, 18)
             .padding(.top, 8)
@@ -3808,48 +4007,76 @@ private struct IOSProfileTab: View {
                 VStack(spacing: 16) {
                     switch page {
                     case .account:
+                        // Security Level Card (低/中/高 + 3 checklist items)
+                        subPageCard {
+                            let info = securityLevelInfo
+                            VStack(alignment: .leading, spacing: 12) {
+                                HStack {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: securityScore >= 3 ? "checkmark.shield.fill" : "shield.lefthalf.filled")
+                                            .font(.system(size: 18))
+                                            .foregroundStyle(info.color)
+                                        Text("账号安全等级")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(qTextPrimary)
+                                    }
+                                    Spacer()
+                                    Text(info.label)
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(info.color)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 4)
+                                        .background(info.color.opacity(0.14), in: Capsule())
+                                }
+
+                                Text(info.summary)
+                                    .font(.caption)
+                                    .foregroundStyle(qTextSecondary)
+
+                                HStack(spacing: 6) {
+                                    ForEach(0..<3, id: \.self) { idx in
+                                        Capsule()
+                                            .fill(idx < securityScore ? info.color : Color.black.opacity(0.08))
+                                            .frame(height: 5)
+                                    }
+                                }
+
+                                Divider()
+
+                                VStack(alignment: .leading, spacing: 8) {
+                                    securityCheckItem("邮箱已绑定验证", done: securityEmailOk)
+                                    securityCheckItem("已设置登录密码", done: securityPasswordOk)
+                                    securityCheckItem("已开启两步验证 (2FA)", done: securityTotpOk)
+                                }
+                            }
+                        }
+
+                        // Single Profile Entry + Email Bind + Change Password + 2FA (TOTP)
                         subPageCard {
                             VStack(spacing: 12) {
                                 Button {
                                     displayDraft = displayName
-                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { editNameOpen.toggle() }
+                                    bioDraft = effectiveBio
+                                    avatarDraft = effectiveAvatar
+                                    profileSheetError = nil
+                                    editingPersonalInfo = true
+                                    showPersonalInfoSheet = true
                                 } label: {
                                     HStack {
-                                        Text("昵称").font(.subheadline).foregroundStyle(qTextPrimary)
+                                        Text("个人资料与头像").font(.subheadline).foregroundStyle(qTextPrimary)
                                         Spacer()
-                                        Text(displayName).font(.caption).foregroundStyle(qTextSecondary)
-                                        Text(editNameOpen ? "收起" : "修改").font(.caption.weight(.medium)).foregroundStyle(qBrandBlue)
+                                        Text(displayName.isEmpty ? username : displayName)
+                                            .font(.caption)
+                                            .foregroundStyle(qTextSecondary)
+                                            .lineLimit(1)
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption2)
+                                            .foregroundStyle(qTextSecondary)
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-
-                                if editNameOpen {
-                                    HStack(spacing: 8) {
-                                        TextField("输入昵称", text: $displayDraft)
-                                            .padding(10)
-                                            .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 10))
-                                        Button("保存") {
-                                            Task {
-                                                busy = true
-                                                defer { busy = false }
-                                                do {
-                                                    let u = try await HubAccountClient.updateProfile(hubHttp: hubHttp, token: token, displayName: displayDraft)
-                                                    onUserUpdated(u, nil)
-                                                    withAnimation { editNameOpen = false }
-                                                    onToast("已更新")
-                                                } catch { onToast(error.localizedDescription) }
-                                            }
-                                        }
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 9)
-                                        .background(qBrandBlue, in: Capsule())
-                                        .disabled(busy || displayDraft.trimmingCharacters(in: .whitespaces).isEmpty)
-                                    }
-                                }
 
                                 Divider()
 
@@ -3947,7 +4174,7 @@ private struct IOSProfileTab: View {
                                         SecureField("当前密码", text: $curPw)
                                             .padding(10)
                                             .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 10))
-                                        SecureField("新密码（至少 6 位）", text: $newPw)
+                                        SecureField("新密码（至少 8 位）", text: $newPw)
                                             .padding(10)
                                             .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 10))
                                         Button("确认修改") {
@@ -3968,21 +4195,249 @@ private struct IOSProfileTab: View {
                                         .frame(maxWidth: .infinity)
                                         .frame(height: 40)
                                         .background(qBrandBlue, in: RoundedRectangle(cornerRadius: 11))
-                                        .disabled(busy || curPw.isEmpty || newPw.count < 6)
+                                        .disabled(busy || curPw.isEmpty || newPw.count < 8)
                                     }
+                                }
+
+                                Divider()
+
+                                // 2FA 两步验证 (TOTP)
+                                Button {
+                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                                        totpPanelOpen.toggle()
+                                        if !totpPanelOpen {
+                                            totpActionMode = ""
+                                            totpCodeInput = ""
+                                        }
+                                    }
+                                } label: {
+                                    HStack {
+                                        Text("两步验证 (2FA)").font(.subheadline).foregroundStyle(qTextPrimary)
+                                        Spacer()
+                                        Text(securityTotpOk ? "已开启" : "未开启")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(securityTotpOk ? Color(red: 0.08, green: 0.56, blue: 0.28) : qTextSecondary)
+                                        Text(totpPanelOpen ? "收起" : (securityTotpOk ? "管理" : "开启"))
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(qBrandBlue)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if totpPanelOpen {
+                                    VStack(alignment: .leading, spacing: 10) {
+                                        if !securityTotpOk {
+                                            if let setup = totpSetupResult {
+                                                Text("使用验证器 App（Google Authenticator / Apple 密码等）扫描二维码或复制密钥，再输入 6 位动态码完成绑定：")
+                                                    .font(.caption)
+                                                    .foregroundStyle(qTextSecondary)
+
+                                                if let qrImg = generateQrCodeImage(from: setup.otpauth_uri) {
+                                                    HStack {
+                                                        Spacer()
+                                                        Image(uiImage: qrImg)
+                                                            .interpolation(.none)
+                                                            .resizable()
+                                                            .scaledToFit()
+                                                            .frame(width: 168, height: 168)
+                                                            .padding(10)
+                                                            .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                                            .overlay(
+                                                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                                    .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.8)
+                                                            )
+                                                        Spacer()
+                                                    }
+                                                }
+
+                                                HStack(spacing: 8) {
+                                                    Text(setup.secret)
+                                                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                                                        .foregroundStyle(qTextPrimary)
+                                                        .lineLimit(1)
+                                                        .minimumScaleFactor(0.7)
+                                                    Spacer()
+                                                    Button("复制密钥") {
+                                                        UIPasteboard.general.string = setup.secret
+                                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                                        onToast("已复制 TOTP 密钥")
+                                                    }
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(qBrandBlue)
+                                                    .padding(.horizontal, 10)
+                                                    .padding(.vertical, 6)
+                                                    .background(qBrandBlueSoft, in: Capsule())
+                                                }
+                                                .padding(10)
+                                                .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 10))
+
+                                                HStack(spacing: 8) {
+                                                    TextField("输入 6 位动态验证码", text: $totpCodeInput)
+                                                        .keyboardType(.numberPad)
+                                                        .padding(10)
+                                                        .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 10))
+                                                    Button("验证启用") {
+                                                        Task {
+                                                            busy = true
+                                                            defer { busy = false }
+                                                            do {
+                                                                let codes = try await HubAccountClient.totpConfirm(
+                                                                    hubHttp: hubHttp,
+                                                                    token: token,
+                                                                    code: totpCodeInput
+                                                                )
+                                                                totpSetupResult = nil
+                                                                totpCodeInput = ""
+                                                                await refreshCurrentUserFromHub()
+                                                                if !codes.isEmpty {
+                                                                    recoveryCodesToShow = codes
+                                                                    showRecoveryCodesSheet = true
+                                                                }
+                                                                onToast("已开启两步验证")
+                                                            } catch {
+                                                                onToast(error.localizedDescription)
+                                                            }
+                                                        }
+                                                    }
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(.white)
+                                                    .padding(.horizontal, 14)
+                                                    .padding(.vertical, 9)
+                                                    .background(qBrandBlue, in: Capsule())
+                                                    .disabled(busy || totpCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).count < 6)
+                                                }
+                                            } else {
+                                                Text("开启两步验证后，登录与重置密码时需提供验证器 6 位动态码或一次性恢复码，显著提升账号安全性。")
+                                                    .font(.caption)
+                                                    .foregroundStyle(qTextSecondary)
+                                                Button("生成绑定二维码") {
+                                                    Task {
+                                                        busy = true
+                                                        defer { busy = false }
+                                                        do {
+                                                            let res = try await HubAccountClient.totpSetup(hubHttp: hubHttp, token: token)
+                                                            withAnimation {
+                                                                totpSetupResult = res
+                                                                totpCodeInput = ""
+                                                            }
+                                                        } catch {
+                                                            onToast(error.localizedDescription)
+                                                        }
+                                                    }
+                                                }
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.white)
+                                                .frame(maxWidth: .infinity)
+                                                .frame(height: 40)
+                                                .background(qBrandBlue, in: RoundedRectangle(cornerRadius: 11))
+                                                .disabled(busy)
+                                            }
+                                        } else {
+                                            HStack {
+                                                Text("剩余一次性恢复码")
+                                                    .font(.caption)
+                                                    .foregroundStyle(qTextSecondary)
+                                                Spacer()
+                                                Text("\(user?.recovery_codes_remaining ?? 0) 个")
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(qTextPrimary)
+                                            }
+
+                                            HStack(spacing: 8) {
+                                                Button("重新生成恢复码") {
+                                                    withAnimation {
+                                                        totpActionMode = totpActionMode == "regen" ? "" : "regen"
+                                                        totpCodeInput = ""
+                                                    }
+                                                }
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(qBrandBlue)
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 9)
+                                                .background(qBrandBlueSoft, in: RoundedRectangle(cornerRadius: 10))
+
+                                                Button("关闭两步验证") {
+                                                    withAnimation {
+                                                        totpActionMode = totpActionMode == "disable" ? "" : "disable"
+                                                        totpCodeInput = ""
+                                                    }
+                                                }
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(Color.red)
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 9)
+                                                .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                                            }
+
+                                            if !totpActionMode.isEmpty {
+                                                HStack(spacing: 8) {
+                                                    TextField(
+                                                        totpActionMode == "disable" ? "6 位动态码或恢复码" : "输入 6 位动态验证码",
+                                                        text: $totpCodeInput
+                                                    )
+                                                    .textInputAutocapitalization(.characters)
+                                                    .autocorrectionDisabled()
+                                                    .keyboardType(.asciiCapable)
+                                                    .padding(10)
+                                                    .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 10))
+
+                                                    Button(totpActionMode == "disable" ? "确认关闭" : "确认生成") {
+                                                        let mode = totpActionMode
+                                                        Task {
+                                                            busy = true
+                                                            defer { busy = false }
+                                                            do {
+                                                                if mode == "disable" {
+                                                                    try await HubAccountClient.totpDisable(
+                                                                        hubHttp: hubHttp,
+                                                                        token: token,
+                                                                        code: totpCodeInput
+                                                                    )
+                                                                    totpActionMode = ""
+                                                                    totpCodeInput = ""
+                                                                    totpSetupResult = nil
+                                                                    await refreshCurrentUserFromHub()
+                                                                    onToast("已关闭两步验证")
+                                                                } else {
+                                                                    let codes = try await HubAccountClient.totpRegenerateRecoveryCodes(
+                                                                        hubHttp: hubHttp,
+                                                                        token: token,
+                                                                        code: totpCodeInput
+                                                                    )
+                                                                    totpActionMode = ""
+                                                                    totpCodeInput = ""
+                                                                    await refreshCurrentUserFromHub()
+                                                                    if !codes.isEmpty {
+                                                                        recoveryCodesToShow = codes
+                                                                        showRecoveryCodesSheet = true
+                                                                    }
+                                                                    onToast("已重新生成 8 个恢复码")
+                                                                }
+                                                            } catch {
+                                                                onToast(error.localizedDescription)
+                                                            }
+                                                        }
+                                                    }
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(.white)
+                                                    .padding(.horizontal, 14)
+                                                    .padding(.vertical, 9)
+                                                    .background(totpActionMode == "disable" ? Color.red : qBrandBlue, in: Capsule())
+                                                    .disabled(busy || totpCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).count < 6)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .padding(.top, 4)
                                 }
                             }
                         }
 
                         subPageCard {
                             Button {
-                                Task {
-                                    do {
-                                        try await HubAccountClient.logoutAll(hubHttp: hubHttp, token: token)
-                                        onLogout()
-                                        onToast("已下线全部设备")
-                                    } catch { onToast(error.localizedDescription) }
-                                }
+                                showLogoutAllConfirm = true
                             } label: {
                                 HStack {
                                     Text("下线全部登录设备").font(.subheadline.weight(.medium)).foregroundStyle(Color.red)
@@ -4007,40 +4462,6 @@ private struct IOSProfileTab: View {
                                 Toggle("双向剪贴板同步", isOn: $prefClipboardSync).font(.subheadline).tint(qBrandBlue)
                                 Divider()
                                 Toggle("保持屏幕常亮", isOn: $keepScreenAwake).font(.subheadline).tint(qBrandBlue)
-                            }
-                        }
-
-                    case .qualityPreset:
-                        subPageCard {
-                            VStack(alignment: .leading, spacing: 14) {
-                                Text("默认画质档位").font(.caption.weight(.semibold)).foregroundStyle(qTextSecondary)
-                                Picker("默认画质", selection: $prefQualityPreset) {
-                                    Text("自动").tag(0)
-                                    Text("流畅").tag(1)
-                                    Text("高清").tag(2)
-                                    Text("超清").tag(3)
-                                    Text("原画").tag(4)
-                                    Text("4K").tag(5)
-                                }
-                                .pickerStyle(.segmented)
-                                .onChange(of: prefQualityPreset) { _ in
-                                    // Clear any prior drawer custom bitrate override so Settings preset truly takes effect!
-                                    UserDefaults.standard.set(false, forKey: "qlink.custom.br.mode")
-                                }
-
-                                Text("默认帧率上限").font(.caption.weight(.semibold)).foregroundStyle(qTextSecondary)
-                                Picker("默认帧率", selection: $prefTargetFps) {
-                                    Text("30帧").tag(30)
-                                    Text("60帧").tag(60)
-                                    Text("90帧").tag(90)
-                                    Text("144帧").tag(144)
-                                }
-                                .pickerStyle(.segmented)
-
-                                Divider()
-                                Text("预设将在下次连接时生效（硬解格式 HEVC 4:2:0）。")
-                                    .font(.caption)
-                                    .foregroundStyle(qTextSecondary)
                             }
                         }
 
@@ -4333,28 +4754,34 @@ private struct IOSProfileTab: View {
 
                                 Divider()
 
-                                HStack {
+                                VStack(alignment: .leading, spacing: 10) {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text("协议与隐私保护")
                                             .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(qTextPrimary)
+                                            .fixedSize(horizontal: false, vertical: true)
                                         Text("官方网站 qlinkapp.top · 轻连 Qlink 团队")
                                             .font(.caption)
                                             .foregroundStyle(qTextSecondary)
+                                            .fixedSize(horizontal: false, vertical: true)
                                     }
-                                    Spacer()
-                                    Button("用户协议") { aboutLegalDoc = .terms }
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(qBrandBlue)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(qBrandBlueSoft, in: Capsule())
-                                    Button("隐私指引") { aboutLegalDoc = .privacy }
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(qBrandBlue)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(qBrandBlueSoft, in: Capsule())
+                                    HStack(spacing: 10) {
+                                        Button("用户协议") { aboutLegalDoc = .terms }
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(qBrandBlue)
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 7)
+                                            .background(qBrandBlueSoft, in: Capsule())
+                                            .fixedSize(horizontal: true, vertical: false)
+                                        Button("隐私指引") { aboutLegalDoc = .privacy }
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(qBrandBlue)
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 7)
+                                            .background(qBrandBlueSoft, in: Capsule())
+                                            .fixedSize(horizontal: true, vertical: false)
+                                        Spacer()
+                                    }
                                 }
                             }
                         }
@@ -4438,6 +4865,21 @@ private struct IOSProfileTab: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    private func securityCheckItem(_ title: String, done: Bool) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: done ? "checkmark.circle.fill" : "circle")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(done ? Color(red: 0.08, green: 0.56, blue: 0.28) : Color(white: 0.72))
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(done ? qTextPrimary : qTextSecondary)
+            Spacer()
+            Text(done ? "已完成" : "待完善")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(done ? Color(red: 0.08, green: 0.56, blue: 0.28) : qTextSecondary)
+        }
     }
 
     private func row(_ k: String, _ v: String) -> some View {

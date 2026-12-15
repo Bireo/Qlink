@@ -572,6 +572,7 @@ struct IOSKeymapRuntimeOverlay: View {
                 }
             }
         }
+        .ignoresSafeArea(.keyboard)
     }
 }
 

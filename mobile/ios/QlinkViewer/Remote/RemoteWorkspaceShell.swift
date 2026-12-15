@@ -29,19 +29,44 @@ private struct IOSVirtualCursorOverlay: View {
         let vidH = (bw / bh > aspect) ? bh : bw / aspect
         let vx0 = (bw - vidW) * 0.5
         let vy0 = (bh - vidH) * 0.5
+        let z = max(1.0, zoomScale)
 
         let baseX = vx0 + cursor.norm.x * vidW
         let baseY = vy0 + cursor.norm.y * vidH
-        let screenX = (baseX - bw * 0.5) * max(1.0, zoomScale) + bw * 0.5 + panOffset.x
-        let screenY = (baseY - bh * 0.5) * max(1.0, zoomScale) + bh * 0.5 + panOffset.y
+        let rawScreenX = (baseX - bw * 0.5) * z + bw * 0.5 + panOffset.x
+        let rawScreenY = (baseY - bh * 0.5) * z + bh * 0.5 + panOffset.y
+
+        // Strictly clamp projected cursor inside the visible fitted video rect so it NEVER escapes into black letterbox bars!
+        let fittedLeft = (vx0 - bw * 0.5) * z + bw * 0.5 + panOffset.x
+        let fittedRight = (vx0 + vidW - bw * 0.5) * z + bw * 0.5 + panOffset.x
+        let fittedTop = (vy0 - bh * 0.5) * z + bh * 0.5 + panOffset.y
+        let fittedBottom = (vy0 + vidH - bh * 0.5) * z + bh * 0.5 + panOffset.y
+        let visLeft = max(0, fittedLeft)
+        let visRight = max(visLeft, min(bw, fittedRight))
+        let visTop = max(0, fittedTop)
+        let visBottom = max(visTop, min(bh, fittedBottom))
+
+        let screenX = min(visRight, max(visLeft, rawScreenX))
+        let screenY = min(visBottom, max(visTop, rawScreenY))
         let arrow = RemoteCursorArrowView(shapeId: shapeId, isDragging: isDragging)
         let hs = arrow.hotspotOffset
 
-        arrow
-            .position(
-                x: screenX + hs.width,
-                y: screenY + hs.height
-            )
+        ZStack(alignment: .topLeading) {
+            if isDragging {
+                Circle()
+                    .stroke(RemotePalette.primaryBlue.opacity(0.86), lineWidth: 1.6)
+                    .background(Circle().fill(RemotePalette.primaryBlue.opacity(0.18)))
+                    .frame(width: 24, height: 24)
+                    .position(x: screenX, y: screenY)
+            }
+            arrow
+                .position(
+                    x: screenX + hs.width,
+                    y: screenY + hs.height
+                )
+        }
+        .frame(width: bw, height: bh, alignment: .topLeading)
+        .clipped()
     }
 }
 
@@ -57,13 +82,14 @@ private final class IOSEdgePanLinkProxy: NSObject {
     }
 }
 
-/// Frame-rate-independent damped linear edge-panning driver for zoomed-in remote desktop viewports.
+/// Frame-rate-independent elastic rubber-band edge-panning driver for zoomed-in remote desktop viewports.
 @MainActor
 private final class IOSEdgePanDriver: ObservableObject {
     private var displayLink: CADisplayLink? = nil
     private var lastTs: CFTimeInterval = 0
-    private var targetPan: CGPoint = .zero
     private var currentPan: CGPoint = .zero
+    private var panVelX: CGFloat = 0
+    private var panVelY: CGFloat = 0
     private var cursorNorm: CGPoint = CGPoint(x: 0.5, y: 0.5)
     private var stageSize: CGSize = .zero
     private var videoAspect: CGFloat = 16.0 / 9.0
@@ -82,7 +108,6 @@ private final class IOSEdgePanDriver: ObservableObject {
         if !isDriving {
             stop(reset: false)
             currentPan = pan
-            targetPan = pan
         }
     }
 
@@ -109,7 +134,8 @@ private final class IOSEdgePanDriver: ObservableObject {
         self.onPanUpdate = onPanUpdate
         if displayLink == nil {
             currentPan = currentPanOffset
-            targetPan = currentPanOffset
+            panVelX = 0
+            panVelY = 0
         }
         if pointerDown && isCursorInEdgeBand(pan: currentPan) {
             ensureRunning()
@@ -118,8 +144,9 @@ private final class IOSEdgePanDriver: ObservableObject {
 
     func endPointer() {
         isPointerDown = false
-        targetPan = currentPan
-        stop(reset: false)
+        if hypot(panVelX, panVelY) < 8.0 {
+            stop(reset: false)
+        }
     }
 
     func stop(reset: Bool) {
@@ -128,8 +155,9 @@ private final class IOSEdgePanDriver: ObservableObject {
         lastTs = 0
         isPointerDown = false
         isDriving = false
+        panVelX = 0
+        panVelY = 0
         if reset {
-            targetPan = .zero
             currentPan = .zero
         }
     }
@@ -158,8 +186,8 @@ private final class IOSEdgePanDriver: ObservableObject {
         let baseY = vy0 + cursorNorm.y * vidH
         let screenX = (baseX - bw * 0.5) * zoomScale + bw * 0.5 + pan.x
         let screenY = (baseY - bh * 0.5) * zoomScale + bh * 0.5 + pan.y + keyboardPanY
-        let marginX = min(36.0, max(18.0, bw * 0.05))
-        let marginY = min(36.0, max(18.0, bh * 0.05))
+        let marginX = min(54.0, max(28.0, bw * 0.08))
+        let marginY = min(54.0, max(28.0, bh * 0.08))
         let maxPanX = max(0, (vidW * zoomScale - bw) * 0.5)
         let maxPanY = max(0, (vidH * zoomScale - bh) * 0.5)
         return (bw, bh, maxPanX, maxPanY, marginX, marginY, screenX, screenY)
@@ -180,54 +208,77 @@ private final class IOSEdgePanDriver: ObservableObject {
         lastTs = timestamp
 
         let m = computeMetrics(pan: currentPan)
-        var inBand = false
+        var inBandX = false
+        var inBandY = false
+        var targetVelX: CGFloat = 0
+        var targetVelY: CGFloat = 0
 
         if isPointerDown {
-            let minSpeed: CGFloat = 180.0
-            let maxSpeed: CGFloat = 760.0
-            if m.screenX < m.marginX {
-                inBand = true
-                let pen = min(1.0, max(0.0, (m.marginX - m.screenX) / m.marginX))
-                targetPan.x += (minSpeed + (maxSpeed - minSpeed) * pen) * CGFloat(dt)
-            } else if m.screenX > m.bw - m.marginX {
-                inBand = true
-                let pen = min(1.0, max(0.0, (m.screenX - (m.bw - m.marginX)) / m.marginX))
-                targetPan.x -= (minSpeed + (maxSpeed - minSpeed) * pen) * CGFloat(dt)
+            let zoomBoost = min(2.1, max(1.0, 0.85 + 0.35 * zoomScale))
+            if m.screenX < m.marginX && currentPan.x < m.maxPanX - 0.5 {
+                inBandX = true
+                let u = min(1.0, max(0.0, (m.marginX - m.screenX) / m.marginX))
+                targetVelX = (420.0 + 1130.0 * pow(u, 0.85)) * zoomBoost
+            } else if m.screenX > m.bw - m.marginX && currentPan.x > -m.maxPanX + 0.5 {
+                inBandX = true
+                let u = min(1.0, max(0.0, (m.screenX - (m.bw - m.marginX)) / m.marginX))
+                targetVelX = -(420.0 + 1130.0 * pow(u, 0.85)) * zoomBoost
             }
-            if m.screenY < m.marginY {
-                inBand = true
-                let pen = min(1.0, max(0.0, (m.marginY - m.screenY) / m.marginY))
-                targetPan.y += (minSpeed + (maxSpeed - minSpeed) * pen) * CGFloat(dt)
-            } else if m.screenY > m.bh - m.marginY {
-                inBand = true
-                let pen = min(1.0, max(0.0, (m.screenY - (m.bh - m.marginY)) / m.marginY))
-                targetPan.y -= (minSpeed + (maxSpeed - minSpeed) * pen) * CGFloat(dt)
+            if m.screenY < m.marginY && currentPan.y < m.maxPanY - 0.5 {
+                inBandY = true
+                let u = min(1.0, max(0.0, (m.marginY - m.screenY) / m.marginY))
+                targetVelY = (420.0 + 1130.0 * pow(u, 0.85)) * zoomBoost
+            } else if m.screenY > m.bh - m.marginY && currentPan.y > -m.maxPanY + 0.5 {
+                inBandY = true
+                let u = min(1.0, max(0.0, (m.screenY - (m.bh - m.marginY)) / m.marginY))
+                targetVelY = -(420.0 + 1130.0 * pow(u, 0.85)) * zoomBoost
             }
         }
 
-        if !inBand || !isPointerDown {
-            targetPan = currentPan
+        let pullIn = CGFloat(1.0 - exp(-16.0 * dt))
+        let coastDecay = CGFloat(exp(-12.0 * dt))
+        if inBandX {
+            panVelX += (targetVelX - panVelX) * pullIn
+        } else {
+            panVelX *= coastDecay
+        }
+        if inBandY {
+            panVelY += (targetVelY - panVelY) * pullIn
+        } else {
+            panVelY *= coastDecay
+        }
+
+        if !inBandX && !inBandY && hypot(panVelX, panVelY) < 8.0 {
             stop(reset: false)
             return
         }
 
-        targetPan.x = min(m.maxPanX, max(-m.maxPanX, targetPan.x))
-        targetPan.y = min(m.maxPanY, max(-m.maxPanY, targetPan.y))
+        var nextX = currentPan.x + panVelX * CGFloat(dt)
+        var nextY = currentPan.y + panVelY * CGFloat(dt)
+        if nextX >= m.maxPanX {
+            nextX = m.maxPanX
+            if panVelX > 0 { panVelX = 0 }
+        } else if nextX <= -m.maxPanX {
+            nextX = -m.maxPanX
+            if panVelX < 0 { panVelX = 0 }
+        }
+        if nextY >= m.maxPanY {
+            nextY = m.maxPanY
+            if panVelY > 0 { panVelY = 0 }
+        } else if nextY <= -m.maxPanY {
+            nextY = -m.maxPanY
+            if panVelY < 0 { panVelY = 0 }
+        }
 
-        let alpha = CGFloat(1.0 - exp(-14.0 * dt))
-        currentPan.x += (targetPan.x - currentPan.x) * alpha
-        currentPan.y += (targetPan.y - currentPan.y) * alpha
-
-        if hypot(targetPan.x - currentPan.x, targetPan.y - currentPan.y) < 0.25 {
-            currentPan = targetPan
+        let nextPan = CGPoint(x: nextX, y: nextY)
+        if hypot(nextPan.x - currentPan.x, nextPan.y - currentPan.y) > 0.05 {
+            currentPan = nextPan
             isDriving = true
             onPanUpdate?(currentPan)
             isDriving = false
-            return
+        } else if !inBandX && !inBandY {
+            stop(reset: false)
         }
-        isDriving = true
-        onPanUpdate?(currentPan)
-        isDriving = false
     }
 }
 
@@ -405,6 +456,9 @@ struct IOSRemoteWorkspaceShell: View {
     @State private var liveAspect: CGFloat = 16.0 / 9.0
     @State private var stageSize: CGSize = UIScreen.main.bounds.size
     @State private var resetZoomTick: Int = 0
+    @State private var zoomPillDimmed: Bool = false
+    @State private var zoomPillIdleTick: Int = 0
+    @State private var autoUnlockSentForSession: Bool = false
     @State private var middleButtonHeld = false
     @State private var wasBackgrounded = false
     @State private var resumeWatchdogTask: Task<Void, Never>? = nil
@@ -523,6 +577,18 @@ struct IOSRemoteWorkspaceShell: View {
         if store.privacyMode != .off { store.applyPrivacy(store.privacyMode, bridge: bridge) }
         if store.lockOnDisconnect { store.applyLockOnDisconnect(true, bridge: bridge) }
         bridge.setMicCaptureEnabled(store.micActive && !store.viewOnly)
+        if store.autoUnlockEnabled && !store.autoUnlockPassword.isEmpty && !store.viewOnly && !bridge.authChallengeRequired && !autoUnlockSentForSession {
+            autoUnlockSentForSession = true
+            let pwd = store.autoUnlockPassword
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                guard bridge.isConnected, !store.viewOnly else { return }
+                bridge.sendText(pwd)
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                bridge.sendKey(vk: 0x0D, pressed: true)
+                bridge.sendKey(vk: 0x0D, pressed: false)
+            }
+        }
     }
 
     /// Automatically shifts the remote desktop upward above the soft keyboard / virtual keyboard panel
@@ -777,17 +843,17 @@ struct IOSRemoteWorkspaceShell: View {
                 }
             } else {
                 // Virtual mouse pointer mode: supports both double-tap-hold AND anti-misfire
-                // single-finger stationary long-press (520ms, <= 10pt jitter) for dragging images/text.
+                // single-finger stationary long-press (460ms, <= 12pt jitter) for dragging images/text.
                 tapAnchorNorm = cursorModel.norm
                 isPotentialDoubleTapDrag = validDoubleTapHold
                 longPressTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 520_000_000)
+                    try? await Task.sleep(nanoseconds: 460_000_000)
                     guard !Task.isCancelled,
                           !longPressFired,
                           !dragButtonHeld,
                           !store.viewOnly,
-                          touchMaxDispPt < 10.0,
-                          touchMovedPt < 10.0 else { return }
+                          touchMaxDispPt < 12.0,
+                          touchMovedPt < 12.0 else { return }
                     longPressFired = true
                     dragButtonHeld = true
                     store.triggerHapticClick()
@@ -819,7 +885,7 @@ struct IOSRemoteWorkspaceShell: View {
             let stepMag = CGFloat(hypot(relDx, relDy))
             touchMovedDist += stepMag
             touchMovedPt += stepPt
-            let cancelSlop: CGFloat = store.inputMode == .mousePointer ? 10.0 : 7.0
+            let cancelSlop: CGFloat = store.inputMode == .mousePointer ? 12.0 : 7.0
             if touchMaxDispPt >= cancelSlop || touchMovedPt >= cancelSlop {
                 longPressTask?.cancel()
             }
@@ -921,7 +987,8 @@ struct IOSRemoteWorkspaceShell: View {
     }
 
     var body: some View {
-        let showControlBars = !store.viewOnly && !store.toolbarCollapsed && !store.showKeyboard && !store.showKeymapEditor
+        let imeActive = imeKeyboardHeight > 24
+        let showControlBars = !store.viewOnly && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor
         let bottomReserve: CGFloat = (!store.isLandscape && showControlBars) ? 44 : 0
         let rightReserve: CGFloat = (store.isLandscape && showControlBars) ? 48 : 0
         let screenLong = max(UIScreen.main.bounds.width, UIScreen.main.bounds.height)
@@ -946,12 +1013,56 @@ struct IOSRemoteWorkspaceShell: View {
                     // candidate-bar height animations (eliminates `ios_vt_hevc_layer_failed` crashes & typing freezes!).
                     .ignoresSafeArea(.keyboard, edges: .bottom)
 
-                // Fixed Mouse Buttons + Visual Scroll Slider (hidden in Watch-Only Mode — Req 6 & 14)
+                // Runtime Virtual Keymap Overlay anchored to the unpadded full-stage coordinate frame
+                // (matching IOSKeymapEditorView so keys NEVER drift when toggling bars or exiting the editor!)
+                if !store.viewOnly && store.keymapEnabled && !store.showKeymapEditor && bridge.isConnected && bridge.hasFirstVideoFrame {
+                    GeometryReader { fullGeo in
+                        IOSKeymapRuntimeOverlay(
+                            bridge: bridge,
+                            store: store,
+                            profile: keymapStore.activeProfile,
+                            onOpenKeyboard: {
+                                store.showDrawer = false
+                                store.showKeyboard = true
+                            },
+                            onCanvasTap: { viewNormX, viewNormY in
+                                guard !store.viewOnly else { return }
+                                let activeDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex })
+                                let fallbackAspect = activeDisp.map { CGFloat(max(1, $0.width)) / CGFloat(max(1, $0.height)) } ?? (16.0 / 9.0)
+                                let effAspect = bridge.hasFirstVideoFrame ? liveAspect : fallbackAspect
+                                let fullX = CGFloat(viewNormX) * max(1, fullGeo.size.width)
+                                let fullY = CGFloat(viewNormY) * max(1, fullGeo.size.height)
+                                let vx = fullX - notchLead
+                                let vy = fullY - notchTop
+                                let bw = max(1, stageSize.width)
+                                let bh = max(1, stageSize.height)
+                                let unzoomedX = (vx - bw * 0.5 - panOffset.x) / max(1.0, zoomScale) + bw * 0.5
+                                let unzoomedY = (vy - bh * 0.5 - (panOffset.y + keyboardPanY)) / max(1.0, zoomScale) + bh * 0.5
+                                let aspect = max(0.3, min(4.0, effAspect))
+                                let vidW = (bw / bh > aspect) ? bh * aspect : bw
+                                let vidH = (bw / bh > aspect) ? bh : bw / aspect
+                                let vx0 = (bw - vidW) * 0.5
+                                let vy0 = (bh - vidH) * 0.5
+                                let nx = Float(max(0, min(1, (unzoomedX - vx0) / max(1, vidW))))
+                                let ny = Float(max(0, min(1, (unzoomedY - vy0) / max(1, vidH))))
+                                cursorModel.norm = CGPoint(x: CGFloat(nx), y: CGFloat(ny))
+                                bridge.sendMouseAbs(x: nx, y: ny)
+                                bridge.sendMouseButton(1, pressed: true)
+                                bridge.sendMouseButton(1, pressed: false)
+                            }
+                        )
+                    }
+                    .ignoresSafeArea(.keyboard)
+                }
+
+                // Fixed Mouse Buttons + Visual Scroll Slider anchored to the unpadded full-stage coordinate frame
+                // (never drifts when toggling toolbar bars; hidden while IME keyboard is open!)
                 if !store.viewOnly &&
                     store.inputMode == .mousePointer &&
                     store.showMouseButtons &&
                     !store.showDrawer &&
                     !store.showKeyboard &&
+                    !imeActive &&
                     !store.showKeymapEditor &&
                     bridge.isConnected &&
                     bridge.hasFirstVideoFrame {
@@ -971,8 +1082,6 @@ struct IOSRemoteWorkspaceShell: View {
                             if !store.viewOnly { bridge.sendMouseWheel(dx: 0, dy: dy) }
                         }
                     )
-                    .padding(.bottom, bottomReserve)
-                    .padding(.trailing, rightReserve)
                 }
 
                 // Compact Action Drawer (Portrait Expandable 1/3 -> 2/3 BottomSheet / Landscape RightDrawer)
@@ -1221,7 +1330,7 @@ struct IOSRemoteWorkspaceShell: View {
                 }
 
                 // Portrait Bottom Action Bar (hidden when Keyboard/IME is active, Watch-Only, collapsed, or Keymap Editor)
-                if !store.viewOnly && !store.isLandscape && !store.toolbarCollapsed && !store.showKeyboard && !store.showKeymapEditor {
+                if !store.viewOnly && !store.isLandscape && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor {
                     VStack {
                         Spacer()
                         IOSPortraitBottomActionBar(
@@ -1250,22 +1359,15 @@ struct IOSRemoteWorkspaceShell: View {
                                 } else {
                                     openDrawerSmoothly()
                                 }
-                            },
-                            onCollapse: {
-                                withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
-                                    store.showDrawer = false
-                                    drawerExpanded = false
-                                    store.showKeyboard = false
-                                    store.toolbarCollapsed = true
-                                }
                             }
                         )
                     }
+                    .ignoresSafeArea(.keyboard)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
                 // Landscape Right Action Rail (hidden when Keyboard/IME is active)
-                if !store.viewOnly && store.isLandscape && !store.toolbarCollapsed && !store.showKeyboard && !store.showKeymapEditor {
+                if !store.viewOnly && store.isLandscape && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor {
                     HStack {
                         Spacer()
                         IOSLandscapeRightActionRail(
@@ -1293,18 +1395,12 @@ struct IOSRemoteWorkspaceShell: View {
                             onExpandWindows: {
                                 if !store.viewOnly { bridge.sendChord(modVk: 0x5B, keyVk: 0x09) }
                                 bumpUiActivity()
-                            },
-                            onCollapse: {
-                                withAnimation(.easeOut(duration: 0.18)) {
-                                    store.showDrawer = false
-                                    store.showKeyboard = false
-                                    store.toolbarCollapsed = true
-                                }
                             }
                         )
                         .padding(.vertical, 6)
                         .padding(.trailing, 4)
                     }
+                    .ignoresSafeArea(.keyboard)
                 }
 
                 // Req 14: Watch-Only Mode minimal controls — Annotate & Clear (Rotate/Exit live in the Floating Orb drawer)
@@ -1362,16 +1458,17 @@ struct IOSRemoteWorkspaceShell: View {
 
                 // Req 6 & Item 3: Pure Circular Draggable Floating Toolbar Button
                 // Shown whenever toolbar is collapsed, Keyboard/IME is open, OR in Watch-Only Mode so user can always restore toolbar.
-                if (store.toolbarCollapsed || store.showKeyboard || store.viewOnly) && !store.showKeymapEditor && !store.showDrawer && bridge.isConnected && bridge.hasFirstVideoFrame {
+                if (store.toolbarCollapsed || store.showKeyboard || imeActive || store.viewOnly) && !store.showKeymapEditor && !store.showDrawer && bridge.isConnected && bridge.hasFirstVideoFrame {
                     GeometryReader { orbGeo in
                         IOSFloatingControlOrb(
                             canvasSize: orbGeo.size,
                             isLandscape: store.isLandscape,
-                            avoidKeyboardBottom: store.showKeyboard,
+                            avoidKeyboardBottom: store.showKeyboard || imeActive,
                             onExpandToolbar: {
                                 if store.viewOnly {
                                     openDrawerSmoothly()
-                                } else if store.showKeyboard {
+                                } else if store.showKeyboard || imeActive {
+                                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                                     withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                                         store.showKeyboard = false
                                         store.toolbarCollapsed = false
@@ -1390,10 +1487,10 @@ struct IOSRemoteWorkspaceShell: View {
                                     }
                                     bumpUiActivity()
                                 }
-                            },
-                            onQuickExit: onExit
+                            }
                         )
                     }
+                    .ignoresSafeArea(.keyboard)
                 }
             }
 
@@ -1626,6 +1723,7 @@ struct IOSRemoteWorkspaceShell: View {
                 syncHostSettingsIfConnected()
             } else {
                 connectHapticPlayed = false
+                autoUnlockSentForSession = false
             }
         }
         .onChange(of: bridge.authChallengeRequired) { needed in
@@ -1641,10 +1739,28 @@ struct IOSRemoteWorkspaceShell: View {
         }
         .onChange(of: zoomScale) { z in
             edgePanDriver.syncExternalPan(panOffset, zoom: z)
+            if z > 1.03 {
+                zoomPillDimmed = false
+                zoomPillIdleTick &+= 1
+            } else {
+                zoomPillDimmed = false
+            }
         }
         .onChange(of: panOffset) { p in
             if !edgePanDriver.isDriving {
                 edgePanDriver.syncExternalPan(p, zoom: zoomScale)
+            }
+            if zoomScale > 1.03 {
+                zoomPillDimmed = false
+                zoomPillIdleTick &+= 1
+            }
+        }
+        .task(id: "\(zoomScale > 1.03 ? 1 : 0)|\(zoomPillIdleTick)") {
+            guard zoomScale > 1.03 else { return }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled, zoomScale > 1.03 else { return }
+            withAnimation(.easeOut(duration: 0.35)) {
+                zoomPillDimmed = true
             }
         }
         .onChange(of: scenePhase) { phase in
@@ -1808,6 +1924,7 @@ struct IOSRemoteWorkspaceShell: View {
             }
             releaseHeldDragIfNeeded()
             edgePanDriver.stop(reset: true)
+            autoUnlockSentForSession = false
             store.canvasExtraTouchActive = false
             pipManager.teardown()
             bridge.setMicCaptureEnabled(false)
@@ -1823,7 +1940,7 @@ struct IOSRemoteWorkspaceShell: View {
         GeometryReader { geo in
             let activeDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex })
             let fallbackAspect = activeDisp.map { CGFloat(max(1, $0.width)) / CGFloat(max(1, $0.height)) } ?? (16.0 / 9.0)
-            let effectiveAspect = bridge.hasFirstVideoFrame ? videoController.videoAspect : fallbackAspect
+            let effectiveAspect = bridge.hasFirstVideoFrame ? liveAspect : fallbackAspect
 
             ZStack(alignment: .topLeading) {
                 H264DisplayLayerView(
@@ -1885,39 +2002,6 @@ struct IOSRemoteWorkspaceShell: View {
                         panOffset: CGPoint(x: panOffset.x, y: panOffset.y + keyboardPanY)
                     )
                     .allowsHitTesting(false)
-                }
-
-                // Runtime Virtual Keymap Overlay (completely hidden & disabled in Watch-Only Mode — Req 14)
-                if !store.viewOnly && store.keymapEnabled && !store.showKeymapEditor && bridge.isConnected && bridge.hasFirstVideoFrame {
-                    IOSKeymapRuntimeOverlay(
-                        bridge: bridge,
-                        store: store,
-                        profile: keymapStore.activeProfile,
-                        onOpenKeyboard: {
-                            store.showDrawer = false
-                            store.showKeyboard = true
-                        },
-                        onCanvasTap: { viewNormX, viewNormY in
-                            guard !store.viewOnly else { return }
-                            let bw = max(1, geo.size.width)
-                            let bh = max(1, geo.size.height)
-                            let vx = CGFloat(viewNormX) * bw
-                            let vy = CGFloat(viewNormY) * bh
-                            let unzoomedX = (vx - bw * 0.5 - panOffset.x) / max(1.0, zoomScale) + bw * 0.5
-                            let unzoomedY = (vy - bh * 0.5 - (panOffset.y + keyboardPanY)) / max(1.0, zoomScale) + bh * 0.5
-                            let aspect = max(0.3, min(4.0, effectiveAspect))
-                            let vidW = (bw / bh > aspect) ? bh * aspect : bw
-                            let vidH = (bw / bh > aspect) ? bh : bw / aspect
-                            let vx0 = (bw - vidW) * 0.5
-                            let vy0 = (bh - vidH) * 0.5
-                            let nx = Float(max(0, min(1, (unzoomedX - vx0) / max(1, vidW))))
-                            let ny = Float(max(0, min(1, (unzoomedY - vy0) / max(1, vidH))))
-                            cursorModel.norm = CGPoint(x: CGFloat(nx), y: CGFloat(ny))
-                            bridge.sendMouseAbs(x: nx, y: ny)
-                            bridge.sendMouseButton(1, pressed: true)
-                            bridge.sendMouseButton(1, pressed: false)
-                        }
-                    )
                 }
 
                 // Screen Annotation Drawing Overlay mapped strictly onto the active video rect (Watch-Only & Controller modes)
@@ -1999,28 +2083,39 @@ struct IOSRemoteWorkspaceShell: View {
                     }
                 }
 
-                // Top-left Compact Expandable Network HUD + Zoom Reset Pill (only after first frame)
-                if bridge.isConnected && bridge.hasFirstVideoFrame {
-                    HStack(spacing: 6) {
-                        if store.showDesktopNetworkHud {
-                            IOSRemoteNetworkHudView(bridge: bridge, store: store)
-                        }
-                        if zoomScale > 1.03 {
-                            Button {
-                                resetZoomTick &+= 1
-                            } label: {
-                                Text(String(format: "%.1fx 复位", zoomScale))
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .remoteFlatSurface(in: Capsule(), fill: RemotePalette.primaryBlue.opacity(0.88))
+                // Top-left Compact Expandable Network HUD (only after first frame)
+                if bridge.isConnected && bridge.hasFirstVideoFrame && store.showDesktopNetworkHud {
+                    IOSRemoteNetworkHudView(bridge: bridge, store: store)
+                        .padding(.leading, store.adaptiveNotchAvoidance ? 12 : 6)
+                        .padding(.top, 8)
+                }
+
+                // Ultra-compact translucent Zoom Reset Pill tucked in top-end safe corner, auto-dimming to 0.38 after 2s idle
+                if bridge.isConnected && bridge.hasFirstVideoFrame && zoomScale > 1.03 {
+                    HStack {
+                        Spacer()
+                        Button {
+                            zoomPillDimmed = false
+                            resetZoomTick &+= 1
+                            store.triggerHapticSelection()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(String(format: "%.1fx", zoomScale))
+                                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                Image(systemName: "arrow.counterclockwise")
+                                    .font(.system(size: 9.5, weight: .bold))
                             }
-                            .buttonStyle(.plain)
+                            .foregroundStyle(.white.opacity(0.95))
+                            .padding(.horizontal, 7.5)
+                            .padding(.vertical, 3.5)
+                            .background(Color.black.opacity(0.46), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6))
                         }
+                        .buttonStyle(.plain)
+                        .opacity(zoomPillDimmed ? 0.38 : 0.92)
                     }
-                    .padding(.leading, store.adaptiveNotchAvoidance ? 12 : 6)
-                    .padding(.top, 8)
+                    .padding(.trailing, store.adaptiveNotchAvoidance ? 12 : 6)
+                    .padding(.top, (store.viewOnly || store.annotateMode) ? 48 : 8)
                 }
 
                 // Req 2 & Issue 6: Pure-Black Connecting Screen with concise Chinese status & instant reconnect option

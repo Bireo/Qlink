@@ -106,6 +106,10 @@ pub enum ViewerShortcutAction {
     DestroyVirtualDisplay,
     /// Toggle Dev PC-to-PC 10-Stage Extreme-Stress AutoTest directly from Viewer floating sidebar.
     ToggleAutoTest,
+    /// Toggle local fullscreen window state via configured shortcut.
+    ToggleFullscreen,
+    /// Close the viewer window immediately via configured shortcut.
+    QuickExit,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -428,6 +432,7 @@ mod win_impl {
         NavSecurity,
         NavPrivacyWallpaper,
         NavTools,
+        #[allow(dead_code)]
         NavMore,
         NavSystemActions,
         NavNetwork,
@@ -1770,6 +1775,8 @@ mod win_impl {
                 "toggleFab" | "toggle_fab" => Some(ViewerShortcutAction::ToggleFab),
                 "toggleAnnotate" | "toggle_annotate" => Some(ViewerShortcutAction::ToggleAnnotate),
                 "unlockMouse" | "unlock_mouse" => Some(ViewerShortcutAction::ToggleMouseLock),
+                "toggleFullscreen" | "toggle_fullscreen" => Some(ViewerShortcutAction::ToggleFullscreen),
+                "quickExit" | "quick_exit" => Some(ViewerShortcutAction::QuickExit),
                 _ => None,
             };
             if let (Some(act), Some(ch)) = (action, parse_shortcut_chord(tokens)) {
@@ -4556,7 +4563,6 @@ mod win_impl {
                                     (UiHitId::LaunchExplorer, IconKind::Folder, "资源管理器"),
                                     (UiHitId::LaunchNotepad, IconKind::Clipboard, "记事本"),
                                     (UiHitId::LaunchCalc, IconKind::Grid, "计算器"),
-                                    (UiHitId::TaskManager, IconKind::Sliders, "任务管理器"),
                                     (UiHitId::LaunchSettings, IconKind::Displays, "系统设置"),
                                 ];
                                 fill_rrect(&rt, &brush, d2d_rect(in_l, y, in_r, y + row_h * quick_apps.len() as f32), 11.0 * s, card_bg);
@@ -4592,23 +4598,6 @@ mod win_impl {
                                 draw_text(&rt, &brush, &fonts.body, "桌面显示网络状态", d2d_rect(in_l + 36.0 * s, y + row_h, in_r - 56.0 * s, y + row_h * 2.0), txt_pri, DWRITE_TEXT_ALIGNMENT_LEADING);
                                 draw_toggle_switch(&rt, &brush, d2d_rect(in_r - 48.0 * s, y + row_h + 10.0 * s, in_r - 12.0 * s, y + row_h + 30.0 * s), ui.show_net_hud);
                                 push_hit(hud_r, UiHitId::ToggleNetHud);
-
-                                if cfg!(feature = "dev-telemetry") {
-                                    let at_y = y + row_h * 2.0 + 12.0 * s;
-                                    let at_r = d2d_rect(in_l, at_y, in_r, at_y + row_h);
-                                    let at_bg = if ui.autotest_running {
-                                        if hovered_now == UiHitId::ToggleAutoTest { rgba(220, 38, 38, 0.52) } else { rgba(220, 38, 38, 0.34) }
-                                    } else if hovered_now == UiHitId::ToggleAutoTest {
-                                        rgba(2, 132, 199, 0.45)
-                                    } else {
-                                        rgba(2, 132, 199, 0.24)
-                                    };
-                                    fill_rrect(&rt, &brush, at_r, 11.0 * s, at_bg);
-                                    stroke_rrect(&rt, &brush, at_r, 11.0 * s, if ui.autotest_running { rgba(248, 113, 113, 0.72) } else { rgba(56, 189, 248, 0.65) }, 1.0 * s);
-                                    draw_vector_icon(&factory, &rt, &brush, st_ref, IconKind::Refresh, in_l + 18.0 * s, at_y + row_h * 0.5, 15.0 * s, if ui.autotest_running { rgba(254, 202, 202, 1.0) } else { rgba(125, 211, 252, 1.0) });
-                                    draw_text(&rt, &brush, &fonts.body_bold, if ui.autotest_running { "停止 PC 端全功能自测" } else { "Dev 一键全功能自测 (10阶段)" }, d2d_rect(in_l + 36.0 * s, at_y, in_r - 12.0 * s, at_y + row_h), rgba(248, 250, 252, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING);
-                                    push_hit(at_r, UiHitId::ToggleAutoTest);
-                                }
                             }
                             DrawerPage::SystemActions => {
                                 let acts = [
@@ -5583,7 +5572,17 @@ mod win_impl {
                     if pressed {
                         for (ch, act) in &state.fn_chords {
                             if ch.vk == raw_vk && ch.ctrl == ctrl && ch.alt == alt && ch.shift == shift && ch.win == win {
-                                let _ = state.shortcut_tx.try_send(*act);
+                                match *act {
+                                    ViewerShortcutAction::ToggleFullscreen => {
+                                        toggle_fullscreen(hwnd, state);
+                                    }
+                                    ViewerShortcutAction::QuickExit => {
+                                        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                                    }
+                                    other => {
+                                        let _ = state.shortcut_tx.try_send(other);
+                                    }
+                                }
                                 return LRESULT(0);
                             }
                         }

@@ -165,6 +165,10 @@ pub struct AccountPublic {
     pub avatar: String,
     #[serde(default)]
     pub totp_enabled: bool,
+    #[serde(default)]
+    pub has_password: bool,
+    #[serde(default)]
+    pub recovery_codes_remaining: usize,
     pub created_at_ms: u64,
 }
 
@@ -210,6 +214,8 @@ struct AccountRecord {
     #[serde(default)]
     last_totp_step: Option<u64>,
     #[serde(default)]
+    recovery_code_hashes: Vec<String>,
+    #[serde(default)]
     active_sessions: Vec<AccountSessionInfo>,
     #[serde(default)]
     revoked_session_ids: Vec<String>,
@@ -240,6 +246,9 @@ impl AccountRecord {
             bio: self.bio.clone(),
             avatar: self.avatar.clone(),
             totp_enabled: self.totp_enabled,
+            has_password: self.password_phc.as_deref().map_or(false, |s| !s.is_empty())
+                || !self.password_hash_hex.is_empty(),
+            recovery_codes_remaining: self.recovery_code_hashes.len(),
             created_at_ms: self.created_at_ms,
         }
     }
@@ -660,6 +669,7 @@ impl AccountStore {
             pending_totp_secret_b32: None,
             totp_enabled: false,
             last_totp_step: None,
+            recovery_code_hashes: Vec::new(),
             active_sessions: Vec::new(),
             revoked_session_ids: Vec::new(),
             created_at_ms: now_ms(),
@@ -792,6 +802,7 @@ impl AccountStore {
                     pending_totp_secret_b32: None,
                     totp_enabled: false,
                     last_totp_step: None,
+                    recovery_code_hashes: Vec::new(),
                     active_sessions: Vec::new(),
                     revoked_session_ids: Vec::new(),
                     created_at_ms: now_ms(),
@@ -1146,8 +1157,9 @@ impl AccountStore {
         Ok((secret_b32, uri))
     }
 
-    pub fn confirm_totp(&self, account_id: &str, code: &str) -> Result<()> {
+    pub fn confirm_totp(&self, account_id: &str, code: &str) -> Result<Vec<String>> {
         let now = now_secs();
+        let (plain_codes, hashed_codes) = generate_recovery_codes();
         {
             let mut guard = self.state.write().unwrap();
             let rec = guard
@@ -1169,9 +1181,29 @@ impl AccountStore {
             rec.pending_totp_secret_b32 = None;
             rec.totp_enabled = true;
             rec.last_totp_step = Some(step);
+            rec.recovery_code_hashes = hashed_codes;
         }
         self.flush_if_needed()?;
-        Ok(())
+        Ok(plain_codes)
+    }
+
+    pub fn regenerate_recovery_codes(&self, account_id: &str, code: &str) -> Result<Vec<String>> {
+        let now = now_secs();
+        let (plain_codes, hashed_codes) = generate_recovery_codes();
+        {
+            let mut guard = self.state.write().unwrap();
+            let rec = guard
+                .accounts
+                .get_mut(account_id)
+                .ok_or_else(|| anyhow!("账号不存在"))?;
+            if !rec.totp_enabled {
+                return Err(anyhow!("请先开启 2FA 两步验证"));
+            }
+            verify_and_consume_account_totp(rec, Some(code), now)?;
+            rec.recovery_code_hashes = hashed_codes;
+        }
+        self.flush_if_needed()?;
+        Ok(plain_codes)
     }
 
     pub fn disable_totp(&self, account_id: &str, code: &str) -> Result<()> {
@@ -1188,6 +1220,7 @@ impl AccountStore {
             rec.totp_enabled = false;
             rec.totp_secret_b32 = None;
             rec.pending_totp_secret_b32 = None;
+            rec.recovery_code_hashes.clear();
         }
         self.flush_if_needed()?;
         Ok(())
@@ -1814,6 +1847,36 @@ pub fn verify_totp_b32(secret_b32: &str, code: &str, now_secs: u64) -> bool {
     verify_totp_b32_step(secret_b32, code, now_secs).is_some()
 }
 
+fn normalize_recovery_code(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+fn hash_recovery_code(normalized: &str) -> String {
+    blake3::hash(format!("qlink-2fa-recovery-v1:{normalized}").as_bytes())
+        .to_hex()
+        .to_string()
+}
+
+fn generate_recovery_codes() -> (Vec<String>, Vec<String>) {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut plain = Vec::with_capacity(8);
+    let mut hashes = Vec::with_capacity(8);
+    for _ in 0..8 {
+        let mut buf = [0u8; 8];
+        rand::rngs::OsRng.fill_bytes(&mut buf);
+        let mut raw = String::with_capacity(8);
+        for b in buf {
+            raw.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
+        }
+        hashes.push(hash_recovery_code(&raw));
+        plain.push(format!("{}-{}", &raw[..4], &raw[4..]));
+    }
+    (plain, hashes)
+}
+
 fn verify_and_consume_account_totp(
     rec: &mut AccountRecord,
     totp_code: Option<&str>,
@@ -1824,16 +1887,32 @@ fn verify_and_consume_account_totp(
     };
     let code = totp_code.map(str::trim).unwrap_or("");
     if code.is_empty() {
-        return Err(anyhow!("TOTP_REQUIRED: 请输入 6 位动态验证码"));
+        return Err(anyhow!("TOTP_REQUIRED: 请输入 6 位动态验证码或恢复码"));
     }
-    let Some(step) = verify_totp_b32_step(secret_b32, code, now) else {
-        return Err(anyhow!("动态验证码不正确或已过期"));
-    };
-    if rec.last_totp_step.is_some_and(|prev| step <= prev) {
-        return Err(anyhow!("动态验证码已使用，请等待下一周期验证码"));
+    if let Some(step) = verify_totp_b32_step(secret_b32, code, now) {
+        if rec.last_totp_step.is_some_and(|prev| step <= prev) {
+            return Err(anyhow!("动态验证码已使用，请等待下一周期验证码"));
+        }
+        rec.last_totp_step = Some(step);
+        return Ok(());
     }
-    rec.last_totp_step = Some(step);
-    Ok(())
+    // Single-use 8-character recovery code fallback (`XXXX-XXXX` or `XXXXXXXX`)
+    let norm = normalize_recovery_code(code);
+    if norm.len() == 8 && !rec.recovery_code_hashes.is_empty() {
+        let expected_hash = hash_recovery_code(&norm);
+        if let Some(idx) = rec.recovery_code_hashes.iter().position(|h| {
+            h.len() == expected_hash.len()
+                && h.as_bytes()
+                    .iter()
+                    .zip(expected_hash.as_bytes())
+                    .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                    == 0
+        }) {
+            rec.recovery_code_hashes.remove(idx);
+            return Ok(());
+        }
+    }
+    Err(anyhow!("动态验证码或恢复码不正确"))
 }
 
 fn record_active_session(rec: &mut AccountRecord, sid: String, exp_secs: u64, now: u64) {

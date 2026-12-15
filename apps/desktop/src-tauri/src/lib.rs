@@ -58,6 +58,25 @@ const SINGLE_INSTANCE_MUTEX: &str = if IS_LAB_CHANNEL {
 } else {
     "Local\\QlinkDesktopV2SingleInstance\0"
 };
+#[cfg(windows)]
+const SINGLE_INSTANCE_WAKE_EVENT: &str = if IS_LAB_CHANNEL {
+    "Local\\QlinkDesktopLabWakeEvent\0"
+} else if IS_DEV_CHANNEL {
+    "Local\\QlinkDesktopDevWakeEvent\0"
+} else {
+    "Local\\QlinkDesktopV2WakeEvent\0"
+};
+#[cfg(windows)]
+const WM_QLINK_SHOW_MAIN: u32 = 0x0501; // WM_USER + 0x101
+const DEFAULT_HUB_HTTP: &str = "https://8.156.41.13";
+static MAIN_CHROME_APPLIED: AtomicBool = AtomicBool::new(false);
+static MAIN_APP_HANDLE: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+static MAIN_THEME_PREF: std::sync::OnceLock<Mutex<Option<(bool, bool)>>> =
+    std::sync::OnceLock::new();
+
+fn main_theme_pref_slot() -> &'static Mutex<Option<(bool, bool)>> {
+    MAIN_THEME_PREF.get_or_init(|| Mutex::new(None))
+}
 const MAIN_WINDOW_TITLE: &str = if IS_LAB_CHANNEL {
     "Qlink Lab 内测实验版\0"
 } else if IS_DEV_CHANNEL {
@@ -156,6 +175,7 @@ struct AppState {
     assist_code: Mutex<String>,
     host_proc: Arc<Mutex<Option<Child>>>,
     host_desired: Arc<AtomicBool>,
+    host_explicitly_stopped: Arc<AtomicBool>,
     host_gen: Arc<AtomicU64>,
     host_last_opts: Arc<Mutex<Option<HostLaunchOptions>>>,
     incoming_sessions: Arc<Mutex<Vec<IncomingHostSession>>>,
@@ -246,26 +266,16 @@ fn sign_api_request(
 
 #[tauri::command]
 fn security_devtool_triggered(app: AppHandle, reason: String) {
+    let _ = app;
     let sanitized: String = reason
         .chars()
         .filter(|c| !c.is_control())
         .take(128)
         .collect();
-    eprintln!("[QLINK-SECURITY] DevTools/tampering detected: {sanitized}");
-    #[cfg(not(debug_assertions))]
-    {
-        if let Some(win) = app.get_webview_window("main") {
-            let _ = win.hide();
-        }
-        app.exit(43);
-    }
-    #[cfg(debug_assertions)]
-    {
-        let _ = app;
-    }
+    eprintln!("[QLINK-SECURITY] DevTools/tampering warning: {sanitized}");
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct HostLaunchOptions {
     hub_ws_url: String,
     assist_code: Option<String>,
@@ -1380,16 +1390,21 @@ async fn get_local_mac_addresses() -> Vec<String> {
 }
 
 #[tauri::command]
+fn hide_to_tray(window: tauri::WebviewWindow) {
+    let _ = window.set_skip_taskbar(true);
+    let _ = window.hide();
+}
+
+#[tauri::command]
 fn toggle_window_visibility(app: AppHandle) -> Result<bool, String> {
     if let Some(win) = app.get_webview_window("main") {
         let visible = win.is_visible().unwrap_or(true);
         if visible {
+            let _ = win.set_skip_taskbar(true);
             win.hide().map_err(|e| format!("隐藏窗口失败: {e}"))?;
             return Ok(false);
         } else {
-            let _ = win.unminimize();
-            win.show().map_err(|e| format!("显示窗口失败: {e}"))?;
-            let _ = win.set_focus();
+            show_and_focus_main_window(&app);
             return Ok(true);
         }
     }
@@ -1720,9 +1735,80 @@ fn clear_auth_session() -> Result<(), String> {
 
 fn show_and_focus_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
+        let _ = win.set_skip_taskbar(false);
+
+        #[cfg(windows)]
+        let raw_hwnd_opt: Option<*mut std::ffi::c_void> = win.hwnd().ok().and_then(|h| {
+            let ptr = h.0 as *mut std::ffi::c_void;
+            if ptr.is_null() { None } else { Some(ptr) }
+        });
+
+        #[cfg(windows)]
+        if let Some(raw_hwnd) = raw_hwnd_opt {
+            const SW_SHOW: i32 = 5;
+            const SW_RESTORE: i32 = 9;
+            #[link(name = "user32")]
+            extern "system" {
+                fn IsIconic(hwnd: *mut std::ffi::c_void) -> i32;
+                fn ShowWindow(hwnd: *mut std::ffi::c_void, cmd_show: i32) -> i32;
+            }
+            unsafe {
+                if IsIconic(raw_hwnd) != 0 {
+                    let _ = ShowWindow(raw_hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(raw_hwnd, SW_SHOW);
+                }
+            }
+        }
+
         let _ = win.show();
+        if win.is_minimized().unwrap_or(false) {
+            let _ = win.unminimize();
+        }
+
+        // Bypass Windows foreground lock cleanly
+        let _ = win.set_always_on_top(true);
         let _ = win.set_focus();
+        let _ = win.set_always_on_top(false);
+
+        #[cfg(windows)]
+        if let Some(raw_hwnd) = raw_hwnd_opt {
+            #[link(name = "user32")]
+            extern "system" {
+                fn GetForegroundWindow() -> *mut std::ffi::c_void;
+                fn GetWindowThreadProcessId(hwnd: *mut std::ffi::c_void, process_id: *mut u32) -> u32;
+                fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: i32) -> i32;
+                fn BringWindowToTop(hwnd: *mut std::ffi::c_void) -> i32;
+                fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
+            }
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetCurrentThreadId() -> u32;
+            }
+            unsafe {
+                let fg = GetForegroundWindow();
+                let cur_tid = GetCurrentThreadId();
+                let fg_tid = if !fg.is_null() {
+                    GetWindowThreadProcessId(fg, std::ptr::null_mut())
+                } else {
+                    0
+                };
+                let attached = fg_tid != 0
+                    && fg_tid != cur_tid
+                    && AttachThreadInput(fg_tid, cur_tid, 1) != 0;
+                let _ = BringWindowToTop(raw_hwnd);
+                let _ = SetForegroundWindow(raw_hwnd);
+                if attached {
+                    let _ = AttachThreadInput(fg_tid, cur_tid, 0);
+                }
+            }
+        }
+
+        if !MAIN_CHROME_APPLIED.swap(true, Ordering::AcqRel) {
+            let (dark, follow) = lock_unpoisoned(main_theme_pref_slot())
+                .unwrap_or_else(|| (detect_os_dark_theme(), true));
+            apply_window_theme_chrome(&win, dark, follow);
+        }
     }
 }
 
@@ -1779,15 +1865,19 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
             "tray_quit" => app_handle.exit(0),
             _ => {}
         })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            } = event
-            {
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
                 show_and_focus_main_window(tray.app_handle());
             }
+            _ => {}
         });
     if let Some(icon) = app.default_window_icon().cloned() {
         builder = builder.icon(icon);
@@ -2003,6 +2093,12 @@ mod win_chrome {
                 );
                 call_orig(wparam, lparam)
             }
+            super::WM_QLINK_SHOW_MAIN => {
+                if let Some(app) = super::MAIN_APP_HANDLE.get() {
+                    super::show_and_focus_main_window(app);
+                }
+                0
+            }
             _ => call_orig(wparam, lparam),
         }
     }
@@ -2184,8 +2280,14 @@ fn set_window_theme_bg(
 ) -> Result<bool, String> {
     let follow = follow_system.unwrap_or(false);
     let actual_dark = if follow { detect_os_dark_theme() } else { dark };
+    *lock_unpoisoned(main_theme_pref_slot()) = Some((actual_dark, follow));
     if let Some(win) = app.get_webview_window("main") {
-        apply_window_theme_chrome(&win, actual_dark, follow);
+        // Avoid triggering DWM/RedrawWindow on a hidden silent-autostart window;
+        // `show_and_focus_main_window` will apply this recorded theme on first show.
+        if win.is_visible().unwrap_or(false) {
+            apply_window_theme_chrome(&win, actual_dark, follow);
+            MAIN_CHROME_APPLIED.store(true, Ordering::Release);
+        }
     }
     Ok(actual_dark)
 }
@@ -2426,16 +2528,140 @@ fn spawn_host_child_supervised(
     Ok(())
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedHostAutoboot {
+    #[serde(default = "default_true_flag")]
+    allow_host: bool,
+    #[serde(default)]
+    opts: Option<HostLaunchOptions>,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+impl Default for PersistedHostAutoboot {
+    fn default() -> Self {
+        Self {
+            allow_host: true,
+            opts: None,
+        }
+    }
+}
+
+fn host_autoboot_config_path() -> PathBuf {
+    directories::ProjectDirs::from("io", "qlink", APP_DIR_NAME)
+        .map(|p| p.data_local_dir().join("host-autoboot.json"))
+        .unwrap_or_else(|| std::env::temp_dir().join("qlink-host-autoboot.json"))
+}
+
+fn load_host_autoboot_config() -> PersistedHostAutoboot {
+    let path = host_autoboot_config_path();
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<PersistedHostAutoboot>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_host_autoboot_config(allow_host: bool, opts: Option<HostLaunchOptions>) {
+    let path = host_autoboot_config_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let record = PersistedHostAutoboot { allow_host, opts };
+    if let Ok(json) = serde_json::to_string_pretty(&record) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::write(&path, &json);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn http_to_ws_url(http_base: &str) -> String {
+    let raw = http_base.trim().trim_end_matches('/');
+    let base = if raw.is_empty() { DEFAULT_HUB_HTTP } else { raw };
+    if base.starts_with("wss://") || base.starts_with("ws://") {
+        if base.ends_with("/ws") {
+            base.to_string()
+        } else {
+            format!("{base}/ws")
+        }
+    } else if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}/ws")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}/ws")
+    } else {
+        format!("wss://{base}/ws")
+    }
+}
+
+fn default_autoboot_host_opts(hub_http: &str, assist_code: &str) -> HostLaunchOptions {
+    HostLaunchOptions {
+        hub_ws_url: http_to_ws_url(hub_http),
+        assist_code: if assist_code.trim().is_empty() {
+            None
+        } else {
+            Some(assist_code.trim().to_string())
+        },
+        auto_quality: Some(true),
+        fps: 60,
+        bitrate_kbps: 14_000,
+        privacy_screen: false,
+        privacy_wallpaper: Some("aurora_glass".to_string()),
+        mute_host: false,
+        clipboard: true,
+        clipboard_dir: Some("bidirectional".to_string()),
+        clipboard_block_sensitive: Some(false),
+        gamepad: true,
+        software_encoder: false,
+        file_transfer: Some(true),
+        allow_remote_assist: Some(true),
+        require_assist_code: Some(false),
+        download_dir: None,
+        proxy_url: None,
+        auto_headless_vdd: Some(true),
+    }
+}
+
+fn normalize_host_opts(mut opts: HostLaunchOptions, fallback_assist_code: &str) -> HostLaunchOptions {
+    opts.hub_ws_url = opts.hub_ws_url.trim().to_string();
+    let code = opts
+        .assist_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let fb = fallback_assist_code.trim();
+            if fb.is_empty() { None } else { Some(fb) }
+        })
+        .map(str::to_string);
+    opts.assist_code = code;
+    opts
+}
+
 #[tauri::command]
 fn start_host_daemon(
     app: AppHandle,
     state: State<'_, AppState>,
     opts: HostLaunchOptions,
 ) -> Result<(), String> {
-    state.host_desired.store(true, Ordering::Release);
-    *lock_unpoisoned(&state.host_last_opts) = Some(opts.clone());
-    let my_gen = state.host_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    state.host_explicitly_stopped.store(false, Ordering::Release);
     let fallback_code = lock_unpoisoned(&state.assist_code).clone();
+    let normalized = normalize_host_opts(opts, &fallback_code);
+    save_host_autoboot_config(true, Some(normalized.clone()));
+
+    // Idempotent guard: if native autoboot or an earlier React mount already started the host
+    // with identical options and the process is alive, keep the live session untouched.
+    if state.host_desired.load(Ordering::Acquire) && is_child_alive(&state.host_proc) {
+        if lock_unpoisoned(&state.host_last_opts).as_ref() == Some(&normalized) {
+            return Ok(());
+        }
+    }
+
+    state.host_desired.store(true, Ordering::Release);
+    *lock_unpoisoned(&state.host_last_opts) = Some(normalized.clone());
+    let my_gen = state.host_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     spawn_host_child_supervised(
         &app,
         &state.identity_path,
@@ -2445,7 +2671,7 @@ fn start_host_daemon(
         &state.host_gen,
         &state.host_last_opts,
         &state.incoming_sessions,
-        &opts,
+        &normalized,
         my_gen,
         0,
     )
@@ -2453,8 +2679,11 @@ fn start_host_daemon(
 
 #[tauri::command]
 fn stop_host_daemon(app: AppHandle, state: State<'_, AppState>) {
+    state.host_explicitly_stopped.store(true, Ordering::Release);
     state.host_desired.store(false, Ordering::Release);
     state.host_gen.fetch_add(1, Ordering::AcqRel);
+    let last_opts = lock_unpoisoned(&state.host_last_opts).clone();
+    save_host_autoboot_config(false, last_opts);
     kill_child(&state.host_proc);
     lock_unpoisoned(&state.incoming_sessions).clear();
     let _ = app.emit("host-incoming-sessions", Vec::<IncomingHostSession>::new());
@@ -4052,8 +4281,11 @@ fn acquire_single_instance_or_focus(started_silently: bool) -> Option<*mut std::
         return Some(std::ptr::null_mut());
     }
     const ERROR_ALREADY_EXISTS: u32 = 183;
+    const ASFW_ANY: u32 = 0xFFFF_FFFF;
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
     const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
+    #[link(name = "kernel32")]
     extern "system" {
         fn CreateMutexW(
             attrs: *const std::ffi::c_void,
@@ -4061,7 +4293,16 @@ fn acquire_single_instance_or_focus(started_silently: bool) -> Option<*mut std::
             name: *const u16,
         ) -> *mut std::ffi::c_void;
         fn GetLastError() -> u32;
+        fn OpenEventW(desired_access: u32, inherit: i32, name: *const u16) -> *mut std::ffi::c_void;
+        fn SetEvent(handle: *mut std::ffi::c_void) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn AllowSetForegroundWindow(process_id: u32) -> i32;
         fn FindWindowW(class_name: *const u16, window_name: *const u16) -> *mut std::ffi::c_void;
+        fn IsIconic(hwnd: *mut std::ffi::c_void) -> i32;
+        fn PostMessageW(hwnd: *mut std::ffi::c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
         fn ShowWindow(hwnd: *mut std::ffi::c_void, cmd_show: i32) -> i32;
         fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
     }
@@ -4072,18 +4313,69 @@ fn acquire_single_instance_or_focus(started_silently: bool) -> Option<*mut std::
         let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
         if !handle.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
             if !started_silently {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+
+                // Signal the existing instance's wake listener so it runs full show_and_focus_main_window
+                // (clears skip_taskbar, applies theme chrome on first show, and restores foreground focus).
+                let ev_name: Vec<u16> = SINGLE_INSTANCE_WAKE_EVENT.encode_utf16().collect();
+                let ev = OpenEventW(EVENT_MODIFY_STATE, 0, ev_name.as_ptr());
+                if !ev.is_null() {
+                    let _ = SetEvent(ev);
+                    let _ = CloseHandle(ev);
+                }
+
+                // Also locate hidden/visible window directly via FindWindowW and send WM_QLINK_SHOW_MAIN + fallback show/focus.
                 let title: Vec<u16> = MAIN_WINDOW_TITLE.encode_utf16().collect();
                 let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
                 if !hwnd.is_null() {
-                    ShowWindow(hwnd, SW_SHOW);
-                    ShowWindow(hwnd, SW_RESTORE);
-                    SetForegroundWindow(hwnd);
+                    let _ = PostMessageW(hwnd, WM_QLINK_SHOW_MAIN, 0, 0);
+                    if IsIconic(hwnd) != 0 {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    } else {
+                        let _ = ShowWindow(hwnd, SW_SHOW);
+                    }
+                    let _ = SetForegroundWindow(hwnd);
                 }
             }
             return None;
         }
         Some(handle)
     }
+}
+
+#[cfg(windows)]
+fn spawn_single_instance_wake_listener(app: AppHandle) {
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const WAIT_OBJECT_0: u32 = 0;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(
+            attrs: *const std::ffi::c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> *mut std::ffi::c_void;
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, millis: u32) -> u32;
+    }
+    let _ = std::thread::Builder::new()
+        .name("qlink-single-instance-wake".into())
+        .spawn(move || {
+            let ev_name: Vec<u16> = SINGLE_INSTANCE_WAKE_EVENT.encode_utf16().collect();
+            let ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, ev_name.as_ptr()) };
+            if ev.is_null() {
+                return;
+            }
+            loop {
+                let wait_res = unsafe { WaitForSingleObject(ev, INFINITE) };
+                if wait_res != WAIT_OBJECT_0 {
+                    break;
+                }
+                let app_ui = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    show_and_focus_main_window(&app_ui);
+                });
+            }
+        });
 }
 
 fn probe_proxy_tcp(proxy_url: &str) -> Result<(u64, String), String> {
@@ -4932,6 +5224,25 @@ fn append_update_chunk(file_name: String, chunk_base64: String) -> Result<u64, S
     Ok(f.metadata().map(|m| m.len()).unwrap_or(0))
 }
 
+fn reveal_updater_and_hide_main(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("updater") {
+        let _ = win.show();
+        if win.is_minimized().unwrap_or(false) {
+            let _ = win.unminimize();
+        }
+        let _ = win.set_focus();
+        if let Some(main_win) = app.get_webview_window("main") {
+            let _ = main_win.set_skip_taskbar(true);
+            let _ = main_win.hide();
+        }
+    }
+}
+
+#[tauri::command]
+fn show_updater_window(app: AppHandle) {
+    reveal_updater_and_hide_main(&app);
+}
+
 // NOTE: must be `async` — creating a WebviewWindow inside a *synchronous* Tauri command deadlocks
 // on Windows (the command runs on the main/event-loop thread that `build()` waits on), which left
 // the main window hidden and the updater window never shown ("auto-update does nothing").
@@ -4958,12 +5269,7 @@ async fn launch_standalone_updater(
             tauri::Theme::Light
         }));
         let _ = existing.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
-        let _ = existing.show();
-        let _ = existing.unminimize();
-        let _ = existing.set_focus();
-        if let Some(main_win) = app.get_webview_window("main") {
-            let _ = main_win.hide();
-        }
+        reveal_updater_and_hide_main(&app);
         return Ok(());
     }
 
@@ -4998,19 +5304,46 @@ async fn launch_standalone_updater(
         tauri::Theme::Light
     }));
     let _ = win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
-    let _ = win.show();
-    let _ = win.set_focus();
-    // Hide the main window ONLY after the updater mini-window really exists, so a failure can
-    // never leave the user with no visible window.
-    if let Some(main_win) = app.get_webview_window("main") {
-        let _ = main_win.hide();
-    }
+
+    // Keep the updater window hidden until the frontend signals first paint via `show_updater_window`
+    // (preventing white/gray WebView2 flash), with a 600ms Rust fallback timer so it can never stay invisible.
+    let fallback_app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(600));
+        if let Some(w) = fallback_app.get_webview_window("updater") {
+            if !w.is_visible().unwrap_or(false) {
+                let ui_app = fallback_app.clone();
+                let _ = fallback_app.run_on_main_thread(move || {
+                    reveal_updater_and_hide_main(&ui_app);
+                });
+            }
+        }
+    });
     Ok(())
 }
 
 #[tauri::command]
-fn get_pending_update_task(state: State<'_, AppState>) -> Option<PendingUpdateTask> {
-    lock_unpoisoned(&state.pending_update).clone()
+fn get_pending_update_task(app: AppHandle, state: State<'_, AppState>) -> Option<PendingUpdateTask> {
+    let task = lock_unpoisoned(&state.pending_update).clone();
+    if task.is_some() {
+        if let Some(w) = app.get_webview_window("updater") {
+            if !w.is_visible().unwrap_or(false) {
+                let reveal_app = app.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(80));
+                    if let Some(u) = reveal_app.get_webview_window("updater") {
+                        if !u.is_visible().unwrap_or(false) {
+                            let ui_app = reveal_app.clone();
+                            let _ = reveal_app.run_on_main_thread(move || {
+                                reveal_updater_and_hide_main(&ui_app);
+                            });
+                        }
+                    }
+                });
+            }
+        }
+    }
+    task
 }
 
 #[tauri::command]
@@ -5020,11 +5353,7 @@ async fn cancel_updater_and_restore_main(
 ) -> Result<(), String> {
     state.update_cancel.store(true, Ordering::Release);
     *lock_unpoisoned(&state.pending_update) = None;
-    if let Some(main_win) = app.get_webview_window("main") {
-        let _ = main_win.show();
-        let _ = main_win.unminimize();
-        let _ = main_win.set_focus();
-    }
+    show_and_focus_main_window(&app);
     if let Some(updater_win) = app.get_webview_window("updater") {
         let _ = updater_win.destroy();
     }
@@ -5508,6 +5837,7 @@ pub fn run() {
         assist_code: Mutex::new(assist_code),
         host_proc: Arc::new(Mutex::new(None)),
         host_desired: Arc::new(AtomicBool::new(false)),
+        host_explicitly_stopped: Arc::new(AtomicBool::new(false)),
         host_gen: Arc::new(AtomicU64::new(0)),
         host_last_opts: Arc::new(Mutex::new(None)),
         incoming_sessions: Arc::new(Mutex::new(Vec::new())),
@@ -5547,14 +5877,86 @@ pub fn run() {
             if let Err(e) = setup_system_tray(app) {
                 eprintln!("[qlink] system tray init warning: {e}");
             }
+            let _ = MAIN_APP_HANDLE.set(app.handle().clone());
+            #[cfg(windows)]
+            spawn_single_instance_wake_listener(app.handle().clone());
+
             if let Some(win) = app.get_webview_window("main") {
-                let os_dark = detect_os_dark_theme();
-                apply_window_theme_chrome(&win, os_dark, true);
-                if !started_silently {
-                    let _ = win.show();
-                    let _ = win.set_focus();
+                if started_silently {
+                    let _ = win.set_skip_taskbar(true);
+                    let _ = win.hide();
+                } else {
+                    let os_dark = detect_os_dark_theme();
+                    apply_window_theme_chrome(&win, os_dark, true);
+                    MAIN_CHROME_APPLIED.store(true, Ordering::Release);
+                    show_and_focus_main_window(&app.handle());
                 }
             }
+
+            // Native Rust Host Auto-Boot on Startup: bring `qlink-host-win.exe` online immediately
+            // even during silent logon autostart without waiting for the hidden WebView2 React tree.
+            let autoboot_app = app.handle().clone();
+            let _ = std::thread::Builder::new()
+                .name("qlink-native-host-autoboot".into())
+                .spawn(move || {
+                    for &delay_secs in &[0u64, 2, 5, 10] {
+                        if delay_secs > 0 {
+                            std::thread::sleep(Duration::from_secs(delay_secs));
+                        }
+                        let st = autoboot_app.state::<AppState>();
+                        if st.host_explicitly_stopped.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if st.host_desired.load(Ordering::Acquire) && is_child_alive(&st.host_proc) {
+                            return;
+                        }
+                        let Some(session) = load_auth_session() else {
+                            return;
+                        };
+                        let cfg = load_host_autoboot_config();
+                        if !cfg.allow_host {
+                            return;
+                        }
+                        let _ = DeviceIdentity::load_or_create(&st.identity_path);
+                        let fallback_code = lock_unpoisoned(&st.assist_code).clone();
+                        let raw_opts = cfg
+                            .opts
+                            .filter(|o| validate_ws_url(&o.hub_ws_url).is_ok())
+                            .unwrap_or_else(|| {
+                                default_autoboot_host_opts(&session.hub_http, &fallback_code)
+                            });
+                        let normalized = normalize_host_opts(raw_opts, &fallback_code);
+                        if st.host_explicitly_stopped.load(Ordering::Acquire)
+                            || (st.host_desired.load(Ordering::Acquire)
+                                && is_child_alive(&st.host_proc))
+                        {
+                            return;
+                        }
+                        st.host_desired.store(true, Ordering::Release);
+                        *lock_unpoisoned(&st.host_last_opts) = Some(normalized.clone());
+                        let my_gen = st.host_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                        match spawn_host_child_supervised(
+                            &autoboot_app,
+                            &st.identity_path,
+                            &fallback_code,
+                            &st.host_proc,
+                            &st.host_desired,
+                            &st.host_gen,
+                            &st.host_last_opts,
+                            &st.incoming_sessions,
+                            &normalized,
+                            my_gen,
+                            0,
+                        ) {
+                            Ok(()) => return,
+                            Err(e) => {
+                                eprintln!(
+                                    "[qlink] native host autoboot attempt failed (retry in next backoff): {e}"
+                                );
+                            }
+                        }
+                    }
+                });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -5568,16 +5970,13 @@ pub fn run() {
                         let st = window.state::<AppState>();
                         if lock_unpoisoned(&st.close_action).as_str() == "minimize" {
                             api.prevent_close();
+                            let _ = window.set_skip_taskbar(true);
                             let _ = window.hide();
                         }
                     } else if window.label() == "updater" {
                         let st = window.state::<AppState>();
                         *lock_unpoisoned(&st.pending_update) = None;
-                        if let Some(main_win) = window.app_handle().get_webview_window("main") {
-                            let _ = main_win.show();
-                            let _ = main_win.unminimize();
-                            let _ = main_win.set_focus();
-                        }
+                        show_and_focus_main_window(window.app_handle());
                     }
                 }
                 _ => {}
@@ -5603,6 +6002,7 @@ pub fn run() {
             list_local_dir,
             pick_local_files,
             get_local_mac_addresses,
+            hide_to_tray,
             toggle_window_visibility,
             set_window_compact,
             get_system_dark_theme,
@@ -5645,6 +6045,7 @@ pub fn run() {
             begin_update_download,
             append_update_chunk,
             launch_standalone_updater,
+            show_updater_window,
             get_pending_update_task,
             get_rollback_slot,
             rollback_to_previous_version,
@@ -5861,5 +6262,16 @@ mod red_team_tests {
             extract_hub_error_msg(400, r#"{"error":"手机不在线"}"#.as_bytes()),
             "手机不在线"
         );
+    }
+
+    #[test]
+    fn native_autoboot_url_and_opts_normalization() {
+        assert_eq!(http_to_ws_url(""), "wss://8.156.41.13/ws");
+        assert_eq!(http_to_ws_url("https://hub.example.com/"), "wss://hub.example.com/ws");
+        assert_eq!(http_to_ws_url("http://127.0.0.1:9000"), "ws://127.0.0.1:9000/ws");
+        assert_eq!(http_to_ws_url("wss://hub.example.com/ws"), "wss://hub.example.com/ws");
+        let a = normalize_host_opts(default_autoboot_host_opts("https://8.156.41.13", ""), "123456");
+        let b = normalize_host_opts(default_autoboot_host_opts("https://8.156.41.13/", "123456"), "999999");
+        assert_eq!(a, b);
     }
 }

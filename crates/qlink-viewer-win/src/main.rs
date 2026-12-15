@@ -185,6 +185,55 @@ fn default_identity_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("qlink-viewer-identity.json"))
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SavedDeviceQuality {
+    quality_idx: u8,
+    target_fps_sel: u32,
+    #[serde(default)]
+    custom_bitrate_kbps: u32,
+}
+
+fn device_quality_store_path() -> PathBuf {
+    directories::ProjectDirs::from("io", "qlink", "Qlink")
+        .map(|d| d.data_local_dir().join("device_quality.json"))
+        .unwrap_or_else(|| PathBuf::from("device_quality.json"))
+}
+
+fn load_device_quality(target_device_id: &str) -> Option<SavedDeviceQuality> {
+    let key = target_device_id.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(device_quality_store_path()).ok()?;
+    let map: std::collections::HashMap<String, SavedDeviceQuality> =
+        serde_json::from_str(&raw).ok()?;
+    map.get(key).cloned()
+}
+
+fn save_device_quality(target_device_id: &str, entry: SavedDeviceQuality) {
+    let key = target_device_id.trim();
+    if key.is_empty() {
+        return;
+    }
+    let path = device_quality_store_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut map: std::collections::HashMap<String, SavedDeviceQuality> =
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+    map.insert(key.to_string(), entry);
+    if let Ok(json) = serde_json::to_string_pretty(&map) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::write(&path, &json);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     enable_dpi_and_timer_precision();
@@ -396,22 +445,40 @@ async fn main() -> Result<()> {
             .to_string();
     let mut host_muted_active = args.mute_host;
     let mut lock_on_disconnect = false;
-    let init_fps = qlink_proto::quality::normalize_target_fps(args.fps);
-    let init_bitrate = args.bitrate_kbps.clamp(1000, qlink_proto::quality::MAX_BITRATE_KBPS);
-    let init_auto = !args.no_auto_quality;
-    let mut quality_idx = if init_auto {
-        0u8
-    } else if init_bitrate <= 8_000 {
-        1u8
-    } else if init_bitrate <= 18_000 {
-        2u8
-    } else if init_bitrate <= 30_000 {
-        3u8
-    } else if init_bitrate <= 48_000 {
-        4u8
+    let saved_device_quality = if !is_one_shot_cli {
+        load_device_quality(&target)
     } else {
-        5u8
+        None
     };
+    let init_fps = saved_device_quality
+        .as_ref()
+        .map(|s| qlink_proto::quality::normalize_target_fps(s.target_fps_sel))
+        .unwrap_or_else(|| qlink_proto::quality::normalize_target_fps(args.fps));
+    let mut custom_bitrate_kbps = saved_device_quality
+        .as_ref()
+        .filter(|s| s.custom_bitrate_kbps >= 1000)
+        .map(|s| s.custom_bitrate_kbps.clamp(1000, qlink_proto::quality::MAX_BITRATE_KBPS))
+        .unwrap_or_else(|| args.bitrate_kbps.clamp(1000, qlink_proto::quality::MAX_BITRATE_KBPS));
+    let init_bitrate = custom_bitrate_kbps;
+    let init_auto = !args.no_auto_quality;
+    let mut quality_idx = saved_device_quality
+        .as_ref()
+        .map(|s| s.quality_idx.min(5))
+        .unwrap_or_else(|| {
+            if init_auto {
+                0u8
+            } else if init_bitrate <= 8_000 {
+                1u8
+            } else if init_bitrate <= 18_000 {
+                2u8
+            } else if init_bitrate <= 30_000 {
+                3u8
+            } else if init_bitrate <= 48_000 {
+                4u8
+            } else {
+                5u8
+            }
+        });
     let cli_intent_mode = match args.quality_intent.trim().to_ascii_lowercase().as_str() {
         "office_text" => Some(qlink_proto::control::QualityIntentMode::OfficeText),
         "gaming" => Some(qlink_proto::control::QualityIntentMode::Gaming),
@@ -419,8 +486,14 @@ async fn main() -> Result<()> {
         _ => None,
     };
     let mut target_fps_sel = init_fps;
+    #[cfg(windows)]
+    if target_fps_sel > 60 {
+        if let Some(ref w) = gui {
+            w.set_vsync(false);
+        }
+    }
     let mut true_color_444 = false;
-    let mut scale_pct_sel: u32 = 100;
+    let mut scale_pct_sel: u32 = if quality_idx == 1 { 75 } else { 100 };
 
     #[cfg(feature = "dev-telemetry")]
     let (autotest_trig_tx, autotest_trig_rx_inner) = tokio::sync::mpsc::channel::<bool>(8);
@@ -2131,11 +2204,27 @@ async fn main() -> Result<()> {
                         };
                         quality_idx = idx;
                         scale_pct_sel = default_scale;
+                        custom_bitrate_kbps = match quality_idx {
+                            1 => 6_000,
+                            2 => 14_000,
+                            3 => 24_000,
+                            4 => 40_000,
+                            5 => 60_000,
+                            _ => init_bitrate,
+                        };
+                        save_device_quality(
+                            &target,
+                            SavedDeviceQuality {
+                                quality_idx,
+                                target_fps_sel,
+                                custom_bitrate_kbps,
+                            },
+                        );
                         send_viewer_quality(
                             &session,
                             quality_idx,
                             target_fps_sel,
-                            init_bitrate,
+                            custom_bitrate_kbps,
                             true_color_444,
                             scale_pct_sel,
                             cli_intent_mode,
@@ -2162,11 +2251,19 @@ async fn main() -> Result<()> {
                                 w.set_vsync(false);
                             }
                         }
+                        save_device_quality(
+                            &target,
+                            SavedDeviceQuality {
+                                quality_idx,
+                                target_fps_sel,
+                                custom_bitrate_kbps,
+                            },
+                        );
                         send_viewer_quality(
                             &session,
                             quality_idx,
                             target_fps_sel,
-                            init_bitrate,
+                            custom_bitrate_kbps,
                             true_color_444,
                             scale_pct_sel,
                             cli_intent_mode,
@@ -2357,6 +2454,13 @@ async fn main() -> Result<()> {
                         {
                             let currently_running = autotest_running.load(std::sync::atomic::Ordering::Acquire);
                             let _ = autotest_trig_tx.try_send(!currently_running);
+                        }
+                    }
+                    ViewerShortcutAction::ToggleFullscreen => {}
+                    ViewerShortcutAction::QuickExit => {
+                        #[cfg(windows)]
+                        if let Some(ref w) = gui {
+                            w.request_close();
                         }
                     }
                 }

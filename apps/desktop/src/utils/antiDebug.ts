@@ -150,20 +150,11 @@ async function handleDevtoolDetected(reason: string): Promise<void> {
     sessionStorage.clear();
   } catch {}
 
-  // 3. Notify Tauri native layer to audit and lock/close the WebView window
-  try {
-    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-      const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("security_devtool_triggered", { reason }).catch(() => {});
-    }
-  } catch {}
-
-  // 4. Redirect to static 403 shield and attempt window close
+  // 3. Redirect to static 403 shield (avoid native hide/exit on false positives)
   try {
     if (typeof window !== "undefined") {
       renderLocked403Fallback();
       window.location.replace("/403.html");
-      window.close();
     }
   } catch {
     renderLocked403Fallback();
@@ -244,9 +235,24 @@ export function initAntiDebug(): void {
         installDomHardeningListeners();
       }
 
+      // Exclude DetectorType.Performance to prevent false positives on CPU spikes / tray wake
+      const DT = DisableDevtool.DetectorType;
+      const safeDetectors = DT
+        ? [
+            DT.RegToString,
+            DT.DefineId,
+            DT.Size,
+            DT.DateToString,
+            DT.FuncToString,
+            DT.Debugger,
+            DT.DebugLib,
+          ].filter((d) => typeof d === "number")
+        : undefined;
+
       DisableDevtool({
         tkName: bypass.tkName,
         ...(bypass.md5 ? { md5: bypass.md5 } : {}),
+        ...(safeDetectors && safeDetectors.length > 0 ? { detectors: safeDetectors } : {}),
         disableMenu: false, // Handled with input-aware whitelist above
         disableSelect: false, // Handled with input-aware whitelist above
         disableCopy: false, // Handled with input-aware whitelist above
@@ -256,6 +262,7 @@ export function initAntiDebug(): void {
         disableIframeParents: true,
         interval: 600,
         ondevtoolopen(type, next) {
+          if (DT && type === DT.Performance) return;
           void handleDevtoolDetected(`disable-devtool:${String(type)}`);
           next();
         },

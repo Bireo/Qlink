@@ -24,7 +24,9 @@ export interface AccountUser {
   is_admin?: boolean;
   bio?: string;
   avatar?: string;
+  has_password?: boolean;
   totp_enabled?: boolean;
+  recovery_codes_remaining?: number;
   created_at_ms: number;
 }
 
@@ -619,11 +621,17 @@ export async function hubLoginCode(
   hubHttp: string,
   account: string,
   code: string,
-  channel?: "sms" | "email"
+  channel?: "sms" | "email",
+  totpCode?: string
 ): Promise<{ token: string; user: AccountUser }> {
   return apiFetch(hubHttp, "/api/auth/login-code", {
     method: "POST",
-    body: JSON.stringify({ account, code, channel }),
+    body: JSON.stringify({
+      account,
+      code,
+      channel,
+      totp_code: totpCode?.trim() || undefined,
+    }),
   });
 }
 
@@ -631,11 +639,17 @@ export async function hubResetPassword(
   hubHttp: string,
   account: string,
   code: string,
-  newPassword: string
+  newPassword: string,
+  totpCode?: string
 ): Promise<{ token: string; user: AccountUser }> {
   return apiFetch(hubHttp, "/api/auth/reset-password", {
     method: "POST",
-    body: JSON.stringify({ account, code, new_password: newPassword }),
+    body: JSON.stringify({
+      account,
+      code,
+      new_password: newPassword,
+      totp_code: totpCode?.trim() || undefined,
+    }),
   });
 }
 
@@ -743,10 +757,32 @@ export async function hubTotpConfirm(
   hubHttp: string,
   token: string,
   code: string
-): Promise<{ ok: boolean; totp_enabled: boolean }> {
+): Promise<{
+  ok: boolean;
+  totp_enabled: boolean;
+  recovery_codes?: string[];
+  recovery_codes_remaining?: number;
+}> {
   return apiFetch(
     hubHttp,
     "/api/account/2fa/confirm",
+    { method: "POST", body: JSON.stringify({ code }) },
+    token
+  );
+}
+
+export async function hubTotpRegenerateRecovery(
+  hubHttp: string,
+  token: string,
+  code: string
+): Promise<{
+  ok: boolean;
+  recovery_codes: string[];
+  recovery_codes_remaining: number;
+}> {
+  return apiFetch(
+    hubHttp,
+    "/api/account/2fa/recovery-codes",
     { method: "POST", body: JSON.stringify({ code }) },
     token
   );
@@ -1115,6 +1151,19 @@ export const native = {
   clearAuthSession: () => auditedInvoke<void>("clear_auth_session"),
   setPreventSleep: (enabled: boolean) => auditedInvoke<boolean>("set_prevent_sleep", { enabled }),
   setCloseAction: (action: "quit" | "minimize") => auditedInvoke<void>("set_close_action", { action }),
+  hideToTray: async () => {
+    try {
+      await auditedInvoke<void>("hide_to_tray");
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  showUpdaterWindow: async () => {
+    try {
+      await auditedInvoke<void>("show_updater_window");
+    } catch {}
+  },
   getDefaultDownloadDir: () => auditedInvoke<string>("get_default_download_dir"),
   ensureLocalFolder: (path: string) => auditedInvoke<string>("ensure_local_folder", { path }),
   openLocalFolder: (path: string) => auditedInvoke<void>("open_local_folder", { path }),

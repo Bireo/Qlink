@@ -492,9 +492,6 @@ export function loadSafePrefs(storageGet: (key: string) => string | null): Prefs
         (VALID_PRIVACY_WALLPAPER_IDS as readonly string[]).includes(parsed.privacyWallpaper)
           ? (parsed.privacyWallpaper as PrivacyWallpaperId)
           : DEFAULT_PREFS.privacyWallpaper,
-      assistConnectMethod: ["code", "same_account_and_code"].includes(parsed.assistConnectMethod)
-        ? parsed.assistConnectMethod
-        : DEFAULT_PREFS.assistConnectMethod,
       customAssistCode:
         typeof parsed.customAssistCode === "string" &&
         /^[A-Za-z0-9]{4,16}$/.test(parsed.customAssistCode.trim())

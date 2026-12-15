@@ -492,7 +492,7 @@ private fun MainDrawerPage(
                                     modifier = Modifier.size(14.dp),
                                 )
                                 Text(
-                                    text = "重置",
+                                    text = "重置位置",
                                     color = RemoteColors.TextPrimary,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium,
@@ -767,7 +767,7 @@ private fun ScreenSubPage(
             RemoteCardGroup {
                 RemoteSwitchRow(
                     title = "快速切换屏幕",
-                    subtitle = "在顶部快捷栏显示切屏按钮",
+                    subtitle = "在操作面板快捷栏显示切屏按钮",
                     checked = controller.quickSwitchScreenInTopBar,
                     onCheckedChange = {
                         controller.quickSwitchScreenInTopBar = it
@@ -982,8 +982,8 @@ private fun SecuritySubPage(
                 RemoteSwitchRow(
                     title = "自动解锁被控端",
                     subtitle = "仅保存在本地，不上传服务器",
-                    actionLinkText = if (controller.autoUnlockPassword.isEmpty()) "设置密码" else "修改密码 / 立即解锁",
-                    onActionLinkClick = onOpenAutoUnlockDialog,
+                    actionLinkText = if (controller.autoUnlockPassword.isEmpty()) "设置密码" else null,
+                    onActionLinkClick = if (controller.autoUnlockPassword.isEmpty()) onOpenAutoUnlockDialog else null,
                     checked = controller.autoUnlockEnabled,
                     onCheckedChange = {
                         if (it && controller.autoUnlockPassword.isEmpty()) {
@@ -995,6 +995,40 @@ private fun SecuritySubPage(
                         }
                     },
                 )
+                if (controller.autoUnlockPassword.isNotEmpty()) {
+                    RemoteRowDivider()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        AppleCapsuleButton(
+                            text = "修改密码",
+                            onClick = onOpenAutoUnlockDialog,
+                            containerColor = RemoteColors.CardSurfaceAlt,
+                            contentColor = RemoteColors.TextPrimary,
+                            height = 34.dp,
+                            horizontalPadding = 12.dp,
+                            fontSizeSp = 12.5f,
+                            modifier = Modifier.weight(1f),
+                        )
+                        AppleCapsuleButton(
+                            text = "立即解锁",
+                            onClick = {
+                                controller.triggerAutoUnlockIfConfigured()
+                                controller.inlineToast = "已发送自动解锁指令"
+                            },
+                            containerColor = RemoteColors.PrimaryBlue,
+                            contentColor = Color.White,
+                            height = 34.dp,
+                            horizontalPadding = 12.dp,
+                            fontSizeSp = 12.5f,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
             }
             RemoteCardGroup {
                 RemoteSwitchRow(
@@ -1282,9 +1316,9 @@ private fun NetworkStatusSubPage(controller: RemoteSessionController, onBack: ()
                     NetKv("客户端版本", "Android v${io.qlink.viewer.BuildConfig.VERSION_NAME}")
                     NetKv("客户端系统", "Android ${android.os.Build.VERSION.RELEASE}")
                     RemoteRowDivider()
-                    NetKv("编解码器", "硬编/硬解")
-                    NetKv("编码格式", t.codecName)
-                    NetKv("采集方式", t.captureMode)
+                    NetKv("画面分辨率", t.resolutionLabel.ifBlank { "-" })
+                    NetKv("编码格式", t.codecName.ifBlank { "-" })
+                    NetKv("采集方式", t.captureMode.ifBlank { "-" })
                 }
             }
             RemoteCardGroup {

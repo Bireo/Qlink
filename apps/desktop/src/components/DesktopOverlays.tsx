@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { isDevChannelSync, isLabChannelSync } from "../utils/devTelemetry";
 import {
   Check,
   Copy,
@@ -816,7 +817,7 @@ export const QuickLaunchModal: React.FC<{
 };
 
 /* ==================== Personal Info & Edit Profile Modal (Req 12) ==================== */
-const AVATAR_PRESETS = ["🚀", "💻", "🎮", "⚡", "🌟", "🦊", "🐱", "🎨"];
+export const UNIFIED_AVATAR_PRESETS = ["", "🚀", "💻", "🎮", "⚡", "🌟", "🦊", "🐱", "🎨"] as const;
 
 export const ProfileEditModal: React.FC<{
   user: AccountUser;
@@ -931,22 +932,15 @@ export const ProfileEditModal: React.FC<{
               <div>
                 <div className="field-label">头像图标</div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${avatar === "" ? "btn-primary" : ""}`}
-                    onClick={() => setAvatar("")}
-                  >
-                    首字母
-                  </button>
-                  {AVATAR_PRESETS.map((em) => (
+                  {UNIFIED_AVATAR_PRESETS.map((em) => (
                     <button
-                      key={em}
+                      key={em || "initial"}
                       type="button"
                       className={`btn btn-sm ${avatar === em ? "btn-primary" : ""}`}
-                      style={{ fontSize: 16, minWidth: 36 }}
+                      style={em ? { fontSize: 16, minWidth: 36 } : undefined}
                       onClick={() => setAvatar(em)}
                     >
-                      {em}
+                      {em || "首字母"}
                     </button>
                   ))}
                 </div>
@@ -1491,7 +1485,7 @@ export const QlinkUpdateModal: React.FC<{
         <div className="qlink-update-inner">
           <div className="qlink-launch-lockup">
             <img
-              src="/qlink-logo-dark.png"
+              src={resolvedTheme === "dark" ? "/qlink-logo-dark.png" : "/qlink-logo.png"}
               alt="Qlink"
               width={60}
               height={60}
@@ -1596,6 +1590,27 @@ export const StandaloneUpdaterApp: React.FC<{
   const [statsLine, setStatsLine] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [taskManifest, setTaskManifest] = useState<UpdateManifest | null>(null);
+  const inFlightRef = useRef(false);
+
+  const resolveInstallerFileName = (manifest: UpdateManifest): string => {
+    const rawUrl = manifest.windows?.url?.trim() || "";
+    try {
+      const parsed = new URL(rawUrl);
+      const base = decodeURIComponent(parsed.pathname.split("/").pop() || "").trim();
+      if (base && /^[A-Za-z0-9._-]+\.(exe|msi)$/i.test(base)) {
+        return base;
+      }
+    } catch {}
+    const safeVer = manifest.version.replace(/[^0-9A-Za-z._-]/g, "") || "latest";
+    const lower = safeVer.toLowerCase();
+    const prefix =
+      lower.includes("dev") || isDevChannelSync()
+        ? "Qlink-Dev_"
+        : lower.includes("lab") || isLabChannelSync()
+          ? "Qlink-Lab_"
+          : "Qlink_";
+    return `${prefix}${safeVer}_x64-setup.exe`;
+  };
 
   const buildCandidateUrls = (manifest: UpdateManifest, fileName: string): string[] => {
     const primary = manifest.windows?.url?.trim() || "";
@@ -1608,7 +1623,24 @@ export const StandaloneUpdaterApp: React.FC<{
     return Array.from(new Set(list));
   };
 
+  const handleCancelUpdater = () => {
+    void native.cancelUpdaterAndRestoreMain().catch((e: unknown) => {
+      setStage("error");
+      setStatusLine("返回主窗口失败");
+      setErrorMsg(e instanceof Error ? e.message : String(e || "无法返回主窗口"));
+    });
+  };
+
+  const handleOpenBrowserDownload = (url: string) => {
+    if (!url) return;
+    void native.openExternalUrl(url).catch((e: unknown) => {
+      setStage("error");
+      setErrorMsg(e instanceof Error ? e.message : String(e || "无法打开浏览器下载"));
+    });
+  };
+
   const runDownloadAndInstall = async (manifest: UpdateManifest, isDark: boolean) => {
+    if (inFlightRef.current) return;
     const asset = manifest.windows;
     if (!asset?.url) {
       setStage("error");
@@ -1618,8 +1650,7 @@ export const StandaloneUpdaterApp: React.FC<{
       return;
     }
 
-    const safeVer = manifest.version.replace(/[^0-9A-Za-z.-]/g, "") || "latest";
-    const fileName = `Qlink_${safeVer}_x64-setup.exe`;
+    const fileName = resolveInstallerFileName(manifest);
     const candidateUrls = buildCandidateUrls(manifest, fileName);
     if (candidateUrls.length === 0) {
       setStage("error");
@@ -1628,6 +1659,7 @@ export const StandaloneUpdaterApp: React.FC<{
       return;
     }
 
+    inFlightRef.current = true;
     let unlisten: (() => void) | null = null;
     try {
       setStage("downloading");
@@ -1678,11 +1710,19 @@ export const StandaloneUpdaterApp: React.FC<{
     } catch (e: unknown) {
       unlisten?.();
       const raw = e instanceof Error ? e.message : String(e || "自动更新失败");
-      if (raw.includes("已取消")) return;
+      if (raw.includes("已取消")) {
+        setStage("error");
+        setStatusLine("更新已取消");
+        setErrorMsg("下载已取消，可点击重试或返回主界面");
+        setStatsLine("");
+        return;
+      }
       setStage("error");
       setErrorMsg(raw);
       setStatusLine("更新未能完成");
       setStatsLine("");
+    } finally {
+      inFlightRef.current = false;
     }
   };
 
@@ -1694,6 +1734,13 @@ export const StandaloneUpdaterApp: React.FC<{
     const rootEl = document.getElementById("root");
     if (rootEl) rootEl.style.background = "transparent";
   }, [theme]);
+
+  useEffect(() => {
+    const raf = window.requestAnimationFrame(() => {
+      void native.showUpdaterWindow?.();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -1741,7 +1788,7 @@ export const StandaloneUpdaterApp: React.FC<{
         <div className="qlink-updater-head" data-tauri-drag-region>
           <div className="qlink-updater-brand" data-tauri-drag-region>
             <img
-              src="/qlink-logo-dark.png"
+              src={theme === "dark" ? "/qlink-logo-dark.png" : "/qlink-logo.png"}
               alt="Qlink"
               width={36}
               height={36}
@@ -1764,7 +1811,7 @@ export const StandaloneUpdaterApp: React.FC<{
             <button
               type="button"
               className="qlink-updater-close-btn"
-              onClick={() => void native.cancelUpdaterAndRestoreMain()}
+              onClick={handleCancelUpdater}
               aria-label="取消并返回 Qlink"
               title="取消并返回 Qlink"
             >
@@ -1805,7 +1852,7 @@ export const StandaloneUpdaterApp: React.FC<{
                 <button
                   type="button"
                   className="qlink-updater-btn subtle"
-                  onClick={() => void native.openExternalUrl(browserDownloadUrl)}
+                  onClick={() => handleOpenBrowserDownload(browserDownloadUrl)}
                 >
                   浏览器下载
                 </button>
@@ -1813,7 +1860,7 @@ export const StandaloneUpdaterApp: React.FC<{
               <button
                 type="button"
                 className="qlink-updater-btn ghost"
-                onClick={() => void native.cancelUpdaterAndRestoreMain()}
+                onClick={handleCancelUpdater}
               >
                 返回
               </button>
@@ -1828,7 +1875,7 @@ export const StandaloneUpdaterApp: React.FC<{
               <button
                 type="button"
                 className="qlink-updater-btn ghost compact"
-                onClick={() => void native.cancelUpdaterAndRestoreMain()}
+                onClick={handleCancelUpdater}
               >
                 取消
               </button>

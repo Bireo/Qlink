@@ -31,6 +31,7 @@ import {
   RefreshCw,
   Search,
   Settings,
+  ShieldCheck,
   Sparkles,
   Sun,
   Terminal,
@@ -98,7 +99,13 @@ import {
 } from "./components/DesktopOverlays";
 import { FileTransferView } from "./components/FileTransferView";
 import { LoginView } from "./components/LoginView";
-import { DEFAULT_PREFS, Prefs, SettingsTab, SettingsView } from "./components/SettingsView";
+import {
+  AccountSecurityView,
+  DEFAULT_PREFS,
+  Prefs,
+  SettingsTab,
+  SettingsView,
+} from "./components/SettingsView";
 import {
   ActivityNotice,
   AssistAuthMode,
@@ -128,6 +135,7 @@ type RouteView =
   | { kind: "files"; deviceId?: string; initialDir?: string }
   | { kind: "assist" }
   | { kind: "favorites" }
+  | { kind: "account-security" }
   | { kind: "settings"; tab?: SettingsTab };
 
 function isMobileOs(osName: string): boolean {
@@ -425,15 +433,9 @@ export default function App() {
     }
   }, []);
 
-  // Global Boss Key & Open-Files runtime shortcut handler
+  // Global Open-Files runtime shortcut handler
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const bossKeys = prefsRef.current.functionShortcuts?.boss_key;
-      if (bossKeys && bossKeys.length > 0 && eventMatchesShortcut(e, bossKeys)) {
-        e.preventDefault();
-        void native.toggleWindowVisibility().catch(() => {});
-        return;
-      }
       const openFilesKeys = prefsRef.current.functionShortcuts?.open_files;
       if (openFilesKeys && openFilesKeys.length > 0 && eventMatchesShortcut(e, openFilesKeys)) {
         e.preventDefault();
@@ -783,30 +785,58 @@ export default function App() {
 
   // Auto-start Host daemon independently of hubBindDevice so boot-time network hiccups never leave PC offline
   useEffect(() => {
-    if (!user || !token || !localInfo || !prefs.allowHost) return;
-    if (localInfo.host_running || hostStartInFlightRef.current) return;
+    if (!user?.id || !token || !localInfo?.device_id || !prefs.allowHost) return;
+    if (localInfo.host_running) return;
     let active = true;
-    hostStartInFlightRef.current = true;
-    void (async () => {
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let attempt = 0;
+
+    const tryStartHost = async () => {
+      if (!active || hostStartInFlightRef.current) return;
+      hostStartInFlightRef.current = true;
       try {
         const latest = await native.getLocalDeviceInfo();
-        if (!active || latest.host_running) return;
-        await native.startHostDaemon(buildHostOpts(prefs, latest.assist_code));
+        if (!active) return;
+        if (latest.host_running) {
+          await refreshLocalInfo();
+          return;
+        }
+        await native.startHostDaemon(buildHostOpts(prefsRef.current, latest.assist_code));
         if (!active) return;
         await refreshLocalInfo();
         pushNotice("本机被控服务已上线", "其他同账号设备或受邀伙伴现在可以连接本机", "success");
       } catch (e: unknown) {
-        if (active) {
+        if (!active) return;
+        attempt += 1;
+        if (attempt <= 3) {
+          const delayMs = Math.min(12000, 3000 * attempt);
+          retryTimer = setTimeout(() => {
+            if (active) void tryStartHost();
+          }, delayMs);
+        } else {
           showToast(e instanceof Error ? e.message : "启动被控服务失败");
         }
       } finally {
         hostStartInFlightRef.current = false;
       }
-    })();
+    };
+
+    void tryStartHost();
     return () => {
       active = false;
+      if (retryTimer) clearTimeout(retryTimer);
     };
-  }, [user, token, localInfo?.device_id, localInfo?.host_running, prefs.hubHttp, prefs.allowHost]);
+  }, [
+    user?.id,
+    token,
+    localInfo?.device_id,
+    localInfo?.host_running,
+    prefs.hubHttp,
+    prefs.allowHost,
+    refreshLocalInfo,
+    pushNotice,
+    showToast,
+  ]);
 
   // Auto-bind this PC profile/metadata with automatic backoff retry on boot-time network delay
   useEffect(() => {
@@ -1619,7 +1649,9 @@ export default function App() {
   const handleCloseWindow = () => {
     void native.setCloseAction(prefs.closeAction).catch(() => {});
     if (prefs.closeAction === "minimize") {
-      void appWindow?.minimize();
+      void native.hideToTray().then((ok) => {
+        if (!ok) void appWindow?.hide().catch(() => {});
+      });
     } else {
       void appWindow?.close();
     }
@@ -1666,7 +1698,7 @@ export default function App() {
       </button>
       <button
         className="tb-icon-btn win-ctrl close"
-        title={prefs.closeAction === "minimize" ? "最小化至任务栏" : "关闭"}
+        title={prefs.closeAction === "minimize" ? "最小化至系统托盘" : "关闭"}
         onClick={handleCloseWindow}
       >
         <X size={14} />
@@ -1792,10 +1824,10 @@ export default function App() {
                   className="popover-action-btn"
                   onClick={() => {
                     setActivePopover(null);
-                    setRoute({ kind: "settings", tab: "account" });
+                    setRoute({ kind: "account-security" });
                   }}
                 >
-                  <Settings size={13} /> 账号与安全
+                  <ShieldCheck size={13} /> 账号与安全
                 </button>
                 {prefs.clientLockEnabled && prefs.clientLockPinHash && (
                   <button
@@ -2189,23 +2221,22 @@ export default function App() {
               </div>
             </div>
 
-            {/* Pinned Bottom Account & Settings */}
+            {/* Pinned Bottom Account & Security + Settings */}
             <div className="uu-sidebar-bottom">
               <button
-                className={`uu-settings-btn uu-account-btn ${route.kind === "settings" && route.tab === "account" ? "active" : ""}`}
-                onClick={() => setRoute({ kind: "settings", tab: "account" })}
+                className={`uu-settings-btn uu-account-btn ${route.kind === "account-security" ? "active" : ""}`}
+                onClick={() => setRoute({ kind: "account-security" })}
                 title="账号与安全"
               >
-                <span className="uu-account-dot" aria-hidden="true">
-                  {user.avatar || (user.display_name || user.username || "Q").slice(0, 1).toUpperCase()}
-                </span>
-                <span className="uu-nav-label">{user.display_name || user.username}</span>
+                <ShieldCheck size={15} />
+                <span>账号与安全</span>
               </button>
               <button
-                className={`uu-settings-btn ${route.kind === "settings" && route.tab !== "account" ? "active" : ""}`}
+                className={`uu-settings-btn ${route.kind === "settings" ? "active" : ""}`}
                 onClick={() => setRoute({ kind: "settings", tab: "general" })}
+                title="设置"
               >
-                <AnimatedGearSvg size={15} active={route.kind === "settings" && route.tab !== "account"} />
+                <AnimatedGearSvg size={15} active={route.kind === "settings"} />
                 <span>设置</span>
               </button>
             </div>
@@ -2253,11 +2284,15 @@ export default function App() {
                           className="pill-icon-btn"
                           title={activeDevice.is_favorite ? "取消收藏" : "收藏此设备"}
                           onClick={async () => {
-                            await hubUpdateDevice(prefs.hubHttp, token, activeDevice.device_id, {
-                              is_favorite: !activeDevice.is_favorite,
-                            });
-                            await refreshDevices(false);
-                            showToast(activeDevice.is_favorite ? "已取消收藏" : "已加入收藏设备");
+                            try {
+                              await hubUpdateDevice(prefs.hubHttp, token, activeDevice.device_id, {
+                                is_favorite: !activeDevice.is_favorite,
+                              });
+                              await refreshDevices(false);
+                              showToast(activeDevice.is_favorite ? "已取消收藏" : "已加入收藏设备");
+                            } catch (e: unknown) {
+                              showToast(e instanceof Error ? e.message : "收藏操作失败");
+                            }
                           }}
                         >
                           <AnimatedStarSvg filled={activeDevice.is_favorite} size={15} />
@@ -2908,7 +2943,7 @@ export default function App() {
                                   await updatePrefs({ assistAuthMode: mode }, true);
                                   showToast("已切换至自定义固定安全码");
                                 } else {
-                                  setRoute({ kind: "settings", tab: "account" });
+                                  setRoute({ kind: "account-security" });
                                   showToast("请先配置固定安全码");
                                 }
                               } else {
@@ -2951,7 +2986,7 @@ export default function App() {
                             <button
                               className="tb-icon-btn"
                               title="账号与安全设置"
-                              onClick={() => setRoute({ kind: "settings", tab: "account" })}
+                              onClick={() => setRoute({ kind: "account-security" })}
                             >
                               <Settings size={14} />
                             </button>
@@ -3239,11 +3274,15 @@ export default function App() {
                               title="取消收藏"
                               onClick={async (e) => {
                                 e.stopPropagation();
-                                await hubUpdateDevice(prefs.hubHttp, token, d.device_id, {
-                                  is_favorite: false,
-                                });
-                                await refreshDevices(false);
-                                showToast("已取消收藏");
+                                try {
+                                  await hubUpdateDevice(prefs.hubHttp, token, d.device_id, {
+                                    is_favorite: false,
+                                  });
+                                  await refreshDevices(false);
+                                  showToast("已取消收藏");
+                                } catch (err: unknown) {
+                                  showToast(err instanceof Error ? err.message : "取消收藏失败");
+                                }
                               }}
                             >
                               <AnimatedStarSvg filled size={15} />
@@ -3295,20 +3334,16 @@ export default function App() {
                     </div>
                   )}
                 </div>
-              ) : (
-                /* ==================== VIEW: SETTINGS (Screenshots 5–12) ==================== */
-                <SettingsView
+              ) : route.kind === "account-security" ? (
+                /* ==================== VIEW: ACCOUNT & SECURITY ==================== */
+                <AccountSecurityView
                   prefs={prefs}
                   user={user}
                   token={token}
                   localInfo={localInfo}
-                  allowPureRelay={allowPureRelay}
-                  onAllowPureRelayChanged={setAllowPureRelay}
-                  initialTab={route.kind === "settings" ? route.tab : "general"}
                   onUpdatePrefs={updatePrefs}
                   onToggleAllowHost={toggleAllowHost}
                   onLockNow={() => setIsClientLocked(true)}
-                  onOpenProfile={() => setShowProfileModal(true)}
                   onUserUpdated={(updatedUser, nextToken) => {
                     setUser(updatedUser);
                     localStorage.setItem("qlink_user_v3", JSON.stringify(updatedUser));
@@ -3324,6 +3359,20 @@ export default function App() {
                     }
                   }}
                   onLoggedOut={() => void handleLogout()}
+                  onRefreshLocal={refreshLocalInfo}
+                  onToast={showToast}
+                />
+              ) : (
+                /* ==================== VIEW: SETTINGS (3 Clean Tabs) ==================== */
+                <SettingsView
+                  prefs={prefs}
+                  user={user}
+                  token={token}
+                  localInfo={localInfo}
+                  allowPureRelay={allowPureRelay}
+                  onAllowPureRelayChanged={setAllowPureRelay}
+                  initialTab={route.kind === "settings" ? route.tab : "general"}
+                  onUpdatePrefs={updatePrefs}
                   onResetDefaults={() => {
                     localStorage.removeItem("qlink_prefs_v5");
                     localStorage.removeItem("qlink_prefs_v4");
@@ -3461,11 +3510,15 @@ export default function App() {
         <AddFavoriteModal
           devices={devices.filter((d) => !isMobileOs(d.os_name))}
           onToggleAccountFavorite={async (d) => {
-            await hubUpdateDevice(prefs.hubHttp, token, d.device_id, {
-              is_favorite: !d.is_favorite,
-            });
-            await refreshDevices(false);
-            showToast(d.is_favorite ? "已取消收藏" : "已加入收藏");
+            try {
+              await hubUpdateDevice(prefs.hubHttp, token, d.device_id, {
+                is_favorite: !d.is_favorite,
+              });
+              await refreshDevices(false);
+              showToast(d.is_favorite ? "已取消收藏" : "已加入收藏");
+            } catch (err: unknown) {
+              showToast(err instanceof Error ? err.message : "收藏操作失败");
+            }
           }}
           onAddPartnerFavorite={(fav) => {
             const exists = partnerFavorites.some((x) => x.id === fav.id);
@@ -3518,6 +3571,10 @@ export default function App() {
           onSave={async (displayName, bio, avatar) => {
             const res = await hubUpdateProfile(prefs.hubHttp, token, displayName, { bio, avatar });
             setUser(res.user);
+            localStorage.setItem("qlink_user_v3", JSON.stringify(res.user));
+            if (token) {
+              void native.saveAuthSession(token, res.user, prefsRef.current.hubHttp).catch(() => {});
+            }
             showToast("个人信息已更新");
           }}
           onClose={() => setShowProfileModal(false)}

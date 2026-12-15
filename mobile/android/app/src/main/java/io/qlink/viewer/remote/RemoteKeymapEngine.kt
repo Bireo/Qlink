@@ -385,9 +385,10 @@ fun KeymapRuntimeOverlay(
                 Box(
                     modifier = Modifier
                         .offset {
+                            val sizePx = scaledSize.toPx()
                             IntOffset(
-                                x = (xPx - (scaledSize.toPx() / 2f).roundToInt()).coerceIn(0, widthPx.toInt()),
-                                y = (yPx - (scaledSize.toPx() / 2f).roundToInt()).coerceIn(0, heightPx.toInt()),
+                                x = (xPx - (sizePx / 2f).roundToInt()).coerceIn(0, (widthPx - sizePx).roundToInt().coerceAtLeast(0)),
+                                y = (yPx - (sizePx / 2f).roundToInt()).coerceIn(0, (heightPx - sizePx).roundToInt().coerceAtLeast(0)),
                             )
                         }
                         .alpha(controller.keymapOpacity.coerceIn(0.25f, 1f)),

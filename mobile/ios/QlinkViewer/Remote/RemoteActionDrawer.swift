@@ -174,6 +174,7 @@ struct IOSRemoteActionDrawerHost: View {
         } message: {
             Text("创建后将自动进入沉浸式键位编辑画布，可自由添加摇杆、按键或应用预设模板。")
         }
+        .ignoresSafeArea(.keyboard)
     }
 
     // MARK: - Main Top-Level Console
@@ -352,7 +353,7 @@ struct IOSRemoteActionDrawerHost: View {
                                         HStack(spacing: 3) {
                                             Image(systemName: "arrow.counterclockwise")
                                                 .font(.system(size: 11, weight: .semibold))
-                                            Text("重置")
+                                            Text("重置位置")
                                                 .font(.system(size: 11.5, weight: .semibold))
                                         }
                                         .foregroundStyle(RemotePalette.primaryBlue)
@@ -636,7 +637,8 @@ struct IOSRemoteActionDrawerHost: View {
                         Image(systemName: "info.circle")
                             .font(.system(size: 12))
                             .foregroundStyle(RemotePalette.textSecondary)
-                        Text("硬解格式：HEVC 4:2:0")
+                        let activeCodec = bridge.telemetry.codecName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Text("硬件解码：\(activeCodec.isEmpty ? "H.264 / HEVC" : activeCodec) 4:2:0")
                             .font(.system(size: 11.5))
                             .foregroundStyle(RemotePalette.textSecondary)
                     }
@@ -725,7 +727,7 @@ struct IOSRemoteActionDrawerHost: View {
                         RemoteSwitchRowView(
                             title: "快速切换屏幕",
                             icon: "rectangle.2.swap",
-                            subtitle: "在顶部快捷栏显示切屏按钮",
+                            subtitle: "在操作抽屉快捷栏显示切屏按钮",
                             isOn: $store.quickSwitchScreenInTopBar
                         ) { _ in store.persist() }
                     }

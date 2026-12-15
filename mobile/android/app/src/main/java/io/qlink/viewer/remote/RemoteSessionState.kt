@@ -120,6 +120,8 @@ class RemoteSessionController(
     val nativeClient: QlinkNative,
 ) {
     private val prefs = context.getSharedPreferences("qlink_remote_ui_v2", Context.MODE_PRIVATE)
+    private val deviceQualityPrefs = context.getSharedPreferences("qlink_device_quality_v1", Context.MODE_PRIVATE)
+    private var activeQualityDeviceId: String? = null
 
     // Core UI visibility
     var showDrawer by mutableStateOf(false)
@@ -158,14 +160,11 @@ class RemoteSessionController(
     var tabletTouchMode by mutableStateOf(prefs.getBoolean("tablet_touch_mode", false))
     var virtualMouseInTouch by mutableStateOf(prefs.getBoolean("virtual_mouse_in_touch", false))
 
-    // Quality settings
-    var targetFps by mutableIntStateOf(prefs.getInt("target_fps", 60))
-    var customBitrateMode by mutableStateOf(prefs.getBoolean("custom_bitrate_mode", false))
-    var qualityPreset by mutableStateOf(
-        QualityPreset.entries.getOrElse(prefs.getInt("quality_preset", 0)) { QualityPreset.AUTO }
-    )
-    var customBitrateKbps by mutableIntStateOf(prefs.getInt("custom_bitrate_kbps", 8000))
-    var trueColor444 by mutableStateOf(prefs.getBoolean("true_color_444", false))
+    // Quality settings (per-device persisted via qlink_device_quality_v1; default AUTO / 60fps / 100%)
+    var targetFps by mutableIntStateOf(60)
+    var customBitrateMode by mutableStateOf(false)
+    var qualityPreset by mutableStateOf(QualityPreset.AUTO)
+    var customBitrateKbps by mutableIntStateOf(8000)
     var forceRelayBoost by mutableStateOf(false)
     var allowPureRelay by mutableStateOf(true)
 
@@ -173,7 +172,7 @@ class RemoteSessionController(
     val displays = mutableStateListOf<RemoteDisplayItem>()
     var activeDisplayIndex by mutableIntStateOf(0)
     var selectedResolution by mutableStateOf("FOLLOW_HOST")
-    var selectedScalePct by mutableIntStateOf(prefs.getInt("screen_scale_pct", 100))
+    var selectedScalePct by mutableIntStateOf(100)
     var quickSwitchScreenInTopBar by mutableStateOf(prefs.getBoolean("quick_switch_screen", false))
     var adaptiveNotchAvoidance by mutableStateOf(prefs.getBoolean("adaptive_notch", true))
 
@@ -285,15 +284,52 @@ class RemoteSessionController(
         }
 
     fun reloadPrefsFromStorage() {
-        targetFps = prefs.getInt("target_fps", 60)
-        customBitrateMode = prefs.getBoolean("custom_bitrate_mode", false)
-        qualityPreset = QualityPreset.entries.getOrElse(prefs.getInt("quality_preset", 0)) { QualityPreset.AUTO }
-        trueColor444 = prefs.getBoolean("true_color_444", false)
         clipboardSyncEnabled = prefs.getBoolean("clipboard_sync", true)
         showDesktopNetworkHud = prefs.getBoolean("show_hud", true)
         showMouseButtons = prefs.getBoolean("show_mouse_buttons", true)
         mouseButtonsOpacity = prefs.getFloat("mouse_buttons_opacity", 0.78f).coerceIn(0.15f, 1.0f)
         keymapOpacity = prefs.getFloat("km_opacity", 0.78f).coerceIn(0.15f, 1.0f)
+    }
+
+    /**
+     * Silently loads per-device quality memory (completely isolated per targetDeviceId;
+     * unseen devices cleanly default to AUTO / 60fps / 100%).
+     */
+    fun loadDeviceQuality(targetDeviceId: String) {
+        val cleanId = targetDeviceId.trim()
+        activeQualityDeviceId = cleanId.takeIf { it.isNotEmpty() }
+        if (cleanId.isEmpty()) {
+            qualityPreset = QualityPreset.AUTO
+            targetFps = 60
+            customBitrateMode = false
+            customBitrateKbps = 8000
+            selectedScalePct = 100
+            return
+        }
+        val prefix = "${cleanId}_"
+        qualityPreset = QualityPreset.entries.getOrElse(
+            deviceQualityPrefs.getInt("${prefix}quality_preset", QualityPreset.AUTO.ordinal),
+        ) { QualityPreset.AUTO }
+        targetFps = deviceQualityPrefs.getInt("${prefix}target_fps", 60)
+        customBitrateMode = deviceQualityPrefs.getBoolean("${prefix}custom_bitrate_mode", false)
+        customBitrateKbps = deviceQualityPrefs.getInt("${prefix}custom_bitrate_kbps", 8000).coerceIn(2000, 60_000)
+        selectedScalePct = deviceQualityPrefs.getInt("${prefix}screen_scale_pct", 100).coerceIn(50, 100)
+    }
+
+    /**
+     * Silently saves per-device quality memory for the active target device.
+     */
+    fun saveDeviceQuality(targetDeviceId: String? = activeQualityDeviceId) {
+        val cleanId = targetDeviceId?.trim().orEmpty()
+        if (cleanId.isEmpty()) return
+        val prefix = "${cleanId}_"
+        deviceQualityPrefs.edit()
+            .putInt("${prefix}quality_preset", qualityPreset.ordinal)
+            .putInt("${prefix}target_fps", targetFps)
+            .putBoolean("${prefix}custom_bitrate_mode", customBitrateMode)
+            .putInt("${prefix}custom_bitrate_kbps", customBitrateKbps.coerceIn(2000, 60_000))
+            .putInt("${prefix}screen_scale_pct", selectedScalePct.coerceIn(50, 100))
+            .apply()
     }
 
     fun getMouseButtonNormPos(controlId: String, landscape: Boolean): Pair<Float, Float>? {
@@ -332,12 +368,8 @@ class RemoteSessionController(
             .putFloat("mouse_buttons_opacity", mouseButtonsOpacity.coerceIn(0.15f, 1.0f))
             .putBoolean("tablet_touch_mode", tabletTouchMode)
             .putBoolean("virtual_mouse_in_touch", virtualMouseInTouch)
-            .putInt("target_fps", targetFps)
-            .putBoolean("custom_bitrate_mode", customBitrateMode)
-            .putInt("quality_preset", qualityPreset.ordinal)
-            .putInt("custom_bitrate_kbps", customBitrateKbps)
-            .putBoolean("true_color_444", trueColor444)
             .remove("quality_intent")
+            .remove("true_color_444")
             .putBoolean("quick_switch_screen", quickSwitchScreenInTopBar)
             .putBoolean("adaptive_notch", adaptiveNotchAvoidance)
             .putBoolean("mic_quick_bar", micQuickBarVisible)
@@ -353,7 +385,6 @@ class RemoteSessionController(
             .putInt("auto_hide_toolbar", autoHideToolbar.ordinal)
             .putBoolean("smart_mouse", smartMouseEnabled)
             .putFloat("pointer_speed", pointerSpeed)
-            .putInt("screen_scale_pct", selectedScalePct)
             .putFloat("km_opacity", keymapOpacity.coerceIn(0.15f, 1.0f))
             .putFloat("km_scale", keymapScale)
             .putFloat("km_cam_sens", cameraSensitivity)
@@ -366,18 +397,11 @@ class RemoteSessionController(
     fun pushQualityToHost() {
         val isAuto = !customBitrateMode && qualityPreset.isAuto
         val br = effectiveBitrateKbps.coerceIn(2000, 60_000)
-        if (!customBitrateMode && qualityPreset.ordinal >= QualityPreset.HD.ordinal && selectedScalePct < 100) {
-            selectedScalePct = 100
-        }
         persist()
-        // Smooth preset drops host render scale to 75% (Host enforces >=720p readability floor);
-        // HD/UHD/Original/4K use 100% scale and unlock native 2K/4K per hardware decode capability.
-        val presetScale = if (!customBitrateMode && qualityPreset == QualityPreset.SMOOTH) {
-            minOf(selectedScalePct, 75)
-        } else {
-            selectedScalePct
-        }
-        val hostScale = presetScale.coerceIn(50, 100)
+        saveDeviceQuality()
+        // Always respect user's explicit selectedScalePct so switching quality presets
+        // (including SMOOTH) never silently resizes the host desktop or shifts pointer/button alignment.
+        val hostScale = selectedScalePct.coerceIn(50, 100)
         // Mobile MediaCodec hardware decoders are 4:2:0 (qlink-mobile-ffi reports hevc_444_decode=false).
         val want444 = false
         // Send ONLY ONE atomic `QualityIntent` (mode=0 Auto; carries bitrate/FPS/scale cleanly).

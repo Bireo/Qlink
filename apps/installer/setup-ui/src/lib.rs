@@ -523,6 +523,8 @@ fn start_install(
             }
             if !is_update {
                 win_sys::set_autostart_registry(&main_exe, autostart);
+            } else if win_sys::has_existing_autostart() {
+                win_sys::set_autostart_registry(&main_exe, true);
             }
 
             let est_kb = ((meta.app_uncompressed_bytes / 1024).max(2048)) as u32;
@@ -757,6 +759,14 @@ fn launch_qlink_and_exit(app: AppHandle, state: State<'_, SetupState>) -> Result
 }
 
 #[tauri::command]
+fn show_setup_window(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+#[tauri::command]
 fn close_setup(app: AppHandle, state: State<'_, SetupState>) {
     let busy = *state.busy.lock().unwrap_or_else(|e| e.into_inner());
     if !busy {
@@ -810,9 +820,18 @@ pub fn run() {
                 } else {
                     let _ = win.center();
                 }
-                let _ = win.show();
-                let _ = win.set_focus();
             }
+            // Fallback reveal timer so the setup card can never stay invisible even if WebView2 JS stalls.
+            let fallback_app = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                if let Some(win) = fallback_app.get_webview_window("main") {
+                    if !win.is_visible().unwrap_or(false) {
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                }
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -832,6 +851,7 @@ pub fn run() {
             start_install,
             start_uninstall,
             launch_qlink_and_exit,
+            show_setup_window,
             close_setup,
         ])
         .build(tauri::generate_context!())

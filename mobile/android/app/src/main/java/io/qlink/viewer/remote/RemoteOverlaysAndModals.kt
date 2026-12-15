@@ -29,10 +29,13 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.unit.IntSize
 import io.qlink.viewer.QlinkRemoteControlsIcon
 import io.qlink.viewer.QlinkRemoteDesktopIcon
@@ -340,7 +343,6 @@ fun PortraitBottomActionBar(
     onShowDesktop: () -> Unit,
     onToggleKeyboard: () -> Unit,
     onToggleDrawer: () -> Unit,
-    onCollapse: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Row(
@@ -379,7 +381,6 @@ fun LandscapeRightActionRail(
     onToggleKeyboard: () -> Unit,
     onShowDesktop: () -> Unit,
     onExpandWindows: () -> Unit,
-    onCollapse: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -520,6 +521,7 @@ fun FloatingMouseOrbsBar(
                     btn = 3,
                     controller = controller,
                     isLandscape = isLandscape,
+                    posVersion = posVersion,
                     containerW = bw,
                     containerH = bh,
                     initialCenter = resolveCenter("middle", defMidCx, defMidCy, orbSizePx * 0.5f, orbSizePx * 0.5f),
@@ -530,6 +532,7 @@ fun FloatingMouseOrbsBar(
                     controlId = "scroll",
                     controller = controller,
                     isLandscape = isLandscape,
+                    posVersion = posVersion,
                     containerW = bw,
                     containerH = bh,
                     initialCenter = resolveCenter("scroll", defScrollCx, defScrollCy, scrollW * 0.5f, scrollH * 0.5f),
@@ -542,6 +545,7 @@ fun FloatingMouseOrbsBar(
                     btn = 1,
                     controller = controller,
                     isLandscape = isLandscape,
+                    posVersion = posVersion,
                     containerW = bw,
                     containerH = bh,
                     initialCenter = resolveCenter("left", defLeftCx, defLeftCy, orbSizePx * 0.5f, orbSizePx * 0.5f),
@@ -554,6 +558,7 @@ fun FloatingMouseOrbsBar(
                     btn = 2,
                     controller = controller,
                     isLandscape = isLandscape,
+                    posVersion = posVersion,
                     containerW = bw,
                     containerH = bh,
                     initialCenter = resolveCenter("right", defRightCx, defRightCy, orbSizePx * 0.5f, orbSizePx * 0.5f),
@@ -572,6 +577,7 @@ private fun FixedMouseCircleOrb(
     btn: Int,
     controller: RemoteSessionController,
     isLandscape: Boolean,
+    posVersion: Int,
     containerW: Float,
     containerH: Float,
     initialCenter: Offset,
@@ -582,19 +588,32 @@ private fun FixedMouseCircleOrb(
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val curOnButton by rememberUpdatedState(onButton)
-    val orbSizePx = with(density) { 44.dp.toPx() }
+    val curContainerW by rememberUpdatedState(containerW)
+    val curContainerH by rememberUpdatedState(containerH)
+    val hitSizeDp = 48.dp
+    val visualSizeDp = 44.dp
+    val hitSizePx = with(density) { hitSizeDp.toPx() }
+    val orbSizePx = with(density) { visualSizeDp.toPx() }
     val halfPx = orbSizePx * 0.5f
+    val hitHalfPx = hitSizePx * 0.5f
     val edgePadPx = with(density) { 8.dp.toPx() }
-    val stationarySlopPx = with(density) { 6.dp.toPx() }
+    val stationarySlopPx = with(density) { 14.dp.toPx() }
 
-    var centerX by remember(initialCenter) { mutableFloatStateOf(initialCenter.x) }
-    var centerY by remember(initialCenter) { mutableFloatStateOf(initialCenter.y) }
+    var centerX by remember(controlId, isLandscape, posVersion) { mutableFloatStateOf(initialCenter.x) }
+    var centerY by remember(controlId, isLandscape, posVersion) { mutableFloatStateOf(initialCenter.y) }
     var pressed by remember { mutableStateOf(false) }
     var repositioning by remember { mutableStateOf(false) }
 
+    LaunchedEffect(controlId, isLandscape, posVersion, containerW, containerH) {
+        if (!repositioning) {
+            centerX = initialCenter.x
+            centerY = initialCenter.y
+        }
+    }
+
     val scale by animateFloatAsState(
         targetValue = when {
-            repositioning -> 1.08f
+            repositioning -> 1.14f
             pressed -> 0.94f
             else -> 1f
         },
@@ -602,33 +621,18 @@ private fun FixedMouseCircleOrb(
         label = "mouse_orb_scale_$controlId",
     )
 
-    val leftPx = (centerX - halfPx).coerceIn(edgePadPx, (containerW - orbSizePx - edgePadPx).coerceAtLeast(edgePadPx))
-    val topPx = (centerY - halfPx).coerceIn(edgePadPx, (containerH - orbSizePx - edgePadPx).coerceAtLeast(edgePadPx))
+    val clampedCx = centerX.coerceIn(halfPx + edgePadPx, (containerW - halfPx - edgePadPx).coerceAtLeast(halfPx + edgePadPx))
+    val clampedCy = centerY.coerceIn(halfPx + edgePadPx, (containerH - halfPx - edgePadPx).coerceAtLeast(halfPx + edgePadPx))
+    val leftPx = clampedCx - hitHalfPx
+    val topPx = clampedCy - hitHalfPx
 
-    Surface(
-        shape = CircleShape,
-        color = when {
-            repositioning -> Color(0xEC2E3B59)
-            pressed -> Color(0xDC3A3D45)
-            else -> Color(0xC4202227)
-        },
-        border = BorderStroke(
-            if (repositioning) 1.8.dp else 0.9.dp,
-            when {
-                repositioning -> RemoteColors.PrimaryBlue
-                pressed -> RemoteColors.PrimaryBlue.copy(alpha = 0.78f)
-                else -> Color(0x28FFFFFF)
-            },
-        ),
+    // Unscaled outer hit container so press/lift scale animation NEVER distorts touch coordinates!
+    Box(
+        contentAlignment = Alignment.Center,
         modifier = Modifier
             .offset { IntOffset(leftPx.roundToInt(), topPx.roundToInt()) }
-            .size(44.dp)
-            .graphicsLayer {
-                alpha = if (repositioning) 1f else opacity
-                scaleX = scale
-                scaleY = scale
-            }
-            .pointerInput(controlId, btn, isLandscape, containerW, containerH) {
+            .size(hitSizeDp)
+            .pointerInput(controlId, btn, isLandscape, posVersion) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     down.consume()
@@ -662,7 +666,7 @@ private fun FixedMouseCircleOrb(
                             }
                         }
                         repositionJob = scope.launch {
-                            delay(550L)
+                            delay(420L)
                             if (mode == 0 && !controller.canvasExtraTouchActive.value && maxDispPx < stationarySlopPx) {
                                 mode = 2
                                 repositioning = true
@@ -683,13 +687,15 @@ private fun FixedMouseCircleOrb(
                             pt.consume()
                             if (mode == 2) {
                                 val delta = pt.positionChange()
+                                val cw = curContainerW
+                                val ch = curContainerH
                                 centerX = (centerX + delta.x).coerceIn(
                                     halfPx + edgePadPx,
-                                    (containerW - halfPx - edgePadPx).coerceAtLeast(halfPx + edgePadPx),
+                                    (cw - halfPx - edgePadPx).coerceAtLeast(halfPx + edgePadPx),
                                 )
                                 centerY = (centerY + delta.y).coerceIn(
                                     halfPx + edgePadPx,
-                                    (containerH - halfPx - edgePadPx).coerceAtLeast(halfPx + edgePadPx),
+                                    (ch - halfPx - edgePadPx).coerceAtLeast(halfPx + edgePadPx),
                                 )
                             } else {
                                 val d = (pt.position - downPos).getDistance()
@@ -707,13 +713,13 @@ private fun FixedMouseCircleOrb(
                         when (mode) {
                             1 -> curOnButton(btn, false)
                             2 -> {
-                                val nx = (centerX / containerW.coerceAtLeast(1f)).coerceIn(0f, 1f)
-                                val ny = (centerY / containerH.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                val nx = (centerX / curContainerW.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                val ny = (centerY / curContainerH.coerceAtLeast(1f)).coerceIn(0f, 1f)
                                 controller.setMouseButtonNormPos(controlId, isLandscape, nx, ny)
                             }
                             else -> {
-                                // Only fire clean short tap (<450ms, stationary, normal release; never on cancel/slide-off)
-                                if (normalUp && holdDur < 450L && maxDispPx < stationarySlopPx) {
+                                // Only fire clean short tap (<360ms, stationary, normal release; never on cancel/slide-off)
+                                if (normalUp && holdDur < 360L && maxDispPx < stationarySlopPx) {
                                     RemoteHaptics.click(context)
                                     curOnButton(btn, true)
                                     scope.launch(kotlinx.coroutines.NonCancellable) {
@@ -729,8 +735,44 @@ private fun FixedMouseCircleOrb(
                 }
             },
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            SculptedMouseIcon(zone = zone, sizeDp = 21.dp)
+        Surface(
+            shape = CircleShape,
+            color = when {
+                repositioning -> Color(0xF0253A60)
+                pressed -> Color(0xDC3A3D45)
+                else -> Color(0xC4202227)
+            },
+            border = BorderStroke(
+                if (repositioning) 2.dp else 0.9.dp,
+                when {
+                    repositioning -> RemoteColors.PrimaryBlue
+                    pressed -> RemoteColors.PrimaryBlue.copy(alpha = 0.78f)
+                    else -> Color(0x28FFFFFF)
+                },
+            ),
+            modifier = Modifier
+                .size(visualSizeDp)
+                .graphicsLayer {
+                    alpha = if (repositioning) 1f else opacity
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .then(
+                    if (repositioning) {
+                        Modifier.shadow(
+                            elevation = 10.dp,
+                            shape = CircleShape,
+                            ambientColor = RemoteColors.PrimaryBlue,
+                            spotColor = RemoteColors.PrimaryBlue,
+                        )
+                    } else {
+                        Modifier
+                    }
+                ),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                SculptedMouseIcon(zone = zone, sizeDp = 21.dp)
+            }
         }
     }
 }
@@ -740,6 +782,7 @@ private fun VisualScrollSliderTrack(
     controlId: String,
     controller: RemoteSessionController,
     isLandscape: Boolean,
+    posVersion: Int,
     containerW: Float,
     containerH: Float,
     initialCenter: Offset,
@@ -748,24 +791,39 @@ private fun VisualScrollSliderTrack(
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
+    val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val curOnScroll by rememberUpdatedState(onScroll)
+    val curContainerW by rememberUpdatedState(containerW)
+    val curContainerH by rememberUpdatedState(containerH)
     val trackW = 28.dp
     val trackH = 104.dp
+    val hitW = 36.dp
+    val hitH = 112.dp
     val thumbH = 36.dp
     val trackWPx = with(density) { trackW.toPx() }
     val trackHPx = with(density) { trackH.toPx() }
+    val hitWPx = with(density) { hitW.toPx() }
+    val hitHPx = with(density) { hitH.toPx() }
     val halfWPx = trackWPx * 0.5f
     val halfHPx = trackHPx * 0.5f
     val edgePadPx = with(density) { 8.dp.toPx() }
     val maxTravelPx = with(density) { ((trackH - thumbH) * 0.5f - 3.dp).toPx() }
     val edgeMarginPx = with(density) { 3.dp.toPx() }
-    val stationarySlopPx = with(density) { 6.dp.toPx() }
+    val stationarySlopPx = with(density) { 14.dp.toPx() }
+    val hapticStepPx = with(density) { 24.dp.toPx() }
 
-    var centerX by remember(initialCenter) { mutableFloatStateOf(initialCenter.x) }
-    var centerY by remember(initialCenter) { mutableFloatStateOf(initialCenter.y) }
+    var centerX by remember(controlId, isLandscape, posVersion) { mutableFloatStateOf(initialCenter.x) }
+    var centerY by remember(controlId, isLandscape, posVersion) { mutableFloatStateOf(initialCenter.y) }
     var repositioning by remember { mutableStateOf(false) }
     var thumbOffsetY by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(controlId, isLandscape, posVersion, containerW, containerH) {
+        if (!repositioning) {
+            centerX = initialCenter.x
+            centerY = initialCenter.y
+        }
+    }
 
     val animatedThumbY by animateFloatAsState(
         targetValue = thumbOffsetY,
@@ -773,32 +831,24 @@ private fun VisualScrollSliderTrack(
         label = "scroll_thumb_y",
     )
     val scale by animateFloatAsState(
-        targetValue = if (repositioning) 1.08f else 1f,
+        targetValue = if (repositioning) 1.14f else 1f,
         animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
         label = "scroll_scale",
     )
 
-    val leftPx = (centerX - halfWPx).coerceIn(edgePadPx, (containerW - trackWPx - edgePadPx).coerceAtLeast(edgePadPx))
-    val topPx = (centerY - halfHPx).coerceIn(edgePadPx, (containerH - trackHPx - edgePadPx).coerceAtLeast(edgePadPx))
+    val clampedCx = centerX.coerceIn(halfWPx + edgePadPx, (containerW - halfWPx - edgePadPx).coerceAtLeast(halfWPx + edgePadPx))
+    val clampedCy = centerY.coerceIn(halfHPx + edgePadPx, (containerH - halfHPx - edgePadPx).coerceAtLeast(halfHPx + edgePadPx))
+    val leftPx = clampedCx - hitWPx * 0.5f
+    val topPx = clampedCy - hitHPx * 0.5f
 
+    // Unscaled outer hit container so lift scale animation NEVER distorts touch coordinates!
     Box(
+        contentAlignment = Alignment.Center,
         modifier = Modifier
             .offset { IntOffset(leftPx.roundToInt(), topPx.roundToInt()) }
-            .width(trackW)
-            .height(trackH)
-            .graphicsLayer {
-                alpha = if (repositioning) 1f else opacity
-                scaleX = scale
-                scaleY = scale
-            }
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (repositioning) Color(0xEC2E3B59) else Color(0xCC202227))
-            .border(
-                width = if (repositioning) 1.8.dp else 0.8.dp,
-                color = if (repositioning) RemoteColors.PrimaryBlue else Color(0x24FFFFFF),
-                shape = RoundedCornerShape(8.dp),
-            )
-            .pointerInput(controlId, isLandscape, containerW, containerH) {
+            .width(hitW)
+            .height(hitH)
+            .pointerInput(controlId, isLandscape, posVersion) {
                 val stepPx = with(density) { 8.dp.toPx() }
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -807,6 +857,8 @@ private fun VisualScrollSliderTrack(
                     var mode = 0 // 0=PENDING, 1=SCROLL, 2=REPOSITION
                     var maxDispPx = 0f
                     var accumY = 0f
+                    var hapticAccumY = 0f
+                    var lastHapticMs = 0L
                     var edgeJob: Job? = null
                     var edgeDir = 0
 
@@ -816,11 +868,14 @@ private fun VisualScrollSliderTrack(
                         edgeJob = null
                         edgeDir = dir
                         if (dir != 0) {
+                            // Fire ONLY ONE soft boundary tick when entering edge; never vibrate repeatedly every 65ms!
+                            if (controller.keyClickHaptic) {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
                             edgeJob = scope.launch {
                                 delay(140L)
                                 while (true) {
                                     curOnScroll(dir * 90)
-                                    RemoteHaptics.tick(context)
                                     delay(65L)
                                 }
                             }
@@ -828,7 +883,7 @@ private fun VisualScrollSliderTrack(
                     }
 
                     val repositionJob = scope.launch {
-                        delay(550L)
+                        delay(420L)
                         if (mode == 0 && maxDispPx < stationarySlopPx) {
                             mode = 2
                             repositioning = true
@@ -844,13 +899,15 @@ private fun VisualScrollSliderTrack(
                             pt.consume()
                             val delta = pt.positionChange()
                             if (mode == 2) {
+                                val cw = curContainerW
+                                val ch = curContainerH
                                 centerX = (centerX + delta.x).coerceIn(
                                     halfWPx + edgePadPx,
-                                    (containerW - halfWPx - edgePadPx).coerceAtLeast(halfWPx + edgePadPx),
+                                    (cw - halfWPx - edgePadPx).coerceAtLeast(halfWPx + edgePadPx),
                                 )
                                 centerY = (centerY + delta.y).coerceIn(
                                     halfHPx + edgePadPx,
-                                    (containerH - halfHPx - edgePadPx).coerceAtLeast(halfHPx + edgePadPx),
+                                    (ch - halfHPx - edgePadPx).coerceAtLeast(halfHPx + edgePadPx),
                                 )
                             } else {
                                 val dist = (pt.position - downPos).getDistance()
@@ -863,11 +920,20 @@ private fun VisualScrollSliderTrack(
                                     val nextY = (thumbOffsetY + delta.y).coerceIn(-maxTravelPx, maxTravelPx)
                                     thumbOffsetY = nextY
                                     accumY += delta.y
+                                    hapticAccumY += abs(delta.y)
                                     if (abs(accumY) >= stepPx) {
                                         val ticks = (accumY / stepPx).toInt()
                                         curOnScroll(-ticks * 90)
-                                        RemoteHaptics.tick(context)
                                         accumY -= ticks * stepPx
+                                    }
+                                    // Gentle throttled tick: >= 24dp traveled AND >= 120ms since last tick
+                                    val nowMs = System.currentTimeMillis()
+                                    if (hapticAccumY >= hapticStepPx && nowMs - lastHapticMs >= 120L) {
+                                        hapticAccumY = 0f
+                                        lastHapticMs = nowMs
+                                        if (controller.keyClickHaptic) {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
                                     }
                                     when {
                                         nextY >= maxTravelPx - edgeMarginPx -> updateEdge(-1)
@@ -881,8 +947,8 @@ private fun VisualScrollSliderTrack(
                         repositionJob.cancel()
                         updateEdge(0)
                         if (mode == 2) {
-                            val nx = (centerX / containerW.coerceAtLeast(1f)).coerceIn(0f, 1f)
-                            val ny = (centerY / containerH.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                            val nx = (centerX / curContainerW.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                            val ny = (centerY / curContainerH.coerceAtLeast(1f)).coerceIn(0f, 1f)
                             controller.setMouseButtonNormPos(controlId, isLandscape, nx, ny)
                         }
                         repositioning = false
@@ -891,24 +957,54 @@ private fun VisualScrollSliderTrack(
                     }
                 }
             },
-        contentAlignment = Alignment.Center,
     ) {
-        Surface(
-            shape = RoundedCornerShape(6.dp),
-            color = Color(0xFFDCDEE4),
+        Box(
             modifier = Modifier
-                .offset { IntOffset(0, animatedThumbY.roundToInt()) }
-                .width(22.dp)
-                .height(thumbH),
+                .width(trackW)
+                .height(trackH)
+                .graphicsLayer {
+                    alpha = if (repositioning) 1f else opacity
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .then(
+                    if (repositioning) {
+                        Modifier.shadow(
+                            elevation = 10.dp,
+                            shape = RoundedCornerShape(8.dp),
+                            ambientColor = RemoteColors.PrimaryBlue,
+                            spotColor = RemoteColors.PrimaryBlue,
+                        )
+                    } else {
+                        Modifier
+                    }
+                )
+                .clip(RoundedCornerShape(8.dp))
+                .background(if (repositioning) Color(0xF0253A60) else Color(0xCC202227))
+                .border(
+                    width = if (repositioning) 2.dp else 0.8.dp,
+                    color = if (repositioning) RemoteColors.PrimaryBlue else Color(0x24FFFFFF),
+                    shape = RoundedCornerShape(8.dp),
+                ),
+            contentAlignment = Alignment.Center,
         ) {
-            Column(
-                modifier = Modifier.fillMaxSize(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.SpaceEvenly,
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = Color(0xFFDCDEE4),
+                modifier = Modifier
+                    .offset { IntOffset(0, animatedThumbY.roundToInt()) }
+                    .width(22.dp)
+                    .height(thumbH),
             ) {
-                Icon(Icons.Rounded.ArrowDropUp, contentDescription = null, tint = RemoteColors.PrimaryBlue, modifier = Modifier.size(11.dp))
-                Box(Modifier.size(4.dp).clip(CircleShape).background(RemoteColors.PrimaryBlue))
-                Icon(Icons.Rounded.ArrowDropDown, contentDescription = null, tint = RemoteColors.PrimaryBlue, modifier = Modifier.size(11.dp))
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.SpaceEvenly,
+                ) {
+                    Icon(Icons.Rounded.ArrowDropUp, contentDescription = null, tint = RemoteColors.PrimaryBlue, modifier = Modifier.size(11.dp))
+                    Box(Modifier.size(4.dp).clip(CircleShape).background(RemoteColors.PrimaryBlue))
+                    Icon(Icons.Rounded.ArrowDropDown, contentDescription = null, tint = RemoteColors.PrimaryBlue, modifier = Modifier.size(11.dp))
+                }
             }
         }
     }
@@ -924,7 +1020,6 @@ fun FloatingControlOrb(
     isLandscape: Boolean = false,
     avoidKeyboardBottom: Boolean = false,
     onExpandToolbar: () -> Unit,
-    onQuickExit: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current

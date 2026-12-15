@@ -19,6 +19,9 @@ struct AccountUser: Codable {
     let is_admin: Bool?
     let bio: String?
     let avatar: String?
+    let totp_enabled: Bool?
+    let has_password: Bool?
+    let recovery_codes_remaining: Int?
 
     var isAdminAccount: Bool {
         if is_admin == true { return true }
@@ -26,6 +29,11 @@ struct AccountUser: Codable {
         let e = (email ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return u == "3347567186@qq.com" || e == "3347567186@qq.com"
     }
+}
+
+struct TotpSetupResult: Codable {
+    let secret: String
+    let otpauth_uri: String
 }
 
 struct HubHealth: Codable {
@@ -245,13 +253,17 @@ enum HubAccountClient {
         hubHttp: String,
         identifier: String,
         code: String,
-        channel: String? = nil
+        channel: String? = nil,
+        totpCode: String? = nil
     ) async throws -> (String, AccountUser) {
         var body: [String: Any] = [
             "account": identifier.trimmingCharacters(in: .whitespacesAndNewlines),
             "code": code.trimmingCharacters(in: .whitespacesAndNewlines)
         ]
         if let channel { body["channel"] = channel }
+        if let tc = totpCode?.trimmingCharacters(in: .whitespacesAndNewlines), !tc.isEmpty {
+            body["totp_code"] = tc
+        }
         let res: AuthPayload = try await request(hubHttp: hubHttp, method: "POST", path: "/api/auth/login-code", body: body)
         return (res.token, res.user)
     }
@@ -260,25 +272,42 @@ enum HubAccountClient {
         hubHttp: String,
         identifier: String,
         code: String,
-        newPassword: String
+        newPassword: String,
+        totpCode: String? = nil
     ) async throws -> (String, AccountUser) {
+        var body: [String: Any] = [
+            "account": identifier.trimmingCharacters(in: .whitespacesAndNewlines),
+            "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
+            "new_password": newPassword
+        ]
+        if let tc = totpCode?.trimmingCharacters(in: .whitespacesAndNewlines), !tc.isEmpty {
+            body["totp_code"] = tc
+        }
         let res: AuthPayload = try await request(
             hubHttp: hubHttp,
             method: "POST",
             path: "/api/auth/reset-password",
-            body: [
-                "account": identifier.trimmingCharacters(in: .whitespacesAndNewlines),
-                "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
-                "new_password": newPassword
-            ]
+            body: body
         )
         return (res.token, res.user)
     }
 
-    static func login(hubHttp: String, username: String, password: String) async throws -> (String, AccountUser) {
+    static func login(
+        hubHttp: String,
+        username: String,
+        password: String,
+        totpCode: String? = nil
+    ) async throws -> (String, AccountUser) {
+        var body: [String: Any] = [
+            "username": username.trimmingCharacters(in: .whitespacesAndNewlines),
+            "password": password
+        ]
+        if let tc = totpCode?.trimmingCharacters(in: .whitespacesAndNewlines), !tc.isEmpty {
+            body["totp_code"] = tc
+        }
         let res: AuthPayload = try await request(
             hubHttp: hubHttp, method: "POST", path: "/api/auth/login",
-            body: ["username": username.trimmingCharacters(in: .whitespacesAndNewlines), "password": password]
+            body: body
         )
         return (res.token, res.user)
     }
@@ -309,12 +338,69 @@ enum HubAccountClient {
         if let avatar { body["avatar"] = avatar.trimmingCharacters(in: .whitespacesAndNewlines) }
         let res: UserPayload = try await request(
             hubHttp: hubHttp,
-            method: "PATCH",
+            method: "POST",
             path: "/api/account/profile",
             body: body,
             token: token
         )
         return res.user
+    }
+
+    static func totpSetup(hubHttp: String, token: String) async throws -> TotpSetupResult {
+        try await request(
+            hubHttp: hubHttp,
+            method: "POST",
+            path: "/api/account/2fa/setup",
+            body: [:],
+            token: token
+        )
+    }
+
+    static func totpConfirm(hubHttp: String, token: String, code: String) async throws -> [String] {
+        struct Resp: Decodable {
+            let ok: Bool?
+            let totp_enabled: Bool?
+            let recovery_codes: [String]?
+            let recovery_codes_remaining: Int?
+        }
+        let res: Resp = try await request(
+            hubHttp: hubHttp,
+            method: "POST",
+            path: "/api/account/2fa/confirm",
+            body: ["code": code.trimmingCharacters(in: .whitespacesAndNewlines)],
+            token: token
+        )
+        return res.recovery_codes ?? []
+    }
+
+    static func totpDisable(hubHttp: String, token: String, code: String) async throws {
+        struct Resp: Decodable {
+            let ok: Bool?
+            let totp_enabled: Bool?
+        }
+        let _: Resp = try await request(
+            hubHttp: hubHttp,
+            method: "POST",
+            path: "/api/account/2fa/disable",
+            body: ["code": code.trimmingCharacters(in: .whitespacesAndNewlines)],
+            token: token
+        )
+    }
+
+    static func totpRegenerateRecoveryCodes(hubHttp: String, token: String, code: String) async throws -> [String] {
+        struct Resp: Decodable {
+            let ok: Bool?
+            let recovery_codes: [String]?
+            let recovery_codes_remaining: Int?
+        }
+        let res: Resp = try await request(
+            hubHttp: hubHttp,
+            method: "POST",
+            path: "/api/account/2fa/recovery-codes",
+            body: ["code": code.trimmingCharacters(in: .whitespacesAndNewlines)],
+            token: token
+        )
+        return res.recovery_codes ?? []
     }
 
     static func changePassword(
@@ -495,7 +581,7 @@ enum HubAccountClient {
         if let alias { body["alias"] = alias }
         let encoded = encodePathSegment(deviceId)
         let _: Empty = try await request(
-            hubHttp: hubHttp, method: "PATCH", path: "/api/devices/\(encoded)",
+            hubHttp: hubHttp, method: "POST", path: "/api/devices/\(encoded)",
             body: body,
             token: token
         )

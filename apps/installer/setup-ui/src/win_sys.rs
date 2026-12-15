@@ -842,6 +842,28 @@ pub fn remove_shortcuts() {
     }
 }
 
+pub fn has_existing_autostart() -> bool {
+    #[cfg(windows)]
+    {
+        let mut task_cmd = Command::new("schtasks");
+        task_cmd.creation_flags(CREATE_NO_WINDOW);
+        task_cmd.args(["/Query", "/TN", AUTOSTART_TASK_NAME]);
+        if task_cmd.output().map(|o| o.status.success()).unwrap_or(false) {
+            return true;
+        }
+        reg_read_string(
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            AUTOSTART_REG_NAME,
+        )
+        .is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 pub fn set_autostart_registry(exe_path: &Path, enabled: bool) {
     #[cfg(windows)]
     {

@@ -499,12 +499,13 @@ fun AppleModalSheetDialog(
                                 color = secBg,
                                 modifier = Modifier.weight(1f).height(44.dp),
                             ) {
-                                Box(contentAlignment = Alignment.Center) {
+                                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                     Text(
                                         text = secondaryLabel,
                                         color = secFg,
                                         fontSize = 14.5.sp,
                                         fontWeight = FontWeight.SemiBold,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                                         maxLines = 1,
                                     )
                                 }
@@ -517,12 +518,13 @@ fun AppleModalSheetDialog(
                                 color = if (primaryEnabled) priBg else priBg.copy(alpha = 0.42f),
                                 modifier = Modifier.weight(1f).height(44.dp),
                             ) {
-                                Box(contentAlignment = Alignment.Center) {
+                                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                     Text(
                                         text = primaryLabel,
                                         color = Color.White,
                                         fontSize = 14.5.sp,
                                         fontWeight = FontWeight.SemiBold,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                                         maxLines = 1,
                                     )
                                 }
@@ -579,6 +581,7 @@ fun AppleCapsuleButton(
                 color = if (enabled) contentColor else contentColor.copy(alpha = 0.7f),
                 fontSize = fontSizeSp.sp,
                 fontWeight = FontWeight.SemiBold,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                 maxLines = 1,
                 softWrap = false,
                 overflow = TextOverflow.Ellipsis,

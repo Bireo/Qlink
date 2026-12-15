@@ -20,6 +20,7 @@ import android.util.Rational
 import android.view.InputDevice
 import android.view.Surface as AndroidSurface
 import android.view.TextureView
+import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -58,6 +59,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material.icons.Icons
@@ -81,6 +83,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -98,8 +101,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
@@ -597,7 +602,24 @@ fun RemoteWorkspaceShell(
     val effectiveAspect = if (hasDecoderAspect) decoderAspect else fallbackAspect
 
     val shellDensity = LocalDensity.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val inputMethodManager = remember(activity) {
+        activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+    }
+    fun dismissSoftKeyboard() {
+        keyboardController?.hide()
+        val focused = activity.currentFocus
+        if (focused != null) {
+            inputMethodManager?.hideSoftInputFromWindow(focused.windowToken, 0)
+            focused.clearFocus()
+        } else {
+            activity.window?.decorView?.windowToken?.let { tok ->
+                inputMethodManager?.hideSoftInputFromWindow(tok, 0)
+            }
+        }
+    }
     val imeBottomPx = WindowInsets.ime.getBottom(shellDensity)
+    val imeVisible = imeBottomPx > 24
     val activeKeyboardPanelPx = if (controller.showKeyboard) keyboardPanelHeightPx else 0
     val imeBarReservePx = with(shellDensity) { 46.dp.toPx() }.roundToInt()
     val occludedKeyboardPx = if (controller.showKeyboard) {
@@ -641,7 +663,8 @@ fun RemoteWorkspaceShell(
         label = "keyboard_viewport_pan_y",
     )
     val showActionBar = !isInAndroidPip && !controller.viewOnly && !controller.toolbarCollapsed &&
-        !controller.showKeyboard && !controller.showKeymapEditor && isConnected && hasFirstVideoFrame
+        !controller.showKeyboard && !imeVisible && occludedKeyboardPx <= 24 &&
+        !controller.showKeymapEditor && isConnected && hasFirstVideoFrame
     val stageEndPad = if (controller.isLandscape && showActionBar) {
         with(shellDensity) { landscapeRailWidthPx.toDp() }
     } else {
@@ -693,34 +716,7 @@ fun RemoteWorkspaceShell(
                 middleButtonHeld = middleButtonHeld,
                 onReconnect = { onToggleRelayReconnect(controller.forceRelayBoost) },
                 onExit = onExit,
-                keymapStore = keymapStore,
             )
-
-            if (!isInAndroidPip &&
-                !controller.viewOnly &&
-                isConnected &&
-                hasFirstVideoFrame &&
-                controller.inputMode == ControlInputMode.MOUSE_POINTER &&
-                controller.showMouseButtons &&
-                !controller.showDrawer &&
-                !controller.showKeyboard &&
-                !controller.showKeymapEditor
-            ) {
-                FloatingMouseOrbsBar(
-                    controller = controller,
-                    isLandscape = controller.isLandscape,
-                    onButton = { btn, pressed ->
-                        if (btn == 3) middleButtonHeld = pressed
-                        if (!controller.viewOnly) {
-                            if (pressed) controller.nativeClient.sendMouseAbs(cursorX, cursorY)
-                            controller.nativeClient.sendMouseButton(btn, pressed)
-                        }
-                    },
-                    onScroll = { dy ->
-                        if (!controller.viewOnly) controller.nativeClient.sendMouseWheel(0, dy)
-                    },
-                )
-            }
 
             // Screen Annotation Drawing Overlay (Watch-Only & Controller modes)
             var annStrokeSeq by remember { mutableStateOf(1L) }
@@ -905,10 +901,12 @@ fun RemoteWorkspaceShell(
             if (!isInAndroidPip && (controller.toolbarCollapsed || controller.showKeyboard || controller.viewOnly) && !controller.showDrawer && !controller.showKeymapEditor && isConnected && hasFirstVideoFrame) {
                 FloatingControlOrb(
                     isLandscape = controller.isLandscape,
-                    avoidKeyboardBottom = controller.showKeyboard,
+                    avoidKeyboardBottom = controller.showKeyboard || imeVisible,
                     onExpandToolbar = {
-                        if (controller.showKeyboard) {
+                        if (controller.showKeyboard || imeVisible) {
+                            dismissSoftKeyboard()
                             controller.showKeyboard = false
+                            keyboardPanelHeightPx = 0
                             controller.toolbarCollapsed = false
                         } else if (controller.viewOnly) {
                             controller.showDrawer = true
@@ -922,7 +920,6 @@ fun RemoteWorkspaceShell(
                         }
                         bumpUiActivity()
                     },
-                    onQuickExit = onExit,
                 )
             }
 
@@ -1127,12 +1124,65 @@ fun RemoteWorkspaceShell(
                 TriModalKeyboardPanel(
                     controller = controller,
                     onClose = {
+                        dismissSoftKeyboard()
                         controller.showKeyboard = false
                         keyboardPanelHeightPx = 0
                         bumpUiActivity()
                     },
                 )
             }
+        }
+
+        // Zero-Drift Full Unpadded Stage Coordinate Frame for Floating Mouse Orbs & Keymap Runtime Overlay
+        // (Exact same full-screen coordinate frame as KeymapEditorScreen — NEVER drifts when toolbars hide/show!)
+        if (!isInAndroidPip &&
+            !controller.viewOnly &&
+            isConnected &&
+            hasFirstVideoFrame &&
+            controller.inputMode == ControlInputMode.MOUSE_POINTER &&
+            controller.showMouseButtons &&
+            !controller.showDrawer &&
+            !controller.showKeyboard &&
+            !imeVisible &&
+            occludedKeyboardPx <= 24 &&
+            !controller.showKeymapEditor
+        ) {
+            FloatingMouseOrbsBar(
+                controller = controller,
+                isLandscape = controller.isLandscape,
+                onButton = { btn, pressed ->
+                    if (btn == 3) middleButtonHeld = pressed
+                    if (!controller.viewOnly) {
+                        if (pressed) controller.nativeClient.sendMouseAbs(cursorX, cursorY)
+                        controller.nativeClient.sendMouseButton(btn, pressed)
+                    }
+                },
+                onScroll = { dy ->
+                    if (!controller.viewOnly) controller.nativeClient.sendMouseWheel(0, dy)
+                },
+            )
+        }
+
+        if (!controller.viewOnly &&
+            !controller.isPipMode &&
+            !isInAndroidPip &&
+            controller.keymapEnabled &&
+            !controller.showDrawer &&
+            !controller.showKeyboard &&
+            !imeVisible &&
+            occludedKeyboardPx <= 24 &&
+            !controller.showKeymapEditor &&
+            isConnected &&
+            hasFirstVideoFrame
+        ) {
+            KeymapRuntimeOverlay(
+                controller = controller,
+                profile = keymapStore.activeProfile,
+                onOpenKeyboard = {
+                    controller.showDrawer = false
+                    controller.showKeyboard = true
+                },
+            )
         }
 
         androidx.compose.animation.AnimatedVisibility(
@@ -1164,18 +1214,20 @@ fun RemoteWorkspaceShell(
                 },
                 onToggleKeyboard = {
                     controller.showDrawer = false
-                    controller.showKeyboard = !controller.showKeyboard
+                    if (controller.showKeyboard) {
+                        dismissSoftKeyboard()
+                        controller.showKeyboard = false
+                        keyboardPanelHeightPx = 0
+                    } else {
+                        controller.showKeyboard = true
+                    }
                     bumpUiActivity()
                 },
                 onToggleDrawer = {
+                    dismissSoftKeyboard()
                     controller.showKeyboard = false
                     controller.showDrawer = !controller.showDrawer
                     bumpUiActivity()
-                },
-                onCollapse = {
-                    controller.showDrawer = false
-                    controller.showKeyboard = false
-                    controller.toolbarCollapsed = true
                 },
             )
         }
@@ -1199,13 +1251,20 @@ fun RemoteWorkspaceShell(
                 keyboardOpen = controller.showKeyboard,
                 onExit = onExit,
                 onToggleDrawer = {
+                    dismissSoftKeyboard()
                     controller.showKeyboard = false
                     controller.showDrawer = !controller.showDrawer
                     bumpUiActivity()
                 },
                 onToggleKeyboard = {
                     controller.showDrawer = false
-                    controller.showKeyboard = !controller.showKeyboard
+                    if (controller.showKeyboard) {
+                        dismissSoftKeyboard()
+                        controller.showKeyboard = false
+                        keyboardPanelHeightPx = 0
+                    } else {
+                        controller.showKeyboard = true
+                    }
                     bumpUiActivity()
                 },
                 onShowDesktop = {
@@ -1215,11 +1274,6 @@ fun RemoteWorkspaceShell(
                 onExpandWindows = {
                     controller.triggerExpandAllWindows()
                     bumpUiActivity()
-                },
-                onCollapse = {
-                    controller.showDrawer = false
-                    controller.showKeyboard = false
-                    controller.toolbarCollapsed = true
                 },
             )
         }
@@ -1446,7 +1500,6 @@ private fun RemoteVideoTouchStage(
     middleButtonHeld: Boolean = false,
     onReconnect: () -> Unit = {},
     onExit: () -> Unit,
-    keymapStore: KeymapProfileStore,
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -1454,6 +1507,7 @@ private fun RemoteVideoTouchStage(
     val scope = rememberCoroutineScope()
     var localSize by remember { mutableStateOf(IntSize(1, 1)) }
     var activeDragSelect by remember { mutableStateOf(false) }
+    var longPressProgress by remember { mutableFloatStateOf(0f) }
     val showVirtualArrow = !controller.viewOnly && !controller.isPipMode &&
         ((controller.inputMode == ControlInputMode.MOUSE_POINTER) || controller.virtualMouseInTouch)
 
@@ -1525,85 +1579,172 @@ private fun RemoteVideoTouchStage(
         return Offset(pan.x.coerceIn(-maxX, maxX), pan.y.coerceIn(-maxY, maxY))
     }
 
-    // Frame-rate-independent damped linear edge-panning when zoomed in (>1.01x) and actively touching
-    var fingerActiveOnStage by remember { mutableStateOf(false) }
-    var targetPanOffset by remember { mutableStateOf(panOffset) }
+    // Visible fitted video rectangle on screen: [visLeft, visTop, visRight, visBottom]
+    fun computeVisibleVideoScreenBounds(size: IntSize, aspect: Float, z: Float, pan: Offset, kbPanY: Float): FloatArray {
+        val bw = size.width.coerceAtLeast(1).toFloat()
+        val bh = size.height.coerceAtLeast(1).toFloat()
+        val rect = computeFittedVideoRect(size, aspect)
+        val scale = z.coerceAtLeast(1f)
+        val rawLeft = (rect[0] - bw * 0.5f) * scale + bw * 0.5f + pan.x
+        val rawRight = (rect[0] + rect[2] - bw * 0.5f) * scale + bw * 0.5f + pan.x
+        val rawTop = (rect[1] - bh * 0.5f) * scale + bh * 0.5f + pan.y + kbPanY
+        val rawBottom = (rect[1] + rect[3] - bh * 0.5f) * scale + bh * 0.5f + pan.y + kbPanY
+        val visLeft = rawLeft.coerceIn(0f, bw)
+        val visRight = rawRight.coerceIn(visLeft, bw)
+        val visTop = rawTop.coerceIn(0f, bh)
+        val visBottom = rawBottom.coerceIn(visTop, bh)
+        return floatArrayOf(visLeft, visTop, visRight, visBottom)
+    }
 
-    LaunchedEffect(zoomScale > 1.01f && fingerActiveOnStage && !controller.viewOnly) {
-        if (zoomScale <= 1.01f || !fingerActiveOnStage || controller.viewOnly) {
-            targetPanOffset = if (zoomScale <= 1.01f) Offset.Zero else curPan
-            return@LaunchedEffect
-        }
-        targetPanOffset = curPan
-        var prevNanos = 0L
-        while (isActive && fingerActiveOnStage && !controller.viewOnly) {
-            withFrameNanos { frameNanos ->
-                val dt = if (prevNanos == 0L) 0.016f else ((frameNanos - prevNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
-                prevNanos = frameNanos
-                val z = curZoom
-                if (z <= 1.01f || !fingerActiveOnStage || controller.viewOnly) {
-                    targetPanOffset = if (z <= 1.01f) Offset.Zero else curPan
-                    return@withFrameNanos
-                }
-                val bw = localSize.width.coerceAtLeast(1).toFloat()
-                val bh = localSize.height.coerceAtLeast(1).toFloat()
-                val rect = computeFittedVideoRect(localSize, curAspect)
-                val baseX = rect[0] + curCursorX * rect[2]
-                val baseY = rect[1] + curCursorY * rect[3]
-                val sx = (baseX - bw * 0.5f) * z + bw * 0.5f + curPan.x
-                val sy = (baseY - bh * 0.5f) * z + bh * 0.5f + curPan.y + curKeyboardPanY
-                val marginX = (bw * 0.05f).coerceIn(with(density) { 18.dp.toPx() }, with(density) { 36.dp.toPx() })
-                val marginY = (bh * 0.05f).coerceIn(with(density) { 18.dp.toPx() }, with(density) { 36.dp.toPx() })
+    // Strictly clamp normalized desktop cursor into visible video bounds when zoomed so it NEVER escapes into black bars
+    fun clampCursorToVisibleDesktop(nx: Float, ny: Float, z: Float, pan: Offset, kbPanY: Float): Pair<Float, Float> {
+        val cnx = nx.coerceIn(0f, 1f)
+        val cny = ny.coerceIn(0f, 1f)
+        if (z <= 1.01f || localSize.width <= 1 || localSize.height <= 1) return cnx to cny
+        val bw = localSize.width.toFloat()
+        val bh = localSize.height.toFloat()
+        val rect = computeFittedVideoRect(localSize, curAspect)
+        val vis = computeVisibleVideoScreenBounds(localSize, curAspect, z, pan, kbPanY)
+        val minNx = ((((vis[0] - bw * 0.5f - pan.x) / z + bw * 0.5f) - rect[0]) / rect[2]).coerceIn(0f, 1f)
+        val maxNx = ((((vis[2] - bw * 0.5f - pan.x) / z + bw * 0.5f) - rect[0]) / rect[2]).coerceIn(minNx, 1f)
+        val minNy = ((((vis[1] - bh * 0.5f - pan.y - kbPanY) / z + bh * 0.5f) - rect[1]) / rect[3]).coerceIn(0f, 1f)
+        val maxNy = ((((vis[3] - bh * 0.5f - pan.y - kbPanY) / z + bh * 0.5f) - rect[1]) / rect[3]).coerceIn(minNy, 1f)
+        return cnx.coerceIn(minNx, maxNx) to cny.coerceIn(minNy, maxNy)
+    }
 
-                fun edgeVelPx(depthNorm: Float): Float {
-                    val u = depthNorm.coerceIn(0f, 1f)
-                    val eased = u * (0.65f + 0.35f * u)
-                    return with(density) { (180f + (760f - 180f) * eased).dp.toPx() }
-                }
-
-                var vx = 0f
-                var vy = 0f
-                if (sx < marginX) {
-                    vx = edgeVelPx((marginX - sx) / marginX.coerceAtLeast(1f))
-                } else if (sx > bw - marginX) {
-                    vx = -edgeVelPx((sx - (bw - marginX)) / marginX.coerceAtLeast(1f))
-                }
-                if (sy < marginY) {
-                    vy = edgeVelPx((marginY - sy) / marginY.coerceAtLeast(1f))
-                } else if (sy > bh - marginY) {
-                    vy = -edgeVelPx((sy - (bh - marginY)) / marginY.coerceAtLeast(1f))
-                }
-                if (vx == 0f && vy == 0f) {
-                    // Cursor left edge band: stop advancing cleanly so viewport doesn't drift onward
-                    targetPanOffset = curPan
-                    return@withFrameNanos
-                }
-                targetPanOffset = clampPanOffset(
-                    Offset(targetPanOffset.x + vx * dt, targetPanOffset.y + vy * dt),
-                    z,
-                )
-                val alpha = (1f - kotlin.math.exp(-dt * 14f)).coerceIn(0f, 1f)
-                val nextPan = clampPanOffset(
-                    Offset(
-                        curPan.x + (targetPanOffset.x - curPan.x) * alpha,
-                        curPan.y + (targetPanOffset.y - curPan.y) * alpha,
-                    ),
-                    z,
-                )
-                if (hypot(nextPan.x - curPan.x, nextPan.y - curPan.y) > 0.25f) {
-                    onZoomPanChanged(z, nextPan)
+    // Re-clamp panOffset & zoomed cursor immediately whenever stage size, video aspect, or zoom changes
+    LaunchedEffect(localSize, curAspect, zoomScale) {
+        if (localSize.width > 1 && localSize.height > 1) {
+            val clampedPan = clampPanOffset(curPan, zoomScale)
+            if (hypot(clampedPan.x - curPan.x, clampedPan.y - curPan.y) > 0.5f) {
+                onZoomPanChanged(if (zoomScale <= 1.01f) 1f else zoomScale, clampedPan)
+            }
+            if (zoomScale > 1.01f) {
+                val (cnx, cny) = clampCursorToVisibleDesktop(curCursorX, curCursorY, zoomScale, clampedPan, curKeyboardPanY)
+                if (abs(cnx - curCursorX) > 0.0005f || abs(cny - curCursorY) > 0.0005f) {
+                    onCursorMoved(cnx, cny)
                 }
             }
         }
     }
 
+    // Resilient rubber-band elastic velocity physics for zoomed edge-panning (>1.01x)
+    var fingerActiveOnStage by remember { mutableStateOf(false) }
+    var panVelX by remember { mutableFloatStateOf(0f) }
+    var panVelY by remember { mutableFloatStateOf(0f) }
+    var edgeCoastActive by remember { mutableStateOf(false) }
+
+    LaunchedEffect(zoomScale > 1.01f && !controller.viewOnly && (fingerActiveOnStage || edgeCoastActive)) {
+        if (zoomScale <= 1.01f || controller.viewOnly || (!fingerActiveOnStage && !edgeCoastActive)) {
+            panVelX = 0f
+            panVelY = 0f
+            edgeCoastActive = false
+            return@LaunchedEffect
+        }
+        var prevNanos = 0L
+        while (isActive && curZoom > 1.01f && !controller.viewOnly) {
+            withFrameNanos { frameNanos ->
+                val dt = if (prevNanos == 0L) 0.016f else ((frameNanos - prevNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+                prevNanos = frameNanos
+                val z = curZoom
+                if (z <= 1.01f || controller.viewOnly) {
+                    panVelX = 0f
+                    panVelY = 0f
+                    edgeCoastActive = false
+                    return@withFrameNanos
+                }
+                val bw = localSize.width.coerceAtLeast(1).toFloat()
+                val bh = localSize.height.coerceAtLeast(1).toFloat()
+                val rect = computeFittedVideoRect(localSize, curAspect)
+                val vis = computeVisibleVideoScreenBounds(localSize, curAspect, z, curPan, curKeyboardPanY)
+                val baseX = rect[0] + curCursorX * rect[2]
+                val baseY = rect[1] + curCursorY * rect[3]
+                val sx = ((baseX - bw * 0.5f) * z + bw * 0.5f + curPan.x).coerceIn(vis[0], vis[2])
+                val sy = ((baseY - bh * 0.5f) * z + bh * 0.5f + curPan.y + curKeyboardPanY).coerceIn(vis[1], vis[3])
+                val marginX = (bw * 0.08f).coerceIn(with(density) { 28.dp.toPx() }, with(density) { 54.dp.toPx() })
+                val marginY = (bh * 0.08f).coerceIn(with(density) { 28.dp.toPx() }, with(density) { 54.dp.toPx() })
+                val zoomBoost = (0.85f + 0.35f * z).coerceIn(1f, 2.1f)
+
+                fun elasticTargetVelPx(depthNorm: Float): Float {
+                    val u = depthNorm.coerceIn(0f, 1f)
+                    val speedDp = (420f + 1130f * u.pow(0.85f)) * zoomBoost
+                    return with(density) { speedDp.dp.toPx() }
+                }
+
+                var targetVelX = 0f
+                var targetVelY = 0f
+                if (fingerActiveOnStage) {
+                    // Only pan along axes where zoomed video extends past the visible edge
+                    val canPanLeft = vis[0] <= 1f && curPan.x < ((rect[2] * z - bw) * 0.5f - 0.5f)
+                    val canPanRight = vis[2] >= bw - 1f && curPan.x > -((rect[2] * z - bw) * 0.5f - 0.5f)
+                    val canPanTop = vis[1] <= 1f && curPan.y < ((rect[3] * z - bh) * 0.5f - 0.5f)
+                    val canPanBottom = vis[3] >= bh - 1f && curPan.y > -((rect[3] * z - bh) * 0.5f - 0.5f)
+                    if (canPanLeft && sx < vis[0] + marginX) {
+                        targetVelX = elasticTargetVelPx((vis[0] + marginX - sx) / marginX.coerceAtLeast(1f))
+                    } else if (canPanRight && sx > vis[2] - marginX) {
+                        targetVelX = -elasticTargetVelPx((sx - (vis[2] - marginX)) / marginX.coerceAtLeast(1f))
+                    }
+                    if (canPanTop && sy < vis[1] + marginY) {
+                        targetVelY = elasticTargetVelPx((vis[1] + marginY - sy) / marginY.coerceAtLeast(1f))
+                    } else if (canPanBottom && sy > vis[3] - marginY) {
+                        targetVelY = -elasticTargetVelPx((sy - (vis[3] - marginY)) / marginY.coerceAtLeast(1f))
+                    }
+                }
+
+                // Taut rubber-band pull-in when inside edge band; silky elastic coast-to-stop when outside
+                val pullAlpha = (1f - exp(-dt * 16f)).coerceIn(0f, 1f)
+                val coastDecay = exp(-dt * 12f)
+                panVelX = if (targetVelX != 0f) {
+                    panVelX + (targetVelX - panVelX) * pullAlpha
+                } else {
+                    val v = panVelX * coastDecay
+                    if (abs(v) < 8f) 0f else v
+                }
+                panVelY = if (targetVelY != 0f) {
+                    panVelY + (targetVelY - panVelY) * pullAlpha
+                } else {
+                    val v = panVelY * coastDecay
+                    if (abs(v) < 8f) 0f else v
+                }
+
+                val hasVel = (panVelX != 0f || panVelY != 0f)
+                if (!hasVel) {
+                    if (!fingerActiveOnStage) {
+                        edgeCoastActive = false
+                    }
+                    return@withFrameNanos
+                }
+                edgeCoastActive = true
+                val rawNextPan = Offset(curPan.x + panVelX * dt, curPan.y + panVelY * dt)
+                val nextPan = clampPanOffset(rawNextPan, z)
+                val dPanX = nextPan.x - curPan.x
+                val dPanY = nextPan.y - curPan.y
+                if (hypot(dPanX, dPanY) > 0.2f) {
+                    onZoomPanChanged(z, nextPan)
+                    // Keep cursor smoothly synced into the newly revealed desktop area while edge panning
+                    val shiftedNx = (curCursorX - dPanX / (rect[2] * z).coerceAtLeast(1f)).coerceIn(0f, 1f)
+                    val shiftedNy = (curCursorY - dPanY / (rect[3] * z).coerceAtLeast(1f)).coerceIn(0f, 1f)
+                    val (cnx, cny) = clampCursorToVisibleDesktop(shiftedNx, shiftedNy, z, nextPan, curKeyboardPanY)
+                    onCursorMoved(cnx, cny)
+                    controller.nativeClient.sendMouseAbs(cnx, cny)
+                } else {
+                    if (targetVelX == 0f || abs(rawNextPan.x - nextPan.x) > 0.5f) panVelX = 0f
+                    if (targetVelY == 0f || abs(rawNextPan.y - nextPan.y) > 0.5f) panVelY = 0f
+                    if (panVelX == 0f && panVelY == 0f && !fingerActiveOnStage) {
+                        edgeCoastActive = false
+                    }
+                }
+            }
+            if (!fingerActiveOnStage && !edgeCoastActive) break
+        }
+    }
+
     val fitted = computeFittedVideoRect(localSize, videoAspect.coerceIn(0.3f, 4.0f))
-    val vidWDp = with(density) { fitted[2].toDp() }
-    val vidHDp = with(density) { fitted[3].toDp() }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .clipToBounds()
             .onSizeChanged { localSize = it }
             .systemGestureExclusion { coords ->
                 // Android enforces a strict 200dp vertical cap per edge; anchor a 196dp exclusion zone
@@ -1631,7 +1772,7 @@ private fun RemoteVideoTouchStage(
                 controller.fullscreenWindowGuideActive,
             ) {
                 val tapSlopPx = with(density) { 7.dp.toPx() }
-                val longPressSlopPx = with(density) { 10.dp.toPx() }
+                val longPressSlopPx = with(density) { 12.dp.toPx() }
                 val twoFingerTapSlopPx = with(density) { 10.dp.toPx() }
                 val twoFingerScrollDeadzonePx = with(density) { 12.dp.toPx() }
                 val scrollStepPx = with(density) { 9.5.dp.toPx() }
@@ -1701,11 +1842,31 @@ private fun RemoteVideoTouchStage(
                     }
 
                     // Single-finger stationary long-press holds Left Mouse Button for drag/select
-                    // in both Virtual Mouse & Touch modes with strict 520ms / 10dp anti-misfire gating.
+                    // with an animated radial press ring from 180ms -> 460ms (12dp tolerance).
                     var longPressJob: Job? = null
+                    longPressProgress = 0f
                     if (!controller.viewOnly && !isTabletDirectTouch) {
                         longPressJob = scope.launch {
-                            delay(520L)
+                            delay(180L)
+                            val holdStart = System.currentTimeMillis()
+                            val rampDur = 280L // 180ms + 280ms = 460ms total
+                            while (true) {
+                                if (
+                                    multiTouch ||
+                                    dragButtonHeld ||
+                                    controller.viewOnly ||
+                                    activePointerCount != 1 ||
+                                    maxDispFromDownPx >= longPressSlopPx ||
+                                    movedTotalPx >= longPressSlopPx
+                                ) {
+                                    longPressProgress = 0f
+                                    return@launch
+                                }
+                                val elapsed = System.currentTimeMillis() - holdStart
+                                longPressProgress = (elapsed.toFloat() / rampDur.toFloat()).coerceIn(0f, 1f)
+                                if (elapsed >= rampDur) break
+                                delay(16L)
+                            }
                             if (
                                 !multiTouch &&
                                 !dragButtonHeld &&
@@ -1714,12 +1875,15 @@ private fun RemoteVideoTouchStage(
                                 maxDispFromDownPx < longPressSlopPx &&
                                 movedTotalPx < longPressSlopPx
                             ) {
+                                longPressProgress = 0f
                                 longPressFired = true
                                 dragButtonHeld = true
                                 activeDragSelect = true
                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                 controller.nativeClient.sendMouseAbs(liveCursorX, liveCursorY)
                                 controller.nativeClient.sendMouseButton(1, true)
+                            } else {
+                                longPressProgress = 0f
                             }
                         }
                     }
@@ -1750,7 +1914,11 @@ private fun RemoteVideoTouchStage(
                                 }
                                 multiTouch = true
                                 fingerActiveOnStage = false
+                                panVelX = 0f
+                                panVelY = 0f
+                                edgeCoastActive = false
                                 longPressJob?.cancel()
+                                longPressProgress = 0f
                                 if (dragButtonHeld) {
                                     dragButtonHeld = false
                                     activeDragSelect = false
@@ -1787,12 +1955,26 @@ private fun RemoteVideoTouchStage(
                                         )
                                         clampPanOffset(focused, clampedZ)
                                     }
-                                    targetPanOffset = nextPan
+                                    panVelX = 0f
+                                    panVelY = 0f
+                                    edgeCoastActive = false
                                     onZoomPanChanged(clampedZ, nextPan)
+                                    if (clampedZ > 1.01f) {
+                                        val (cnx, cny) = clampCursorToVisibleDesktop(curCursorX, curCursorY, clampedZ, nextPan, curKeyboardPanY)
+                                        liveCursorX = cnx
+                                        liveCursorY = cny
+                                        onCursorMoved(cnx, cny)
+                                    }
                                 } else if (controller.pinchZoomEnabled && curZoom > 1.02f && twoFingerMode == 2) {
                                     val nextPan = clampPanOffset(curPan + panChange, curZoom)
-                                    targetPanOffset = nextPan
+                                    panVelX = 0f
+                                    panVelY = 0f
+                                    edgeCoastActive = false
                                     onZoomPanChanged(curZoom, nextPan)
+                                    val (cnx, cny) = clampCursorToVisibleDesktop(curCursorX, curCursorY, curZoom, nextPan, curKeyboardPanY)
+                                    liveCursorX = cnx
+                                    liveCursorY = cny
+                                    onCursorMoved(cnx, cny)
                                 } else if (!controller.viewOnly && twoFingerMode == 2) {
                                     twoFingerScrollUnlocked = true
                                     val nowMs = System.currentTimeMillis()
@@ -1838,6 +2020,7 @@ private fun RemoteVideoTouchStage(
                                 maxDispFromDownPx = maxOf(maxDispFromDownPx, (cur - downPos).getDistance())
                                 if (maxDispFromDownPx >= longPressSlopPx) {
                                     longPressJob?.cancel()
+                                    longPressProgress = 0f
                                 }
                                 // Stationary sub-pixel tremor deadzone prevents pointer drift while aiming or lifting off
                                 if (movedTotalPx < tremorGuardSpanPx && maxDispFromDownPx < tremorGuardSpanPx && stepPx < tremorDeadzonePx) {
@@ -1851,6 +2034,7 @@ private fun RemoteVideoTouchStage(
                                 prevPos = cur
                                 if (maxDispFromDownPx >= longPressSlopPx || movedTotalPx >= longPressSlopPx) {
                                     longPressJob?.cancel()
+                                    longPressProgress = 0f
                                 }
 
                                 if (controller.inputMode == ControlInputMode.MOUSE_POINTER) {
@@ -1881,8 +2065,16 @@ private fun RemoteVideoTouchStage(
                                     val sqrtAspect = kotlin.math.sqrt(curAspect)
                                     val relDx = (dx / (refSpan * sqrtAspect)) * 1.12f
                                     val relDy = dy / (refSpan / sqrtAspect)
-                                    val nx = (liveCursorX + relDx * gain).coerceIn(0f, 1f)
-                                    val ny = (liveCursorY + relDy * gain).coerceIn(0f, 1f)
+                                    // Sync from live curCursorX/Y in case elastic edge-panning shifted it
+                                    val baseCx = if (curZoom > 1.01f) curCursorX else liveCursorX
+                                    val baseCy = if (curZoom > 1.01f) curCursorY else liveCursorY
+                                    val (nx, ny) = clampCursorToVisibleDesktop(
+                                        (baseCx + relDx * gain).coerceIn(0f, 1f),
+                                        (baseCy + relDy * gain).coerceIn(0f, 1f),
+                                        curZoom,
+                                        curPan,
+                                        curKeyboardPanY,
+                                    )
                                     liveCursorX = nx
                                     liveCursorY = ny
                                     onCursorMoved(nx, ny)
@@ -1895,7 +2087,8 @@ private fun RemoteVideoTouchStage(
                                         controller.nativeClient.sendMouseAbs(tapAnchorX, tapAnchorY)
                                         controller.nativeClient.sendMouseButton(1, true)
                                     }
-                                    val (nx, ny) = mapTouchToDesktop(cur)
+                                    val (rawNx, rawNy) = mapTouchToDesktop(cur)
+                                    val (nx, ny) = clampCursorToVisibleDesktop(rawNx, rawNy, curZoom, curPan, curKeyboardPanY)
                                     liveCursorX = nx
                                     liveCursorY = ny
                                     onCursorMoved(nx, ny)
@@ -2003,6 +2196,7 @@ private fun RemoteVideoTouchStage(
                         controller.canvasExtraTouchActive.value = false
                         fingerActiveOnStage = false
                         longPressJob?.cancel()
+                        longPressProgress = 0f
                         activeDragSelect = false
                         if (dragButtonHeld) {
                             controller.nativeClient.sendMouseButton(1, false)
@@ -2022,6 +2216,7 @@ private fun RemoteVideoTouchStage(
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
+                .clipToBounds()
                 .graphicsLayer {
                     scaleX = zoomScale
                     scaleY = zoomScale
@@ -2108,14 +2303,18 @@ private fun RemoteVideoTouchStage(
             )
         }
 
-        // Pixel-accurate Windows 11 scale dynamic virtual cursor (exact hotspot alignment per shapeId)
+        // Pixel-accurate Windows 11 scale dynamic virtual cursor (exact hotspot alignment per shapeId,
+        // strictly clamped to visible fitted video bounds when zoomed so it NEVER escapes into black bars!)
         if (showVirtualArrow && isConnected && hasFirstVideoFrame) {
             val bw = localSize.width.coerceAtLeast(1).toFloat()
             val bh = localSize.height.coerceAtLeast(1).toFloat()
+            val visBounds = computeVisibleVideoScreenBounds(localSize, curAspect, zoomScale, panOffset, keyboardPanY)
             val baseX = fitted[0] + cursorX * fitted[2]
             val baseY = fitted[1] + cursorY * fitted[3]
-            val screenX = (baseX - bw * 0.5f) * zoomScale + bw * 0.5f + panOffset.x
-            val screenY = (baseY - bh * 0.5f) * zoomScale + bh * 0.5f + panOffset.y + keyboardPanY
+            val rawScreenX = (baseX - bw * 0.5f) * zoomScale + bw * 0.5f + panOffset.x
+            val rawScreenY = (baseY - bh * 0.5f) * zoomScale + bh * 0.5f + panOffset.y + keyboardPanY
+            val screenX = rawScreenX.coerceIn(visBounds[0], visBounds[2])
+            val screenY = rawScreenY.coerceIn(visBounds[1], visBounds[3])
             val shapeId = if (middleButtonHeld) 12 else controller.cursorShapeId
             val cursorDp = if (shapeId == 11) 21.dp else 17.dp
             val cursorSizePx = with(density) { cursorDp.toPx() }
@@ -2126,6 +2325,39 @@ private fun RemoteVideoTouchStage(
             }
             val drawOffX = screenX - hotspotX
             val drawOffY = screenY - hotspotY
+
+            // Subtle animated radial press ring around virtual cursor while holding still past 180ms toward 460ms drag lock
+            if (longPressProgress > 0.01f) {
+                val ringSizeDp = 34.dp
+                val ringHalfPx = with(density) { ringSizeDp.toPx() * 0.5f }
+                Canvas(
+                    modifier = Modifier
+                        .offset { IntOffset((screenX - ringHalfPx).roundToInt(), (screenY - ringHalfPx).roundToInt()) }
+                        .size(ringSizeDp)
+                        .clipToBounds(),
+                ) {
+                    val strokeW = 2.4.dp.toPx()
+                    val r = (size.minDimension - strokeW) * 0.5f
+                    val topLeft = Offset(strokeW * 0.5f, strokeW * 0.5f)
+                    val arcSize = androidx.compose.ui.geometry.Size(r * 2f, r * 2f)
+                    drawCircle(
+                        color = Color(0x38FFFFFF),
+                        radius = r,
+                        center = Offset(size.width * 0.5f, size.height * 0.5f),
+                        style = Stroke(width = strokeW),
+                    )
+                    drawArc(
+                        color = Color(0xE60A84FF),
+                        startAngle = -90f,
+                        sweepAngle = 360f * longPressProgress,
+                        useCenter = false,
+                        topLeft = topLeft,
+                        size = arcSize,
+                        style = Stroke(width = strokeW, cap = StrokeCap.Round),
+                    )
+                }
+            }
+
             val busySpin = if (shapeId == 3 || shapeId == 11) {
                 val inf = rememberInfiniteTransition(label = "cursor_busy_spin")
                 inf.animateFloat(
@@ -2144,7 +2376,8 @@ private fun RemoteVideoTouchStage(
             Canvas(
                 modifier = Modifier
                     .offset { IntOffset(drawOffX.roundToInt(), drawOffY.roundToInt()) }
-                    .size(cursorDp),
+                    .size(cursorDp)
+                    .clipToBounds(),
             ) {
                 val w = size.width
                 val h = size.height
@@ -2289,46 +2522,54 @@ private fun RemoteVideoTouchStage(
             }
         }
 
-        // Virtual Keymap Runtime Overlay (completely hidden & disabled in Watch-Only Mode & PiP Mode — Req 13 & 14)
-        if (!controller.viewOnly && !controller.isPipMode && controller.keymapEnabled && !controller.showKeymapEditor && isConnected && hasFirstVideoFrame) {
-            KeymapRuntimeOverlay(
-                controller = controller,
-                profile = keymapStore.activeProfile,
-                onOpenKeyboard = {
-                    controller.showDrawer = false
-                    controller.showKeyboard = true
-                },
-            )
+        // Top-left Compact Expandable Network HUD (hidden in PiP & before first frame)
+        if (!controller.isPipMode && isConnected && hasFirstVideoFrame && controller.showDesktopNetworkHud) {
+            Box(modifier = Modifier.align(Alignment.TopStart)) {
+                RemoteNetworkHudOverlay(controller = controller)
+            }
         }
 
-        // Top-left Compact Expandable Network HUD + Zoom Reset Pill (hidden in PiP & before first frame)
-        if (!controller.isPipMode && isConnected && hasFirstVideoFrame) {
-            Row(
-                modifier = Modifier.align(Alignment.TopStart),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+        // Non-Obstructive Ultra-Compact Zoom Reset Pill tucked in top-end safe corner (auto-dims after 2s idle)
+        if (!controller.isPipMode && isConnected && hasFirstVideoFrame && zoomScale > 1.01f) {
+            var zoomPillDimmed by remember { mutableStateOf(false) }
+            LaunchedEffect(zoomScale, panOffset) {
+                zoomPillDimmed = false
+                delay(2000L)
+                zoomPillDimmed = true
+            }
+            val zoomPillAlpha by animateFloatAsState(
+                targetValue = if (zoomPillDimmed) 0.38f else 0.92f,
+                animationSpec = tween(260),
+                label = "zoom_reset_pill_alpha",
+            )
+            val topPad = if (controller.viewOnly || controller.annotateMode) 46.dp else 8.dp
+            Surface(
+                onClick = {
+                    panVelX = 0f
+                    panVelY = 0f
+                    edgeCoastActive = false
+                    onZoomPanChanged(1f, Offset.Zero)
+                },
+                shape = CircleShape,
+                color = Color(0x7A14161A),
+                border = BorderStroke(0.7.dp, Color(0x28FFFFFF)),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = topPad, end = 10.dp)
+                    .height(28.dp)
+                    .graphicsLayer { alpha = zoomPillAlpha },
             ) {
-                if (controller.showDesktopNetworkHud) {
-                    RemoteNetworkHudOverlay(controller = controller)
-                }
-                if (zoomScale > 1.03f) {
-                    Surface(
-                        onClick = {
-                            targetPanOffset = Offset.Zero
-                            onZoomPanChanged(1f, Offset.Zero)
-                        },
-                        shape = CircleShape,
-                        color = Color(0xB8007AFF),
-                        modifier = Modifier.padding(top = 6.dp),
-                    ) {
-                        Text(
-                            text = String.format("%.1fx 复位", zoomScale),
-                            color = Color.White,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        )
-                    }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.padding(horizontal = 10.dp),
+                ) {
+                    Text(
+                        text = String.format("%.1fx ↺", zoomScale),
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
                 }
             }
         }

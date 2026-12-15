@@ -182,10 +182,18 @@ final class RemoteSessionStore: ObservableObject {
     @Published var customBitrateMode: Bool
     @Published var qualityPreset: IOSQualityPreset
     @Published var customBitrateKbps: Double
-    @Published var trueColor444: Bool
     @Published var forceRelayBoost = false
     @Published var allowPureRelay = true
     @Published var annotateMode = false
+    private(set) var activeTargetDeviceId: String = ""
+
+    private struct PerDeviceQualityMemory: Codable {
+        let qualityPreset: Int
+        let targetFps: Int
+        let customBitrateMode: Bool
+        let customBitrateKbps: Double
+        let selectedScalePct: Int
+    }
 
     // Screen
     @Published var selectedResolution = "FOLLOW_HOST"
@@ -243,7 +251,6 @@ final class RemoteSessionStore: ObservableObject {
         qualityPreset = IOSQualityPreset(rawValue: defaults.integer(forKey: "qlink.quality.preset")) ?? .auto
         let savedBr = defaults.double(forKey: "qlink.custom.br.kbps")
         customBitrateKbps = savedBr >= 1000 ? savedBr : 8000
-        trueColor444 = defaults.bool(forKey: "qlink.truecolor")
         defaults.removeObject(forKey: "qlink.quality.intent")
         quickSwitchScreenInTopBar = defaults.bool(forKey: "qlink.screen.quick")
         adaptiveNotchAvoidance = defaults.object(forKey: "qlink.screen.notch") as? Bool ?? true
@@ -295,12 +302,46 @@ final class RemoteSessionStore: ObservableObject {
         targetFps = savedFps > 0 ? savedFps : 60
         customBitrateMode = defaults.bool(forKey: "qlink.custom.br.mode")
         qualityPreset = IOSQualityPreset(rawValue: defaults.integer(forKey: "qlink.quality.preset")) ?? .auto
-        trueColor444 = defaults.bool(forKey: "qlink.truecolor")
+        let savedBr = defaults.double(forKey: "qlink.custom.br.kbps")
+        customBitrateKbps = savedBr >= 1000 ? savedBr : 8000
+        let savedScale = defaults.integer(forKey: "qlink.screen.scale")
+        selectedScalePct = savedScale > 0 ? savedScale : 100
         clipboardSyncEnabled = defaults.object(forKey: "qlink.sec.clip") as? Bool ?? true
         showDesktopNetworkHud = defaults.object(forKey: "qlink.hud.show") as? Bool ?? true
         showMouseButtons = defaults.object(forKey: "qlink.mouse.btns") as? Bool ?? true
         let mop = defaults.object(forKey: "qlink.mouse.opacity") as? Double ?? 0.78
         mouseButtonsOpacity = min(1.0, max(0.15, mop))
+    }
+
+    /// Loads silently remembered quality settings for a specific target device (falls back to global defaults).
+    func loadQualityMemory(for deviceId: String) {
+        let cleanId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        activeTargetDeviceId = cleanId
+        syncPrefsFromDefaults()
+        guard !cleanId.isEmpty,
+              let data = defaults.data(forKey: "qlink.devqual.\(cleanId)"),
+              let mem = try? JSONDecoder().decode(PerDeviceQualityMemory.self, from: data) else {
+            return
+        }
+        qualityPreset = IOSQualityPreset(rawValue: mem.qualityPreset) ?? .auto
+        targetFps = mem.targetFps > 0 ? mem.targetFps : 60
+        customBitrateMode = mem.customBitrateMode
+        customBitrateKbps = mem.customBitrateKbps >= 1000 ? mem.customBitrateKbps : 8000
+        selectedScalePct = min(100, max(50, mem.selectedScalePct))
+    }
+
+    func saveQualityMemoryForActiveDevice() {
+        guard !activeTargetDeviceId.isEmpty else { return }
+        let mem = PerDeviceQualityMemory(
+            qualityPreset: qualityPreset.rawValue,
+            targetFps: targetFps,
+            customBitrateMode: customBitrateMode,
+            customBitrateKbps: customBitrateKbps,
+            selectedScalePct: selectedScalePct
+        )
+        if let data = try? JSONEncoder().encode(mem) {
+            defaults.set(data, forKey: "qlink.devqual.\(activeTargetDeviceId)")
+        }
     }
 
     var effectiveBitrateKbps: Int {
@@ -365,7 +406,6 @@ final class RemoteSessionStore: ObservableObject {
         defaults.set(customBitrateMode, forKey: "qlink.custom.br.mode")
         defaults.set(qualityPreset.rawValue, forKey: "qlink.quality.preset")
         defaults.set(customBitrateKbps, forKey: "qlink.custom.br.kbps")
-        defaults.set(trueColor444, forKey: "qlink.truecolor")
         defaults.set(quickSwitchScreenInTopBar, forKey: "qlink.screen.quick")
         defaults.set(adaptiveNotchAvoidance, forKey: "qlink.screen.notch")
         defaults.set(micQuickBarVisible, forKey: "qlink.mic.bar")
@@ -397,16 +437,10 @@ final class RemoteSessionStore: ObservableObject {
     func pushQuality(to bridge: QlinkBridge) {
         let isAuto = !customBitrateMode && qualityPreset.isAuto
         let br = max(2000, min(60_000, effectiveBitrateKbps))
-        // Selecting HD / UHD / Original / 4K restores full 100% encode scale so a prior 50%/75%
-        // encode scale never silently traps high-clarity presets at sub-native resolution.
-        if !customBitrateMode && qualityPreset.rawValue >= IOSQualityPreset.hd.rawValue && selectedScalePct < 100 {
-            selectedScalePct = 100
-        }
         persist()
-        // Smooth preset drops host render scale to 75% (Host enforces >=720p readability floor);
-        // HD/UHD/Original/4K keep 100% scale and unlock native 2K/4K per hardware decode capability.
-        let presetScale = (!customBitrateMode && qualityPreset == .smooth) ? min(selectedScalePct, 75) : selectedScalePct
-        let hostScale = min(100, max(50, presetScale))
+        saveQualityMemoryForActiveDevice()
+        // Respect user's explicit selectedScalePct without silently clamping `.smooth` to 75%.
+        let hostScale = min(100, max(50, selectedScalePct))
         // iOS VideoToolbox HW decoder is 4:2:0 only; never advertise a misleading 4:4:4 request.
         let want444 = false
         // Immediately align iOS ProMotion display-link target tier with the newly chosen FPS.

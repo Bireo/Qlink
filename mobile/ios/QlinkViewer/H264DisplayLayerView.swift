@@ -736,6 +736,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
             uiView.resetZoom(animated: true)
         } else {
             uiView.applyExternalPanIfNeeded(panOffset)
+            uiView.reclampPanIfNeeded()
         }
         uiView.setKeyboardPanY(keyboardPanY)
     }
@@ -754,6 +755,8 @@ struct H264DisplayLayerView: UIViewRepresentable {
         private var scale: CGFloat = 1.0
         private var panOffset: CGPoint = .zero
         private var keyboardPanY: CGFloat = 0
+        private var lastLayoutBounds: CGSize = .zero
+        private var lastLayoutAspect: CGFloat = 0
         private var pinchStartScale: CGFloat = 1.0
         private var pinchStartPan: CGPoint = .zero
         private var pinchAnchor: CGPoint = .zero
@@ -855,7 +858,36 @@ struct H264DisplayLayerView: UIViewRepresentable {
 
         override func layoutSubviews() {
             super.layoutSubviews()
+            if bounds.width > 0 && bounds.height > 0 {
+                lastLayoutBounds = bounds.size
+                lastLayoutAspect = controller.videoAspect
+                if scale > 1.01 {
+                    let prev = panOffset
+                    clampPan()
+                    if hypot(prev.x - panOffset.x, prev.y - panOffset.y) > 0.25 {
+                        onViewportChanged?(scale, panOffset)
+                    }
+                }
+            }
             ensureDisplayLayerAttached()
+        }
+
+        func reclampPanIfNeeded() {
+            guard bounds.width > 0 && bounds.height > 0 else { return }
+            let aspect = controller.videoAspect
+            let boundsChanged = abs(bounds.width - lastLayoutBounds.width) > 0.5 || abs(bounds.height - lastLayoutBounds.height) > 0.5
+            let aspectChanged = abs(aspect - lastLayoutAspect) > 0.002
+            guard boundsChanged || aspectChanged else { return }
+            lastLayoutBounds = bounds.size
+            lastLayoutAspect = aspect
+            if scale > 1.01 {
+                let prev = panOffset
+                clampPan()
+                applyTransform(animated: false)
+                if hypot(prev.x - panOffset.x, prev.y - panOffset.y) > 0.25 {
+                    onViewportChanged?(scale, panOffset)
+                }
+            }
         }
 
         func resetZoom(animated: Bool) {

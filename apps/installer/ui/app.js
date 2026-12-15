@@ -3,6 +3,7 @@
   const { listen } = window.__TAURI__.event;
 
   const host = document.getElementById("app");
+  const brandIcon = document.getElementById("brand-icon");
   const btnClose = document.getElementById("btn-close");
   const versionBadge = document.getElementById("version-badge");
   const headerSubtitle = document.getElementById("header-subtitle");
@@ -161,6 +162,7 @@
         progressError.classList.remove("hidden");
         btnProgressPrimary.textContent = "重试更新";
         btnProgressSecondary.textContent = "关闭";
+        btnProgressSecondary.classList.remove("hidden");
         btnProgressPrimary.onclick = () => void beginInstall();
         btnProgressSecondary.onclick = () => void invoke("close_setup");
         progressActions.classList.remove("hidden");
@@ -194,6 +196,7 @@
       progressError.classList.remove("hidden");
       btnProgressPrimary.textContent = "重试卸载";
       btnProgressSecondary.textContent = "关闭";
+      btnProgressSecondary.classList.remove("hidden");
       btnProgressPrimary.onclick = () => void beginUninstall();
       btnProgressSecondary.onclick = () => void invoke("close_setup");
       progressActions.classList.remove("hidden");
@@ -244,94 +247,129 @@
     void invoke("close_setup");
   });
 
-  async function bootstrap() {
-    initData = await invoke("get_setup_init");
-
-    const isDark = initData.theme === "dark";
-    host.classList.toggle("is-dark", isDark);
-    host.classList.toggle("is-light", !isDark);
-    versionBadge.textContent = `v${initData.version}`;
-
-    inputInstallDir.value = initData.default_install_dir;
-    chkDesktop.checked = Boolean(initData.desktop_shortcut);
-    chkAutostart.checked = Boolean(initData.autostart);
-    chkLaunch.checked = Boolean(initData.launch_after);
-    chkKeepData.checked = Boolean(initData.keep_data);
-
-    updateDirProbeUI({
-      path: initData.default_install_dir,
-      free_bytes: initData.free_bytes,
-      requires_elevation: initData.requires_elevation,
-      valid: true,
-      error: null,
+  function revealSetupWindow() {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        void invoke("show_setup_window").catch(() => {});
+      });
     });
+  }
 
-    await listen("setup-progress", (ev) => {
-      const p = ev.payload;
-      if (!p) return;
-      if (p.error) {
-        busy = false;
-        btnClose.classList.remove("hidden");
-        setProgress(p.progress || 12, p.status || "操作未能完成", true, false);
-        progressMetaRow.classList.add("hidden");
-        progressError.textContent = p.error;
-        progressError.classList.remove("hidden");
-        btnProgressPrimary.textContent =
-          initData.mode === "uninstall" ? "重试卸载" : "重试";
-        btnProgressSecondary.textContent = "关闭";
-        btnProgressPrimary.onclick = () =>
-          initData.mode === "uninstall" ? void beginUninstall() : void beginInstall();
-        btnProgressSecondary.onclick = () => void invoke("close_setup");
-        progressActions.classList.remove("hidden");
+  async function bootstrap() {
+    try {
+      initData = await invoke("get_setup_init");
+
+      const isDark = initData.theme === "dark";
+      host.classList.toggle("is-dark", isDark);
+      host.classList.toggle("is-light", !isDark);
+      if (brandIcon) {
+        brandIcon.src = isDark ? "./qlink-logo-dark.png" : "./qlink-logo-light.png";
+      }
+      versionBadge.textContent = initData.version ? `v${initData.version}` : "";
+
+      inputInstallDir.value = initData.default_install_dir;
+      chkDesktop.checked = Boolean(initData.desktop_shortcut);
+      chkAutostart.checked = Boolean(initData.autostart);
+      chkLaunch.checked = Boolean(initData.launch_after);
+      chkKeepData.checked = Boolean(initData.keep_data);
+
+      updateDirProbeUI({
+        path: initData.default_install_dir,
+        free_bytes: initData.free_bytes,
+        requires_elevation: initData.requires_elevation,
+        valid: true,
+        error: null,
+      });
+
+      await listen("setup-progress", (ev) => {
+        const p = ev.payload;
+        if (!p) return;
+        if (p.error) {
+          busy = false;
+          btnClose.classList.remove("hidden");
+          setProgress(p.progress || 12, p.status || "操作未能完成", true, false);
+          progressMetaRow.classList.add("hidden");
+          progressError.textContent = p.error;
+          progressError.classList.remove("hidden");
+          btnProgressPrimary.textContent =
+            initData.mode === "uninstall" ? "重试卸载" : "重试";
+          btnProgressSecondary.textContent = "关闭";
+          btnProgressSecondary.classList.remove("hidden");
+          btnProgressPrimary.onclick = () =>
+            initData.mode === "uninstall" ? void beginUninstall() : void beginInstall();
+          btnProgressSecondary.onclick = () => void invoke("close_setup");
+          progressActions.classList.remove("hidden");
+          return;
+        }
+
+        setProgress(p.progress, p.status, false, Boolean(p.done));
+
+        if (p.done && !p.auto_launching) {
+          busy = false;
+          btnClose.classList.remove("hidden");
+          progressMetaRow.classList.add("hidden");
+          if (initData.mode === "uninstall") {
+            btnProgressPrimary.textContent = "完成";
+            btnProgressPrimary.onclick = () => void invoke("close_setup");
+            btnProgressSecondary.classList.add("hidden");
+            progressActions.classList.remove("hidden");
+          } else {
+            btnProgressPrimary.textContent = "打开 Qlink";
+            btnProgressPrimary.onclick = () => {
+              void invoke("launch_qlink_and_exit").catch((err) => {
+                progressError.textContent = `启动 Qlink 失败：${String(err)}`;
+                progressError.classList.remove("hidden");
+              });
+            };
+            btnProgressSecondary.textContent = "完成";
+            btnProgressSecondary.classList.remove("hidden");
+            btnProgressSecondary.onclick = () => void invoke("close_setup");
+            progressActions.classList.remove("hidden");
+          }
+        }
+      });
+
+      if (initData.mode === "uninstall") {
+        if (initData.auto_start) {
+          void beginUninstall();
+        } else {
+          headerSubtitle.textContent = "确认从当前电脑卸载 Qlink？";
+          showOnly(viewUninstall);
+        }
         return;
       }
 
-      setProgress(p.progress, p.status, false, Boolean(p.done));
-
-      if (p.done && !p.auto_launching) {
-        busy = false;
-        btnClose.classList.remove("hidden");
-        progressMetaRow.classList.add("hidden");
-        if (initData.mode === "uninstall") {
-          btnProgressPrimary.textContent = "完成";
-          btnProgressPrimary.onclick = () => void invoke("close_setup");
-          btnProgressSecondary.classList.add("hidden");
-          progressActions.classList.remove("hidden");
-        } else {
-          btnProgressPrimary.textContent = "打开 Qlink";
-          btnProgressPrimary.onclick = () => void invoke("launch_qlink_and_exit");
-          btnProgressSecondary.textContent = "完成";
-          btnProgressSecondary.classList.remove("hidden");
-          btnProgressSecondary.onclick = () => void invoke("close_setup");
-          progressActions.classList.remove("hidden");
-        }
+      if (initData.mode === "update" || initData.auto_start) {
+        void beginInstall();
+        return;
       }
-    });
 
-    if (initData.mode === "uninstall") {
-      if (initData.auto_start) {
-        void beginUninstall();
+      if (initData.existing_installed) {
+        const prevVer = initData.existing_version ? ` v${initData.existing_version}` : "";
+        headerSubtitle.textContent = `已安装${prevVer}，将覆盖更新`;
+        btnInstallNow.textContent = "立即更新";
       } else {
-        headerSubtitle.textContent = "确认从当前电脑卸载 Qlink？";
-        showOnly(viewUninstall);
+        headerSubtitle.textContent = "高速低延迟远程桌面";
+        btnInstallNow.textContent = "一键安装";
       }
-      return;
+      showOnly(viewInstall);
+    } catch (err) {
+      busy = false;
+      btnClose.classList.remove("hidden");
+      showOnly(viewProgress);
+      setProgress(12, "安装程序初始化失败", true, false);
+      progressMetaRow.classList.add("hidden");
+      progressError.textContent = String(err || "无法连接安装核心服务");
+      progressError.classList.remove("hidden");
+      btnProgressPrimary.textContent = "重试";
+      btnProgressSecondary.textContent = "关闭";
+      btnProgressSecondary.classList.remove("hidden");
+      btnProgressPrimary.onclick = () => void bootstrap();
+      btnProgressSecondary.onclick = () => void invoke("close_setup");
+      progressActions.classList.remove("hidden");
+    } finally {
+      revealSetupWindow();
     }
-
-    if (initData.mode === "update" || initData.auto_start) {
-      void beginInstall();
-      return;
-    }
-
-    if (initData.existing_installed) {
-      const prevVer = initData.existing_version ? ` v${initData.existing_version}` : "";
-      headerSubtitle.textContent = `已安装${prevVer}，将覆盖更新`;
-      btnInstallNow.textContent = "立即更新";
-    } else {
-      headerSubtitle.textContent = "高速低延迟远程桌面";
-      btnInstallNow.textContent = "一键安装";
-    }
-    showOnly(viewInstall);
   }
 
   void bootstrap();

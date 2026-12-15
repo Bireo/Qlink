@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color as AndroidColor
 import android.net.ConnectivityManager
@@ -134,6 +135,9 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -446,7 +450,22 @@ private fun QlinkAndroidRoot(
     var currentUser by remember {
         val uname = prefs.getString("user_name", "") ?: ""
         val dname = prefs.getString("display_name", "") ?: ""
-        mutableStateOf(if (uname.isNotEmpty()) AccountUser(prefs.getString("user_id", "") ?: "", uname, dname.ifBlank { uname }) else null)
+        mutableStateOf(
+            if (uname.isNotEmpty()) {
+                AccountUser(
+                    id = prefs.getString("user_id", "") ?: "",
+                    username = uname,
+                    displayName = dname.ifBlank { uname },
+                    email = prefs.getString("user_email", "") ?: "",
+                    emailVerified = prefs.getBoolean("user_email_verified", false),
+                    bio = prefs.getString("user_bio", "") ?: "",
+                    avatar = prefs.getString("user_avatar", "") ?: "",
+                    totpEnabled = prefs.getBoolean("user_totp_enabled", false),
+                    hasPassword = prefs.getBoolean("user_has_password", true),
+                    recoveryCodesRemaining = prefs.getInt("user_recovery_codes_remaining", 0),
+                )
+            } else null
+        )
     }
 
     var devices by remember { mutableStateOf<List<AccountDevice>>(emptyList()) }
@@ -506,6 +525,13 @@ private fun QlinkAndroidRoot(
                     currentUser = fresh
                     prefs.edit()
                         .putString("display_name", fresh.displayName)
+                        .putString("user_email", fresh.email)
+                        .putBoolean("user_email_verified", fresh.emailVerified)
+                        .putString("user_bio", fresh.bio)
+                        .putString("user_avatar", fresh.avatar)
+                        .putBoolean("user_totp_enabled", fresh.totpEnabled)
+                        .putBoolean("user_has_password", fresh.hasPassword)
+                        .putInt("user_recovery_codes_remaining", fresh.recoveryCodesRemaining)
                         .apply()
                 }
                 .onFailure { err ->
@@ -516,7 +542,19 @@ private fun QlinkAndroidRoot(
                         authToken = ""
                         currentUser = null
                         devices = emptyList()
-                        prefs.edit().remove("auth_token").remove("user_id").remove("user_name").remove("display_name").apply()
+                        prefs.edit()
+                            .remove("auth_token")
+                            .remove("user_id")
+                            .remove("user_name")
+                            .remove("display_name")
+                            .remove("user_email")
+                            .remove("user_email_verified")
+                            .remove("user_bio")
+                            .remove("user_avatar")
+                            .remove("user_totp_enabled")
+                            .remove("user_has_password")
+                            .remove("user_recovery_codes_remaining")
+                            .apply()
                         toastMsg = "登录状态已过期，请重新登录"
                     }
                 }
@@ -551,6 +589,13 @@ private fun QlinkAndroidRoot(
             .putString("user_id", user.id)
             .putString("user_name", user.username)
             .putString("display_name", user.displayName)
+            .putString("user_email", user.email)
+            .putBoolean("user_email_verified", user.emailVerified)
+            .putString("user_bio", user.bio)
+            .putString("user_avatar", user.avatar)
+            .putBoolean("user_totp_enabled", user.totpEnabled)
+            .putBoolean("user_has_password", user.hasPassword)
+            .putInt("user_recovery_codes_remaining", user.recoveryCodesRemaining)
             .apply()
     }
 
@@ -578,7 +623,19 @@ private fun QlinkAndroidRoot(
         hasLoadedOnce = false
         boundSessionKey = ""
         recentlyRemovedIds.clear()
-        prefs.edit().remove("auth_token").remove("user_id").remove("user_name").remove("display_name").apply()
+        prefs.edit()
+            .remove("auth_token")
+            .remove("user_id")
+            .remove("user_name")
+            .remove("display_name")
+            .remove("user_email")
+            .remove("user_email_verified")
+            .remove("user_bio")
+            .remove("user_avatar")
+            .remove("user_totp_enabled")
+            .remove("user_has_password")
+            .remove("user_recovery_codes_remaining")
+            .apply()
     }
 
     suspend fun ensureDeviceBound(): Boolean {
@@ -1080,6 +1137,7 @@ private fun QlinkAndroidRoot(
             nativeClient.setSenderName(localDisplayName)
             nativeClient.setForceTakeover(forceTakeover)
             remoteController.reloadPrefsFromStorage()
+            remoteController.loadDeviceQuality(targetId)
             remoteController.allowPureRelay = allowPureRelay
             remoteController.viewOnly = viewOnly
             remoteController.soundEnabled = !audioMuted
@@ -1914,6 +1972,8 @@ private fun AndroidLoginScreen(
     var busy by remember { mutableStateOf(false) }
     var countdown by remember { mutableIntStateOf(0) }
     var sentHint by remember { mutableStateOf<String?>(null) }
+    var totpRequired by remember { mutableStateOf(false) }
+    var totpCode by remember { mutableStateOf("") }
 
     fun validateEmailOnly(raw: String): String? {
         val v = raw.trim()
@@ -1998,7 +2058,13 @@ private fun AndroidLoginScreen(
                         }
                         BasicTextField(
                             value = identifier,
-                            onValueChange = { identifier = it },
+                            onValueChange = {
+                                identifier = it
+                                if (totpRequired) {
+                                    totpRequired = false
+                                    totpCode = ""
+                                }
+                            },
                             singleLine = true,
                             textStyle = TextStyle(fontSize = 16.sp, color = TextPrimary),
                             cursorBrush = SolidColor(BrandBlue),
@@ -2102,7 +2168,7 @@ private fun AndroidLoginScreen(
                             ) {
                                 if (password.isEmpty()) {
                                     Text(
-                                        text = if (resetMode) "新密码（至少 6 位）" else if (isRegister) "设置密码（至少 6 位）" else "密码",
+                                        text = if (resetMode) "新密码（至少 8 位）" else if (isRegister) "设置密码（至少 8 位）" else "密码",
                                         fontSize = 16.sp,
                                         color = Color(0xFF9CA3AF)
                                     )
@@ -2127,7 +2193,70 @@ private fun AndroidLoginScreen(
                             }
                         }
                     }
+
+                    if (totpRequired) {
+                        HorizontalDivider(
+                            color = Color(0xFFECEEF2),
+                            thickness = 0.7.dp,
+                            modifier = Modifier.padding(start = 18.dp)
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(54.dp)
+                                .padding(horizontal = 18.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                Icons.Rounded.VerifiedUser,
+                                contentDescription = null,
+                                tint = BrandBlue,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Box(
+                                modifier = Modifier.weight(1f),
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                if (totpCode.isEmpty()) {
+                                    Text(
+                                        "6 位动态码或 8 位恢复码",
+                                        fontSize = 15.5.sp,
+                                        color = Color(0xFF9CA3AF),
+                                    )
+                                }
+                                BasicTextField(
+                                    value = totpCode,
+                                    onValueChange = { raw ->
+                                        totpCode = raw
+                                            .uppercase()
+                                            .filter { it.isLetterOrDigit() || it == '-' }
+                                            .take(12)
+                                    },
+                                    singleLine = true,
+                                    textStyle = TextStyle(
+                                        fontSize = 16.sp,
+                                        color = TextPrimary,
+                                        fontFamily = FontFamily.Monospace,
+                                    ),
+                                    cursorBrush = SolidColor(BrandBlue),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+                    }
                 }
+            }
+
+            AnimatedVisibility(visible = totpRequired) {
+                Text(
+                    text = "该账号已开启两步验证，请输入验证器中的 6 位动态码或备用恢复码（XXXX-XXXX）",
+                    fontSize = 12.sp,
+                    color = BrandBlue,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp, start = 4.dp)
+                )
             }
 
             AnimatedVisibility(visible = sentHint != null) {
@@ -2162,30 +2291,48 @@ private fun AndroidLoginScreen(
                         onToast("请输入邮箱或账号")
                         return@Surface
                     }
+                    val cleanTotp = totpCode.trim().takeIf { it.isNotEmpty() }
+                    if (totpRequired && cleanTotp == null) {
+                        onToast("请输入 6 位动态验证码或恢复码")
+                        return@Surface
+                    }
                     scope.launch {
                         busy = true
                         val result = runCatching {
                             when {
                                 resetMode -> {
                                     if (otpCode.length != 6) throw RuntimeException("请输入 6 位验证码")
-                                    if (password.length < 6) throw RuntimeException("密码至少 6 位")
-                                    HubAccountClient.resetPassword(hubHttp, trimmedId, otpCode, password)
+                                    if (password.length < 8) throw RuntimeException("密码至少 8 位")
+                                    HubAccountClient.resetPassword(hubHttp, trimmedId, otpCode, password, cleanTotp)
                                 }
                                 modeOtp -> {
                                     if (otpCode.length != 6) throw RuntimeException("请输入 6 位验证码")
-                                    HubAccountClient.loginCode(hubHttp, trimmedId, otpCode, "email")
+                                    HubAccountClient.loginCode(hubHttp, trimmedId, otpCode, "email", cleanTotp)
                                 }
                                 isRegister -> {
-                                    if (password.length < 6) throw RuntimeException("密码至少 6 位")
+                                    if (password.length < 8) throw RuntimeException("密码至少 8 位")
                                     HubAccountClient.register(hubHttp, trimmedId, password, null)
                                 }
                                 else -> {
-                                    HubAccountClient.login(hubHttp, trimmedId, password)
+                                    HubAccountClient.login(hubHttp, trimmedId, password, cleanTotp)
                                 }
                             }
                         }
                         result.onSuccess { (tok, usr) -> onLoggedIn(tok, usr) }
-                            .onFailure { onToast(it.message ?: "操作失败") }
+                            .onFailure { err ->
+                                val msg = err.message.orEmpty()
+                                val needsTotp = msg.contains("TOTP_REQUIRED", ignoreCase = true) ||
+                                    msg.contains("动态验证码") ||
+                                    msg.contains("2FA", ignoreCase = true) ||
+                                    msg.contains("两步验证")
+                                if (needsTotp) {
+                                    totpRequired = true
+                                    val cleanMsg = msg.replace(Regex("^TOTP_REQUIRED:\\s*", RegexOption.IGNORE_CASE), "").trim()
+                                    onToast(cleanMsg.ifBlank { "请输入 6 位动态验证码或恢复码" })
+                                } else {
+                                    onToast(msg.ifBlank { "操作失败" })
+                                }
+                            }
                         busy = false
                     }
                 },
@@ -2225,7 +2372,7 @@ private fun AndroidLoginScreen(
                     color = BrandBlue,
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
-                        .clickable { resetMode = false; sentHint = null }
+                        .clickable { resetMode = false; sentHint = null; totpRequired = false; totpCode = "" }
                         .padding(horizontal = 12.dp, vertical = 6.dp)
                 )
             } else {
@@ -2240,6 +2387,8 @@ private fun AndroidLoginScreen(
                             modeOtp = !modeOtp
                             isRegister = false
                             sentHint = null
+                            totpRequired = false
+                            totpCode = ""
                         }
                         .padding(horizontal = 12.dp, vertical = 6.dp)
                 )
@@ -2256,7 +2405,7 @@ private fun AndroidLoginScreen(
                             color = TextSecondary,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
-                                .clickable { resetMode = true; sentHint = null }
+                                .clickable { resetMode = true; sentHint = null; totpRequired = false; totpCode = "" }
                                 .padding(horizontal = 6.dp, vertical = 4.dp)
                         )
                         Text("·", color = TextSecondary.copy(alpha = 0.5f))
@@ -2267,7 +2416,7 @@ private fun AndroidLoginScreen(
                             color = BrandBlue,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
-                                .clickable { isRegister = !isRegister }
+                                .clickable { isRegister = !isRegister; totpRequired = false; totpCode = "" }
                                 .padding(horizontal = 6.dp, vertical = 4.dp)
                         )
                     }
@@ -4373,6 +4522,38 @@ private fun GroupedProfileAccordionRow(
     }
 }
 
+private fun generateQrImageBitmap(content: String, sizePx: Int = 520): ImageBitmap? {
+    if (content.isBlank()) return null
+    return runCatching {
+        val hints = mapOf(
+            EncodeHintType.CHARACTER_SET to "UTF-8",
+            EncodeHintType.MARGIN to 1,
+        )
+        val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
+        val pixels = IntArray(sizePx * sizePx)
+        for (y in 0 until sizePx) {
+            val offset = y * sizePx
+            for (x in 0 until sizePx) {
+                pixels[offset + x] = if (matrix.get(x, y)) AndroidColor.BLACK else AndroidColor.WHITE
+            }
+        }
+        Bitmap.createBitmap(pixels, sizePx, sizePx, Bitmap.Config.ARGB_8888).asImageBitmap()
+    }.getOrNull()
+}
+
+@Composable
+private fun ProfileGroupLabel(text: String) {
+    Text(
+        text = text,
+        fontSize = 12.5.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = TextSecondary,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 10.dp, top = 2.dp, bottom = 0.dp),
+    )
+}
+
 @Composable
 private fun ProfileTab(
     user: AccountUser?,
@@ -4408,7 +4589,6 @@ private fun ProfileTab(
     val clipboard = LocalClipboardManager.current
     var serverDraft by remember(hubHttp) { mutableStateOf(hubHttp) }
     var displayDraft by remember(user?.displayName) { mutableStateOf(user?.displayName.orEmpty()) }
-    var editNameOpen by remember { mutableStateOf(false) }
 
     var bindChannel by remember { mutableStateOf<String?>(null) }
     var bindTarget by remember { mutableStateOf("") }
@@ -4419,6 +4599,14 @@ private fun ProfileTab(
     var curPw by remember { mutableStateOf("") }
     var newPw by remember { mutableStateOf("") }
 
+    // 2FA (TOTP) state
+    var totpSetupData by remember { mutableStateOf<TotpSetupResult?>(null) }
+    var totpVerifyCode by remember { mutableStateOf("") }
+    var totpActionMode by remember { mutableStateOf<String?>(null) } // "disable" | "regen"
+    var totpActionCode by remember { mutableStateOf("") }
+    var totpInlineError by remember { mutableStateOf<String?>(null) }
+    var recoveryCodesDialog by remember { mutableStateOf<List<String>?>(null) }
+
     var serverOpen by remember { mutableStateOf(false) }
     var healthInfo by remember { mutableStateOf<HubHealth?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -4426,15 +4614,14 @@ private fun ProfileTab(
     // Req 12: Personal Info & Edit Profile modal state
     val context = LocalContext.current
     val remotePrefs = remember { context.getSharedPreferences("qlink_remote_ui_v2", Context.MODE_PRIVATE) }
-    var prefTargetFps by remember { mutableIntStateOf(remotePrefs.getInt("target_fps", 60)) }
-    var prefQualityIdx by remember { mutableIntStateOf(remotePrefs.getInt("quality_preset", 0)) }
-    var prefTrueColor by remember { mutableStateOf(remotePrefs.getBoolean("true_color_444", false)) }
     var prefClipboardSync by remember { mutableStateOf(remotePrefs.getBoolean("clipboard_sync", true)) }
     var cacheSizeText by remember { mutableStateOf("计算中...") }
     var showLogoutConfirm by remember { mutableStateOf(false) }
+    var showLogoutAllConfirm by remember { mutableStateOf(false) }
 
     var showProfileInfoDialog by remember { mutableStateOf(false) }
     var showEditProfileDialog by remember { mutableStateOf(false) }
+    var editProfileError by remember { mutableStateOf<String?>(null) }
     var bioDraft by remember(user?.bio) { mutableStateOf(user?.bio.orEmpty()) }
     var avatarDraft by remember(user?.avatar) { mutableStateOf(user?.avatar.orEmpty()) }
     val isAdmin = user?.isAdminAccount == true
@@ -4442,15 +4629,28 @@ private fun ProfileTab(
         runCatching {
             @Suppress("DEPRECATION")
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull().orEmpty().ifBlank { "2.0.0" }
+        }.getOrNull().orEmpty().ifBlank { "2.1.9" }
     }
-    val prefQualityLabel = when (prefQualityIdx) {
-        1 -> "流畅"
-        2 -> "高清"
-        3 -> "超清"
-        4 -> "原画"
-        5 -> "4K"
-        else -> "自动"
+    val securityChecks = listOf(
+        Triple("邮箱验证", user?.emailVerified == true, if (user?.emailVerified == true) "已验证" else "去绑定"),
+        Triple("登录密码", user?.hasPassword == true, if (user?.hasPassword == true) "已设置" else "未设置"),
+        Triple("两步验证 (2FA)", user?.totpEnabled == true, if (user?.totpEnabled == true) "已开启" else "未开启"),
+    )
+    val securityScore = securityChecks.count { it.second }
+    val securityLevelLabel = when (securityScore) {
+        3 -> "高"
+        2 -> "中"
+        else -> "低"
+    }
+    val securityLevelColor = when (securityScore) {
+        3 -> Color(0xFF16A34A)
+        2 -> Color(0xFFD97706)
+        else -> Color(0xFFDC2626)
+    }
+    val securityLevelBg = when (securityScore) {
+        3 -> Color(0xFFE8F9EE)
+        2 -> Color(0xFFFEF3C7)
+        else -> Color(0xFFFEE2E2)
     }
 
     LaunchedEffect(Unit) {
@@ -4475,7 +4675,6 @@ private fun ProfileTab(
     val subPageTitle = when (activeSubPage) {
         "account" -> "账号与安全"
         "prefs" -> "远控偏好"
-        "quality_preset" -> "画质与性能预设"
         "network" -> "网络与本机"
         "gestures" -> "操控与手势指南"
         "storage" -> "缓存与存储管理"
@@ -4516,6 +4715,7 @@ private fun ProfileTab(
                             displayDraft = user?.displayName.orEmpty()
                             bioDraft = user?.bio.orEmpty()
                             avatarDraft = user?.avatar.orEmpty()
+                            editProfileError = null
                             showEditProfileDialog = true
                         },
                         shape = CircleShape,
@@ -4527,6 +4727,7 @@ private fun ProfileTab(
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Medium,
                             color = TextPrimary,
+                            textAlign = TextAlign.Center,
                             modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
                         )
                     }
@@ -4541,7 +4742,7 @@ private fun ProfileTab(
                     Surface(
                         onClick = { showProfileInfoDialog = true },
                         shape = CircleShape,
-                        color = CardWhite,
+                        color = if (user?.avatar.isNullOrBlank()) BrandBlueSoft else CardWhite,
                         shadowElevation = 6.dp,
                         modifier = Modifier.size(90.dp),
                     ) {
@@ -4549,7 +4750,14 @@ private fun ProfileTab(
                             if (!user?.avatar.isNullOrBlank()) {
                                 Text(user?.avatar.orEmpty(), fontSize = 40.sp)
                             } else {
-                                AppLogoBadge(sizeDp = 60)
+                                Text(
+                                    (user?.displayName?.trim()?.take(1)?.ifBlank { null }
+                                        ?: user?.username?.trim()?.take(1)?.ifBlank { null }
+                                        ?: "Q").uppercase(),
+                                    fontSize = 36.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = BrandBlue,
+                                )
                             }
                         }
                     }
@@ -4587,7 +4795,8 @@ private fun ProfileTab(
                     }
                 }
 
-                // Card 1: 账号与安全 -> Secondary page
+                // Group 1: 账号与安全
+                ProfileGroupLabel("账号与安全")
                 Card(
                     shape = RoundedCornerShape(22.dp),
                     colors = CardDefaults.cardColors(containerColor = CardWhite),
@@ -4597,12 +4806,14 @@ private fun ProfileTab(
                     ProfileNavRow(
                         icon = Icons.Rounded.VerifiedUser,
                         title = "账号与安全",
-                        trailingValue = if (user?.emailVerified == true) "已验证" else null,
+                        subtitle = if (user?.totpEnabled == true) "两步验证已开启" else "资料、密码与两步验证",
+                        trailingValue = "安全等级：$securityLevelLabel",
                         onClick = { onChangeSubPage("account") },
                     )
                 }
 
-                // Card 2: Core Remote Preferences, Quality Preset & Network -> Secondary pages
+                // Group 2: 远控与操控
+                ProfileGroupLabel("远控与操控")
                 Card(
                     shape = RoundedCornerShape(22.dp),
                     colors = CardDefaults.cardColors(containerColor = CardWhite),
@@ -4617,22 +4828,32 @@ private fun ProfileTab(
                         )
                         HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
                         ProfileNavRow(
-                            icon = Icons.Rounded.HighQuality,
-                            title = "画质与帧率预设",
-                            trailingValue = "${prefQualityLabel} · ${prefTargetFps}帧",
-                            onClick = { onChangeSubPage("quality_preset") },
-                        )
-                        HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
-                        ProfileNavRow(
-                            icon = Icons.Rounded.Public,
-                            title = "网络与本机",
-                            trailingValue = healthInfo?.let { "${it.latencyMs} ms" },
-                            onClick = { onChangeSubPage("network") },
+                            icon = Icons.Rounded.TouchApp,
+                            title = "操控与手势指南",
+                            onClick = { onChangeSubPage("gestures") },
                         )
                     }
                 }
 
-                // Card 3: Mobile Utilities -> Secondary pages
+                // Group 3: 网络与本机
+                ProfileGroupLabel("网络与本机")
+                Card(
+                    shape = RoundedCornerShape(22.dp),
+                    colors = CardDefaults.cardColors(containerColor = CardWhite),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    ProfileNavRow(
+                        icon = Icons.Rounded.Public,
+                        title = "网络与本机",
+                        subtitle = "服务器节点、中转与本机标识",
+                        trailingValue = healthInfo?.let { "${it.latencyMs} ms" },
+                        onClick = { onChangeSubPage("network") },
+                    )
+                }
+
+                // Group 4: 通用与关于
+                ProfileGroupLabel("通用与关于")
                 Card(
                     shape = RoundedCornerShape(22.dp),
                     colors = CardDefaults.cardColors(containerColor = CardWhite),
@@ -4644,12 +4865,6 @@ private fun ProfileTab(
                             icon = Icons.Rounded.QrCodeScanner,
                             title = "扫码授权登录",
                             onClick = onScanQr,
-                        )
-                        HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
-                        ProfileNavRow(
-                            icon = Icons.Rounded.TouchApp,
-                            title = "操控与手势指南",
-                            onClick = { onChangeSubPage("gestures") },
                         )
                         HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
                         ProfileNavRow(
@@ -4697,42 +4912,45 @@ private fun ProfileTab(
                     .graphicsLayer { translationX = animatedSwipeOffset.coerceAtLeast(0f) },
             ) {
                 Column(modifier = Modifier.fillMaxSize()) {
-                    Row(
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 18.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Surface(
                             onClick = { onChangeSubPage(null) },
-                        shape = CircleShape,
-                        color = CardWhite,
-                        shadowElevation = 2.dp,
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            shape = CircleShape,
+                            color = CardWhite,
+                            shadowElevation = 2.dp,
+                            modifier = Modifier.align(Alignment.CenterStart),
                         ) {
-                            Icon(
-                                Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = "返回",
-                                tint = TextPrimary,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Text("返回", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Rounded.ArrowBack,
+                                    contentDescription = "返回",
+                                    tint = TextPrimary,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text("返回", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                            }
                         }
+                        Text(
+                            text = subPageTitle,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextPrimary,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(horizontal = 82.dp),
+                        )
                     }
-                    Text(
-                        text = subPageTitle,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = TextPrimary,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Spacer(Modifier.width(66.dp))
-                }
 
                 Column(
                     modifier = Modifier
@@ -4743,6 +4961,7 @@ private fun ProfileTab(
                 ) {
                     when (page) {
                         "account" -> {
+                            // 1. Security Level Card (低 / 中 / 高)
                             Card(
                                 shape = RoundedCornerShape(22.dp),
                                 colors = CardDefaults.cardColors(containerColor = CardWhite),
@@ -4754,43 +4973,123 @@ private fun ProfileTab(
                                     verticalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
                                     Row(
-                                        modifier = Modifier.fillMaxWidth().clickable { editNameOpen = !editNameOpen }.padding(vertical = 2.dp),
+                                        modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
+                                        verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Text("昵称", fontSize = 14.sp, color = TextPrimary)
-                                        Text(if (editNameOpen) "收起" else "修改", fontSize = 13.sp, color = BrandBlue)
-                                    }
-
-                                    AnimatedVisibility(visible = editNameOpen) {
-                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                            AppleTextField(
-                                                value = displayDraft,
-                                                onValueChange = { displayDraft = it },
-                                                placeholder = "输入新昵称",
-                                                modifier = Modifier.weight(1f),
-                                            )
-                                            AppleCapsuleButton(
-                                                text = "保存",
-                                                onClick = {
-                                                    scope.launch {
-                                                        busy = true
-                                                        runCatching { HubAccountClient.updateProfile(hubHttp, token, displayDraft) }
-                                                            .onSuccess { updated ->
-                                                                onUserUpdated(updated, null)
-                                                                editNameOpen = false
-                                                                onToast("已更新昵称")
-                                                            }
-                                                            .onFailure { onToast(it.message ?: "保存失败") }
-                                                        busy = false
-                                                    }
-                                                },
-                                                enabled = !busy && displayDraft.isNotBlank(),
-                                                containerColor = BrandBlue,
-                                                height = 44.dp,
-                                                horizontalPadding = 16.dp,
+                                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text("账号安全等级", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                                            Text(
+                                                "已完成 $securityScore / 3 项安全保护",
+                                                fontSize = 12.sp,
+                                                color = TextSecondary,
                                             )
                                         }
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = securityLevelBg,
+                                        ) {
+                                            Text(
+                                                "安全等级：$securityLevelLabel",
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = securityLevelColor,
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                                            )
+                                        }
+                                    }
+                                    HorizontalDivider(color = DividerGray)
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        securityChecks.forEach { (label, done, statusText) ->
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = if (done) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                                                        contentDescription = null,
+                                                        tint = if (done) Color(0xFF16A34A) else Color(0xFFD1D5DB),
+                                                        modifier = Modifier.size(18.dp),
+                                                    )
+                                                    Text(label, fontSize = 13.5.sp, color = TextPrimary)
+                                                }
+                                                Text(
+                                                    statusText,
+                                                    fontSize = 12.5.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = if (done) Color(0xFF16A34A) else TextSecondary,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 2. Profile / Avatar Edit (Single Entry) + Email Binding + Password
+                            Card(
+                                shape = RoundedCornerShape(22.dp),
+                                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(18.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                displayDraft = user?.displayName.orEmpty()
+                                                bioDraft = user?.bio.orEmpty()
+                                                avatarDraft = user?.avatar.orEmpty()
+                                                editProfileError = null
+                                                showEditProfileDialog = true
+                                            }
+                                            .padding(vertical = 2.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(36.dp)
+                                                    .clip(CircleShape)
+                                                    .background(BrandBlueSoft),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                if (!user?.avatar.isNullOrBlank()) {
+                                                    Text(user?.avatar.orEmpty(), fontSize = 18.sp)
+                                                } else {
+                                                    Text(
+                                                        (user?.displayName?.trim()?.take(1)?.ifBlank { null } ?: "Q").uppercase(),
+                                                        fontSize = 15.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = BrandBlue,
+                                                    )
+                                                }
+                                            }
+                                            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                                Text("个人资料与头像", fontSize = 14.sp, color = TextPrimary)
+                                                Text(
+                                                    user?.displayName.orEmpty().ifBlank { "未设置昵称" },
+                                                    fontSize = 12.sp,
+                                                    color = TextSecondary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                        Text("编辑", fontSize = 13.sp, color = BrandBlue)
                                     }
 
                                     HorizontalDivider(color = DividerGray)
@@ -4887,22 +5186,24 @@ private fun ProfileTab(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text("修改密码", fontSize = 14.sp, color = TextPrimary)
+                                        Text(if (user?.hasPassword == false) "设置登录密码" else "修改密码", fontSize = 14.sp, color = TextPrimary)
                                         Text(if (pwOpen) "收起" else "设置", fontSize = 13.sp, color = BrandBlue)
                                     }
 
                                     AnimatedVisibility(visible = pwOpen) {
                                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            AppleTextField(
-                                                value = curPw,
-                                                onValueChange = { curPw = it },
-                                                placeholder = "当前密码",
-                                                visualTransformation = PasswordVisualTransformation(),
-                                            )
+                                            if (user?.hasPassword != false) {
+                                                AppleTextField(
+                                                    value = curPw,
+                                                    onValueChange = { curPw = it },
+                                                    placeholder = "当前密码",
+                                                    visualTransformation = PasswordVisualTransformation(),
+                                                )
+                                            }
                                             AppleTextField(
                                                 value = newPw,
                                                 onValueChange = { newPw = it },
-                                                placeholder = "新密码（至少 6 位）",
+                                                placeholder = "新密码（至少 8 位）",
                                                 visualTransformation = PasswordVisualTransformation(),
                                             )
                                             AppleCapsuleButton(
@@ -4922,7 +5223,7 @@ private fun ProfileTab(
                                                         busy = false
                                                     }
                                                 },
-                                                enabled = !busy && curPw.isNotEmpty() && newPw.length >= 6,
+                                                enabled = !busy && (user?.hasPassword == false || curPw.isNotEmpty()) && newPw.length >= 8,
                                                 containerColor = BrandBlue,
                                                 height = 44.dp,
                                                 modifier = Modifier.fillMaxWidth(),
@@ -4932,6 +5233,320 @@ private fun ProfileTab(
                                 }
                             }
 
+                            // 3. Two-Factor Authentication (2FA / TOTP) Card
+                            Card(
+                                shape = RoundedCornerShape(22.dp),
+                                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(18.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text("两步验证 (2FA · TOTP)", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                                            Text(
+                                                if (user?.totpEnabled == true) {
+                                                    "已开启 · 剩余 ${user.recoveryCodesRemaining} 个备用恢复码"
+                                                } else {
+                                                    "默认关闭，绑定验证器 App 后登录需输入 6 位动态码"
+                                                },
+                                                fontSize = 12.sp,
+                                                color = if (user?.totpEnabled == true) Color(0xFF16A34A) else TextSecondary,
+                                            )
+                                        }
+                                        if (user?.totpEnabled != true) {
+                                            AppleCapsuleButton(
+                                                text = if (totpSetupData != null) "收起" else "开启",
+                                                onClick = {
+                                                    if (totpSetupData != null) {
+                                                        totpSetupData = null
+                                                        totpVerifyCode = ""
+                                                        totpInlineError = null
+                                                    } else {
+                                                        scope.launch {
+                                                            busy = true
+                                                            totpInlineError = null
+                                                            runCatching { HubAccountClient.totpSetup(hubHttp, token) }
+                                                                .onSuccess { setup ->
+                                                                    totpSetupData = setup
+                                                                    totpVerifyCode = ""
+                                                                }
+                                                                .onFailure { onToast(it.message ?: "获取密钥失败") }
+                                                            busy = false
+                                                        }
+                                                    }
+                                                },
+                                                enabled = !busy,
+                                                containerColor = BrandBlue,
+                                                height = 36.dp,
+                                                horizontalPadding = 16.dp,
+                                                fontSizeSp = 13f,
+                                            )
+                                        }
+                                    }
+
+                                    // Setup flow when 2FA is OFF
+                                    AnimatedVisibility(visible = user?.totpEnabled != true && totpSetupData != null) {
+                                        val setup = totpSetupData
+                                        if (setup != null) {
+                                            val qrBitmap = remember(setup.otpauthUri) {
+                                                generateQrImageBitmap(setup.otpauthUri, 520)
+                                            }
+                                            Column(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                HorizontalDivider(color = DividerGray)
+                                                Text(
+                                                    "使用 Google Authenticator、Microsoft Authenticator 或 Apple 密码扫描下方二维码：",
+                                                    fontSize = 12.sp,
+                                                    color = TextSecondary,
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                )
+                                                if (qrBitmap != null) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(16.dp),
+                                                        color = Color.White,
+                                                        border = BorderStroke(1.dp, DividerGray),
+                                                    ) {
+                                                        Image(
+                                                            bitmap = qrBitmap,
+                                                            contentDescription = "2FA 二维码",
+                                                            modifier = Modifier.size(184.dp).padding(10.dp),
+                                                        )
+                                                    }
+                                                }
+                                                Surface(
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    color = Color(0xFFF5F6FA),
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                ) {
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                    ) {
+                                                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                                            Text("手动输入密钥", fontSize = 11.sp, color = TextSecondary)
+                                                            Text(
+                                                                setup.secret,
+                                                                fontSize = 13.sp,
+                                                                fontFamily = FontFamily.Monospace,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                color = TextPrimary,
+                                                            )
+                                                        }
+                                                        AppleCapsuleButton(
+                                                            text = "复制密钥",
+                                                            onClick = {
+                                                                clipboard.setText(AnnotatedString(setup.secret))
+                                                                onToast("已复制 2FA 密钥")
+                                                            },
+                                                            containerColor = BrandBlueSoft,
+                                                            contentColor = BrandBlue,
+                                                            height = 34.dp,
+                                                            horizontalPadding = 12.dp,
+                                                            fontSizeSp = 12.5f,
+                                                        )
+                                                    }
+                                                }
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                ) {
+                                                    AppleTextField(
+                                                        value = totpVerifyCode,
+                                                        onValueChange = {
+                                                            totpVerifyCode = it.filter { c -> c.isDigit() }.take(6)
+                                                            totpInlineError = null
+                                                        },
+                                                        placeholder = "输入 6 位动态验证码",
+                                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                                        modifier = Modifier.weight(1f),
+                                                    )
+                                                    AppleCapsuleButton(
+                                                        text = "验证开启",
+                                                        onClick = {
+                                                            scope.launch {
+                                                                busy = true
+                                                                totpInlineError = null
+                                                                runCatching { HubAccountClient.totpConfirm(hubHttp, token, totpVerifyCode) }
+                                                                    .onSuccess { res ->
+                                                                        val cur = user
+                                                                        if (cur != null) {
+                                                                            onUserUpdated(
+                                                                                cur.copy(
+                                                                                    totpEnabled = true,
+                                                                                    recoveryCodesRemaining = res.recoveryCodesRemaining,
+                                                                                ),
+                                                                                null,
+                                                                            )
+                                                                        }
+                                                                        totpSetupData = null
+                                                                        totpVerifyCode = ""
+                                                                        recoveryCodesDialog = res.recoveryCodes
+                                                                        onToast("已开启两步验证")
+                                                                    }
+                                                                    .onFailure { err ->
+                                                                        totpInlineError = err.message ?: "验证码错误，请重试"
+                                                                    }
+                                                                busy = false
+                                                            }
+                                                        },
+                                                        enabled = !busy && totpVerifyCode.length == 6,
+                                                        containerColor = BrandBlue,
+                                                        height = 44.dp,
+                                                        horizontalPadding = 16.dp,
+                                                        fontSizeSp = 13.5f,
+                                                    )
+                                                }
+                                                if (!totpInlineError.isNullOrBlank()) {
+                                                    Text(
+                                                        totpInlineError.orEmpty(),
+                                                        fontSize = 12.sp,
+                                                        color = Color(0xFFDC2626),
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Management actions when 2FA is ON
+                                    if (user?.totpEnabled == true) {
+                                        HorizontalDivider(color = DividerGray)
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            AppleCapsuleButton(
+                                                text = "重新生成恢复码",
+                                                onClick = {
+                                                    totpActionMode = if (totpActionMode == "regen") null else "regen"
+                                                    totpActionCode = ""
+                                                    totpInlineError = null
+                                                },
+                                                containerColor = BrandBlueSoft,
+                                                contentColor = BrandBlue,
+                                                height = 38.dp,
+                                                horizontalPadding = 12.dp,
+                                                fontSizeSp = 13f,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            AppleCapsuleButton(
+                                                text = "关闭两步验证",
+                                                onClick = {
+                                                    totpActionMode = if (totpActionMode == "disable") null else "disable"
+                                                    totpActionCode = ""
+                                                    totpInlineError = null
+                                                },
+                                                containerColor = Color(0xFFFEE2E2),
+                                                contentColor = Color(0xFFDC2626),
+                                                height = 38.dp,
+                                                horizontalPadding = 12.dp,
+                                                fontSizeSp = 13f,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                        }
+                                        AnimatedVisibility(visible = totpActionMode != null) {
+                                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                Text(
+                                                    if (totpActionMode == "regen") {
+                                                        "输入 6 位动态码以重新生成 8 个新的备用恢复码（旧恢复码将立即失效）"
+                                                    } else {
+                                                        "输入 6 位动态码或备用恢复码以关闭两步验证"
+                                                    },
+                                                    fontSize = 12.sp,
+                                                    color = TextSecondary,
+                                                )
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    AppleTextField(
+                                                        value = totpActionCode,
+                                                        onValueChange = { raw ->
+                                                            totpActionCode = raw
+                                                                .uppercase()
+                                                                .filter { it.isLetterOrDigit() || it == '-' }
+                                                                .take(12)
+                                                            totpInlineError = null
+                                                        },
+                                                        placeholder = if (totpActionMode == "regen") "6 位动态码" else "动态码或恢复码",
+                                                        modifier = Modifier.weight(1f),
+                                                    )
+                                                    AppleCapsuleButton(
+                                                        text = if (totpActionMode == "regen") "生成" else "确认关闭",
+                                                        onClick = {
+                                                            val mode = totpActionMode ?: return@AppleCapsuleButton
+                                                            scope.launch {
+                                                                busy = true
+                                                                totpInlineError = null
+                                                                if (mode == "regen") {
+                                                                    runCatching { HubAccountClient.totpRegenerateRecoveryCodes(hubHttp, token, totpActionCode) }
+                                                                        .onSuccess { res ->
+                                                                            val cur = user
+                                                                            if (cur != null) {
+                                                                                onUserUpdated(
+                                                                                    cur.copy(recoveryCodesRemaining = res.recoveryCodesRemaining),
+                                                                                    null,
+                                                                                )
+                                                                            }
+                                                                            totpActionMode = null
+                                                                            totpActionCode = ""
+                                                                            recoveryCodesDialog = res.recoveryCodes
+                                                                            onToast("已重新生成恢复码")
+                                                                        }
+                                                                        .onFailure { totpInlineError = it.message ?: "校验失败" }
+                                                                } else {
+                                                                    runCatching { HubAccountClient.totpDisable(hubHttp, token, totpActionCode) }
+                                                                        .onSuccess {
+                                                                            val cur = user
+                                                                            if (cur != null) {
+                                                                                onUserUpdated(
+                                                                                    cur.copy(totpEnabled = false, recoveryCodesRemaining = 0),
+                                                                                    null,
+                                                                                )
+                                                                            }
+                                                                            totpActionMode = null
+                                                                            totpActionCode = ""
+                                                                            onToast("已关闭两步验证")
+                                                                        }
+                                                                        .onFailure { totpInlineError = it.message ?: "关闭失败" }
+                                                                }
+                                                                busy = false
+                                                            }
+                                                        },
+                                                        enabled = !busy && totpActionCode.trim().length >= 6,
+                                                        containerColor = if (totpActionMode == "regen") BrandBlue else Color(0xFFDC2626),
+                                                        height = 44.dp,
+                                                        horizontalPadding = 16.dp,
+                                                        fontSizeSp = 13.5f,
+                                                    )
+                                                }
+                                                if (!totpInlineError.isNullOrBlank()) {
+                                                    Text(
+                                                        totpInlineError.orEmpty(),
+                                                        fontSize = 12.sp,
+                                                        color = Color(0xFFDC2626),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 4. Logout All Devices (with confirmation dialog)
                             Card(
                                 shape = RoundedCornerShape(22.dp),
                                 colors = CardDefaults.cardColors(containerColor = CardWhite),
@@ -4940,11 +5555,7 @@ private fun ProfileTab(
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth().clickable {
-                                        scope.launch {
-                                            runCatching { HubAccountClient.logoutAll(hubHttp, token) }
-                                                .onSuccess { onLogout(); onToast("已下线全部设备") }
-                                                .onFailure { onToast(it.message ?: "操作失败") }
-                                        }
+                                        showLogoutAllConfirm = true
                                     }.padding(18.dp),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
@@ -4997,70 +5608,6 @@ private fun ProfileTab(
                                         Text("保持屏幕常亮", fontSize = 14.5.sp, color = TextPrimary)
                                         AppleCupertinoSwitch(checked = keepScreenOn, onCheckedChange = { onToggleKeepScreenOn() }, inactiveTrackColor = Color(0xFFE2E5EC))
                                     }
-                                }
-                            }
-                        }
-
-                        "quality_preset" -> {
-                            Card(
-                                shape = RoundedCornerShape(22.dp),
-                                colors = CardDefaults.cardColors(containerColor = CardWhite),
-                                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(18.dp),
-                                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    Text("默认画质档位", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TextSecondary)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
-                                        listOf(0 to "自动", 1 to "流畅", 2 to "高清", 3 to "超清", 4 to "原画", 5 to "4K").forEach { (idx, lbl) ->
-                                            val sel = prefQualityIdx == idx
-                                            Surface(
-                                                onClick = {
-                                                    prefQualityIdx = idx
-                                                    remotePrefs.edit()
-                                                        .putInt("quality_preset", idx)
-                                                        .putBoolean("custom_bitrate_mode", false)
-                                                        .apply()
-                                                },
-                                                shape = RoundedCornerShape(10.dp),
-                                                color = if (sel) BrandBlue else Color(0xFFF0F2F6),
-                                                modifier = Modifier.weight(1f).height(36.dp),
-                                            ) {
-                                                Box(contentAlignment = Alignment.Center) {
-                                                    Text(lbl, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = if (sel) Color.White else TextPrimary)
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    Text("默认帧率上限", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TextSecondary)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                                        listOf(30, 60, 90, 144).forEach { fps ->
-                                            val sel = prefTargetFps == fps
-                                            Surface(
-                                                onClick = {
-                                                    prefTargetFps = fps
-                                                    remotePrefs.edit().putInt("target_fps", fps).apply()
-                                                },
-                                                shape = RoundedCornerShape(10.dp),
-                                                color = if (sel) BrandBlue else Color(0xFFF0F2F6),
-                                                modifier = Modifier.weight(1f).height(36.dp),
-                                            ) {
-                                                Box(contentAlignment = Alignment.Center) {
-                                                    Text("${fps}帧", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = if (sel) Color.White else TextPrimary)
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    HorizontalDivider(color = DividerGray)
-                                    Text(
-                                        "预设将在下次发起远程控制时自动生效。",
-                                        fontSize = 12.sp,
-                                        color = TextSecondary,
-                                    )
                                 }
                             }
                         }
@@ -5487,6 +6034,91 @@ private fun ProfileTab(
         }
     }
 
+    if (showLogoutAllConfirm) {
+        AppleModalSheetDialog(
+            onDismiss = { if (!busy) showLogoutAllConfirm = false },
+            title = "下线全部登录设备？",
+            dismissOnClickOutside = !busy,
+            primaryLabel = if (busy) "处理中..." else "确认下线",
+            primaryEnabled = !busy,
+            onPrimary = {
+                scope.launch {
+                    busy = true
+                    runCatching { HubAccountClient.logoutAll(hubHttp, token) }
+                        .onSuccess {
+                            showLogoutAllConfirm = false
+                            onLogout()
+                            onToast("已下线全部设备")
+                        }
+                        .onFailure { onToast(it.message ?: "操作失败") }
+                    busy = false
+                }
+            },
+            secondaryLabel = "取消",
+            onSecondary = { if (!busy) showLogoutAllConfirm = false },
+        ) {
+            Text(
+                "所有已登录此账号的手机与电脑端会话都将立即失效，当前设备也将退出登录。",
+                fontSize = 13.5.sp,
+                color = TextSecondary,
+            )
+        }
+    }
+
+    recoveryCodesDialog?.let { codes ->
+        AppleModalSheetDialog(
+            onDismiss = { recoveryCodesDialog = null },
+            title = "保存备用恢复码",
+            subtitle = "共 ${codes.size} 个一次性恢复码，每个仅可使用一次。请妥善保存到安全位置。",
+            primaryLabel = "一键复制全部",
+            onPrimary = {
+                clipboard.setText(AnnotatedString(codes.joinToString("\n")))
+                onToast("已复制全部 ${codes.size} 个恢复码")
+            },
+            secondaryLabel = "我已保存",
+            onSecondary = { recoveryCodesDialog = null },
+        ) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Color(0xFFF5F6FA),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    codes.chunked(2).forEach { pair ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            pair.forEach { code ->
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = CardWhite,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        code,
+                                        fontSize = 13.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = TextPrimary,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                                    )
+                                }
+                            }
+                            if (pair.size == 1) {
+                                Spacer(Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Req 12: Personal Info Overview Sheet (Apple iOS style)
     if (showProfileInfoDialog) {
         AppleModalSheetDialog(
@@ -5498,6 +6130,7 @@ private fun ProfileTab(
                 displayDraft = user?.displayName.orEmpty()
                 bioDraft = user?.bio.orEmpty()
                 avatarDraft = user?.avatar.orEmpty()
+                editProfileError = null
                 showEditProfileDialog = true
             },
             secondaryLabel = "关闭",
@@ -5537,31 +6170,13 @@ private fun ProfileTab(
                     InfoKvRow("个人简介", user?.bio.orEmpty().ifBlank { "暂未填写个人简介" })
                 }
             }
-            Surface(
-                onClick = {
-                    showProfileInfoDialog = false
-                    onScanQr()
-                },
-                shape = CircleShape,
-                color = BrandBlueSoft,
-                modifier = Modifier.fillMaxWidth().height(42.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxSize(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                ) {
-                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, tint = BrandBlue, modifier = Modifier.size(17.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("扫码授权电脑端登录", fontSize = 13.5.sp, color = BrandBlue, fontWeight = FontWeight.SemiBold)
-                }
-            }
         }
     }
 
     // Req 12: Edit Personal Info Sheet (Apple iOS style)
     if (showEditProfileDialog) {
-        val avatarPresets = listOf("😊", "🚀", "💻", "🎮", "🐱", "🦊", "🌟", "⚡")
+        val avatarPresets = listOf("", "🚀", "💻", "🎮", "⚡", "🌟", "🦊", "🐱", "🎨")
+        val initialGlyph = (displayDraft.trim().ifBlank { user?.displayName.orEmpty() }.take(1).ifBlank { "Q" }).uppercase()
         AppleModalSheetDialog(
             onDismiss = { if (!busy) showEditProfileDialog = false },
             title = "编辑个人信息",
@@ -5571,6 +6186,7 @@ private fun ProfileTab(
             onPrimary = {
                 scope.launch {
                     busy = true
+                    editProfileError = null
                     runCatching {
                         HubAccountClient.updateProfile(
                             hubHttp = hubHttp,
@@ -5584,7 +6200,7 @@ private fun ProfileTab(
                         showEditProfileDialog = false
                         onToast("个人资料已更新")
                     }.onFailure { err ->
-                        onToast(err.message ?: "保存失败")
+                        editProfileError = err.message?.ifBlank { null } ?: "保存失败，请检查网络后重试"
                     }
                     busy = false
                 }
@@ -5597,8 +6213,8 @@ private fun ProfileTab(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                avatarPresets.forEach { emoji ->
-                    val selected = avatarDraft == emoji
+                avatarPresets.forEach { preset ->
+                    val selected = avatarDraft == preset
                     Box(
                         modifier = Modifier
                             .size(40.dp)
@@ -5609,10 +6225,22 @@ private fun ProfileTab(
                                 color = if (selected) BrandBlue else Color.Transparent,
                                 shape = CircleShape
                             )
-                            .clickable { avatarDraft = emoji },
+                            .clickable {
+                                avatarDraft = preset
+                                editProfileError = null
+                            },
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(emoji, fontSize = 20.sp)
+                        if (preset.isEmpty()) {
+                            Text(
+                                initialGlyph,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = BrandBlue,
+                            )
+                        } else {
+                            Text(preset, fontSize = 20.sp)
+                        }
                     }
                 }
             }
@@ -5620,7 +6248,10 @@ private fun ProfileTab(
                 Text("昵称", fontSize = 12.sp, color = TextSecondary, fontWeight = FontWeight.Medium)
                 AppleTextField(
                     value = displayDraft,
-                    onValueChange = { displayDraft = it },
+                    onValueChange = {
+                        displayDraft = it
+                        editProfileError = null
+                    },
                     placeholder = "输入昵称",
                 )
             }
@@ -5628,9 +6259,20 @@ private fun ProfileTab(
                 Text("个人简介", fontSize = 12.sp, color = TextSecondary, fontWeight = FontWeight.Medium)
                 AppleTextField(
                     value = bioDraft,
-                    onValueChange = { bioDraft = it.take(80) },
+                    onValueChange = {
+                        bioDraft = it.take(80)
+                        editProfileError = null
+                    },
                     placeholder = "介绍一下自己吧...",
                     singleLine = false,
+                )
+            }
+            if (!editProfileError.isNullOrBlank()) {
+                Text(
+                    text = editProfileError.orEmpty(),
+                    fontSize = 12.5.sp,
+                    color = Color(0xFFDC2626),
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
         }
