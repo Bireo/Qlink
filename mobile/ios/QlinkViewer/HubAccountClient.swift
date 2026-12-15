@@ -68,6 +68,7 @@ struct AccountDevice: Codable, Identifiable, Equatable {
     let allow_control: Bool?
     let is_favorite: Bool?
     var online: Bool
+    let host_online: Bool?
     let in_control: Bool?
     let controlled_by_id: String?
     let controlled_by_name: String?

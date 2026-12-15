@@ -1447,7 +1447,8 @@ pub async fn race_free_first_with_trickle(
         return Err(anyhow!("中转服务维护中，暂不可用"));
     }
     let read_local_nat = || NatType::from_hint(local_nat_hint.load(std::sync::atomic::Ordering::Relaxed));
-    let local_hotspot = nic::local_on_phone_hotspot();
+    let local_hotspot_ip = nic::detect_phone_hotspot().map(|(_, ip)| ip);
+    let local_hotspot = local_hotspot_ip.is_some();
     let remote_hotspot = remote_candidates.iter().any(|c| {
         c.kind_enum() == CandidateKind::LanV4
             && c.addr
@@ -1456,10 +1457,19 @@ pub async fn race_free_first_with_trickle(
                 .is_some_and(|sa| matches!(sa.ip(), IpAddr::V4(v4) if nic::is_phone_hotspot_v4(v4)))
     });
     let local_no_v6 = !nic::local_has_public_v6();
-    // Compute hotspot status per actual winning path so a USB-tethered iPhone (`172.20.10.x`)
-    // plugged into a broadband PC NEVER falsely chokes global IPv6 Direct or Wi-Fi LAN to 3.5 Mbps!
+    // Compute hotspot status per actual winning path (matching `/24` prefix against detected
+    // local phone hotspot IP, e.g. Xiaomi 14 `10.48.249.x`) so a USB-tethered iPhone (`172.20.10.x`)
+    // plugged into a broadband PC NEVER falsely chokes global IPv6 Direct or Wi-Fi LAN (`192.168.1.x`),
+    // while same-hotspot LAN sessions ARE properly paced for SoftAP's shallow Wi-Fi TX ring!
     let path_hotspot = |route: RouteKind, peer_addr: SocketAddr| -> bool {
-        classify_path_hotspot(route, peer_addr, local_hotspot, remote_hotspot, local_no_v6)
+        classify_path_hotspot_with_ip(
+            route,
+            peer_addr,
+            local_hotspot_ip,
+            local_hotspot,
+            remote_hotspot,
+            local_no_v6,
+        )
     };
 
     if !force_relay {
@@ -1713,15 +1723,13 @@ pub async fn race_free_first_with_trickle(
                     for &(kind, addr, prio) in &targets {
                         let allow = if prio == nic::OVERLAY_CANDIDATE_PRIORITY {
                             elapsed >= Duration::from_millis(140) || round >= 2
-                        } else if relay_assist {
-                            true
                         } else {
                             match kind {
                                 CandidateKind::LanV4 | CandidateKind::LanV6 => true,
-                                // Probe Public IPv6, UPnP IPv4, and STUN IPv4 in parallel after 20ms LAN-first
-                                // window so fast IPv4 P2P can beat slow cross-carrier IPv6 routes by RTT!
+                                // Always give LAN a 25ms head-start (even with relay_assist) so same-network
+                                // direct LAN beats dual-stack IPv6 cleanly before probing WAN/IPv6/STUN.
                                 CandidateKind::PublicV6 | CandidateKind::UpnpV4 | _ => {
-                                    elapsed >= Duration::from_millis(20) || round >= 1
+                                    elapsed >= Duration::from_millis(25) || round >= 1
                                 }
                             }
                         };
@@ -1921,10 +1929,13 @@ pub async fn race_free_first_with_trickle(
                                 rtt_ms,
                                 hotspot_link: path_hotspot(route, pkt.from),
                             };
-                            // Immediate win ONLY for LAN Direct or ultra-low <=12ms P2P.
-                            // Never let a 25-35ms carrier IPv6/IPv4 hairpin abort a pending 5ms
-                            // same-hotspot / same-Wi-Fi LAN candidate before it replies!
-                            if route == RouteKind::LanDirect || rtt_ms <= 12.0 {
+                            // Immediate win ONLY for direct LAN, or <=12ms P2P when NO LAN candidates exist!
+                            // On same-network Wi-Fi / hotspot with dual-stack IPv6 (e.g. 11.2ms IPv6 vs 10ms LAN),
+                            // NEVER let IPv6 short-circuit before pending LAN candidates have a chance to reply!
+                            let has_lan_candidates = targets
+                                .iter()
+                                .any(|(k, _, _)| matches!(k, CandidateKind::LanV4 | CandidateKind::LanV6));
+                            if route == RouteKind::LanDirect || (!has_lan_candidates && rtt_ms <= 12.0) {
                                 aux_guard.abort_all();
                                 mux.set_relay_route(None);
                                 tracing::info!(
@@ -1937,12 +1948,22 @@ pub async fn race_free_first_with_trickle(
                             }
                             let is_better = match &best_won {
                                 None => true,
-                                Some(prev) => rtt_ms + 3.0 < prev.rtt_ms,
+                                Some(prev) => {
+                                    if route == RouteKind::LanDirect && prev.route != RouteKind::LanDirect {
+                                        true
+                                    } else if prev.route == RouteKind::LanDirect && route != RouteKind::LanDirect {
+                                        false
+                                    } else {
+                                        rtt_ms + 3.0 < prev.rtt_ms
+                                    }
+                                }
                             };
                             if is_better {
                                 best_won = Some(candidate);
                             }
-                            let settle_ms = if rtt_ms > 60.0 {
+                            let settle_ms = if has_lan_candidates {
+                                150
+                            } else if rtt_ms > 60.0 {
                                 ((rtt_ms * 1.1) as u64).clamp(90, 220)
                             } else {
                                 90
@@ -2125,6 +2146,31 @@ pub async fn race_free_first_with_trickle(
     Err(anyhow!("直连与中转通道均不可用，请检查网络后重试"))
 }
 
+fn classify_path_hotspot_with_ip(
+    route: RouteKind,
+    peer_addr: SocketAddr,
+    local_hotspot_ip: Option<std::net::Ipv4Addr>,
+    local_hotspot: bool,
+    remote_hotspot: bool,
+    local_no_v6: bool,
+) -> bool {
+    match route {
+        RouteKind::Ipv6Direct => false,
+        RouteKind::LanDirect => match peer_addr.ip() {
+            IpAddr::V4(v4) => {
+                nic::is_phone_hotspot_v4(v4)
+                    || local_hotspot_ip
+                        .is_some_and(|hs| hs.octets()[..3] == v4.octets()[..3])
+            }
+            IpAddr::V6(_) => false,
+        },
+        RouteKind::Ipv4P2p | RouteKind::RelayBackup => {
+            remote_hotspot || (local_hotspot && local_no_v6)
+        }
+    }
+}
+
+#[cfg(test)]
 fn classify_path_hotspot(
     route: RouteKind,
     peer_addr: SocketAddr,
@@ -2132,15 +2178,7 @@ fn classify_path_hotspot(
     remote_hotspot: bool,
     local_no_v6: bool,
 ) -> bool {
-    match route {
-        RouteKind::Ipv6Direct => false,
-        RouteKind::LanDirect => {
-            matches!(peer_addr.ip(), IpAddr::V4(v4) if nic::is_phone_hotspot_v4(v4))
-        }
-        RouteKind::Ipv4P2p | RouteKind::RelayBackup => {
-            remote_hotspot || (local_hotspot && local_no_v6)
-        }
-    }
+    classify_path_hotspot_with_ip(route, peer_addr, None, local_hotspot, remote_hotspot, local_no_v6)
 }
 
 #[cfg(test)]
@@ -2780,5 +2818,24 @@ mod tests {
         assert!(!classify_path_hotspot(RouteKind::Ipv4P2p, pub_v4, true, false, false));
         // Remote peer on phone hotspot subnet over IPv4 P2P IS a hotspot link
         assert!(classify_path_hotspot(RouteKind::Ipv4P2p, pub_v4, false, true, false));
+        // Xiaomi 14 randomized `10.48.249.x` hotspot matches `/24` on LanDirect without affecting 192.168.1.x
+        let xiaomi_hs_local: std::net::Ipv4Addr = "10.48.249.24".parse().unwrap();
+        let xiaomi_hs_peer: SocketAddr = "10.48.249.124:61008".parse().unwrap();
+        assert!(classify_path_hotspot_with_ip(
+            RouteKind::LanDirect,
+            xiaomi_hs_peer,
+            Some(xiaomi_hs_local),
+            true,
+            false,
+            false,
+        ));
+        assert!(!classify_path_hotspot_with_ip(
+            RouteKind::LanDirect,
+            wifi_lan,
+            Some(xiaomi_hs_local),
+            true,
+            false,
+            false,
+        ));
     }
 }

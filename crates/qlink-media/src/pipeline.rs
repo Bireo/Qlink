@@ -43,6 +43,7 @@ impl FrameCadence {
 /// - High-refresh monitors (144/240Hz) -> enforces `min_interval - vsync_slack` so target FPS is capped.
 pub struct CaptureRateLimiter {
     last_emit: Option<Instant>,
+    next_deadline: Option<Instant>,
     vsync_slack: Duration,
 }
 
@@ -56,22 +57,49 @@ impl CaptureRateLimiter {
     pub fn new() -> Self {
         Self {
             last_emit: None,
-            vsync_slack: Duration::from_micros(1700),
+            next_deadline: None,
+            vsync_slack: Duration::from_micros(2000),
         }
     }
 
+    /// Drift-free phase-locked deficit:
+    /// - High-refresh targets (>=90fps, e.g. 144Hz on a 300Hz display where VSync #2 is 6.67ms and
+    ///   VSync #3 is 10.0ms) get a 2.0ms slack + phase-locked deadline so 0.5ms OS timer jitter
+    ///   NEVER misses VSync #2 and collapses 144Hz down to 100-110fps!
     pub fn deficit(&self, now: Instant, min_interval: Duration) -> Duration {
         let Some(last) = self.last_emit else {
             return Duration::ZERO;
         };
-        let slack = self.vsync_slack.min(min_interval / 10);
-        let effective = min_interval.saturating_sub(slack);
-        let elapsed = now.saturating_duration_since(last);
-        effective.saturating_sub(elapsed)
+        let idle_reset = min_interval.saturating_mul(2);
+        if now.saturating_duration_since(last) >= idle_reset {
+            return Duration::ZERO;
+        }
+        let slack = if min_interval <= Duration::from_millis(12) {
+            self.vsync_slack.min(min_interval / 3)
+        } else {
+            self.vsync_slack.min(min_interval / 10)
+        };
+        let deadline = self
+            .next_deadline
+            .unwrap_or(last + min_interval)
+            .checked_sub(slack)
+            .unwrap_or(last);
+        deadline.saturating_duration_since(now)
     }
 
     pub fn record_emitted(&mut self, now: Instant) {
         self.last_emit = Some(now);
+        self.next_deadline = None;
+    }
+
+    /// Advances the phase-locked deadline without accumulating Windows timer overshoot.
+    pub fn record_emitted_with_interval(&mut self, now: Instant, min_interval: Duration) {
+        self.last_emit = Some(now);
+        let next = match self.next_deadline {
+            Some(prev) if now.saturating_duration_since(prev) < min_interval => prev + min_interval,
+            _ => now + min_interval,
+        };
+        self.next_deadline = Some(next);
     }
 }
 
@@ -477,11 +505,24 @@ impl<U> BatchDecodeScheduler<U> {
         self.queue.clear();
     }
 
-    /// Consumes up to `max_batch` units within `budget`, returning only the newest decoded picture `P`.
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Consumes frames for one decode tick:
+    /// - Under normal high-FPS delivery (`queue.len() <= 2`), decodes **1 frame at a time** so
+    ///   120/144/240Hz streams present every single frame smoothly instead of collapsing bursts to <60 FPS.
+    /// - Under congestion backlog (`queue.len() >= 3`), drains up to `max_batch` within `budget`
+    ///   returning only the newest picture `P` to eliminate latency pile-up.
     pub fn drain_tick<P>(&mut self, mut decode: impl FnMut(U) -> Option<P>) -> Option<P> {
         let started = Instant::now();
         let mut newest = None;
-        for _ in 0..self.max_batch {
+        let step_limit = if self.queue.len() <= 2 { 1 } else { self.max_batch };
+        for _ in 0..step_limit {
             let Some((unit, _)) = self.queue.pop_front() else {
                 break;
             };

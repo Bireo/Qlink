@@ -1,7 +1,35 @@
 import Foundation
+import LocalAuthentication
 import QlinkCore
 import SwiftUI
 import UIKit
+
+/// Authenticates the device owner via Face ID / Touch ID with automatic system passcode fallback.
+/// Allows graceful completion when the device has no passcode set so dev devices are never deadlocked.
+@MainActor
+func authenticateWithDeviceOwner(reason: String, completion: @escaping (Bool, String?) -> Void) {
+    let context = LAContext()
+    var authError: NSError?
+    if !context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) {
+        if let err = authError, err.domain == LAError.errorDomain, err.code == LAError.passcodeNotSet.rawValue {
+            completion(true, nil)
+            return
+        }
+        completion(false, authError?.localizedDescription ?? "身份验证不可用")
+        return
+    }
+    context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, error in
+        let isNoPasscode = (error as? LAError)?.code == .passcodeNotSet
+        let errMessage = error?.localizedDescription
+        Task { @MainActor in
+            if success || isNoPasscode {
+                completion(true, nil)
+            } else {
+                completion(false, errMessage)
+            }
+        }
+    }
+}
 
 enum IOSControlInputMode: String { case touch, mousePointer }
 
@@ -185,6 +213,12 @@ final class RemoteSessionStore: ObservableObject {
     @Published var forceRelayBoost = false
     @Published var allowPureRelay = true
     @Published var annotateMode = false
+    @Published var mobileOrientationLock: IOSMobileOrientationLock = .autoFollow
+    @Published var mobileLocalZoomMode = false
+    @Published var mobileNavCollapsed = false
+    @Published var mobileTwoFingerNav = true
+    @Published var mobileTextBarOpen = false
+    @Published var isAssistSession = false
     private(set) var activeTargetDeviceId: String = ""
 
     private struct PerDeviceQualityMemory: Codable {
@@ -313,11 +347,26 @@ final class RemoteSessionStore: ObservableObject {
         mouseButtonsOpacity = min(1.0, max(0.15, mop))
     }
 
-    /// Loads silently remembered quality settings for a specific target device (falls back to global defaults).
+    private func loadAutoUnlockMemory(for cleanId: String) {
+        if !cleanId.isEmpty {
+            let enabledKey = "qlink.sec.autounlock.\(cleanId)"
+            let pwdKey = "qlink.sec.autounlock.pwd.\(cleanId)"
+            if defaults.object(forKey: enabledKey) != nil || defaults.object(forKey: pwdKey) != nil {
+                autoUnlockEnabled = defaults.bool(forKey: enabledKey)
+                autoUnlockPassword = defaults.string(forKey: pwdKey) ?? ""
+                return
+            }
+        }
+        autoUnlockEnabled = defaults.bool(forKey: "qlink.sec.autounlock")
+        autoUnlockPassword = defaults.string(forKey: "qlink.sec.autounlock.pwd") ?? ""
+    }
+
+    /// Loads silently remembered quality & per-device auto-unlock settings for a specific target device.
     func loadQualityMemory(for deviceId: String) {
         let cleanId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
         activeTargetDeviceId = cleanId
         syncPrefsFromDefaults()
+        loadAutoUnlockMemory(for: cleanId)
         guard !cleanId.isEmpty,
               let data = defaults.data(forKey: "qlink.devqual.\(cleanId)"),
               let mem = try? JSONDecoder().decode(PerDeviceQualityMemory.self, from: data) else {
@@ -409,8 +458,13 @@ final class RemoteSessionStore: ObservableObject {
         defaults.set(quickSwitchScreenInTopBar, forKey: "qlink.screen.quick")
         defaults.set(adaptiveNotchAvoidance, forKey: "qlink.screen.notch")
         defaults.set(micQuickBarVisible, forKey: "qlink.mic.bar")
-        defaults.set(autoUnlockEnabled, forKey: "qlink.sec.autounlock")
-        defaults.set(autoUnlockPassword, forKey: "qlink.sec.autounlock.pwd")
+        if !activeTargetDeviceId.isEmpty {
+            defaults.set(autoUnlockEnabled, forKey: "qlink.sec.autounlock.\(activeTargetDeviceId)")
+            defaults.set(autoUnlockPassword, forKey: "qlink.sec.autounlock.pwd.\(activeTargetDeviceId)")
+        } else {
+            defaults.set(autoUnlockEnabled, forKey: "qlink.sec.autounlock")
+            defaults.set(autoUnlockPassword, forKey: "qlink.sec.autounlock.pwd")
+        }
         defaults.set(lockOnDisconnect, forKey: "qlink.sec.lockexit")
         defaults.set(hostMuted, forKey: "qlink.sec.mutehost")
         defaults.set(restoreHostSoundOnExit, forKey: "qlink.sec.restoremute")
@@ -492,6 +546,15 @@ final class RemoteSessionStore: ObservableObject {
         lockOnDisconnect = lock
         persist()
         bridge.sendHostCommand(action: QLINK_HOST_ACTION_LOCK_ON_EXIT, enabled: lock)
+    }
+
+    func triggerAutoUnlockNow(using bridge: QlinkBridge) {
+        guard bridge.isConnected, !viewOnly, !autoUnlockPassword.isEmpty else { return }
+        bridge.sendHostCommand(
+            action: QLINK_HOST_ACTION_UNLOCK_SESSION,
+            enabled: true,
+            arg: autoUnlockPassword
+        )
     }
 
     func switchDisplay(_ idx: UInt32, bridge: QlinkBridge) {

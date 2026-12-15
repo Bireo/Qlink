@@ -26,6 +26,7 @@ cargo ndk --platform 26 -t arm64-v8a -t x86_64 build --release -p qlink-mobile-f
 cp "$ROOT/target/aarch64-linux-android/release/libqlink_mobile_ffi.a" "$CPP_LIBS/arm64-v8a/libqlink_mobile_ffi.a"
 cp "$ROOT/target/x86_64-linux-android/release/libqlink_mobile_ffi.a" "$CPP_LIBS/x86_64/libqlink_mobile_ffi.a"
 cp "$ROOT/crates/qlink-mobile-ffi/include/qlink_mobile.h" "$ROOT/mobile/android/app/src/main/cpp/qlink_mobile.h"
+cp "$ROOT/crates/qlink-mobile-ffi/include/qlink_mobile_host.h" "$ROOT/mobile/android/app/src/main/cpp/qlink_mobile_host.h"
 
 ls -lh "$CPP_LIBS/arm64-v8a/libqlink_mobile_ffi.a" "$CPP_LIBS/x86_64/libqlink_mobile_ffi.a"
 echo "Built Android static libqlink_mobile_ffi.a into $CPP_LIBS"

@@ -593,6 +593,9 @@ pub struct MyDeviceView {
     pub hardware: Option<serde_json::Value>,
     pub installed_apps: Vec<accounts::InstalledAppInfo>,
     pub online: bool,
+    /// True only when the device currently has an active Host signaling registration
+    /// (distinguishes mobile devices running Host mode from mobile Viewer-only heartbeats).
+    pub host_online: bool,
     pub in_control: bool,
     pub controlled_by_id: String,
     pub controlled_by_name: String,
@@ -2530,6 +2533,7 @@ async fn my_devices_handler(
                 hardware: d.hardware,
                 installed_apps: d.installed_apps,
                 online: live.is_some() || mobile_online,
+                host_online: live.is_some(),
                 in_control: ctrl.is_some(),
                 controlled_by_id: ctrl.map(|c| c.controller_device_id.clone()).unwrap_or_default(),
                 controlled_by_name: ctrl.map(|c| c.controller_name.clone()).unwrap_or_default(),

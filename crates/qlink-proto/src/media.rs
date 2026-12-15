@@ -26,6 +26,8 @@ pub const MEDIA_INPUT_WHEEL: u8 = 0x26;
 pub const MEDIA_INPUT_DISCRETE: u8 = 0x27;
 /// 0-RTT XOR-parity FEC datagram covering a group of 4 consecutive `MEDIA_AUDIO_OPUS` packets.
 pub const MEDIA_AUDIO_OPUS_FEC: u8 = 0x28;
+/// 0-RTT N+1 XOR-parity FEC datagram covering 2 consecutive `MEDIA_AUDIO_ADPCM` packets (984B < 1157B MTU).
+pub const MEDIA_AUDIO_ADPCM_FEC: u8 = 0x29;
 
 /// Flags for `VideoShardHeader` (`0x10` uses bits 0..1; `0x11` additionally uses bits 2..5).
 pub const FLAG_KEYFRAME: u8 = 0x01;
@@ -205,7 +207,8 @@ impl AudioPacketHeader {
             || (data[0] != MEDIA_AUDIO_OPUS
                 && data[0] != MEDIA_AUDIO_ADPCM
                 && data[0] != MEDIA_MIC_ADPCM
-                && data[0] != MEDIA_AUDIO_OPUS_FEC)
+                && data[0] != MEDIA_AUDIO_OPUS_FEC
+                && data[0] != MEDIA_AUDIO_ADPCM_FEC)
         {
             return None;
         }
@@ -348,8 +351,12 @@ pub const DISCRETE_KIND_KEY: u8 = 1;
 pub const DISCRETE_KIND_MOUSE_BUTTON: u8 = 2;
 pub const DISCRETE_FLAG_PRESSED: u8 = 0x01;
 pub const DISCRETE_FLAG_EXTENDED: u8 = 0x02;
+/// Bit2: datagram carries 8 trailing bytes of causal normalized `(x: f32 BE, y: f32 BE)` click coordinates
+/// so 0-RTT `0x27` mouse clicks never overtake reliable `MouseAbs` and click at a stale position.
+pub const DISCRETE_FLAG_HAS_POS: u8 = 0x04;
+pub const FAST_DISCRETE_INPUT_WITH_POS_LEN: usize = FAST_DISCRETE_INPUT_LEN + 8;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FastDiscreteInputDatagram {
     pub input_seq: u32,
     pub ev_type: u8,
@@ -357,6 +364,7 @@ pub struct FastDiscreteInputDatagram {
     pub extended: bool,
     pub code: u32,
     pub scan_code: u16,
+    pub pos: Option<(f32, f32)>,
 }
 
 impl FastDiscreteInputDatagram {
@@ -368,10 +376,21 @@ impl FastDiscreteInputDatagram {
             extended,
             code: vk_code,
             scan_code,
+            pos: None,
         }
     }
 
     pub fn mouse_button(input_seq: u32, button: u32, pressed: bool) -> Self {
+        Self::mouse_button_at(input_seq, button, pressed, None)
+    }
+
+    pub fn mouse_button_at(
+        input_seq: u32,
+        button: u32,
+        pressed: bool,
+        pos: Option<(f32, f32)>,
+    ) -> Self {
+        let valid_pos = pos.filter(|(x, y)| x.is_finite() && y.is_finite());
         Self {
             input_seq,
             ev_type: DISCRETE_KIND_MOUSE_BUTTON,
@@ -379,13 +398,21 @@ impl FastDiscreteInputDatagram {
             extended: false,
             code: button,
             scan_code: 0,
+            pos: valid_pos,
         }
     }
 
     pub fn encode(&self) -> Bytes {
-        let mut buf = BytesMut::with_capacity(FAST_DISCRETE_INPUT_LEN);
+        let valid_pos = self.pos.filter(|(x, y)| x.is_finite() && y.is_finite());
+        let cap = if valid_pos.is_some() {
+            FAST_DISCRETE_INPUT_WITH_POS_LEN
+        } else {
+            FAST_DISCRETE_INPUT_LEN
+        };
+        let mut buf = BytesMut::with_capacity(cap);
         let flags = (if self.pressed { DISCRETE_FLAG_PRESSED } else { 0 })
-            | (if self.extended { DISCRETE_FLAG_EXTENDED } else { 0 });
+            | (if self.extended { DISCRETE_FLAG_EXTENDED } else { 0 })
+            | (if valid_pos.is_some() { DISCRETE_FLAG_HAS_POS } else { 0 });
         buf.put_u8(MEDIA_INPUT_DISCRETE);
         buf.put_u32(self.input_seq);
         buf.put_u8(self.ev_type);
@@ -393,11 +420,17 @@ impl FastDiscreteInputDatagram {
         buf.put_u32(self.code);
         buf.put_u16(self.scan_code);
         buf.put_u8(0);
+        if let Some((x, y)) = valid_pos {
+            buf.put_f32(x.clamp(0.0, 1.0));
+            buf.put_f32(y.clamp(0.0, 1.0));
+        }
         buf.freeze()
     }
 
     pub fn decode(mut data: Bytes) -> Option<Self> {
-        if data.len() != FAST_DISCRETE_INPUT_LEN || data[0] != MEDIA_INPUT_DISCRETE {
+        if (data.len() != FAST_DISCRETE_INPUT_LEN && data.len() != FAST_DISCRETE_INPUT_WITH_POS_LEN)
+            || data[0] != MEDIA_INPUT_DISCRETE
+        {
             return None;
         }
         let _kind = data.get_u8();
@@ -410,9 +443,24 @@ impl FastDiscreteInputDatagram {
             return None;
         }
         let flags = data.get_u8();
+        let has_pos = (flags & DISCRETE_FLAG_HAS_POS) != 0;
+        let expected_remaining = if has_pos { 7 + 8 } else { 7 };
+        if data.remaining() != expected_remaining {
+            return None;
+        }
         let code = data.get_u32();
         let scan_code = data.get_u16();
         let _reserved = data.get_u8();
+        let pos = if has_pos {
+            let x = data.get_f32();
+            let y = data.get_f32();
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)))
+        } else {
+            None
+        };
         Some(Self {
             input_seq,
             ev_type,
@@ -420,6 +468,7 @@ impl FastDiscreteInputDatagram {
             extended: (flags & DISCRETE_FLAG_EXTENDED) != 0,
             code,
             scan_code,
+            pos,
         })
     }
 }
@@ -607,6 +656,14 @@ mod tests {
         let db = FastDiscreteInputDatagram::mouse_button(102, 1, false);
         let dec_db = FastDiscreteInputDatagram::decode(db.encode()).unwrap();
         assert_eq!(dec_db, db);
+        assert_eq!(dec_db.pos, None);
+
+        let db_pos = FastDiscreteInputDatagram::mouse_button_at(103, 1, true, Some((0.25, 0.75)));
+        let raw_pos = db_pos.encode();
+        assert_eq!(raw_pos.len(), FAST_DISCRETE_INPUT_WITH_POS_LEN);
+        let dec_pos = FastDiscreteInputDatagram::decode(raw_pos).unwrap();
+        assert_eq!(dec_pos, db_pos);
+        assert_eq!(dec_pos.pos, Some((0.25, 0.75)));
 
         // input_seq == 0 must be rejected on fast discrete companion datagram
         let bad_seq = FastDiscreteInputDatagram::key(0, 0x41, 0x1E, true, false);

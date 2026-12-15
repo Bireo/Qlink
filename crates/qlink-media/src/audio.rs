@@ -295,17 +295,35 @@ const AUDIO_FEC_HEADER_LEN: usize = 7;
 ///
 /// Emits 1 parity packet per `AUDIO_FEC_GROUP_SIZE` (4) contiguous packets (+25% bandwidth -> ~120 kbps
 /// total vs 387 kbps ADPCM), recovering any single lost Opus packet in 0 RTT bit-for-bit.
-#[derive(Default)]
 pub struct AudioXorFecEncoder {
+    group_size: u8,
     base_seq: Option<u32>,
     count: u8,
     xor_len: u16,
     xor_buf: Vec<u8>,
 }
 
+impl Default for AudioXorFecEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AudioXorFecEncoder {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_group_size(AUDIO_FEC_GROUP_SIZE as u8)
+    }
+
+    /// Creates an XOR-parity encoder emitting 1 parity packet per `group_size` contiguous packets (`2..=8`).
+    /// Stereo ADPCM uses `group_size = 2` (N+1 = 2+1) for minimal 20ms recovery latency and 10-15% loss resilience.
+    pub fn with_group_size(group_size: u8) -> Self {
+        Self {
+            group_size: group_size.clamp(2, 8),
+            base_seq: None,
+            count: 0,
+            xor_len: 0,
+            xor_buf: Vec::new(),
+        }
     }
 
     pub fn reset(&mut self) {
@@ -315,8 +333,8 @@ impl AudioXorFecEncoder {
         self.xor_buf.clear();
     }
 
-    /// Feeds one encoded Opus packet `(seq, payload)`. Returns `Some(fec_payload)` once a group of
-    /// `AUDIO_FEC_GROUP_SIZE` contiguous packets completes.
+    /// Feeds one encoded audio packet `(seq, payload)`. Returns `Some(fec_payload)` once a group of
+    /// `self.group_size` contiguous packets completes.
     pub fn push(&mut self, seq: u32, payload: &[u8]) -> Option<Vec<u8>> {
         if payload.len() > u16::MAX as usize {
             self.reset();
@@ -337,7 +355,7 @@ impl AudioXorFecEncoder {
         }
         self.count += 1;
 
-        if usize::from(self.count) >= AUDIO_FEC_GROUP_SIZE {
+        if self.count >= self.group_size {
             let base = self.base_seq?;
             let mut out = Vec::with_capacity(AUDIO_FEC_HEADER_LEN + self.xor_buf.len());
             out.extend_from_slice(&base.to_be_bytes());
@@ -602,6 +620,40 @@ mod tests {
             rms > 6_000.0,
             "Fullband CELT 192kbps must preserve 14kHz high-frequency energy without speech low-pass rolloff (rms={rms:.1})"
         );
+    }
+
+    #[test]
+    fn adpcm_n_plus_1_xor_fec_fits_single_datagram_and_recovers_lost_packet() {
+        let mut enc = StereoAdpcmEncoder::new();
+        let mut fec_enc = AudioXorFecEncoder::with_group_size(2);
+        let mut fec_dec = AudioXorFecDecoder::new();
+
+        let make_pcm = |f: usize| {
+            let mut pcm = Vec::with_capacity(AUDIO_FRAME_SAMPLES * 2);
+            for i in 0..AUDIO_FRAME_SAMPLES {
+                let t = (f * AUDIO_FRAME_SAMPLES + i) as f32 / AUDIO_SAMPLE_RATE as f32;
+                let l = ((t * 520.0 * std::f32::consts::TAU).sin() * 18_000.0) as i16;
+                let r = ((t * 780.0 * std::f32::consts::TAU).sin() * 14_000.0) as i16;
+                pcm.push(l);
+                pcm.push(r);
+            }
+            pcm
+        };
+        let p0 = enc.encode_packet(&make_pcm(0));
+        let p1 = enc.encode_packet(&make_pcm(1));
+        assert!(fec_enc.push(100, &p0).is_none());
+        let parity = fec_enc.push(101, &p1).expect("2-packet ADPCM group must emit XOR parity");
+        // Must fit comfortably inside a single 1200B-MTU QUIC datagram (~1157B max)
+        assert!(
+            qlink_proto::media::AUDIO_HEADER_LEN + parity.len() <= 1050,
+            "ADPCM XOR-FEC datagram {}B exceeds safe 1200B MTU budget",
+            qlink_proto::media::AUDIO_HEADER_LEN + parity.len()
+        );
+        // Drop packet 100, deliver 101 + parity -> exact bit-for-bit recovery!
+        assert!(fec_dec.push_data(101, &p1).is_none());
+        let (rec_seq, rec_bytes) = fec_dec.push_parity(&parity).expect("must recover seq 100");
+        assert_eq!(rec_seq, 100);
+        assert_eq!(rec_bytes, p0);
     }
 
     #[test]

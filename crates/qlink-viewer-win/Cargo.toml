@@ -15,6 +15,7 @@ dev-telemetry = ["qlink-media/dev-telemetry"]
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+data-encoding.workspace = true
 directories.workspace = true
 qlink-core.workspace = true
 qlink-media.workspace = true

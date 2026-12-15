@@ -57,6 +57,7 @@ class QlinkNative(identityPath: String?) {
         const val HOST_ACTION_CREATE_VIRTUAL_DISPLAY = 16
         const val HOST_ACTION_DESTROY_VIRTUAL_DISPLAY = 17
         const val HOST_ACTION_CONFIGURE_VIRTUAL_DISPLAY = 18
+        const val HOST_ACTION_UNLOCK_SESSION = 19
 
         fun initDevLog(logDir: String, platform: String = "android", isDev: Boolean = BuildConfig.IS_DEV_CHANNEL): Int =
             if (nativeLoaded) runCatching { nativeInitDevLog(0L, logDir, platform, isDev) }.getOrDefault(-1) else -1

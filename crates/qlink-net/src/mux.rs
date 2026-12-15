@@ -145,6 +145,8 @@ pub struct PeerAliasState {
     pub rescue_guard_until: Instant,
     pub armed_relay: Option<RelayRoute>,
     pub known_direct: Option<SocketAddr>,
+    pub known_direct_v4: Option<SocketAddr>,
+    pub known_direct_v6: Option<SocketAddr>,
     pub switch_count: u64,
     pub last_quic_rx_at: Instant,
     /// Duration (in ms) of continuous unanswered outbound QUIC traffic (`0` when idle or receiving ACKs/data).
@@ -433,6 +435,8 @@ impl MuxHandle {
         let now_ms = self.mux_origin.elapsed().as_millis() as u64;
         self.last_quic_rx_ms.store(now_ms, Ordering::Relaxed);
         self.unanswered_since_ms_plus1.store(0, Ordering::Relaxed);
+        let known_direct_v4 = known_direct.filter(SocketAddr::is_ipv4);
+        let known_direct_v6 = known_direct.filter(SocketAddr::is_ipv6);
         *self.peer_alias.write().unwrap() = Some(PeerAliasState {
             logical_peer: unwrap_v4_mapped(logical_peer),
             active: norm_active,
@@ -440,6 +444,8 @@ impl MuxHandle {
             rescue_guard_until: Instant::now(),
             armed_relay,
             known_direct,
+            known_direct_v4,
+            known_direct_v6,
             switch_count: 0,
             last_quic_rx_at: Instant::now(),
             unanswered_tx_ms: 0,
@@ -449,9 +455,27 @@ impl MuxHandle {
 
     /// Pre-registers a verified P2P candidate address so inbound Direct QUIC packets from it
     /// are transparently rewritten to `logical_peer` even before the outbound flip completes.
+    /// Maintains separate v4/v6 slots so concurrent dual-stack probes never clobber the active family.
     pub fn register_known_direct(&self, addr: SocketAddr) {
         if let Some(alias) = self.peer_alias.write().unwrap().as_mut() {
-            alias.known_direct = Some(unwrap_v4_mapped(addr));
+            let norm = unwrap_v4_mapped(addr);
+            alias.known_direct = Some(norm);
+            if norm.is_ipv6() {
+                alias.known_direct_v6 = Some(norm);
+            } else {
+                alias.known_direct_v4 = Some(norm);
+            }
+        }
+    }
+
+    /// Returns the known direct address matching `prefer_v6`, falling back to `known_direct`.
+    pub fn known_direct_for_family(&self, prefer_v6: bool) -> Option<SocketAddr> {
+        let guard = self.peer_alias.read().unwrap();
+        let alias = guard.as_ref()?;
+        if prefer_v6 {
+            alias.known_direct_v6.or(alias.known_direct)
+        } else {
+            alias.known_direct_v4.or(alias.known_direct)
         }
     }
 
@@ -466,6 +490,11 @@ impl MuxHandle {
             PhysicalTarget::Direct(addr) => {
                 let norm = unwrap_v4_mapped(addr);
                 alias.known_direct = Some(norm);
+                if norm.is_ipv6() {
+                    alias.known_direct_v6 = Some(norm);
+                } else {
+                    alias.known_direct_v4 = Some(norm);
+                }
                 PhysicalTarget::Direct(norm)
             }
             PhysicalTarget::UdpRelay(route) => {
@@ -700,7 +729,11 @@ pub fn pin_udp_to_interface(sock: &UdpSocket, if_index: u32) -> io::Result<()> {
         )
     };
     if rc4 != 0 && rc6 != 0 {
+        tracing::warn!(if_index, rc4, rc6, "pin_udp_to_interface failed on both IPv4 and IPv6");
         return Err(io::Error::last_os_error());
+    }
+    if rc4 != 0 || rc6 != 0 {
+        tracing::debug!(if_index, rc4, rc6, "pin_udp_to_interface partial bind (single stack)");
     }
     Ok(())
 }
@@ -719,7 +752,26 @@ fn apply_low_latency_dscp(sock: &socket2::Socket, is_v6: bool) {
     if is_v6 {
         let _ = sock.set_tclass_v6(DSCP_AF41_TOS);
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    if is_v6 {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn setsockopt(fd: i32, level: i32, name: i32, value: *const u8, len: u32) -> i32;
+        }
+        const IPPROTO_IPV6: i32 = 41;
+        const IPV6_TCLASS: i32 = 36;
+        let tclass: i32 = DSCP_AF41_TOS as i32;
+        unsafe {
+            let _ = setsockopt(
+                sock.as_raw_fd(),
+                IPPROTO_IPV6,
+                IPV6_TCLASS,
+                (&tclass as *const i32).cast::<u8>(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios", target_os = "macos")))]
     let _ = is_v6;
 }
 
@@ -733,6 +785,8 @@ fn set_udp_buffers_best_effort(sock: &socket2::Socket, target_bytes: usize) {
         2 * 1024 * 1024,
         1024 * 1024,
         512 * 1024,
+        384 * 1024,
+        256 * 1024,
     ];
     for sz in steps {
         if sz <= target_bytes && sock.set_recv_buffer_size(sz).is_ok() {
@@ -1036,6 +1090,8 @@ impl MuxUdpSocket {
         if let Some(alias) = self.peer_alias.read().unwrap().as_ref() {
             let matches_direct = matches!(alias.active, PhysicalTarget::Direct(p) if p == from)
                 || alias.known_direct == Some(from)
+                || alias.known_direct_v4 == Some(from)
+                || alias.known_direct_v6 == Some(from)
                 || alias.logical_peer == from;
             if matches_direct {
                 self.last_quic_rx_ms.store(
@@ -1054,6 +1110,11 @@ impl MuxUdpSocket {
                 if alias.rescued_to_relay && matches!(alias.active, PhysicalTarget::UdpRelay(_)) {
                     alias.active = PhysicalTarget::Direct(from);
                     alias.known_direct = Some(from);
+                    if from.is_ipv6() {
+                        alias.known_direct_v6 = Some(from);
+                    } else {
+                        alias.known_direct_v4 = Some(from);
+                    }
                     alias.dual_send = None;
                     alias.rescued_to_relay = false;
                     alias.switch_count = alias.switch_count.saturating_add(1);

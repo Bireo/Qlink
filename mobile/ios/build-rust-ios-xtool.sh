@@ -58,6 +58,7 @@ fi
 
 mkdir -p "$HDR_DIR" "$LIBS_DIR"
 cp "$ROOT/crates/qlink-mobile-ffi/include/qlink_mobile.h" "$HDR_DIR/qlink_mobile.h"
+cp "$ROOT/crates/qlink-mobile-ffi/include/qlink_mobile_host.h" "$HDR_DIR/qlink_mobile_host.h"
 
 echo "[xtool-rust] Building qlink-mobile-ffi ($PROFILE, aarch64-apple-ios, staticlib)..."
 (cd "$ROOT" && cargo rustc "${CARGO_FLAGS[@]}" --lib --crate-type staticlib)

@@ -1667,6 +1667,13 @@ async fn serve_peer(
                             reg_bg.force_release_producer(0, tier, &ctrl_bg);
                         }
                     });
+                } else if is_ctrl {
+                    // Reset per-session FPS/thermal/mobile overrides when a new Controller attaches
+                    // to a still-live producer so a previous Mobile session's FPS cap never leaks.
+                    ctrl.target_fps.store(tier_fps, Ordering::Relaxed);
+                    ctrl.thermal_fps_cap.store(0, Ordering::Release);
+                    ctrl.peer_is_mobile.store(false, Ordering::Release);
+                    ctrl.force_reconfig.store(true, Ordering::Release);
                 }
                 (Some(sub), ctrl)
             }
@@ -2007,27 +2014,37 @@ async fn serve_peer(
                 0.0
             };
             if !video_sender.is_lan() {
-                if tx_rtt_q >= 150.0 {
+                // Surgical non-LAN delay-gradient guard (LAN/wired stays 100% uncapped):
+                // Catch cellular/WAN FIFO buildup early (+55ms sustained 600ms, or +140ms severe)
+                // with gentle -12% steps so 5G never snowballs into 1982ms bufferbloat / 4fps stalls,
+                // while allowing clean recovery back up to full manual ceiling once queue < 25ms!
+                if tx_rtt_q >= 55.0 {
                     high_q_since.get_or_insert_with(Instant::now);
-                } else if tx_rtt_q < 75.0 {
+                } else if tx_rtt_q < 25.0 {
                     high_q_since = None;
                 }
-                let severe_queue = tx_rtt_q >= 320.0;
-                let extreme_queue = tx_rtt_q >= 450.0;
+                let severe_queue = tx_rtt_q >= 140.0;
+                let extreme_queue = tx_rtt_q >= 280.0;
                 let sustained_queue = high_q_since
-                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(1000));
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(600));
                 if video_perms.is_controller() && (severe_queue || sustained_queue) {
                     let min_cd = if severe_queue {
-                        Duration::from_millis(1000)
+                        Duration::from_millis(800)
                     } else {
-                        Duration::from_millis(1600)
+                        Duration::from_millis(1000)
                     };
                     if last_local_backoff.elapsed() >= min_cd {
                         last_local_backoff = Instant::now();
                         if let Ok(mut sqc) = net_sqc_tx.lock() {
                             let cur_br = video_target_bitrate.load(Ordering::Relaxed);
                             let _ = sqc.on_send_pressure(tx_rtt_ms, 0, Instant::now());
-                            let scale_num = if severe_queue { 78u32 } else { 88u32 };
+                            let scale_num = if extreme_queue {
+                                78u32
+                            } else if severe_queue {
+                                84u32
+                            } else {
+                                88u32
+                            };
                             let is_auto_tx = video_auto_flag.load(Ordering::Relaxed);
                             let want_tier = video_manual_tier.load(Ordering::Acquire);
                             let floor_kbps = if is_auto_tx {
@@ -2268,6 +2285,7 @@ async fn serve_peer(
             vdd_status: vdd_snap.status.as_str().into(),
             vdd_backend: vdd_snap.backend.as_str().into(),
             vdd_solo_active: vdd_snap.solo_mode_active,
+            session_locked: system_ops::is_workstation_locked(),
         }
     };
 
@@ -2305,13 +2323,15 @@ async fn serve_peer(
             tools_only
         ),
     );
-    {
+    let mut last_session_locked = {
         let st_now = stream_state_rx.borrow().clone();
+        let initial_hs = build_host_status(&st_now, &producer_ctrl);
+        let locked_now = initial_hs.session_locked;
         let _ = peer
             .send_control(qlink_proto::control::ControlMessage {
                 seq: ctrl_seq,
                 ts_ms: 0,
-                payload: Some(ControlPayload::HostStatus(build_host_status(&st_now, &producer_ctrl))),
+                payload: Some(ControlPayload::HostStatus(initial_hs)),
             })
             .await;
         ctrl_seq = ctrl_seq.wrapping_add(1);
@@ -2323,7 +2343,13 @@ async fn serve_peer(
             })
             .await;
         ctrl_seq = ctrl_seq.wrapping_add(1);
-    }
+        locked_now
+    };
+
+    let mut lock_poll_interval = tokio::time::interval(Duration::from_secs(2));
+    lock_poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    lock_poll_interval.tick().await;
+    let unlock_in_progress = Arc::new(AtomicBool::new(false));
 
     loop {
         if stop.load(Ordering::Acquire) {
@@ -2450,6 +2476,29 @@ async fn serve_peer(
                     }
                     continue;
                 }
+                _ = lock_poll_interval.tick() => {
+                    let now_locked = system_ops::is_workstation_locked();
+                    if now_locked != last_session_locked {
+                        last_session_locked = now_locked;
+                        tracing::info!(
+                            session_locked = now_locked,
+                            "Host workstation lock-screen state transitioned"
+                        );
+                        let st_now = stream_state_rx.borrow().clone();
+                        let _ = peer
+                            .send_control(qlink_proto::control::ControlMessage {
+                                seq: ctrl_seq,
+                                ts_ms: 0,
+                                payload: Some(ControlPayload::HostStatus(build_host_status(
+                                    &st_now,
+                                    &producer_ctrl,
+                                ))),
+                            })
+                            .await;
+                        ctrl_seq = ctrl_seq.wrapping_add(1);
+                    }
+                    continue;
+                }
             }
         };
         let Some(msg) = next_ctrl else { break };
@@ -2470,6 +2519,9 @@ async fn serve_peer(
                                 "android" | "ios"
                             );
                             producer_ctrl.peer_is_mobile.store(is_mobile, Ordering::Release);
+                            if !is_mobile {
+                                producer_ctrl.thermal_fps_cap.store(0, Ordering::Release);
+                            }
                             peer_protocol_v2.store(v2, Ordering::Release);
                             if h.max_width >= 640 && h.max_height >= 360 {
                                 let pw = peer_max_w.swap(h.max_width, Ordering::AcqRel);
@@ -2867,18 +2919,194 @@ async fn serve_peer(
                                     None
                                 };
                                 let applied_res = if let Some(idx) = restore_req {
+                                    // Instantly disable GPU Super-Resolution AND strictly restore physical display
+                                    // BEFORE unplugging any Solo Virtual Display ("先亮物理屏再拔虚拟屏", zero DPI mutation).
+                                    let had_sr = producer_ctrl.super_res_target.swap(0, Ordering::AcqRel) != 0;
+                                    let mgr = qlink_vdd::VirtualDisplayManager::global();
+                                    let had_vdd = mgr.is_solo_mode_active()
+                                        || !mgr.status_snapshot().active_monitor_uids.is_empty();
                                     tokio::task::spawn_blocking(move || {
-                                        system_ops::restore_display_resolution(idx)
-                                            .map(|(w, h)| (idx, w, h, system_ops::enumerate_displays()))
+                                        if had_vdd {
+                                            let _ = qlink_vdd::VirtualDisplayManager::global().destroy_virtual_display("all");
+                                            std::thread::sleep(Duration::from_millis(250));
+                                        }
+                                        let displays_now = system_ops::enumerate_displays();
+                                        let restore_idx = displays_now
+                                            .iter()
+                                            .find(|d| d.index == idx && !d.is_virtual)
+                                            .or_else(|| displays_now.iter().find(|d| !d.is_virtual && d.is_primary))
+                                            .or_else(|| displays_now.iter().find(|d| !d.is_virtual))
+                                            .map(|d| d.index)
+                                            .unwrap_or(0);
+                                        let res = system_ops::restore_display_resolution(restore_idx)
+                                            .or_else(|_| {
+                                                let cur = displays_now
+                                                    .iter()
+                                                    .find(|d| d.index == restore_idx)
+                                                    .map(|d| (d.width, d.height))
+                                                    .unwrap_or((1920, 1080));
+                                                Ok(cur)
+                                            });
+                                        // If we exited a VDD, always reload capture so DXGI rebinds to physical monitor!
+                                        res.map(|(w, h)| (restore_idx, w, h, system_ops::enumerate_displays(), had_sr && !had_vdd))
                                     })
                                     .await
                                     .ok()
                                 } else {
                                     match system_ops::parse_resolution_arg(&trimmed) {
                                         Ok((idx, w, h)) => {
+                                            let sr_slot = producer_ctrl.super_res_target.clone();
                                             tokio::task::spawn_blocking(move || {
-                                                system_ops::apply_display_resolution(idx, w, h)
-                                                    .map(|(aw, ah)| (idx, aw, ah, system_ops::enumerate_displays()))
+                                                // If currently in Solo VDD and user explicitly chose a <=1080p physical mode,
+                                                // cleanly exit Solo VDD back to the physical display first ("先亮物理屏再拔虚拟屏")!
+                                                let mgr = qlink_vdd::VirtualDisplayManager::global();
+                                                let in_solo_vdd = mgr.is_solo_mode_active()
+                                                    || !mgr.status_snapshot().active_monitor_uids.is_empty();
+                                                if in_solo_vdd && w <= 1920 && h <= 1080 {
+                                                    sr_slot.store(0, Ordering::Release);
+                                                    let _ = mgr.destroy_virtual_display("all");
+                                                    std::thread::sleep(Duration::from_millis(250));
+                                                    let displays_now = system_ops::enumerate_displays();
+                                                    let phys_idx = displays_now
+                                                        .iter()
+                                                        .find(|d| !d.is_virtual && d.is_primary)
+                                                        .or_else(|| displays_now.iter().find(|d| !d.is_virtual))
+                                                        .map(|d| d.index)
+                                                        .unwrap_or(0);
+                                                    let (aw, ah) = system_ops::apply_display_resolution(phys_idx, w, h)
+                                                        .or_else(|_| system_ops::restore_display_resolution(phys_idx))
+                                                        .unwrap_or((w, h));
+                                                    return Ok((phys_idx, aw, ah, system_ops::enumerate_displays(), false));
+                                                }
+                                                match system_ops::apply_display_resolution(idx, w, h) {
+                                                    Ok((aw, ah)) => {
+                                                        sr_slot.store(0, Ordering::Release);
+                                                        Ok((idx, aw, ah, system_ops::enumerate_displays(), false))
+                                                    }
+                                                    Err(e) if e.to_string().contains("display_exceeds_edid") => {
+                                                        // Track 1 (Primary): True native 2K/4K rendering via installed Parsec/Qlink VDD
+                                                        // in SOLO mode with scale_pct=100 (NEVER mutates physical monitor DPI!).
+                                                        // Track 2 (Fallback): Fixed-sign pure-VRAM discrete-GPU Spatial SR + gentle RCAS.
+                                                        let snap = mgr.status_snapshot();
+                                                        let host_phys_hz = system_ops::primary_physical_refresh_hz();
+                                                        let vdd_hz = if w >= 3840 {
+                                                            // Cap 4K VDD to 60Hz so RTX 3060 NVENC (10-11ms/frame) stays rock-solid
+                                                            host_phys_hz.clamp(60, 60)
+                                                        } else {
+                                                            host_phys_hz.clamp(60, 120)
+                                                        };
+                                                        if snap.backend != qlink_vdd::VddBackendKind::None {
+                                                            let vdd_res = if let Some(existing_uid) = snap.active_monitor_uids.first() {
+                                                                let cfg_req = qlink_vdd::ConfigureVirtualDisplayReq {
+                                                                    monitor_uid: Some(existing_uid.clone()),
+                                                                    width: Some(w),
+                                                                    height: Some(h),
+                                                                    refresh_hz: Some(vdd_hz),
+                                                                    scale_pct: None, // NEVER mutate DPI!
+                                                                    mode: Some(qlink_vdd::VirtualDisplayMode::Solo),
+                                                                    hdr: None,
+                                                                };
+                                                                mgr.configure_virtual_display(cfg_req).map(|d| (d.monitor_uid, d.gdi_device_name))
+                                                            } else {
+                                                                let req = qlink_vdd::CreateVirtualDisplayReq {
+                                                                    width: w,
+                                                                    height: h,
+                                                                    refresh_hz: vdd_hz,
+                                                                    scale_pct: 100, // Strict 100% — NEVER touch Windows DPI scaling!
+                                                                    mode: qlink_vdd::VirtualDisplayMode::Solo,
+                                                                    hdr: false,
+                                                                    auto_destroy_on_exit: true,
+                                                                };
+                                                                mgr.create_virtual_display(req).map(|o| (o.display.monitor_uid, o.display.gdi_device_name))
+                                                            };
+                                                            if let Ok((uid, gdi_name)) = vdd_res {
+                                                                std::thread::sleep(Duration::from_millis(200));
+                                                                let displays = system_ops::enumerate_displays();
+                                                                // STRICT: only accept a verified virtual display, NEVER silently fall back to physical idx 0!
+                                                                if let Some(v_disp) = displays
+                                                                    .iter()
+                                                                    .find(|d| {
+                                                                        d.is_virtual
+                                                                            && (d.monitor_uid == uid
+                                                                                || (!gdi_name.is_empty() && d.device_name == gdi_name))
+                                                                    })
+                                                                    .or_else(|| displays.iter().find(|d| d.is_virtual))
+                                                                {
+                                                                    let v_idx = v_disp.index;
+                                                                    if let Ok((aw, ah)) = system_ops::apply_display_resolution_with_hz(
+                                                                        v_idx,
+                                                                        w,
+                                                                        h,
+                                                                        Some(vdd_hz),
+                                                                    ) {
+                                                                        if aw >= w.min(2560) && ah >= h.min(1440) {
+                                                                            sr_slot.store(0, Ordering::Release);
+                                                                            let fresh = system_ops::enumerate_displays();
+                                                                            let final_idx = fresh
+                                                                                .iter()
+                                                                                .find(|d| d.is_virtual && d.width == aw && d.height == ah)
+                                                                                .map(|d| d.index)
+                                                                                .unwrap_or(v_idx);
+                                                                            tracing::info!(
+                                                                                req_w = w,
+                                                                                req_h = h,
+                                                                                vdd_idx = final_idx,
+                                                                                applied_w = aw,
+                                                                                applied_h = ah,
+                                                                                vdd_hz,
+                                                                                "Activated TRUE native 2K/4K Solo Virtual Display (zero physical DPI change)"
+                                                                            );
+                                                                            qlink_media::diagnostics::dev_telemetry().emit(
+                                                                                "INFO",
+                                                                                "CONNECTED",
+                                                                                "display.super_res",
+                                                                                "vdd_solo_activated",
+                                                                                "ok",
+                                                                                0,
+                                                                                "",
+                                                                                "",
+                                                                                &serde_json::json!({
+                                                                                    "req_w": w, "req_h": h,
+                                                                                    "applied_w": aw, "applied_h": ah,
+                                                                                    "vdd_idx": final_idx, "vdd_hz": vdd_hz,
+                                                                                }).to_string(),
+                                                                            );
+                                                                            return Ok((final_idx, aw, ah, fresh, false));
+                                                                        }
+                                                                    }
+                                                                }
+                                                                // VDD did not converge to true 2K/4K -> cleanly restore physical display before falling back!
+                                                                tracing::warn!(
+                                                                    req_w = w,
+                                                                    req_h = h,
+                                                                    "Solo Virtual Display failed to converge at requested 2K/4K; restoring physical monitor and falling back to GPU Spatial SR"
+                                                                );
+                                                                let _ = mgr.destroy_virtual_display("all");
+                                                                std::thread::sleep(Duration::from_millis(200));
+                                                            }
+                                                        }
+                                                        // Track 2 (Fallback): Pure-VRAM discrete-GPU Spatial SR + gentle RCAS
+                                                        let (sr_w, sr_h) = qlink_win_codec::color::align_even(
+                                                            w.clamp(1280, 3840),
+                                                            h.clamp(720, 2160),
+                                                        );
+                                                        let packed = (u64::from(sr_w) << 32) | u64::from(sr_h);
+                                                        sr_slot.store(packed, Ordering::Release);
+                                                        let sr_gpu = qlink_win_codec::gpu_convert::detect_best_super_res_gpu();
+                                                        tracing::info!(
+                                                            req_w = w,
+                                                            req_h = h,
+                                                            sr_w,
+                                                            sr_h,
+                                                            sr_backend = sr_gpu.vendor.label(),
+                                                            gpu = %sr_gpu.adapter_name,
+                                                            discrete = sr_gpu.is_discrete,
+                                                            "Activated discrete-GPU Spatial Super-Resolution fallback (no VDD / VDD unavailable)"
+                                                        );
+                                                        Ok((idx, sr_w, sr_h, system_ops::enumerate_displays(), true))
+                                                    }
+                                                    Err(e) => Err(e),
+                                                }
                                             })
                                             .await
                                             .ok()
@@ -2889,10 +3117,14 @@ async fn serve_peer(
                                         }
                                     }
                                 };
-                                if let Some(Ok((idx, aw, ah, fresh_displays))) = applied_res {
-                                    tracing::info!(display = idx, width = aw, height = ah, "Applied display resolution cleanly");
+                                if let Some(Ok((idx, aw, ah, fresh_displays, sr_toggled))) = applied_res {
+                                    tracing::info!(display = idx, width = aw, height = ah, sr_toggled, "Applied display resolution cleanly");
                                     target_display.store(idx, Ordering::Relaxed);
-                                    reload_capture_flag.store(true, Ordering::Release);
+                                    if sr_toggled {
+                                        producer_ctrl.force_reconfig.store(true, Ordering::Release);
+                                    } else {
+                                        reload_capture_flag.store(true, Ordering::Release);
+                                    }
                                     force_idr_flag.store(true, Ordering::Release);
                                     let fresh_json = serde_json::to_string(&fresh_displays)
                                         .unwrap_or_else(|_| "[]".into());
@@ -2916,6 +3148,17 @@ async fn serve_peer(
                                     ctrl_seq = ctrl_seq.wrapping_add(1);
                                 } else if let Some(Err(e)) = applied_res {
                                     tracing::warn!(error = %e, arg = %cmd.arg, "SetResolution failed");
+                                    let st_now = stream_state_rx.borrow().clone();
+                                    let mut hs = build_host_status(&st_now, &producer_ctrl);
+                                    hs.auth_message = format!("resolution_error:{e}");
+                                    let _ = peer
+                                        .send_control(qlink_proto::control::ControlMessage {
+                                            seq: ctrl_seq,
+                                            ts_ms: 0,
+                                            payload: Some(ControlPayload::HostStatus(hs)),
+                                        })
+                                        .await;
+                                    ctrl_seq = ctrl_seq.wrapping_add(1);
                                 }
                             }
                             HostActionKind::LaunchApp => {
@@ -3113,6 +3356,55 @@ async fn serve_peer(
                                     }
                                 }
                             }
+                            HostActionKind::UnlockSession => {
+                                let mut pwd = cmd.arg;
+                                if !session_perms.check_cap(
+                                    qlink_proto::capability::CAP_CONTROL,
+                                    None,
+                                    "unlock_session_input_denied",
+                                ) {
+                                    system_ops::zeroize_string(&mut pwd);
+                                    continue;
+                                }
+                                if pwd.is_empty() {
+                                    tracing::warn!("Ignored UnlockSession with empty credential");
+                                    continue;
+                                }
+                                if !system_ops::is_workstation_locked() {
+                                    tracing::warn!("Ignored UnlockSession: workstation is not locked");
+                                    qlink_media::diagnostics::dev_telemetry().emit(
+                                        "WARN",
+                                        "CONNECTED",
+                                        "security.unlock",
+                                        "unlock_ignored_not_locked",
+                                        "ignored",
+                                        0,
+                                        "",
+                                        &peer.session_id,
+                                        "{}",
+                                    );
+                                    system_ops::zeroize_string(&mut pwd);
+                                    continue;
+                                }
+                                if unlock_in_progress
+                                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                    .is_err()
+                                {
+                                    tracing::info!("Skipped overlapping UnlockSession while another unlock is in progress");
+                                    system_ops::zeroize_string(&mut pwd);
+                                    continue;
+                                }
+                                let flag = unlock_in_progress.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let res = system_ops::unlock_workstation_session(pwd);
+                                    flag.store(false, Ordering::Release);
+                                    if let Err(e) = res {
+                                        tracing::warn!(error = %e, "UnlockSession failed");
+                                    } else {
+                                        tracing::info!("UnlockSession keystroke sequence completed");
+                                    }
+                                });
+                            }
                             HostActionKind::Unspecified => {
                                 // Dynamic quality/FPS/bitrate/auto/scale command from Viewer settings drawer:
                                 // e.g. arg = "quality:auto=0,fps=60,bitrate=14000,chroma=420,scale=100"
@@ -3211,12 +3503,14 @@ async fn serve_peer(
                                             manual_congestion_ceil = None;
                                             let next_target = if live_route_cmd.is_lan() {
                                                 route_safe_effective
-                                            } else if live_route_cmd.is_relay() || peer.path.hotspot_link {
-                                                route_safe_effective.min(8_000)
-                                            } else {
-                                                // Jump straight up to 24 Mbps on 5G/P2P tier switches so clarity
-                                                // takes effect immediately instead of crawling up over 10+ seconds.
+                                            } else if live_route_cmd.is_relay() {
+                                                route_safe_effective.min(12_000)
+                                            } else if peer.path.hotspot_link {
                                                 route_safe_effective.min(24_000)
+                                            } else {
+                                                // Honor full selected manual quality tier on Direct IPv6/P2P
+                                                // instead of silently capping 40M/60M down to 24M!
+                                                route_safe_effective
                                             };
                                             target_bitrate.store(next_target, Ordering::Relaxed);
                                             if !is_startup_sync {
@@ -3821,11 +4115,16 @@ async fn serve_peer(
                         // keep congestion loss at 0.0 so a 5ms Wi-Fi hotspot never collapses from 100M to 6M!
                         let wireless_random_loss_only = rtt_queue_ms < (if live_route.is_lan() { 25.0 } else { 40.0 })
                             && fec_unrec_1s <= 1
-                            && base_dl_loss <= 5.0;
+                            && base_dl_loss <= 6.0;
                         let v2_transport_loss = if wireless_random_loss_only {
                             0.0
-                        } else if base_dl_loss < 5.0 && rtt_queue_ms < 55.0 && fec_unrec_1s <= 2 {
-                            base_dl_loss.min(3.5)
+                        } else if base_dl_loss <= 6.0
+                            && rtt_queue_ms < (if live_route.is_lan() { 25.0 } else { 45.0 })
+                            && fec_unrec_1s <= 2
+                        {
+                            // Keep mild non-congestive wireless tail loss below Governor's 2.5%
+                            // clean ceiling so FEC absorbs it without locking bitrate at 1.5-2.5M!
+                            base_dl_loss.min(2.0)
                         } else {
                             let _ = dl_loss_window_fresh;
                             base_dl_loss.max(t.fec_unrecoverable_percent)
@@ -4012,11 +4311,7 @@ async fn serve_peer(
                         // Single Total Wire Budget invariant: feed Governor the total wire rate
                         // (`video * (1 + active_fec)`) and divide back by `(1 + next_fec)` ONCE at the
                         // output boundary — eliminates the compounding -40%..-63% recursive FEC collapse!
-                        let prev_fec = if !live_route.is_lan() {
-                            peer.current_fec_ratio().clamp(0.0, 0.50)
-                        } else {
-                            0.0
-                        };
+                        let prev_fec = peer.current_fec_ratio().clamp(0.0, 0.50);
                         let cap_fec = prev_fec.max(wan_base_fec).clamp(0.0, 0.50);
                         let wire_cur_br = ((f64::from(cur_br) * (1.0 + f64::from(prev_fec))).round() as u32)
                             .clamp(500, 130_000);
@@ -4064,12 +4359,8 @@ async fn serve_peer(
                                 )
                             };
                             let min_allowed = if is_auto_q { auto_floor } else { manual_floor };
-                            let next_fec = if !live_route.is_lan() {
-                                peer.current_fec_ratio().clamp(0.0, 0.50)
-                            } else {
-                                0.0
-                            };
-                            let video_kbps = if !live_route.is_lan() && next_fec >= 0.05 {
+                            let next_fec = peer.current_fec_ratio().clamp(0.0, 0.50);
+                            let video_kbps = if next_fec >= 0.05 {
                                 ((f64::from(wire_kbps) / (1.0 + f64::from(next_fec))).round() as u32)
                                     .max(min_allowed)
                             } else {
@@ -4354,6 +4645,7 @@ async fn serve_peer(
         .active_sessions_snapshot()
         .is_empty()
     {
+        producer_ctrl.super_res_target.store(0, Ordering::Release);
         let _ = tokio::task::spawn_blocking(|| {
             // Strict safety order: restore Solo physical displays & unplug auto-destroy virtual
             // displays BEFORE restoring any modified physical display resolutions.
@@ -4522,7 +4814,8 @@ impl VramEncodeWorker {
                             src = format!("{src_w}x{src_h}"),
                             enc = format!("{enc_w}x{enc_h}"),
                             encoder = %encoder.name(),
-                            "Hybrid-GPU DXGI Cross-Adapter zero-copy bridge active (iGPU <0.2ms copy -> RTX NV12+NVENC)"
+                            chroma_444 = encoder.is_chroma_444(),
+                            "Hybrid-GPU DXGI Cross-Adapter zero-copy bridge active (iGPU <0.2ms copy -> dGPU NVENC)"
                         );
                         cross_bridge = Some(bridge);
                         dgpu_conv
@@ -4533,6 +4826,24 @@ impl VramEncodeWorker {
                             conv_err = ?conv_res.err(),
                             "Cross-adapter shared handle unavailable; using non-blocking DO_NOT_WAIT pipelined NV12 fallback"
                         );
+                        if encoder.is_chroma_444() {
+                            // Cross-adapter 4:4:4 requires a dGPU BGRA surface via CrossAdapterBridge;
+                            // gracefully reopen in 4:2:0 so we never feed an iGPU texture into a dGPU encoder.
+                            if let Ok((enc420, _)) = open_negotiated_video_encoder(
+                                want_codec,
+                                enc_w,
+                                enc_h,
+                                cur_fps,
+                                bitrate_kbps,
+                                prefer_hw,
+                                Some(dev),
+                                allow_sw_fallback,
+                                false,
+                                is_lan,
+                            ) {
+                                encoder = enc420;
+                            }
+                        }
                         qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
                             src_w,
                             src_h,
@@ -4567,7 +4878,10 @@ impl VramEncodeWorker {
         let active_is_hw = encoder.is_hardware();
         let instant_bitrate_reconfig = encoder.supports_instant_bitrate_reconfigure();
         let chroma_444_active = encoder.is_chroma_444();
-        let encoder_name = encoder.name().to_string();
+        let encoder_name = match encode_gpu.super_res_label() {
+            Some(sr) => format!("{} + {}", encoder.name(), sr),
+            None => encoder.name().to_string(),
+        };
         let zero_copy_active = encoder.is_zero_copy() || cross_bridge.is_some();
         let codec_label = if chroma_444_active {
             "HEVC 4:4:4".to_string()
@@ -4616,6 +4930,10 @@ impl VramEncodeWorker {
                 let mut last_max_qp = target_max_qp.load(Ordering::Relaxed);
                 let mut last_tight_vbv = tight_vbv_live.load(Ordering::Relaxed);
                 let mut last_enc_fps = cur_fps;
+                let mut last_rc_fps = cur_fps;
+                let mut actual_fps_win_start = Instant::now();
+                let mut actual_fps_win_frames: u32 = 0;
+                let mut measured_rc_fps: u32 = cur_fps;
                 let mut last_bitrate_rebuild = Instant::now();
                 let mut enc_ewma_ms: f64 = 0.0;
                 let mut enc_overload_since: Option<Instant> = None;
@@ -4667,12 +4985,16 @@ impl VramEncodeWorker {
                                 } else {
                                     applied_fps.min(cur_enc_fps)
                                 };
+                                let enc_label = match encode_gpu.super_res_label() {
+                                    Some(sr) => format!("{} + {}", encoder.name(), sr),
+                                    None => encoder.name().to_string(),
+                                };
                                 let st = ActiveStreamState {
                                     fps: rep_fps,
                                     bitrate_kbps: new_br,
                                     width: cur_enc_w,
                                     height: cur_enc_h,
-                                    encoder_name: encoder.name().to_string(),
+                                    encoder_name: enc_label,
                                     encoder_hw: encoder.is_hardware(),
                                     codec_name: encoder.codec().label().to_string(),
                                 };
@@ -4696,6 +5018,23 @@ impl VramEncodeWorker {
                         cur_enc_fps = live_fps;
                     }
 
+                    // Track real delivered frame rate every 1s so NVENC's per-frame bit budget
+                    // (`avg_bps / frameRateNum`) never starves a 60-108fps stream when user set 144Hz!
+                    actual_fps_win_frames = actual_fps_win_frames.saturating_add(1);
+                    let fps_win_ms = actual_fps_win_start.elapsed().as_millis() as u64;
+                    if fps_win_ms >= 1000 {
+                        let raw_real_fps = ((u64::from(actual_fps_win_frames) * 1000) / fps_win_ms.max(1)) as u32;
+                        actual_fps_win_start = Instant::now();
+                        actual_fps_win_frames = 0;
+                        if raw_real_fps >= 20 {
+                            // Quantize to nearest 15fps bucket (clamped [30, cur_enc_fps]) to avoid
+                            // unnecessary mid-stream reconfigures while preserving full per-frame budget.
+                            let bucket = (((raw_real_fps + 7) / 15) * 15).clamp(30, cur_enc_fps.max(30));
+                            measured_rc_fps = bucket;
+                        }
+                    }
+                    let rc_fps = measured_rc_fps.min(cur_enc_fps).max(30);
+
                     // Live bitrate + QP + FPS + VBV check inside encode worker (Native NVENC applies in <1ms, zero IDR!).
                     let new_br = target_bitrate.load(Ordering::Relaxed);
                     let new_min_qp = target_min_qp.load(Ordering::Relaxed).clamp(1, 46);
@@ -4705,6 +5044,7 @@ impl VramEncodeWorker {
                         || new_min_qp != last_min_qp
                         || new_max_qp != last_max_qp
                         || cur_enc_fps != last_enc_fps
+                        || rc_fps != last_rc_fps
                         || new_tight_vbv != last_tight_vbv
                     {
                         let br_changed = new_br != last_bitrate;
@@ -4713,7 +5053,7 @@ impl VramEncodeWorker {
                             new_br,
                             new_min_qp,
                             new_max_qp,
-                            cur_enc_fps,
+                            rc_fps,
                             new_tight_vbv,
                         );
                         let delta_ratio = new_br.abs_diff(last_bitrate) as f32
@@ -4731,6 +5071,7 @@ impl VramEncodeWorker {
                         last_min_qp = new_min_qp;
                         last_max_qp = new_max_qp;
                         last_enc_fps = cur_enc_fps;
+                        last_rc_fps = rc_fps;
                         last_tight_vbv = new_tight_vbv;
                         if need_mf_rebuild {
                             last_bitrate_rebuild = Instant::now();
@@ -4741,12 +5082,16 @@ impl VramEncodeWorker {
                             } else {
                                 applied_fps.min(cur_enc_fps)
                             };
+                            let enc_label = match encode_gpu.super_res_label() {
+                                Some(sr) => format!("{} + {}", encoder.name(), sr),
+                                None => encoder.name().to_string(),
+                            };
                             let st = ActiveStreamState {
                                 fps: rep_fps,
                                 bitrate_kbps: new_br,
                                 width: cur_enc_w,
                                 height: cur_enc_h,
-                                encoder_name: encoder.name().to_string(),
+                                encoder_name: enc_label,
                                 encoder_hw: encoder.is_hardware(),
                                 codec_name: if encoder.is_chroma_444() {
                                     "HEVC 4:4:4".to_string()
@@ -4776,8 +5121,14 @@ impl VramEncodeWorker {
 
                     let encode_res = if encoder.is_chroma_444() {
                         // Phase 3B True HEVC 4:4:4 zero-subsampling path: ALWAYS feed BGRA8 VRAM -> NVENC ASIC!
-                        // (Never route a 4:4:4 ARGB NVENC encoder into the NV12 4:2:0 branch, which rejects NV12.)
-                        let res = encoder.encode_bgra_d3d11_texture(slot.texture(), do_idr);
+                        // On Optimus hybrid-GPU hosts, transfer BGRA8 across DXGI CrossAdapterBridge onto dGPU first.
+                        let res = if let Some(ref bridge) = cross_bridge {
+                            bridge.with_transferred_bgra(slot.texture(), |dgpu_bgra| {
+                                encoder.encode_bgra_d3d11_texture(dgpu_bgra, do_idr)
+                            })
+                        } else {
+                            encoder.encode_bgra_d3d11_texture(slot.texture(), do_idr)
+                        };
                         drop(slot);
                         res
                     } else {
@@ -4866,10 +5217,13 @@ impl VramEncodeWorker {
                                             }
                                         }
                                     } else {
+                                        let low_lat_sync = do_idr
+                                            || (cur_enc_fps <= 90
+                                                && u64::from(cur_enc_w) * u64::from(cur_enc_h) <= 1920 * 1080);
                                         match encode_gpu.readback_nv12_surface_pipelined(
                                             &nv12_tex,
                                             &mut gpu_nv12,
-                                            do_idr,
+                                            low_lat_sync,
                                         ) {
                                             Ok(()) => encoder.encode_nv12_buffer(&gpu_nv12, do_idr),
                                             Err(e) => Err(e),
@@ -4912,15 +5266,15 @@ impl VramEncodeWorker {
                             let is_unlimited_live =
                                 raw_target_live >= qlink_proto::quality::UNLIMITED_FPS;
                             let frame_budget_ms = 1000.0 / (cur_enc_fps.max(15) as f64);
-                            if !is_unlimited_live && enc_ewma_ms > frame_budget_ms * 0.90 {
+                            if !is_unlimited_live && enc_ewma_ms > frame_budget_ms * 1.15 {
                                 enc_recovery_since = None;
                                 enc_overload_since.get_or_insert(completed_at);
                                 if enc_overload_since.is_some_and(|t| {
-                                    completed_at.saturating_duration_since(t) >= Duration::from_millis(2500)
+                                    completed_at.saturating_duration_since(t) >= Duration::from_millis(4000)
                                 }) && completed_at.saturating_duration_since(last_enc_guard_step)
-                                    >= Duration::from_secs(3)
+                                    >= Duration::from_secs(4)
                                 {
-                                    let raw_safe = (1000.0 / (enc_ewma_ms * 1.25)).floor() as u32;
+                                    let raw_safe = (1000.0 / (enc_ewma_ms * 1.10)).floor() as u32;
                                     let safe_fps = match raw_safe {
                                         f if f >= 165 => 165,
                                         f if f >= 144 => 144,
@@ -4972,12 +5326,12 @@ impl VramEncodeWorker {
                                             .unwrap_or(saved_fps)
                                             .min(saved_fps);
                                         let next_budget_ms = 1000.0 / (next_up.max(15) as f64);
-                                        if enc_ewma_ms < next_budget_ms * 0.65 {
+                                        if enc_ewma_ms < next_budget_ms * 0.62 {
                                             enc_recovery_since.get_or_insert(completed_at);
                                             if enc_recovery_since.is_some_and(|t| {
-                                                completed_at.saturating_duration_since(t) >= Duration::from_secs(3)
+                                                completed_at.saturating_duration_since(t) >= Duration::from_secs(5)
                                             }) && completed_at.saturating_duration_since(last_enc_guard_step)
-                                                >= Duration::from_secs(3)
+                                                >= Duration::from_secs(5)
                                             {
                                                 last_enc_guard_step = completed_at;
                                                 enc_recovery_since = None;
@@ -5360,6 +5714,7 @@ fn run_win_capture_encode_loop(
     let target_max_qp = ctrl.target_max_qp.clone();
     let tight_vbv = ctrl.tight_vbv.clone();
     let user_scale_pct = ctrl.user_scale_pct.clone();
+    let super_res_target = ctrl.super_res_target.clone();
     let show_native_cursor = ctrl.show_native_cursor.clone();
     let peer_hw_cursor_passthrough = ctrl.peer_hw_cursor_passthrough.clone();
     let hw_cursor_omitted_active = ctrl.hw_cursor_omitted_active.clone();
@@ -5459,6 +5814,8 @@ fn run_win_capture_encode_loop(
         }
     };
     update_capture_label(&capturer);
+    let mut capturer_opened_at = Instant::now();
+    let mut capturer_delivered_real_frame = false;
     let mut cur_rect = capturer.rect();
     if let Ok(mut g) = active_monitor_rect.lock() {
         *g = cur_rect;
@@ -5794,6 +6151,8 @@ fn run_win_capture_encode_loop(
             if let Ok(fresh_cap) = capture::WinCapturer::open(want_disp) {
                 active_disp = want_disp;
                 capturer = fresh_cap;
+                capturer_opened_at = Instant::now();
+                capturer_delivered_real_frame = false;
                 update_capture_label(&capturer);
                 cur_rect = capturer.rect();
                 if let Ok(mut g) = active_monitor_rect.lock() {
@@ -5855,8 +6214,11 @@ fn run_win_capture_encode_loop(
             dxgi_retry_interval = Duration::from_secs(3);
             // Skip redundant DXGI reopen + NVENC teardown when DXGI_ERROR_ACCESS_LOST already
             // fast-recovered onto the exact same display and fresh OS resolution!
+            let dxgi_on_vdd = matches!(capturer, capture::WinCapturer::Dxgi(_))
+                && capture::WinCapturer::prefers_wgc_for_display(want_disp);
             let already_matched = want_disp == active_disp
                 && !capturer.is_gdi()
+                && !dxgi_on_vdd
                 && vram_worker.is_some()
                 && capture::GdiCapturer::query_display_rect(want_disp)
                     .is_some_and(|(rx, ry, rw, rh)| (rx, ry, rw as u32, rh as u32) == cur_rect);
@@ -5874,7 +6236,21 @@ fn run_win_capture_encode_loop(
             } else {
                 input_desktop = desktop::InputDesktop::new().ok();
             }
-            if let Ok(new_dxgi) = capture::DxgiCapturer::open(active_disp) {
+            if capture::WinCapturer::prefers_wgc_for_display(active_disp) {
+                if let Ok(new_wgc) = capture::WgcCapturer::open(active_disp) {
+                    tracing::info!(
+                        adapter = %new_wgc.adapter_name,
+                        width = new_wgc.width,
+                        height = new_wgc.height,
+                        "Upgraded virtual-display capture from GDI to zero-copy WGC"
+                    );
+                    dxgi_retry_interval = Duration::from_secs(3);
+                    capturer = capture::WinCapturer::Wgc(new_wgc);
+                    capturer_replaced = true;
+                } else {
+                    dxgi_retry_interval = (dxgi_retry_interval * 3).min(Duration::from_secs(60));
+                }
+            } else if let Ok(new_dxgi) = capture::DxgiCapturer::open(active_disp) {
                 tracing::info!(
                     adapter = %new_dxgi.adapter_name,
                     width = new_dxgi.width,
@@ -5911,6 +6287,8 @@ fn run_win_capture_encode_loop(
         }
 
         if capturer_replaced {
+            capturer_opened_at = Instant::now();
+            capturer_delivered_real_frame = false;
             update_capture_label(&capturer);
             cur_rect = capturer.rect();
             if let Ok(mut g) = active_monitor_rect.lock() {
@@ -6096,6 +6474,22 @@ fn run_win_capture_encode_loop(
                     eff_tier_br,
                 );
                 (sw, sh, cur_fps)
+            }
+        };
+        // Apply explicit GPU Super-Resolution target (e.g. 2560x1440 / 3840x2160) on top of native
+        // capture dimensions so `GpuConverter` engages discrete-GPU-priority HLSL NIS/FSR1/XeSS + RCAS!
+        let (want_ew, want_eh) = {
+            let sr_packed = super_res_target.load(Ordering::Acquire);
+            if sr_packed != 0 {
+                let raw_w = (sr_packed >> 32) as u32;
+                let raw_h = (sr_packed & 0xFFFF_FFFF) as u32;
+                let pmw = peer_max_w.load(Ordering::Acquire);
+                let pmh = peer_max_h.load(Ordering::Acquire);
+                let cw = if pmw >= 1280 { raw_w.min(pmw) } else { raw_w }.clamp(1280, 3840);
+                let ch = if pmh >= 720 { raw_h.min(pmh) } else { raw_h }.clamp(720, 2160);
+                qlink_win_codec::color::align_even(cw, ch)
+            } else {
+                (want_ew, want_eh)
             }
         };
         let therm_cap = thermal_fps_cap.load(Ordering::Acquire);
@@ -6361,6 +6755,7 @@ fn run_win_capture_encode_loop(
             );
             match vram_res {
                 Ok(capture::DxgiAcquireOutcome::Updated) => {
+                    capturer_delivered_real_frame = true;
                     let now = Instant::now();
                     last_damage_at = now;
                     content_probe.observe(
@@ -6368,7 +6763,7 @@ fn run_win_capture_encode_loop(
                         capture_reg.last_encoded_bytes(),
                         now,
                     );
-                    rate_limiter.record_emitted(now);
+                    rate_limiter.record_emitted_with_interval(now, frame_interval);
                     cadence.started(capture_started, frame_interval);
                     last_emit = now;
                     continue;
@@ -6388,7 +6783,7 @@ fn run_win_capture_encode_loop(
                         if worker.ring.republish_last(reemit_meta) {
                             let now = Instant::now();
                             content_probe.observe(0.0, 1_200, now);
-                            rate_limiter.record_emitted(now);
+                            rate_limiter.record_emitted_with_interval(now, frame_interval);
                             cadence.started(capture_started, frame_interval);
                             last_emit = now;
                         }
@@ -6396,6 +6791,103 @@ fn run_win_capture_encode_loop(
                     continue;
                 }
                 Ok(capture::DxgiAcquireOutcome::Timeout) => {
+                    // Zero-Frame Dead-DXGI Watchdog: if DXGI Desktop Duplication opened (S_OK)
+                    // on a virtual IDD / hybrid-GPU adapter but delivered 0 real desktop frames
+                    // in 1.2s, immediately switch to zero-copy WGC (or GDI) so stream NEVER
+                    // freezes at 0.0 fps!
+                    if matches!(capturer, capture::WinCapturer::Dxgi(_))
+                        && !capturer_delivered_real_frame
+                        && capturer_opened_at.elapsed() >= Duration::from_millis(1200)
+                    {
+                        tracing::warn!(
+                            display = active_disp,
+                            width = cur_rect.2,
+                            height = cur_rect.3,
+                            "DXGI delivered 0 frames for 1200ms; auto-switching to WGC zero-copy capture"
+                        );
+                        qlink_media::diagnostics::dev_telemetry().emit(
+                            "WARN",
+                            "CONNECTED",
+                            "media.capture",
+                            "dxgi_zero_frame_fallback_wgc",
+                            "ok",
+                            1200,
+                            "",
+                            "",
+                            &serde_json::json!({
+                                "display": active_disp,
+                                "width": cur_rect.2,
+                                "height": cur_rect.3,
+                            }).to_string(),
+                        );
+                        if let Ok(new_cap) = capture::WinCapturer::open_wgc_or_gdi(active_disp) {
+                            capturer = new_cap;
+                            capturer_opened_at = Instant::now();
+                            capturer_delivered_real_frame = false;
+                            update_capture_label(&capturer);
+                            cur_rect = capturer.rect();
+                            if let Ok(mut g) = active_monitor_rect.lock() {
+                                *g = cur_rect;
+                            }
+                            last_frame = None;
+                            failed_reconfig = None;
+                            hdr_vram_disabled = false;
+                            let br_now = target_bitrate.load(Ordering::Relaxed);
+                            let pmw = peer_max_w.load(Ordering::Acquire);
+                            let pmh = peer_max_h.load(Ordering::Acquire);
+                            let (eff_pmw, eff_pmh) = if br_now >= 28_000 {
+                                (pmw.max(3840), pmh.max(2160))
+                            } else if br_now >= 8_000 {
+                                (pmw.max(2560), pmh.max(1440))
+                            } else {
+                                (pmw, pmh)
+                            };
+                            let (eff_mw, eff_mh) = qlink_media::operating_point::effective_max_dimensions(
+                                cur_rect.2,
+                                cur_rect.3,
+                                max_encode_w.load(Ordering::Acquire),
+                                max_encode_h.load(Ordering::Acquire),
+                                eff_pmw,
+                                eff_pmh,
+                            );
+                            let (new_ew, new_eh) = compute_scaled_dimensions(
+                                cur_rect.2,
+                                cur_rect.3,
+                                eff_mw,
+                                eff_mh,
+                                user_scale_pct.load(Ordering::Acquire),
+                            );
+                            if rebuild_pipeline(
+                                &capturer,
+                                cur_rect.2,
+                                cur_rect.3,
+                                new_ew,
+                                new_eh,
+                                cur_fps,
+                                br_now,
+                                want_codec,
+                                want_v2_color,
+                                want_444,
+                                true,
+                                hdr_vram_disabled,
+                                &mut vram_worker,
+                                &mut fallback_gpu,
+                                &mut fallback_encoder,
+                                &mut fallback_applied_fps,
+                            ) {
+                                enc_w = new_ew;
+                                enc_h = new_eh;
+                                enc_fps = cur_fps;
+                                active_codec = want_codec;
+                                active_v2_color = want_v2_color;
+                                active_hevc_444 = want_444;
+                                last_bitrate = br_now;
+                                consecutive_encode_errors = 0;
+                            }
+                            force_idr.store(true, Ordering::Release);
+                            continue;
+                        }
+                    }
                     if !worker.ring.has_published_frame() {
                         if let Ok(mut gdi) = capture::GdiCapturer::open_display(active_disp) {
                             if let Ok(seed) = gdi.capture() {
@@ -6414,7 +6906,7 @@ fn run_win_capture_encode_loop(
                                     .is_ok()
                                 {
                                     let now = Instant::now();
-                                    rate_limiter.record_emitted(now);
+                                    rate_limiter.record_emitted_with_interval(now, frame_interval);
                                     cadence.started(capture_started, frame_interval);
                                     last_emit = now;
                                 }
@@ -6435,7 +6927,7 @@ fn run_win_capture_encode_loop(
                             if worker.ring.republish_last(reemit_meta) {
                                 let now = Instant::now();
                                 content_probe.observe(0.0, 1_200, now);
-                                rate_limiter.record_emitted(now);
+                                rate_limiter.record_emitted_with_interval(now, frame_interval);
                                 cadence.started(capture_started, frame_interval);
                                 last_emit = now;
                             }
@@ -6454,7 +6946,9 @@ fn run_win_capture_encode_loop(
                         input_desktop = desktop::InputDesktop::new().ok();
                     }
                     let mut reopened: Option<capture::WinCapturer> = None;
-                    if err_msg.contains("DXGI_ERROR_ACCESS_LOST") {
+                    if err_msg.contains("DXGI_ERROR_ACCESS_LOST")
+                        && !capture::WinCapturer::prefers_wgc_for_display(active_disp)
+                    {
                         for delay_ms in [10u64, 20, 40] {
                             waiter.sleep_for(Duration::from_millis(delay_ms));
                             if let Ok(dxgi) = capture::DxgiCapturer::open(active_disp) {
@@ -6475,6 +6969,8 @@ fn run_win_capture_encode_loop(
                     }
                     if let Some(new_cap) = reopened {
                         capturer = new_cap;
+                        capturer_opened_at = Instant::now();
+                        capturer_delivered_real_frame = false;
                         update_capture_label(&capturer);
                         cur_rect = capturer.rect();
                         if let Ok(mut g) = active_monitor_rect.lock() {
@@ -6858,6 +7354,7 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
     let frame_i16 = AUDIO_FRAME_SAMPLES * 2;
     let mut pcm_accum: Vec<i16> = Vec::with_capacity(frame_i16 * 4);
     let mut adpcm = StereoAdpcmEncoder::new();
+    let mut adpcm_fec = AudioXorFecEncoder::with_group_size(2);
     let mut opus = OpusStereoEncoder::new().ok();
     let mut opus_fec = AudioXorFecEncoder::new();
     let mut seq = 1u32;
@@ -6892,6 +7389,7 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
                     loopback = fresh;
                     pcm_accum.clear();
                     adpcm.reset();
+                    adpcm_fec.reset();
                     if let Some(ref mut enc) = opus { enc.reset(); }
                     opus_fec.reset();
                     continue;
@@ -6917,6 +7415,7 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
                     loopback = fresh;
                     pcm_accum.clear();
                     adpcm.reset();
+                    adpcm_fec.reset();
                     if let Some(ref mut enc) = opus { enc.reset(); }
                     opus_fec.reset();
                 }
@@ -6965,6 +7464,7 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
                 }
                 if need_adpcm {
                     let encoded = adpcm.encode_packet(&chunk);
+                    let adpcm_fec_pkt = adpcm_fec.push(seq, &encoded);
                     let pkt = SharedAudioPacket {
                         kind: qlink_proto::media::MEDIA_AUDIO_ADPCM,
                         seq,
@@ -6977,6 +7477,20 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
                     if want_opus && opus.is_none() {
                         let _ = reg.fanout(AudioCodecChoice::Opus, pkt);
                     }
+                    if let Some(parity) = adpcm_fec_pkt {
+                        let fec_pkt = SharedAudioPacket {
+                            kind: qlink_proto::media::MEDIA_AUDIO_ADPCM_FEC,
+                            seq,
+                            timestamp_48k: ts_48k,
+                            data: Arc::from(parity),
+                        };
+                        if want_adpcm {
+                            let _ = reg.fanout(AudioCodecChoice::Adpcm, fec_pkt.clone());
+                        }
+                        if want_opus && opus.is_none() {
+                            let _ = reg.fanout(AudioCodecChoice::Opus, fec_pkt);
+                        }
+                    }
                 }
                 // Advance `seq` ONLY when an actual packet is emitted so silence pauses never
                 // create artificial sequence gaps or trigger false Viewer PLC/resync drops!
@@ -6985,6 +7499,7 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
                 // Keep Opus encoder MDCT state warm across silence pauses (only reset on WASAPI
                 // device reopen); clear XOR-FEC group so stale silence doesn't mix with new speech.
                 adpcm.reset();
+                adpcm_fec.reset();
                 opus_fec.reset();
             }
             ts_48k = ts_48k.wrapping_add(AUDIO_FRAME_SAMPLES as u32);

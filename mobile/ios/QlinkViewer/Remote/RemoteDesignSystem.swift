@@ -53,6 +53,7 @@ struct RemoteDrawerHeaderView<Trailing: View>: View {
     let title: String
     let onBack: () -> Void
     @ViewBuilder let trailing: () -> Trailing
+    @State private var lastBackTapUptime: TimeInterval = 0
 
     init(title: String, onBack: @escaping () -> Void, @ViewBuilder trailing: @escaping () -> Trailing = { EmptyView() }) {
         self.title = title
@@ -60,17 +61,28 @@ struct RemoteDrawerHeaderView<Trailing: View>: View {
         self.trailing = trailing
     }
 
+    private func triggerBack() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastBackTapUptime > 0.16 else { return }
+        lastBackTapUptime = now
+        onBack()
+    }
+
     var body: some View {
         ZStack {
             HStack {
-                Button(action: onBack) {
+                Button(action: triggerBack) {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 28, height: 28)
                         .background(RemotePalette.cardSurfaceAlt, in: Circle())
+                        .frame(width: 44, height: 44, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .highPriorityGesture(TapGesture().onEnded { triggerBack() })
+                .accessibilityLabel("返回")
                 Spacer()
                 trailing()
             }
@@ -78,8 +90,9 @@ struct RemoteDrawerHeaderView<Trailing: View>: View {
                 .font(.system(size: 14.5, weight: .semibold))
                 .foregroundStyle(.white)
                 .lineLimit(1)
+                .allowsHitTesting(false)
         }
-        .frame(height: 38)
+        .frame(height: 44)
         .padding(.horizontal, 10)
     }
 }

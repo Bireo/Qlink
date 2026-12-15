@@ -176,6 +176,7 @@ unsafe fn extract_cursor_bgra(
 
 #[cfg(windows)]
 unsafe fn identify_standard_cursor_kind(hcursor: windows::Win32::UI::WindowsAndMessaging::HCURSOR) -> u64 {
+    use qlink_proto::control::standard_cursor as sc;
     use windows::Win32::Graphics::Gdi::DeleteObject;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetIconInfo, LoadCursorW, ICONINFO, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND,
@@ -184,29 +185,29 @@ unsafe fn identify_standard_cursor_kind(hcursor: windows::Win32::UI::WindowsAndM
     };
     let check = |id| LoadCursorW(None, id).map(|h| h == hcursor).unwrap_or(false);
     if check(IDC_IBEAM) {
-        1
+        sc::IBEAM
     } else if check(IDC_HAND) {
-        2
+        sc::HAND
     } else if check(IDC_WAIT) {
-        3
+        sc::WAIT
     } else if check(IDC_CROSS) {
-        4
+        sc::CROSS
     } else if check(IDC_SIZENS) {
-        5
+        sc::SIZENS
     } else if check(IDC_SIZEWE) {
-        6
+        sc::SIZEWE
     } else if check(IDC_SIZENWSE) {
-        7
+        sc::SIZENWSE
     } else if check(IDC_SIZENESW) {
-        8
+        sc::SIZENESW
     } else if check(IDC_SIZEALL) {
-        9
+        sc::SIZEALL
     } else if check(IDC_NO) {
-        10
+        sc::NO
     } else if check(IDC_APPSTARTING) {
-        11
+        sc::APPSTARTING
     } else if check(IDC_ARROW) {
-        0
+        sc::ARROW
     } else {
         // Custom app cursors (e.g., browser middle-click auto-scroll compass) typically have a centered hotspot.
         let mut info = ICONINFO::default();
@@ -219,10 +220,10 @@ unsafe fn identify_standard_cursor_kind(hcursor: windows::Win32::UI::WindowsAndM
                 let _ = DeleteObject(info.hbmColor);
             }
             if centered {
-                return 12;
+                return sc::CUSTOM;
             }
         }
-        0
+        sc::ARROW
     }
 }
 

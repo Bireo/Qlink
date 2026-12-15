@@ -343,10 +343,11 @@ fn pick_install_dir(current: String) -> Option<DirProbeResult> {
 
 #[tauri::command]
 fn resize_setup_window(app: AppHandle, height: f64) -> Result<(), String> {
-    let clamped = height.clamp(212.0, 360.0);
+    let clamped = height.clamp(192.0, 340.0);
     if let Some(win) = app.get_webview_window("main") {
-        win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(396.0, clamped)))
+        win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(376.0, clamped)))
             .map_err(|e| format!("调整窗口尺寸失败: {e}"))?;
+        win_sys::apply_transparent_rounded_region(&win, 20.0);
     }
     Ok(())
 }
@@ -761,6 +762,7 @@ fn launch_qlink_and_exit(app: AppHandle, state: State<'_, SetupState>) -> Result
 #[tauri::command]
 fn show_setup_window(app: AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
+        win_sys::apply_transparent_rounded_region(&win, 20.0);
         let _ = win.show();
         let _ = win.set_focus();
     }
@@ -813,6 +815,7 @@ pub fn run() {
         .setup(move |app| {
             if let Some(win) = app.get_webview_window("main") {
                 win_sys::apply_window_theme_chrome(&win, resolved_dark);
+                win_sys::apply_transparent_rounded_region(&win, 20.0);
                 if let (Some(x), Some(y)) = (pos_x, pos_y) {
                     let _ = win.set_position(tauri::Position::Physical(
                         tauri::PhysicalPosition::new(x, y),
@@ -827,6 +830,7 @@ pub fn run() {
                 std::thread::sleep(std::time::Duration::from_millis(600));
                 if let Some(win) = fallback_app.get_webview_window("main") {
                     if !win.is_visible().unwrap_or(false) {
+                        win_sys::apply_transparent_rounded_region(&win, 20.0);
                         let _ = win.show();
                         let _ = win.set_focus();
                     }
@@ -834,14 +838,20 @@ pub fn run() {
             });
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(win) = window.app_handle().get_webview_window(window.label()) {
+                    win_sys::apply_transparent_rounded_region(&win, 20.0);
+                }
+            }
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 let st = window.state::<SetupState>();
                 let busy = *st.busy.lock().unwrap_or_else(|e| e.into_inner());
                 if busy {
                     api.prevent_close();
                 }
             }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             get_setup_init,

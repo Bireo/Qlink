@@ -442,7 +442,9 @@ object MobileFileAgent {
     }
 
     /**
-     * Strictly resolves [rawPath] inside [root], rejecting any `..` segment or symlink escape.
+     * Strictly resolves [rawPath] inside [root], allowing shared storage root & standard user
+     * folders (Download/Documents/Pictures/DCIM/etc.) while rejecting `..` traversal, symlink
+     * escapes outside [root], and Android app-private/system subtrees (`Android/data`, `Android/obb`).
      */
     internal fun resolveConfined(root: File, rawPath: String): File {
         val rootCanon = root.canonicalFile
@@ -452,11 +454,22 @@ object MobileFileAgent {
             normalized.isEmpty() || normalized == "/" || normalized == "." -> ""
             normalized == rootPath -> ""
             normalized.startsWith("$rootPath/") -> normalized.removePrefix("$rootPath/")
+            normalized == "/sdcard" || normalized == "/sdcard/" -> ""
+            normalized.startsWith("/sdcard/") -> normalized.removePrefix("/sdcard/")
+            normalized == "/storage/emulated/0" || normalized == "/storage/emulated/0/" -> ""
+            normalized.startsWith("/storage/emulated/0/") -> normalized.removePrefix("/storage/emulated/0/")
             else -> normalized.trimStart('/')
         }
         val segments = stripped.split('/').filter { it.isNotEmpty() && it != "." }
         for (seg in segments) {
             if (seg == "..") {
+                throw SecurityException("禁止越权路径访问")
+            }
+        }
+        // Block Android app-private/system directories even when MANAGE_EXTERNAL_STORAGE is granted
+        if (segments.size >= 2 && segments[0].equals("Android", ignoreCase = true)) {
+            val sub = segments[1].lowercase()
+            if (sub == "data" || sub == "obb" || sub == "sandbox") {
                 throw SecurityException("禁止越权路径访问")
             }
         }
@@ -470,15 +483,18 @@ object MobileFileAgent {
         if (candCanon.path != rootPath && !candCanon.path.startsWith(prefix)) {
             throw SecurityException("禁止越权路径访问")
         }
-        // Also verify nearest existing ancestor does not symlink outside root
-        var anc: File? = candidate.parentFile
-        while (anc != null && !anc.exists()) {
-            anc = anc.parentFile
-        }
-        if (anc != null) {
-            val ancCanon = anc.canonicalFile
-            if (ancCanon.path != rootPath && !ancCanon.path.startsWith(prefix)) {
-                throw SecurityException("禁止越权路径访问")
+        // Only check intermediate ancestors strictly inside `rootCanon`; never step above `rootCanon`
+        // (for root listings where `candidate == rootCanon`, `candidate.parentFile` is outside `root`!).
+        if (segments.isNotEmpty()) {
+            var anc: File? = candidate.parentFile
+            while (anc != null && anc != rootCanon && !anc.exists()) {
+                anc = anc.parentFile
+            }
+            if (anc != null && anc != rootCanon) {
+                val ancCanon = anc.canonicalFile
+                if (ancCanon.path != rootPath && !ancCanon.path.startsWith(prefix)) {
+                    throw SecurityException("禁止越权路径访问")
+                }
             }
         }
         return candCanon

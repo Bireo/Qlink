@@ -66,6 +66,9 @@ pub struct VideoProducerControl {
     pub target_max_qp: Arc<AtomicU32>,
     pub tight_vbv: Arc<AtomicBool>,
     pub user_scale_pct: Arc<AtomicU32>,
+    /// Explicit GPU Super-Resolution target resolution packed as `(width << 32) | height` (`0` = off / 1:1 native).
+    /// Runs pure-VRAM discrete-GPU-priority spatial upscaling + RCAS sharpening without mutating Windows DPI!
+    pub super_res_target: Arc<std::sync::atomic::AtomicU64>,
     pub show_native_cursor: Arc<AtomicBool>,
     pub peer_hw_cursor_passthrough: Arc<AtomicBool>,
     pub hw_cursor_omitted_active: Arc<AtomicBool>,
@@ -126,6 +129,7 @@ impl VideoProducerControl {
             target_max_qp: Arc::new(AtomicU32::new(34)),
             tight_vbv: Arc::new(AtomicBool::new(false)),
             user_scale_pct: Arc::new(AtomicU32::new(100)),
+            super_res_target: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             show_native_cursor: Arc::new(AtomicBool::new(true)),
             peer_hw_cursor_passthrough: Arc::new(AtomicBool::new(false)),
             hw_cursor_omitted_active: Arc::new(AtomicBool::new(false)),

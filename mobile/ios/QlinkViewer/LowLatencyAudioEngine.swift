@@ -6,10 +6,10 @@ import os
 /// PC-vs-iPhone crystal mismatch and 5G jitter NEVER trigger periodic silence-chop underruns!
 private final class AudioRingBuffer {
     private let capacityFrames: Int
-    private let primeFrames: Int        // 60ms initial jitter cushion ONLY at session start/reset
-    private let targetFrames: Int       // 70ms steady-state fill target for drift compensation
-    private let maxBufferedFrames: Int  // 220ms backlog cap before smooth catch-up trim
-    private let trimTargetFrames: Int   // 90ms target after catch-up trim
+    private let primeFrames: Int        // 20ms initial jitter cushion (Rust OrderedAudioReceiver handles jitter)
+    private let targetFrames: Int       // 30ms steady-state fill target for low-latency A/V sync
+    private let maxBufferedFrames: Int  // 100ms backlog cap before smooth catch-up trim
+    private let trimTargetFrames: Int   // 40ms target after catch-up trim
     private let fadeFrames: Int = 192   // 4ms @ 48kHz smooth de-click ramp
 
     private let bufL: UnsafeMutablePointer<Float>
@@ -31,10 +31,10 @@ private final class AudioRingBuffer {
 
     init(sampleRate: Int = 48_000) {
         self.capacityFrames = 16_384 // ~341ms @ 48kHz (power of 2)
-        self.primeFrames = (sampleRate * 60) / 1000
-        self.targetFrames = (sampleRate * 70) / 1000
-        self.maxBufferedFrames = (sampleRate * 220) / 1000
-        self.trimTargetFrames = (sampleRate * 90) / 1000
+        self.primeFrames = (sampleRate * 20) / 1000
+        self.targetFrames = (sampleRate * 30) / 1000
+        self.maxBufferedFrames = (sampleRate * 100) / 1000
+        self.trimTargetFrames = (sampleRate * 40) / 1000
         self.bufL = .allocate(capacity: capacityFrames)
         self.bufR = .allocate(capacity: capacityFrames)
         self.bufL.initialize(repeating: 0, count: capacityFrames)
@@ -158,9 +158,9 @@ private final class AudioRingBuffer {
         }
 
         // Gentle proportional clock-drift compensation (+/-0.8% max, completely inaudible pitch
-        // shift of ~13 cents) keeps fill centered near 70ms despite PC/iPhone crystal drift!
+        // shift of ~13 cents) keeps fill centered near 30ms despite PC/iPhone crystal drift!
         let err = Double(availableFrames - targetFrames)
-        let deadband = 720.0 // +/-15ms deadband -> exact 1.0x pass-through when healthy
+        let deadband = 480.0 // +/-10ms deadband -> exact 1.0x pass-through when healthy
         let desiredRatio: Double
         if abs(err) <= deadband {
             desiredRatio = 1.0

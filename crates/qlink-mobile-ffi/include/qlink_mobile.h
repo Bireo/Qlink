@@ -175,6 +175,7 @@ void qlink_client_send_mic_pcm(QlinkClient *client, const int16_t *pcm, size_t s
 #define QLINK_HOST_ACTION_CREATE_VIRTUAL_DISPLAY    16
 #define QLINK_HOST_ACTION_DESTROY_VIRTUAL_DISPLAY   17
 #define QLINK_HOST_ACTION_CONFIGURE_VIRTUAL_DISPLAY 18
+#define QLINK_HOST_ACTION_UNLOCK_SESSION            19
 void qlink_client_send_host_command(QlinkClient *client, int32_t action, bool enabled, const char *arg_utf8);
 
 /* Screen annotations (supported in Watch-Only & Controller modes; points_xy has point_count*2 floats in 0..1) */

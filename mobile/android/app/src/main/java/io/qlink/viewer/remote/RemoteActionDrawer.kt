@@ -2,11 +2,11 @@ package io.qlink.viewer.remote
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -60,17 +60,31 @@ fun RemoteActionDrawerHost(
     modifier: Modifier = Modifier,
     onRequestExpand: () -> Unit = {},
     onRouteCanExpandChanged: (Boolean) -> Unit = {},
+    onAuthenticateSystemUnlock: (
+        title: String,
+        subtitle: String,
+        cancelMessage: String,
+        onVerified: () -> Unit,
+    ) -> Unit = { _, _, _, onVerified -> onVerified() },
 ) {
     val stack = remember { mutableStateListOf(DrawerRoute.MAIN) }
     val current = stack.lastOrNull() ?: DrawerRoute.MAIN
+    // Hoisted per-route ScrollStates so returning to any parent page restores its exact scroll pixel
+    val scrollStates = remember { DrawerRoute.entries.associateWith { ScrollState(0) } }
+    val mainQuickRowScrollState = remember { ScrollState(0) }
+    var lastPopAtMs by remember { mutableLongStateOf(0L) }
     LaunchedEffect(current) {
         onRouteCanExpandChanged(current.allowsExpandedHeight)
     }
     fun push(r: DrawerRoute) {
+        if (stack.lastOrNull() == r) return
         if (r.allowsExpandedHeight) onRequestExpand()
         stack.add(r)
     }
     fun pop() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastPopAtMs < 140L) return
+        lastPopAtMs = now
         if (stack.size > 1) stack.removeAt(stack.lastIndex) else onCloseDrawer()
     }
     BackHandler { pop() }
@@ -91,6 +105,8 @@ fun RemoteActionDrawerHost(
             DrawerRoute.MAIN -> MainDrawerPage(
                 controller = controller,
                 keymapStore = keymapStore,
+                scrollState = scrollStates.getValue(DrawerRoute.MAIN),
+                quickRowScrollState = mainQuickRowScrollState,
                 onPush = ::push,
                 onRotateScreen = onRotateScreen,
                 onToggleSound = onToggleSound,
@@ -102,61 +118,102 @@ fun RemoteActionDrawerHost(
 
             DrawerRoute.KEYMAP_PROFILES -> KeymapProfilesSubPage(
                 store = keymapStore,
+                scrollState = scrollStates.getValue(DrawerRoute.KEYMAP_PROFILES),
                 onBack = ::pop,
             )
 
             DrawerRoute.KEYMAP_OTHER -> KeymapOtherSettingsSubPage(
                 controller = controller,
+                scrollState = scrollStates.getValue(DrawerRoute.KEYMAP_OTHER),
                 onBack = ::pop,
             )
 
             DrawerRoute.QUALITY -> QualitySubPage(
                 controller = controller,
+                scrollState = scrollStates.getValue(DrawerRoute.QUALITY),
                 onToggleRelayReconnect = onToggleRelayReconnect,
                 onBack = ::pop,
             )
 
             DrawerRoute.SCREEN -> ScreenSubPage(
                 controller = controller,
+                scrollState = scrollStates.getValue(DrawerRoute.SCREEN),
                 onPush = ::push,
                 onBack = ::pop,
             )
 
             DrawerRoute.SCREEN_RESOLUTION -> ScreenResolutionSubPage(
                 controller = controller,
+                scrollState = scrollStates.getValue(DrawerRoute.SCREEN_RESOLUTION),
                 onBack = ::pop,
             )
 
             DrawerRoute.SCREEN_SCALE -> ScreenScaleSubPage(
                 controller = controller,
+                scrollState = scrollStates.getValue(DrawerRoute.SCREEN_SCALE),
                 onBack = ::pop,
             )
 
             DrawerRoute.PERIPHERALS -> PeripheralsSubPage(
                 controller = controller,
+                scrollState = scrollStates.getValue(DrawerRoute.PERIPHERALS),
                 onBack = ::pop,
             )
 
             DrawerRoute.SECURITY -> SecuritySubPage(
                 controller = controller,
+                scrollState = scrollStates.getValue(DrawerRoute.SECURITY),
                 onOpenAutoUnlockDialog = { showAutoUnlockPwdDialog = true },
+                onEditAutoUnlockDialog = {
+                    onAuthenticateSystemUnlock(
+                        "验证身份以修改解锁密码",
+                        "修改本地保存的电脑锁屏密码前需验证手机身份",
+                        "已取消修改密码",
+                    ) {
+                        showAutoUnlockPwdDialog = true
+                    }
+                },
+                onManualUnlockNow = {
+                    val locked = controller.hostSessionLocked
+                    val sub = if (locked) {
+                        "通过手机验证后将立即向被控电脑发送解锁凭据"
+                    } else {
+                        "当前未检测到电脑处于锁屏状态，验证后仍可尝试发送解锁凭据"
+                    }
+                    onAuthenticateSystemUnlock(
+                        "验证身份以立即解锁电脑",
+                        sub,
+                        "已取消自动解锁",
+                    ) {
+                        if (controller.triggerAutoUnlockNow()) {
+                            controller.inlineToast = if (controller.hostSessionLocked) {
+                                "验证通过，正在自动解锁电脑..."
+                            } else {
+                                "验证通过，已发送解锁指令"
+                            }
+                        }
+                    }
+                },
                 onPushPrivacy = { push(DrawerRoute.SECURITY_PRIVACY) },
                 onBack = ::pop,
             )
 
             DrawerRoute.SECURITY_PRIVACY -> SecurityPrivacySubPage(
                 controller = controller,
+                scrollState = scrollStates.getValue(DrawerRoute.SECURITY_PRIVACY),
                 onBack = ::pop,
             )
 
             DrawerRoute.TOOLS -> ToolsSubPage(
                 controller = controller,
+                scrollState = scrollStates.getValue(DrawerRoute.TOOLS),
                 onCloseDrawer = onCloseDrawer,
                 onBack = ::pop,
             )
 
             DrawerRoute.MORE -> MoreSubPage(
                 controller = controller,
+                scrollState = scrollStates.getValue(DrawerRoute.MORE),
                 onPush = ::push,
                 onCloseDrawer = onCloseDrawer,
                 onBack = ::pop,
@@ -164,16 +221,19 @@ fun RemoteActionDrawerHost(
 
             DrawerRoute.MORE_NETWORK -> NetworkStatusSubPage(
                 controller = controller,
+                scrollState = scrollStates.getValue(DrawerRoute.MORE_NETWORK),
                 onBack = ::pop,
             )
 
             DrawerRoute.MORE_AUTOHIDE -> AutoHideToolbarSubPage(
                 controller = controller,
+                scrollState = scrollStates.getValue(DrawerRoute.MORE_AUTOHIDE),
                 onBack = ::pop,
             )
 
             DrawerRoute.SYSTEM_ACTIONS -> SystemActionsSubPage(
                 controller = controller,
+                scrollState = scrollStates.getValue(DrawerRoute.SYSTEM_ACTIONS),
                 onRequestPowerConfirm = { confirmPowerAction = it },
                 onBack = ::pop,
             )
@@ -230,6 +290,8 @@ fun RemoteActionDrawerHost(
 private fun MainDrawerPage(
     controller: RemoteSessionController,
     keymapStore: KeymapProfileStore,
+    scrollState: ScrollState,
+    quickRowScrollState: ScrollState,
     onPush: (DrawerRoute) -> Unit,
     onRotateScreen: () -> Unit,
     onToggleSound: () -> Unit,
@@ -242,7 +304,7 @@ private fun MainDrawerPage(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scrollState)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -278,7 +340,7 @@ private fun MainDrawerPage(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
+                .horizontalScroll(quickRowScrollState),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             RemoteQuickTile(Icons.Rounded.PowerSettingsNew, "退出远控") { onExitRemote() }
@@ -558,11 +620,11 @@ private fun MainDrawerPage(
 }
 
 @Composable
-private fun KeymapProfilesSubPage(store: KeymapProfileStore, onBack: () -> Unit) {
+private fun KeymapProfilesSubPage(store: KeymapProfileStore, scrollState: ScrollState, onBack: () -> Unit) {
     Column(modifier = Modifier.fillMaxSize()) {
         RemoteDrawerHeader("切换操控方案", onBack)
         Column(
-            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
+            modifier = Modifier.fillMaxSize().verticalScroll(scrollState).padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             RemoteCardGroup {
@@ -590,11 +652,11 @@ private fun KeymapProfilesSubPage(store: KeymapProfileStore, onBack: () -> Unit)
 }
 
 @Composable
-private fun KeymapOtherSettingsSubPage(controller: RemoteSessionController, onBack: () -> Unit) {
+private fun KeymapOtherSettingsSubPage(controller: RemoteSessionController, scrollState: ScrollState, onBack: () -> Unit) {
     Column(modifier = Modifier.fillMaxSize()) {
         RemoteDrawerHeader("其他设置", onBack)
         Column(
-            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
+            modifier = Modifier.fillMaxSize().verticalScroll(scrollState).padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             RemoteSectionTitle("基础设置")
@@ -630,6 +692,7 @@ private fun KeymapOtherSettingsSubPage(controller: RemoteSessionController, onBa
 @Composable
 private fun QualitySubPage(
     controller: RemoteSessionController,
+    scrollState: ScrollState,
     onToggleRelayReconnect: (Boolean) -> Unit,
     onBack: () -> Unit,
 ) {
@@ -637,7 +700,7 @@ private fun QualitySubPage(
     Column(modifier = Modifier.fillMaxSize()) {
         RemoteDrawerHeader("画质", onBack)
         Column(
-            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
+            modifier = Modifier.fillMaxSize().verticalScroll(scrollState).padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             RemoteSectionTitle("帧率与画面")
@@ -685,12 +748,61 @@ private fun QualitySubPage(
                 }
             }
 
-            Text(
-                text = "预估流量：${controller.formattedEstimatedUsage}",
-                color = RemoteColors.TextSecondary,
-                fontSize = 12.sp,
-                modifier = Modifier.padding(start = 4.dp),
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "预估流量：${controller.formattedEstimatedUsage}",
+                    color = RemoteColors.TextSecondary,
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                val activeDispQ = controller.displays.firstOrNull { it.index == controller.activeDisplayIndex }
+                    ?: controller.displays.firstOrNull()
+                val hostNativeW = activeDispQ?.nativeWidth?.takeIf { it > 0 } ?: activeDispQ?.width ?: 1920
+                val resLabel = controller.telemetry.resolutionLabel
+                val streamW = when {
+                    resLabel.startsWith("2160") -> 3840
+                    resLabel.startsWith("1440") -> 2560
+                    else -> activeDispQ?.width ?: 1920
+                }
+                val isSuperRes = (streamW >= 2560 && (activeDispQ?.isVirtual == true)) ||
+                    (streamW >= 2560 && streamW > hostNativeW) ||
+                    controller.selectedResolution == "2560x1440" ||
+                    controller.selectedResolution == "3840x2160"
+                val want4k = controller.effectiveBitrateKbps >= 40_000
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            if (isSuperRes) RemoteColors.PrimaryBlue.copy(alpha = 0.85f)
+                            else Color.White.copy(alpha = 0.09f)
+                        )
+                        .clickable {
+                            if (isSuperRes) {
+                                val nw = activeDispQ?.nativeWidth?.takeIf { it > 0 } ?: 1920
+                                val nh = activeDispQ?.nativeHeight?.takeIf { it > 0 } ?: 1080
+                                controller.applyResolution("FOLLOW_HOST", nw, nh)
+                                controller.inlineToast = "正在恢复主机原生屏"
+                            } else if (want4k) {
+                                controller.applyResolution("3840x2160", 3840, 2160)
+                                controller.inlineToast = "正在启用 4K 虚拟超分屏"
+                            } else {
+                                controller.applyResolution("2560x1440", 2560, 1440)
+                                controller.inlineToast = "正在启用 2K 虚拟超分屏"
+                            }
+                        }
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = if (isSuperRes) "已超分 · 还原" else if (want4k) "超分 4K" else "超分 2K",
+                        color = if (isSuperRes) Color.White else Color.White.copy(alpha = 0.85f),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
 
             RemoteCardGroup {
                 RemoteSwitchRow(
@@ -710,6 +822,7 @@ private fun QualitySubPage(
 @Composable
 private fun ScreenSubPage(
     controller: RemoteSessionController,
+    scrollState: ScrollState,
     onPush: (DrawerRoute) -> Unit,
     onBack: () -> Unit,
 ) {
@@ -719,7 +832,7 @@ private fun ScreenSubPage(
     Column(modifier = Modifier.fillMaxSize()) {
         RemoteDrawerHeader("屏幕", onBack)
         Column(
-            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
+            modifier = Modifier.fillMaxSize().verticalScroll(scrollState).padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             RemoteSectionTitle("多显示屏管理")
@@ -791,34 +904,48 @@ private fun ScreenSubPage(
 }
 
 @Composable
-private fun ScreenResolutionSubPage(controller: RemoteSessionController, onBack: () -> Unit) {
+private fun ScreenResolutionSubPage(controller: RemoteSessionController, scrollState: ScrollState, onBack: () -> Unit) {
     val activeDisp = controller.displays.firstOrNull { it.index == controller.activeDisplayIndex } ?: controller.displays.firstOrNull()
     val hostNativeW = activeDisp?.nativeWidth?.takeIf { it > 0 } ?: activeDisp?.width ?: 1920
     val hostNativeH = activeDisp?.nativeHeight?.takeIf { it > 0 } ?: activeDisp?.height ?: 1080
-    val curSpec = activeDisp?.let { "${it.width}x${it.height}" } ?: controller.selectedResolution
+    val resLabel = controller.telemetry.resolutionLabel
+    val curSpec = when {
+        resLabel.startsWith("2160") -> "3840x2160"
+        resLabel.startsWith("1440") -> "2560x1440"
+        else -> activeDisp?.let { "${it.width}x${it.height}" } ?: controller.selectedResolution
+    }
     val nativeSpec = "${hostNativeW}x${hostNativeH}"
-    val hostModes = if (activeDisp != null && activeDisp.supportedModes.isNotEmpty()) {
-        activeDisp.supportedModes.mapNotNull { m ->
-            val p = m.split("x")
-            if (p.size == 2) {
-                val w = p[0].toIntOrNull()
-                val h = p[1].toIntOrNull()
-                if (w != null && h != null) Triple(m, "$w × $h", w to h) else null
-            } else null
+    val hostModes = buildList {
+        val base = if (activeDisp != null && activeDisp.supportedModes.isNotEmpty()) {
+            activeDisp.supportedModes.mapNotNull { m ->
+                val p = m.split("x")
+                if (p.size == 2) {
+                    val w = p[0].toIntOrNull()
+                    val h = p[1].toIntOrNull()
+                    if (w != null && h != null) Triple(m, "$w × $h", w to h) else null
+                } else null
+            }
+        } else {
+            listOf(
+                Triple("1920x1080", "1920 × 1080", 1920 to 1080),
+                Triple("1680x1050", "1680 × 1050", 1680 to 1050),
+                Triple("1600x900", "1600 × 900", 1600 to 900),
+                Triple("1280x720", "1280 × 720", 1280 to 720),
+            )
         }
-    } else {
-        listOf(
-            Triple("1920x1080", "1920 × 1080", 1920 to 1080),
-            Triple("1680x1050", "1680 × 1050", 1680 to 1050),
-            Triple("1600x900", "1600 × 900", 1600 to 900),
-            Triple("1280x720", "1280 × 720", 1280 to 720),
-        )
+        if (base.none { it.third.first == 3840 && it.third.second == 2160 }) {
+            add(Triple("3840x2160", "3840 × 2160 · 4K 超分", 3840 to 2160))
+        }
+        if (base.none { it.third.first == 2560 && it.third.second == 1440 }) {
+            add(Triple("2560x1440", "2560 × 1440 · 2K 超分", 2560 to 1440))
+        }
+        addAll(base)
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
         RemoteDrawerHeader("物理分辨率", onBack)
         Column(
-            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
+            modifier = Modifier.fillMaxSize().verticalScroll(scrollState).padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             RemoteCardGroup {
@@ -870,11 +997,11 @@ private fun ScreenResolutionSubPage(controller: RemoteSessionController, onBack:
 }
 
 @Composable
-private fun ScreenScaleSubPage(controller: RemoteSessionController, onBack: () -> Unit) {
+private fun ScreenScaleSubPage(controller: RemoteSessionController, scrollState: ScrollState, onBack: () -> Unit) {
     val scales = listOf(100 to "100% (原生清晰)", 85 to "85% (均衡省流)", 75 to "75% (流畅优先)", 50 to "50% (弱网极速)")
     Column(modifier = Modifier.fillMaxSize()) {
         RemoteDrawerHeader("编码画面缩放", onBack)
-        Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
+        Column(modifier = Modifier.fillMaxSize().verticalScroll(scrollState).padding(12.dp)) {
             RemoteCardGroup {
                 scales.forEachIndexed { idx, (pct, label) ->
                     val sel = controller.selectedScalePct == pct
@@ -904,12 +1031,13 @@ private fun ScreenScaleSubPage(controller: RemoteSessionController, onBack: () -
 @Composable
 private fun PeripheralsSubPage(
     controller: RemoteSessionController,
+    scrollState: ScrollState,
     onBack: () -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         RemoteDrawerHeader("外设", onBack)
         Column(
-            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
+            modifier = Modifier.fillMaxSize().verticalScroll(scrollState).padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             RemoteCardGroup {
@@ -968,20 +1096,27 @@ private fun PeripheralStatusRow(label: String, status: String) {
 @Composable
 private fun SecuritySubPage(
     controller: RemoteSessionController,
+    scrollState: ScrollState,
     onOpenAutoUnlockDialog: () -> Unit,
+    onEditAutoUnlockDialog: () -> Unit,
+    onManualUnlockNow: () -> Unit,
     onPushPrivacy: () -> Unit,
     onBack: () -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         RemoteDrawerHeader("安全", onBack)
         Column(
-            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
+            modifier = Modifier.fillMaxSize().verticalScroll(scrollState).padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             RemoteCardGroup {
                 RemoteSwitchRow(
                     title = "自动解锁被控端",
-                    subtitle = "仅保存在本地，不上传服务器",
+                    subtitle = if (controller.hostSessionLocked) {
+                        "检测到电脑已锁屏 · 仅保存在本地"
+                    } else {
+                        "锁屏时经手机验证自动解锁 · 仅保存在本地"
+                    },
                     actionLinkText = if (controller.autoUnlockPassword.isEmpty()) "设置密码" else null,
                     onActionLinkClick = if (controller.autoUnlockPassword.isEmpty()) onOpenAutoUnlockDialog else null,
                     checked = controller.autoUnlockEnabled,
@@ -991,7 +1126,9 @@ private fun SecuritySubPage(
                         } else {
                             controller.autoUnlockEnabled = it
                             controller.persist()
-                            if (it) controller.triggerAutoUnlockIfConfigured()
+                            if (it && !controller.hostSessionLocked) {
+                                controller.inlineToast = "已开启自动解锁（电脑锁屏时自动触发）"
+                            }
                         }
                     },
                 )
@@ -1006,7 +1143,7 @@ private fun SecuritySubPage(
                     ) {
                         AppleCapsuleButton(
                             text = "修改密码",
-                            onClick = onOpenAutoUnlockDialog,
+                            onClick = onEditAutoUnlockDialog,
                             containerColor = RemoteColors.CardSurfaceAlt,
                             contentColor = RemoteColors.TextPrimary,
                             height = 34.dp,
@@ -1016,10 +1153,7 @@ private fun SecuritySubPage(
                         )
                         AppleCapsuleButton(
                             text = "立即解锁",
-                            onClick = {
-                                controller.triggerAutoUnlockIfConfigured()
-                                controller.inlineToast = "已发送自动解锁指令"
-                            },
+                            onClick = onManualUnlockNow,
                             containerColor = RemoteColors.PrimaryBlue,
                             contentColor = Color.White,
                             height = 34.dp,
@@ -1078,13 +1212,13 @@ private fun SecuritySubPage(
 }
 
 @Composable
-private fun SecurityPrivacySubPage(controller: RemoteSessionController, onBack: () -> Unit) {
+private fun SecurityPrivacySubPage(controller: RemoteSessionController, scrollState: ScrollState, onBack: () -> Unit) {
     Column(modifier = Modifier.fillMaxSize()) {
         RemoteDrawerHeader("被控端防窥模式", onBack)
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scrollState)
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -1191,13 +1325,14 @@ private fun SecurityPrivacySubPage(controller: RemoteSessionController, onBack: 
 @Composable
 private fun ToolsSubPage(
     controller: RemoteSessionController,
+    scrollState: ScrollState,
     onCloseDrawer: () -> Unit,
     onBack: () -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         RemoteDrawerHeader("工具", onBack)
         Column(
-            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
+            modifier = Modifier.fillMaxSize().verticalScroll(scrollState).padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             RemoteCardGroup {
@@ -1247,6 +1382,7 @@ private fun ToolsSubPage(
 @Composable
 private fun MoreSubPage(
     controller: RemoteSessionController,
+    scrollState: ScrollState,
     onPush: (DrawerRoute) -> Unit,
     onCloseDrawer: () -> Unit,
     onBack: () -> Unit,
@@ -1254,7 +1390,7 @@ private fun MoreSubPage(
     Column(modifier = Modifier.fillMaxSize()) {
         RemoteDrawerHeader("更多", onBack)
         Column(
-            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
+            modifier = Modifier.fillMaxSize().verticalScroll(scrollState).padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             RemoteCardGroup {
@@ -1289,12 +1425,12 @@ private fun MoreSubPage(
 }
 
 @Composable
-private fun NetworkStatusSubPage(controller: RemoteSessionController, onBack: () -> Unit) {
+private fun NetworkStatusSubPage(controller: RemoteSessionController, scrollState: ScrollState, onBack: () -> Unit) {
     val t = controller.telemetry
     Column(modifier = Modifier.fillMaxSize()) {
         RemoteDrawerHeader("网络状态", onBack)
         Column(
-            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
+            modifier = Modifier.fillMaxSize().verticalScroll(scrollState).padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             RemoteCardGroup {
@@ -1344,10 +1480,10 @@ private fun NetKv(k: String, v: String) {
 }
 
 @Composable
-private fun AutoHideToolbarSubPage(controller: RemoteSessionController, onBack: () -> Unit) {
+private fun AutoHideToolbarSubPage(controller: RemoteSessionController, scrollState: ScrollState, onBack: () -> Unit) {
     Column(modifier = Modifier.fillMaxSize()) {
         RemoteDrawerHeader("自动隐藏工具栏", onBack)
-        Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
+        Column(modifier = Modifier.fillMaxSize().verticalScroll(scrollState).padding(14.dp)) {
             RemoteCardGroup {
                 AutoHideToolbarMode.entries.forEachIndexed { idx, m ->
                     val sel = controller.autoHideToolbar == m
@@ -1381,12 +1517,13 @@ private fun AutoHideToolbarSubPage(controller: RemoteSessionController, onBack: 
 @Composable
 private fun SystemActionsSubPage(
     controller: RemoteSessionController,
+    scrollState: ScrollState,
     onRequestPowerConfirm: (String) -> Unit,
     onBack: () -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         RemoteDrawerHeader("系统快捷操作", onBack)
-        Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(modifier = Modifier.fillMaxSize().verticalScroll(scrollState).padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             RemoteCardGroup {
                 RemoteNavRow("锁定桌面", icon = Icons.Rounded.Lock) {
                     controller.triggerLockWorkstation()

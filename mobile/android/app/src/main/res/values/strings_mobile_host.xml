@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="qlink_accessibility_label">Qlink 远程协助操控</string>
+    <string name="qlink_accessibility_desc">仅在您主动开启「允许本机被控」并授权连接后，用于执行远程点击、滑动、返回/主页导航以及显示安全悬浮提示与远程画笔标注。随时可一键关闭。</string>
+</resources>

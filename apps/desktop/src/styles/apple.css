@@ -406,6 +406,16 @@ select {
   transform: scale(0.9);
 }
 
+.tb-icon-btn.active {
+  background: var(--accent-soft, rgba(0, 122, 255, 0.14));
+  color: var(--accent);
+}
+
+[data-theme="dark"] .tb-icon-btn.active {
+  background: rgba(10, 132, 255, 0.22);
+  color: #6ab5ff;
+}
+
 .tb-icon-btn.win-ctrl {
   width: 30px;
   height: 30px;
@@ -1352,24 +1362,31 @@ select {
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  overflow: hidden;
+  overflow: visible;
   padding: 0 11px 12px;
+  position: relative;
+  z-index: 20;
 }
 
 .sidebar-brand-bar {
-  height: 48px;
+  height: 58px;
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 0 8px;
+  gap: 11px;
+  padding: 8px 8px 4px;
   flex-shrink: 0;
+}
+
+.sidebar-brand-logo {
+  border-radius: 10px !important;
 }
 
 .sidebar-brand-title {
   font-family: var(--font-display);
-  font-size: 16px;
-  font-weight: 700;
-  letter-spacing: -0.025em;
+  font-size: 21px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
   color: var(--text-primary);
   pointer-events: none;
 }
@@ -1532,12 +1549,102 @@ select {
 }
 
 .uu-sidebar-bottom {
+  position: relative;
   margin-top: auto;
   padding-top: 10px;
   border-top: 1px solid var(--border-hairline);
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.uu-account-card {
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 9px;
+  border-radius: 13px;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text-primary);
+  transition: background 0.2s var(--ease-snappy), border-color 0.2s, transform 0.2s var(--ease-spring),
+    box-shadow 0.22s var(--ease-spring);
+}
+
+.uu-account-card:hover {
+  background: var(--bg-hover);
+}
+
+.uu-account-card:active {
+  transform: scale(0.98);
+}
+
+.uu-account-card.active {
+  background: var(--bg-card);
+  border-color: var(--border-hairline);
+  box-shadow: var(--shadow-xs), var(--glass-rim);
+}
+
+[data-theme="dark"] .uu-account-card.active {
+  background: var(--bg-active);
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+.uu-account-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #0a84ff, #5e5ce6);
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-shadow: 0 2px 8px rgba(10, 132, 255, 0.24);
+}
+
+.uu-account-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.uu-account-name {
+  font-size: 13.5px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.uu-account-email {
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.25;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.popover-menu.sidebar-account-popover {
+  top: auto;
+  bottom: calc(100% + 8px);
+  left: 0;
+  right: 0;
+  width: auto;
+  min-width: 196px;
+  padding: 10px;
+  z-index: 80;
 }
 
 .uu-account-dot {
@@ -4818,15 +4925,15 @@ button:hover .qsvg-wave,
   background: rgba(255, 255, 255, 0.08);
 }
 
-/* Standalone Frameless Update Mini Window (396x212 transparent host -> 24px large-rounded compact card) */
+/* Standalone Frameless Update Mini Window (376x192 transparent host -> 20px rounded card, zero outer frame) */
 .qlink-standalone-updater {
   width: 100vw;
   height: 100vh;
-  padding: 12px;
+  padding: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: transparent;
+  background: transparent !important;
   user-select: none;
   overflow: hidden;
 }
@@ -4834,7 +4941,7 @@ button:hover .qsvg-wave,
 .qlink-updater-card {
   width: 100%;
   height: 100%;
-  border-radius: 24px;
+  border-radius: 20px;
   padding: 18px 20px 16px;
   display: flex;
   flex-direction: column;
@@ -4842,14 +4949,14 @@ button:hover .qsvg-wave,
   gap: 12px;
   background: linear-gradient(160deg, rgba(255, 255, 255, 0.98) 0%, rgba(244, 248, 255, 0.98) 100%);
   border: 1px solid rgba(15, 23, 42, 0.08);
-  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.06);
+  box-shadow: none !important;
   color: #111827;
 }
 
 .qlink-standalone-updater.is-dark .qlink-updater-card {
   background: linear-gradient(160deg, rgba(28, 33, 45, 0.98) 0%, rgba(19, 23, 33, 0.98) 100%);
   border-color: rgba(255, 255, 255, 0.10);
-  box-shadow: 0 14px 30px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  box-shadow: none !important;
   color: #f3f6fc;
 }
 
@@ -5313,6 +5420,12 @@ button:hover .qsvg-wave,
   height: auto;
   padding: 0;
   margin: 0;
+  gap: 8px;
+}
+
+.sidebar-brand-bar.inline-brand .sidebar-brand-title {
+  font-size: 16px;
+  font-weight: 700;
 }
 
 .controlled-full-scroll {
@@ -5977,18 +6090,25 @@ button:hover .qsvg-wave,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 9px 11px;
+  gap: 6px;
+  padding: 9px 10px;
   border-radius: 12px;
   background: var(--bg-subtle);
   border: 1px solid var(--border-hairline);
 }
 
+.security-check-item .pill-status,
+.security-check-item .btn-sm {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .security-check-left {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   min-width: 0;
+  flex: 1;
 }
 
 .security-check-dot {
@@ -6026,8 +6146,64 @@ button:hover .qsvg-wave,
   font-weight: 500;
   color: var(--text-primary);
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  flex-shrink: 0;
+}
+
+.device-unlock-card {
+  margin-top: 12px;
+  padding: 12px 13px;
+  border-radius: 13px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.device-unlock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.device-unlock-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.device-unlock-input-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+
+.device-unlock-input-wrap .input {
+  width: 100%;
+  padding-right: 34px;
+}
+
+.device-unlock-eye-btn {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 24px;
+  height: 24px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.device-unlock-eye-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
 }
 
 .recovery-codes-panel {

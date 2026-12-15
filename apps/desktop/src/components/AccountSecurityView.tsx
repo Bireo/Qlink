@@ -389,8 +389,10 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps> = ({
                     </span>
                   </div>
                   <div className="set-sub" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                    {user.username}
-                    {user.email ? ` · ${user.email}` : ""}
+                    {user.email &&
+                    user.email.trim().toLowerCase() !== (user.username || "").trim().toLowerCase()
+                      ? `${user.username} · ${user.email}`
+                      : user.email || user.username}
                   </div>
                   {user.bio && !editingProfile && (
                     <div className="set-sub" style={{ marginTop: 2, color: "var(--text-secondary)" }}>
@@ -551,7 +553,7 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps> = ({
                   <span className={`security-check-dot ${checkTotp ? "ok" : "warn"}`}>
                     {checkTotp ? <Check size={11} /> : "!"}
                   </span>
-                  <span className="security-check-label">已开启 2FA 两步验证</span>
+                  <span className="security-check-label">两步验证 2FA</span>
                 </div>
                 {checkTotp ? (
                   <span className="pill-status ok">已完成</span>

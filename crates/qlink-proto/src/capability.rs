@@ -144,6 +144,7 @@ pub const fn required_cap_for_host_action(action: HostActionKind) -> Option<u32>
         | HostActionKind::Shutdown
         | HostActionKind::TurnOffMonitor => Some(CAP_POWER_ACTION),
         HostActionKind::LockWorkstation
+        | HostActionKind::UnlockSession
         | HostActionKind::OpenTaskManager
         | HostActionKind::SetLockOnExit
         | HostActionKind::LaunchApp => Some(CAP_LOCK_AND_SYS_TOOLS),

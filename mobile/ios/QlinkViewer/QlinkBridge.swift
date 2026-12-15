@@ -142,7 +142,15 @@ final class QlinkBridge: ObservableObject {
     @Published var activeDisplayIndex: UInt32 = 0
     @Published var hostPrivacyMode: UInt32 = 0
     @Published var hostMuted = false
+    @Published var hostSessionLocked = false
+    @Published var mobileHostPlatform: String = ""
+    @Published var mobileHostCapabilities: UInt32 = 0
+    @Published var mobileRotationDeg: UInt32 = 0
+    @Published var mobilePrivacyPaused: Bool = false
+    @Published var mobileSecureBlocked: Bool = false
     @Published var gamepadDriverReady = false
+
+    var isMobileHost: Bool { !mobileHostPlatform.isEmpty }
     @Published var ptyOutput = ""
     @Published var ptyConnected = false
     @Published var ptyError: String? = nil
@@ -306,9 +314,39 @@ final class QlinkBridge: ObservableObject {
             }
             if let m = obj["privacy_mode"] as? NSNumber { hostPrivacyMode = m.uint32Value }
             if let m = obj["host_muted"] as? Bool { hostMuted = m }
+            if let locked = obj["session_locked"] as? Bool, hostSessionLocked != locked {
+                hostSessionLocked = locked
+            }
             if let g = obj["gamepad_driver_ready"] as? Bool { gamepadDriverReady = g }
             if let d = obj["active_display"] as? NSNumber { activeDisplayIndex = d.uint32Value }
             if let cap = obj["capture_mode"] as? String, !cap.isEmpty { telemetry.captureMode = cap }
+            if let capStr = obj["capture_mode"] as? String, capStr.lowercased().hasPrefix("mobile:") {
+                let plat = String(capStr.dropFirst("mobile:".count)).lowercased()
+                if !plat.isEmpty { mobileHostPlatform = plat }
+            } else if let capStr = obj["capture_mode"] as? String, !capStr.isEmpty {
+                mobileHostPlatform = ""
+                mobileHostCapabilities = 0
+                mobilePrivacyPaused = false
+                mobileSecureBlocked = false
+            }
+            if let dispRaw = obj["displays"] as? [[String: Any]],
+               let firstMob = dispRaw.first?["mobile"] as? [String: Any] {
+                if let p = firstMob["platform"] as? String, !p.isEmpty {
+                    mobileHostPlatform = p.lowercased()
+                }
+                if let c = firstMob["capabilities"] as? NSNumber {
+                    mobileHostCapabilities = c.uint32Value
+                }
+                if let r = firstMob["rotation"] as? NSNumber {
+                    mobileRotationDeg = r.uint32Value
+                }
+                if let pp = firstMob["privacy_paused"] as? Bool {
+                    mobilePrivacyPaused = pp
+                }
+                if let sb = firstMob["secure_blocked"] as? Bool {
+                    mobileSecureBlocked = sb
+                }
+            }
             if let cod = obj["codec_name"] as? String, !cod.isEmpty { telemetry.codecName = cod }
             if let aw = obj["active_width"] as? NSNumber, aw.uint32Value >= 320 { telemetry.activeWidth = aw.uint32Value }
             if let ah = obj["active_height"] as? NSNumber, ah.uint32Value >= 240 { telemetry.activeHeight = ah.uint32Value }
@@ -478,6 +516,12 @@ final class QlinkBridge: ObservableObject {
         qlink_client_set_allow_pure_relay(h, allowPureRelay)
         isConnected = false
         hasFirstVideoFrame = false
+        hostSessionLocked = false
+        mobileHostPlatform = ""
+        mobileHostCapabilities = 0
+        mobileRotationDeg = 0
+        mobilePrivacyPaused = false
+        mobileSecureBlocked = false
         lastVideoFrameAt = .distantPast
         lastTelemetryExAt = .distantPast
         telemetry = RemoteTelemetry(routeName: "智能选路")
@@ -503,6 +547,7 @@ final class QlinkBridge: ObservableObject {
                     case QLINK_STATE_CONNECTING:
                         bridge.isConnected = false
                         bridge.hasFirstVideoFrame = false
+                        bridge.hostSessionLocked = false
                         bridge.statusText = QlinkBridge.localizeStatusDetail(detail)
                     case QLINK_STATE_CONNECTED:
                         bridge.isConnected = true
@@ -515,10 +560,12 @@ final class QlinkBridge: ObservableObject {
                     case QLINK_STATE_ERROR:
                         bridge.isConnected = false
                         bridge.hasFirstVideoFrame = false
+                        bridge.hostSessionLocked = false
                         bridge.statusText = QlinkBridge.localizeStatusDetail(detail)
                     case QLINK_STATE_DISCONNECTED:
                         bridge.isConnected = false
                         bridge.hasFirstVideoFrame = false
+                        bridge.hostSessionLocked = false
                         let localized = QlinkBridge.localizeStatusDetail(detail)
                         if detail.contains("接管") || detail.contains("主动断开") {
                             bridge.authRejectedMessage = localized
@@ -977,6 +1024,12 @@ final class QlinkBridge: ObservableObject {
         videoController.resetForNewSession()
         isConnected = false
         hasFirstVideoFrame = false
+        hostSessionLocked = false
+        mobileHostPlatform = ""
+        mobileHostCapabilities = 0
+        mobileRotationDeg = 0
+        mobilePrivacyPaused = false
+        mobileSecureBlocked = false
         ptyConnected = false
         authChallengeRequired = false
         authRejectedMessage = nil

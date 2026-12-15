@@ -308,14 +308,27 @@ fn phase3b_rt2_dual_end_r13_hevc_444_gate_optimus_guard_and_real_444_encode_deco
             false,
         )
         .expect("Optimus iGPU must cleanly fall back to Phase 3A MF");
-        assert!(
-            !fallback_enc.supports_instant_bitrate_reconfigure(),
-            "Optimus iGPU must stay on same-GPU MF zero-copy (got {})",
-            fallback_enc.name()
-        );
+        // On Optimus hybrid-GPU laptops with an NVIDIA dGPU, `open_best_video_encoder_phase3b`
+        // routes to dedicated dGPU NVENC (`(dGPU)`, `is_zero_copy() == false`) via CrossAdapterBridge
+        // (including HEVC 4:4:4 when requested); on iGPU-only hosts it falls back to Phase 3A MF.
+        // In NEITHER case may it bind same-GPU zero-copy NVENC onto the non-NVIDIA iGPU!
+        if fallback_enc.supports_instant_bitrate_reconfigure() {
+            assert!(
+                fallback_enc.name().contains("(dGPU)") && !fallback_enc.is_zero_copy(),
+                "Optimus dGPU NVENC must run in cross-adapter (dGPU) mode, got {}",
+                fallback_enc.name()
+            );
+            assert!(
+                fallback_enc.is_chroma_444(),
+                "Optimus dGPU HEVC NVENC must preserve requested 4:4:4 chroma, got {}",
+                fallback_enc.name()
+            );
+        }
         println!(
-            "[PHASE 3B RT2 Optimus Guard] iGPU='{igpu_name}' safely bypassed Native NVENC -> fallback='{}' in {:.1}ms",
+            "[PHASE 3B RT2 Optimus Hybrid-GPU] iGPU='{igpu_name}' -> selected='{}' (4:4:4={}, zero_copy={}) in {:.1}ms",
             fallback_enc.name(),
+            fallback_enc.is_chroma_444(),
+            fallback_enc.is_zero_copy(),
             t0.elapsed().as_secs_f64() * 1000.0
         );
     }

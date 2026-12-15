@@ -20,9 +20,9 @@ pub const PFRAME_RETRANSMIT_TTL: Duration = Duration::from_millis(120);
 pub const KEYFRAME_RETRANSMIT_TTL: Duration = Duration::from_millis(320);
 /// Hard memory cap for the sender retransmit ring (4 MiB).
 pub const DEFAULT_RING_MAX_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum queued regular video shards before dropping stale tail shards (1536 shards ~= 1.7 MiB,
-/// preventing 4K/Original IDRs + back-to-back motion P-frames from tripping overflow IDR storms!).
-const MAX_PACED_QUEUE_SHARDS: usize = 1536;
+/// Maximum queued regular video shards before dropping stale tail shards (3072 shards ~= 3.5 MiB,
+/// preventing PC-to-PC 4K/60M IDRs + 22% RS-FEC + back-to-back motion P-frames from overflowing!).
+const MAX_PACED_QUEUE_SHARDS: usize = 3072;
 /// Minimum per-shard retransmission cooldown to prevent duplicate NACK amplification.
 const SHARD_NACK_COOLDOWN: Duration = Duration::from_millis(12);
 
@@ -207,7 +207,14 @@ pub struct MicroPacer {
 /// Maximum shards allowed on the zero-sleep LAN direct burst path (`M4`).
 /// Bounded to 16 shards (~21 KiB) so normal LAN P-frames fly with 0.0ms sleep while larger
 /// 2K/4K motion frames & IDRs smoothly disperse across 1.2-3.5ms instead of overflowing Wi-Fi APs.
-pub const LAN_DIRECT_BURST_SHARDS: usize = 16;
+/// Maximum shards allowed on the zero-sleep LAN fast path (~8.5 KiB). Medium/large frames
+/// (> 6 shards) route through MicroPacer dispersion (0.8-2.5ms) so USB-NCM / Wi-Fi / iOS
+/// NIC RX rings never suffer 2-3% burst-tail drops or Quinn congestion storms!
+pub const LAN_DIRECT_BURST_SHARDS: usize = 6;
+
+/// Tighter zero-sleep burst cap on phone hotspots (e.g. Xiaomi HyperOS / iPhone SoftAP) whose
+/// shallow Wi-Fi TX rings drop tail shards when >5 KiB bursts arrive in <1ms.
+pub const HOTSPOT_DIRECT_BURST_SHARDS: usize = 4;
 
 /// Outcome of enqueuing one frame into `MicroPacer` (enables upstream dependency/IDR feedback).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,10 +296,35 @@ impl MicroPacer {
         Duration::from_secs_f64(clamped_ms / 1000.0)
     }
 
-    /// Light 1.2-3.5ms LAN dispersion window for frames larger than `LAN_DIRECT_BURST_SHARDS`.
+    /// Light LAN dispersion window bounded strictly to <=45% of one frame interval so 120/144Hz
+    /// streams never pile up across frames while still smoothing bursts for Wi-Fi AP & USB NCM rings.
     pub fn compute_lan_light_spread_window(shard_count: usize) -> Duration {
+        Self::compute_lan_light_spread_window_for_fps(shard_count, 60)
+    }
+
+    pub fn compute_lan_light_spread_window_for_fps(shard_count: usize, fps: u32) -> Duration {
+        let frame_ms = 1000.0 / (fps.clamp(24, 240) as f64);
+        let max_ms = (frame_ms * 0.42).clamp(1.0, 3.5);
+        let min_ms = (frame_ms * 0.14).clamp(0.6, 1.2);
         let extra = shard_count.saturating_sub(LAN_DIRECT_BURST_SHARDS) as f64;
-        let ms = (1.2 + extra * 0.032).clamp(1.2, 3.5);
+        let ms = (min_ms + extra * 0.032).clamp(min_ms, max_ms);
+        Duration::from_secs_f64(ms / 1000.0)
+    }
+
+    /// Phone-hotspot dispersion window spanning ~40-52% of one frame interval (e.g. 5-8.5ms @ 60fps,
+    /// 2.2-3.6ms @ 144fps for P-frames; up to 18ms for large IDRs) so shallow SoftAP Wi-Fi TX queues
+    /// drain smoothly without causing 144Hz inter-frame pileups.
+    pub fn compute_hotspot_spread_window(shard_count: usize, fps: u32, is_keyframe: bool) -> Duration {
+        let frame_ms = 1000.0 / (fps.clamp(24, 240) as f64);
+        let extra = shard_count.saturating_sub(HOTSPOT_DIRECT_BURST_SHARDS) as f64;
+        let ms = if is_keyframe {
+            let max_kf = (frame_ms * 1.10).clamp(8.0, 20.0);
+            (5.0 + extra * 0.15).clamp(5.0, max_kf)
+        } else {
+            let max_p = (frame_ms * 0.52).clamp(2.5, 9.0);
+            let min_p = (frame_ms * 0.20).clamp(1.4, 3.5);
+            (min_p + extra * 0.18).clamp(min_p, max_p)
+        };
         Duration::from_secs_f64(ms / 1000.0)
     }
 
@@ -344,14 +376,46 @@ impl MicroPacer {
         is_lan: bool,
         is_relay: bool,
     ) -> EnqueueOutcome {
+        self.enqueue_frame_routed_checked_with_hotspot(
+            frame_id,
+            is_keyframe,
+            shards,
+            wire_kbps,
+            rtt_ms,
+            is_lan,
+            is_relay,
+            false,
+            60,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_frame_routed_checked_with_hotspot(
+        &self,
+        frame_id: u32,
+        is_keyframe: bool,
+        shards: Vec<Bytes>,
+        wire_kbps: u32,
+        rtt_ms: f64,
+        is_lan: bool,
+        is_relay: bool,
+        is_hotspot: bool,
+        fps: u32,
+    ) -> EnqueueOutcome {
         if shards.is_empty() {
             return EnqueueOutcome::DirectSent;
         }
         let now = Instant::now();
-        // M4: Only small frames bypass pacing sleep; larger LAN/WAN frames smoothly disperse.
-        let low_rtt_bypass = (is_lan && shards.len() <= LAN_DIRECT_BURST_SHARDS)
+        // M4: Only small frames bypass pacing sleep; larger LAN/WAN/hotspot frames smoothly disperse.
+        let lan_burst_cap = if is_hotspot {
+            HOTSPOT_DIRECT_BURST_SHARDS
+        } else {
+            LAN_DIRECT_BURST_SHARDS
+        };
+        let low_rtt_bypass = (is_lan && shards.len() <= lan_burst_cap)
             || (!is_lan
                 && !is_relay
+                && !is_hotspot
                 && shards.len() <= 6
                 && rtt_ms.is_finite()
                 && rtt_ms > 0.0
@@ -372,22 +436,46 @@ impl MicroPacer {
                 Some(shards)
             } else {
                 let total_bytes: usize = shards.iter().map(|s| s.len()).sum();
+                let frame_ms = 1000.0 / (fps.clamp(24, 240) as f64);
                 let spread = if shards.len() <= 1 || low_rtt_bypass {
                     Duration::ZERO
+                } else if is_hotspot && is_lan {
+                    Self::compute_hotspot_spread_window(shards.len(), fps, is_keyframe)
                 } else if is_lan {
-                    Self::compute_lan_light_spread_window(shards.len())
+                    Self::compute_lan_light_spread_window_for_fps(shards.len(), fps)
                 } else {
-                    Self::compute_spread_window_for_route(total_bytes, wire_kbps, is_keyframe, is_relay)
+                    let route_spread = Self::compute_spread_window_for_route(
+                        total_bytes,
+                        wire_kbps,
+                        is_keyframe,
+                        is_relay,
+                    );
+                    let raw = if is_hotspot {
+                        route_spread.max(Self::compute_hotspot_spread_window(
+                            shards.len(),
+                            fps,
+                            is_keyframe,
+                        ))
+                    } else {
+                        route_spread
+                    };
+                    if !is_keyframe {
+                        let p_cap = Duration::from_secs_f64(((frame_ms * 0.52).clamp(2.5, 6.0)) / 1000.0);
+                        raw.min(p_cap)
+                    } else {
+                        raw
+                    }
                 };
                 let step = if shards.len() > 1 && !spread.is_zero() {
                     spread / (shards.len() as u32)
                 } else {
                     Duration::ZERO
                 };
-                // Chain consecutive paced frames smoothly (up to +6ms anchor) so adjacent 90/120fps
-                // frames never collide in the same microburst while staying bounded against queuing.
+                // Chain consecutive paced frames smoothly (bounded to <=45% of frame interval) so
+                // 120/144fps frames never accumulate a multi-frame rolling backlog!
+                let chain_cap = Duration::from_secs_f64(((frame_ms * 0.45).clamp(2.0, 6.0)) / 1000.0);
                 let base = match st.last_release_at {
-                    Some(prev) if prev > now => prev.min(now + Duration::from_millis(6)),
+                    Some(prev) if prev > now => prev.min(now + chain_cap),
                     _ => now,
                 };
 
@@ -846,10 +934,12 @@ mod tests {
             c2.fetch_add(1, Ordering::Relaxed);
         }));
         let t0 = Instant::now();
-        let shards: Vec<Bytes> = (0..8u8).map(|i| Bytes::from(vec![i; 1100])).collect();
+        let shards: Vec<Bytes> = (0..LAN_DIRECT_BURST_SHARDS as u8)
+            .map(|i| Bytes::from(vec![i; 1100]))
+            .collect();
         pacer.enqueue_frame(42, false, shards, 40_000, 1.2, true);
         let elapsed = t0.elapsed();
-        assert_eq!(count.load(Ordering::Relaxed), 8);
+        assert_eq!(count.load(Ordering::Relaxed), LAN_DIRECT_BURST_SHARDS);
         assert!(
             elapsed < Duration::from_millis(5),
             "LAN bypass must execute with zero pacing sleep, took {elapsed:?}"

@@ -60,6 +60,9 @@ final class H264DisplayLayerController {
     init() {
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = UIColor.black.cgColor
+        displayLayer.contentsScale = UIScreen.main.scale
+        displayLayer.magnificationFilter = .linear
+        displayLayer.minificationFilter = .trilinear
         // Note: Intentionally do NOT attach `displayLayer.controlTimebase` when using
         // `kCMSampleAttachmentKey_DisplayImmediately = true` — Apple VideoToolbox presents
         // every decoded frame on the very next VSync with 0 presentation-queue hold!
@@ -227,7 +230,7 @@ final class H264DisplayLayerController {
             generation &+= 1
             pendingUnits.removeAll(keepingCapacity: true)
             admissionNeedsKeyframe = false
-        } else if admissionNeedsKeyframe || pendingUnits.count >= 16 {
+        } else if admissionNeedsKeyframe || pendingUnits.count >= 6 {
             if !admissionNeedsKeyframe {
                 generation &+= 1
                 pendingUnits.removeAll(keepingCapacity: true)
@@ -286,11 +289,10 @@ final class H264DisplayLayerController {
             }
             guard let (data, keyframe, timestamp, gen, codec) = unit else { return }
             processAnnexB(data, keyframeHint: keyframe, rtpTs90k: timestamp, expectedGen: gen, codec: codec)
-            // Smooth 5G microburst pacing: when 2-4 P-frames arrive in the exact same <4ms radio
-            // burst, space them by ~6.5ms across consecutive VSyncs so AVSampleBufferDisplayLayer
-            // displays every frame instead of overwriting 3 frames in 0.2ms (0ms added when smooth!).
-            if remaining > 0 && remaining <= 4 && !keyframe {
-                let targetGap = min(0.0075, max(0.0055, emaFrameInterval * 0.45))
+            // Smooth 5G microburst pacing ONLY when 3+ P-frames clump into the exact same burst
+            // (`remaining >= 2`); never inject 5.5-7.5ms artificial latency on normal 1-2 frame LAN/5G cadence!
+            if remaining >= 2 && remaining <= 4 && !keyframe {
+                let targetGap = min(0.004, max(0.0025, emaFrameInterval * 0.25))
                 let elapsed = CFAbsoluteTimeGetCurrent() - lastPresentAt
                 if elapsed < targetGap {
                     let waitSec = targetGap - elapsed

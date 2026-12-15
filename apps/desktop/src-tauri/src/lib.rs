@@ -1733,6 +1733,135 @@ fn clear_auth_session() -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedDeviceUnlockEntry {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    password_dpapi_b64: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct DeviceUnlockConfigResponse {
+    enabled: bool,
+    has_password: bool,
+}
+
+static DEVICE_UNLOCK_IO_LOCK: Mutex<()> = Mutex::new(());
+
+fn device_unlock_store_path() -> PathBuf {
+    // Shared with `crates/qlink-viewer-win` (`%LOCALAPPDATA%\qlink\Qlink\data\device_unlock.json`).
+    directories::ProjectDirs::from("io", "qlink", "Qlink")
+        .map(|d| d.data_local_dir().join("device_unlock.json"))
+        .unwrap_or_else(|| std::env::temp_dir().join("qlink-device-unlock.json"))
+}
+
+fn load_device_unlock_map(
+    path: &std::path::Path,
+) -> std::collections::BTreeMap<String, PersistedDeviceUnlockEntry> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn get_device_unlock_config_at(
+    path: &std::path::Path,
+    device_id: &str,
+) -> Result<DeviceUnlockConfigResponse, String> {
+    let id = validate_device_id(device_id)?;
+    let _guard = lock_unpoisoned(&DEVICE_UNLOCK_IO_LOCK);
+    let map = load_device_unlock_map(path);
+    if let Some(entry) = map.get(&id) {
+        let has_password = entry
+            .password_dpapi_b64
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        Ok(DeviceUnlockConfigResponse {
+            enabled: entry.enabled,
+            has_password,
+        })
+    } else {
+        Ok(DeviceUnlockConfigResponse {
+            enabled: false,
+            has_password: false,
+        })
+    }
+}
+
+fn set_device_unlock_config_at(
+    path: &std::path::Path,
+    device_id: &str,
+    enabled: bool,
+    password: Option<String>,
+) -> Result<(), String> {
+    use base64::Engine as _;
+
+    let id = validate_device_id(device_id)?;
+    let _guard = lock_unpoisoned(&DEVICE_UNLOCK_IO_LOCK);
+    let mut map = load_device_unlock_map(path);
+    let entry = map.entry(id.clone()).or_default();
+    entry.enabled = enabled;
+
+    match password {
+        None => {}
+        Some(pw) if pw.is_empty() => {
+            entry.password_dpapi_b64 = None;
+        }
+        Some(pw) => {
+            if pw.len() > 256 {
+                return Err("解锁密码长度不能超过 256 字符".into());
+            }
+            #[cfg(windows)]
+            let protected = win_dpapi::protect(pw.as_bytes())?;
+            #[cfg(not(windows))]
+            let protected = pw.as_bytes().to_vec();
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&protected);
+            entry.password_dpapi_b64 = Some(b64);
+        }
+    }
+
+    if !entry.enabled && entry.password_dpapi_b64.is_none() {
+        map.remove(&id);
+    }
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建自动解锁配置目录失败: {e}"))?;
+    }
+    let payload =
+        serde_json::to_vec_pretty(&map).map_err(|e| format!("序列化自动解锁配置失败: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut f =
+            std::fs::File::create(&tmp).map_err(|e| format!("写入自动解锁配置失败: {e}"))?;
+        f.write_all(&payload)
+            .map_err(|e| format!("写入自动解锁配置失败: {e}"))?;
+        let _ = f.sync_all();
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(path);
+        std::fs::rename(&tmp, path).map_err(|e| format!("落盘自动解锁配置失败: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_device_unlock_config(device_id: String) -> Result<DeviceUnlockConfigResponse, String> {
+    let path = device_unlock_store_path();
+    get_device_unlock_config_at(&path, &device_id)
+}
+
+#[tauri::command]
+fn set_device_unlock_config(
+    device_id: String,
+    enabled: bool,
+    password: Option<String>,
+) -> Result<(), String> {
+    let path = device_unlock_store_path();
+    set_device_unlock_config_at(&path, &device_id, enabled, password)
+}
+
 fn show_and_focus_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_skip_taskbar(false);
@@ -5224,8 +5353,92 @@ fn append_update_chunk(file_name: String, chunk_base64: String) -> Result<u64, S
     Ok(f.metadata().map(|m| m.len()).unwrap_or(0))
 }
 
+#[cfg(windows)]
+fn apply_transparent_rounded_region(win: &tauri::WebviewWindow, radius_dip: f64) {
+    use std::ffi::c_void;
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateRoundRectRgn(
+            x1: i32,
+            y1: i32,
+            x2: i32,
+            y2: i32,
+            w: i32,
+            h: i32,
+        ) -> *mut c_void;
+        fn DeleteObject(ho: *mut c_void) -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowRgn(hwnd: *mut c_void, hrgn: *mut c_void, redraw: i32) -> i32;
+    }
+
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_DONOTROUND: u32 = 1;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+    let Ok(hwnd) = win.hwnd() else {
+        return;
+    };
+    let raw_hwnd = hwnd.0 as *mut c_void;
+    if raw_hwnd.is_null() {
+        return;
+    }
+
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            raw_hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &DWMWCP_DONOTROUND as *const u32 as *const c_void,
+            4,
+        );
+        let _ = DwmSetWindowAttribute(
+            raw_hwnd,
+            DWMWA_BORDER_COLOR,
+            &DWMWA_COLOR_NONE as *const u32 as *const c_void,
+            4,
+        );
+    }
+
+    let Ok(size) = win.inner_size() else {
+        return;
+    };
+    let w = size.width as i32;
+    let h = size.height as i32;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let scale = win.scale_factor().unwrap_or(1.0);
+    let radius_px = (radius_dip * scale).round().max(0.0) as i32;
+    let diameter = radius_px * 2;
+    unsafe {
+        let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, diameter, diameter);
+        if !rgn.is_null() {
+            // Windows takes ownership of `rgn` when SetWindowRgn succeeds; only free on failure.
+            if SetWindowRgn(raw_hwnd, rgn, 1) == 0 {
+                let _ = DeleteObject(rgn);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_transparent_rounded_region(_win: &tauri::WebviewWindow, _radius_dip: f64) {}
+
 fn reveal_updater_and_hide_main(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("updater") {
+        apply_transparent_rounded_region(&win, 20.0);
         let _ = win.show();
         if win.is_minimized().unwrap_or(false) {
             let _ = win.unminimize();
@@ -5269,6 +5482,7 @@ async fn launch_standalone_updater(
             tauri::Theme::Light
         }));
         let _ = existing.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
+        apply_transparent_rounded_region(&existing, 20.0);
         reveal_updater_and_hide_main(&app);
         return Ok(());
     }
@@ -5279,9 +5493,9 @@ async fn launch_standalone_updater(
     );
     let win = tauri::WebviewWindowBuilder::new(&app, "updater", url)
         .title("Qlink 更新")
-        .inner_size(396.0, 212.0)
-        .min_inner_size(396.0, 212.0)
-        .max_inner_size(396.0, 212.0)
+        .inner_size(376.0, 192.0)
+        .min_inner_size(376.0, 192.0)
+        .max_inner_size(376.0, 192.0)
         .resizable(false)
         .maximizable(false)
         .decorations(false)
@@ -5304,6 +5518,7 @@ async fn launch_standalone_updater(
         tauri::Theme::Light
     }));
     let _ = win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
+    apply_transparent_rounded_region(&win, 20.0);
 
     // Keep the updater window hidden until the frontend signals first paint via `show_updater_window`
     // (preventing white/gray WebView2 flash), with a 600ms Rust fallback timer so it can never stay invisible.
@@ -5961,6 +6176,13 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             match event {
+                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. }
+                    if window.label() == "updater" =>
+                {
+                    if let Some(u) = window.app_handle().get_webview_window("updater") {
+                        apply_transparent_rounded_region(&u, 20.0);
+                    }
+                }
                 tauri::WindowEvent::ThemeChanged(_) if window.label() == "main" => {
                     let os_dark = detect_os_dark_theme();
                     let _ = window.emit("system-theme-changed", os_dark);
@@ -5994,6 +6216,8 @@ pub fn run() {
             save_auth_session,
             load_auth_session,
             clear_auth_session,
+            get_device_unlock_config,
+            set_device_unlock_config,
             set_prevent_sleep,
             set_close_action,
             get_default_download_dir,
@@ -6249,6 +6473,49 @@ mod red_team_tests {
         assert_ne!(enc.as_slice(), secret);
         let dec = win_dpapi::unprotect(&enc).expect("DPAPI unprotect must succeed");
         assert_eq!(dec.as_slice(), secret);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_dpapi_device_unlock_config_roundtrip() {
+        use base64::Engine as _;
+
+        let path = std::env::temp_dir().join(format!(
+            "qlink-test-device-unlock-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        assert!(get_device_unlock_config_at(&path, "../bad").is_err());
+
+        let init = get_device_unlock_config_at(&path, "dev-win-01").unwrap();
+        assert!(!init.enabled && !init.has_password);
+
+        set_device_unlock_config_at(&path, "dev-win-01", true, Some("S3cr3t!Pass".into())).unwrap();
+        let saved = get_device_unlock_config_at(&path, "dev-win-01").unwrap();
+        assert!(saved.enabled && saved.has_password);
+
+        // Verify stored file uses DPAPI base64 and decrypts cleanly back to original password.
+        let map = load_device_unlock_map(&path);
+        let b64 = map
+            .get("dev-win-01")
+            .and_then(|e| e.password_dpapi_b64.as_deref())
+            .expect("password_dpapi_b64 must be stored");
+        let raw = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        let plain = win_dpapi::unprotect(&raw).unwrap();
+        assert_eq!(plain, b"S3cr3t!Pass");
+
+        // Passing password: None preserves existing password while toggling enabled.
+        set_device_unlock_config_at(&path, "dev-win-01", false, None).unwrap();
+        let toggled = get_device_unlock_config_at(&path, "dev-win-01").unwrap();
+        assert!(!toggled.enabled && toggled.has_password);
+
+        // Passing Some("") clears the saved password.
+        set_device_unlock_config_at(&path, "dev-win-01", false, Some(String::new())).unwrap();
+        let cleared = get_device_unlock_config_at(&path, "dev-win-01").unwrap();
+        assert!(!cleared.enabled && !cleared.has_password);
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

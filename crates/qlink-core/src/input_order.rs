@@ -6,7 +6,7 @@
 //!   they wait in a bounded reorder window until the reliable `Bi-Stream 2 (+10)` copy fills the gap.
 //! - Redundant reliable copies of already-injected 0-RTT events are deduplicated cleanly (0 duplicates).
 
-use qlink_proto::control::{InputEvent, InputKind, KeyEvent, MouseButton};
+use qlink_proto::control::{InputEvent, InputKind, KeyEvent, MouseButton, MouseMoveAbs};
 use qlink_proto::media::{
     FastDiscreteInputDatagram, DISCRETE_KIND_KEY, DISCRETE_KIND_MOUSE_BUTTON,
 };
@@ -23,7 +23,7 @@ pub const STREAM_AUDIO_V2: u8 = 0x05;
 #[derive(Debug, Default)]
 pub struct DiscreteInputSequencer {
     next_expected: Option<u32>,
-    buffered: BTreeMap<u32, InputEvent>,
+    buffered: BTreeMap<u32, (Option<(f32, f32)>, InputEvent)>,
     /// Counters for telemetry / red-team verification.
     pub fast_path_hits: u64,
     pub reliable_recoveries: u64,
@@ -47,7 +47,7 @@ impl DiscreteInputSequencer {
         }
     }
 
-    fn datagram_to_input(dg: FastDiscreteInputDatagram) -> Option<InputEvent> {
+    fn datagram_to_input(dg: FastDiscreteInputDatagram) -> Option<(Option<(f32, f32)>, InputEvent)> {
         let kind = match dg.ev_type {
             DISCRETE_KIND_KEY => InputKind::Key(KeyEvent {
                 vk_code: dg.code,
@@ -63,7 +63,17 @@ impl DiscreteInputSequencer {
             }),
             _ => return None,
         };
-        Some(InputEvent { event: Some(kind) })
+        let pos = if dg.ev_type == DISCRETE_KIND_MOUSE_BUTTON { dg.pos } else { None };
+        Some((pos, InputEvent { event: Some(kind) }))
+    }
+
+    fn push_event_with_opt_pos(out: &mut Vec<InputEvent>, pos: Option<(f32, f32)>, ev: InputEvent) {
+        if let Some((x, y)) = pos {
+            out.push(InputEvent {
+                event: Some(InputKind::MouseAbs(MouseMoveAbs { x, y, seq: 0 })),
+            });
+        }
+        out.push(ev);
     }
 
     fn extract_seq(ev: &InputEvent) -> u32 {
@@ -76,9 +86,9 @@ impl DiscreteInputSequencer {
 
     fn flush_contiguous(&mut self, out: &mut Vec<InputEvent>) {
         while let Some(expect) = self.next_expected {
-            if let Some(ev) = self.buffered.remove(&expect) {
+            if let Some((pos, ev)) = self.buffered.remove(&expect) {
                 self.fast_path_hits = self.fast_path_hits.saturating_add(1);
-                out.push(ev);
+                Self::push_event_with_opt_pos(out, pos, ev);
                 self.next_expected = Some(Self::next_non_zero(expect));
             } else {
                 break;
@@ -93,13 +103,13 @@ impl DiscreteInputSequencer {
         if dg.input_seq == 0 {
             return out;
         }
-        let Some(ev) = Self::datagram_to_input(dg) else {
+        let Some((pos, ev)) = Self::datagram_to_input(dg) else {
             return out;
         };
         let expect = *self.next_expected.get_or_insert(1);
         if dg.input_seq == expect {
             self.fast_path_hits = self.fast_path_hits.saturating_add(1);
-            out.push(ev);
+            Self::push_event_with_opt_pos(&mut out, pos, ev);
             self.next_expected = Some(Self::next_non_zero(expect));
             self.flush_contiguous(&mut out);
         } else if Self::seq_lt(dg.input_seq, expect) {
@@ -108,7 +118,7 @@ impl DiscreteInputSequencer {
             // Future datagram arrived ahead of a lost/delayed earlier event: buffer strictly!
             let ahead = dg.input_seq.wrapping_sub(expect);
             if ahead <= MAX_REORDER_WINDOW as u32 && self.buffered.len() < MAX_REORDER_WINDOW {
-                self.buffered.entry(dg.input_seq).or_insert(ev);
+                self.buffered.entry(dg.input_seq).or_insert((pos, ev));
             }
         }
         out
@@ -144,8 +154,8 @@ impl DiscreteInputSequencer {
             .filter(|&k| Self::seq_lt(k, seq))
             .collect();
         for k in earlier {
-            if let Some(b) = self.buffered.remove(&k) {
-                out.push(b);
+            if let Some((pos, b)) = self.buffered.remove(&k) {
+                Self::push_event_with_opt_pos(&mut out, pos, b);
             }
         }
         self.buffered.remove(&seq);
@@ -245,5 +255,35 @@ mod tests {
         assert!(seq.fast_path_hits > 5_000, "0-RTT fast path must handle majority of keys");
         assert!(seq.reliable_recoveries > 1_000, "reliable stream must recover dropped 0-RTT keys");
         assert!(seq.duplicates_dropped > 5_000, "duplicates must be cleanly deduplicated");
+    }
+
+    #[test]
+    fn mouse_button_datagram_with_pos_emits_mouse_abs_before_click_and_dedups_reliable() {
+        let mut seq = DiscreteInputSequencer::default();
+        let dg = FastDiscreteInputDatagram::mouse_button_at(1, 1, true, Some((0.42, 0.73)));
+        let out = seq.push_datagram(dg);
+        assert_eq!(out.len(), 2, "must emit causal MouseAbs then MouseButton atomically");
+        match &out[0].event {
+            Some(InputKind::MouseAbs(m)) => {
+                assert!((m.x - 0.42).abs() < 1e-5);
+                assert!((m.y - 0.73).abs() < 1e-5);
+            }
+            other => panic!("expected MouseAbs first, got {other:?}"),
+        }
+        assert!(matches!(
+            &out[1].event,
+            Some(InputKind::MouseButton(b)) if b.button == 1 && b.pressed && b.input_seq == 1
+        ));
+
+        // Reliable Bi-Stream 2 copy of the same click must be deduplicated cleanly
+        let rel_dup = seq.push_reliable(InputEvent {
+            event: Some(InputKind::MouseButton(MouseButton {
+                button: 1,
+                pressed: true,
+                input_seq: 1,
+            })),
+        });
+        assert!(rel_dup.is_empty());
+        assert_eq!(seq.duplicates_dropped, 1);
     }
 }

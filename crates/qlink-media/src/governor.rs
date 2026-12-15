@@ -21,20 +21,20 @@ const PROBE_AFTER: Duration = Duration::from_secs(25);
 const RECOVERY_AFTER_DECREASE: Duration = Duration::from_secs(5);
 const MIN_STEP_KBPS: u32 = 500;
 
-const CONGESTION_LOSS_PERCENT: f32 = 8.0;
-const SOFT_LOSS_PERCENT: f32 = 4.0;
+const CONGESTION_LOSS_PERCENT: f32 = 10.0;
+const SOFT_LOSS_PERCENT: f32 = 4.5;
 const CLEAN_LOSS_PERCENT: f32 = 2.5;
 const CONGESTION_RTT_MS: f64 = 180.0;
 const CLEAN_RTT_MS: f64 = 110.0;
-/// Proactive bufferbloat guard: +35ms on low-RTT wired WAN (<50ms base), widened to +55ms on
-/// high-RTT 5G/cellular links (>=50ms base) so normal cellular radio jitter never triggers a 432p spiral.
+/// Proactive bufferbloat guard: +35ms on low-RTT wired WAN (<50ms base), widened to +65ms on
+/// high-RTT 5G/cellular links (>=50ms base) so normal cellular radio jitter never triggers a rollercoaster.
 const CONGESTION_QUEUE_MS: f64 = 35.0;
-const CELLULAR_CONGESTION_QUEUE_MS: f64 = 55.0;
-const CLEAN_QUEUE_MS: f64 = 30.0;
-const CELLULAR_CLEAN_QUEUE_MS: f64 = 45.0;
+const CELLULAR_CONGESTION_QUEUE_MS: f64 = 65.0;
+const CLEAN_QUEUE_MS: f32 = 30.0;
+const CELLULAR_CLEAN_QUEUE_MS: f64 = 50.0;
 const RTT_CONFIRMATIONS: u8 = 2;
-const CELLULAR_RTT_CONFIRMATIONS: u8 = 3;
-const SEVERE_RTT_CONFIRMATIONS: u8 = 3;
+const CELLULAR_RTT_CONFIRMATIONS: u8 = 4;
+const SEVERE_RTT_CONFIRMATIONS: u8 = 4;
 /// Periodically refresh base RTT baseline every 45s so a path/route change never sticks to a stale floor.
 const BASE_RTT_REFRESH: Duration = Duration::from_secs(45);
 
@@ -124,7 +124,8 @@ impl Governor {
         self.severe_rtt_over = 0;
     }
 
-    /// Sets the non-LAN FEC parity floor (clamped to `0.0..=0.30`).
+    /// Sets the dynamic FEC parity floor (clamped to `0.0..=0.30`).
+    /// Honored on both WAN/5G and lossy Wi-Fi/hotspot LAN; wired LAN leaves floor at `0.0`.
     pub fn set_fec_floor(&mut self, floor: f32) {
         self.fec_floor = floor.clamp(0.0, 0.30);
     }
@@ -182,12 +183,9 @@ impl Governor {
         now: Instant,
     ) -> GovernorDecision {
         self.smoothed_loss = self.smoothed_loss * 0.6 + loss_percent.max(0.0) * 0.4;
-        let fec_parity_ratio = Self::recommended_fec_ratio(self.smoothed_loss.max(loss_percent), is_lan);
-        let fec_parity_ratio = if is_lan {
-            fec_parity_ratio
-        } else {
-            fec_parity_ratio.max(self.fec_floor)
-        };
+        let fec_parity_ratio =
+            Self::recommended_fec_ratio(self.smoothed_loss.max(loss_percent), is_lan)
+                .max(self.fec_floor);
 
         let current = self.cap.map_or(ceiling_kbps, |c| c.min(ceiling_kbps));
         if let Some(rtt) = rtt_ms.filter(|r| r.is_finite() && *r > 0.0) {
@@ -216,7 +214,7 @@ impl Governor {
         let clean_queue = if is_high_rtt_cellular {
             CELLULAR_CLEAN_QUEUE_MS
         } else {
-            CLEAN_QUEUE_MS
+            f64::from(CLEAN_QUEUE_MS)
         };
         let clean_rtt = if base > 0.0 {
             (base + clean_queue).max(25.0)
@@ -292,20 +290,21 @@ impl Governor {
             if severe_loss || loss_percent >= SOFT_LOSS_PERCENT {
                 self.loss_at = Some(now);
             }
-            // Severe packet loss halves immediately; proactive queue-inflation (+35ms) or moderate
-            // loss (3.5..8%) uses a smooth 25% backoff to drain bufferbloat without visual collapse.
-            // Gate decrease-to-decrease via `decreased_at` (never let a recent ramp-UP block an urgent backoff!).
-            let reduced = if severe_loss {
+            // Catastrophic packet loss (>=10%) halves immediately; transient 5G RTT spikes or
+            // moderate wireless loss (4.5..10%) step down smoothly by -20% (with a 2.5s hold gate)
+            // so 5G/P2P/Wi-Fi never suffers violent bitrate/FPS rollercoaster drops!
+            let catastrophic_loss = loss_percent >= CONGESTION_LOSS_PERCENT;
+            let reduced = if catastrophic_loss {
                 (current / 2).max(FLOOR_KBPS).min(current)
             } else {
-                (current * 3 / 4).max(FLOOR_KBPS).min(current)
+                (current * 4 / 5).max(FLOOR_KBPS).min(current)
             };
-            let gate = if loss_percent >= 20.0 || severe_rtt {
+            let gate = if loss_percent >= 20.0 {
                 Duration::from_millis(800)
-            } else if severe_loss {
+            } else if catastrophic_loss {
                 DECREASE_AFTER
             } else {
-                Duration::from_millis(1500)
+                Duration::from_millis(2500)
             };
             let can_decrease = self
                 .decreased_at
@@ -463,17 +462,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hotspot_fec_floor_applies_off_lan_only() {
+    fn dynamic_fec_floor_honored_on_hotspot_lan_and_wan_without_oscillation() {
         let t0 = Instant::now();
         let mut hotspot = Governor::default();
         hotspot.set_fec_floor(0.06);
         let d = hotspot.observe(0.0, Some(40.0), 8000, 60, 60, true, false, t0);
         assert!(d.fec_parity_ratio >= 0.06, "clean hotspot link keeps FEC floor");
 
-        let mut lan = Governor::default();
-        lan.set_fec_floor(0.06);
-        let d_lan = lan.observe(0.0, Some(1.0), 8000, 60, 60, true, true, t0);
-        assert_eq!(d_lan.fec_parity_ratio, 0.0, "LAN never pays FEC floor");
+        // Explicit LAN FEC floor (e.g. lossy Xiaomi 14 Wi-Fi hotspot LAN) must be honored
+        // rather than wiped back to 0.0 on the next telemetry tick.
+        let mut hotspot_lan = Governor::default();
+        hotspot_lan.set_fec_floor(0.06);
+        let d_hs_lan = hotspot_lan.observe(0.0, Some(12.0), 8000, 60, 60, true, true, t0);
+        assert_eq!(d_hs_lan.fec_parity_ratio, 0.06, "hotspot LAN honors explicit FEC floor");
+        hotspot_lan.on_path_switched(true, true);
+        let d_clean_lan = hotspot_lan.observe(0.0, Some(1.0), 8000, 60, 60, true, true, t0);
+        assert_eq!(d_clean_lan.fec_parity_ratio, 0.0, "clean wired LAN pays 0% FEC");
 
         let mut plain = Governor::default();
         let d_plain = plain.observe(0.0, Some(40.0), 8000, 60, 60, true, false, t0);
@@ -548,7 +552,7 @@ mod tests {
         let d1 = g.observe(0.0, Some(65.0), 24_000, 60, 60, true, false, t0 + Duration::from_millis(200));
         assert_eq!(d1.bitrate_kbps, None, "single jitter spike does not trigger sawtooth");
         let d2 = g.observe(0.0, Some(68.0), 24_000, 60, 60, true, false, t0 + Duration::from_millis(400));
-        assert_eq!(d2.bitrate_kbps, Some(18_000), "proactive 25% backoff from 24000 -> 18000 drains queue before 80ms bloat");
+        assert_eq!(d2.bitrate_kbps, Some(19_200), "proactive smooth 20% backoff from 24000 -> 19200 drains queue without rollercoaster drop");
     }
 
     #[test]

@@ -36,7 +36,6 @@ import {
   Sun,
   Terminal,
   Trash2,
-  User,
   X,
 } from "./components/AnimatedIcons";
 import { getVersion } from "@tauri-apps/api/app";
@@ -68,7 +67,6 @@ import {
 import {
   AnimatedCheckSvg,
   AnimatedChevronSvg,
-  AnimatedGearSvg,
   AnimatedPulseDot,
   AnimatedRefreshSvg,
   AnimatedStarSvg,
@@ -1783,75 +1781,18 @@ export default function App() {
           )}
         </div>
 
-        {/* Account Popover */}
-        {user && (
-          <div style={{ position: "relative" }}>
-            <button
-              className="tb-icon-btn"
-              title={user.display_name}
-              onClick={(e) => {
-                e.stopPropagation();
-                setActivePopover(activePopover === "user" ? null : "user");
-              }}
-            >
-              <User size={14} />
-            </button>
-            {activePopover === "user" && (
-              <div className="popover-menu" style={{ width: 236 }} onClick={(e) => e.stopPropagation()}>
-                <div style={{ fontSize: 14, fontWeight: 700 }}>{user.display_name}</div>
-                <div
-                  style={{
-                    fontSize: 12,
-                    color: "var(--text-secondary)",
-                    marginBottom: 10,
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                  }}
-                >
-                  {user.username}
-                </div>
-                <div className="popover-divider" />
-                <button
-                  className="popover-action-btn"
-                  onClick={() => {
-                    setActivePopover(null);
-                    setShowProfileModal(true);
-                  }}
-                >
-                  <Pencil size={13} /> 编辑个人信息
-                </button>
-                <button
-                  className="popover-action-btn"
-                  onClick={() => {
-                    setActivePopover(null);
-                    setRoute({ kind: "account-security" });
-                  }}
-                >
-                  <ShieldCheck size={13} /> 账号与安全
-                </button>
-                {prefs.clientLockEnabled && prefs.clientLockPinHash && (
-                  <button
-                    className="popover-action-btn"
-                    onClick={() => {
-                      setActivePopover(null);
-                      setIsClientLocked(true);
-                    }}
-                  >
-                    <Lock size={13} /> 立即锁定客户端
-                  </button>
-                )}
-                <div className="popover-divider" />
-                <button
-                  className="btn btn-danger btn-sm"
-                  style={{ width: "100%" }}
-                  onClick={() => void handleLogout()}
-                >
-                  <LogOut size={13} /> 退出登录
-                </button>
-              </div>
-            )}
-          </div>
-        )}
+        {/* Settings Button (matching top-right pill style) */}
+        <button
+          className={`tb-icon-btn ${route.kind === "settings" ? "active" : ""}`}
+          title="设置"
+          onClick={() => {
+            setActivePopover(null);
+            if (controlledExpanded) setControlledExpanded(false);
+            setRoute({ kind: "settings", tab: "general" });
+          }}
+        >
+          <Settings size={14} />
+        </button>
       </div>
       <div className="tb-divider" />
       {renderWindowControls()}
@@ -2059,9 +2000,10 @@ export default function App() {
           <aside className="uu-sidebar">
             <div className="sidebar-brand-bar" data-tauri-drag-region>
               <QlinkBrandSvg
-                size={24}
+                size={36}
                 variant={resolvedTheme}
                 animated={false}
+                className="sidebar-brand-logo"
               />
               <span className="sidebar-brand-title">Qlink</span>
               {appChannel === "lab" && (
@@ -2221,23 +2163,63 @@ export default function App() {
               </div>
             </div>
 
-            {/* Pinned Bottom Account & Security + Settings */}
+            {/* Pinned Bottom-Left Account Card + Upward Popover */}
             <div className="uu-sidebar-bottom">
+              {activePopover === "user" && (
+                <div
+                  className="popover-menu sidebar-account-popover"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <button
+                    className="popover-action-btn"
+                    onClick={() => {
+                      setActivePopover(null);
+                      setShowProfileModal(true);
+                    }}
+                  >
+                    <Pencil size={13} /> 编辑个人信息
+                  </button>
+                  <button
+                    className="popover-action-btn"
+                    onClick={() => {
+                      setActivePopover(null);
+                      setRoute({ kind: "account-security" });
+                    }}
+                  >
+                    <ShieldCheck size={13} /> 账号与安全
+                  </button>
+                  <div className="popover-divider" />
+                  <button
+                    className="btn btn-danger btn-sm"
+                    style={{ width: "100%" }}
+                    onClick={() => {
+                      setActivePopover(null);
+                      void handleLogout();
+                    }}
+                  >
+                    <LogOut size={13} /> 退出登录
+                  </button>
+                </div>
+              )}
               <button
-                className={`uu-settings-btn uu-account-btn ${route.kind === "account-security" ? "active" : ""}`}
-                onClick={() => setRoute({ kind: "account-security" })}
-                title="账号与安全"
+                type="button"
+                className={`uu-account-card ${
+                  activePopover === "user" || route.kind === "account-security" ? "active" : ""
+                }`}
+                title={user.display_name || user.username}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setActivePopover(activePopover === "user" ? null : "user");
+                }}
               >
-                <ShieldCheck size={15} />
-                <span>账号与安全</span>
-              </button>
-              <button
-                className={`uu-settings-btn ${route.kind === "settings" ? "active" : ""}`}
-                onClick={() => setRoute({ kind: "settings", tab: "general" })}
-                title="设置"
-              >
-                <AnimatedGearSvg size={15} active={route.kind === "settings"} />
-                <span>设置</span>
+                <span className="uu-account-avatar" aria-hidden="true">
+                  {user.avatar ||
+                    (user.display_name || user.username || "Q").slice(0, 1).toUpperCase()}
+                </span>
+                <span className="uu-account-meta">
+                  <span className="uu-account-name">{user.display_name || user.username}</span>
+                  <span className="uu-account-email">{user.email || user.username}</span>
+                </span>
               </button>
             </div>
           </aside>

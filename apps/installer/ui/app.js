@@ -109,7 +109,7 @@
     customOpen = open;
     btnToggleCustom.classList.toggle("is-open", open);
     customDrawer.classList.toggle("hidden", !open);
-    await invoke("resize_setup_window", { height: open ? 344 : 212 }).catch(() => {});
+    await invoke("resize_setup_window", { height: open ? 324 : 192 }).catch(() => {});
   }
 
   async function beginInstall() {

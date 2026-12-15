@@ -11,6 +11,7 @@ mod autotest;
 mod hw_cursor;
 #[cfg(windows)]
 mod presenter;
+mod ui_config;
 mod window;
 
 use anyhow::Result;
@@ -234,6 +235,184 @@ fn save_device_quality(target_device_id: &str, entry: SavedDeviceQuality) {
     }
 }
 
+#[cfg(windows)]
+mod win_dpapi {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *const c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x01;
+
+    pub fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+        let mut input = cipher.to_vec();
+        let in_blob = DataBlob {
+            cb_data: u32::try_from(input.len()).map_err(|_| "payload too large".to_string())?,
+            pb_data: input.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err("DPAPI CryptUnprotectData failed".into());
+        }
+        let result = unsafe {
+            let slice = std::slice::from_raw_parts_mut(out_blob.pb_data, out_blob.cb_data as usize);
+            let copy = slice.to_vec();
+            slice.fill(0);
+            LocalFree(out_blob.pb_data as *mut c_void);
+            copy
+        };
+        Ok(result)
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct SavedDeviceUnlock {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    password_dpapi_b64: String,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+fn device_unlock_store_path() -> PathBuf {
+    directories::ProjectDirs::from("io", "qlink", "Qlink")
+        .map(|d| d.data_local_dir().join("device_unlock.json"))
+        .unwrap_or_else(|| PathBuf::from("device_unlock.json"))
+}
+
+fn canonical_device_key(id: &str) -> String {
+    id.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Returns `(enabled, password_configured, decrypted_password_if_any)` for `target_device_id`.
+fn load_device_unlock(target_device_id: &str) -> (bool, bool, Option<String>) {
+    let key = target_device_id.trim();
+    if key.is_empty() {
+        return (false, false, None);
+    }
+    let Ok(raw) = std::fs::read_to_string(device_unlock_store_path()) else {
+        return (false, false, None);
+    };
+    let Ok(map) = serde_json::from_str::<std::collections::HashMap<String, SavedDeviceUnlock>>(&raw)
+    else {
+        return (false, false, None);
+    };
+    let entry = map.get(key).or_else(|| {
+        let target_canon = canonical_device_key(key);
+        map.iter()
+            .find(|(k, _)| canonical_device_key(k) == target_canon)
+            .map(|(_, v)| v)
+    });
+    let Some(entry) = entry else {
+        return (false, false, None);
+    };
+    let b64 = entry.password_dpapi_b64.trim();
+    if b64.is_empty() {
+        return (entry.enabled, false, None);
+    }
+    #[cfg(windows)]
+    {
+        let Ok(cipher) = data_encoding::BASE64.decode(b64.as_bytes()) else {
+            return (entry.enabled, false, None);
+        };
+        match win_dpapi::unprotect(&cipher) {
+            Ok(mut plain) => {
+                let pwd = String::from_utf8(plain.clone()).ok();
+                plain.fill(0);
+                let configured = pwd.as_deref().is_some_and(|s| !s.is_empty());
+                (entry.enabled, configured, pwd.filter(|s| !s.is_empty()))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to decrypt device_unlock.json DPAPI credential");
+                (entry.enabled, false, None)
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        (entry.enabled, false, None)
+    }
+}
+
+fn set_device_unlock_enabled(target_device_id: &str, enabled: bool) -> bool {
+    let key = target_device_id.trim();
+    if key.is_empty() {
+        return false;
+    }
+    let path = device_unlock_store_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(mut map) =
+        serde_json::from_str::<std::collections::HashMap<String, SavedDeviceUnlock>>(&raw)
+    else {
+        return false;
+    };
+    let matched_key = if map.contains_key(key) {
+        Some(key.to_string())
+    } else {
+        let target_canon = canonical_device_key(key);
+        map.keys()
+            .find(|k| canonical_device_key(k) == target_canon)
+            .cloned()
+    };
+    let Some(actual_key) = matched_key else {
+        return false;
+    };
+    if let Some(entry) = map.get_mut(&actual_key) {
+        entry.enabled = enabled;
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&map) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::write(&path, &json);
+            let _ = std::fs::remove_file(&tmp);
+        }
+        true
+    } else {
+        false
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     enable_dpi_and_timer_precision();
@@ -436,7 +615,7 @@ async fn main() -> Result<()> {
     let mut clipboard_enabled = !args.no_clipboard;
     let mut live_view_only = args.view_only;
     let mut current_lease_epoch: u64 = 0;
-    let mut show_net_hud = true;
+    let mut show_net_hud = ui_config::load_viewer_ui_config().desktop_net_hud;
     let mut host_display_count = 1u32;
     let mut host_active_display = 0u32;
     let mut host_privacy_active = args.privacy_screen;
@@ -445,6 +624,15 @@ async fn main() -> Result<()> {
             .to_string();
     let mut host_muted_active = args.mute_host;
     let mut lock_on_disconnect = false;
+    let (mut auto_unlock_enabled, mut auto_unlock_configured, _) = if !is_one_shot_cli {
+        load_device_unlock(&target)
+    } else {
+        (false, false, None)
+    };
+    #[cfg(windows)]
+    if let Some(ref w) = gui {
+        w.update_unlock_state(false, auto_unlock_enabled, auto_unlock_configured);
+    }
     let saved_device_quality = if !is_one_shot_cli {
         load_device_quality(&target)
     } else {
@@ -776,7 +964,33 @@ async fn main() -> Result<()> {
 
                 #[cfg(windows)]
                 {
-                    let newest = scheduler.drain_tick(|unit| {
+                    loop {
+                        while let Ok(more) = dec_in_rx.try_recv() {
+                            if waiting_keyframe && !more.keyframe {
+                                if last_kf_idr_req.elapsed() >= Duration::from_millis(350) {
+                                    last_kf_idr_req = Instant::now();
+                                    let _ = idr_req_tx.try_send(more.frame_id);
+                                }
+                            } else {
+                                let is_kf = more.keyframe;
+                                if scheduler.push_unit(more, is_kf) && !scheduler.front_is_keyframe() {
+                                    waiting_keyframe = true;
+                                    fed_since_output = 0;
+                                    scheduler.clear();
+                                    if let Some(dec) = decoder.as_mut() {
+                                        dec.flush();
+                                    }
+                                    if last_kf_idr_req.elapsed() >= Duration::from_millis(250) {
+                                        last_kf_idr_req = Instant::now();
+                                        let _ = idr_req_tx.try_send(0);
+                                    }
+                                }
+                            }
+                        }
+                        if scheduler.is_empty() {
+                            break;
+                        }
+                        let newest = scheduler.drain_tick(|unit| {
                         let Some(incoming_codec) =
                             qlink_win_codec::codec::VideoCodecKind::from_wire_u8(unit.codec)
                         else {
@@ -990,7 +1204,11 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
+                    if scheduler.is_empty() {
+                        break;
+                    }
                 }
+            }
             }
         });
     }
@@ -1487,6 +1705,7 @@ async fn main() -> Result<()> {
 
     let mut video_rx = session.take_video_rx();
     let mut control_rx = session.take_control_rx();
+    let session = std::sync::Arc::new(session);
     let mut startup_prefs_sent = false;
     let session_started = Instant::now();
     let mut last_idr_sent = Instant::now() - Duration::from_secs(2);
@@ -1687,12 +1906,213 @@ async fn main() -> Result<()> {
         }
     }
 
-    let mut host_supports_fast_mouse = false;
-    let mut host_supports_fast_input_v2 = false;
-    let mut pending_tail_mouse: Option<(u32, f32, f32)> = None;
-    let mut last_reliable_mouse_sent = Instant::now() - Duration::from_secs(1);
-    let tail_sleep = tokio::time::sleep(Duration::from_secs(86400));
-    tokio::pin!(tail_sleep);
+    let host_fast_mouse_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let host_fast_input_v2_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Adaptive 0x23 fast-mouse rate cap: 250Hz (4ms) on LAN/low-RTT Direct, 125Hz (8ms) on WAN/Relay.
+    // Eliminates 1000Hz gaming-mouse UDP storms without sacrificing desktop precision.
+    let mouse_pace_us = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
+        if session.current_route_live().is_lan() { 4_000 } else { 8_000 },
+    ));
+    let (input_stop_tx, mut input_stop_rx) = tokio::sync::watch::channel(false);
+    let outbound_input_handle = {
+        let sess_in = session.clone();
+        let fast_mouse_in = fast_mouse.clone();
+        let view_only_in = view_only_flag.clone();
+        let fast_mouse_ok_in = host_fast_mouse_flag.clone();
+        let fast_v2_ok_in = host_fast_input_v2_flag.clone();
+        let pace_us_in = mouse_pace_us.clone();
+        tokio::spawn(async move {
+            let mut pending_tail_mouse: Option<(u32, f32, f32)> = None;
+            let mut last_reliable_mouse_sent = Instant::now() - Duration::from_secs(1);
+            let mut last_fast_mouse_sent = Instant::now() - Duration::from_secs(1);
+            let mut fast_mouse_deferred = false;
+            let tail_sleep = tokio::time::sleep(Duration::from_secs(86400));
+            tokio::pin!(tail_sleep);
+            let pace_sleep = tokio::time::sleep(Duration::from_secs(86400));
+            tokio::pin!(pace_sleep);
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = input_stop_rx.changed() => {
+                        if *input_stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    Some(mut ev) = input_rx.recv() => {
+                        if view_only_in.load(std::sync::atomic::Ordering::Acquire) {
+                            continue;
+                        }
+                        if let Some(qlink_proto::control::InputKind::MouseAbs(ref mut m)) = ev.event {
+                            m.seq = sess_in.next_mouse_seq();
+                            pending_tail_mouse = None;
+                            fast_mouse_deferred = false;
+                            last_reliable_mouse_sent = Instant::now();
+                        }
+                        if matches!(
+                            ev.event,
+                            Some(qlink_proto::control::InputKind::MouseButton(_))
+                                | Some(qlink_proto::control::InputKind::MouseWheel(_))
+                        ) {
+                            let flush_pt = fast_mouse_in
+                                .take()
+                                .or_else(|| pending_tail_mouse.take().map(|(_, x, y)| (x, y)));
+                            fast_mouse_deferred = false;
+                            if let Some((mx, my)) = flush_pt {
+                                let seq = sess_in.next_mouse_seq();
+                                pending_tail_mouse = None;
+                                last_reliable_mouse_sent = Instant::now();
+                                let _ = sess_in
+                                    .send_input(InputEvent {
+                                        event: Some(qlink_proto::control::InputKind::MouseAbs(
+                                            qlink_proto::control::MouseMoveAbs { x: mx, y: my, seq },
+                                        )),
+                                    })
+                                    .await;
+                            }
+                        }
+                        if sess_in.send_input(ev).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some((dx, dy)) = fast_rel_rx.recv() => {
+                        if view_only_in.load(std::sync::atomic::Ordering::Acquire) {
+                            continue;
+                        }
+                        if fast_v2_ok_in.load(std::sync::atomic::Ordering::Acquire) {
+                            let _ = sess_in.send_mouse_rel_fast(dx, dy);
+                        } else {
+                            let _ = sess_in.send_input(InputEvent {
+                                event: Some(qlink_proto::control::InputKind::MouseRel(
+                                    qlink_proto::control::MouseMoveRel { dx, dy },
+                                )),
+                            }).await;
+                        }
+                    }
+                    Some((dx, dy)) = fast_wheel_rx.recv() => {
+                        if view_only_in.load(std::sync::atomic::Ordering::Acquire) {
+                            continue;
+                        }
+                        if fast_v2_ok_in.load(std::sync::atomic::Ordering::Acquire) {
+                            let _ = sess_in.send_wheel_fast(dx, dy);
+                        } else {
+                            let _ = sess_in.send_input(InputEvent {
+                                event: Some(qlink_proto::control::InputKind::MouseWheel(
+                                    qlink_proto::control::MouseWheel { dx: dx as i32, dy: dy as i32 },
+                                )),
+                            }).await;
+                        }
+                    }
+                    _ = &mut pace_sleep, if fast_mouse_deferred => {
+                        fast_mouse_deferred = false;
+                        pace_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(86400));
+                        if view_only_in.load(std::sync::atomic::Ordering::Acquire) {
+                            let _ = fast_mouse_in.take();
+                            continue;
+                        }
+                        if let Some((mx, my)) = fast_mouse_in.take() {
+                            let seq = sess_in.next_mouse_seq();
+                            last_fast_mouse_sent = Instant::now();
+                            let sent_dgram = if fast_mouse_ok_in.load(std::sync::atomic::Ordering::Acquire) {
+                                match sess_in.send_mouse_abs_fast_with_seq(seq, mx, my) {
+                                    Ok(()) => true,
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, "Fast mouse datagram failed; falling back to reliable control stream");
+                                        fast_mouse_ok_in.store(false, std::sync::atomic::Ordering::Release);
+                                        false
+                                    }
+                                }
+                            } else {
+                                false
+                            };
+                            if sent_dgram {
+                                pending_tail_mouse = Some((seq, mx, my));
+                                tail_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(30));
+                            } else if last_reliable_mouse_sent.elapsed() >= Duration::from_millis(16) {
+                                pending_tail_mouse = None;
+                                last_reliable_mouse_sent = Instant::now();
+                                let _ = sess_in.send_input(InputEvent {
+                                    event: Some(qlink_proto::control::InputKind::MouseAbs(
+                                        qlink_proto::control::MouseMoveAbs { x: mx, y: my, seq },
+                                    )),
+                                }).await;
+                            } else {
+                                pending_tail_mouse = Some((seq, mx, my));
+                                let rem = Duration::from_millis(16).saturating_sub(last_reliable_mouse_sent.elapsed());
+                                tail_sleep.as_mut().reset(tokio::time::Instant::now() + rem);
+                            }
+                        }
+                    }
+                    _ = fast_mouse_in.notify.notified() => {
+                        if view_only_in.load(std::sync::atomic::Ordering::Acquire) {
+                            let _ = fast_mouse_in.take();
+                            continue;
+                        }
+                        let min_gap = Duration::from_micros(pace_us_in.load(std::sync::atomic::Ordering::Relaxed) as u64);
+                        let elapsed = last_fast_mouse_sent.elapsed();
+                        if elapsed < min_gap {
+                            if !fast_mouse_deferred {
+                                fast_mouse_deferred = true;
+                                pace_sleep.as_mut().reset(tokio::time::Instant::now() + (min_gap - elapsed));
+                            }
+                            continue;
+                        }
+                        fast_mouse_deferred = false;
+                        if let Some((mx, my)) = fast_mouse_in.take() {
+                            let seq = sess_in.next_mouse_seq();
+                            last_fast_mouse_sent = Instant::now();
+                            let sent_dgram = if fast_mouse_ok_in.load(std::sync::atomic::Ordering::Acquire) {
+                                match sess_in.send_mouse_abs_fast_with_seq(seq, mx, my) {
+                                    Ok(()) => true,
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, "Fast mouse datagram failed; falling back to reliable control stream");
+                                        fast_mouse_ok_in.store(false, std::sync::atomic::Ordering::Release);
+                                        false
+                                    }
+                                }
+                            } else {
+                                false
+                            };
+                            if sent_dgram {
+                                pending_tail_mouse = Some((seq, mx, my));
+                                tail_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(30));
+                            } else if last_reliable_mouse_sent.elapsed() >= Duration::from_millis(16) {
+                                pending_tail_mouse = None;
+                                last_reliable_mouse_sent = Instant::now();
+                                let _ = sess_in.send_input(InputEvent {
+                                    event: Some(qlink_proto::control::InputKind::MouseAbs(
+                                        qlink_proto::control::MouseMoveAbs { x: mx, y: my, seq },
+                                    )),
+                                }).await;
+                            } else {
+                                pending_tail_mouse = Some((seq, mx, my));
+                                let rem = Duration::from_millis(16).saturating_sub(last_reliable_mouse_sent.elapsed());
+                                tail_sleep.as_mut().reset(tokio::time::Instant::now() + rem);
+                            }
+                        }
+                    }
+                    _ = &mut tail_sleep, if pending_tail_mouse.is_some() => {
+                        if !view_only_in.load(std::sync::atomic::Ordering::Acquire) {
+                            if let Some((seq, mx, my)) = pending_tail_mouse.take() {
+                                let _ = sess_in
+                                    .send_input(InputEvent {
+                                        event: Some(qlink_proto::control::InputKind::MouseAbs(
+                                            qlink_proto::control::MouseMoveAbs { x: mx, y: my, seq },
+                                        )),
+                                    })
+                                    .await;
+                                last_reliable_mouse_sent = Instant::now();
+                            }
+                        } else {
+                            pending_tail_mouse = None;
+                        }
+                        tail_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(86400));
+                    }
+                }
+            }
+            (input_rx, fast_rel_rx, fast_wheel_rx)
+        })
+    };
 
     #[cfg(feature = "dev-telemetry")]
     let (autotest_cmd_tx, autotest_cmd_rx_inner) =
@@ -1733,6 +2153,12 @@ async fn main() -> Result<()> {
     }
 
     // Push initial connected route & `is_relay_only` warning to HUD immediately (0ms, before first 500ms tick!)
+    let mut host_session_locked = false;
+    let mut unlock_sent_for_episode = false;
+    #[cfg(windows)]
+    if let Some(ref w) = gui {
+        w.update_unlock_state(host_session_locked, auto_unlock_enabled, auto_unlock_configured);
+    }
     push_ui(
         &gui,
         live_view_only,
@@ -1765,6 +2191,7 @@ async fn main() -> Result<()> {
 
     loop {
         tokio::select! {
+            biased;
             _ = &mut closed_rx, if !args.headless => {
                 tracing::info!("Viewer window closed by user");
                 user_closed_window = true;
@@ -1863,7 +2290,7 @@ async fn main() -> Result<()> {
                     autotest::AutoTestCmd::Input(ev) => {
                         if !live_view_only {
                             if let Some(qlink_proto::control::InputKind::MouseRel(ref m)) = ev.event {
-                                if host_supports_fast_input_v2 {
+                                if host_fast_input_v2_flag.load(std::sync::atomic::Ordering::Acquire) {
                                     let _ = session.send_mouse_rel_fast(m.dx, m.dy);
                                 } else {
                                     let _ = session.send_input(ev).await;
@@ -1880,119 +2307,6 @@ async fn main() -> Result<()> {
             }
             Some((mseq, mts, mpayload)) = mic_rx.recv() => {
                 let _ = session.send_mic_packet(mseq, mts, &mpayload);
-            }
-            Some((dx, dy)) = fast_rel_rx.recv(), if !live_view_only => {
-                if host_supports_fast_input_v2 {
-                    let _ = session.send_mouse_rel_fast(dx, dy);
-                } else {
-                    let _ = session.send_input(InputEvent {
-                        event: Some(qlink_proto::control::InputKind::MouseRel(
-                            qlink_proto::control::MouseMoveRel { dx, dy },
-                        )),
-                    }).await;
-                }
-            }
-            Some((dx, dy)) = fast_wheel_rx.recv(), if !live_view_only => {
-                if host_supports_fast_input_v2 {
-                    let _ = session.send_wheel_fast(dx, dy);
-                } else {
-                    let _ = session.send_input(InputEvent {
-                        event: Some(qlink_proto::control::InputKind::MouseWheel(
-                            qlink_proto::control::MouseWheel { dx: dx as i32, dy: dy as i32 },
-                        )),
-                    }).await;
-                }
-            }
-            _ = &mut tail_sleep, if pending_tail_mouse.is_some() && !live_view_only => {
-                if let Some((seq, mx, my)) = pending_tail_mouse.take() {
-                    let _ = session
-                        .send_input(InputEvent {
-                            event: Some(qlink_proto::control::InputKind::MouseAbs(
-                                qlink_proto::control::MouseMoveAbs { x: mx, y: my, seq },
-                            )),
-                        })
-                        .await;
-                    last_reliable_mouse_sent = Instant::now();
-                }
-                tail_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(86400));
-            }
-            _ = fast_mouse.notify.notified(), if !live_view_only => {
-                if let Some((mx, my)) = fast_mouse.take() {
-                    let seq = session.next_mouse_seq();
-                    let sent_dgram = if host_supports_fast_mouse {
-                        match session.send_mouse_abs_fast_with_seq(seq, mx, my) {
-                            Ok(()) => true,
-                            Err(e) => {
-                                tracing::warn!(error = %e, "Fast mouse datagram failed; falling back to reliable control stream");
-                                host_supports_fast_mouse = false;
-                                false
-                            }
-                        }
-                    } else {
-                        false
-                    };
-                    if sent_dgram {
-                        // Arm 30ms stationary tail-packet over reliable stream so final cursor landing
-                        // is guaranteed even if the last unreliable datagram was lost on WAN/5G!
-                        pending_tail_mouse = Some((seq, mx, my));
-                        tail_sleep
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + Duration::from_millis(30));
-                    } else if last_reliable_mouse_sent.elapsed() >= Duration::from_millis(16) {
-                        // Legacy Host or Datagram fallback: <=60Hz coalesced reliable control stream
-                        pending_tail_mouse = None;
-                        last_reliable_mouse_sent = Instant::now();
-                        let _ = session
-                            .send_input(InputEvent {
-                                event: Some(qlink_proto::control::InputKind::MouseAbs(
-                                    qlink_proto::control::MouseMoveAbs { x: mx, y: my, seq },
-                                )),
-                            })
-                            .await;
-                    } else {
-                        // Within 16ms reliable throttle window: flush latest coordinate once window elapses
-                        pending_tail_mouse = Some((seq, mx, my));
-                        let rem = Duration::from_millis(16)
-                            .saturating_sub(last_reliable_mouse_sent.elapsed());
-                        tail_sleep.as_mut().reset(tokio::time::Instant::now() + rem);
-                    }
-                }
-            }
-            Some(mut ev) = input_rx.recv() => {
-                if !live_view_only {
-                    // Stamp monotonic mouse_seq on reliable MouseAbs (clicks/drags) & cancel stale tail flush
-                    if let Some(qlink_proto::control::InputKind::MouseAbs(ref mut m)) = ev.event {
-                        m.seq = session.next_mouse_seq();
-                        pending_tail_mouse = None;
-                        last_reliable_mouse_sent = Instant::now();
-                    }
-                    // Causally flush latest mouse coordinate reliably right before clicks / wheels
-                    // (including any unconfirmed 30ms stationary tail-packet whose datagram may have dropped!)
-                    if matches!(
-                        ev.event,
-                        Some(qlink_proto::control::InputKind::MouseButton(_))
-                            | Some(qlink_proto::control::InputKind::MouseWheel(_))
-                    ) {
-                        let flush_pt = fast_mouse
-                            .take()
-                            .or_else(|| pending_tail_mouse.take().map(|(_, x, y)| (x, y)));
-                        if let Some((mx, my)) = flush_pt {
-                            let seq = session.next_mouse_seq();
-                            pending_tail_mouse = None;
-                            last_reliable_mouse_sent = Instant::now();
-                            let _ = session
-                                .send_input(InputEvent {
-                                    event: Some(qlink_proto::control::InputKind::MouseAbs(
-                                        qlink_proto::control::MouseMoveAbs { x: mx, y: my, seq },
-                                    )),
-                                })
-                                .await;
-                        }
-                    }
-                    if session.send_input(ev).await.is_err() {
-                        break;
-                    }
-                }
             }
             Some(act) = shortcut_rx.recv() => {
                 use qlink_proto::control::{HostActionKind, HostCommand, InputKind, KeyEvent};
@@ -2212,14 +2526,13 @@ async fn main() -> Result<()> {
                             5 => 60_000,
                             _ => init_bitrate,
                         };
-                        save_device_quality(
-                            &target,
-                            SavedDeviceQuality {
-                                quality_idx,
-                                target_fps_sel,
-                                custom_bitrate_kbps,
-                            },
-                        );
+                        let target_bg = target.clone();
+                        let entry_bg = SavedDeviceQuality {
+                            quality_idx,
+                            target_fps_sel,
+                            custom_bitrate_kbps,
+                        };
+                        tokio::task::spawn_blocking(move || save_device_quality(&target_bg, entry_bg));
                         send_viewer_quality(
                             &session,
                             quality_idx,
@@ -2251,14 +2564,13 @@ async fn main() -> Result<()> {
                                 w.set_vsync(false);
                             }
                         }
-                        save_device_quality(
-                            &target,
-                            SavedDeviceQuality {
-                                quality_idx,
-                                target_fps_sel,
-                                custom_bitrate_kbps,
-                            },
-                        );
+                        let target_bg = target.clone();
+                        let entry_bg = SavedDeviceQuality {
+                            quality_idx,
+                            target_fps_sel,
+                            custom_bitrate_kbps,
+                        };
+                        tokio::task::spawn_blocking(move || save_device_quality(&target_bg, entry_bg));
                         send_viewer_quality(
                             &session,
                             quality_idx,
@@ -2282,7 +2594,7 @@ async fn main() -> Result<()> {
                             &session,
                             quality_idx,
                             target_fps_sel,
-                            init_bitrate,
+                            custom_bitrate_kbps,
                             true_color_444,
                             scale_pct_sel,
                             cli_intent_mode,
@@ -2321,7 +2633,7 @@ async fn main() -> Result<()> {
                             &session,
                             quality_idx,
                             target_fps_sel,
-                            init_bitrate,
+                            custom_bitrate_kbps,
                             true_color_444,
                             scale_pct_sel,
                             cli_intent_mode,
@@ -2343,6 +2655,78 @@ async fn main() -> Result<()> {
                             enabled: lock_on_disconnect,
                             arg: String::new(),
                         })).await;
+                    }
+                    ViewerShortcutAction::ToggleAutoUnlock => {
+                        let t_bg = target.clone();
+                        let (cur_en, cfg_ok, _) = tokio::task::spawn_blocking(move || load_device_unlock(&t_bg))
+                            .await
+                            .unwrap_or((false, false, None));
+                        auto_unlock_configured = cfg_ok;
+                        if !cfg_ok {
+                            auto_unlock_enabled = false;
+                            #[cfg(windows)]
+                            if let Some(ref w) = gui {
+                                w.update_unlock_state(host_session_locked, false, false);
+                                w.show_nudge_pill("请先在主界面设备设置中配置解锁密码");
+                            }
+                        } else {
+                            let next_en = !cur_en;
+                            let t_bg2 = target.clone();
+                            let saved_ok = tokio::task::spawn_blocking(move || set_device_unlock_enabled(&t_bg2, next_en))
+                                .await
+                                .unwrap_or(false);
+                            if saved_ok {
+                                auto_unlock_enabled = next_en;
+                            }
+                            #[cfg(windows)]
+                            if let Some(ref w) = gui {
+                                w.update_unlock_state(
+                                    host_session_locked,
+                                    auto_unlock_enabled,
+                                    auto_unlock_configured,
+                                );
+                                w.show_nudge_pill(if auto_unlock_enabled {
+                                    "已开启自动解锁被控端"
+                                } else {
+                                    "已关闭自动解锁被控端"
+                                });
+                            }
+                        }
+                    }
+                    ViewerShortcutAction::UnlockHostNow => {
+                        if !live_view_only {
+                            let t_bg = target.clone();
+                            let (en, cfg_ok, maybe_pwd) = tokio::task::spawn_blocking(move || load_device_unlock(&t_bg))
+                                .await
+                                .unwrap_or((false, false, None));
+                            auto_unlock_enabled = en;
+                            auto_unlock_configured = cfg_ok;
+                            if let Some(pwd) = maybe_pwd.filter(|s| !s.is_empty()) {
+                                unlock_sent_for_episode = true;
+                                let _ = session
+                                    .send_control(ControlPayload::HostCommand(HostCommand {
+                                        action: HostActionKind::UnlockSession as i32,
+                                        enabled: true,
+                                        arg: pwd,
+                                    }))
+                                    .await;
+                                #[cfg(windows)]
+                                if let Some(ref w) = gui {
+                                    w.update_unlock_state(
+                                        host_session_locked,
+                                        auto_unlock_enabled,
+                                        auto_unlock_configured,
+                                    );
+                                    w.show_nudge_pill("已发送锁屏解锁指令");
+                                }
+                            } else {
+                                #[cfg(windows)]
+                                if let Some(ref w) = gui {
+                                    w.update_unlock_state(host_session_locked, en, false);
+                                    w.show_nudge_pill("未配置该设备的解锁密码");
+                                }
+                            }
+                        }
                     }
                     ViewerShortcutAction::ToggleMic => {
                         let next = !local_mic_enabled.load(std::sync::atomic::Ordering::Relaxed);
@@ -2656,9 +3040,10 @@ async fn main() -> Result<()> {
                             )
                             .await;
                         }
-                        host_supports_fast_mouse = st.supports_fast_mouse;
-                        host_supports_fast_input_v2 = st.supports_fast_input_v2 || st.protocol_version >= 2;
-                        if host_supports_fast_input_v2 && !session.is_fast_input_v2_active() {
+                        host_fast_mouse_flag.store(st.supports_fast_mouse, std::sync::atomic::Ordering::Release);
+                        let host_v2 = st.supports_fast_input_v2 || st.protocol_version >= 2;
+                        host_fast_input_v2_flag.store(host_v2, std::sync::atomic::Ordering::Release);
+                        if host_v2 && !session.is_fast_input_v2_active() {
                             match session.enable_fast_input_v2().await {
                                 Ok(()) => tracing::info!("Opened dedicated high-priority QUIC Bi-Stream 2 (+10) + 0-RTT ordered input channel"),
                                 Err(e) => tracing::warn!(error = %e, "Failed to open Bi-Stream 2 input channel; staying on Control Stream 0"),
@@ -2698,6 +3083,21 @@ async fn main() -> Result<()> {
                         if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&st.displays_json) {
                             if !arr.is_empty() {
                                 host_display_count = arr.len() as u32;
+                                let active_item = arr
+                                    .iter()
+                                    .find(|d| d.get("index").and_then(|v| v.as_u64()) == Some(st.active_display as u64))
+                                    .or_else(|| arr.get(st.active_display as usize))
+                                    .or_else(|| arr.first());
+                                if let Some(item) = active_item {
+                                    let pw = item.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                                    let ph = item.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                                    #[cfg(windows)]
+                                    if pw > 0 && ph > 0 {
+                                        if let Some(ref w) = gui {
+                                            w.update_host_physical_res(pw, ph);
+                                        }
+                                    }
+                                }
                             }
                         }
                         if !st.vdd_status.is_empty() {
@@ -2709,6 +3109,52 @@ async fn main() -> Result<()> {
                                     st.vdd_solo_active,
                                 );
                             }
+                        }
+                        let prev_locked = host_session_locked;
+                        host_session_locked = st.session_locked;
+                        if !st.session_locked {
+                            unlock_sent_for_episode = false;
+                        } else if !live_view_only && !unlock_sent_for_episode {
+                            let t_bg = target.clone();
+                            let (en, cfg_ok, maybe_pwd) = tokio::task::spawn_blocking(move || load_device_unlock(&t_bg))
+                                .await
+                                .unwrap_or((false, false, None));
+                            auto_unlock_enabled = en;
+                            auto_unlock_configured = cfg_ok;
+                            if en {
+                                if let Some(pwd) = maybe_pwd.filter(|s| !s.is_empty()) {
+                                    unlock_sent_for_episode = true;
+                                    let _ = session
+                                        .send_control(ControlPayload::HostCommand(
+                                            qlink_proto::control::HostCommand {
+                                                action: qlink_proto::control::HostActionKind::UnlockSession
+                                                    as i32,
+                                                enabled: true,
+                                                arg: pwd,
+                                            },
+                                        ))
+                                        .await;
+                                    #[cfg(windows)]
+                                    if let Some(ref w) = gui {
+                                        w.show_nudge_pill("已自动发送锁屏解锁");
+                                    }
+                                }
+                            }
+                        } else if prev_locked != host_session_locked {
+                            let t_bg = target.clone();
+                            let (en, cfg_ok, _) = tokio::task::spawn_blocking(move || load_device_unlock(&t_bg))
+                                .await
+                                .unwrap_or((false, false, None));
+                            auto_unlock_enabled = en;
+                            auto_unlock_configured = cfg_ok;
+                        }
+                        #[cfg(windows)]
+                        if let Some(ref w) = gui {
+                            w.update_unlock_state(
+                                host_session_locked,
+                                auto_unlock_enabled,
+                                auto_unlock_configured,
+                            );
                         }
                     }
                     _ => {}
@@ -2763,6 +3209,10 @@ async fn main() -> Result<()> {
                     let fps = display_frames as f64 / secs;
                     let mbps = (bytes as f64 * 8.0) / (secs * 1_000_000.0);
                     let rtt = session.conn.rtt().as_secs_f64() * 1000.0;
+                    mouse_pace_us.store(
+                        if !session.current_route_live().is_relay() && rtt < 25.0 { 4_000 } else { 8_000 },
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                     let dec_ms = dec_ms_tenths.load(std::sync::atomic::Ordering::Relaxed) as f64 / 10.0;
                     let frame_delay = (rtt * 0.5) + dec_ms;
                     // v2.0 unified HUD loss metric: true window-delta transport packet loss (matching Mobile/UU),
@@ -2900,6 +3350,15 @@ async fn main() -> Result<()> {
                 }
             }
         }
+    }
+
+    let _ = input_stop_tx.send(true);
+    if let Ok((rx_in, rx_rel, rx_wh)) = outbound_input_handle.await {
+        input_rx = rx_in;
+        fast_rel_rx = rx_rel;
+        fast_wheel_rx = rx_wh;
+    } else {
+        break 'session_loop;
     }
 
     #[cfg(feature = "dev-telemetry")]

@@ -210,8 +210,83 @@ export const DeviceInfoModal: React.FC<{
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [removing, setRemoving] = useState(false);
   const isMobile = isMobileOs(device.os_name);
+  const isWindowsPc = !isMobile && (device.os_name || "").toLowerCase().includes("win");
   const hw = device.hardware || (isSelf && localProfile ? localProfile : undefined);
   const emptyLabel = isMobile ? "暂未上报" : "等待上报";
+
+  const [unlockEnabled, setUnlockEnabled] = useState(false);
+  const [unlockHasPassword, setUnlockHasPassword] = useState(false);
+  const [unlockPassword, setUnlockPassword] = useState("");
+  const [unlockShowPw, setUnlockShowPw] = useState(false);
+  const [unlockSaving, setUnlockSaving] = useState(false);
+
+  useEffect(() => {
+    if (!isWindowsPc) return;
+    let cancelled = false;
+    void native
+      .getDeviceUnlockConfig(device.device_id)
+      .then((cfg) => {
+        if (cancelled) return;
+        setUnlockEnabled(Boolean(cfg?.enabled));
+        setUnlockHasPassword(Boolean(cfg?.has_password));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [device.device_id, isWindowsPc]);
+
+  const handleToggleAutoUnlock = async () => {
+    if (unlockSaving) return;
+    const nextEnabled = !unlockEnabled;
+    setUnlockSaving(true);
+    try {
+      await native.setDeviceUnlockConfig(device.device_id, nextEnabled, null);
+      setUnlockEnabled(nextEnabled);
+      onToast(nextEnabled ? "已开启自动解锁被控端" : "已关闭自动解锁被控端");
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : "保存自动解锁设置失败");
+    } finally {
+      setUnlockSaving(false);
+    }
+  };
+
+  const handleSaveUnlockPassword = async () => {
+    if (unlockSaving) return;
+    if (!unlockPassword) {
+      onToast(unlockHasPassword ? "请输入新密码后再保存" : "请输入 Windows 登录密码");
+      return;
+    }
+    setUnlockSaving(true);
+    try {
+      const nextEnabled = unlockEnabled || true;
+      await native.setDeviceUnlockConfig(device.device_id, nextEnabled, unlockPassword);
+      setUnlockEnabled(nextEnabled);
+      setUnlockHasPassword(true);
+      setUnlockPassword("");
+      onToast("已加密保存自动解锁密码");
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : "保存自动解锁密码失败");
+    } finally {
+      setUnlockSaving(false);
+    }
+  };
+
+  const handleClearUnlockPassword = async () => {
+    if (unlockSaving) return;
+    setUnlockSaving(true);
+    try {
+      await native.setDeviceUnlockConfig(device.device_id, false, "");
+      setUnlockEnabled(false);
+      setUnlockHasPassword(false);
+      setUnlockPassword("");
+      onToast("已清除本机保存的解锁密码");
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : "清除解锁密码失败");
+    } finally {
+      setUnlockSaving(false);
+    }
+  };
 
   const handleConfirmRemove = async () => {
     if (!onRemove || removing) return;
@@ -292,6 +367,85 @@ export const DeviceInfoModal: React.FC<{
               </div>
             )}
           </div>
+
+          {isWindowsPc && (
+            <div className="device-unlock-card">
+              <div className="device-unlock-head">
+                <div className="inline-row" style={{ gap: 7, minWidth: 0 }}>
+                  <Lock size={14} style={{ color: "var(--accent)", flexShrink: 0 }} />
+                  <span style={{ fontSize: 13.5, fontWeight: 600 }}>自动解锁被控端</span>
+                  <span className={`pill-status ${unlockHasPassword ? "ok" : ""}`}>
+                    {unlockHasPassword ? "已保存密码" : "未设置密码"}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className={`switch ${unlockEnabled ? "on" : ""}`}
+                  disabled={unlockSaving}
+                  onClick={() => void handleToggleAutoUnlock()}
+                  aria-label="自动解锁被控端"
+                />
+              </div>
+
+              <div className="set-sub" style={{ fontSize: 12, lineHeight: 1.45 }}>
+                已加密保存在本机（仅在被控电脑锁屏时自动解锁）
+              </div>
+
+              <div className="device-unlock-row">
+                <div className="device-unlock-input-wrap">
+                  <input
+                    className="input"
+                    type={unlockShowPw ? "text" : "password"}
+                    value={unlockPassword}
+                    onChange={(e) => setUnlockPassword(e.target.value)}
+                    placeholder={
+                      unlockHasPassword
+                        ? "已保存密码，输入新密码可覆盖"
+                        : "输入被控电脑 Windows 登录密码"
+                    }
+                    autoComplete="new-password"
+                    maxLength={256}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleSaveUnlockPassword();
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="device-unlock-eye-btn"
+                    title={unlockShowPw ? "隐藏密码" : "显示密码"}
+                    onClick={() => setUnlockShowPw((v) => !v)}
+                  >
+                    {unlockShowPw ? <EyeOff size={13} /> : <Eye size={13} />}
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={unlockSaving || !unlockPassword}
+                  onClick={() => void handleSaveUnlockPassword()}
+                >
+                  {unlockSaving ? "保存中..." : "保存"}
+                </button>
+              </div>
+
+              {unlockHasPassword && (
+                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                  <button
+                    type="button"
+                    className="inline-link-btn"
+                    style={{ marginLeft: 0, fontSize: 12 }}
+                    disabled={unlockSaving}
+                    onClick={() => void handleClearUnlockPassword()}
+                  >
+                    清除已保存密码
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="modal-foot" style={{ justifyContent: "space-between" }}>

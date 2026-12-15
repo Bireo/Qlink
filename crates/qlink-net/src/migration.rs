@@ -58,10 +58,8 @@ impl Default for PathMigrationConfig {
 }
 
 impl PathMigrationConfig {
-    /// LAN-specific profile: a Wi-Fi channel scan, DFS radar check or roaming event can
-    /// silence a perfectly healthy link for 400-800 ms. Flipping to Relay on that costs
-    /// 100-300 ms of latency for the whole re-probe window, so wait longer before the
-    /// unilateral rescue and re-probe the direct path much sooner.
+    /// LAN-specific profile: a Wi-Fi channel scan, DFS radar check, UAC desktop switch, or
+    /// high-res encoder rebuild can silence a healthy PC-to-PC link for 400-1000 ms.
     pub fn lan() -> Self {
         Self {
             probe_schedule: [
@@ -72,7 +70,22 @@ impl PathMigrationConfig {
             required_consecutive_wins: 3,
             dual_send_overlap: Duration::from_millis(200),
             blackhole_rescue_after: Duration::from_millis(1_200),
-            make_before_break_after: Duration::from_millis(3_000),
+            make_before_break_after: Duration::from_millis(6_000),
+        }
+    }
+    /// Desktop PC-to-PC Direct P2P profile: avoids 400ms false Relay demotions and 3s QUIC kills
+    /// during 4K/2K encoder reconfiguration, DXGI ACCESS_LOST, or UAC switches.
+    pub fn desktop_p2p() -> Self {
+        Self {
+            probe_schedule: [
+                Duration::from_secs(5),
+                Duration::from_secs(15),
+                Duration::from_secs(30),
+            ],
+            required_consecutive_wins: 3,
+            dual_send_overlap: Duration::from_millis(200),
+            blackhole_rescue_after: Duration::from_millis(1_200),
+            make_before_break_after: Duration::from_millis(6_000),
         }
     }
     /// Conservative Plan-1 safeguard profile activated by `StabilityGuard` after oscillation or
@@ -87,7 +100,7 @@ impl PathMigrationConfig {
             required_consecutive_wins: 5,
             dual_send_overlap: Duration::from_millis(250),
             blackhole_rescue_after: Duration::from_millis(1_800),
-            make_before_break_after: Duration::from_millis(3_500),
+            make_before_break_after: Duration::from_millis(6_000),
         }
     }
 }

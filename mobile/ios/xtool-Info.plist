@@ -7,9 +7,9 @@
     <key>CFBundleDisplayName</key>
     <string>Qlink 远程</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.1.9</string>
+    <string>2.2.0</string>
     <key>CFBundleVersion</key>
-    <string>21900</string>
+    <string>22000</string>
     <key>DTPlatformName</key>
     <string>iphoneos</string>
     <key>DTPlatformVersion</key>
@@ -35,6 +35,8 @@
     <string>Qlink 需要使用相机扫描电脑端登录二维码，以安全授权电脑端登录您的账号。</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Qlink 需要使用麦克风将您的语音低延迟实时传输至被控电脑。</string>
+    <key>NSFaceIDUsageDescription</key>
+    <string>Qlink 使用面容 ID 验证您的身份，以安全自动解锁受保护的被控电脑锁屏。</string>
     <key>UIBackgroundModes</key>
     <array>
         <string>audio</string>

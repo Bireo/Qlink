@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::{
     MFVideoFormat_AYUV, MFVideoFormat_H264, MFVideoFormat_NV12, MFT_CATEGORY_VIDEO_DECODER,
     MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_ENUM_FLAG_SORTANDFILTER,
 };
 
 /// Standard Media Foundation HEVC (H.265) subtype GUID (FourCC `"HEVC"`).
@@ -336,15 +336,15 @@ pub fn probe_supported_hw_encoders() -> Vec<VideoCodecKind> {
     out
 }
 
-/// Probes locally available Windows Media Foundation decoders in priority order (`AV1 -> HEVC -> H.264`).
+/// Probes locally available Windows Media Foundation **hardware** decoders (`AV1 -> HEVC -> H.264`).
+/// Strictly excludes software `SYNCMFT`/`LOCALMFT` (e.g. Microsoft CPU AV1 Extension) so Viewer
+/// never tricks Host into bypassing Native NVENC or pulling PC-to-PC sessions into CPU decode.
 /// Always includes `VideoCodecKind::H264` as the universal fallback baseline.
 pub fn probe_supported_hw_decoders() -> Vec<VideoCodecKind> {
     let mut out = Vec::new();
     if ensure_mf_started().is_ok() {
         let dec_flags = MFT_ENUM_FLAG_HARDWARE
             | MFT_ENUM_FLAG_ASYNCMFT
-            | MFT_ENUM_FLAG_SYNCMFT
-            | MFT_ENUM_FLAG_LOCALMFT
             | MFT_ENUM_FLAG_SORTANDFILTER;
         for codec in [VideoCodecKind::Av1, VideoCodecKind::Hevc] {
             if crate::mf_h264::has_mft_for_codec(
@@ -418,14 +418,11 @@ pub const D3D11_DECODER_PROFILE_HEVC_VLD_MAIN444: GUID =
 /// Prevents Viewer from EVER negotiating 4:4:4 into choppy CPU software decode!
 pub fn probe_hevc_444_hw_decode(shared_d3d11: Option<&SharedD3d11Device>) -> bool {
     use windows::core::Interface;
-    use windows::Win32::Graphics::Direct3D::*;
     use windows::Win32::Graphics::Direct3D11::*;
 
     let has_ayuv_mft = ensure_mf_started().is_ok() && {
         let dec_flags = MFT_ENUM_FLAG_HARDWARE
             | MFT_ENUM_FLAG_ASYNCMFT
-            | MFT_ENUM_FLAG_SYNCMFT
-            | MFT_ENUM_FLAG_LOCALMFT
             | MFT_ENUM_FLAG_SORTANDFILTER;
         crate::mf_h264::has_mft_for_codec(
             MFT_CATEGORY_VIDEO_DECODER,
@@ -441,23 +438,9 @@ pub fn probe_hevc_444_hw_decode(shared_d3d11: Option<&SharedD3d11Device>) -> boo
     let dev: Option<ID3D11Device> = if let Some(s) = shared_d3d11 {
         Some(s.device().clone())
     } else {
-        unsafe {
-            let levels = [D3D_FEATURE_LEVEL_11_0];
-            let mut d = None;
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                None,
-                D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                Some(&levels),
-                D3D11_SDK_VERSION,
-                Some(&mut d),
-                None,
-                None,
-            )
+        crate::mf_h264::create_shared_video_d3d11_device()
             .ok()
-            .and(d)
-        }
+            .map(|s| s.device().clone())
     };
     let Some(dev) = dev else {
         return false;
@@ -540,10 +523,7 @@ pub fn open_best_video_encoder_phase3b(
     //      live bitrate reconfig with ZERO load on the panel-owning iGPU!
     if prefer_hardware && matches!(preferred, VideoCodecKind::Hevc | VideoCodecKind::H264) {
         let same_gpu_nvidia = shared_d3d11.filter(|d| crate::nvenc::is_nvidia_d3d11_device(d));
-        let chroma = if same_gpu_nvidia.is_some()
-            && enable_hevc_444
-            && preferred == VideoCodecKind::Hevc
-        {
+        let chroma = if enable_hevc_444 && preferred == VideoCodecKind::Hevc {
             crate::nvenc::NvencChromaMode::Yuv444
         } else {
             crate::nvenc::NvencChromaMode::Yuv420
@@ -588,17 +568,45 @@ pub fn open_best_video_encoder_phase3b(
                     }
                 }
             }
-        } else if let Ok(enc) = crate::nvenc::NvencEncoder::new_on_dedicated_nvidia(opts) {
-            let applied = enc.fps();
-            tracing::info!(
-                encoder = %enc.name(),
-                codec = preferred.label(),
-                width,
-                height,
-                bitrate_kbps,
-                "Hybrid-GPU laptop: activated dedicated NVIDIA RTX NVENC (dGPU) for high-clarity low-QP encoding"
-            );
-            return Ok((Box::new(enc), applied));
+        } else {
+            let dgpu_res = match crate::nvenc::NvencEncoder::new_on_dedicated_nvidia(opts) {
+                Ok(enc) => Ok(enc),
+                Err(e) if chroma == crate::nvenc::NvencChromaMode::Yuv444 => {
+                    tracing::warn!(
+                        error = %e,
+                        "Dedicated NVIDIA dGPU NVENC HEVC 4:4:4 unavailable; retrying dGPU NVENC ULL 4:2:0"
+                    );
+                    let mut opts420 = opts;
+                    opts420.chroma = crate::nvenc::NvencChromaMode::Yuv420;
+                    crate::nvenc::NvencEncoder::new_on_dedicated_nvidia(opts420)
+                }
+                Err(e) => Err(e),
+            };
+            match dgpu_res {
+                Ok(enc) => {
+                    let applied = enc.fps();
+                    tracing::info!(
+                        encoder = %enc.name(),
+                        codec = preferred.label(),
+                        width,
+                        height,
+                        bitrate_kbps,
+                        chroma_444 = enc.is_chroma_444(),
+                        "Hybrid-GPU laptop: activated dedicated NVIDIA RTX NVENC (dGPU) for high-clarity low-QP encoding"
+                    );
+                    return Ok((Box::new(enc), applied));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        codec = preferred.label(),
+                        width,
+                        height,
+                        bitrate_kbps,
+                        error = %e,
+                        "Dedicated NVIDIA RTX NVENC init failed on hybrid-GPU host; falling back to Media Foundation"
+                    );
+                }
+            }
         }
     }
 

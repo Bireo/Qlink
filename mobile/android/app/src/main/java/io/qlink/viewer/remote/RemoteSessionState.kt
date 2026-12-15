@@ -148,6 +148,36 @@ class RemoteSessionController(
     var viewOnly by mutableStateOf(false)
     var annotateMode by mutableStateOf(false)
 
+    // Target-Adaptive Mobile-to-Mobile session state (unused / DESKTOP_WIN for Windows hosts)
+    var targetProfile by mutableStateOf(RemoteTargetProfile.DESKTOP_WIN)
+    var mobileHostPlatform by mutableStateOf("")
+    var mobileHostCapabilities by mutableIntStateOf(0)
+    var mobileRotationDeg by mutableIntStateOf(0)
+    var mobilePrivacyPaused by mutableStateOf(false)
+    var mobileSecureBlocked by mutableStateOf(false)
+    var mobileOrientationLock by mutableStateOf(MobileOrientationLock.AUTO_FOLLOW)
+    var mobileLocalZoomMode by mutableStateOf(false)
+    var mobileNavCollapsed by mutableStateOf(false)
+    var mobileTwoFingerNav by mutableStateOf(prefs.getBoolean("mobile_two_finger_nav", true))
+    var mobileTextBarOpen by mutableStateOf(false)
+    var isAssistSession by mutableStateOf(false)
+
+    val isMobileTarget: Boolean
+        get() = targetProfile != RemoteTargetProfile.DESKTOP_WIN
+
+    fun resetMobileTargetState(assistMode: Boolean = false) {
+        targetProfile = RemoteTargetProfile.DESKTOP_WIN
+        mobileHostPlatform = ""
+        mobileHostCapabilities = 0
+        mobileRotationDeg = 0
+        mobilePrivacyPaused = false
+        mobileSecureBlocked = false
+        mobileLocalZoomMode = false
+        mobileNavCollapsed = false
+        mobileTextBarOpen = false
+        isAssistSession = assistMode
+    }
+
     // Input & Keymap toggles
     var keymapEnabled by mutableStateOf(prefs.getBoolean("keymap_enabled", false))
     var inputMode by mutableStateOf(
@@ -184,7 +214,8 @@ class RemoteSessionController(
     var connectedMouseName by mutableStateOf("无")
     var gamepadDriverReady by mutableStateOf(false)
 
-    // Security settings
+    // Security settings (auto-unlock persisted per target device with legacy global fallback)
+    var hostSessionLocked by mutableStateOf(false)
     var autoUnlockEnabled by mutableStateOf(prefs.getBoolean("auto_unlock_enabled", false))
     var autoUnlockPassword by mutableStateOf(prefs.getString("auto_unlock_pwd", "") ?: "")
     var lockOnDisconnect by mutableStateOf(prefs.getBoolean("lock_on_disconnect", false))
@@ -292,18 +323,28 @@ class RemoteSessionController(
     }
 
     /**
-     * Silently loads per-device quality memory (completely isolated per targetDeviceId;
-     * unseen devices cleanly default to AUTO / 60fps / 100%).
+     * Sets the active target device and silently loads its per-device quality & auto-unlock memory.
+     */
+    fun setActiveTargetDevice(targetDeviceId: String) {
+        loadDeviceQuality(targetDeviceId)
+    }
+
+    /**
+     * Silently loads per-device quality & auto-unlock memory (completely isolated per targetDeviceId;
+     * unseen devices cleanly default to AUTO / 60fps / 100%, with legacy global auto-unlock fallback on first load).
      */
     fun loadDeviceQuality(targetDeviceId: String) {
         val cleanId = targetDeviceId.trim()
         activeQualityDeviceId = cleanId.takeIf { it.isNotEmpty() }
+        hostSessionLocked = false
         if (cleanId.isEmpty()) {
             qualityPreset = QualityPreset.AUTO
             targetFps = 60
             customBitrateMode = false
             customBitrateKbps = 8000
             selectedScalePct = 100
+            autoUnlockEnabled = prefs.getBoolean("auto_unlock_enabled", false)
+            autoUnlockPassword = prefs.getString("auto_unlock_pwd", "") ?: ""
             return
         }
         val prefix = "${cleanId}_"
@@ -314,6 +355,19 @@ class RemoteSessionController(
         customBitrateMode = deviceQualityPrefs.getBoolean("${prefix}custom_bitrate_mode", false)
         customBitrateKbps = deviceQualityPrefs.getInt("${prefix}custom_bitrate_kbps", 8000).coerceIn(2000, 60_000)
         selectedScalePct = deviceQualityPrefs.getInt("${prefix}screen_scale_pct", 100).coerceIn(50, 100)
+
+        val enabledKey = "auto_unlock_enabled_$cleanId"
+        val pwdKey = "auto_unlock_pwd_$cleanId"
+        autoUnlockEnabled = if (prefs.contains(enabledKey)) {
+            prefs.getBoolean(enabledKey, false)
+        } else {
+            prefs.getBoolean("auto_unlock_enabled", false)
+        }
+        autoUnlockPassword = if (prefs.contains(pwdKey)) {
+            prefs.getString(pwdKey, "") ?: ""
+        } else {
+            prefs.getString("auto_unlock_pwd", "") ?: ""
+        }
     }
 
     /**
@@ -361,7 +415,7 @@ class RemoteSessionController(
     }
 
     fun persist() {
-        prefs.edit()
+        val ed = prefs.edit()
             .putBoolean("keymap_enabled", keymapEnabled)
             .putString("input_mode", if (inputMode == ControlInputMode.TOUCH) "touch" else "mouse")
             .putBoolean("show_mouse_buttons", showMouseButtons)
@@ -373,8 +427,6 @@ class RemoteSessionController(
             .putBoolean("quick_switch_screen", quickSwitchScreenInTopBar)
             .putBoolean("adaptive_notch", adaptiveNotchAvoidance)
             .putBoolean("mic_quick_bar", micQuickBarVisible)
-            .putBoolean("auto_unlock_enabled", autoUnlockEnabled)
-            .putString("auto_unlock_pwd", autoUnlockPassword)
             .putBoolean("lock_on_disconnect", lockOnDisconnect)
             .putBoolean("host_muted", hostMuted)
             .putBoolean("restore_host_sound", restoreHostSoundOnExit)
@@ -391,7 +443,15 @@ class RemoteSessionController(
             .putBoolean("km_pinch_zoom", pinchZoomEnabled)
             .putBoolean("km_click_haptic", keyClickHaptic)
             .putBoolean("km_rumble_haptic", gamepadRumbleHaptic)
-            .apply()
+        val devId = activeQualityDeviceId?.trim().orEmpty()
+        if (devId.isNotEmpty()) {
+            ed.putBoolean("auto_unlock_enabled_$devId", autoUnlockEnabled)
+                .putString("auto_unlock_pwd_$devId", autoUnlockPassword)
+        } else {
+            ed.putBoolean("auto_unlock_enabled", autoUnlockEnabled)
+                .putString("auto_unlock_pwd", autoUnlockPassword)
+        }
+        ed.apply()
     }
 
     fun pushQualityToHost() {
@@ -505,12 +565,10 @@ class RemoteSessionController(
         nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_SHUTDOWN, true, "")
     }
 
-    fun triggerAutoUnlockIfConfigured() {
-        if (autoUnlockEnabled && autoUnlockPassword.isNotEmpty()) {
-            nativeClient.sendText(autoUnlockPassword)
-            nativeClient.sendKey(0x0D, 0, true)
-            nativeClient.sendKey(0x0D, 0, false)
-        }
+    fun triggerAutoUnlockNow(): Boolean {
+        if (autoUnlockPassword.isEmpty()) return false
+        nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_UNLOCK_SESSION, true, autoUnlockPassword)
+        return true
     }
 
     fun syncHostCursorVisibility() {
@@ -582,9 +640,32 @@ class RemoteSessionController(
                 privacyMode = PrivacyMode.entries.firstOrNull { it.code == pMode } ?: privacyMode
                 hostMuted = obj.optBoolean("host_muted", hostMuted)
                 gamepadDriverReady = obj.optBoolean("gamepad_driver_ready", gamepadDriverReady)
+                hostSessionLocked = obj.optBoolean("session_locked", hostSessionLocked)
                 activeDisplayIndex = obj.optInt("active_display", activeDisplayIndex)
+                val capModeStr = obj.optString("capture_mode", "")
                 val arr: JSONArray? = obj.optJSONArray("displays")
                 if (arr != null && arr.length() > 0) {
+                    val firstMobile = arr.optJSONObject(0)?.optJSONObject("mobile")
+                    if (firstMobile != null || capModeStr.startsWith("mobile:", ignoreCase = true)) {
+                        val plat = firstMobile?.optString("platform", "")
+                            ?.ifBlank { capModeStr.substringAfter("mobile:", "") }
+                            ?.lowercase()
+                            ?: capModeStr.substringAfter("mobile:", "android").lowercase()
+                        val caps = firstMobile?.optInt("capabilities", 0) ?: 0
+                        mobileHostPlatform = plat
+                        mobileHostCapabilities = caps
+                        mobileRotationDeg = firstMobile?.optInt("rotation", mobileRotationDeg) ?: mobileRotationDeg
+                        mobilePrivacyPaused = firstMobile?.optBoolean("privacy_paused", false) ?: false
+                        mobileSecureBlocked = firstMobile?.optBoolean("secure_blocked", false) ?: false
+                        val canControl = (caps and 1) != 0 && !viewOnly && plat != "ios"
+                        targetProfile = if (canControl) {
+                            RemoteTargetProfile.MOBILE_CONTROL
+                        } else {
+                            RemoteTargetProfile.MOBILE_ASSIST_VIEW
+                        }
+                    } else if (capModeStr.isNotBlank() && !capModeStr.startsWith("mobile:", ignoreCase = true)) {
+                        targetProfile = RemoteTargetProfile.DESKTOP_WIN
+                    }
                     val parsed = mutableListOf<RemoteDisplayItem>()
                     for (i in 0 until arr.length()) {
                         val d = arr.optJSONObject(i) ?: continue

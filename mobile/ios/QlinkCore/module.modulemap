@@ -1,4 +1,5 @@
 module QlinkCore {
     header "qlink_mobile.h"
+    header "qlink_mobile_host.h"
     export *
 }

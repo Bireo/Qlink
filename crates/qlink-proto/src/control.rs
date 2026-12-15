@@ -210,6 +210,24 @@ pub struct GamepadRumble {
     pub right_motor: u32,
 }
 
+/// Canonical standard cursor shape IDs shared across Windows Host (`cursor.rs`),
+/// Windows Viewer (`hw_cursor.rs` / `window.rs`), and cross-platform clients (macOS/iOS/Android).
+pub mod standard_cursor {
+    pub const ARROW: u64 = 0;
+    pub const IBEAM: u64 = 1;
+    pub const HAND: u64 = 2;
+    pub const WAIT: u64 = 3;
+    pub const CROSS: u64 = 4;
+    pub const SIZENS: u64 = 5;
+    pub const SIZEWE: u64 = 6;
+    pub const SIZENWSE: u64 = 7;
+    pub const SIZENESW: u64 = 8;
+    pub const SIZEALL: u64 = 9;
+    pub const NO: u64 = 10;
+    pub const APPSTARTING: u64 = 11;
+    pub const CUSTOM: u64 = 12;
+}
+
 #[derive(Clone, PartialEq, Message)]
 pub struct CursorShape {
     #[prost(uint64, tag = "1")]
@@ -351,6 +369,8 @@ pub enum HostActionKind {
     DestroyVirtualDisplay = 17,
     /// Hot-reconfigure a virtual display's resolution/refresh/DPI/topology (`extend`|`solo`).
     ConfigureVirtualDisplay = 18,
+    /// Wake Windows lock screen and unlock session with credential in `arg` (requires Winlogon/SYSTEM access when locked).
+    UnlockSession = 19,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -437,6 +457,9 @@ pub struct HostStatus {
     /// True when Solo Virtual Display (Hardware Privacy Mode) is currently active on the Host.
     #[prost(bool, tag = "29")]
     pub vdd_solo_active: bool,
+    /// True when the Host Windows session is currently on the Lock Screen (`Winlogon` / WTS locked).
+    #[prost(bool, tag = "30")]
+    pub session_locked: bool,
 }
 
 /// Authoritative per-session role enforced at the Host protocol layer (`INP-15`, `INP-16`, `VIEW-01..12`).

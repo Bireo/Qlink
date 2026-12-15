@@ -23,9 +23,9 @@ on:
           - dev
 
 env:
-  RELEASE_VER: "2.1.9"
-  DEV_RELEASE_VER: "2.1.9"
-  DEV_FILE_TAG: "2.1.9-dev"
+  RELEASE_VER: "2.2.0"
+  DEV_RELEASE_VER: "2.2.0"
+  DEV_FILE_TAG: "2.2.0-dev"
   QLINK_CHANNEL: ${{ inputs.channel || 'prod' }}
 
 jobs:
@@ -149,6 +149,7 @@ jobs:
           mkdir -p mobile/ios/libs
           cp target/aarch64-apple-ios/release/libqlink_mobile_ffi.a mobile/ios/libs/
           cp crates/qlink-mobile-ffi/include/qlink_mobile.h mobile/ios/QlinkCore/qlink_mobile.h
+          cp crates/qlink-mobile-ffi/include/qlink_mobile_host.h mobile/ios/QlinkCore/qlink_mobile_host.h
       - name: Generate Xcode Project & Build UNSIGNED iOS IPA (${{ env.QLINK_CHANNEL }})
         working-directory: mobile/ios
         run: |

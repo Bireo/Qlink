@@ -7,6 +7,7 @@
 pub mod capability;
 pub mod control;
 pub mod media;
+pub mod mobile;
 pub mod quality;
 pub mod signaling;
 

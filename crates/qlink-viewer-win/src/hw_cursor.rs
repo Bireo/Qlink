@@ -88,7 +88,7 @@ pub mod win {
     use windows::Win32::UI::WindowsAndMessaging::{
         ClipCursor, CreateIconIndirect, DestroyIcon, LoadCursorW, SetCursor, HCURSOR, ICONINFO,
         IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL,
-        IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_UPARROW, IDC_WAIT,
+        IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT,
     };
 
     /// Caches a scaled Win32 `HCURSOR` for 0ms native hardware cursor passthrough (R7).
@@ -145,23 +145,23 @@ pub mod win {
             self.last_shape = Some(shape);
         }
 
-        /// Returns a standard system `HCURSOR` for known Windows cursor IDs when no custom bitmap
-        /// scaling is needed or as an ultra-clean fallback.
-        fn standard_hcursor(shape_id: u64) -> Option<HCURSOR> {
+        /// Returns a standard system `HCURSOR` for canonical `qlink_proto::control::standard_cursor` IDs.
+        pub(crate) fn standard_hcursor(shape_id: u64) -> Option<HCURSOR> {
+            use qlink_proto::control::standard_cursor as sc;
             let id = match shape_id {
-                1 => IDC_ARROW,
-                2 => IDC_IBEAM,
-                3 => IDC_WAIT,
-                4 => IDC_CROSS,
-                5 => IDC_UPARROW,
-                6 => IDC_SIZENWSE,
-                7 => IDC_SIZENESW,
-                8 => IDC_SIZEWE,
-                9 => IDC_SIZENS,
-                10 => IDC_SIZEALL,
-                11 => IDC_NO,
-                12 => IDC_HAND,
-                13 => IDC_APPSTARTING,
+                sc::ARROW => IDC_ARROW,
+                sc::IBEAM => IDC_IBEAM,
+                sc::HAND => IDC_HAND,
+                sc::WAIT => IDC_WAIT,
+                sc::CROSS => IDC_CROSS,
+                sc::SIZENS => IDC_SIZENS,
+                sc::SIZEWE => IDC_SIZEWE,
+                sc::SIZENWSE => IDC_SIZENWSE,
+                sc::SIZENESW => IDC_SIZENESW,
+                sc::SIZEALL => IDC_SIZEALL,
+                sc::NO => IDC_NO,
+                sc::APPSTARTING => IDC_APPSTARTING,
+                sc::CUSTOM => IDC_SIZEALL,
                 _ => return None,
             };
             unsafe { LoadCursorW(None, id).ok() }
@@ -447,6 +447,31 @@ mod tests {
                 });
                 let hc = cache.resolve_hcursor(1920.0, 1080.0, 2560, 1440);
                 assert!(matches!(hc, Some(Some(_))), "must build native HCURSOR #{id}");
+            }
+            // Verify every canonical standard cursor ID resolves to the exact matching Win32 system cursor!
+            use qlink_proto::control::standard_cursor as sc;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                LoadCursorW, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO,
+                IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT,
+            };
+            let pairs = [
+                (sc::ARROW, IDC_ARROW),
+                (sc::IBEAM, IDC_IBEAM),
+                (sc::HAND, IDC_HAND),
+                (sc::WAIT, IDC_WAIT),
+                (sc::CROSS, IDC_CROSS),
+                (sc::SIZENS, IDC_SIZENS),
+                (sc::SIZEWE, IDC_SIZEWE),
+                (sc::SIZENWSE, IDC_SIZENWSE),
+                (sc::SIZENESW, IDC_SIZENESW),
+                (sc::SIZEALL, IDC_SIZEALL),
+                (sc::NO, IDC_NO),
+                (sc::APPSTARTING, IDC_APPSTARTING),
+            ];
+            for (sid, win_id) in pairs {
+                let got = win::HwCursorCache::standard_hcursor(sid).expect("standard cursor must resolve");
+                let expected = unsafe { LoadCursorW(None, win_id).unwrap() };
+                assert_eq!(got, expected, "cursor shape_id={sid} mismatch against Host table");
             }
         }
     }

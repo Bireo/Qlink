@@ -213,9 +213,12 @@ pub struct OrderedAudioReceiver {
     gap_since: Option<Instant>,
     /// True once Opus packets are flowing so gap waits allow 4-packet XOR-FEC parity to arrive.
     opus_stream: bool,
+    /// True once ADPCM 2+1 XOR-FEC parity packets are observed so gap waits allow 20ms+jitter parity arrival.
+    adpcm_fec_active: bool,
     conceal_run: u32,
     opus_dec: Option<OpusStereoDecoder>,
     opus_fec: AudioXorFecDecoder,
+    adpcm_fec: AudioXorFecDecoder,
     fallback_pcm: Vec<i16>,
     last_arrival: Option<(Instant, u32)>,
     jitter_ms: f64,
@@ -239,9 +242,11 @@ impl OrderedAudioReceiver {
             last_play_at: None,
             gap_since: None,
             opus_stream: false,
+            adpcm_fec_active: false,
             conceal_run: 0,
             opus_dec: OpusStereoDecoder::new().ok(),
             opus_fec: AudioXorFecDecoder::new(),
+            adpcm_fec: AudioXorFecDecoder::new(),
             fallback_pcm: vec![0; FRAME_SAMPLES],
             last_arrival: None,
             jitter_ms: 0.0,
@@ -347,8 +352,30 @@ impl OrderedAudioReceiver {
             self.insert_encoded(seq, EncodedFrame::Opus(payload.to_vec()), now);
             return self.drain_ready(now);
         }
+        if kind == qlink_proto::media::MEDIA_AUDIO_ADPCM_FEC {
+            self.adpcm_fec_active = true;
+            if let Some((rec_seq, rec_payload)) = self.adpcm_fec.push_parity(payload) {
+                let not_late = self
+                    .next_seq
+                    .is_none_or(|exp| rec_seq.wrapping_sub(exp) < 0x8000_0000);
+                if not_late && !self.frames.contains_key(&rec_seq) {
+                    self.fec_recovered_frames = self.fec_recovered_frames.saturating_add(1);
+                }
+                self.insert_encoded(rec_seq, EncodedFrame::Adpcm(rec_payload), now);
+            }
+            return self.drain_ready(now);
+        }
         if kind == qlink_proto::media::MEDIA_AUDIO_ADPCM {
             self.observe_arrival(ts_48k, now);
+            if let Some((rec_seq, rec_payload)) = self.adpcm_fec.push_data(seq, payload) {
+                let not_late = self
+                    .next_seq
+                    .is_none_or(|exp| rec_seq.wrapping_sub(exp) < 0x8000_0000);
+                if not_late && !self.frames.contains_key(&rec_seq) {
+                    self.fec_recovered_frames = self.fec_recovered_frames.saturating_add(1);
+                }
+                self.insert_encoded(rec_seq, EncodedFrame::Adpcm(rec_payload), now);
+            }
             self.insert_encoded(seq, EncodedFrame::Adpcm(payload.to_vec()), now);
             return self.drain_ready(now);
         }
@@ -422,6 +449,8 @@ impl OrderedAudioReceiver {
             // (3x20ms group span + 15ms cellular/Wi-Fi jitter) so parity arrives BEFORE premature PLC!
             let min_grace_ms = if self.opus_stream && (gap_span as usize) < AUDIO_FEC_GROUP_SIZE {
                 75
+            } else if self.adpcm_fec_active && gap_span < 2 {
+                40
             } else {
                 25
             };
@@ -741,5 +770,68 @@ mod tests {
             out.len()
         );
         assert!(rx.conceal_run == 0, "conceal_run must reset once real seq 8..=10 decode");
+    }
+
+    #[test]
+    fn ordered_receiver_recovers_lost_adpcm_packet_via_n_plus_1_xor_fec() {
+        let mut enc = crate::audio::StereoAdpcmEncoder::new();
+        let mut fec_enc = crate::audio::AudioXorFecEncoder::with_group_size(2);
+        let mut rx = OrderedAudioReceiver::new();
+        let t0 = Instant::now();
+
+        let mut packets = Vec::new();
+        let mut parities = Vec::new();
+        for seq in 0..4u32 {
+            let mut pcm = Vec::with_capacity(FRAME_SAMPLES);
+            for i in 0..AUDIO_FRAME_SAMPLES {
+                let s = (((seq as usize * AUDIO_FRAME_SAMPLES + i) as f32 * 440.0 * std::f32::consts::TAU
+                    / 48_000.0)
+                    .sin()
+                    * 16_000.0) as i16;
+                pcm.push(s);
+                pcm.push(s);
+            }
+            let pkt = enc.encode_packet(&pcm);
+            if let Some(p) = fec_enc.push(seq, &pkt) {
+                parities.push((seq, p));
+            }
+            packets.push((seq, pkt));
+        }
+
+        // Prime with seq 0, seq 1 + parity(0,1)
+        let _ = rx.push_packet(qlink_proto::media::MEDIA_AUDIO_ADPCM, 0, 0, &packets[0].1, t0);
+        let _ = rx.push_packet(
+            qlink_proto::media::MEDIA_AUDIO_ADPCM,
+            1,
+            AUDIO_FRAME_SAMPLES as u32,
+            &packets[1].1,
+            t0 + Duration::from_millis(20),
+        );
+        let _ = rx.push_packet(
+            qlink_proto::media::MEDIA_AUDIO_ADPCM_FEC,
+            1,
+            AUDIO_FRAME_SAMPLES as u32,
+            &parities[0].1,
+            t0 + Duration::from_millis(21),
+        );
+        // Drop seq 2! Deliver seq 3 + parity(2,3) -> seq 2 must recover cleanly with 0 PLC
+        let mut out = Vec::new();
+        out.extend(rx.push_packet(
+            qlink_proto::media::MEDIA_AUDIO_ADPCM,
+            3,
+            3 * AUDIO_FRAME_SAMPLES as u32,
+            &packets[3].1,
+            t0 + Duration::from_millis(60),
+        ));
+        out.extend(rx.push_packet(
+            qlink_proto::media::MEDIA_AUDIO_ADPCM_FEC,
+            3,
+            3 * AUDIO_FRAME_SAMPLES as u32,
+            &parities[1].1,
+            t0 + Duration::from_millis(62),
+        ));
+        assert_eq!(rx.fec_recovered_frames(), 1, "seq 2 must recover via ADPCM XOR-FEC");
+        assert_eq!(rx.plc_frames(), 0, "recovered ADPCM frame must incur zero PLC");
+        assert!(out.len() >= 2, "must emit recovered seq 2 and seq 3 in order");
     }
 }

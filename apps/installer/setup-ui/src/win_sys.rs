@@ -295,11 +295,92 @@ pub fn apply_window_theme_chrome(win: &tauri::WebviewWindow, dark: bool) {
     } else {
         tauri::Theme::Light
     }));
-    // Keep WebView2 + Win32 host strictly transparent so the 24px CSS rounded card has zero gray backdrop.
+    // Keep WebView2 + Win32 host strictly transparent so the 20px CSS rounded card has zero gray backdrop.
     let _ = win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
     let icon_bytes = if dark { ICON_DARK_RGBA } else { ICON_LIGHT_RGBA };
     let _ = win.set_icon(tauri::image::Image::new(icon_bytes, 64, 64));
 }
+
+#[cfg(windows)]
+pub fn apply_transparent_rounded_region(win: &tauri::WebviewWindow, radius_dip: f64) {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateRoundRectRgn(
+            x1: i32,
+            y1: i32,
+            x2: i32,
+            y2: i32,
+            w: i32,
+            h: i32,
+        ) -> *mut c_void;
+        fn DeleteObject(ho: *mut c_void) -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowRgn(hwnd: *mut c_void, hrgn: *mut c_void, redraw: i32) -> i32;
+    }
+
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_DONOTROUND: u32 = 1;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+    let Ok(hwnd) = win.hwnd() else {
+        return;
+    };
+    let raw_hwnd = hwnd.0 as *mut c_void;
+    if raw_hwnd.is_null() {
+        return;
+    }
+
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            raw_hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &DWMWCP_DONOTROUND as *const u32 as *const c_void,
+            4,
+        );
+        let _ = DwmSetWindowAttribute(
+            raw_hwnd,
+            DWMWA_BORDER_COLOR,
+            &DWMWA_COLOR_NONE as *const u32 as *const c_void,
+            4,
+        );
+    }
+
+    let Ok(size) = win.inner_size() else {
+        return;
+    };
+    let w = size.width as i32;
+    let h = size.height as i32;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let scale = win.scale_factor().unwrap_or(1.0);
+    let radius_px = (radius_dip * scale).round().max(0.0) as i32;
+    let diameter = radius_px * 2;
+    unsafe {
+        let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, diameter, diameter);
+        if !rgn.is_null() {
+            // Windows takes ownership of `rgn` when SetWindowRgn succeeds; only free on failure.
+            if SetWindowRgn(raw_hwnd, rgn, 1) == 0 {
+                let _ = DeleteObject(rgn);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn apply_transparent_rounded_region(_win: &tauri::WebviewWindow, _radius_dip: f64) {}
 
 #[cfg(windows)]
 const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;

@@ -460,6 +460,16 @@ pub fn apply_display_resolution_with_hz(
     {
         return Ok(applied);
     }
+    // Never silently snap an explicit 2K/3K/4K upsize request back down to a 1080p physical panel
+    // and report `Ok`: return a tagged error so Host can auto-switch to a Qlink Virtual Super Display
+    // (VDD) or surface a real error message to the Viewer UI!
+    let max_supported_w = modes.iter().map(|m| m.0).max().unwrap_or(target.width);
+    let max_supported_h = modes.iter().map(|m| m.1).max().unwrap_or(target.height);
+    if width > max_supported_w || height > max_supported_h {
+        bail!(
+            "display_exceeds_edid: requested {width}x{height} exceeds display max {max_supported_w}x{max_supported_h}"
+        );
+    }
     // Prefer driver modes that sustain the monitor's high refresh rate (>= min(prefer_hz, 120))
     // so snapping never picks a 60Hz-only timing when a high-Hz mode is available.
     let high_hz_floor = prefer_hz.min(120);
@@ -737,6 +747,302 @@ fn utf16_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
+/// Overwrites sensitive UTF-8 string bytes in-place before dropping.
+pub fn zeroize_string(s: &mut String) {
+    // SAFETY: filling every byte with 0x00 preserves valid UTF-8.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    s.clear();
+}
+
+#[cfg(windows)]
+fn zeroize_u16_vec(buf: &mut Vec<u16>) {
+    for c in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(c, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    buf.clear();
+}
+
+/// Detects whether the current Windows interactive session is on the Lock Screen (`Winlogon`
+/// secure desktop or `WTS_SESSIONSTATE_LOCK`).
+#[cfg(windows)]
+pub fn is_workstation_locked() -> bool {
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE};
+    use windows::Win32::System::RemoteDesktop::{
+        WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW,
+        WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
+    };
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS,
+        DESKTOP_READOBJECTS, UOI_NAME,
+    };
+
+    unsafe {
+        // 1. Check active input desktop name ("Winlogon") or Access Denied on Secure Desktop.
+        match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) {
+            Ok(hdesk) => {
+                let mut name_buf = [0u16; 128];
+                let mut needed = 0u32;
+                let got_name = GetUserObjectInformationW(
+                    HANDLE(hdesk.0),
+                    UOI_NAME,
+                    Some(name_buf.as_mut_ptr() as *mut std::ffi::c_void),
+                    (name_buf.len() * std::mem::size_of::<u16>()) as u32,
+                    Some(&mut needed),
+                )
+                .is_ok();
+                let _ = CloseDesktop(hdesk);
+                if got_name {
+                    let desk_name = utf16_to_string(&name_buf);
+                    if desk_name.eq_ignore_ascii_case("Winlogon") {
+                        return true;
+                    }
+                }
+            }
+            Err(e) => {
+                if e.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                    return true;
+                }
+            }
+        }
+
+        // 2. Check WTS SessionInfoEx lock flag (`WTS_SESSIONSTATE_LOCK == 0` on Win8/10/11).
+        let mut buf_ptr = windows::core::PWSTR::null();
+        let mut bytes_returned = 0u32;
+        if WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut buf_ptr,
+            &mut bytes_returned,
+        )
+        .is_ok()
+        {
+            let locked = if !buf_ptr.0.is_null()
+                && (bytes_returned as usize) >= std::mem::size_of::<WTSINFOEXW>()
+            {
+                let info = &*(buf_ptr.0 as *const WTSINFOEXW);
+                info.Level == 1 && info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32
+            } else {
+                false
+            };
+            if !buf_ptr.0.is_null() {
+                WTSFreeMemory(buf_ptr.0 as *mut std::ffi::c_void);
+            }
+            if locked {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+pub fn is_workstation_locked() -> bool {
+    false
+}
+
+/// Wakes the Windows display, attaches to the active input desktop (`Winlogon` when running as
+/// SYSTEM service, falling back to current desktop with diagnostic warning otherwise), dismisses
+/// the lock-screen curtain, types the UTF-16 credential, and presses Enter.
+/// Always zeroizes the password buffer before returning.
+#[cfg(windows)]
+pub fn unlock_workstation_session(mut password: String) -> Result<()> {
+    use std::time::Duration;
+    use windows::Win32::Foundation::GENERIC_ALL;
+    use windows::Win32::System::Power::{
+        SetThreadExecutionState, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+    };
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, GetThreadDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS,
+        DESKTOP_CONTROL_FLAGS, HDESK,
+    };
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+        KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_MOVE, MOUSEINPUT, VIRTUAL_KEY, VK_RETURN,
+        VK_SPACE,
+    };
+
+    let mut wide: Vec<u16> = password.encode_utf16().collect();
+    zeroize_string(&mut password);
+
+    let res = (|| -> Result<()> {
+        if wide.is_empty() {
+            return Err(anyhow!("empty unlock credential"));
+        }
+        if !is_workstation_locked() {
+            return Err(anyhow!("workstation is not locked; refusing to type credential"));
+        }
+
+        // 1. Wake display & keep system awake, plus tiny mouse jiggle.
+        unsafe {
+            let _ = SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+        }
+        wake_monitor();
+        unsafe {
+            let jiggle = [
+                INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: 1,
+                            dy: 0,
+                            mouseData: 0,
+                            dwFlags: MOUSEEVENTF_MOVE,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: -1,
+                            dy: 0,
+                            mouseData: 0,
+                            dwFlags: MOUSEEVENTF_MOVE,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                },
+            ];
+            let _ = SendInput(&jiggle, std::mem::size_of::<INPUT>() as i32);
+        }
+
+        // 2. Attach thread to Winlogon / active input desktop when permitted (SYSTEM service).
+        let mut original_desk: Option<HDESK> = None;
+        let mut attached_desk: Option<HDESK> = None;
+        unsafe {
+            let orig = GetThreadDesktop(GetCurrentThreadId()).ok();
+            match OpenInputDesktop(
+                DESKTOP_CONTROL_FLAGS(0),
+                false,
+                DESKTOP_ACCESS_FLAGS(GENERIC_ALL.0),
+            ) {
+                Ok(hdesk) => {
+                    if let Err(e) = SetThreadDesktop(hdesk) {
+                        tracing::warn!(
+                            error = %e,
+                            "UnlockSession SetThreadDesktop failed; attempting SendInput fallback on current desktop"
+                        );
+                        let _ = CloseDesktop(hdesk);
+                    } else {
+                        original_desk = orig;
+                        attached_desk = Some(hdesk);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "UnlockSession OpenInputDesktop(GENERIC_ALL) denied (non-SYSTEM host cannot inject into Winlogon Secure Desktop); attempting SendInput fallback on current desktop"
+                    );
+                }
+            }
+        }
+
+        let send_vk = |vk: VIRTUAL_KEY| unsafe {
+            let pair = [
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            wScan: 0,
+                            dwFlags: KEYBD_EVENT_FLAGS(0),
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            wScan: 0,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                },
+            ];
+            let _ = SendInput(&pair, std::mem::size_of::<INPUT>() as i32);
+        };
+
+        // 3. Dismiss Windows Lock Screen curtain and wait for password/PIN field focus.
+        send_vk(VK_SPACE);
+        std::thread::sleep(Duration::from_millis(550));
+
+        // 4. Type each UTF-16 code unit via KEYEVENTF_UNICODE with 12ms spacing, then Enter.
+        for &unit in &wide {
+            unsafe {
+                let pair = [
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(0),
+                                wScan: unit,
+                                dwFlags: KEYEVENTF_UNICODE,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    },
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(0),
+                                wScan: unit,
+                                dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    },
+                ];
+                let _ = SendInput(&pair, std::mem::size_of::<INPUT>() as i32);
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+
+        std::thread::sleep(Duration::from_millis(80));
+        send_vk(VK_RETURN);
+
+        // 5. Restore original thread desktop & close handle cleanly.
+        unsafe {
+            if let Some(hdesk) = attached_desk.take() {
+                if let Some(orig) = original_desk {
+                    let _ = SetThreadDesktop(orig);
+                }
+                let _ = CloseDesktop(hdesk);
+            }
+        }
+        Ok(())
+    })();
+
+    zeroize_u16_vec(&mut wide);
+    res
+}
+
+#[cfg(not(windows))]
+pub fn unlock_workstation_session(mut password: String) -> Result<()> {
+    zeroize_string(&mut password);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -768,5 +1074,14 @@ mod tests {
         assert!(detect_virtual_display("IddSampleDriver Indirect Display"));
         assert!(detect_virtual_display("Parsec Virtual Display Adapter"));
         assert!(!detect_virtual_display("NVIDIA GeForce RTX 4090"));
+    }
+
+    #[test]
+    fn zeroize_string_clears_secret_bytes() {
+        let mut s = String::from("SuperSecretPin123!");
+        zeroize_string(&mut s);
+        assert!(s.is_empty());
+        // Smoke-check lock detection does not panic on current desktop.
+        let _ = is_workstation_locked();
     }
 }

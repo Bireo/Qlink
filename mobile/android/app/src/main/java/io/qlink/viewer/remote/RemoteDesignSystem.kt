@@ -179,34 +179,48 @@ fun RemoteDrawerHeader(
     onBack: () -> Unit,
     trailing: (@Composable () -> Unit)? = null,
 ) {
+    val context = LocalContext.current
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(38.dp)
-            .padding(horizontal = 8.dp),
+            .height(46.dp)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {},
+            )
+            .padding(horizontal = 4.dp),
     ) {
         IconButton(
-            onClick = onBack,
-            modifier = Modifier.size(30.dp).align(Alignment.CenterStart),
+            onClick = {
+                RemoteHaptics.tick(context)
+                onBack()
+            },
+            modifier = Modifier
+                .widthIn(min = 48.dp)
+                .height(44.dp)
+                .align(Alignment.CenterStart),
         ) {
             Icon(
                 Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
                 contentDescription = "返回",
                 tint = RemoteColors.TextPrimary,
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(24.dp),
             )
         }
         Text(
             text = title,
             color = RemoteColors.TextPrimary,
-            fontSize = 14.5.sp,
+            fontSize = 15.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.align(Alignment.Center),
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(horizontal = 52.dp),
         )
         if (trailing != null) {
-            Box(modifier = Modifier.align(Alignment.CenterEnd)) {
+            Box(modifier = Modifier.align(Alignment.CenterEnd).padding(end = 4.dp)) {
                 trailing()
             }
         }

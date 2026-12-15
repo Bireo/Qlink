@@ -69,6 +69,8 @@ import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material3.*
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -91,9 +93,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import io.qlink.viewer.H264SurfaceDecoder
+import io.qlink.viewer.authenticateSystemUnlock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -387,14 +391,85 @@ fun RemoteWorkspaceShell(
         }
     }
 
-    // Push initial quality/security policies once connected
+    fun runWithSystemUnlockAuth(
+        title: String,
+        subtitle: String,
+        cancelMessage: String,
+        onVerified: () -> Unit,
+    ) {
+        val fragActivity = activity as? FragmentActivity
+        if (fragActivity == null) {
+            onVerified()
+            return
+        }
+        // Protect active session while Android system BiometricPrompt / Keyguard PIN screen is shown
+        controller.suppressBackgroundDisconnectUntilMs =
+            android.os.SystemClock.elapsedRealtime() + 90_000L
+        authenticateSystemUnlock(
+            activity = fragActivity,
+            title = title,
+            subtitle = subtitle,
+            onAuthenticated = {
+                controller.suppressBackgroundDisconnectUntilMs =
+                    android.os.SystemClock.elapsedRealtime() + 3_000L
+                onVerified()
+            },
+            onCancelledOrFailed = { _ ->
+                controller.suppressBackgroundDisconnectUntilMs =
+                    android.os.SystemClock.elapsedRealtime() + 3_000L
+                controller.inlineToast = cancelMessage
+            },
+        )
+    }
+
+    // Track whether we already prompted system unlock for the current Windows lock-screen episode
+    var unlockPromptedThisLockCycle by remember { mutableStateOf(false) }
+
+    // Push initial quality/security policies once connected (never blindly type password on connect!)
     LaunchedEffect(isConnected) {
         if (isConnected) {
             controller.pushQualityToHost()
             if (controller.hostMuted) controller.applyHostMute(true)
             if (controller.privacyMode != PrivacyMode.OFF) controller.applyPrivacyMode(controller.privacyMode)
             if (controller.lockOnDisconnect) controller.applyLockOnDisconnect(true)
-            controller.triggerAutoUnlockIfConfigured()
+        } else {
+            controller.hostSessionLocked = false
+            unlockPromptedThisLockCycle = false
+        }
+    }
+
+    // Authoritative lock-screen gated auto-unlock: triggers ONCE per lock episode via phone Biometric/PIN
+    LaunchedEffect(
+        isConnected,
+        controller.hostSessionLocked,
+        controller.autoUnlockEnabled,
+        controller.autoUnlockPassword,
+        controller.authChallengeRequired,
+        controller.isPipMode,
+    ) {
+        if (!isConnected || !controller.hostSessionLocked) {
+            unlockPromptedThisLockCycle = false
+            return@LaunchedEffect
+        }
+        if (controller.autoUnlockEnabled &&
+            controller.autoUnlockPassword.isNotEmpty() &&
+            !unlockPromptedThisLockCycle &&
+            !controller.authChallengeRequired &&
+            !controller.isPipMode
+        ) {
+            unlockPromptedThisLockCycle = true
+            delay(220L)
+            if (!isConnected || !controller.hostSessionLocked || !controller.autoUnlockEnabled) return@LaunchedEffect
+            runWithSystemUnlockAuth(
+                title = "验证手机身份以自动解锁电脑",
+                subtitle = "检测到被控电脑处于锁屏状态，通过验证后将自动解锁",
+                cancelMessage = "已取消自动解锁",
+                onVerified = {
+                    if (controller.triggerAutoUnlockNow()) {
+                        controller.inlineToast = "验证通过，正在自动解锁电脑..."
+                    }
+                },
+            )
         }
     }
 
@@ -664,7 +739,27 @@ fun RemoteWorkspaceShell(
     )
     val showActionBar = !isInAndroidPip && !controller.viewOnly && !controller.toolbarCollapsed &&
         !controller.showKeyboard && !imeVisible && occludedKeyboardPx <= 24 &&
-        !controller.showKeymapEditor && isConnected && hasFirstVideoFrame
+        !controller.showKeymapEditor && isConnected && hasFirstVideoFrame && !controller.isMobileTarget
+
+    // Auto-follow hosted phone's portrait/landscape orientation when controlling a mobile device
+    LaunchedEffect(controller.isMobileTarget, controller.mobileRotationDeg, controller.mobileOrientationLock) {
+        if (!controller.isMobileTarget) return@LaunchedEffect
+        val targetLand = when (controller.mobileOrientationLock) {
+            MobileOrientationLock.AUTO_FOLLOW -> controller.mobileRotationDeg == 90 || controller.mobileRotationDeg == 270
+            MobileOrientationLock.LOCK_PORTRAIT -> false
+            MobileOrientationLock.LOCK_LANDSCAPE -> true
+        }
+        if (controller.isLandscape != targetLand) {
+            controller.isLandscape = targetLand
+            runCatching {
+                activity.requestedOrientation = if (targetLand) {
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                } else {
+                    ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                }
+            }
+        }
+    }
     val stageEndPad = if (controller.isLandscape && showActionBar) {
         with(shellDensity) { landscapeRailWidthPx.toDp() }
     } else {
@@ -717,6 +812,29 @@ fun RemoteWorkspaceShell(
                 onReconnect = { onToggleRelayReconnect(controller.forceRelayBoost) },
                 onExit = onExit,
             )
+
+            // Target-Adaptive Mobile-to-Mobile Direct Multi-Touch Overlay (active only when target is a phone)
+            if (!isInAndroidPip &&
+                controller.targetProfile == RemoteTargetProfile.MOBILE_CONTROL &&
+                !controller.mobileLocalZoomMode &&
+                !controller.annotateMode &&
+                !controller.showDrawer &&
+                isConnected &&
+                hasFirstVideoFrame
+            ) {
+                MobileDirectTouchOverlay(
+                    controller = controller,
+                    videoAspect = effectiveAspect,
+                    onUserActivity = { uiActivityTick++ },
+                )
+            }
+
+            if (controller.isMobileTarget && isConnected) {
+                MobilePrivacyStatusOverlay(
+                    privacyPaused = controller.mobilePrivacyPaused,
+                    secureBlocked = controller.mobileSecureBlocked,
+                )
+            }
 
             // Screen Annotation Drawing Overlay (Watch-Only & Controller modes)
             var annStrokeSeq by remember { mutableStateOf(1L) }
@@ -898,7 +1016,7 @@ fun RemoteWorkspaceShell(
                 }
             }
 
-            if (!isInAndroidPip && (controller.toolbarCollapsed || controller.showKeyboard || controller.viewOnly) && !controller.showDrawer && !controller.showKeymapEditor && isConnected && hasFirstVideoFrame) {
+            if (!isInAndroidPip && !controller.isMobileTarget && (controller.toolbarCollapsed || controller.showKeyboard || controller.viewOnly) && !controller.showDrawer && !controller.showKeymapEditor && isConnected && hasFirstVideoFrame) {
                 FloatingControlOrb(
                     isLandscape = controller.isLandscape,
                     avoidKeyboardBottom = controller.showKeyboard || imeVisible,
@@ -979,7 +1097,7 @@ fun RemoteWorkspaceShell(
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(44.dp)
+                                    .height(26.dp)
                                     .pointerInput(drawerCanExpand, drawerExpanded, portraitStageHeightPx) {
                                         val expandThreshPx = with(density) { 28.dp.toPx() }
                                         val collapseThreshPx = with(density) { 34.dp.toPx() }
@@ -1043,32 +1161,60 @@ fun RemoteWorkspaceShell(
                                 )
                             }
 
-                            RemoteActionDrawerHost(
-                                controller = controller,
-                                keymapStore = keymapStore,
-                                onRotateScreen = ::toggleOrientation,
-                                onToggleSound = {
-                                    controller.soundEnabled = !controller.soundEnabled
-                                    onToggleAudioOutput(controller.soundEnabled)
-                                },
-                                onToggleRelayReconnect = onToggleRelayReconnect,
-                                onEnterPip = ::triggerPip,
-                                onExitRemote = onExit,
-                                onCloseDrawer = {
-                                    controller.showDrawer = false
-                                    bumpUiActivity()
-                                },
-                                onRequestExpand = {
-                                    if (drawerCanExpand) drawerExpanded = true
-                                },
-                                onRouteCanExpandChanged = { canExpand ->
-                                    drawerCanExpand = canExpand
-                                    if (!canExpand) drawerExpanded = false
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .weight(1f),
-                            )
+                            if (controller.isMobileTarget) {
+                                MobileRemoteActionSheet(
+                                    controller = controller,
+                                    micActive = controller.micActive,
+                                    onToggleSound = {
+                                        controller.soundEnabled = !controller.soundEnabled
+                                        onToggleAudioOutput(controller.soundEnabled)
+                                    },
+                                    onToggleMic = {
+                                        controller.micActive = !controller.micActive
+                                    },
+                                    onOpenFiles = { controller.showFileTransferModal = true },
+                                    onResetLocalZoom = {
+                                        zoomScale = 1f
+                                        panOffset = Offset.Zero
+                                    },
+                                    onExitRemote = onExit,
+                                    onClose = {
+                                        controller.showDrawer = false
+                                        bumpUiActivity()
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(1f),
+                                )
+                            } else {
+                                RemoteActionDrawerHost(
+                                    controller = controller,
+                                    keymapStore = keymapStore,
+                                    onRotateScreen = ::toggleOrientation,
+                                    onToggleSound = {
+                                        controller.soundEnabled = !controller.soundEnabled
+                                        onToggleAudioOutput(controller.soundEnabled)
+                                    },
+                                    onToggleRelayReconnect = onToggleRelayReconnect,
+                                    onEnterPip = ::triggerPip,
+                                    onExitRemote = onExit,
+                                    onCloseDrawer = {
+                                        controller.showDrawer = false
+                                        bumpUiActivity()
+                                    },
+                                    onRequestExpand = {
+                                        if (drawerCanExpand) drawerExpanded = true
+                                    },
+                                    onRouteCanExpandChanged = { canExpand ->
+                                        drawerCanExpand = canExpand
+                                        if (!canExpand) drawerExpanded = false
+                                    },
+                                    onAuthenticateSystemUnlock = ::runWithSystemUnlockAuth,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(1f),
+                                )
+                            }
                         }
                     }
                 }
@@ -1085,25 +1231,51 @@ fun RemoteWorkspaceShell(
                     ) + fadeOut(tween(180)),
                     modifier = Modifier.align(Alignment.CenterEnd),
                 ) {
-                    RemoteActionDrawerHost(
-                        controller = controller,
-                        keymapStore = keymapStore,
-                        onRotateScreen = ::toggleOrientation,
-                        onToggleSound = {
-                            controller.soundEnabled = !controller.soundEnabled
-                            onToggleAudioOutput(controller.soundEnabled)
-                        },
-                        onToggleRelayReconnect = onToggleRelayReconnect,
-                        onEnterPip = ::triggerPip,
-                        onExitRemote = onExit,
-                        onCloseDrawer = {
-                            controller.showDrawer = false
-                            bumpUiActivity()
-                        },
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .width(292.dp),
-                    )
+                    if (controller.isMobileTarget) {
+                        MobileRemoteActionSheet(
+                            controller = controller,
+                            micActive = controller.micActive,
+                            onToggleSound = {
+                                controller.soundEnabled = !controller.soundEnabled
+                                onToggleAudioOutput(controller.soundEnabled)
+                            },
+                            onToggleMic = { controller.micActive = !controller.micActive },
+                            onOpenFiles = { controller.showFileTransferModal = true },
+                            onResetLocalZoom = {
+                                zoomScale = 1f
+                                panOffset = Offset.Zero
+                            },
+                            onExitRemote = onExit,
+                            onClose = {
+                                controller.showDrawer = false
+                                bumpUiActivity()
+                            },
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .width(310.dp),
+                        )
+                    } else {
+                        RemoteActionDrawerHost(
+                            controller = controller,
+                            keymapStore = keymapStore,
+                            onRotateScreen = ::toggleOrientation,
+                            onToggleSound = {
+                                controller.soundEnabled = !controller.soundEnabled
+                                onToggleAudioOutput(controller.soundEnabled)
+                            },
+                            onToggleRelayReconnect = onToggleRelayReconnect,
+                            onEnterPip = ::triggerPip,
+                            onExitRemote = onExit,
+                            onCloseDrawer = {
+                                controller.showDrawer = false
+                                bumpUiActivity()
+                            },
+                            onAuthenticateSystemUnlock = ::runWithSystemUnlockAuth,
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .width(292.dp),
+                        )
+                    }
                 }
             }
 
@@ -1136,6 +1308,7 @@ fun RemoteWorkspaceShell(
         // Zero-Drift Full Unpadded Stage Coordinate Frame for Floating Mouse Orbs & Keymap Runtime Overlay
         // (Exact same full-screen coordinate frame as KeymapEditorScreen — NEVER drifts when toolbars hide/show!)
         if (!isInAndroidPip &&
+            !controller.isMobileTarget &&
             !controller.viewOnly &&
             isConnected &&
             hasFirstVideoFrame &&
@@ -1164,6 +1337,7 @@ fun RemoteWorkspaceShell(
         }
 
         if (!controller.viewOnly &&
+            !controller.isMobileTarget &&
             !controller.isPipMode &&
             !isInAndroidPip &&
             controller.keymapEnabled &&
@@ -1183,6 +1357,56 @@ fun RemoteWorkspaceShell(
                     controller.showKeyboard = true
                 },
             )
+        }
+
+        // Mobile-to-Mobile Floating Top HUD, Virtual Navigation Capsule & Lightweight Inline Text Bar
+        if (!isInAndroidPip && controller.isMobileTarget && isConnected && hasFirstVideoFrame && !controller.showDrawer) {
+            MobileRemoteTopHud(
+                targetName = targetName,
+                controller = controller,
+                onExitLocalZoom = {
+                    controller.mobileLocalZoomMode = false
+                    zoomScale = 1f
+                    panOffset = Offset.Zero
+                },
+                onOpenDrawer = {
+                    controller.mobileTextBarOpen = false
+                    controller.showDrawer = true
+                },
+                onExit = onExit,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .then(safeMod),
+            )
+
+            if (controller.mobileTextBarOpen) {
+                MobileInlineTextBar(
+                    controller = controller,
+                    onDismiss = {
+                        dismissSoftKeyboard()
+                        controller.mobileTextBarOpen = false
+                    },
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                )
+            } else {
+                MobileNavCapsuleBar(
+                    controller = controller,
+                    isLandscape = controller.isLandscape,
+                    micActive = controller.micActive,
+                    onToggleMic = { controller.micActive = !controller.micActive },
+                    onOpenDrawer = { controller.showDrawer = true },
+                    onOpenFiles = { controller.showFileTransferModal = true },
+                    onClearAnnotations = { controller.nativeClient.clearAnnotations() },
+                    onUserActivity = { uiActivityTick++ },
+                    modifier = Modifier
+                        .align(if (controller.isLandscape) Alignment.CenterEnd else Alignment.BottomCenter)
+                        .then(safeMod)
+                        .padding(
+                            bottom = if (controller.isLandscape) 0.dp else 14.dp,
+                            end = if (controller.isLandscape) 12.dp else 0.dp,
+                        ),
+                )
+            }
         }
 
         androidx.compose.animation.AnimatedVisibility(
@@ -1628,7 +1852,9 @@ private fun RemoteVideoTouchStage(
         }
     }
 
-    // Resilient rubber-band elastic velocity physics for zoomed edge-panning (>1.01x)
+    // Resilient rubber-band elastic velocity physics for zoomed edge-panning (>1.01x).
+    // Never shifts cursorNorm along with panOffset so screenX/Y naturally glides out of the
+    // edge band when the user stops pushing (eliminating magnetic edge lock).
     var fingerActiveOnStage by remember { mutableStateOf(false) }
     var panVelX by remember { mutableFloatStateOf(0f) }
     var panVelY by remember { mutableFloatStateOf(0f) }
@@ -1642,6 +1868,7 @@ private fun RemoteVideoTouchStage(
             return@LaunchedEffect
         }
         var prevNanos = 0L
+        var livePan = curPan
         while (isActive && curZoom > 1.01f && !controller.viewOnly) {
             withFrameNanos { frameNanos ->
                 val dt = if (prevNanos == 0L) 0.016f else ((frameNanos - prevNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
@@ -1653,14 +1880,18 @@ private fun RemoteVideoTouchStage(
                     edgeCoastActive = false
                     return@withFrameNanos
                 }
+                // Sync if external gesture (pinch/two-finger pan) moved panOffset
+                if (panVelX == 0f && panVelY == 0f) {
+                    livePan = curPan
+                }
                 val bw = localSize.width.coerceAtLeast(1).toFloat()
                 val bh = localSize.height.coerceAtLeast(1).toFloat()
                 val rect = computeFittedVideoRect(localSize, curAspect)
-                val vis = computeVisibleVideoScreenBounds(localSize, curAspect, z, curPan, curKeyboardPanY)
+                val vis = computeVisibleVideoScreenBounds(localSize, curAspect, z, livePan, curKeyboardPanY)
                 val baseX = rect[0] + curCursorX * rect[2]
                 val baseY = rect[1] + curCursorY * rect[3]
-                val sx = ((baseX - bw * 0.5f) * z + bw * 0.5f + curPan.x).coerceIn(vis[0], vis[2])
-                val sy = ((baseY - bh * 0.5f) * z + bh * 0.5f + curPan.y + curKeyboardPanY).coerceIn(vis[1], vis[3])
+                val sx = ((baseX - bw * 0.5f) * z + bw * 0.5f + livePan.x).coerceIn(vis[0], vis[2])
+                val sy = ((baseY - bh * 0.5f) * z + bh * 0.5f + livePan.y + curKeyboardPanY).coerceIn(vis[1], vis[3])
                 val marginX = (bw * 0.08f).coerceIn(with(density) { 28.dp.toPx() }, with(density) { 54.dp.toPx() })
                 val marginY = (bh * 0.08f).coerceIn(with(density) { 28.dp.toPx() }, with(density) { 54.dp.toPx() })
                 val zoomBoost = (0.85f + 0.35f * z).coerceIn(1f, 2.1f)
@@ -1675,10 +1906,12 @@ private fun RemoteVideoTouchStage(
                 var targetVelY = 0f
                 if (fingerActiveOnStage) {
                     // Only pan along axes where zoomed video extends past the visible edge
-                    val canPanLeft = vis[0] <= 1f && curPan.x < ((rect[2] * z - bw) * 0.5f - 0.5f)
-                    val canPanRight = vis[2] >= bw - 1f && curPan.x > -((rect[2] * z - bw) * 0.5f - 0.5f)
-                    val canPanTop = vis[1] <= 1f && curPan.y < ((rect[3] * z - bh) * 0.5f - 0.5f)
-                    val canPanBottom = vis[3] >= bh - 1f && curPan.y > -((rect[3] * z - bh) * 0.5f - 0.5f)
+                    val maxPanX = ((rect[2] * z - bw) * 0.5f).coerceAtLeast(0f)
+                    val maxPanY = ((rect[3] * z - bh) * 0.5f).coerceAtLeast(0f)
+                    val canPanLeft = vis[0] <= 1f && livePan.x < (maxPanX - 0.5f)
+                    val canPanRight = vis[2] >= bw - 1f && livePan.x > -(maxPanX - 0.5f)
+                    val canPanTop = vis[1] <= 1f && livePan.y < (maxPanY - 0.5f)
+                    val canPanBottom = vis[3] >= bh - 1f && livePan.y > -(maxPanY - 0.5f)
                     if (canPanLeft && sx < vis[0] + marginX) {
                         targetVelX = elasticTargetVelPx((vis[0] + marginX - sx) / marginX.coerceAtLeast(1f))
                     } else if (canPanRight && sx > vis[2] - marginX) {
@@ -1693,7 +1926,7 @@ private fun RemoteVideoTouchStage(
 
                 // Taut rubber-band pull-in when inside edge band; silky elastic coast-to-stop when outside
                 val pullAlpha = (1f - exp(-dt * 16f)).coerceIn(0f, 1f)
-                val coastDecay = exp(-dt * 12f)
+                val coastDecay = exp(-dt * 14f)
                 panVelX = if (targetVelX != 0f) {
                     panVelX + (targetVelX - panVelX) * pullAlpha
                 } else {
@@ -1715,18 +1948,13 @@ private fun RemoteVideoTouchStage(
                     return@withFrameNanos
                 }
                 edgeCoastActive = true
-                val rawNextPan = Offset(curPan.x + panVelX * dt, curPan.y + panVelY * dt)
+                val rawNextPan = Offset(livePan.x + panVelX * dt, livePan.y + panVelY * dt)
                 val nextPan = clampPanOffset(rawNextPan, z)
-                val dPanX = nextPan.x - curPan.x
-                val dPanY = nextPan.y - curPan.y
+                val dPanX = nextPan.x - livePan.x
+                val dPanY = nextPan.y - livePan.y
                 if (hypot(dPanX, dPanY) > 0.2f) {
+                    livePan = nextPan
                     onZoomPanChanged(z, nextPan)
-                    // Keep cursor smoothly synced into the newly revealed desktop area while edge panning
-                    val shiftedNx = (curCursorX - dPanX / (rect[2] * z).coerceAtLeast(1f)).coerceIn(0f, 1f)
-                    val shiftedNy = (curCursorY - dPanY / (rect[3] * z).coerceAtLeast(1f)).coerceIn(0f, 1f)
-                    val (cnx, cny) = clampCursorToVisibleDesktop(shiftedNx, shiftedNy, z, nextPan, curKeyboardPanY)
-                    onCursorMoved(cnx, cny)
-                    controller.nativeClient.sendMouseAbs(cnx, cny)
                 } else {
                     if (targetVelX == 0f || abs(rawNextPan.x - nextPan.x) > 0.5f) panVelX = 0f
                     if (targetVelY == 0f || abs(rawNextPan.y - nextPan.y) > 0.5f) panVelY = 0f
@@ -1787,7 +2015,11 @@ private fun RemoteVideoTouchStage(
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     controller.canvasExtraTouchActive.value = true
-                    fingerActiveOnStage = !controller.viewOnly
+                    // Do not engage edge-pan on initial touch-down so tapping near screen edges never drifts
+                    fingerActiveOnStage = false
+                    panVelX = 0f
+                    panVelY = 0f
+                    edgeCoastActive = false
                     scrollInertiaJob?.cancel()
                     scrollInertiaJob = null
                     val downPos = down.position
@@ -2036,6 +2268,15 @@ private fun RemoteVideoTouchStage(
                                     longPressJob?.cancel()
                                     longPressProgress = 0f
                                 }
+                                // Engage edge-pan only after actual finger movement, and immediately cancel
+                                // opposing edge velocity when the user pulls back inward away from the edge.
+                                fingerActiveOnStage = true
+                                if ((dx < -0.5f && panVelX < 0f) || (dx > 0.5f && panVelX > 0f)) {
+                                    panVelX = 0f
+                                }
+                                if ((dy < -0.5f && panVelY < 0f) || (dy > 0.5f && panVelY > 0f)) {
+                                    panVelY = 0f
+                                }
 
                                 if (controller.inputMode == ControlInputMode.MOUSE_POINTER) {
                                     if (isPotentialDoubleTapDrag && !dragButtonHeld && maxDispFromDownPx >= doubleTapDragSlopPx) {
@@ -2065,12 +2306,9 @@ private fun RemoteVideoTouchStage(
                                     val sqrtAspect = kotlin.math.sqrt(curAspect)
                                     val relDx = (dx / (refSpan * sqrtAspect)) * 1.12f
                                     val relDy = dy / (refSpan / sqrtAspect)
-                                    // Sync from live curCursorX/Y in case elastic edge-panning shifted it
-                                    val baseCx = if (curZoom > 1.01f) curCursorX else liveCursorX
-                                    val baseCy = if (curZoom > 1.01f) curCursorY else liveCursorY
                                     val (nx, ny) = clampCursorToVisibleDesktop(
-                                        (baseCx + relDx * gain).coerceIn(0f, 1f),
-                                        (baseCy + relDy * gain).coerceIn(0f, 1f),
+                                        (liveCursorX + relDx * gain).coerceIn(0f, 1f),
+                                        (liveCursorY + relDy * gain).coerceIn(0f, 1f),
                                         curZoom,
                                         curPan,
                                         curKeyboardPanY,
@@ -2325,38 +2563,9 @@ private fun RemoteVideoTouchStage(
             }
             val drawOffX = screenX - hotspotX
             val drawOffY = screenY - hotspotY
-
-            // Subtle animated radial press ring around virtual cursor while holding still past 180ms toward 460ms drag lock
-            if (longPressProgress > 0.01f) {
-                val ringSizeDp = 34.dp
-                val ringHalfPx = with(density) { ringSizeDp.toPx() * 0.5f }
-                Canvas(
-                    modifier = Modifier
-                        .offset { IntOffset((screenX - ringHalfPx).roundToInt(), (screenY - ringHalfPx).roundToInt()) }
-                        .size(ringSizeDp)
-                        .clipToBounds(),
-                ) {
-                    val strokeW = 2.4.dp.toPx()
-                    val r = (size.minDimension - strokeW) * 0.5f
-                    val topLeft = Offset(strokeW * 0.5f, strokeW * 0.5f)
-                    val arcSize = androidx.compose.ui.geometry.Size(r * 2f, r * 2f)
-                    drawCircle(
-                        color = Color(0x38FFFFFF),
-                        radius = r,
-                        center = Offset(size.width * 0.5f, size.height * 0.5f),
-                        style = Stroke(width = strokeW),
-                    )
-                    drawArc(
-                        color = Color(0xE60A84FF),
-                        startAngle = -90f,
-                        sweepAngle = 360f * longPressProgress,
-                        useCenter = false,
-                        topLeft = topLeft,
-                        size = arcSize,
-                        style = Stroke(width = strokeW, cap = StrokeCap.Round),
-                    )
-                }
-            }
+            // Smooth blue outline & subtle shape-hugging glow during long-press ramp & active drag-select (no outer circle)
+            val dragGlowT = if (activeDragSelect) 1f else longPressProgress.coerceIn(0f, 1f)
+            val dragOutlineColor = lerp(Color(0xEB000000), Color(0xFF007AFF), dragGlowT)
 
             val busySpin = if (shapeId == 3 || shapeId == 11) {
                 val inf = rememberInfiniteTransition(label = "cursor_busy_spin")
@@ -2376,19 +2585,28 @@ private fun RemoteVideoTouchStage(
             Canvas(
                 modifier = Modifier
                     .offset { IntOffset(drawOffX.roundToInt(), drawOffY.roundToInt()) }
-                    .size(cursorDp)
-                    .clipToBounds(),
+                    .size(cursorDp),
             ) {
                 val w = size.width
                 val h = size.height
                 val cx = w * 0.5f
                 val cy = h * 0.5f
                 when (shapeId) {
-                    1 -> { // Slim Windows 11 I-Beam
+                    1 -> { // Slim Windows 11 I-Beam with shape-hugging blue outline & glow in drag/hold state
                         val top = h * 0.12f
                         val bot = h * 0.88f
                         val cap = w * 0.18f
-                        for ((col, sw) in listOf(Color(0xEBFFFFFF) to 2.8f, Color(0xEB000000) to 1.25f)) {
+                        if (dragGlowT > 0.01f) {
+                            for ((col, sw) in listOf(
+                                Color(0xFF0A84FF).copy(alpha = 0.26f * dragGlowT) to 5.4f,
+                                Color(0xFF0A84FF).copy(alpha = 0.54f * dragGlowT) to 3.6f,
+                            )) {
+                                drawLine(col, Offset(cx - cap, top), Offset(cx + cap, top), sw, StrokeCap.Round)
+                                drawLine(col, Offset(cx, top), Offset(cx, bot), sw, StrokeCap.Round)
+                                drawLine(col, Offset(cx - cap, bot), Offset(cx + cap, bot), sw, StrokeCap.Round)
+                            }
+                        }
+                        for ((col, sw) in listOf(Color(0xEBFFFFFF) to 2.6f, dragOutlineColor to (1.25f + 0.30f * dragGlowT))) {
                             drawLine(col, Offset(cx - cap, top), Offset(cx + cap, top), sw, StrokeCap.Round)
                             drawLine(col, Offset(cx, top), Offset(cx, bot), sw, StrokeCap.Round)
                             drawLine(col, Offset(cx - cap, bot), Offset(cx + cap, bot), sw, StrokeCap.Round)
@@ -2407,8 +2625,12 @@ private fun RemoteVideoTouchStage(
                             lineTo(w * 0.43f, h * 0.06f)
                             close()
                         }
+                        if (dragGlowT > 0.01f) {
+                            drawPath(p, Color(0xFF0A84FF).copy(alpha = 0.24f * dragGlowT), style = Stroke(4.6f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                            drawPath(p, Color(0xFF0A84FF).copy(alpha = 0.48f * dragGlowT), style = Stroke(2.8f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                        }
                         drawPath(p, Color.White)
-                        drawPath(p, Color(0xEB000000), style = Stroke(1.3f))
+                        drawPath(p, dragOutlineColor, style = Stroke(1.3f + 0.30f * dragGlowT, join = StrokeJoin.Round))
                     }
                     3 -> { // Smoothly animated Windows 11 Busy / Wait spinner
                         val r = w * 0.34f
@@ -2424,13 +2646,24 @@ private fun RemoteVideoTouchStage(
                         )
                     }
                     4 -> { // Fine Crosshair
-                        for ((col, sw) in listOf(Color(0xEBFFFFFF) to 2.4f, Color(0xEB000000) to 1.1f)) {
+                        if (dragGlowT > 0.01f) {
+                            drawLine(Color(0xFF0A84FF).copy(alpha = 0.34f * dragGlowT), Offset(cx, h * 0.10f), Offset(cx, h * 0.90f), 4.4f, StrokeCap.Round)
+                            drawLine(Color(0xFF0A84FF).copy(alpha = 0.34f * dragGlowT), Offset(w * 0.10f, cy), Offset(w * 0.90f, cy), 4.4f, StrokeCap.Round)
+                        }
+                        for ((col, sw) in listOf(Color(0xEBFFFFFF) to 2.4f, dragOutlineColor to (1.1f + 0.30f * dragGlowT))) {
                             drawLine(col, Offset(cx, h * 0.10f), Offset(cx, h * 0.90f), sw)
                             drawLine(col, Offset(w * 0.10f, cy), Offset(w * 0.90f, cy), sw)
                         }
                     }
                     5, 6, 7, 8, 9 -> { // Slim Resize & Move arrows with crisp arrowheads
-                        for ((col, sw) in listOf(Color(0xEBFFFFFF) to 2.8f, Color(0xEB000000) to 1.25f)) {
+                        val layers = buildList {
+                            if (dragGlowT > 0.01f) {
+                                add(Color(0xFF0A84FF).copy(alpha = 0.34f * dragGlowT) to 4.6f)
+                            }
+                            add(Color(0xEBFFFFFF) to 2.8f)
+                            add(dragOutlineColor to (1.25f + 0.30f * dragGlowT))
+                        }
+                        for ((col, sw) in layers) {
                             if (shapeId == 5 || shapeId == 9) {
                                 drawLine(col, Offset(cx, h * 0.14f), Offset(cx, h * 0.86f), sw, StrokeCap.Round)
                                 drawLine(col, Offset(cx - w * 0.13f, h * 0.27f), Offset(cx, h * 0.14f), sw, StrokeCap.Round)
@@ -2472,8 +2705,12 @@ private fun RemoteVideoTouchStage(
                             lineTo(aw * 0.70f, ah * 0.55f)
                             close()
                         }
+                        if (dragGlowT > 0.01f) {
+                            drawPath(p, Color(0xFF0A84FF).copy(alpha = 0.24f * dragGlowT), style = Stroke(4.4f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                            drawPath(p, Color(0xFF0A84FF).copy(alpha = 0.48f * dragGlowT), style = Stroke(2.6f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                        }
                         drawPath(p, Color.White)
-                        drawPath(p, Color(0xEB000000), style = Stroke(1.25f))
+                        drawPath(p, dragOutlineColor, style = Stroke(1.25f + 0.30f * dragGlowT, join = StrokeJoin.Round))
                         val r = w * 0.19f
                         val sc = Offset(w * 0.74f, h * 0.28f)
                         drawCircle(Color(0x44FFFFFF), radius = r, center = sc, style = Stroke(1.8f))
@@ -2500,7 +2737,7 @@ private fun RemoteVideoTouchStage(
                         drawPath(Path().apply { moveTo(cx - d - a, cy); lineTo(cx - d + a * 0.4f, cy - a); lineTo(cx - d + a * 0.4f, cy + a); close() }, Color(0xDD000000))
                         drawPath(Path().apply { moveTo(cx + d + a, cy); lineTo(cx + d - a * 0.4f, cy - a); lineTo(cx + d - a * 0.4f, cy + a); close() }, Color(0xDD000000))
                     }
-                    else -> { // Compact native Windows 11 crisp arrow
+                    else -> { // Compact native Windows 11 crisp arrow with shape-hugging blue outline & glow in drag/hold state
                         val p = Path().apply {
                             moveTo(1f, 1f)
                             lineTo(1f, h * 0.78f)
@@ -2511,11 +2748,23 @@ private fun RemoteVideoTouchStage(
                             lineTo(w * 0.64f, h * 0.55f)
                             close()
                         }
+                        if (dragGlowT > 0.01f) {
+                            drawPath(
+                                p,
+                                color = Color(0xFF0A84FF).copy(alpha = 0.24f * dragGlowT),
+                                style = Stroke(width = 4.6f, cap = StrokeCap.Round, join = StrokeJoin.Round),
+                            )
+                            drawPath(
+                                p,
+                                color = Color(0xFF0A84FF).copy(alpha = 0.50f * dragGlowT),
+                                style = Stroke(width = 2.8f, cap = StrokeCap.Round, join = StrokeJoin.Round),
+                            )
+                        }
                         drawPath(p, Color.White)
                         drawPath(
                             p,
-                            color = if (activeDragSelect) Color(0xFF007AFF) else Color(0xEB000000),
-                            style = Stroke(if (activeDragSelect) 1.55f else 1.25f),
+                            color = dragOutlineColor,
+                            style = Stroke(width = 1.25f + 0.35f * dragGlowT, join = StrokeJoin.Round),
                         )
                     }
                 }

@@ -52,13 +52,6 @@ private struct IOSVirtualCursorOverlay: View {
         let hs = arrow.hotspotOffset
 
         ZStack(alignment: .topLeading) {
-            if isDragging {
-                Circle()
-                    .stroke(RemotePalette.primaryBlue.opacity(0.86), lineWidth: 1.6)
-                    .background(Circle().fill(RemotePalette.primaryBlue.opacity(0.18)))
-                    .frame(width: 24, height: 24)
-                    .position(x: screenX, y: screenY)
-            }
             arrow
                 .position(
                     x: screenX + hs.width,
@@ -458,7 +451,8 @@ struct IOSRemoteWorkspaceShell: View {
     @State private var resetZoomTick: Int = 0
     @State private var zoomPillDimmed: Bool = false
     @State private var zoomPillIdleTick: Int = 0
-    @State private var autoUnlockSentForSession: Bool = false
+    @State private var promptedForCurrentLock: Bool = false
+    @State private var authUnlockInFlight: Bool = false
     @State private var middleButtonHeld = false
     @State private var wasBackgrounded = false
     @State private var resumeWatchdogTask: Task<Void, Never>? = nil
@@ -577,16 +571,29 @@ struct IOSRemoteWorkspaceShell: View {
         if store.privacyMode != .off { store.applyPrivacy(store.privacyMode, bridge: bridge) }
         if store.lockOnDisconnect { store.applyLockOnDisconnect(true, bridge: bridge) }
         bridge.setMicCaptureEnabled(store.micActive && !store.viewOnly)
-        if store.autoUnlockEnabled && !store.autoUnlockPassword.isEmpty && !store.viewOnly && !bridge.authChallengeRequired && !autoUnlockSentForSession {
-            autoUnlockSentForSession = true
-            let pwd = store.autoUnlockPassword
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 700_000_000)
+    }
+
+    private func maybePromptAutoUnlockForLockedHost() {
+        guard bridge.isConnected,
+              bridge.hostSessionLocked,
+              !bridge.authChallengeRequired,
+              !store.viewOnly,
+              store.autoUnlockEnabled,
+              !store.autoUnlockPassword.isEmpty,
+              !promptedForCurrentLock,
+              !authUnlockInFlight else {
+            return
+        }
+        promptedForCurrentLock = true
+        authUnlockInFlight = true
+        authenticateWithDeviceOwner(reason: "验证身份以自动解锁远程电脑") { ok, _ in
+            authUnlockInFlight = false
+            if ok {
                 guard bridge.isConnected, !store.viewOnly else { return }
-                bridge.sendText(pwd)
-                try? await Task.sleep(nanoseconds: 80_000_000)
-                bridge.sendKey(vk: 0x0D, pressed: true)
-                bridge.sendKey(vk: 0x0D, pressed: false)
+                store.triggerAutoUnlockNow(using: bridge)
+                store.showTransientToast("验证通过，正在自动解锁电脑...")
+            } else {
+                store.showTransientToast("已取消自动解锁")
             }
         }
     }
@@ -1056,8 +1063,9 @@ struct IOSRemoteWorkspaceShell: View {
                 }
 
                 // Fixed Mouse Buttons + Visual Scroll Slider anchored to the unpadded full-stage coordinate frame
-                // (never drifts when toggling toolbar bars; hidden while IME keyboard is open!)
-                if !store.viewOnly &&
+                // (never drifts when toggling toolbar bars; hidden while IME keyboard is open or when controlling a phone!)
+                if !bridge.isMobileHost &&
+                    !store.viewOnly &&
                     store.inputMode == .mousePointer &&
                     store.showMouseButtons &&
                     !store.showDrawer &&
@@ -1216,39 +1224,60 @@ struct IOSRemoteWorkspaceShell: View {
                                     bumpUiActivity()
                                 }
 
-                                IOSRemoteActionDrawerHost(
-                                    bridge: bridge,
-                                    store: store,
-                                    keymapStore: keymapStore,
-                                    onRotateScreen: toggleOrientation,
-                                    onToggleSound: {
-                                        store.soundEnabled.toggle()
-                                        onToggleAudioOutput(store.soundEnabled)
-                                    },
-                                    onToggleRelayReconnect: onToggleRelayReconnect,
-                                    onEnterPip: startPiP,
-                                    onExitPip: stopPiP,
-                                    onExitRemote: onExit,
-                                    onCloseDrawer: {
-                                        dismissDrawerSmoothly()
-                                    },
-                                    onRequestExpand: {
-                                        if drawerCanExpand && !drawerExpanded {
+                                if bridge.isMobileHost {
+                                    let mobProfile: IOSRemoteTargetProfile = ((bridge.mobileHostCapabilities & 1) != 0 && !store.viewOnly && bridge.mobileHostPlatform != "ios") ? .mobileControl : .mobileAssistView
+                                    IOSMobileRemoteActionSheet(
+                                        bridge: bridge,
+                                        store: store,
+                                        targetProfile: mobProfile,
+                                        onToggleSound: {
+                                            store.soundEnabled.toggle()
+                                            onToggleAudioOutput(store.soundEnabled)
+                                        },
+                                        onToggleMic: { store.micActive.toggle() },
+                                        onOpenFiles: { store.showFileTransferModal = true },
+                                        onResetLocalZoom: {
+                                            zoomScale = 1.0
+                                            panOffset = .zero
+                                        },
+                                        onExitRemote: onExit,
+                                        onClose: { dismissDrawerSmoothly() }
+                                    )
+                                } else {
+                                    IOSRemoteActionDrawerHost(
+                                        bridge: bridge,
+                                        store: store,
+                                        keymapStore: keymapStore,
+                                        onRotateScreen: toggleOrientation,
+                                        onToggleSound: {
+                                            store.soundEnabled.toggle()
+                                            onToggleAudioOutput(store.soundEnabled)
+                                        },
+                                        onToggleRelayReconnect: onToggleRelayReconnect,
+                                        onEnterPip: startPiP,
+                                        onExitPip: stopPiP,
+                                        onExitRemote: onExit,
+                                        onCloseDrawer: {
+                                            dismissDrawerSmoothly()
+                                        },
+                                        onRequestExpand: {
+                                            if drawerCanExpand && !drawerExpanded {
+                                                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                                    drawerExpanded = true
+                                                }
+                                            }
+                                        },
+                                        onRouteCanExpandChanged: { canExpand in
                                             withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                                                drawerExpanded = true
+                                                drawerCanExpand = canExpand
+                                                if !canExpand {
+                                                    drawerExpanded = false
+                                                }
                                             }
-                                        }
-                                    },
-                                    onRouteCanExpandChanged: { canExpand in
-                                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                                            drawerCanExpand = canExpand
-                                            if !canExpand {
-                                                drawerExpanded = false
-                                            }
-                                        }
-                                    },
-                                    embeddedInSheet: true
-                                )
+                                        },
+                                        embeddedInSheet: true
+                                    )
+                                }
                             }
                             .frame(height: liveH, alignment: .top)
                             .remoteFlatSurface(
@@ -1267,31 +1296,63 @@ struct IOSRemoteWorkspaceShell: View {
                     } else {
                         HStack {
                             Spacer()
-                            IOSRemoteActionDrawerHost(
-                                bridge: bridge,
-                                store: store,
-                                keymapStore: keymapStore,
-                                onRotateScreen: toggleOrientation,
-                                onToggleSound: {
-                                    store.soundEnabled.toggle()
-                                    onToggleAudioOutput(store.soundEnabled)
-                                },
-                                onToggleRelayReconnect: onToggleRelayReconnect,
-                                onEnterPip: startPiP,
-                                onExitPip: stopPiP,
-                                onExitRemote: onExit,
-                                onCloseDrawer: {
-                                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                                        store.showDrawer = false
-                                        drawerExpanded = false
+                            if bridge.isMobileHost {
+                                let mobProfile: IOSRemoteTargetProfile = ((bridge.mobileHostCapabilities & 1) != 0 && !store.viewOnly && bridge.mobileHostPlatform != "ios") ? .mobileControl : .mobileAssistView
+                                IOSMobileRemoteActionSheet(
+                                    bridge: bridge,
+                                    store: store,
+                                    targetProfile: mobProfile,
+                                    onToggleSound: {
+                                        store.soundEnabled.toggle()
+                                        onToggleAudioOutput(store.soundEnabled)
+                                    },
+                                    onToggleMic: { store.micActive.toggle() },
+                                    onOpenFiles: { store.showFileTransferModal = true },
+                                    onResetLocalZoom: {
+                                        zoomScale = 1.0
+                                        panOffset = .zero
+                                    },
+                                    onExitRemote: onExit,
+                                    onClose: {
+                                        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                                            store.showDrawer = false
+                                            drawerExpanded = false
+                                        }
+                                        bumpUiActivity()
                                     }
-                                    bumpUiActivity()
-                                }
-                            )
-                            .frame(width: landscapeDrawerWidth)
-                            .padding(.vertical, 6)
-                            .padding(.trailing, (!store.toolbarCollapsed && !store.viewOnly) ? 56 : 6)
-                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                                )
+                                .frame(width: landscapeDrawerWidth)
+                                .background(RemotePalette.drawerBg.opacity(0.97), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                .padding(.vertical, 6)
+                                .padding(.trailing, 8)
+                                .transition(.move(edge: .trailing).combined(with: .opacity))
+                            } else {
+                                IOSRemoteActionDrawerHost(
+                                    bridge: bridge,
+                                    store: store,
+                                    keymapStore: keymapStore,
+                                    onRotateScreen: toggleOrientation,
+                                    onToggleSound: {
+                                        store.soundEnabled.toggle()
+                                        onToggleAudioOutput(store.soundEnabled)
+                                    },
+                                    onToggleRelayReconnect: onToggleRelayReconnect,
+                                    onEnterPip: startPiP,
+                                    onExitPip: stopPiP,
+                                    onExitRemote: onExit,
+                                    onCloseDrawer: {
+                                        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                                            store.showDrawer = false
+                                            drawerExpanded = false
+                                        }
+                                        bumpUiActivity()
+                                    }
+                                )
+                                .frame(width: landscapeDrawerWidth)
+                                .padding(.vertical, 6)
+                                .padding(.trailing, (!store.toolbarCollapsed && !store.viewOnly) ? 56 : 6)
+                                .transition(.move(edge: .trailing).combined(with: .opacity))
+                            }
                         }
                     }
                 }
@@ -1329,8 +1390,67 @@ struct IOSRemoteWorkspaceShell: View {
                     }
                 }
 
-                // Portrait Bottom Action Bar (hidden when Keyboard/IME is active, Watch-Only, collapsed, or Keymap Editor)
-                if !store.viewOnly && !store.isLandscape && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor {
+                // Target-Adaptive Mobile-to-Mobile HUD, Floating Navigation Capsule & Lightweight Inline Text Bar
+                if bridge.isMobileHost && bridge.isConnected && bridge.hasFirstVideoFrame && !store.showDrawer {
+                    let mobProfile: IOSRemoteTargetProfile = ((bridge.mobileHostCapabilities & 1) != 0 && !store.viewOnly && bridge.mobileHostPlatform != "ios") ? .mobileControl : .mobileAssistView
+                    VStack {
+                        IOSMobileRemoteTopHud(
+                            targetName: targetName,
+                            bridge: bridge,
+                            store: store,
+                            targetProfile: mobProfile,
+                            onExitLocalZoom: {
+                                store.mobileLocalZoomMode = false
+                                zoomScale = 1.0
+                                panOffset = .zero
+                            },
+                            onOpenDrawer: {
+                                store.mobileTextBarOpen = false
+                                openDrawerSmoothly()
+                            },
+                            onExit: onExit
+                        )
+                        Spacer()
+                        if store.mobileTextBarOpen {
+                            IOSMobileInlineTextBar(bridge: bridge) {
+                                store.mobileTextBarOpen = false
+                            }
+                        } else if !store.isLandscape {
+                            IOSMobileNavCapsuleBar(
+                                bridge: bridge,
+                                store: store,
+                                targetProfile: mobProfile,
+                                isLandscape: false,
+                                onToggleMic: { store.micActive.toggle() },
+                                onOpenDrawer: { openDrawerSmoothly() },
+                                onOpenFiles: { store.showFileTransferModal = true },
+                                onClearAnnotations: { bridge.clearAnnotations() },
+                                onUserActivity: bumpUiActivity
+                            )
+                            .padding(.bottom, 10)
+                        }
+                    }
+                    if store.isLandscape && !store.mobileTextBarOpen {
+                        HStack {
+                            Spacer()
+                            IOSMobileNavCapsuleBar(
+                                bridge: bridge,
+                                store: store,
+                                targetProfile: mobProfile,
+                                isLandscape: true,
+                                onToggleMic: { store.micActive.toggle() },
+                                onOpenDrawer: { openDrawerSmoothly() },
+                                onOpenFiles: { store.showFileTransferModal = true },
+                                onClearAnnotations: { bridge.clearAnnotations() },
+                                onUserActivity: bumpUiActivity
+                            )
+                            .padding(.trailing, 10)
+                        }
+                    }
+                }
+
+                // Portrait Bottom Action Bar (hidden when Keyboard/IME is active, Watch-Only, collapsed, Keymap Editor, or Mobile Host)
+                if !bridge.isMobileHost && !store.viewOnly && !store.isLandscape && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor {
                     VStack {
                         Spacer()
                         IOSPortraitBottomActionBar(
@@ -1366,8 +1486,8 @@ struct IOSRemoteWorkspaceShell: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
-                // Landscape Right Action Rail (hidden when Keyboard/IME is active)
-                if !store.viewOnly && store.isLandscape && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor {
+                // Landscape Right Action Rail (hidden when Keyboard/IME is active or Mobile Host)
+                if !bridge.isMobileHost && !store.viewOnly && store.isLandscape && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor {
                     HStack {
                         Spacer()
                         IOSLandscapeRightActionRail(
@@ -1458,7 +1578,7 @@ struct IOSRemoteWorkspaceShell: View {
 
                 // Req 6 & Item 3: Pure Circular Draggable Floating Toolbar Button
                 // Shown whenever toolbar is collapsed, Keyboard/IME is open, OR in Watch-Only Mode so user can always restore toolbar.
-                if (store.toolbarCollapsed || store.showKeyboard || imeActive || store.viewOnly) && !store.showKeymapEditor && !store.showDrawer && bridge.isConnected && bridge.hasFirstVideoFrame {
+                if !bridge.isMobileHost && (store.toolbarCollapsed || store.showKeyboard || imeActive || store.viewOnly) && !store.showKeymapEditor && !store.showDrawer && bridge.isConnected && bridge.hasFirstVideoFrame {
                     GeometryReader { orbGeo in
                         IOSFloatingControlOrb(
                             canvasSize: orbGeo.size,
@@ -1702,6 +1822,9 @@ struct IOSRemoteWorkspaceShell: View {
             }
             setupHardwarePeripherals()
             syncHostSettingsIfConnected()
+            if bridge.isConnected && bridge.hostSessionLocked {
+                maybePromptAutoUnlockForLockedHost()
+            }
             bridge.onRemoteClipboard = { text in
                 if store.clipboardSyncEnabled {
                     lastLocalClipboard = text
@@ -1721,14 +1844,28 @@ struct IOSRemoteWorkspaceShell: View {
         .onChange(of: bridge.isConnected) { connected in
             if connected {
                 syncHostSettingsIfConnected()
+                if bridge.hostSessionLocked {
+                    maybePromptAutoUnlockForLockedHost()
+                }
             } else {
                 connectHapticPlayed = false
-                autoUnlockSentForSession = false
+                promptedForCurrentLock = false
+                authUnlockInFlight = false
+            }
+        }
+        .onChange(of: bridge.hostSessionLocked) { locked in
+            if locked {
+                maybePromptAutoUnlockForLockedHost()
+            } else {
+                promptedForCurrentLock = false
             }
         }
         .onChange(of: bridge.authChallengeRequired) { needed in
             if !needed && bridge.isConnected {
                 syncHostSettingsIfConnected()
+                if bridge.hostSessionLocked {
+                    maybePromptAutoUnlockForLockedHost()
+                }
             }
         }
         .onChange(of: bridge.hasFirstVideoFrame) { ready in
@@ -1882,6 +2019,27 @@ struct IOSRemoteWorkspaceShell: View {
         .onChange(of: store.virtualMouseInTouch) { _ in
             syncHostCursorVisibility()
         }
+        .onChange(of: bridge.mobileRotationDeg) { rot in
+            guard bridge.isMobileHost, store.mobileOrientationLock == .autoFollow else { return }
+            let wantLand = (rot == 90 || rot == 270)
+            if store.isLandscape != wantLand {
+                store.isLandscape = wantLand
+                QlinkOrientationManager.setLandscape(wantLand)
+            }
+        }
+        .onChange(of: store.mobileOrientationLock) { lock in
+            guard bridge.isMobileHost else { return }
+            let wantLand: Bool
+            switch lock {
+            case .autoFollow: wantLand = (bridge.mobileRotationDeg == 90 || bridge.mobileRotationDeg == 270)
+            case .lockPortrait: wantLand = false
+            case .lockLandscape: wantLand = true
+            }
+            if store.isLandscape != wantLand {
+                store.isLandscape = wantLand
+                QlinkOrientationManager.setLandscape(wantLand)
+            }
+        }
         .task(id: "\(store.autoHideToolbar.rawValue)|\(store.isLandscape)|\(store.toolbarCollapsed)|\(store.showDrawer)|\(store.showKeyboard)|\(lastUiInteractionTick)") {
             guard !store.toolbarCollapsed && !store.showDrawer && !store.showKeyboard && !store.showKeymapEditor else { return }
             let shouldAutoHide = store.autoHideToolbar == .always || (store.autoHideToolbar == .fullscreen && store.isLandscape)
@@ -1924,7 +2082,8 @@ struct IOSRemoteWorkspaceShell: View {
             }
             releaseHeldDragIfNeeded()
             edgePanDriver.stop(reset: true)
-            autoUnlockSentForSession = false
+            promptedForCurrentLock = false
+            authUnlockInFlight = false
             store.canvasExtraTouchActive = false
             pipManager.teardown()
             bridge.setMicCaptureEnabled(false)
@@ -1990,8 +2149,8 @@ struct IOSRemoteWorkspaceShell: View {
                     }
                 }
 
-                // Zoom-aware Windows-11-style Virtual Cursor Overlay (hidden in Watch-Only Mode — Req 8b & 14)
-                if !store.viewOnly && bridge.isConnected && bridge.hasFirstVideoFrame && (store.inputMode == .mousePointer || store.virtualMouseInTouch) {
+                // Zoom-aware Windows-11-style Virtual Cursor Overlay (hidden in Watch-Only or Mobile Host Mode)
+                if !bridge.isMobileHost && !store.viewOnly && bridge.isConnected && bridge.hasFirstVideoFrame && (store.inputMode == .mousePointer || store.virtualMouseInTouch) {
                     IOSVirtualCursorOverlay(
                         cursor: cursorModel,
                         shapeId: middleButtonHeld ? 12 : bridge.cursorShapeId,
@@ -2002,6 +2161,31 @@ struct IOSRemoteWorkspaceShell: View {
                         panOffset: CGPoint(x: panOffset.x, y: panOffset.y + keyboardPanY)
                     )
                     .allowsHitTesting(false)
+                }
+
+                // Direct 10-finger Mobile-to-Mobile Touch Passthrough Overlay (active when controlling Android phone)
+                if bridge.isMobileHost &&
+                    (bridge.mobileHostCapabilities & 1) != 0 &&
+                    bridge.mobileHostPlatform != "ios" &&
+                    !store.viewOnly &&
+                    !store.mobileLocalZoomMode &&
+                    !store.annotateMode &&
+                    !store.showDrawer &&
+                    bridge.isConnected &&
+                    bridge.hasFirstVideoFrame {
+                    IOSMobileDirectTouchOverlay(
+                        bridge: bridge,
+                        videoAspect: effectiveAspect,
+                        twoFingerNavEnabled: store.mobileTwoFingerNav,
+                        onUserActivity: bumpUiActivity
+                    )
+                }
+
+                if bridge.isMobileHost && bridge.isConnected {
+                    IOSMobilePrivacyStatusOverlay(
+                        privacyPaused: bridge.mobilePrivacyPaused,
+                        secureBlocked: bridge.mobileSecureBlocked
+                    )
                 }
 
                 // Screen Annotation Drawing Overlay mapped strictly onto the active video rect (Watch-Only & Controller modes)

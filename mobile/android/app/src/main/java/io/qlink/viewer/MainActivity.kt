@@ -1,6 +1,7 @@
 package io.qlink.viewer
 
 import android.app.ActivityManager
+import android.app.KeyguardManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -111,6 +112,7 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -132,7 +134,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.toBitmap
+import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.google.zxing.BarcodeFormat
@@ -276,7 +282,92 @@ private fun DeviceHardware.toJson(): JSONObject = JSONObject().apply {
     if (lanIp.isNotBlank()) put("lan_ip", lanIp)
 }
 
-class MainActivity : ComponentActivity() {
+/**
+ * Invokes the Android phone's native system unlock authentication (fingerprint, face unlock,
+ * PIN, pattern, or password — automatically adapting to whatever the user configured in Android
+ * System Settings, with automatic fallback from biometric to system PIN/pattern/password).
+ * If the phone has no lock screen configured at all, proceeds gracefully without blocking.
+ */
+fun authenticateSystemUnlock(
+    activity: FragmentActivity,
+    title: String,
+    subtitle: String,
+    onAuthenticated: () -> Unit,
+    onCancelledOrFailed: (String) -> Unit,
+) {
+    if (activity.isFinishing || activity.isDestroyed) {
+        onCancelledOrFailed("页面不可用")
+        return
+    }
+    val keyguardManager = activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+    val deviceSecure = keyguardManager?.isDeviceSecure == true
+    val biometricManager = BiometricManager.from(activity)
+
+    fun buildCallback() = object : BiometricPrompt.AuthenticationCallback() {
+        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+            onAuthenticated()
+        }
+
+        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+            val msg = when (errorCode) {
+                BiometricPrompt.ERROR_USER_CANCELED,
+                BiometricPrompt.ERROR_NEGATIVE_BUTTON,
+                BiometricPrompt.ERROR_CANCELED -> "已取消验证"
+                else -> errString.toString().ifBlank { "身份验证失败" }
+            }
+            onCancelledOrFailed(msg)
+        }
+    }
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val unified = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+            BiometricManager.Authenticators.BIOMETRIC_WEAK or
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        val canUnified = biometricManager.canAuthenticate(unified)
+        val effectiveAuthenticators = when {
+            canUnified == BiometricManager.BIOMETRIC_SUCCESS -> unified
+            deviceSecure && biometricManager.canAuthenticate(BiometricManager.Authenticators.DEVICE_CREDENTIAL) == BiometricManager.BIOMETRIC_SUCCESS ->
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            else -> {
+                // Phone has no lock screen / credential enrolled — do not block the user
+                onAuthenticated()
+                return
+            }
+        }
+        val prompt = BiometricPrompt(activity, ContextCompat.getMainExecutor(activity), buildCallback())
+        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .setSubtitle(subtitle)
+            .setAllowedAuthenticators(effectiveAuthenticators)
+            .build()
+        runCatching {
+            prompt.authenticate(promptInfo)
+        }.onFailure { err ->
+            onCancelledOrFailed(err.message ?: "无法调起系统验证")
+        }
+        return
+    }
+
+    // API 26–29: use setDeviceCredentialAllowed(true) when phone lock screen is configured
+    if (!deviceSecure) {
+        onAuthenticated()
+        return
+    }
+    val prompt = BiometricPrompt(activity, ContextCompat.getMainExecutor(activity), buildCallback())
+    @Suppress("DEPRECATION")
+    val promptInfo = BiometricPrompt.PromptInfo.Builder()
+        .setTitle(title)
+        .setSubtitle(subtitle)
+        .setDeviceCredentialAllowed(true)
+        .build()
+    runCatching {
+        prompt.authenticate(promptInfo)
+    }.onFailure { err ->
+        onCancelledOrFailed(err.message ?: "无法调起系统验证")
+    }
+}
+
+class MainActivity : FragmentActivity() {
     private lateinit var nativeClient: QlinkNative
     private val audioPlayer = LowLatencyAudioPlayer()
     @Volatile
@@ -1137,6 +1228,7 @@ private fun QlinkAndroidRoot(
             nativeClient.setSenderName(localDisplayName)
             nativeClient.setForceTakeover(forceTakeover)
             remoteController.reloadPrefsFromStorage()
+            remoteController.resetMobileTargetState(assistMode = !assistCode.isNullOrBlank())
             remoteController.loadDeviceQuality(targetId)
             remoteController.allowPureRelay = allowPureRelay
             remoteController.viewOnly = viewOnly
@@ -1747,8 +1839,16 @@ private fun QlinkAndroidRoot(
                                     )
                                     1 -> RemoteAssistTab(
                                         favorites = devices.filter { it.isFavorite },
-                                        onConnectPartner = { id, code -> startRemoteSession(id, id, false, assistCode = code) },
-                                        onOpenDevice = { selectedDevice = it }
+                                        hubWsUrl = HubAccountClient.httpToWs(hubHttp),
+                                        localDeviceId = localDeviceId,
+                                        localShortId = devices.firstOrNull { it.deviceId == localDeviceId }?.shortId.orEmpty(),
+                                        localDeviceName = localDisplayName,
+                                        onConnectPartner = { id, code ->
+                                            remoteController.resetMobileTargetState(assistMode = code.isNotBlank())
+                                            startRemoteSession(id, id, false, assistCode = code)
+                                        },
+                                        onOpenDevice = { selectedDevice = it },
+                                        onToast = ::showToast,
                                     )
                                     2 -> AndroidFileTransferScreen(
                                         nativeClient = nativeClient,
@@ -2723,7 +2823,15 @@ private fun DeviceWallpaperCard(
                     ) {
                         Box(Modifier.size(6.dp).clip(CircleShape).background(OnlineGreen))
                         Spacer(Modifier.width(5.dp))
-                        Text("在线", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                        val osLower = device.osName.lowercase()
+                        val statusBadge = when {
+                            isPc -> "在线"
+                            isSelf && io.qlink.viewer.host.MobileHostStateStore.hostEnabled -> "可操控"
+                            osLower.contains("android") && device.hostOnline -> "可操控"
+                            osLower.contains("ios") && device.hostOnline -> "投屏协作"
+                            else -> "在线"
+                        }
+                        Text(statusBadge, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                     }
                 }
             }
@@ -4196,15 +4304,82 @@ private fun QrAuthConfirmScreen(
 @Composable
 private fun RemoteAssistTab(
     favorites: List<AccountDevice>,
+    hubWsUrl: String,
+    localDeviceId: String,
+    localShortId: String,
+    localDeviceName: String,
     onConnectPartner: (String, String) -> Unit,
     onOpenDevice: (AccountDevice) -> Unit,
+    onToast: (String) -> Unit,
 ) {
     val context = LocalContext.current
     var partnerId by remember { mutableStateOf("") }
     var assistCode by remember { mutableStateOf("") }
     var showRecentDialog by remember { mutableStateOf(false) }
     var showFavoritesDialog by remember { mutableStateOf(false) }
+    var showHostPermGuide by remember { mutableStateOf(false) }
     var recentList by remember { mutableStateOf(loadRecentConnections(context)) }
+
+    val projectionLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        contract = androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult(),
+    ) { res ->
+        val data = res.data
+        if (res.resultCode == android.app.Activity.RESULT_OK && data != null) {
+            io.qlink.viewer.host.QlinkHostService.startHosting(
+                context = context,
+                hubWsUrl = hubWsUrl,
+                deviceName = localDeviceName,
+                resultCode = res.resultCode,
+                resultData = data,
+            )
+            onToast("本机被控服务已开启")
+        } else {
+            onToast("已取消屏幕共享授权")
+        }
+    }
+
+    fun requestMediaProjectionStart() {
+        val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? android.media.projection.MediaProjectionManager
+        if (mpm == null) {
+            onToast("当前设备不支持系统录屏接口")
+            return
+        }
+        projectionLauncher.launch(mpm.createScreenCaptureIntent())
+    }
+
+    if (showHostPermGuide) {
+        io.qlink.viewer.host.HostPermissionGuideDialog(
+            onRequestProjection = ::requestMediaProjectionStart,
+            onDismiss = { showHostPermGuide = false },
+        )
+    }
+
+    io.qlink.viewer.host.MobileHostStateStore.pendingApproval?.let { req ->
+        io.qlink.viewer.host.IncomingHostApprovalDialog(
+            request = req,
+            onApproveControl = {
+                io.qlink.viewer.host.QlinkHostService.respondIncomingRequest(
+                    req.sessionId,
+                    true,
+                    io.qlink.viewer.host.MobileHostCaps.ROLE_CONTROLLER,
+                )
+            },
+            onApproveWatchOnly = {
+                io.qlink.viewer.host.QlinkHostService.respondIncomingRequest(
+                    req.sessionId,
+                    true,
+                    io.qlink.viewer.host.MobileHostCaps.ROLE_VIEWER,
+                )
+            },
+            onReject = {
+                io.qlink.viewer.host.QlinkHostService.respondIncomingRequest(
+                    req.sessionId,
+                    false,
+                    io.qlink.viewer.host.MobileHostCaps.ROLE_VIEWER,
+                )
+            },
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -4214,6 +4389,24 @@ private fun RemoteAssistTab(
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Text("远程协助", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+
+        io.qlink.viewer.host.LocalMobileHostCard(
+            localShortId = localShortId,
+            localDeviceId = localDeviceId,
+            onRequestStartHosting = {
+                if (!io.qlink.viewer.host.MobileHostStateStore.refreshAccessibilityStatus(context)) {
+                    showHostPermGuide = true
+                } else {
+                    requestMediaProjectionStart()
+                }
+            },
+            onStopHosting = {
+                io.qlink.viewer.host.QlinkHostService.stopHosting(context)
+                onToast("已关闭本机被控服务")
+            },
+            onOpenPermissionGuide = { showHostPermGuide = true },
+            onToast = onToast,
+        )
 
         Card(
             shape = RoundedCornerShape(20.dp),
@@ -4629,7 +4822,7 @@ private fun ProfileTab(
         runCatching {
             @Suppress("DEPRECATION")
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull().orEmpty().ifBlank { "2.1.9" }
+        }.getOrNull().orEmpty().ifBlank { "2.2.0" }
     }
     val securityChecks = listOf(
         Triple("邮箱验证", user?.emailVerified == true, if (user?.emailVerified == true) "已验证" else "去绑定"),
@@ -4901,6 +5094,7 @@ private fun ProfileTab(
         } else {
             // ==================== UNIFIED SECONDARY SETTINGS PAGE ====================
             var swipeBackOffsetPx by remember(page) { mutableFloatStateOf(0f) }
+            var isDraggingSwipeBack by remember(page) { mutableStateOf(false) }
             val animatedSwipeOffset by animateFloatAsState(
                 targetValue = swipeBackOffsetPx,
                 animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
@@ -4909,7 +5103,10 @@ private fun ProfileTab(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer { translationX = animatedSwipeOffset.coerceAtLeast(0f) },
+                    .graphicsLayer {
+                        val effectiveOffset = if (isDraggingSwipeBack) swipeBackOffsetPx else animatedSwipeOffset
+                        translationX = effectiveOffset.coerceAtLeast(0f)
+                    },
             ) {
                 Column(modifier = Modifier.fillMaxSize()) {
                     Box(
@@ -5979,24 +6176,33 @@ private fun ProfileTab(
                     Spacer(Modifier.height(16.dp))
                 }
             }
-                // Dedicated left-edge interactive swipe-back strip (never intercepts inner scroll/switches/sliders)
+                // Dedicated left-edge interactive swipe-back strip (velocity-aware, zero haptic, never blocks scroll/switches)
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterStart)
-                        .width(28.dp)
+                        .width(40.dp)
                         .fillMaxHeight()
                         .zIndex(5f)
                         .pointerInput(page) {
                             var totalDragX = 0f
-                            val triggerPx = 88.dp.toPx()
+                            val triggerPx = 72.dp.toPx()
+                            val flickMinPx = 24.dp.toPx()
+                            val velocityTracker = VelocityTracker()
                             detectHorizontalDragGestures(
-                                onDragStart = { totalDragX = 0f },
-                                onHorizontalDrag = { _, dragAmount ->
+                                onDragStart = {
+                                    totalDragX = 0f
+                                    isDraggingSwipeBack = true
+                                    velocityTracker.resetTracking()
+                                },
+                                onHorizontalDrag = { change, dragAmount ->
                                     totalDragX = (totalDragX + dragAmount).coerceAtLeast(0f)
                                     swipeBackOffsetPx = totalDragX
+                                    velocityTracker.addPosition(change.uptimeMillis, change.position)
                                 },
                                 onDragEnd = {
-                                    if (totalDragX > triggerPx) {
+                                    val vx = velocityTracker.calculateVelocity().x
+                                    isDraggingSwipeBack = false
+                                    if (totalDragX > triggerPx || (totalDragX > flickMinPx && vx > 420f)) {
                                         swipeBackOffsetPx = 0f
                                         onChangeSubPage(null)
                                     } else {
@@ -6004,6 +6210,7 @@ private fun ProfileTab(
                                     }
                                 },
                                 onDragCancel = {
+                                    isDraggingSwipeBack = false
                                     totalDragX = 0f
                                     swipeBackOffsetPx = 0f
                                 },

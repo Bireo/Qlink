@@ -27,6 +27,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+pub mod mobile_host;
+pub use mobile_host::*;
+
 pub const QLINK_STATE_CONNECTING: i32 = 0;
 pub const QLINK_STATE_CONNECTED: i32 = 1;
 pub const QLINK_STATE_DISCONNECTED: i32 = 2;
@@ -1297,6 +1300,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                     "vdd_status": st.vdd_status,
                                     "vdd_backend": st.vdd_backend,
                                     "vdd_solo_active": st.vdd_solo_active,
+                                    "session_locked": st.session_locked,
                                 }));
                             }
                             Some(ControlPayload::Clipboard(clip)) => {
@@ -3328,7 +3332,7 @@ pub unsafe extern "C" fn qlink_client_request_codec_fallback(
     );
 }
 
-/// Sends a Phase 4 Host security/utility command from mobile (`1=Lock`, `2=PrivacyScreen`, `3=MuteHost`, `4=SendWol`).
+/// Sends a Phase 4 Host security/utility command from mobile (`1=Lock`, `2=PrivacyScreen`, `3=MuteHost`, `4=SendWol`, ..., `19=UnlockSession`).
 #[no_mangle]
 pub unsafe extern "C" fn qlink_client_send_host_command(
     client: *mut QlinkClient,
@@ -3339,12 +3343,18 @@ pub unsafe extern "C" fn qlink_client_send_host_command(
     if client.is_null() {
         return;
     }
+    let resolved_action = match action {
+        19 => qlink_proto::control::HostActionKind::UnlockSession as i32,
+        other => qlink_proto::control::HostActionKind::try_from(other)
+            .map(|k| k as i32)
+            .unwrap_or(other),
+    };
     let arg = read_c_str(arg_utf8).unwrap_or_default();
     let client = &*client;
     try_send_cmd(
         client,
         OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
-            action,
+            action: resolved_action,
             enabled,
             arg,
         }),

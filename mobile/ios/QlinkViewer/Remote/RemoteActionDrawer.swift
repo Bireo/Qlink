@@ -2,7 +2,7 @@ import QlinkCore
 import SwiftUI
 import UIKit
 
-enum IOSDrawerRoute: Equatable {
+enum IOSDrawerRoute: Hashable {
     case main
     case keymapProfiles
     case keymapOther
@@ -64,59 +64,78 @@ struct IOSRemoteActionDrawerHost: View {
     private var current: IOSDrawerRoute { stack.last ?? .main }
 
     private func push(_ r: IOSDrawerRoute) {
+        if let existingIdx = stack.firstIndex(of: r) {
+            withAnimation(.easeOut(duration: 0.16)) {
+                stack = Array(stack.prefix(existingIdx + 1))
+            }
+            onRouteCanExpandChanged?(r.allowsExpandedHeight)
+            return
+        }
         onRouteCanExpandChanged?(r.allowsExpandedHeight)
         if r.allowsExpandedHeight {
             onRequestExpand?()
         }
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+        withAnimation(.easeOut(duration: 0.18)) {
             stack.append(r)
         }
     }
 
     private func pop() {
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-            if stack.count > 1 {
+        if stack.count > 1 {
+            withAnimation(.easeOut(duration: 0.16)) {
                 stack.removeLast()
-                onRouteCanExpandChanged?(current.allowsExpandedHeight)
-            } else {
-                onCloseDrawer()
             }
+            onRouteCanExpandChanged?(current.allowsExpandedHeight)
+        } else {
+            onCloseDrawer()
+        }
+    }
+
+    @ViewBuilder
+    private func pageView(for route: IOSDrawerRoute) -> some View {
+        switch route {
+        case .main:
+            mainPage
+        case .keymapProfiles:
+            keymapProfilesPage
+        case .keymapOther:
+            keymapOtherPage
+        case .quality:
+            qualityPage
+        case .screen:
+            screenPage
+        case .screenResolution:
+            screenResolutionPage
+        case .screenScale:
+            screenScalePage
+        case .peripherals:
+            peripheralsPage
+        case .security:
+            securityPage
+        case .securityPrivacy:
+            securityPrivacyPage
+        case .tools:
+            toolsPage
+        case .more:
+            morePage
+        case .moreNetwork:
+            networkStatusPage
+        case .moreAutoHide:
+            autoHidePage
+        case .systemActions:
+            systemActionsPage
         }
     }
 
     var body: some View {
-        Group {
-            switch current {
-            case .main:
-                mainPage
-            case .keymapProfiles:
-                keymapProfilesPage
-            case .keymapOther:
-                keymapOtherPage
-            case .quality:
-                qualityPage
-            case .screen:
-                screenPage
-            case .screenResolution:
-                screenResolutionPage
-            case .screenScale:
-                screenScalePage
-            case .peripherals:
-                peripheralsPage
-            case .security:
-                securityPage
-            case .securityPrivacy:
-                securityPrivacyPage
-            case .tools:
-                toolsPage
-            case .more:
-                morePage
-            case .moreNetwork:
-                networkStatusPage
-            case .moreAutoHide:
-                autoHidePage
-            case .systemActions:
-                systemActionsPage
+        ZStack {
+            ForEach(stack, id: \.self) { route in
+                let isTop = (route == current)
+                pageView(for: route)
+                    .opacity(isTop ? 1 : 0)
+                    .allowsHitTesting(isTop)
+                    .accessibilityHidden(!isTop)
+                    .zIndex(isTop ? 1 : 0)
             }
         }
         .background(embeddedInSheet ? Color.clear : RemotePalette.drawerBg.opacity(0.97))
@@ -158,7 +177,11 @@ struct IOSRemoteActionDrawerHost: View {
                 store.autoUnlockEnabled = !pwdDraft.isEmpty
                 store.persist()
             }
-            Button("取消", role: .cancel) {}
+            Button("取消", role: .cancel) {
+                if store.autoUnlockPassword.isEmpty {
+                    store.autoUnlockEnabled = false
+                }
+            }
         } message: {
             Text("密码仅加密保存在本机，绝不会上传至云端。")
         }
@@ -641,6 +664,43 @@ struct IOSRemoteActionDrawerHost: View {
                         Text("硬件解码：\(activeCodec.isEmpty ? "H.264 / HEVC" : activeCodec) 4:2:0")
                             .font(.system(size: 11.5))
                             .foregroundStyle(RemotePalette.textSecondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        let activeDispQ = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex }) ?? bridge.displays.first
+                        let hostNativeW = Int(activeDispQ?.native_width ?? activeDispQ?.width ?? 1920)
+                        let streamW = bridge.telemetry.activeWidth >= 320 ? Int(bridge.telemetry.activeWidth) : Int(activeDispQ?.width ?? 1920)
+                        let isSuperResActive = (streamW >= 2560 && (activeDispQ?.is_virtual ?? false))
+                            || (streamW >= 2560 && streamW > hostNativeW)
+                            || (store.selectedResolution == "2560x1440" || store.selectedResolution == "3840x2160")
+                        let want4k = store.effectiveBitrateKbps >= 40_000
+                        Button {
+                            if isSuperResActive {
+                                let nw = Int(activeDispQ?.native_width ?? 1920)
+                                let nh = Int(activeDispQ?.native_height ?? 1080)
+                                store.applyResolution(spec: "FOLLOW_HOST", width: nw, height: nh, bridge: bridge)
+                                store.showTransientToast("正在恢复主机原生屏")
+                            } else if want4k {
+                                store.applyResolution(spec: "3840x2160", width: 3840, height: 2160, bridge: bridge)
+                                store.showTransientToast("正在启用 4K 虚拟超分屏")
+                            } else {
+                                store.applyResolution(spec: "2560x1440", width: 2560, height: 1440, bridge: bridge)
+                                store.showTransientToast("正在启用 2K 虚拟超分屏")
+                            }
+                        } label: {
+                            Text(isSuperResActive ? "已超分 · 还原" : (want4k ? "超分 4K" : "超分 2K"))
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(isSuperResActive ? Color.white : Color.white.opacity(0.85))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(
+                                    isSuperResActive ? RemotePalette.primaryBlue.opacity(0.85) : Color.white.opacity(0.09),
+                                    in: Capsule()
+                                )
+                                .overlay(
+                                    Capsule().stroke(Color.white.opacity(isSuperResActive ? 0.28 : 0.14), lineWidth: 0.6)
+                                )
+                        }
+                        .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 4)
 
@@ -752,24 +812,34 @@ struct IOSRemoteActionDrawerHost: View {
         let activeDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex }) ?? bridge.displays.first
         let hostNativeW = Int(activeDisp?.native_width ?? activeDisp?.width ?? 1920)
         let hostNativeH = Int(activeDisp?.native_height ?? activeDisp?.height ?? 1080)
-        let curW = Int(activeDisp?.width ?? 1920)
-        let curH = Int(activeDisp?.height ?? 1080)
+        let curW = bridge.telemetry.activeWidth >= 320 ? Int(bridge.telemetry.activeWidth) : Int(activeDisp?.width ?? 1920)
+        let curH = bridge.telemetry.activeHeight >= 240 ? Int(bridge.telemetry.activeHeight) : Int(activeDisp?.height ?? 1080)
         let curSpec = "\(String(curW))x\(String(curH))"
         let nativeSpec = "\(String(hostNativeW))x\(String(hostNativeH))"
         let hostModes: [(String, String, Int, Int)] = {
+            var list: [(String, String, Int, Int)]
             if let modes = activeDisp?.supported_modes, !modes.isEmpty {
-                return modes.compactMap { m in
+                list = modes.compactMap { m in
                     let parts = m.split(separator: "x")
                     guard parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]) else { return nil }
                     return (m, "\(String(w)) × \(String(h))", w, h)
                 }
+            } else {
+                list = [
+                    ("1920x1080", "1920 × 1080", 1920, 1080),
+                    ("1680x1050", "1680 × 1050", 1680, 1050),
+                    ("1600x900", "1600 × 900", 1600, 900),
+                    ("1280x720", "1280 × 720", 1280, 720),
+                ]
             }
-            return [
-                ("1920x1080", "1920 × 1080", 1920, 1080),
-                ("1680x1050", "1680 × 1050", 1680, 1050),
-                ("1600x900", "1600 × 900", 1600, 900),
-                ("1280x720", "1280 × 720", 1280, 720),
-            ]
+            // Seamlessly offer virtual super-resolution tiers when physical display EDID is < 2K/4K
+            if !list.contains(where: { $0.2 == 2560 && $0.3 == 1440 }) {
+                list.insert(("2560x1440", "2560 × 1440 · 2K 超分", 2560, 1440), at: 0)
+            }
+            if !list.contains(where: { $0.2 == 3840 && $0.3 == 2160 }) {
+                list.insert(("3840x2160", "3840 × 2160 · 4K 超分", 3840, 2160), at: 0)
+            }
+            return list
         }()
 
         return VStack(spacing: 0) {
@@ -963,9 +1033,23 @@ struct IOSRemoteActionDrawerHost: View {
                         RemoteSwitchRowView(
                             title: "自动解锁被控端",
                             icon: "lock.open",
-                            subtitle: "密码仅加密保存于本机",
+                            subtitle: "锁屏时经面容 ID / 锁屏密码验证后自动解锁，密码仅存本机",
                             linkTitle: store.autoUnlockPassword.isEmpty ? "设置密码" : "修改密码",
-                            onLinkTap: { pwdDraft = store.autoUnlockPassword; showUnlockPwdAlert = true },
+                            onLinkTap: {
+                                if store.autoUnlockPassword.isEmpty {
+                                    pwdDraft = ""
+                                    showUnlockPwdAlert = true
+                                } else {
+                                    authenticateWithDeviceOwner(reason: "验证身份以修改自动解锁密码") { ok, _ in
+                                        if ok {
+                                            pwdDraft = store.autoUnlockPassword
+                                            showUnlockPwdAlert = true
+                                        } else {
+                                            store.showTransientToast("身份验证未通过")
+                                        }
+                                    }
+                                }
+                            },
                             isOn: $store.autoUnlockEnabled
                         ) { enabled in
                             if enabled && store.autoUnlockPassword.isEmpty {
@@ -973,10 +1057,45 @@ struct IOSRemoteActionDrawerHost: View {
                                 showUnlockPwdAlert = true
                             } else {
                                 store.persist()
-                                if enabled && !store.autoUnlockPassword.isEmpty {
-                                    bridge.sendText(store.autoUnlockPassword)
-                                    bridge.sendKey(vk: 0x0D, pressed: true)
-                                    bridge.sendKey(vk: 0x0D, pressed: false)
+                                if enabled && bridge.isConnected && bridge.hostSessionLocked && !store.viewOnly && !store.autoUnlockPassword.isEmpty {
+                                    authenticateWithDeviceOwner(reason: "验证身份以自动解锁远程电脑") { ok, _ in
+                                        if ok {
+                                            guard bridge.isConnected, !store.viewOnly else { return }
+                                            store.triggerAutoUnlockNow(using: bridge)
+                                            store.showTransientToast("验证通过，正在自动解锁电脑...")
+                                        } else {
+                                            store.showTransientToast("已取消自动解锁")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !store.autoUnlockPassword.isEmpty {
+                            RemoteRowDividerView()
+                            RemoteNavRowView(
+                                title: "立即解锁",
+                                icon: "faceid",
+                                subtitle: bridge.hostSessionLocked ? "检测到被控端已锁屏，验证身份后自动解锁" : "验证面容 ID 或设备密码后发送解锁指令",
+                                valueText: bridge.hostSessionLocked ? "已锁屏" : "可触发",
+                                highlightColor: RemotePalette.primaryBlue
+                            ) {
+                                guard bridge.isConnected else {
+                                    store.showTransientToast("尚未连接被控电脑")
+                                    return
+                                }
+                                guard !store.viewOnly else {
+                                    store.showTransientToast("仅观看模式下无法执行解锁")
+                                    return
+                                }
+                                authenticateWithDeviceOwner(reason: "验证身份以立即解锁远程电脑") { ok, _ in
+                                    if ok {
+                                        guard bridge.isConnected, !store.viewOnly else { return }
+                                        store.triggerAutoUnlockNow(using: bridge)
+                                        store.showTransientToast("验证通过，正在自动解锁电脑...")
+                                    } else {
+                                        store.showTransientToast("已取消自动解锁")
+                                    }
                                 }
                             }
                         }

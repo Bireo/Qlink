@@ -221,6 +221,11 @@ export interface ProxyTestReport {
   detail: string;
 }
 
+export interface DeviceUnlockConfig {
+  enabled: boolean;
+  has_password: boolean;
+}
+
 export function formatShortId(raw: string): string {
   const digits = (raw || "").replace(/\D/g, "");
   if (digits.length === 9) {
@@ -1149,6 +1154,14 @@ export const native = {
       "load_auth_session"
     ),
   clearAuthSession: () => auditedInvoke<void>("clear_auth_session"),
+  getDeviceUnlockConfig: (deviceId: string) =>
+    auditedInvoke<DeviceUnlockConfig>("get_device_unlock_config", { deviceId }),
+  setDeviceUnlockConfig: (deviceId: string, enabled: boolean, password?: string | null) =>
+    auditedInvoke<void>("set_device_unlock_config", {
+      deviceId,
+      enabled,
+      password: password === undefined ? null : password,
+    }),
   setPreventSleep: (enabled: boolean) => auditedInvoke<boolean>("set_prevent_sleep", { enabled }),
   setCloseAction: (action: "quit" | "minimize") => auditedInvoke<void>("set_close_action", { action }),
   hideToTray: async () => {

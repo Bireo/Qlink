@@ -755,7 +755,10 @@ struct RemoteCursorArrowView: View {
                         p.move(to: CGPoint(x: 5.5, y: 1.0)); p.addLine(to: CGPoint(x: 5.5, y: 14.5))
                         p.move(to: CGPoint(x: 2.5, y: 14.5)); p.addLine(to: CGPoint(x: 8.5, y: 14.5))
                     }
-                    .stroke(Color.white.opacity(0.92), style: StrokeStyle(lineWidth: 2.6, lineCap: .round))
+                    .stroke(
+                        isDragging ? Color(red: 0.08, green: 0.52, blue: 1.0) : Color.white.opacity(0.92),
+                        style: StrokeStyle(lineWidth: isDragging ? 2.9 : 2.6, lineCap: .round)
+                    )
                     Path { p in
                         p.move(to: CGPoint(x: 2.5, y: 1.0)); p.addLine(to: CGPoint(x: 8.5, y: 1.0))
                         p.move(to: CGPoint(x: 5.5, y: 1.0)); p.addLine(to: CGPoint(x: 5.5, y: 14.5))
@@ -834,7 +837,12 @@ struct RemoteCursorArrowView: View {
                 HStack(alignment: .top, spacing: 1) {
                     arrowPath
                         .fill(Color.white)
-                        .overlay(arrowPath.stroke(Color.black.opacity(0.9), lineWidth: 0.9))
+                        .overlay(
+                            arrowPath.stroke(
+                                isDragging ? Color(red: 0.08, green: 0.52, blue: 1.0) : Color.black.opacity(0.9),
+                                lineWidth: isDragging ? 1.35 : 0.9
+                            )
+                        )
                         .frame(width: 11, height: 16.5, alignment: .topLeading)
                     ZStack {
                         Circle().stroke(Color.white.opacity(0.28), lineWidth: 1.5)
@@ -874,13 +882,24 @@ struct RemoteCursorArrowView: View {
                     .overlay(
                         arrowPath.stroke(
                             isDragging ? Color(red: 0.08, green: 0.52, blue: 1.0) : Color.black.opacity(0.9),
-                            lineWidth: isDragging ? 1.1 : 0.9
+                            lineWidth: isDragging ? 1.4 : 0.9
                         )
                     )
                     .frame(width: 11.5, height: 16.5, alignment: .topLeading)
             }
         }
-        .shadow(color: .black.opacity(0.32), radius: 1.0, x: 0.25, y: 0.5)
+        .shadow(
+            color: isDragging ? Color(red: 0.10, green: 0.54, blue: 1.0).opacity(0.82) : .black.opacity(0.32),
+            radius: isDragging ? 2.2 : 1.0,
+            x: isDragging ? 0 : 0.25,
+            y: isDragging ? 0 : 0.5
+        )
+        .shadow(
+            color: isDragging ? Color(red: 0.14, green: 0.58, blue: 1.0).opacity(0.42) : .clear,
+            radius: isDragging ? 4.5 : 0,
+            x: 0,
+            y: 0
+        )
         .allowsHitTesting(false)
     }
 }
@@ -917,55 +936,171 @@ struct DeviceCardSkeletonView: View {
     }
 }
 
-/// Native UIKit `UIScreenEdgePanGestureRecognizer` (.left edge) driver.
-/// Never fights inner ScrollViews and NEVER gets stuck halfway on cancellation.
+/// Dedicated pan recognizer subclass so multiple edge-swipe hosts never block each other.
+private final class EdgeSwipePanGestureRecognizer: UIPanGestureRecognizer {}
+
+/// Non-blocking UIView anchor that attaches a window-level left-edge pan recognizer.
+/// Because `isUserInteractionEnabled = false`, it NEVER blocks taps on leading buttons (e.g. Back),
+/// and because `shouldReceive(touch)` captures the true initial touch-down X before pan hysteresis,
+/// left-to-right swipes succeed reliably even over ScrollViews / Lists.
+private final class EdgeSwipeAnchorView: UIView {
+    var onWindowChanged: ((UIWindow?) -> Void)?
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            onWindowChanged?(nil)
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        onWindowChanged?(window)
+    }
+}
+
 private struct ScreenEdgePanStrip: UIViewRepresentable {
     var enabled: Bool
     let onChanged: (CGFloat) -> Void
     let onEnded: (CGFloat, CGFloat) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onChanged: onChanged, onEnded: onEnded)
+        Coordinator(enabled: enabled, onChanged: onChanged, onEnded: onEnded)
     }
 
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView(frame: .zero)
+    func makeUIView(context: Context) -> EdgeSwipeAnchorView {
+        let view = EdgeSwipeAnchorView(frame: .zero)
         view.backgroundColor = .clear
-        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
-        pan.maximumNumberOfTouches = 1
-        pan.cancelsTouchesInView = true
-        pan.delegate = context.coordinator
-        view.addGestureRecognizer(pan)
-        context.coordinator.pan = pan
+        view.isUserInteractionEnabled = false
+        let coordinator = context.coordinator
+        coordinator.anchorView = view
+        view.onWindowChanged = { [weak coordinator] win in
+            coordinator?.attach(to: win)
+        }
         return view
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {
-        context.coordinator.onChanged = onChanged
-        context.coordinator.onEnded = onEnded
-        context.coordinator.pan?.isEnabled = enabled
+    func updateUIView(_ uiView: EdgeSwipeAnchorView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.anchorView = uiView
+        coordinator.enabled = enabled
+        coordinator.onChanged = onChanged
+        coordinator.onEnded = onEnded
+        coordinator.pan?.isEnabled = enabled
+        if uiView.window != nil && coordinator.attachedWindow !== uiView.window {
+            coordinator.attach(to: uiView.window)
+        }
+    }
+
+    static func dismantleUIView(_ uiView: EdgeSwipeAnchorView, coordinator: Coordinator) {
+        uiView.onWindowChanged = nil
+        coordinator.detach()
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var enabled: Bool
         var onChanged: (CGFloat) -> Void
         var onEnded: (CGFloat, CGFloat) -> Void
-        weak var pan: UIPanGestureRecognizer?
+        weak var anchorView: EdgeSwipeAnchorView?
+        weak var attachedWindow: UIWindow?
+        var pan: EdgeSwipePanGestureRecognizer?
 
-        init(onChanged: @escaping (CGFloat) -> Void, onEnded: @escaping (CGFloat, CGFloat) -> Void) {
+        private static let edgeHitWidth: CGFloat = 44
+
+        init(enabled: Bool, onChanged: @escaping (CGFloat) -> Void, onEnded: @escaping (CGFloat, CGFloat) -> Void) {
+            self.enabled = enabled
             self.onChanged = onChanged
             self.onEnded = onEnded
         }
 
+        deinit {
+            detach()
+        }
+
+        func attach(to window: UIWindow?) {
+            if attachedWindow === window { return }
+            detach()
+            guard let window else { return }
+            let recognizer = EdgeSwipePanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            recognizer.maximumNumberOfTouches = 1
+            recognizer.cancelsTouchesInView = true
+            recognizer.delaysTouchesBegan = false
+            recognizer.isEnabled = enabled
+            recognizer.delegate = self
+            window.addGestureRecognizer(recognizer)
+            self.pan = recognizer
+            self.attachedWindow = window
+        }
+
+        func detach() {
+            if let recognizer = pan {
+                recognizer.view?.removeGestureRecognizer(recognizer)
+                recognizer.delegate = nil
+            }
+            pan = nil
+            attachedWindow = nil
+        }
+
+        private func isPointInLeadingEdge(_ pt: CGPoint, bounds: CGRect) -> Bool {
+            guard bounds.width > 0, bounds.height > 0 else { return false }
+            return pt.y >= 0 && pt.y <= bounds.height && pt.x >= -8 && pt.x <= Self.edgeHitWidth
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard enabled,
+                  let anchor = anchorView,
+                  anchor.window != nil,
+                  !anchor.isHidden,
+                  anchor.alpha > 0.01 else { return false }
+            if touch.view is UISlider { return false }
+            let pt = touch.location(in: anchor)
+            return isPointInLeadingEdge(pt, bounds: anchor.bounds)
+        }
+
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
-                  let root = pan.view?.window ?? pan.view else { return true }
+            guard enabled,
+                  let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  let anchor = anchorView,
+                  let root = anchor.window else { return false }
+            let cur = pan.location(in: anchor)
+            let trAnchor = pan.translation(in: anchor)
+            let start = CGPoint(x: cur.x - trAnchor.x, y: cur.y - trAnchor.y)
+            guard isPointInLeadingEdge(start, bounds: anchor.bounds) else { return false }
             let v = pan.velocity(in: root)
-            return v.x > 0 && abs(v.x) >= abs(v.y) * 1.15
+            let tr = pan.translation(in: root)
+            let rightwardByVelocity = v.x > 25 && v.x > abs(v.y) * 1.05
+            let rightwardByTranslation = tr.x > 5 && tr.x > abs(tr.y) * 1.05
+            return rightwardByVelocity || rightwardByTranslation
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            return false
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            guard enabled,
+                  let anchor = anchorView,
+                  anchor.window != nil,
+                  !(otherGestureRecognizer is EdgeSwipePanGestureRecognizer) else { return false }
+            let loc = gestureRecognizer.location(in: anchor)
+            guard isPointInLeadingEdge(loc, bounds: anchor.bounds) else { return false }
+            if otherGestureRecognizer is UIPanGestureRecognizer {
+                return true
+            }
+            let typeName = String(describing: type(of: otherGestureRecognizer))
+            return typeName.contains("Pan") || typeName.contains("Drag") || typeName.contains("Scroll")
         }
 
         @objc func handlePan(_ gr: UIPanGestureRecognizer) {
-            guard let root = gr.view?.window ?? gr.view else { return }
-            let dx = max(0, gr.translation(in: root).x)
+            guard let root = gr.view else { return }
+            let t = gr.translation(in: root)
+            let dx = max(0, t.x)
             let vx = gr.velocity(in: root).x
             switch gr.state {
             case .began, .changed:
@@ -981,9 +1116,10 @@ private struct ScreenEdgePanStrip: UIViewRepresentable {
     }
 }
 
-/// Interactive iOS left-edge swipe-right-to-go-back modifier.
-/// Uses a dedicated 24pt UIKit pan strip on the leading edge so ScrollViews NEVER cancel it
-/// and it can NEVER get stuck halfway. Strictly NEVER attach to `IOSRemoteWorkspaceShell`.
+/// Interactive iOS left-edge swipe-right-to-go-back modifier (no haptic feedback).
+/// Uses a non-blocking window-level pan recognizer anchored to the view's leading 44pt edge
+/// so ScrollViews NEVER cancel it, buttons stay tappable, and it can NEVER get stuck halfway.
+/// Strictly NEVER attach to `IOSRemoteWorkspaceShell`.
 struct EdgeSwipeBackModifier: ViewModifier {
     var enabled: Bool = true
     var onProgress: ((CGFloat) -> Void)? = nil
@@ -991,59 +1127,11 @@ struct EdgeSwipeBackModifier: ViewModifier {
 
     @State private var dragOffset: CGFloat = 0
     @State private var isDragging = false
-    @State private var didHaptic = false
+    @State private var isPopping = false
 
     func body(content: Content) -> some View {
         let screenW = max(320, UIScreen.main.bounds.width)
         content
-            .overlay(alignment: .leading) {
-                if enabled {
-                    ScreenEdgePanStrip(
-                        enabled: enabled,
-                        onChanged: { dx in
-                            isDragging = true
-                            dragOffset = dx
-                            let prog = min(1, max(0, dx / screenW))
-                            onProgress?(prog)
-                            if dx >= 96 && !didHaptic {
-                                didHaptic = true
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            } else if dx < 76 && didHaptic {
-                                didHaptic = false
-                            }
-                        },
-                        onEnded: { dx, vx in
-                            let shouldPop = dx >= screenW * 0.28 || (dx >= 40 && vx >= 520)
-                            isDragging = false
-                            didHaptic = false
-                            if shouldPop {
-                                withAnimation(.interactiveSpring(response: 0.24, dampingFraction: 0.94)) {
-                                    dragOffset = screenW
-                                    onProgress?(1.0)
-                                }
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.19) {
-                                    // Keep `dragOffset == screenW` while removing the overlay in a
-                                    // non-animated transaction so SwiftUI never snaps it back to x=0
-                                    // or plays a conflicting vertical/secondary dismissal transition.
-                                    var tx = Transaction()
-                                    tx.disablesAnimations = true
-                                    withTransaction(tx) {
-                                        onProgress?(0)
-                                        onBack()
-                                    }
-                                }
-                            } else {
-                                withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
-                                    dragOffset = 0
-                                    onProgress?(0)
-                                }
-                            }
-                        }
-                    )
-                    .frame(width: 24)
-                    .frame(maxHeight: .infinity)
-                }
-            }
             .offset(x: dragOffset)
             .transaction { tx in
                 if isDragging { tx.animation = nil }
@@ -1054,9 +1142,58 @@ struct EdgeSwipeBackModifier: ViewModifier {
                 x: -6,
                 y: 0
             )
+            .background {
+                ScreenEdgePanStrip(
+                    enabled: enabled && !isPopping,
+                    onChanged: { dx in
+                        guard !isPopping else { return }
+                        isDragging = true
+                        dragOffset = dx
+                        let prog = min(1, max(0, dx / screenW))
+                        onProgress?(prog)
+                    },
+                    onEnded: { dx, vx in
+                        guard !isPopping else { return }
+                        let shouldPop = dx >= screenW * 0.22 || (dx >= 24 && vx >= 320)
+                        isDragging = false
+                        if shouldPop {
+                            isPopping = true
+                            withAnimation(.interactiveSpring(response: 0.22, dampingFraction: 0.94)) {
+                                dragOffset = screenW
+                                onProgress?(1.0)
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                                // Reset offset inside the same non-animated transaction so both
+                                // removed overlays and persistent views (e.g. action drawer) stay aligned.
+                                var tx = Transaction()
+                                tx.disablesAnimations = true
+                                withTransaction(tx) {
+                                    onProgress?(0)
+                                    onBack()
+                                    dragOffset = 0
+                                    isPopping = false
+                                }
+                            }
+                        } else {
+                            withAnimation(.interactiveSpring(response: 0.26, dampingFraction: 0.88)) {
+                                dragOffset = 0
+                                onProgress?(0)
+                            }
+                        }
+                    }
+                )
+            }
+            .onChange(of: enabled) { isEnabled in
+                if !isEnabled {
+                    dragOffset = 0
+                    isDragging = false
+                    isPopping = false
+                }
+            }
             .onDisappear {
                 dragOffset = 0
                 isDragging = false
+                isPopping = false
                 onProgress?(0)
             }
     }

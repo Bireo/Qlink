@@ -11,7 +11,8 @@ use std::sync::Once;
 use windows::core::{Interface, GUID, VARIANT};
 use windows::Win32::Foundation::{E_NOTIMPL, RECT};
 use windows::Win32::Graphics::Direct3D::{
-    D3D11_SRV_DIMENSION_TEXTURE2D, D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0,
+    D3D11_SRV_DIMENSION_TEXTURE2D, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN,
+    D3D_FEATURE_LEVEL_11_0,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
@@ -35,7 +36,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_RATIONAL,
     DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6, DXGI_ADAPTER_FLAG_SOFTWARE,
+    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 
@@ -674,11 +678,11 @@ impl MfH264Encoder {
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, 0);
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_MPV_GOP_SIZE, gop_size);
         let qvs = if bitrate_bps >= 34_000_000 {
-            70
+            45
         } else if bitrate_bps >= 20_000_000 {
-            58
-        } else {
             42
+        } else {
+            38
         };
         let quality_level = if bitrate_bps >= 50_000_000 {
             95
@@ -689,9 +693,10 @@ impl MfH264Encoder {
         } else {
             78
         };
-        // High-bitrate tiers (>=20M) use PeakConstrainedVBR (2) + high AVEncCommonQuality so AMD/Intel
-        // MFTs spend full bitrate budget on crisp text/detail instead of stalling at conservative QP ~10 Mbps!
-        let rc_mode = if bitrate_bps >= 20_000_000 { 2 } else { 0 };
+        // Windows SDK `codecapi.h`: 0=CBR, 1=PeakConstrainedVBR, 2=UnconstrainedVBR, 3=Quality, 4=LowDelayVBR.
+        // High-bitrate tiers (>=20M) MUST use PeakConstrainedVBR (1), NOT 2 (UnconstrainedVBR),
+        // so AMD/Intel MFTs honor MaxBitrate/VBV and deliver full sharpness instead of starving!
+        let rc_mode = if bitrate_bps >= 20_000_000 { 1 } else { 0 };
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, rc_mode);
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, qvs);
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY, quality_level);
@@ -1176,13 +1181,107 @@ impl SharedD3d11Device {
     }
 }
 
+/// Hardware GPU vendor identified via DXGI PCI VendorId (`0x10DE` / `0x1002` / `0x8086`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuVendor {
+    Nvidia,
+    Amd,
+    Intel,
+    Other,
+}
+
+impl GpuVendor {
+    pub fn from_vendor_id(vendor_id: u32) -> Self {
+        match vendor_id {
+            0x10DE => Self::Nvidia,
+            0x1002 | 0x1022 => Self::Amd,
+            0x8086 => Self::Intel,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nvidia => "NVIDIA",
+            Self::Amd => "AMD",
+            Self::Intel => "Intel",
+            Self::Other => "GPU",
+        }
+    }
+}
+
+/// Inspects the DXGI adapter backing `dev` and returns `(GpuVendor, adapter_description)`.
+pub fn detect_d3d11_gpu_vendor(dev: &ID3D11Device) -> (GpuVendor, String) {
+    unsafe {
+        let Ok(dxgi_dev) = dev.cast::<IDXGIDevice>() else {
+            return (GpuVendor::Other, "Unknown GPU".to_string());
+        };
+        let Ok(adapter) = dxgi_dev.GetAdapter() else {
+            return (GpuVendor::Other, "Unknown GPU".to_string());
+        };
+        let Ok(desc) = adapter.GetDesc() else {
+            return (GpuVendor::Other, "Unknown GPU".to_string());
+        };
+        let end = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end]);
+        (GpuVendor::from_vendor_id(desc.VendorId), name)
+    }
+}
+
 /// Creates a hardware D3D11 device with `VIDEO_SUPPORT | BGRA_SUPPORT` and
-/// `ID3D11Multithread::SetMultithreadProtected(TRUE)` so DXVA decode and Direct2D 1.1
-/// rendering share VRAM textures with zero CPU readback.
+/// `ID3D11Multithread::SetMultithreadProtected(TRUE)`, strictly prioritizing the highest-performance
+/// discrete GPU (`DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE`) on Optimus / hybrid-GPU laptops so DXVA
+/// 4:4:4 decode and client-side super-resolution run on the dGPU instead of the iGPU.
 pub fn create_shared_video_d3d11_device() -> Result<SharedD3d11Device> {
     unsafe {
         let levels = [D3D_FEATURE_LEVEL_11_0];
         let flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        if let Ok(factory6) = CreateDXGIFactory1::<IDXGIFactory6>() {
+            for idx in 0..8u32 {
+                let Ok(adapter) = factory6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                    idx,
+                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                ) else {
+                    break;
+                };
+                let Ok(desc) = adapter.GetDesc1() else {
+                    continue;
+                };
+                if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                    continue;
+                }
+                let mut dev = None;
+                let mut ctx = None;
+                if D3D11CreateDevice(
+                    &adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    None,
+                    flags,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev),
+                    None,
+                    Some(&mut ctx),
+                )
+                .is_ok()
+                {
+                    if let Some(d) = dev {
+                        let (vendor, name) = detect_d3d11_gpu_vendor(&d);
+                        tracing::info!(
+                            vendor = vendor.label(),
+                            adapter = %name,
+                            vram_mb = desc.DedicatedVideoMemory / (1024 * 1024),
+                            "Selected high-performance GPU (dGPU-first) for shared D3D11 video/render device"
+                        );
+                        return Ok(SharedD3d11Device::from_device(d));
+                    }
+                }
+            }
+        }
         let mut dev = None;
         let mut ctx = None;
         D3D11CreateDevice(
@@ -1452,13 +1551,13 @@ impl GpuNv12ToBgra {
         let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: DXGI_RATIONAL {
-                Numerator: 60,
+                Numerator: 240,
                 Denominator: 1,
             },
             InputWidth: src_w,
             InputHeight: src_h,
             OutputFrameRate: DXGI_RATIONAL {
-                Numerator: 60,
+                Numerator: 240,
                 Denominator: 1,
             },
             OutputWidth: dst_w,
@@ -1839,7 +1938,7 @@ impl MfH264Decoder {
         in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         if codec != VideoCodecKind::H264 {
             in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(1920, 1080))?;
-            in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(60, 1))?;
+            in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(240, 1))?;
         }
         mft.SetInputType(0, &in_type, 0)?;
 

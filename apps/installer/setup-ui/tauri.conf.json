@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Qlink Setup",
-  "version": "2.1.9",
+  "version": "2.2.0",
   "identifier": "io.qlink.setup",
   "build": {
     "frontendDist": "../ui"
@@ -12,12 +12,12 @@
       {
         "label": "main",
         "title": "Qlink",
-        "width": 396,
-        "height": 212,
-        "minWidth": 396,
-        "minHeight": 212,
-        "maxWidth": 396,
-        "maxHeight": 360,
+        "width": 376,
+        "height": 192,
+        "minWidth": 376,
+        "minHeight": 192,
+        "maxWidth": 376,
+        "maxHeight": 340,
         "center": true,
         "resizable": false,
         "maximizable": false,

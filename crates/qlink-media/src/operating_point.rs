@@ -194,20 +194,20 @@ impl OperatingPointSelector {
 
     pub fn qp_bounds_for(codec: VideoCodec, bitrate_kbps: u32, _intent: QualityIntentMode) -> (u32, u32) {
         let is_hevc_or_av1 = matches!(codec, VideoCodec::H265 | VideoCodec::Av1);
-        // Six-tier crisp QP ladder: strictly differentiates Smooth -> HD -> UHD -> Original -> 4K
-        // at 1:1 native host resolution so higher tiers deliver unmistakable near-lossless text & motion clarity.
+        // Unlocked crisp QP ladder: strictly decreasing `minQP` and tight `maxQP` ceilings so NVENC
+        // VBR actively spends the user's selected bitrate budget across Smooth/HD/UHD/Original/4K!
         if bitrate_kbps >= 50_000 {
-            (1, 12)
+            (1, 10)
         } else if bitrate_kbps >= 34_000 {
-            (4, 16)
+            (2, 13)
         } else if bitrate_kbps >= 20_000 {
-            (8, 22)
+            (3, 16)
         } else if bitrate_kbps >= 11_000 {
-            (12, 28)
+            (5, 20)
         } else if bitrate_kbps >= 5_000 {
-            (16, 34)
+            (8, 26)
         } else {
-            (18, if is_hevc_or_av1 { 32 } else { 34 })
+            (10, if is_hevc_or_av1 { 30 } else { 32 })
         }
     }
 

@@ -157,25 +157,25 @@ fn compute_backlog_limit(
 ) -> usize {
     let base = if route == RouteKind::LanDirect {
         (512 * 1024)
-            .max((kbps as usize).saturating_mul(32) / 8)
-            .min(1536 * 1024)
+            .max((kbps as usize).saturating_mul(40) / 8)
+            .min(2048 * 1024)
     } else {
-        // Smooth ~32 ms wire-rate P-frame backlog budget (floor 112 KiB on P2P, up to 640 KiB for
-        // PC-to-PC 4K/Original 35-55M so large P-frames + RS-FEC never trip false backlog drops).
-        let dynamic_32ms = ((kbps as usize).saturating_mul(32) / 8).clamp(112 * 1024, 768 * 1024);
+        // Smooth ~32-40 ms wire-rate P-frame backlog budget (floor 112 KiB on P2P, up to 1280 KiB for
+        // PC-to-PC 4K/Original 40-60M so large P-frames + RS-FEC never trip false backlog drops).
+        let dynamic_32ms = ((kbps as usize).saturating_mul(32) / 8).clamp(112 * 1024, 1280 * 1024);
         match route {
-            RouteKind::RelayBackup => dynamic_32ms.clamp(64 * 1024, 144 * 1024),
-            _ if hotspot_link => dynamic_32ms.min(448 * 1024),
+            RouteKind::RelayBackup => dynamic_32ms.clamp(64 * 1024, 192 * 1024),
+            _ if hotspot_link => dynamic_32ms.min(512 * 1024),
             _ => dynamic_32ms,
         }
     };
     let fps_clamped = fps.clamp(15, 240) as u64;
     let grace = Duration::from_millis(((2000 / fps_clamped).clamp(20, 65)) as u64);
     let max_cap = match route {
-        RouteKind::RelayBackup => 224 * 1024,
-        RouteKind::LanDirect => 1536 * 1024,
-        _ if hotspot_link => 640 * 1024,
-        _ => 1024 * 1024,
+        RouteKind::RelayBackup => 256 * 1024,
+        RouteKind::LanDirect => 2560 * 1024,
+        _ if hotspot_link => 768 * 1024,
+        _ => 1536 * 1024,
     };
     if let Some((idr_at, idr_bytes)) = last_idr {
         if now.saturating_duration_since(idr_at) <= grace {
@@ -187,10 +187,10 @@ fn compute_backlog_limit(
 
 fn compute_keyframe_backlog_limit(route: RouteKind, hotspot_link: bool, limit: usize) -> usize {
     match route {
-        RouteKind::LanDirect => limit.max(2048 * 1024),
+        RouteKind::LanDirect => limit.max(3072 * 1024),
         RouteKind::RelayBackup => limit.saturating_mul(2).clamp(192 * 1024, 384 * 1024),
         _ if hotspot_link => limit.saturating_mul(3).clamp(384 * 1024, 960 * 1024),
-        _ => limit.saturating_mul(4).clamp(448 * 1024, 1280 * 1024),
+        _ => limit.saturating_mul(4).clamp(448 * 1024, 2048 * 1024),
     }
 }
 
@@ -199,6 +199,9 @@ pub struct HostAudioSender {
     conn: quinn::Connection,
     stream_tx: Arc<Mutex<Option<mpsc::Sender<bytes::Bytes>>>>,
     bgp_assist: Option<BgpAssistChannel>,
+    live_route: Arc<std::sync::atomic::AtomicU8>,
+    hotspot_link: bool,
+    fec_ratio: Arc<Mutex<f32>>,
 }
 
 impl HostAudioSender {
@@ -209,6 +212,16 @@ impl HostAudioSender {
         timestamp_48k: u32,
         payload: &[u8],
     ) -> Result<()> {
+        // Adaptive N+1 ADPCM XOR-FEC gating: zero extra overhead on clean wired LAN
+        // (`LanDirect && !hotspot_link && fec == 0.0`), always enabled on phone hotspots,
+        // lossy Wi-Fi LAN, IPv6 Direct, IPv4 P2P, 5G, and Relay!
+        if kind == qlink_proto::media::MEDIA_AUDIO_ADPCM_FEC {
+            let route = route_from_u8(self.live_route.load(AtomicOrdering::Acquire));
+            let active_fec = self.fec_ratio.lock().map(|f| *f).unwrap_or(0.0);
+            if route == RouteKind::LanDirect && !self.hotspot_link && active_fec < 0.01 {
+                return Ok(());
+            }
+        }
         let hdr = qlink_proto::media::AudioPacketHeader {
             kind,
             seq,
@@ -347,8 +360,10 @@ impl HostVideoSender {
             );
             return Ok(0);
         }
+        let rtt_ms = self.conn.rtt().as_secs_f64() * 1000.0;
         let base_ratio = *self.fec_ratio.lock().unwrap_or_else(|e| e.into_inner());
         let wire_hint_kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
+        let wan_cellular_link = route != RouteKind::LanDirect && rtt_ms >= 25.0;
         let ratio = if meta.keyframe {
             if route == RouteKind::LanDirect && base_ratio < 0.01 {
                 // Clean LAN: lightweight 8% IDR FEC cuts keyframe encode & transmit time by ~3-5ms
@@ -356,9 +371,16 @@ impl HostVideoSender {
             } else if wire_hint_kbps <= 3_000 {
                 // Low-bitrate weak-net guard: cap keyframe FEC at 12% so recovery IDRs don't bloat queues
                 base_ratio.clamp(0.08, 0.12)
+            } else if wan_cellular_link {
+                // 5G/WAN IPv6/P2P: 22% IDR FEC absorbs 2-4% cellular jitter loss without triggering 450ms IDR freezes
+                base_ratio.max(0.22)
             } else {
                 base_ratio.max(0.16)
             }
+        } else if wan_cellular_link && wire_hint_kbps >= 6_000 {
+            // Keep >=14% P-frame FEC floor on high-RTT 5G/WAN links so 2-3% wireless drops recover
+            // in-place via RS-FEC instead of breaking the decode chain and causing 400-650ms FPS stalls!
+            base_ratio.max(0.14)
         } else {
             base_ratio
         };
@@ -377,7 +399,6 @@ impl HostVideoSender {
         let count = shards.len();
         let wire_bytes: usize = shards.iter().map(|s| s.len()).sum();
 
-        let rtt_ms = self.conn.rtt().as_secs_f64() * 1000.0;
         let elapsed_ms = self.session_started.elapsed().as_millis() as u64;
         // On non-LAN P2P links, always route the first 2.5s through MicroPacer with a smooth
         // ramp-up cap (3.5 Mbps -> target bitrate) so initial IDR + FEC frames never flood
@@ -389,16 +410,20 @@ impl HostVideoSender {
         //   frames & IDRs always pass through MicroPacer (1.2-3.5ms) so Wi-Fi AP & mobile UDP
         //   buffers never overflow into tail-shard drops!
         // - Non-relay P2P tiny P-frames (<= 6 shards, ~7 KiB) bypass sleep when RTT < 40ms.
+        let lan_burst_cap = if self.hotspot_link {
+            qlink_media::pacer::HOTSPOT_DIRECT_BURST_SHARDS
+        } else {
+            qlink_media::pacer::LAN_DIRECT_BURST_SHARDS
+        };
         let low_rtt_direct = self.pacer.is_queue_empty()
-            && ((route == RouteKind::LanDirect
-                && count <= qlink_media::pacer::LAN_DIRECT_BURST_SHARDS)
+            && ((route == RouteKind::LanDirect && count <= lan_burst_cap)
                 || (!is_relay
                     && !startup_pacing
                     && !meta.keyframe
                     && !self.hotspot_link
-                    && count <= 8
+                    && count <= 4
                     && rtt_ms > 0.0
-                    && rtt_ms < 35.0));
+                    && rtt_ms < 25.0));
         let raw_wire_kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
         let wire_kbps = if startup_pacing {
             let progress = (elapsed_ms as f32 / 800.0).clamp(0.0, 1.0);
@@ -433,7 +458,7 @@ impl HostVideoSender {
             let route_headroom = if route == RouteKind::LanDirect { 1.15 } else { 1.05 };
             let paced_wire_kbps = ((f64::from(wire_kbps) * fec_mult * route_headroom).round() as u32)
                 .clamp(wire_kbps, 150_000);
-            if self.pacer.enqueue_frame_routed_checked(
+            if self.pacer.enqueue_frame_routed_checked_with_hotspot(
                 meta.frame_id,
                 meta.keyframe,
                 shards,
@@ -441,6 +466,8 @@ impl HostVideoSender {
                 rtt_ms,
                 route == RouteKind::LanDirect,
                 is_relay,
+                self.hotspot_link,
+                self.pacing_fps.load(AtomicOrdering::Relaxed),
             ) == qlink_media::pacer::EnqueueOutcome::DroppedOverflow
             {
                 return Ok(0);
@@ -642,6 +669,9 @@ impl HostPeer {
             conn: self.conn.clone(),
             stream_tx: self.audio_stream_tx.clone(),
             bgp_assist: self.bgp_assist.clone(),
+            live_route: self.live_route.clone(),
+            hotspot_link: self.path.hotspot_link,
+            fec_ratio: self.fec_ratio.clone(),
         }
     }
 
@@ -1603,38 +1633,58 @@ async fn accept_peer_session(
     })));
     let max_shard_payload = Arc::new(AtomicUsize::new(MAX_SHARD_PAYLOAD));
 
-    // Phase 2.3: On direct LAN & P2P/IPv6 links whose QUIC endpoint supports >1200B datagrams,
-    // asynchronously run DF-flag PMTU probe (LAN up to 1410B, WAN/IPv6 capped safely at 1340B
-    // to cut 1440p shard count by ~18% without risking IPv6 1280B/PPPoE fragmentation).
-    if won.route != RouteKind::RelayBackup
-        && actual_remote != RELAY_VIRTUAL_PEER_V4
-        && conn.max_datagram_size().unwrap_or(0) >= 1200
-    {
+    // Phase 2.3 + P0-2: On direct LAN & P2P/IPv6 links, unlock shard ceiling so as soon as Quinn's
+    // controlled DPLPMTUD raises `conn.max_datagram_size()` (`1352` IPv6/hotspot, `1452` IPv4 LAN),
+    // `send_video_frame` automatically scales `effective_mtu = target_mtu.min(quic_cap)` up by ~20%
+    // while `probe_lan_pmtu` verifies DF-PMTU without dead-code gating on initial 1200B MTU!
+    // Distinguish wired USB PD / Ethernet (`LanDirect && rtt < 4ms`) from wireless phone hotspots (`8-34ms`).
+    let mut won = won;
+    if won.route == RouteKind::LanDirect && won.hotspot_link {
+        let probe_rtt = if won.rtt_ms > 0.0 {
+            won.rtt_ms
+        } else {
+            conn.rtt().as_secs_f64() * 1000.0
+        };
+        if probe_rtt > 0.0 && probe_rtt < 4.0 {
+            won.hotspot_link = false;
+            tracing::info!(
+                rtt_ms = probe_rtt,
+                peer = %actual_remote,
+                "Wired USB/Ethernet LAN detected (<4ms RTT); exempted from wireless hotspot throttling"
+            );
+        }
+    }
+    if won.route != RouteKind::RelayBackup && actual_remote != RELAY_VIRTUAL_PEER_V4 {
+        let is_lan_probe = won.route == RouteKind::LanDirect;
+        let route_payload_cap = if is_lan_probe && actual_remote.is_ipv4() && !won.hotspot_link {
+            1360usize
+        } else if is_lan_probe && actual_remote.is_ipv4() {
+            1280usize
+        } else {
+            1260usize
+        };
+        // Raise target_mtu ceiling immediately; `send_video_frame` always clamps to live `quic_cap`!
+        max_shard_payload.store(route_payload_cap, AtomicOrdering::Relaxed);
         let mtu_slot = max_shard_payload.clone();
         let peer_ip_port = actual_remote;
-        let is_lan_probe = won.route == RouteKind::LanDirect;
-        let max_dgram_payload = conn
-            .max_datagram_size()
-            .unwrap_or(1150)
-            .saturating_sub(28)
-            .max(MAX_SHARD_PAYLOAD);
         tokio::spawn(async move {
-            let timeout = if is_lan_probe { Duration::from_millis(120) } else { Duration::from_millis(250) };
+            let timeout = if is_lan_probe {
+                Duration::from_millis(120)
+            } else {
+                Duration::from_millis(250)
+            };
             let res = qlink_net::pmtu::probe_lan_pmtu(peer_ip_port, timeout).await;
             if res.df_verified {
-                let safe_payload = if is_lan_probe {
-                    res.max_shard_payload.min(1320).min(max_dgram_payload)
-                } else {
-                    res.max_shard_payload.min(1180).min(max_dgram_payload)
-                };
-                if safe_payload > MAX_SHARD_PAYLOAD {
-                    mtu_slot.store(safe_payload, AtomicOrdering::Relaxed);
-                    tracing::info!(
-                        is_lan = is_lan_probe,
-                        payload = safe_payload,
-                        "DF-PMTU verified; upgraded video shard payload"
-                    );
-                }
+                let safe_payload = res
+                    .max_shard_payload
+                    .min(route_payload_cap)
+                    .max(MAX_SHARD_PAYLOAD);
+                mtu_slot.store(safe_payload, AtomicOrdering::Relaxed);
+                tracing::info!(
+                    is_lan = is_lan_probe,
+                    payload = safe_payload,
+                    "DF-PMTU verified; locked video shard payload ceiling"
+                );
             }
         });
     }
@@ -1989,11 +2039,11 @@ async fn accept_peer_session(
                 });
             }
             if let Some(ControlPayload::SwitchPath(ref sw)) = msg.payload {
-                // Prefer the live NAT-mapped `known_direct` address observed from authenticated HMAC probes;
-                // fall back to `sw.peer_addr` only if no probe address was recorded yet.
+                // Prefer the live NAT-mapped `known_direct` address matching the requested IP family
+                // (`route_kind == 1` -> IPv6, `0 | 2` -> IPv4) so dual-stack probes never misroute!
+                let want_v6 = sw.route_kind == 1;
                 let target_peer = ctrl_mux
-                    .alias_snapshot()
-                    .and_then(|a| a.known_direct)
+                    .known_direct_for_family(want_v6)
                     .or_else(|| sw.peer_addr.parse::<SocketAddr>().ok());
                 if let Some(peer_addr) = target_peer {
                     let overlap = Duration::from_millis(sw.overlap_ms.clamp(50, 500) as u64);

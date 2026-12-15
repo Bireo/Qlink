@@ -6,7 +6,7 @@ set_target_properties(qlink_mobile_ffi PROPERTIES
     IMPORTED_LOCATION "${CMAKE_SOURCE_DIR}/libs/${ANDROID_ABI}/libqlink_mobile_ffi.a"
 )
 
-add_library(qlink_jni SHARED qlink_jni.c)
+add_library(qlink_jni SHARED qlink_jni.c qlink_host_jni.c)
 target_include_directories(qlink_jni PRIVATE
     "${CMAKE_SOURCE_DIR}"
     "${CMAKE_SOURCE_DIR}/../../../../../../crates/qlink-mobile-ffi/include"

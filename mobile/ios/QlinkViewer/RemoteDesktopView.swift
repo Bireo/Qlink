@@ -362,7 +362,7 @@ struct RemoteDesktopView: View {
                         )
                         .background(qBgCanvas.ignoresSafeArea())
                         .edgeSwipeBack(
-                            enabled: detailFileTarget == nil && detailTerminalTarget == nil && detailMoreToolsTarget == nil,
+                            enabled: detailFileTarget == nil && detailTerminalTarget == nil && detailMoreToolsTarget == nil && pendingQrAuth == nil && !showQrScanner,
                             onProgress: { p in detailPopProgress = p }
                         ) {
                             selectedDevice = nil
@@ -1169,6 +1169,7 @@ struct RemoteDesktopView: View {
                     IOSRemoteAssistTab(
                         favorites: devices.filter { $0.is_favorite ?? false },
                         localDeviceId: bridge.localDeviceId,
+                        localShortId: devices.first(where: { $0.device_id == bridge.localDeviceId })?.short_id ?? "",
                         onConnectPartner: { pid, code in
                             startRemoteSession(targetId: pid, title: pid, viewOnly: false, assistCode: code)
                         },
@@ -1277,6 +1278,7 @@ struct RemoteDesktopView: View {
                     IOSRemoteAssistTab(
                         favorites: devices.filter { $0.is_favorite ?? false },
                         localDeviceId: bridge.localDeviceId,
+                        localShortId: devices.first(where: { $0.device_id == bridge.localDeviceId })?.short_id ?? "",
                         onConnectPartner: { pid, code in
                             startRemoteSession(targetId: pid, title: pid, viewOnly: false, assistCode: code)
                         },
@@ -1936,9 +1938,16 @@ private struct IOSDeviceCard: View {
                         .background(Color.black.opacity(0.68), in: Capsule())
                         .padding(8)
                     } else if effectiveOnline {
+                        let osLow = device.os_name.lowercased()
+                        let statusBadge: String = {
+                            if device.isDesktop { return "在线" }
+                            if osLow.contains("android") && (device.host_online ?? false) { return "可操控" }
+                            if osLow.contains("ios") && (device.host_online ?? false) { return "投屏协作" }
+                            return "在线"
+                        }()
                         HStack(spacing: 5) {
                             OnlinePulseDot(online: true, size: 6)
-                            Text("在线")
+                            Text(statusBadge)
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(.white)
                         }
@@ -3097,6 +3106,7 @@ private struct IOSQrAuthConfirmView: View {
 private struct IOSRemoteAssistTab: View {
     let favorites: [AccountDevice]
     var localDeviceId: String = ""
+    var localShortId: String = ""
     let onConnectPartner: (String, String) -> Void
     let onOpenDevice: (AccountDevice) -> Void
     @State private var partnerId = ""
@@ -3112,6 +3122,11 @@ private struct IOSRemoteAssistTab: View {
                     .font(.system(size: 28, weight: .bold))
                     .foregroundStyle(qTextPrimary)
                     .padding(.top, 8)
+
+                IOSLocalAssistDeviceCard(
+                    localDeviceId: localDeviceId,
+                    localShortId: localShortId.isEmpty ? (favorites.first(where: { $0.device_id == localDeviceId })?.short_id ?? "") : localShortId
+                )
 
                 VStack(alignment: .leading, spacing: 12) {
                     Text("连接伙伴设备").font(.headline).foregroundStyle(qTextPrimary)
@@ -3364,7 +3379,6 @@ private struct IOSProfileTab: View {
 
     @State private var activeSubPage: ProfileSubPage? = nil
     @State private var subPageDragOffset: CGFloat = 0
-    @State private var isEdgeSwipingSubPage = false
     @State private var serverDraft = ""
     @State private var displayDraft = ""
     @State private var bindChannel: String? = nil
@@ -3480,36 +3494,12 @@ private struct IOSProfileTab: View {
             if let page = activeSubPage {
                 profileSubPageView(page)
                     .background(qBgCanvas.ignoresSafeArea())
-                    .shadow(color: Color.black.opacity(subPageDragOffset > 2 ? 0.14 : 0), radius: 14, x: -4, y: 0)
-                    .offset(x: max(0, subPageDragOffset))
-                    .simultaneousGesture(
-                        DragGesture(minimumDistance: 10, coordinateSpace: .local)
-                            .onChanged { value in
-                                if !isEdgeSwipingSubPage {
-                                    guard value.startLocation.x < 56,
-                                          value.translation.width > 0,
-                                          value.translation.width > abs(value.translation.height) * 1.15 else { return }
-                                    isEdgeSwipingSubPage = true
-                                }
-                                subPageDragOffset = max(0, value.translation.width)
-                            }
-                            .onEnded { value in
-                                guard isEdgeSwipingSubPage else { return }
-                                isEdgeSwipingSubPage = false
-                                let shouldPop = subPageDragOffset > 80 || value.predictedEndTranslation.width > 160
-                                if shouldPop {
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                        activeSubPage = nil
-                                        subPageDragOffset = 0
-                                    }
-                                } else {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                        subPageDragOffset = 0
-                                    }
-                                }
-                            }
-                    )
+                    .edgeSwipeBack(onProgress: { p in
+                        subPageDragOffset = p * 320.0
+                    }) {
+                        activeSubPage = nil
+                        subPageDragOffset = 0
+                    }
                     .transition(.move(edge: .trailing))
             }
         }
@@ -3934,7 +3924,7 @@ private struct IOSProfileTab: View {
                         icon: "info.circle",
                         title: "关于 Qlink",
                         subtitle: "端到端加密 · QUIC + RS-FEC 低延迟引擎",
-                        trailingValue: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.9")"
+                        trailingValue: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.2.0")"
                     ) { activeSubPage = .about }
                 }
                 .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -3978,7 +3968,6 @@ private struct IOSProfileTab: View {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
                             subPageDragOffset = 0
-                            isEdgeSwipingSubPage = false
                             activeSubPage = nil
                         }
                     } label: {

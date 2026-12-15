@@ -177,13 +177,76 @@ impl DeviceIdentity {
 
         let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
         let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
-        server_cfg.transport_config(Arc::new(low_latency_transport_with_mtu(initial_mtu)?));
+        // Enable controlled one-shot DPLPMTUD (upper bound 1452; binary search settles <=1352 on
+        // cellular IPv6 NlMtu=1400 without dropping handshakes, while unlocking >1300B shards on LAN).
+        let mtu_upper = if initial_mtu > 1200 { initial_mtu } else { 1452 };
+        let init_rtt_ms = if initial_mtu > 1200 { 5 } else { 35 };
+        let init_win = if initial_mtu > 1200 {
+            768 * 1024
+        } else {
+            MEDIA_INITIAL_WINDOW
+        };
+        server_cfg.transport_config(Arc::new(low_latency_transport_with_profile(
+            initial_mtu,
+            mtu_upper,
+            init_rtt_ms,
+            init_win,
+        )?));
         Ok(server_cfg)
     }
 
     /// Builds a QUIC `ClientConfig` (Viewer side) pinning the exact Host Ed25519 public key.
     pub fn quic_client_config(&self, expected_host_pubkey: [u8; 32]) -> Result<quinn::ClientConfig> {
         self.quic_client_config_with_mtu(Some(expected_host_pubkey), 1200)
+    }
+
+    /// Route-aware QUIC `ClientConfig` for Hub-negotiated interactive sessions:
+    /// - Keeps `initial_mtu = 1200` so QUIC Initial handshakes NEVER fail on PPPoE/VPN/cellular.
+    /// - Enables controlled one-shot DPLPMTUD (`1452` on non-hotspot IPv4 LAN, `1352` on IPv6 /
+    ///   WAN / hotspot to stay strictly inside cellular IPv6 `NlMtu = 1400`!).
+    /// - Gives LAN fast startup (`10-15ms` initial RTT, `384-512 KiB` initial cwnd) while keeping
+    ///   WAN/5G conservative (`65ms`, `192 KiB`).
+    pub fn quic_client_config_for_route(
+        &self,
+        expected_host_pubkey: Option<[u8; 32]>,
+        is_lan: bool,
+        is_ipv6: bool,
+        is_hotspot: bool,
+    ) -> Result<quinn::ClientConfig> {
+        let (mtu_upper, init_rtt_ms, init_win) = if is_lan && !is_ipv6 && !is_hotspot {
+            (1452u16, 10u64, 1024 * 1024)
+        } else if is_lan && !is_ipv6 && is_hotspot {
+            (1352u16, 15u64, 512 * 1024)
+        } else {
+            // 512 KiB initial BBR window so PC-to-PC Direct P2P links ramp immediately to 40-60 Mbps
+            // without choking startup throughput while MicroPacer prevents router bufferbloat.
+            (1352u16, 55u64, MEDIA_INITIAL_WINDOW)
+        };
+        let (cert, key) = self.build_tls_cert_and_key()?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = Arc::new(PinnedEd25519Verifier {
+            expected_pubkey: expected_host_pubkey,
+            provider: provider.clone(),
+        });
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_auth_cert(vec![cert], key)?;
+        tls.alpn_protocols = [ALPN_QLINK_V2, ALPN_QLINK]
+            .iter()
+            .map(|p| p.to_vec())
+            .collect();
+
+        let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
+        let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
+        client_cfg.transport_config(Arc::new(low_latency_transport_with_profile(
+            1200,
+            mtu_upper,
+            init_rtt_ms,
+            init_win,
+        )?));
+        Ok(client_cfg)
     }
 
     /// Builds a QUIC `ClientConfig` with optional pubkey pinning (None only for zero-Hub LAN assist-code auth)
@@ -258,14 +321,14 @@ impl DeviceIdentity {
     }
 }
 
-/// Initial congestion window for media sessions (384 KiB -> ~44 Mbps @ 70ms RTT so PC-to-PC
+/// Initial congestion window for media sessions (512 KiB -> ~58 Mbps @ 70ms RTT so PC-to-PC
 /// UHD/Original/4K streams start sharp immediately while MicroPacer prevents router bloat).
-const MEDIA_INITIAL_WINDOW: u64 = 384 * 1024;
+const MEDIA_INITIAL_WINDOW: u64 = 512 * 1024;
 
-/// Shared QUIC datagram send buffer size. Exported so `HostVideoSender` computes exact queued
-/// backlog (`QUIC_DGRAM_SEND_BUF_BYTES - conn.datagram_send_buffer_space()`) with zero drift,
-/// while route-aware `backlog_limit()` + `keyframe_limit` strictly bound WAN/5G/Relay queuing!
-pub const QUIC_DGRAM_SEND_BUF_BYTES: usize = 2 * 1024 * 1024;
+/// Shared QUIC datagram send buffer size (8 MiB). Exported so `HostVideoSender` computes exact
+/// queued backlog (`QUIC_DGRAM_SEND_BUF_BYTES - conn.datagram_send_buffer_space()`) with zero drift
+/// while supporting 144Hz & 4K/60M bursts across LAN/P2P without artificial datagram drops.
+pub const QUIC_DGRAM_SEND_BUF_BYTES: usize = 8 * 1024 * 1024;
 
 /// Shared QUIC transport tuning for Host and Viewer.
 ///
@@ -274,37 +337,56 @@ pub const QUIC_DGRAM_SEND_BUF_BYTES: usize = 2 * 1024 * 1024;
 /// send buffer and latency climbs. BBR paces to the measured bottleneck bandwidth and
 /// does not collapse its window on random (non-congestive) loss, which RS-FEC already covers.
 fn low_latency_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportConfig> {
+    let init_rtt_ms = if initial_mtu > 1200 { 5 } else { 65 };
+    let init_win = if initial_mtu > 1200 {
+        MEDIA_INITIAL_WINDOW
+    } else {
+        192 * 1024
+    };
+    let upper = if initial_mtu > 1200 { initial_mtu } else { 1352 };
+    low_latency_transport_with_profile(initial_mtu, upper, init_rtt_ms, init_win)
+}
+
+fn low_latency_transport_with_profile(
+    initial_mtu: u16,
+    mtu_upper_bound: u16,
+    init_rtt_ms: u64,
+    initial_window: u64,
+) -> Result<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     // 30s idle timeout + 2.5s keepalive prevents spurious disconnects across aggressive
     // carrier CGNAT / Wi-Fi roaming / brief Windows sleep-resume jitter.
     transport.max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into()?));
     transport.keep_alive_interval(Some(std::time::Duration::from_millis(2500)));
-    // Cut QUIC default 25ms delayed-ACK stall down to 2ms so unidirectional media streams
-    // report true physical RTT and detect packet loss ~20ms faster on LAN/hotspot/5G P2P.
+    // Balance low-latency loss detection with reverse-channel airtime across ALL modes:
+    // threshold=2 used to flood 864-2500 reverse ACK UDP packets/sec at 144Hz/4K, contending with
+    // half-duplex Wi-Fi/hotspot/5G uplinks and Host mio poll loops. Threshold=10 + 5ms max delay
+    // cuts reverse ACK storms by ~80% while keeping RTT/loss feedback <=5ms!
     let mut ack_freq = quinn::AckFrequencyConfig::default();
-    ack_freq.max_ack_delay(Some(std::time::Duration::from_millis(2)));
-    ack_freq.ack_eliciting_threshold(quinn::VarInt::from_u32(2));
+    ack_freq.max_ack_delay(Some(std::time::Duration::from_millis(5)));
+    ack_freq.ack_eliciting_threshold(quinn::VarInt::from_u32(10));
     transport.ack_frequency_config(Some(ack_freq));
-    // Use 5ms initial RTT on verified LAN DF-PMTU (>1200B) for immediate single-digit ms LAN
-    // convergence; use 65ms on WAN/5G P2P to prevent premature PTO storms on 80-150ms cellular links.
-    let init_rtt_ms = if initial_mtu > 1200 { 5 } else { 65 };
     transport.initial_rtt(std::time::Duration::from_millis(init_rtt_ms));
     let mtu = initial_mtu.clamp(1200, 1472);
     transport.initial_mtu(mtu);
     transport.min_mtu(1200);
-    // DF-PMTU is already verified externally via OS `IP_DONTFRAGMENT` probe (`pmtu::probe_lan_pmtu`);
-    // keeping Quinn's internal DPLPMTUD disabled prevents spurious mid-stream MTU dips & probe jitter.
-    transport.mtu_discovery_config(None);
-    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+    // Controlled one-shot RFC 8899 DPLPMTUD: probes upward right after handshake (600s re-probe
+    // interval avoids mid-stream jitter) and respects cellular IPv6 NlMtu=1400 (`upper <= 1352`).
+    let upper = mtu_upper_bound.clamp(mtu, 1472);
+    if upper > mtu {
+        let mut mtu_cfg = quinn::MtuDiscoveryConfig::default();
+        mtu_cfg
+            .upper_bound(upper)
+            .interval(std::time::Duration::from_secs(600))
+            .black_hole_cooldown(std::time::Duration::from_secs(60));
+        transport.mtu_discovery_config(Some(mtu_cfg));
+    } else {
+        transport.mtu_discovery_config(None);
+    }
+    transport.datagram_receive_buffer_size(Some(8 * 1024 * 1024));
     transport.datagram_send_buffer_size(QUIC_DGRAM_SEND_BUF_BYTES);
     let mut bbr = quinn::congestion::BbrConfig::default();
-    // Verified LAN DF-PMTU (>1200B) keeps 384 KiB instant burst; WAN/4G/P2P uses 192 KiB so
-    // narrow 4G LTE eNodeB RLC buffers never suffer 500-1200ms bufferbloat on connect!
-    bbr.initial_window(if initial_mtu > 1200 {
-        MEDIA_INITIAL_WINDOW
-    } else {
-        192 * 1024
-    });
+    bbr.initial_window(initial_window);
     transport.congestion_controller_factory(Arc::new(bbr));
     Ok(transport)
 }

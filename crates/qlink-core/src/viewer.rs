@@ -121,6 +121,9 @@ pub struct ViewerSession {
     input_seq: AtomicU32,
     rel_seq: AtomicU32,
     wheel_seq: AtomicU32,
+    /// Last causal click-preceding `MouseAbs` `(ts, x, y)` so `0x27` `MouseButton` datagrams
+    /// carry their exact coordinate atomically instead of racing ahead of Bi-Stream 2.
+    pending_click_pos: Mutex<Option<(Instant, f32, f32)>>,
 }
 
 impl Drop for ViewerSession {
@@ -704,7 +707,14 @@ impl ViewerSession {
             // M3: Isolated Cubic bulk congestion domain (`qlink-bulk/2`, fallback `qlink-file/1`)
             identity.quic_bulk_client_config_with_mtu(Some(host_pubkey), 1200)?
         } else {
-            identity.quic_client_config(host_pubkey)?
+            let is_wireless_hotspot = won.hotspot_link
+                && !(won.route == RouteKind::LanDirect && won.rtt_ms > 0.0 && won.rtt_ms < 4.0);
+            identity.quic_client_config_for_route(
+                Some(host_pubkey),
+                won.route == RouteKind::LanDirect,
+                won.peer_addr.is_ipv6(),
+                is_wireless_hotspot,
+            )?
         };
         let connect_addr = normalize_target(mux_handle.local_addr(), won.peer_addr);
         let first_try = async {
@@ -1034,8 +1044,8 @@ impl ViewerSession {
         let (out_tx, mut out_rx) = mpsc::channel::<ControlMessage>(256);
         let (in_tx, in_rx) = mpsc::channel::<ControlMessage>(128);
         // 6-slot keyframe-priority receiver queue: absorbs brief decode/OS scheduler jitter without
-        // triggering false IDR storms, while fresh keyframes still evict stale frames immediately.
-        let (video_tx, video_rx) = qlink_media::pipeline::frame_queue::<ReconstructedFrame>(12);
+        // triggering false IDR storms, while keeping end-to-end queuing delay tightly bounded.
+        let (video_tx, video_rx) = qlink_media::pipeline::frame_queue::<ReconstructedFrame>(6);
         let (audio_tx, audio_rx) = mpsc::channel::<AudioDatagram>(32);
         let latency = Arc::new(Mutex::new(SegmentedLatencyTracker::default()));
 
@@ -1186,7 +1196,7 @@ impl ViewerSession {
             let mut migration_ctrl = PathMigrationController::new(if safe_mode_plan1 {
                 PathMigrationConfig::safe_plan1()
             } else {
-                PathMigrationConfig::default()
+                PathMigrationConfig::desktop_p2p()
             });
             if dg_route_is_lan && !safe_mode_plan1 {
                 migration_ctrl.set_config(PathMigrationConfig::lan());
@@ -1793,7 +1803,8 @@ impl ViewerSession {
                             let overlap_ms = ctrl.config().dual_send_overlap.as_millis() as u32;
                             let route_kind = match peer_addr {
                                 SocketAddr::V4(v4) if v4.ip().is_private() || v4.ip().is_loopback() => 0,
-                                _ => 2,
+                                SocketAddr::V6(_) => 1,
+                                SocketAddr::V4(_) => 2,
                             };
                             let _ = prom_ctrl_tx
                                 .send(ControlMessage {
@@ -1873,79 +1884,192 @@ impl ViewerSession {
             Some(
                 tokio::spawn(async move {
                     let mut net_rx = qlink_net::netmon::subscribe_network_changes();
-                    let mut hb_tick =
-                        tokio::time::interval(qlink_net::disco::DISCO_HEARTBEAT_INTERVAL);
-                    hb_tick.tick().await;
+                    let mut poll_tick = tokio::time::interval(Duration::from_secs(1));
+                    poll_tick.tick().await;
                     let mut disco = qlink_net::disco::DiscoTracker::new(Instant::now());
-                    let mut hb_rounds: u64 = 0;
                     loop {
                         tokio::select! {
-                            _ = hb_tick.tick() => {
-                                hb_rounds = hb_rounds.saturating_add(1);
-                                if let Some(alias) = dn_mux.alias_snapshot() {
-                                    if let PhysicalTarget::Direct(peer) = alias.active {
-                                        if disco.active_direct() != Some(peer) {
-                                            disco.set_active_direct(peer, 25.0, Instant::now());
+                            _ = poll_tick.tick() => {
+                                let Some(alias) = dn_mux.alias_snapshot() else {
+                                    continue;
+                                };
+                                let PhysicalTarget::Direct(peer) = alias.active else {
+                                    disco.clear_active_direct();
+                                    continue;
+                                };
+                                let now = Instant::now();
+                                let cur_rtt_ms = dn_conn.rtt().as_secs_f64() * 1000.0;
+                                if disco.active_direct() != Some(peer) {
+                                    let init_rtt = if cur_rtt_ms.is_finite() && cur_rtt_ms > 0.0 {
+                                        cur_rtt_ms
+                                    } else {
+                                        25.0
+                                    };
+                                    disco.set_active_direct(peer, init_rtt, now);
+                                }
+                                disco.observe_quic_rtt(cur_rtt_ms);
+
+                                // Always flush stale queued probe replies BEFORE sending fresh pings
+                                // so old packets can never sit in `probe_rx` for 3-6s and poison RTT!
+                                if let Ok(mut guard) = dn_probe_rx_slot.try_lock() {
+                                    if let Some(rx) = guard.as_mut() {
+                                        while let Ok(pkt) = rx.try_recv() {
+                                            let _ = disco
+                                                .handle_packet(&dn_mux, &probe_key, pkt.from, &pkt.data)
+                                                .await;
                                         }
-                                        let _ = disco.send_ping(&dn_mux, &probe_key, peer).await;
-                                        // Every 3rd heartbeat (9s), probe alternate direct candidates
-                                        // (e.g. IPv6 Direct or LAN) when probe_rx is idle, so
-                                        // DiscoTracker can auto-promote to a strictly lower-RTT path.
-                                        if hb_rounds % 3 == 0 && dn_alt_cands.len() > 1 {
-                                            for &alt in dn_alt_cands.iter().take(4) {
-                                                if alt != peer {
-                                                    let _ = disco.send_ping(&dn_mux, &probe_key, alt).await;
+                                    }
+                                }
+
+                                let action = disco.poll_due(Instant::now());
+                                match action {
+                                    qlink_net::disco::DiscoAction::None => {}
+                                    qlink_net::disco::DiscoAction::TrustExpired {
+                                        stale_addr,
+                                        silent_ms,
+                                    } => {
+                                        // Only fail over to Relay when QUIC itself has also been silent >= 3s
+                                        // (protects against UDP probe rate-limiting while QUIC media is healthy).
+                                        let quic_silent = alias.last_quic_rx_at.elapsed() >= Duration::from_secs(3);
+                                        if dn_allow_bridge && !dn_is_loopback && quic_silent {
+                                            if let Some(relay) = dn_mux.trigger_unilateral_relay_rescue() {
+                                                let _ = dn_mux
+                                                    .register_with_relay(relay.server_addr, relay.session_token)
+                                                    .await;
+                                                dn_path_epoch.fetch_add(1, Ordering::AcqRel);
+                                                let _ = dn_ctrl_tx
+                                                    .send(ControlMessage {
+                                                        seq: 0,
+                                                        ts_ms: now_ms(),
+                                                        payload: Some(ControlPayload::RequestIdr(RequestIdr {
+                                                            last_received_frame_id: 0,
+                                                        })),
+                                                    })
+                                                    .await;
+                                                tracing::warn!(
+                                                    stale = %stale_addr,
+                                                    silent_ms,
+                                                    "P0-1 DiscoTracker TrustExpired: proactively failed over Direct -> Relay"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    qlink_net::disco::DiscoAction::SendHeartbeat(target) => {
+                                        if let Ok(mut guard) = dn_probe_rx_slot.try_lock() {
+                                            if let Some(rx) = guard.as_mut() {
+                                                while let Ok(pkt) = rx.try_recv() {
+                                                    let _ = disco
+                                                        .handle_packet(&dn_mux, &probe_key, pkt.from, &pkt.data)
+                                                        .await;
+                                                }
+                                                let _ = disco.send_ping(&dn_mux, &probe_key, target).await;
+                                                let wait_ms = (cur_rtt_ms * 1.5).clamp(120.0, 320.0) as u64;
+                                                let deadline = tokio::time::Instant::now()
+                                                    + Duration::from_millis(wait_ms);
+                                                while let Ok(Some(pkt)) =
+                                                    tokio::time::timeout_at(deadline, rx.recv()).await
+                                                {
+                                                    let act = disco
+                                                        .handle_packet(&dn_mux, &probe_key, pkt.from, &pkt.data)
+                                                        .await;
+                                                    if pkt.from == target
+                                                        || matches!(act, qlink_net::disco::DiscoAction::ProbeAlternatives)
+                                                    {
+                                                        break;
+                                                    }
                                                 }
                                             }
-                                            if let Ok(mut guard) = dn_probe_rx_slot.try_lock() {
-                                                if let Some(rx) = guard.as_mut() {
-                                                    let cur_rtt_ms = dn_conn.rtt().as_secs_f64() * 1000.0;
-                                                    let probe_wait_ms = (cur_rtt_ms * 1.5).clamp(160.0, 350.0) as u64;
-                                                    let deadline = tokio::time::Instant::now()
-                                                        + Duration::from_millis(probe_wait_ms);
-                                                    while let Ok(Some(pkt)) =
-                                                        tokio::time::timeout_at(deadline, rx.recv()).await
+                                        } else {
+                                            let _ = disco.send_ping(&dn_mux, &probe_key, target).await;
+                                        }
+                                    }
+                                    qlink_net::disco::DiscoAction::ProbeAlternatives => {
+                                        // Never opportunistically probe public WAN/IPv6 while healthy LAN is active.
+                                        if qlink_net::disco::is_private_lan_addr(peer)
+                                            || dn_alt_cands.len() <= 1
+                                        {
+                                            continue;
+                                        }
+                                        if let Ok(mut guard) = dn_probe_rx_slot.try_lock() {
+                                            if let Some(rx) = guard.as_mut() {
+                                                while let Ok(pkt) = rx.try_recv() {
+                                                    let _ = disco
+                                                        .handle_packet(&dn_mux, &probe_key, pkt.from, &pkt.data)
+                                                        .await;
+                                                }
+                                                let _ = disco.send_ping(&dn_mux, &probe_key, peer).await;
+                                                for &alt in dn_alt_cands.iter().take(4) {
+                                                    if alt != peer {
+                                                        let _ = disco.send_ping(&dn_mux, &probe_key, alt).await;
+                                                    }
+                                                }
+                                                let probe_wait_ms =
+                                                    (cur_rtt_ms * 1.5).clamp(160.0, 350.0) as u64;
+                                                let deadline = tokio::time::Instant::now()
+                                                    + Duration::from_millis(probe_wait_ms);
+                                                while let Ok(Some(pkt)) =
+                                                    tokio::time::timeout_at(deadline, rx.recv()).await
+                                                {
+                                                    if let qlink_net::disco::DiscoAction::SwitchToBetter {
+                                                        new_addr: to,
+                                                        new_rtt_ms: rtt_ms,
+                                                        old_rtt_ms,
+                                                    } = disco
+                                                        .handle_packet(&dn_mux, &probe_key, pkt.from, &pkt.data)
+                                                        .await
                                                     {
-                                                        if let qlink_net::disco::DiscoAction::SwitchToBetter {
-                                                            new_addr: to,
-                                                            new_rtt_ms: rtt_ms,
-                                                            ..
-                                                        } = disco.handle_packet(&dn_mux, &probe_key, pkt.from, &pkt.data).await
-                                                        {
-                                                            let ep = dn_mux.switch_alias_with_dual_send(
-                                                                PhysicalTarget::Direct(to),
-                                                                Duration::from_millis(200),
-                                                            );
-                                                            let route_kind = match to {
-                                                                SocketAddr::V4(v4)
-                                                                    if v4.ip().is_private() || v4.ip().is_loopback() => 0,
-                                                                _ => 2,
-                                                            };
-                                                            let _ = dn_ctrl_tx
-                                                                .send(ControlMessage {
-                                                                    seq: 0,
-                                                                    ts_ms: now_ms(),
-                                                                    payload: Some(ControlPayload::SwitchPath(SwitchPath {
+                                                        dn_mux.register_known_direct(to);
+                                                        let ep = dn_mux.switch_alias_with_dual_send(
+                                                            PhysicalTarget::Direct(to),
+                                                            Duration::from_millis(200),
+                                                        );
+                                                        let route_kind = match to {
+                                                            SocketAddr::V4(v4)
+                                                                if v4.ip().is_private()
+                                                                    || v4.ip().is_loopback() => 0,
+                                                            SocketAddr::V6(_) => 1,
+                                                            SocketAddr::V4(_) => 2,
+                                                        };
+                                                        let _ = dn_ctrl_tx
+                                                            .send(ControlMessage {
+                                                                seq: 0,
+                                                                ts_ms: now_ms(),
+                                                                payload: Some(ControlPayload::SwitchPath(
+                                                                    SwitchPath {
                                                                         epoch: ep,
                                                                         route_kind,
                                                                         peer_addr: to.to_string(),
                                                                         overlap_ms: 200,
-                                                                    })),
-                                                                })
-                                                                .await;
-                                                            dn_path_epoch.fetch_add(1, Ordering::AcqRel);
-                                                            tracing::info!(
-                                                                to = %to,
-                                                                rtt_ms,
-                                                                "P4 DiscoTracker auto-switched to strictly faster direct path"
-                                                            );
-                                                            break;
-                                                        }
+                                                                    },
+                                                                )),
+                                                            })
+                                                            .await;
+                                                        let _ = dn_ctrl_tx
+                                                            .send(ControlMessage {
+                                                                seq: 0,
+                                                                ts_ms: now_ms(),
+                                                                payload: Some(ControlPayload::RequestIdr(
+                                                                    RequestIdr {
+                                                                        last_received_frame_id: 0,
+                                                                    },
+                                                                )),
+                                                            })
+                                                            .await;
+                                                        dn_path_epoch.fetch_add(1, Ordering::AcqRel);
+                                                        tracing::info!(
+                                                            to = %to,
+                                                            rtt_ms,
+                                                            old_rtt_ms,
+                                                            route_kind,
+                                                            "P4 DiscoTracker auto-switched to verified faster direct path"
+                                                        );
+                                                        break;
                                                     }
                                                 }
                                             }
                                         }
                                     }
+                                    qlink_net::disco::DiscoAction::SwitchToBetter { .. } => {}
                                 }
                             }
                             Ok(ev) = net_rx.recv() => {
@@ -2072,6 +2196,7 @@ impl ViewerSession {
             input_seq: AtomicU32::new(1),
             rel_seq: AtomicU32::new(1),
             wheel_seq: AtomicU32::new(1),
+            pending_click_pos: Mutex::new(None),
         })
     }
 
@@ -2185,7 +2310,8 @@ impl ViewerSession {
             let overlap_ms = ctrl.config().dual_send_overlap.as_millis() as u32;
             let route_kind = match peer_addr {
                 SocketAddr::V4(v4) if v4.ip().is_private() || v4.ip().is_loopback() => 0,
-                _ => 2,
+                SocketAddr::V6(_) => 1,
+                SocketAddr::V4(_) => 2,
             };
             // Viewer's own local UDP socket address is what Host should direct-send to!
             let viewer_direct_addr = match peer_addr {
@@ -2415,6 +2541,7 @@ impl ViewerSession {
             input_seq: AtomicU32::new(1),
             rel_seq: AtomicU32::new(1),
             wheel_seq: AtomicU32::new(1),
+            pending_click_pos: Mutex::new(None),
         })
     }
 
@@ -2566,10 +2693,22 @@ impl ViewerSession {
                     }
                     let _ = self.conn.send_datagram(encoded);
                 }
+                Some(InputKind::MouseAbs(ref m)) => {
+                    if m.x.is_finite() && m.y.is_finite() {
+                        if let Ok(mut g) = self.pending_click_pos.lock() {
+                            *g = Some((Instant::now(), m.x.clamp(0.0, 1.0), m.y.clamp(0.0, 1.0)));
+                        }
+                    }
+                }
                 Some(InputKind::MouseButton(ref mut b)) => {
                     let seq = Self::next_nonzero(&self.input_seq);
                     b.input_seq = seq;
-                    let dg = FastDiscreteInputDatagram::mouse_button(seq, b.button, b.pressed);
+                    let click_pos = self.pending_click_pos.lock().ok().and_then(|mut g| {
+                        g.take()
+                            .filter(|(ts, _, _)| ts.elapsed() < Duration::from_millis(250))
+                            .map(|(_, x, y)| (x, y))
+                    });
+                    let dg = FastDiscreteInputDatagram::mouse_button_at(seq, b.button, b.pressed, click_pos);
                     let encoded = dg.encode();
                     if let Some(ref assist) = self.bgp_assist {
                         assist.mirror_datagram_if_active(&encoded);

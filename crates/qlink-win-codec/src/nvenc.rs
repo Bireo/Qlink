@@ -258,47 +258,47 @@ fn compute_nvenc_rc_params(bitrate_kbps: u32, fps: u32, tight_vbv: bool) -> (u32
     let clamped_kbps = bitrate_kbps.clamp(1_000, 150_000);
     let clamped_fps = fps.clamp(5, 240);
     let avg_bps = clamped_kbps.saturating_mul(1000);
-    // Allow 1.35x VBR burst headroom on >=20M tiers and 1.30x on 10-20M HD tiers so 1080p HD (14M)
-    // hits its full target bitrate cleanly instead of being starved to ~13 Mbps by tight VBV.
+    // Allow 1.45x VBR burst headroom on >=20M tiers and 1.35x on 10-20M HD tiers so all quality
+    // presets actively utilize their requested bitrate budget on motion & fine text!
     let max_bps = if clamped_kbps >= 20_000 {
-        (avg_bps / 20).saturating_mul(27).min(150_000_000).max(avg_bps)
+        (avg_bps / 20).saturating_mul(29).min(150_000_000).max(avg_bps)
     } else if clamped_kbps >= 10_000 {
-        (avg_bps / 20).saturating_mul(26).min(150_000_000).max(avg_bps)
+        (avg_bps / 20).saturating_mul(27).min(150_000_000).max(avg_bps)
     } else {
-        (avg_bps / 25).saturating_mul(30).min(150_000_000).max(avg_bps)
+        (avg_bps / 25).saturating_mul(32).min(150_000_000).max(avg_bps)
     };
     let high_tier_floor = if clamped_kbps >= 45_000 {
-        4_500_000
+        6_000_000
     } else if clamped_kbps >= 32_000 {
-        3_400_000
+        4_500_000
     } else if clamped_kbps >= 20_000 {
-        2_400_000
+        3_000_000
     } else if clamped_kbps >= 10_000 {
-        1_200_000
+        1_600_000
     } else {
-        320_000
+        450_000
     };
     let vbv_buf = if tight_vbv {
-        ((avg_bps / clamped_fps.max(30)).saturating_mul(3)).clamp(high_tier_floor, 5_500_000)
-    } else if clamped_kbps >= 20_000 {
-        ((avg_bps / clamped_fps.max(30)).saturating_mul(5)).clamp(high_tier_floor, 8_000_000)
-    } else {
         ((avg_bps / clamped_fps.max(30)).saturating_mul(4)).clamp(high_tier_floor, 6_500_000)
+    } else if clamped_kbps >= 20_000 {
+        ((avg_bps / clamped_fps.max(30)).saturating_mul(7)).clamp(high_tier_floor, 12_000_000)
+    } else {
+        ((avg_bps / clamped_fps.max(30)).saturating_mul(5)).clamp(high_tier_floor, 8_000_000)
     };
     (avg_bps, max_bps, vbv_buf)
 }
 
 fn initial_nvenc_qp_bounds(bitrate_kbps: u32) -> (u32, u32) {
     if bitrate_kbps >= 50_000 {
-        (1, 12)
+        (1, 10)
     } else if bitrate_kbps >= 34_000 {
-        (4, 16)
+        (2, 13)
     } else if bitrate_kbps >= 20_000 {
-        (8, 22)
+        (3, 16)
     } else if bitrate_kbps >= 11_000 {
-        (12, 28)
+        (5, 20)
     } else {
-        (16, 34)
+        (8, 26)
     }
 }
 
@@ -458,10 +458,13 @@ impl NvencEncoder {
         let (init_min_qp, init_max_qp) = initial_nvenc_qp_bounds(opts.bitrate_kbps);
 
         enc_config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
+        enc_config.rcParams.targetQuality = 0;
+        enc_config.rcParams.targetQualityLSB = 0;
         enc_config.rcParams.averageBitRate = avg_bps;
         enc_config.rcParams.maxBitRate = max_bps;
         enc_config.rcParams.vbvBufferSize = vbv_buf;
         enc_config.rcParams.vbvInitialDelay = vbv_buf;
+        enc_config.rcParams.lowDelayKeyFrameScale = 2;
         // Use zero-pass ULL single-pass encoding for >=90fps, >=1440p, or >=10 Mbps (HD/UHD/Original)
         // streams to shave ~1.5-2.5ms off every frame and hit target bitrates without 2-pass conservatism.
         enc_config.rcParams.multiPass = if fps >= 90 || opts.bitrate_kbps >= 10_000 || opts.height >= 1440 {
@@ -470,7 +473,9 @@ impl NvencEncoder {
             NV_ENC_TWO_PASS_QUARTER_RESOLUTION
         };
         enc_config.rcParams.set_zero_reorder_delay(true);
-        enc_config.rcParams.set_spatial_aq(opts.enable_spatial_aq, 10);
+        // Gentle Spatial AQ strength (3 vs 10) keeps crisp desktop text edges sharp without
+        // over-smoothing fine UI glyphs at high bitrates.
+        enc_config.rcParams.set_spatial_aq(opts.enable_spatial_aq, 3);
         enc_config.rcParams.set_qp_bounds(init_min_qp, init_max_qp);
 
         let ir_period = (fps * 2).clamp(30, 240);
@@ -632,10 +637,9 @@ impl NvencEncoder {
     }
 
     /// Opens native NVENC on a dedicated NVIDIA dGPU (e.g. RTX 3060 in an AMD/Intel iGPU laptop)
-    /// in cross-adapter NV12 upload mode (`is_zero_copy() == false`) so high-bitrate 2K/3K/4K
-    /// encoding runs on RTX NVENC with zero contention on the iGPU driving the 300Hz panel.
-    pub fn new_on_dedicated_nvidia(mut opts: NvencEncoderOptions) -> Result<Self> {
-        opts.chroma = NvencChromaMode::Yuv420;
+    /// preserving the caller's chroma mode (4:4:4 via CrossAdapterBridge BGRA or 4:2:0 NV12) so
+    /// high-bitrate 2K/3K/4K encoding runs on RTX NVENC with zero contention on the panel iGPU.
+    pub fn new_on_dedicated_nvidia(opts: NvencEncoderOptions) -> Result<Self> {
         let nv_dev = create_nvidia_d3d11_device()
             .ok_or_else(|| anyhow!("no NVIDIA D3D11 adapter available"))?;
         let mut enc = Self::new_on_d3d11(&nv_dev, opts)?;
@@ -1528,6 +1532,8 @@ mod tests {
             max_reconf_ms = max_reconf_ms.max(t0.elapsed().as_secs_f64() * 1000.0);
             let gpu = crate::gpu_convert::GpuConverter::new_bt709(w, h, w, h, Some(&dev))
                 .expect("resize GpuConverter");
+            let bgra = vec![0x7Fu8; (w * h * 4) as usize];
+            gpu.upload_desktop_bgra(&bgra, (w * 4) as usize).expect("upload desktop frame");
             let nv12 = gpu.render_desktop_to_nv12_surface(None).unwrap();
             let pkts = enc.encode_d3d11_texture(&nv12, true).expect("encode after hot resize");
             assert!(!pkts.is_empty() && pkts[0].keyframe, "cycle {cycle}: must emit IDR at {w}x{h}");
