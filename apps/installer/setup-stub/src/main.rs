@@ -165,6 +165,7 @@ fn relaunch_elevated_via_shell_execute(self_exe: &Path, orig_args: &[String]) ->
 fn show_error_box(title: &str, msg: &str) {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    #[link(name = "user32")]
     extern "system" {
         fn MessageBoxW(
             hwnd: *mut std::ffi::c_void,
