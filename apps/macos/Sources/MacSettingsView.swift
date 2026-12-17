@@ -17,6 +17,7 @@ struct MacSettingsView: View {
     @ObservedObject var account: MacAccountStore
     @ObservedObject var hostManager: MacHostManager
     @ObservedObject var bridge: QlinkBridge
+    @ObservedObject private var updater = MacAppUpdater.shared
     let palette: QPalette
 
     @State private var tab: MacSettingsTab = .general
@@ -27,9 +28,6 @@ struct MacSettingsView: View {
     @State private var showWolAssist: Bool = false
     @State private var localNics: [LocalNetworkInterface] = []
     @State private var legalDocKind: MacLoginView.LegalDocKind? = nil
-    @State private var checkingUpdate: Bool = false
-    @State private var updateStatusText: String = ""
-    @State private var updateDownloadURL: URL? = nil
 
     // Network Proxy & P2P Diag state
     @State private var proxyHostDraft: String = ""
@@ -421,23 +419,23 @@ struct MacSettingsView: View {
             settingsCard {
                 settingsRow(
                     title: "版本通道与检查更新",
-                    subtitle: updateStatusText.isEmpty ? "当前版本 v\(appVersion) · \(DevTelemetry.isDevChannel ? "内测通道 (Dev)" : "正式通道 (Release)")" : updateStatusText
+                    subtitle: updater.statusText.isEmpty ? "当前版本 v\(appVersion) · \(DevTelemetry.isDevChannel ? "内测通道 (Dev)" : "正式通道 (Release)")" : updater.statusText
                 ) {
                     HStack(spacing: 8) {
                         QChannelBadge(palette: palette)
-                        if let dlUrl = updateDownloadURL {
-                            Button("前往下载") {
-                                NSWorkspace.shared.open(dlUrl)
+                        if let upd = updater.availableUpdate {
+                            Button("立即更新 v\(upd.version)") {
+                                updater.openUpdateSheet()
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
                         }
-                        Button(checkingUpdate ? "检查中..." : "检查更新") {
+                        Button(updater.checking ? "检查中..." : "检查更新") {
                             checkUpdates()
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(checkingUpdate)
+                        .disabled(updater.checking)
 
                         Toggle("", isOn: $account.autoCheckUpdate)
                             .toggleStyle(.switch)
@@ -1097,63 +1095,8 @@ struct MacSettingsView: View {
     }
 
     private func checkUpdates() {
-        checkingUpdate = true
-        updateDownloadURL = nil
-        // Hard rule: production updates pull strictly from GitHub Releases (zero Aliyun traffic).
-        let candidates: [String] = DevTelemetry.isDevChannel
-            ? [HubAccountClient.normalizeHttp(account.hubHttp) + "/api/update/dev"]
-            : [
-                "https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json",
-                "https://typeflow.l.cd/api/qlink/update/latest",
-            ]
         Task {
-            var lastError: String? = nil
-            var matchedObj: [String: Any]? = nil
-            for candidate in candidates {
-                guard let url = URL(string: candidate) else { continue }
-                var req = URLRequest(url: url, timeoutInterval: 15)
-                req.cachePolicy = .reloadIgnoringLocalCacheData
-                req.setValue("application/json", forHTTPHeaderField: "Accept")
-                do {
-                    let (data, resp) = try await account.configuredHttpSession.data(for: req)
-                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
-                    if (200...299).contains(code),
-                       let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-                        matchedObj = obj
-                        break
-                    }
-                    lastError = "HTTP \(code)"
-                } catch {
-                    lastError = error.localizedDescription
-                }
-            }
-            await MainActor.run {
-                checkingUpdate = false
-                guard let obj = matchedObj else {
-                    updateStatusText = "检查更新失败：\(lastError ?? "无法连接 GitHub 更新源")"
-                    return
-                }
-                let macObj = obj["macos"] as? [String: Any]
-                let macVer = (macObj?["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let topVer = (obj["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let targetVer = macVer.isEmpty ? topVer : macVer
-                guard !targetVer.isEmpty else {
-                    updateStatusText = "当前客户端 v\(appVersion) · 已是最新版本"
-                    account.showToast("当前已是最新版本")
-                    return
-                }
-                if targetVer.compare(appVersion, options: .numeric) == .orderedDescending {
-                    let rawUrl = (macObj?["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    let fallbackUrl = "https://github.com/Bireo/Qlink/releases/download/v\(targetVer)/Qlink-macOS-\(targetVer).dmg"
-                    let finalUrl = (!rawUrl.isEmpty && !rawUrl.contains("/downloads/")) ? rawUrl : fallbackUrl
-                    updateDownloadURL = URL(string: finalUrl)
-                    updateStatusText = "发现新版本 v\(targetVer)（当前 v\(appVersion)）"
-                    account.showToast("发现新版本 v\(targetVer)")
-                } else {
-                    updateStatusText = "当前客户端 v\(appVersion) 已是最新版本"
-                    account.showToast("当前已是最新版本 v\(appVersion)")
-                }
-            }
+            await updater.checkForUpdate(account: account, manual: true)
         }
     }
 

@@ -58,6 +58,7 @@ private struct MacRootView: View {
     @ObservedObject var account: MacAccountStore
     @ObservedObject var hostManager: MacHostManager
     @ObservedObject var bridge: QlinkBridge
+    @ObservedObject private var updater = MacAppUpdater.shared
     @Environment(\.openWindow) private var openWindow
     @Environment(\.colorScheme) private var systemColorScheme
 
@@ -98,6 +99,11 @@ private struct MacRootView: View {
         .preferredColorScheme(preferredScheme)
         .onAppear {
             runColdStartSplash()
+            updater.checkOnStartupIfNeeded(account: account)
+        }
+        .sheet(isPresented: $updater.showUpdateSheet) {
+            MacUpdateSheetView(updater: updater, account: account, palette: palette)
+                .preferredColorScheme(preferredScheme)
         }
     }
 

@@ -36,6 +36,7 @@ struct MacMainView: View {
     @ObservedObject var bridge: QlinkBridge
     @ObservedObject var hostManager: MacHostManager
     @ObservedObject var account: MacAccountStore
+    @ObservedObject private var updater = MacAppUpdater.shared
     let palette: QPalette
     var initialRouteOverride: MacMainRoute? = nil
     var initialAuditModal: MacAuditModalKind = .none
@@ -655,8 +656,26 @@ struct MacMainView: View {
 
     private var rightWorkspaceColumn: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 10) {
                 Spacer()
+                if let upd = updater.availableUpdate {
+                    Button {
+                        updater.openUpdateSheet()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text("新版本 v\(upd.version) · 更新")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(palette.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("点击打开更新弹窗，下载并安装 Qlink v\(upd.version)")
+                }
                 topUtilityPill
             }
             .padding(.horizontal, 20)
