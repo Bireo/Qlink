@@ -190,33 +190,30 @@ final class AppUpdateManager: ObservableObject {
     }
 
     func resolvedIpaURL(for manifest: UpdateManifest? = nil, hubHttp: String? = nil) -> URL? {
-        let base = HubAccountClient.normalizeHttp(hubHttp ?? activeHubHttp)
         let m = manifest ?? pendingManifest
+        let ver = m?.version ?? currentVersion
+        let fallback = "https://github.com/Bireo/Qlink/releases/download/v\(ver)/Qlink-iOS-\(ver).ipa"
         let raw = (m?.ios?.url ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if raw.hasPrefix("http://") || raw.hasPrefix("https://") {
+        // Hard rule: installers download strictly from GitHub Releases (never Aliyun /downloads/).
+        if (raw.hasPrefix("http://") || raw.hasPrefix("https://")), !raw.contains("/downloads/") {
             return URL(string: raw)
         }
-        if raw.hasPrefix("/") {
-            return URL(string: base + raw)
+        if raw.hasPrefix("/downloads/") {
+            let file = String(raw.dropFirst("/downloads/".count))
+            if !file.isEmpty {
+                return URL(string: "https://github.com/Bireo/Qlink/releases/download/v\(ver)/\(file)")
+            }
         }
-        if !raw.isEmpty {
-            return URL(string: "\(base)/\(raw)")
-        }
-        let ver = m?.version ?? currentVersion
-        return URL(string: "https://github.com/Bireo/Qlink/releases/download/v\(ver)/Qlink-iOS-\(ver).ipa")
+        return URL(string: fallback)
     }
 
     func resolvedAltStoreSourceURLString(for manifest: UpdateManifest? = nil, hubHttp: String? = nil) -> String {
-        let base = HubAccountClient.normalizeHttp(hubHttp ?? activeHubHttp)
         let raw = (manifest?.ios?.altstore_source_url ?? pendingManifest?.ios?.altstore_source_url ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if raw.hasPrefix("http://") || raw.hasPrefix("https://") {
+        if (raw.hasPrefix("http://") || raw.hasPrefix("https://")), !raw.contains("/api/update/") {
             return raw
         }
-        if raw.hasPrefix("/") {
-            return base + raw
-        }
-        return "\(base)/api/update/altstore-source.json"
+        return "https://github.com/Bireo/Qlink/releases/latest/download/altstore-source.json"
     }
 
     func checkForUpdate(
@@ -455,14 +452,12 @@ final class AppUpdateManager: ObservableObject {
     private func fetchLatestManifest(hubHttp: String) async throws -> UpdateManifest {
         let base = HubAccountClient.normalizeHttp(hubHttp)
         let endpoint = DevTelemetry.isDevChannel ? "/api/update/dev" : "/api/update/latest"
-        // Production OTA pulls directly from GitHub Releases -> Cloudflare edge -> Hub lightweight JSON,
-        // avoiding heavy installer/manifest egress on Aliyun ECS.
+        // Hard rule: production OTA pulls strictly from GitHub Releases (zero Aliyun traffic).
         let candidates: [String] = DevTelemetry.isDevChannel
             ? ["\(base)\(endpoint)"]
             : [
                 "https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json",
                 "https://typeflow.l.cd/api/qlink/update/latest",
-                "\(base)\(endpoint)",
             ]
         for candidate in candidates {
             if let url = URL(string: candidate) {
@@ -481,34 +476,7 @@ final class AppUpdateManager: ObservableObject {
         if DevTelemetry.isDevChannel {
             return UpdateManifest(version: "", notes: "当前无 Dev 通道新版本", mandatory: false, ios: nil)
         }
-
-        // Fallback to /health -> latest_client_version (download from GitHub Releases)
-        guard let healthURL = URL(string: "\(base)/health") else {
-            throw NSError(domain: "QlinkUpdater", code: -1, userInfo: [NSLocalizedDescriptionKey: "服务器地址无效"])
-        }
-        var hReq = URLRequest(url: healthURL, timeoutInterval: 10)
-        hReq.cachePolicy = .reloadIgnoringLocalCacheData
-        let (data, resp) = try await URLSession.shared.data(for: hReq)
-        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            throw NSError(domain: "QlinkUpdater", code: -2, userInfo: [NSLocalizedDescriptionKey: "无法连接更新服务器"])
-        }
-        struct HealthVer: Decodable { let latest_client_version: String? }
-        let hv = try JSONDecoder().decode(HealthVer.self, from: data)
-        let ver = (hv.latest_client_version ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !ver.isEmpty else {
-            throw NSError(domain: "QlinkUpdater", code: -3, userInfo: [NSLocalizedDescriptionKey: "服务器未返回有效版本号"])
-        }
-        return UpdateManifest(
-            version: ver,
-            notes: "性能优化与稳定性提升",
-            mandatory: false,
-            ios: UpdatePlatformAsset(
-                url: "https://github.com/Bireo/Qlink/releases/download/v\(ver)/Qlink-iOS-\(ver).ipa",
-                sha256: "",
-                size: 0,
-                altstore_source_url: "\(base)/api/update/altstore-source.json"
-            )
-        )
+        throw NSError(domain: "QlinkUpdater", code: -2, userInfo: [NSLocalizedDescriptionKey: "无法连接 GitHub 更新源，请检查网络后重试"])
     }
 
     nonisolated static func formatByteSize(_ bytes: Int64) -> String {

@@ -136,28 +136,29 @@ object AppUpdater {
     }
 
     internal fun resolveAssetUrl(rawUrl: String, baseHttp: String, version: String): String {
-        val base = HubAccountClient.normalizeHttp(baseHttp)
         val trimmed = rawUrl.trim()
+        val ghFallback = "https://github.com/Bireo/Qlink/releases/download/v$version/Qlink-Android-$version.apk"
+        // Hard rule: installers download strictly from GitHub Releases (never Aliyun /downloads/).
         return when {
-            trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
-            trimmed.startsWith("/") -> "$base$trimmed"
-            trimmed.isNotEmpty() -> "$base/$trimmed"
-            else -> "https://github.com/Bireo/Qlink/releases/download/v$version/Qlink-Android-$version.apk"
+            (trimmed.startsWith("http://") || trimmed.startsWith("https://")) && !trimmed.contains("/downloads/") -> trimmed
+            trimmed.startsWith("/downloads/") -> {
+                val file = trimmed.removePrefix("/downloads/").trimStart('/')
+                if (file.isNotEmpty()) "https://github.com/Bireo/Qlink/releases/download/v$version/$file" else ghFallback
+            }
+            else -> ghFallback
         }
     }
 
     suspend fun fetchLatestUpdate(hubHttp: String): UpdateManifest = withContext(Dispatchers.IO) {
         val base = HubAccountClient.normalizeHttp(hubHttp)
         val endpoint = if (BuildConfig.IS_DEV_CHANNEL) "/api/update/dev" else "/api/update/latest"
-        // Production OTA pulls from GitHub Releases -> Cloudflare edge -> Hub lightweight JSON
-        // so installer & update distribution consumes zero Aliyun ECS bandwidth.
+        // Hard rule: production OTA pulls strictly from GitHub Releases (zero Aliyun traffic).
         val candidates = if (BuildConfig.IS_DEV_CHANNEL) {
             listOf("$base$endpoint")
         } else {
             listOf(
                 "https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json",
                 "https://typeflow.l.cd/api/qlink/update/latest",
-                "$base$endpoint",
             )
         }
         for (candidate in candidates) {
@@ -169,23 +170,7 @@ object AppUpdater {
         if (BuildConfig.IS_DEV_CHANNEL) {
             return@withContext UpdateManifest(version = "", notes = "当前无 Dev 通道新版本", mandatory = false, android = null)
         }
-        // Fallback (prod only): /health -> latest_client_version (download from GitHub Releases)
-        val healthText = httpGetText("$base/health")
-        val hObj = JSONObject(healthText)
-        val ver = hObj.optString("latest_client_version", "").trim()
-        if (ver.isEmpty()) {
-            throw IllegalStateException("服务器未返回有效版本信息")
-        }
-        UpdateManifest(
-            version = ver,
-            notes = "性能优化与稳定性提升",
-            mandatory = false,
-            android = UpdatePlatformAsset(
-                url = "https://github.com/Bireo/Qlink/releases/download/v$ver/Qlink-Android-$ver.apk",
-                sha256 = "",
-                size = 0L,
-            ),
-        )
+        throw IllegalStateException("无法连接 GitHub 更新源，请检查网络后重试")
     }
 
     private fun httpGetText(urlStr: String): String {

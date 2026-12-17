@@ -4822,7 +4822,7 @@ private fun ProfileTab(
         runCatching {
             @Suppress("DEPRECATION")
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull().orEmpty().ifBlank { "2.2.0" }
+        }.getOrNull().orEmpty().ifBlank { "2.2.2" }
     }
     val securityChecks = listOf(
         Triple("邮箱验证", user?.emailVerified == true, if (user?.emailVerified == true) "已验证" else "去绑定"),

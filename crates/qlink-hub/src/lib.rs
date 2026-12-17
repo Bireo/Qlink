@@ -2911,8 +2911,11 @@ async fn power_device_handler(
     )
 }
 
-pub const LATEST_CLIENT_VERSION: &str = "2.1.8";
+pub const LATEST_CLIENT_VERSION: &str = "2.2.2";
 const DEFAULT_PUBLIC_ORIGIN: &str = "https://8.156.41.13";
+const GITHUB_RELEASES_BASE: &str = "https://github.com/Bireo/Qlink/releases";
+const GITHUB_ICON_URL: &str =
+    "https://raw.githubusercontent.com/Bireo/Qlink/main/apps/desktop/src-tauri/icons/128x128.png";
 
 fn load_update_manifest() -> Option<serde_json::Value> {
     static CACHE: OnceLock<std::sync::Mutex<Option<(String, Instant, Option<serde_json::Value>)>>> =
@@ -2967,8 +2970,8 @@ fn resolve_public_origin(headers: &HeaderMap) -> String {
     format!("{proto}://{host}")
 }
 
-fn build_effective_update_manifest(origin: &str) -> serde_json::Value {
-    let altstore_url = format!("{origin}/api/update/altstore-source.json");
+fn build_effective_update_manifest(_origin: &str) -> serde_json::Value {
+    let altstore_url = format!("{GITHUB_RELEASES_BASE}/latest/download/altstore-source.json");
     if let Some(mut manifest) = load_update_manifest() {
         if let Some(ios) = manifest.get_mut("ios").and_then(|v| v.as_object_mut()) {
             let missing_source = ios
@@ -2987,20 +2990,26 @@ fn build_effective_update_manifest(origin: &str) -> serde_json::Value {
     }
     serde_json::json!({
         "version": LATEST_CLIENT_VERSION,
-        "notes": "v2.1.8 修复关闭纯中转后中转辅助未及时释放、解除隐藏码率与延迟限制并优化 5G/P2P 稳定性，全面精调虚拟鼠标精准度/防误触/阻尼边缘平移与悬浮鼠标键透明度/长按改位置，新增全端手机在线状态/硬件配置与桌面端删除入口，并深度精简全软件界面文案。",
+        "notes": "更新源全面迁移至 GitHub Releases，优化跨端连接速度与操控体验。",
         "mandatory": false,
         "windows": {
-            "url": format!("{origin}/downloads/Qlink_{LATEST_CLIENT_VERSION}_x64-setup.exe"),
+            "url": format!("{GITHUB_RELEASES_BASE}/download/v{LATEST_CLIENT_VERSION}/Qlink_{LATEST_CLIENT_VERSION}_x64-setup.exe"),
+            "sha256": "",
+            "size": 0
+        },
+        "macos": {
+            "version": LATEST_CLIENT_VERSION,
+            "url": format!("{GITHUB_RELEASES_BASE}/download/v{LATEST_CLIENT_VERSION}/Qlink-macOS-{LATEST_CLIENT_VERSION}.dmg"),
             "sha256": "",
             "size": 0
         },
         "android": {
-            "url": format!("{origin}/downloads/Qlink-Android-{LATEST_CLIENT_VERSION}.apk"),
+            "url": format!("{GITHUB_RELEASES_BASE}/download/v{LATEST_CLIENT_VERSION}/Qlink-Android-{LATEST_CLIENT_VERSION}.apk"),
             "sha256": "",
             "size": 0
         },
         "ios": {
-            "url": format!("{origin}/downloads/Qlink-iOS-{LATEST_CLIENT_VERSION}.ipa"),
+            "url": format!("{GITHUB_RELEASES_BASE}/download/v{LATEST_CLIENT_VERSION}/Qlink-iOS-{LATEST_CLIENT_VERSION}.ipa"),
             "sha256": "",
             "size": 0,
             "altstore_source_url": altstore_url
@@ -3251,9 +3260,11 @@ fn build_altstore_source_payload(origin: &str) -> serde_json::Value {
         .pointer("/ios/url")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.contains("/downloads/"))
         .map(ToString::to_string)
-        .unwrap_or_else(|| format!("{origin}/downloads/Qlink-iOS-{version}.ipa"));
+        .unwrap_or_else(|| {
+            format!("{GITHUB_RELEASES_BASE}/download/v{version}/Qlink-iOS-{version}.ipa")
+        });
     let ios_size = manifest
         .pointer("/ios/size")
         .and_then(|v| v.as_u64())
@@ -3263,10 +3274,10 @@ fn build_altstore_source_payload(origin: &str) -> serde_json::Value {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("2026-12-04T13:10:00Z")
+        .unwrap_or("2026-12-17T12:00:00Z")
         .to_string();
-    let source_url = format!("{origin}/api/update/altstore-source.json");
-    let icon_url = format!("{origin}/downloads/qlink-icon.png");
+    let source_url = format!("{GITHUB_RELEASES_BASE}/latest/download/altstore-source.json");
+    let icon_url = GITHUB_ICON_URL.to_string();
 
     // Dual-compatible AltStore v1 (flat fields required by 全能签 / 轻松签 / ESign / GBox — missing
     // `iconURL` or top-level `version`/`downloadURL`/`versionDate`/`size` causes an immediate nil
@@ -4098,26 +4109,25 @@ mod update_tests {
         assert!(m["android"]["url"]
             .as_str()
             .unwrap()
-            .starts_with("https://hub.example.com/downloads/Qlink-Android-"));
+            .starts_with("https://github.com/Bireo/Qlink/releases/download/"));
         assert!(m["ios"]["url"]
             .as_str()
             .unwrap()
-            .starts_with("https://hub.example.com/downloads/Qlink-iOS-"));
+            .starts_with("https://github.com/Bireo/Qlink/releases/download/"));
         assert_eq!(
             m["ios"]["altstore_source_url"].as_str(),
-            Some("https://hub.example.com/api/update/altstore-source.json")
+            Some("https://github.com/Bireo/Qlink/releases/latest/download/altstore-source.json")
         );
 
         let src = build_altstore_source_payload("https://hub.example.com");
-        assert_eq!(
-            src["iconURL"].as_str(),
-            Some("https://hub.example.com/downloads/qlink-icon.png")
-        );
+        assert_eq!(src["iconURL"].as_str(), Some(GITHUB_ICON_URL));
         let app = &src["apps"][0];
-        assert_eq!(app["iconURL"].as_str(), Some("https://hub.example.com/downloads/qlink-icon.png"));
+        assert_eq!(app["iconURL"].as_str(), Some(GITHUB_ICON_URL));
         assert_eq!(app["version"].as_str(), Some(LATEST_CLIENT_VERSION));
         assert!(app["versionDate"].as_str().is_some_and(|s| !s.is_empty()));
-        assert!(app["downloadURL"].as_str().is_some_and(|s| s.ends_with(".ipa")));
+        assert!(app["downloadURL"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("https://github.com/Bireo/Qlink/releases/") && s.ends_with(".ipa")));
         assert!(app["size"].is_u64());
         assert!(app["screenshotURLs"].is_array());
         assert!(app["versions"].as_array().is_some_and(|v| !v.is_empty()));

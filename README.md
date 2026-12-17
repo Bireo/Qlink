@@ -4,15 +4,17 @@
 
 # 轻连 Qlink
 
-面向 Windows、Android 与 iOS 的跨平台超低延迟远程控制软件。基于 Rust、QUIC 与自适应 RS-FEC 构建，免费直连与 P2P 优先、双向 Ed25519 端到端加密、MIT 开源无广告。
+面向 Windows、macOS、Android 与 iOS 的跨平台超低延迟远程控制软件。基于 Rust、QUIC 与自适应 RS-FEC 构建，免费直连与 P2P 优先、双向 Ed25519 端到端加密、MIT 开源无广告。
 
 [![Latest Release](https://img.shields.io/github/v/release/Bireo/Qlink?style=flat-square&color=2ea043&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC)](https://github.com/Bireo/Qlink/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
-[![Platform](https://img.shields.io/badge/Windows%20%C2%B7%20Android%20%C2%B7%20iOS-0078D6?style=flat-square)](#下载与安装)
+[![Platform](https://img.shields.io/badge/Windows%20%C2%B7%20macOS%20%C2%B7%20Android%20%C2%B7%20iOS-0078D6?style=flat-square)](#下载与安装)
 
 **简体中文** | [English](README.en.md)
 
 </div>
+
+> **开发与发布硬性规范**：请所有开发者与 AI Agent 严格遵守 [AGENTS.md](AGENTS.md) 与 [docs/RELEASE_RULES.md](docs/RELEASE_RULES.md)（安装包与更新源 100% 走 GitHub Releases、阿里云零安装包流量、更新简介保持最精简）。
 
 ---
 

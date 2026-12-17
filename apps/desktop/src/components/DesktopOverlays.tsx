@@ -1767,12 +1767,14 @@ export const StandaloneUpdaterApp: React.FC<{
   };
 
   const buildCandidateUrls = (manifest: UpdateManifest, fileName: string): string[] => {
-    const primary = manifest.windows?.url?.trim() || "";
+    const rawPrimary = manifest.windows?.url?.trim() || "";
+    const primary = rawPrimary.includes("/downloads/") ? "" : rawPrimary;
     const ver = manifest.version.replace(/[^0-9A-Za-z._-]/g, "");
+    // Hard rule: installers download strictly from GitHub Releases (zero Aliyun bandwidth).
     const list = [
       primary,
-      `https://hub.qlinkapp.top/downloads/${fileName}`,
       ver ? `https://github.com/Bireo/Qlink/releases/download/v${ver}/${fileName}` : "",
+      `https://github.com/Bireo/Qlink/releases/latest/download/${fileName}`,
     ].filter((u) => u.startsWith("https://") || u.startsWith("http://127.0.0.1") || u.startsWith("http://localhost"));
     return Array.from(new Set(list));
   };

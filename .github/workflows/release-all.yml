@@ -1,18 +1,19 @@
-name: Qlink Mobile Release 2.0.0 (Android APK + iOS IPA + Hub Linux)
+name: Qlink All-Platform Release (Windows + macOS + iOS + Android + Hub)
 
 on:
   workflow_dispatch:
     inputs:
       platform:
-        description: "Build target platform (all / ios / android / macos / hub-linux)"
+        description: "Build target platform (all / windows / macos / ios / android / hub-linux)"
         required: false
         default: "all"
         type: choice
         options:
           - all
+          - windows
+          - macos
           - ios
           - android
-          - macos
           - hub-linux
       channel:
         description: "Build channel (prod = Release Qlink / dev = isolated Qlink Dev with full telemetry)"
@@ -24,9 +25,9 @@ on:
           - dev
 
 env:
-  RELEASE_VER: "2.2.1"
-  DEV_RELEASE_VER: "2.2.1"
-  DEV_FILE_TAG: "2.2.1-dev"
+  RELEASE_VER: "2.2.2"
+  DEV_RELEASE_VER: "2.2.2"
+  DEV_FILE_TAG: "2.2.2-dev"
   QLINK_CHANNEL: ${{ inputs.channel || 'prod' }}
 
 jobs:
@@ -253,6 +254,86 @@ jobs:
           path: |
             ${{ env.OUT_DMG }}
             ${{ env.OUT_DMG }}.sha256
+
+  windows-setup:
+    if: ${{ inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'windows' }}
+    runs-on: windows-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Build Rust Core Binaries (qlink-hub, qlink-host-win, qlink-viewer-win)
+        shell: pwsh
+        run: |
+          if ($env:QLINK_CHANNEL -eq "dev") {
+            cargo build --release -p qlink-hub
+            cargo build --release -p qlink-host-win -p qlink-viewer-win --features dev-telemetry
+          } else {
+            cargo build --release --bin qlink-hub --bin qlink-host-win --bin qlink-viewer-win
+          }
+      - name: Build Desktop Frontend & Tauri Binary
+        shell: pwsh
+        run: |
+          $isDev = ($env:QLINK_CHANNEL -eq "dev")
+          $env:VITE_QLINK_DEV_CHANNEL = if ($isDev) { "true" } else { "false" }
+          $env:QLINK_BUILD_VERSION = if ($isDev) { $env:DEV_FILE_TAG } else { $env:RELEASE_VER }
+          Push-Location apps\desktop
+          npm ci
+          npm run build
+          $binDir = Join-Path (Get-Location) "src-tauri\bin"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          Copy-Item -Force "$env:CARGO_TARGET_DIR\release\qlink-hub.exe" $binDir
+          Copy-Item -Force "$env:CARGO_TARGET_DIR\release\qlink-host-win.exe" $binDir
+          Copy-Item -Force "$env:CARGO_TARGET_DIR\release\qlink-viewer-win.exe" $binDir
+          if ($isDev) {
+            npx tauri build --no-bundle --config src-tauri/tauri.dev.conf.json -- --features dev-telemetry
+          } else {
+            npx tauri build --no-bundle
+          }
+          Pop-Location
+      - name: Build & Pack Unified Windows SFX Setup
+        shell: pwsh
+        run: |
+          $isDev = ($env:QLINK_CHANNEL -eq "dev")
+          Push-Location apps\installer
+          if ($isDev) {
+            cargo build --release --bin qlink-setup-stub --bin qlink-sfx-packer
+            cargo build --release -p qlink-setup-ui --features dev-channel
+          } else {
+            cargo build --release --bin qlink-setup-stub --bin qlink-setup-ui --bin qlink-sfx-packer
+          }
+          Pop-Location
+          $relDir = "$env:CARGO_TARGET_DIR\release"
+          $wv2 = Get-ChildItem -Path $env:CARGO_TARGET_DIR -Filter "WebView2Loader.dll" -Recurse | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $wv2) { throw "WebView2Loader.dll not found under $env:CARGO_TARGET_DIR" }
+          Write-Host "Using WebView2Loader.dll: $wv2"
+          $prefix = if ($isDev) { "Qlink-Dev" } else { "Qlink" }
+          $verTag = if ($isDev) { $env:DEV_FILE_TAG } else { $env:RELEASE_VER }
+          $outExe = "${prefix}_${verTag}_x64-setup.exe"
+          & "$relDir\qlink-sfx-packer.exe" `
+            --stub "$relDir\qlink-setup-stub.exe" `
+            --ui-exe "$relDir\qlink-setup-ui.exe" `
+            --webview-dll "$wv2" `
+            --app-exe "$relDir\qlink-desktop.exe" `
+            --bin-dir "apps\desktop\src-tauri\bin" `
+            --version "$verTag" `
+            --out "$outExe"
+          $hash = (Get-FileHash -Algorithm SHA256 $outExe).Hash.ToLower()
+          "$hash  $outExe" | Out-File -Encoding ascii "${outExe}.sha256"
+          "OUT_EXE=$outExe" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Get-Item $outExe | Format-Table Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Qlink-${{ env.QLINK_CHANNEL }}-Windows-Setup
+          path: |
+            ${{ env.OUT_EXE }}
+            ${{ env.OUT_EXE }}.sha256
 
   hub-linux:
     if: ${{ inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'hub-linux' }}
